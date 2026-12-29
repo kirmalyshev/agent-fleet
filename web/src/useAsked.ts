@@ -40,10 +40,13 @@ function watch(mine: Kept, path: string, token: string, everyMs: number, isStore
     if (mine.isBusy || Date.now() - mine.at < everyMs) return;
     mine.isBusy = true;
     mine.at = Date.now();
-    mine.error = mine.status = undefined;
+    // What the last answer said stands until this one is there: another path's answer draws
+    // the page meanwhile.
+    let isRefused = false;
     try {
       const reply = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(ANSWER_MS)});
       if (!reply.ok) {
+        isRefused = true;
         mine.status = reply.status;
         mine.error = ((await reply.json().catch(() => ({}))) as {error?: string}).error;
         // A hub that will not give it, not one that is down: what was stored is not its answer.
@@ -56,11 +59,13 @@ function watch(mine: Kept, path: string, token: string, everyMs: number, isStore
       }
       const asked = mine.at;
       mine.data = await reply.json();
+      mine.error = mine.status = undefined;
       mine.readAt = asked;
       mine.isOld = false;
       // Not after a sign-out that came while the hub was answering.
       if (isStored && load(TOKEN) === token) save(storedAs(path), JSON.stringify({data: mine.data, at: asked}));
     } catch {
+      if (!isRefused) mine.error = mine.status = undefined;
       // Asked again at the next tick; what was there stays.
       mine.at = 0;
     } finally {

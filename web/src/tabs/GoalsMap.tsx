@@ -47,7 +47,8 @@ export function GoalsMap({goals, filter, onFilter}: {goals: GoalsBoard; filter: 
   const idle = isMobile ? [] : goals.byLead.flatMap(g => (g.lead && !g.goals.length && matches(filter, short(g.lead.agent)) ? [g.lead] : []));
   const m = width ? layout(projects, shown, idle, width, isMobile) : undefined;
   const on = (id: string) => ({onMouseEnter: () => setActive(id), onMouseLeave: () => setActive(undefined), onFocus: () => setActive(id), onBlur: () => setActive(undefined)});
-  const place = (b: Box, id: string): CSSProperties => ({...BOX, left: b.x, top: b.y, width: b.w, height: b.h, // The whole shorthand: React, taking a longhand away, would leave the box no border.
+  // The whole `border`: React, taking a longhand away, would leave the box none.
+  const place = (b: Box, id: string): CSSProperties => ({...BOX, left: b.x, top: b.y, width: b.w, height: b.h,
     ...(active === id && {border: '2px solid var(--color-text-primary)'})});
   const waitsIn = (name: string) => goals.rows.reduce((n, r) => n + (r.project === name && r.waits?.ask !== 'accept' ? (r.waits?.n ?? 0) : 0), 0);
   const chip = (name: string, isLed: boolean) => {

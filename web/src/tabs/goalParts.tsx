@@ -1,6 +1,5 @@
-import {useEffect} from 'react';
 // What the Goals tab's pages draw alike (#2166).
-import type {ReactNode} from 'react';
+import {useEffect, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';

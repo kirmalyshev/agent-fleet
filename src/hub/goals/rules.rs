@@ -535,10 +535,14 @@ pub(crate) async fn post_models(
     }
 }
 
-/// Readings of the last [`KEPT`], by project.
+/// What a reading came to: the rules, or the refusal the page is answered with.
+type Reading = Result<Rules, (StatusCode, String)>;
+
+/// Readings of the last [`KEPT`], by project. A refusal too: a project that cannot be read
+/// would else run git at every ask of every open tab.
 #[derive(Default)]
 pub(crate) struct Readings {
-    by_project: std::collections::HashMap<String, (Instant, Rules)>,
+    by_project: std::collections::HashMap<String, (Instant, Reading)>,
     /// Writes so far: a reading begun before one is not kept.
     written: u64,
     unopened: save::Unopened,
@@ -872,12 +876,12 @@ pub(crate) async fn get_rules(
     let shared_hub = hub.clone();
     let (machine, written) = {
         let hub = hub.lock().unwrap();
-        if let Some((at, rules)) = hub.rules_read.by_project.get(&q.project)
+        if let Some((at, reading)) = hub.rules_read.by_project.get(&q.project)
             && at.elapsed() < KEPT
         {
-            let rules = rules.clone();
+            let reading = reading.clone();
             drop(hub);
-            return answered(&shared_hub, rules);
+            return said(&shared_hub, reading);
         }
         (hub.machine_dir.clone(), hub.rules_read.written)
     };
@@ -886,21 +890,21 @@ pub(crate) async fn get_rules(
     let read = tokio::task::spawn_blocking(move || {
         let dir = machine?;
         let (slug, checkout) = connected(&dir, &project)?;
-        let yes = |mode: &str| saved_yes(&shared, &slug, mode);
+        // Read once for the whole answer, and only where something asks. A log that cannot be
+        // read says no to each: nothing is asked.
+        let once = std::cell::OnceCell::new();
+        let asks =
+            || -> &Vec<Event> { once.get_or_init(|| asks_in_log(&shared).unwrap_or_default()) };
+        let yes = |mode: &str| save::last_is_yes(asks(), &slug, mode);
         let on = crate::writers::WRITERS_ON;
-        let lead_yes = |row: &crate::decide::Row| {
-            asks_in_log(&shared).is_ok_and(|log| crate::decide::saved_lead(&log, &slug, row))
-        };
+        let lead_yes = |row: &crate::decide::Row| crate::decide::saved_lead(asks(), &slug, row);
         // Before the rows are read: it may fetch.
-        let log = match on {
-            true => asks_in_log(&shared).unwrap_or_default(),
-            false => Vec::new(),
-        };
+        let log: &[Event] = if on { asks() } else { &[] };
         let ended = |pr: &str| {
             let has = has_pull(&shared.lock().unwrap().state, pr);
             matches!(has, Forge::Merged(_) | Forge::Closed(_))
         };
-        let waiting = read_waiting(&log, &ended, &dir, &slug, &checkout);
+        let waiting = read_waiting(log, &ended, &dir, &slug, &checkout);
         let rows = who_rows(&dir, &checkout, on, &lead_yes);
         let rules = read(&dir, &project, &slug, &checkout, &yes, rows);
         Some(rules.map(|mut rules| {
@@ -909,22 +913,28 @@ pub(crate) async fn get_rules(
         }))
     })
     .await;
-    match read {
-        Ok(Some(Ok(rules))) => {
-            let mut held = hub.lock().unwrap();
-            if held.rules_read.written == written {
-                let kept = (Instant::now(), rules.clone());
-                held.rules_read.by_project.insert(q.project, kept);
-            }
-            drop(held);
-            answered(&hub, rules)
-        }
-        Ok(None) => error(
+    let reading: Reading = match read {
+        Ok(Some(Ok(rules))) => Ok(rules),
+        Ok(None) => Err((
             StatusCode::NOT_FOUND,
-            &format!("no repository of {} is connected on the hub", q.project),
-        ),
-        Ok(Some(Err(e))) => error(StatusCode::CONFLICT, &format!("{e:#}")),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            format!("no repository of {} is connected on the hub", q.project),
+        )),
+        Ok(Some(Err(e))) => Err((StatusCode::CONFLICT, format!("{e:#}"))),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let mut held = hub.lock().unwrap();
+    if held.rules_read.written == written {
+        let kept = (Instant::now(), reading.clone());
+        held.rules_read.by_project.insert(q.project, kept);
+    }
+    drop(held);
+    said(&hub, reading)
+}
+
+fn said(hub: &Shared, reading: Reading) -> Response {
+    match reading {
+        Ok(rules) => answered(hub, rules),
+        Err((status, why)) => error(status, &why),
     }
 }
 
@@ -1252,5 +1262,35 @@ mod tests {
         );
         assert!(said(None, &others).unwrap().contains("run on box:"));
         assert_eq!(said(None, &vec![works("mac", "o/other")]), None);
+    }
+
+    #[tokio::test]
+    async fn a_project_that_cannot_be_read_is_read_once_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("fleet.toml"), "").unwrap();
+        let mut hub = crate::hub::Hub::new(Store::memory().unwrap()).unwrap();
+        hub.machine_dir = Some(dir.path().into());
+        let hub: Shared = std::sync::Arc::new(std::sync::Mutex::new(hub));
+        let ask = || async {
+            let scope = Scope::Shared(Default::default());
+            let project = RulesQuery {
+                project: "shop".into(),
+            };
+            let got = get_rules(AxState(hub.clone()), Extension(scope), Query(project)).await;
+            got.status()
+        };
+        assert_eq!(ask().await, StatusCode::NOT_FOUND);
+        // It can be read now; a second ask that read would say so.
+        let origin = dir.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["commit", "-q", "--allow-empty", "-m", "rules"]);
+        git(dir.path(), &["clone", "-q", "origin", "co"]);
+        let repos = format!("[repos]\n\"o/shop\" = {:?}\n", dir.path().join("co"));
+        std::fs::write(dir.path().join("fleet.toml"), repos).unwrap();
+        assert_eq!(ask().await, StatusCode::NOT_FOUND);
+        // A press that writes forgets a refusal as it forgets a reading.
+        hub.lock().unwrap().rules_read.forget("shop");
+        assert_eq!(ask().await, StatusCode::OK);
     }
 }

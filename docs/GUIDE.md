@@ -2108,7 +2108,7 @@ The menu at the left lists Inbox, Goals, Panes, Agents and Rules; the other tabs
 A red dot says that there is something to look at: a goal that does not move or has no lead, a
 blocked agent or task, a finding.
 
-**Rules** (`#rules`) is one table of every project that has a goal: who says yes to a merge there,
+**Rules** (`#rules`) is one table of every project with a goal or open work: who says yes to a merge there,
 who decides what a user sees, a deploy and the shared test server, and who leads it. A project that
 cannot be read says why in its own row. A project's name opens its own screen, `#rules/<project>`
 (`#goals/rules/<project>` opens it too). The models each role starts on stand once

@@ -23,6 +23,7 @@ beforeEach(() => {
   page = goalPage();
 });
 
+const UNREAD = 'The repositories’ own rules for who decides are not read yet.';
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
 const COMPUTER = {viewport: {width: 1440, height: 900}};
 const WIDTHS = [PHONE, COMPUTER];
@@ -214,12 +215,15 @@ for (const options of WIDTHS) {
       if (names.length > 2) await tab.getByText(new RegExp(`${names[2]} sets Goal lead itself: Haiku, in`)).waitFor();
       assert.equal(await tab.getByText('Sonnet', {exact: true}).count(), 1);
       assert.equal(await tab.getByRole('button', {name: /^(Change|Open|Save)$/}).count(), 0);
+      // The switch is off: no file is read, and the table and a project's screen say so.
+      await tab.getByText(UNREAD).waitFor();
       await fits(tab);
       if (width === 390) assert.deepEqual(await small(tab), []);
       await tab.getByRole('main').getByRole('link', {name: 'storefront', exact: true}).click();
       await tab.getByRole('heading', {name: 'storefront', exact: true}).waitFor();
       assert.equal(await tab.getByText('Models, the same in every project').count(), 0);
       assert.equal(await tab.getByRole('link', {name: 'Decided so far'}).getAttribute('href'), '#goals/decisions/storefront/leads');
+      await tab.getByText(UNREAD).waitFor();
       await fits(tab);
       if (width === 390) await tab.getByRole('link', {name: 'Back to Rules'}).click();
       else await tab.getByRole('main').getByRole('link', {name: 'Rules', exact: true}).click();
@@ -231,6 +235,49 @@ for (const options of WIDTHS) {
     }, /409/);
   });
 }
+
+test('a project that cannot be read keeps its reason while it is asked again', () => {
+  const names = board.goals!.projects.map(p => p.name);
+  let mode = 'visible';
+  rules = (project: string) => ({project, mode: {word: mode, from: 'yours'}, rows: [], models: [], writes: true});
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    let asked = 0;
+    // Refused once; the next ask stays open.
+    await tab.route('**/board/goals/rules?project=' + names[1], route => (asked++ ? undefined : route.fulfill({status: 409, json: {error: 'fleet.toml: expected a table'}})));
+    await tab.evaluate(() => void (location.hash = 'rules'));
+    await tab.getByText('Cannot be read: fleet.toml: expected a table').waitFor();
+    mode = 'never';
+    await tab.clock.runFor(21_000);
+    await tab.getByText('People, not the fleet').first().waitFor();
+    assert.equal(asked, 2);
+    assert.equal(await tab.getByText('Cannot be read: fleet.toml: expected a table').count(), 1);
+  }, /409/);
+});
+
+test('models that take two writes: a refused second says what was saved', () => {
+  const names = board.goals!.projects.map(p => p.name);
+  const lead = {role: 'Goal lead', model: 'Sonnet', key: 'goal-lead'};
+  const reader = {role: 'Reviewer', model: 'Sonnet', key: 'reader'};
+  const own = (of: typeof lead) => ({role: of.role, model: 'Haiku', repo: {file: '.agent-fleet/fleet.toml'}});
+  rules = (project: string) => ({project, rows: [], writes: true, choices: [{class: 'strong', model: 'Opus'}, {class: 'medium', model: 'Sonnet'}], models: project === names[0] ? [lead, own(reader)] : [own(lead), reader]});
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    const sent: unknown[] = [];
+    await tab.route('**/board/goals/rules/models', route => {
+      sent.push(route.request().postDataJSON());
+      return sent.length === 2 ? route.fulfill({status: 409, json: {error: 'the machine’s settings were not changed'}}) : route.fulfill({json: {}});
+    });
+    await tab.evaluate(() => void (location.hash = 'rules'));
+    await tab.getByRole('button', {name: 'Change', exact: true}).click();
+    const window = tab.getByRole('dialog', {name: 'Models'});
+    for (const role of ['Goal lead', 'Reviewer']) {
+      await window.getByRole('combobox', {name: role}).click();
+      await tab.getByRole('option', {name: 'Opus'}).click();
+    }
+    await window.getByRole('button', {name: 'Save'}).click();
+    await window.getByText('Saved: Goal lead. Not saved: Reviewer.').waitFor();
+    assert.deepEqual(sent, [{project: names[0], roles: {'goal-lead': 'strong'}}, {project: names[1], roles: {reader: 'strong'}}]);
+  }, /409/);
+});
 
 test('the menu has five rows in sight, the rest folded, and a number on the Inbox alone', () =>
   open('#tab=goals&token=good', COMPUTER, async tab => {
@@ -330,7 +377,7 @@ for (const options of WIDTHS) {
       await tab.clock.runFor(4000);
       await tab.getByText('You said: “Two, please”. Told shop-lead and storefront-lead just now.', {exact: false}).waitFor();
       await tab.getByRole('link', {name: 'change the rule'}).first().waitFor();
-      assert.equal(await tab.getByRole('link', {name: 'change the rule'}).first().getAttribute('href'), '#goals/rules/storefront');
+      assert.equal(await tab.getByRole('link', {name: 'change the rule'}).first().getAttribute('href'), '#rules/storefront');
       await tab.getByText('The old decision holds until the lead changes it.', {exact: false}).waitFor();
       await press.click();
       await tab.getByRole('button', {name: 'Leave it, but ask me next time'}).click();
@@ -632,7 +679,7 @@ for (const options of WIDTHS) {
       } else {
         for (const {id} of board.goals!.rows) await map.locator(`a[href="#goals/${id}"]`).waitFor();
         // A project pressed stays on the map alone; its rules are a link beside its name.
-        assert.equal(await map.getByRole('link', {name: 'Rules', exact: true}).first().getAttribute('href'), '#goals/rules/storefront');
+        assert.equal(await map.getByRole('link', {name: 'Rules', exact: true}).first().getAttribute('href'), '#rules/storefront');
         await map.getByRole('button', {name: /^search\b(?!-)/}).click();
         assert.equal(await tab.getByRole('textbox', {name: 'Filter'}).inputValue(), 'search');
         await tab.getByRole('textbox', {name: 'Filter'}).fill('');
@@ -672,11 +719,14 @@ async function presses(tab: Page) {
 async function decides(tab: Page) {
   const sent: Record<string, unknown>[] = [];
   let undone = 0;
+  let started = 0;
   await tab.route('**/board/goals', route => {
     const {press, ...body} = route.request().postDataJSON() as Record<string, unknown>;
     sent.push(body);
-    if (body.do === 'unstart' && !undone++) return route.fulfill({status: 409, json: {error: 'search-lead has the goal already: open the goal and give it up there'}});
-    return route.fulfill({json: {now: new Date().toISOString(), goal: 'goal:cache', told: [agent('release-lead')]}});
+    if (body.do === 'unstart' && !undone++) return route.fulfill({status: 409, json: {error: 'search-lead has the goal already: open it to give it up'}});
+    // A second start finds it started from another screen.
+    const isAlready = body.do === 'proposal' && body.accept && started++ > 0;
+    return route.fulfill({json: {now: new Date().toISOString(), goal: 'goal:cache', text: isAlready ? 'Words of another screen.' : body.text, told: [agent('release-lead')], already: isAlready || undefined}});
   });
   return sent;
 }
@@ -782,21 +832,30 @@ for (const options of WIDTHS) {
       await words.fill('Pages open at once.');
       await window.getByRole('button', {name: 'Start', exact: true}).click();
       await tab.getByText('Started. The coordinator picks a lead.').waitFor();
-      assert.equal(await tab.getByRole('link', {name: 'Cache the pages at the edge'}).getAttribute('href'), '#goals/goal:cache');
+      // The goal's words, not the proposal's.
+      assert.equal(await tab.getByRole('link', {name: 'Pages open at once.'}).getAttribute('href'), '#goals/goal:cache');
       // A lead took it meanwhile: the refusal is on the card, with the way on.
       await tab.getByRole('button', {name: 'Undo'}).click();
-      await tab.getByText('Not saved: search-lead has the goal already: open the goal and give it up there').waitFor();
+      await tab.getByText('Not undone. search-lead has the goal already: open it to give it up').waitFor();
       assert.equal(await tab.getByRole('link', {name: 'Open the goal'}).getAttribute('href'), '#goals/goal:cache');
       await tab.getByRole('button', {name: 'Undo'}).click();
       await tab.getByText('The goal is dropped. The proposal stays under Decided.').waitFor();
-      await tab.getByRole('button', {name: 'No', exact: true}).click();
-      await tab.getByText('Not started. release-lead is told.').waitFor();
+      // Cancel lets the card go: it says nothing of a press.
+      await tab.getByRole('button', {name: 'Start it as a goal'}).click();
+      await window.getByRole('button', {name: 'Cancel'}).click();
+      await window.waitFor({state: 'detached'});
+      await tab.getByRole('button', {name: 'Start it as a goal'}).click();
+      await window.getByRole('textbox', {name: 'What should be true in the end'}).fill('Words that are lost.');
+      await window.getByRole('button', {name: 'Start', exact: true}).click();
+      await tab.getByText('Started already. The goal has its own words.').waitFor();
+      assert.equal(await tab.getByRole('link', {name: 'Words of another screen.'}).getAttribute('href'), '#goals/goal:cache');
+      assert.equal(await tab.getByRole('button', {name: 'Undo'}).count(), 0);
       await fits(tab);
+      assert.deepEqual(sent.splice(3, 1), [{do: 'proposal', proposal: 'b', accept: true, text: 'Words that are lost.'}]);
       assert.deepEqual(sent, [
         {do: 'proposal', proposal: 'a', accept: true, text: 'Pages open at once.'},
         {do: 'unstart', proposal: 'a'},
         {do: 'unstart', proposal: 'a'},
-        {do: 'proposal', proposal: 'b', accept: false},
       ]);
     }, /409/);
   });
@@ -839,7 +898,7 @@ test('what a lead decided says who, by which rule and why on one line', () => {
   return open('#tab=goals&token=good', COMPUTER, async tab => {
     await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
     await tab.getByText('checkout-lead, just now, by the rule “code design”: One table is read already.').waitFor();
-    assert.equal(await tab.getByRole('link', {name: 'code design'}).getAttribute('href'), '#goals/rules/storefront');
+    assert.equal(await tab.getByRole('link', {name: 'code design'}).getAttribute('href'), '#rules/storefront');
   });
 });
 
@@ -895,6 +954,7 @@ for (const options of WIDTHS) {
       await tab.getByRole('button', {name: 'Change', exact: true}).click();
       const window = tab.getByRole('dialog', {name: 'Models'});
       for (const words of ['Implementer: the lead picks by the task.', 'Set in: Your settings']) await window.getByText(words).waitFor();
+      assert.equal(await tab.getByText(UNREAD).count(), 0);
       await window.getByRole('combobox', {name: 'Goal lead'}).click();
       await tab.getByRole('option', {name: 'Opus'}).click();
       await window.getByRole('button', {name: 'Save'}).click();

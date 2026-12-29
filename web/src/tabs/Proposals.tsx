@@ -22,7 +22,7 @@ export function ProposalsPage({project, token, now}: {project: string; token: st
   const path = GOAL_PATHS.proposals(project);
   const all = useAsked<Proposals>(path, token, 3000);
   const made = all?.proposals.filter(p => p.state === 'made') ?? [];
-  const {shown, has, hold} = useHeld(made.map(p => ({...p, project})));
+  const {shown, has, hold, release} = useHeld(made.map(p => ({...p, project})));
   const paneOf = usePanes(token, shown.length > 0);
   // One pressed here stays where it was pressed, not among the decided.
   const decided = all?.proposals.filter(p => p.state !== 'made' && !has(p.name)) ?? [];
@@ -32,7 +32,7 @@ export function ProposalsPage({project, token, now}: {project: string; token: st
       <Heading level={1}>{`Proposals of ${project}`}</Heading>
       {!all && (isSettled(path, token) ? <EmptyState headingLevel={2} title="No proposals to show" description={`${askError(path, token) ?? 'The hub did not give them'}. Asking again.`} /> : [0, 1, 2].map(i => <Skeleton key={i} height={20} width="100%" index={i} />))}
       {all && <Heading level={2}>{`Waits for a decision ${made.length}`}</Heading>}
-      {shown.map(({p, done}) => <SuggestionCard key={p.name} p={p} done={done} writes={all?.writes} token={token} now={now} pane={paneOf(p.by)} hold={hold} />)}
+      {shown.map(({p, done}) => <SuggestionCard key={p.name} p={p} done={done} writes={all?.writes} token={token} now={now} pane={paneOf(p.by)} hold={hold} release={release} />)}
       {decided.length > 0 && (
         <>
           <Heading level={2}>{`Decided ${decided.length}`}</Heading>

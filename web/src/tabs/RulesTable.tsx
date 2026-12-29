@@ -20,7 +20,7 @@ import {Page} from '../Page.tsx';
 import {askError, askSoon, isSettled, useAskedEach} from '../useAsked.ts';
 import {Note, NotSaved, Window} from './GoalActs.tsx';
 import {Dim, TALL} from './goalParts.tsx';
-import {RepoRules} from './Rules.tsx';
+import {RepoRules, Unread} from './Rules.tsx';
 import type {TabProps} from './tab.ts';
 
 /** Who says yes to a merge, in the words of a cell. */
@@ -133,20 +133,29 @@ function Projects({projects, paneOf}: {projects: Project[]; paneOf: (agent: stri
 
 /** A role's model on this computer, and the project to write it through: one whose repository
  * does not set the role itself. */
-type Shared = {role: string; model: string; key?: string; from?: string};
+type Shared = {role: string; model: string; key?: string; from: string[]};
 
 /** Which class each role starts on, saved in the settings of the fleet's computer. */
 function ModelsWindow({models, choices, token, onClose}: {models: Shared[]; choices: NonNullable<Rules['choices']>; token: string; onClose: () => void}) {
-  const settable = models.flatMap(m => (m.key && m.from ? [{key: m.key, role: m.role, from: m.from, was: choices.find(c => c.model === m.model)?.class}] : []));
+  const settable = models.flatMap(m => (m.key && m.from.length ? [{key: m.key, role: m.role, from: m.from, was: choices.find(c => c.model === m.model)?.class}] : []));
   const [chosen, setChosen] = useState<Record<string, string>>({});
-  const [press, setPress] = useState<{isSending?: boolean; error?: string}>({});
+  const [press, setPress] = useState<{isSending?: boolean; error?: string; saved?: string}>({});
   const save = async () => {
     const changed = settable.filter(r => chosen[r.key] !== undefined && chosen[r.key] !== r.was);
     if (!changed.length) return onClose();
     setPress({isSending: true});
-    for (const from of new Set(changed.map(r => r.from))) {
-      const error = await postModels(token, from, Object.fromEntries(changed.filter(r => r.from === from).map(r => [r.key, chosen[r.key]])));
-      if (error !== null) return setPress({error});
+    // One write through a project that takes them all; with none such, one for each it needs.
+    const one = changed[0].from.find(p => changed.every(r => r.from.includes(p)));
+    const through = (r: (typeof changed)[number]) => one ?? r.from[0];
+    const saved: string[] = [];
+    for (const from of new Set(changed.map(through))) {
+      const mine = changed.filter(r => through(r) === from);
+      const error = await postModels(token, from, Object.fromEntries(mine.map(r => [r.key, chosen[r.key]])));
+      if (error !== null) {
+        const rest = changed.map(r => r.role).filter(role => !saved.includes(role));
+        return setPress({error, saved: saved.length ? `Saved: ${saved.join(', ')}. Not saved: ${rest.join(', ')}.` : undefined});
+      }
+      saved.push(...mine.map(r => r.role));
       askSoon(GOAL_PATHS.rules(from), token);
     }
     onClose();
@@ -157,7 +166,7 @@ function ModelsWindow({models, choices, token, onClose}: {models: Shared[]; choi
       onClose={onClose}
       foot={
         <>
-          {press.error !== undefined && <NotSaved error={press.error} />}
+          {press.error !== undefined && <NotSaved error={press.error} words={press.saved} />}
           <HStack gap={2} hAlign="end" wrap="wrap">
             <Button label="Cancel" variant="ghost" onClick={onClose} />
             <Button label="Save" variant="primary" isLoading={press.isSending} isDisabled={press.isSending} onClick={() => void save()} />
@@ -178,7 +187,7 @@ function Models({projects, token}: {projects: Project[]; token: string}) {
   const all = projects.flatMap(p => (p.rules?.models ?? []).map(m => ({...m, project: p.name})));
   const models: Shared[] = [...new Set(all.map(m => m.role))].map(role => {
     const mine = all.find(m => m.role === role && !m.repo);
-    return {role, model: mine?.model ?? 'Set by each repository', key: mine?.key, from: mine?.project};
+    return {role, model: mine?.model ?? 'Set by each repository', key: mine?.key, from: all.filter(m => m.role === role && !m.repo).map(m => m.project)};
   });
   if (!models.length) return null;
   const choices = projects.find(p => p.rules?.choices?.length)?.rules?.choices;
@@ -223,10 +232,12 @@ function All({names, token}: {names: string[]; token: string}) {
   const read = useAskedEach<Rules>(paths, token, 10000);
   const paneOf = usePanes(token, true);
   const projects = names.map((name, i): Project => ({id: name, name, rules: read[i], error: !read[i] && isSettled(paths[i], token) ? (askError(paths[i], token) ?? 'the hub did not answer') : undefined}));
+  const isUnread = projects.some(p => p.rules && !p.rules.writes);
   return (
     <Page title="Rules">
       <VStack gap={4}>
-        {projects.length ? <Projects projects={projects} paneOf={paneOf} /> : <EmptyState headingLevel={2} isCompact title="No project yet" description="A project shows here once it has a goal." />}
+        {projects.length ? <Projects projects={projects} paneOf={paneOf} /> : <EmptyState headingLevel={2} isCompact title="No project yet" description="Every project with a goal or open work shows here." />}
+        {isUnread && <Unread />}
         <Models projects={projects} token={token} />
         <Text display="block">
           <Text weight="semibold">Always yours:</Text>

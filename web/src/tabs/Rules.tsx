@@ -317,6 +317,9 @@ function ProjectLead({rules, leads, token}: {rules: Rules; leads: string[]; toke
   );
 }
 
+/** Said while the switch is off, where every row shows what holds by default: no file is read. */
+export const Unread = () => <Text type="supporting" color="secondary" display="block">The repositories’ own rules for who decides are not read yet.</Text>;
+
 export function RepoRules({project, token, leads}: {project: string; token: string; /** The leads that are up. */ leads: string[]}) {
   const {isMobile} = useAppShellMobile();
   const path = GOAL_PATHS.rules(project);
@@ -343,6 +346,7 @@ export function RepoRules({project, token, leads}: {project: string; token: stri
           <Asked rules={rules} token={token} />
           <When rules={rules} token={token} value={value} onChange={setChosen} />
           <Who rules={rules} token={token} />
+          {!rules.writes && <Unread />}
           {rules.writes && <ProjectLead rules={rules} leads={leads} token={token} />}
         </>
       )}

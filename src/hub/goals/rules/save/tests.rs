@@ -160,16 +160,13 @@ fn a_branch_left_without_a_pull_request_is_taken_up_and_a_closed_ones_is_not() {
 
 #[test]
 fn the_repositorys_hook_runs_at_the_push_and_its_words_are_the_reason() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fleet::new(Some(THEIRS));
     let hook = f.checkout().join(".git/hooks/pre-push");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(
+    crate::write_script(
         &hook,
         "#!/bin/sh\necho 'no pushes on a friday' >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let e = f.press(&Fake::default(), "never", &mut Unopened::new());
     let e = e.unwrap_err();
     assert!(e.to_string().contains("no pushes on a friday"), "{e}");
@@ -307,13 +304,11 @@ fn a_stricter_mode_is_written_here_at_the_press_and_a_looser_one_is_not() {
 
 #[test]
 fn a_forks_pull_request_of_the_same_branch_name_is_not_ours() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let gh = dir.path().join("gh");
     let listed = r#"[{"number":9,"url":"u9","headRefOid":"b","state":"OPEN","isCrossRepository":true},
         {"number":7,"url":"u7","headRefOid":"a","state":"CLOSED","isCrossRepository":false}]"#;
-    std::fs::write(&gh, format!("#!/bin/sh\ncat <<'END'\n{listed}\nEND\n")).unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_script(&gh, &format!("#!/bin/sh\ncat <<'END'\n{listed}\nEND\n"));
     let server = GitHub {
         gh: gh.to_str().unwrap().to_string(),
         slug: SLUG.to_string(),

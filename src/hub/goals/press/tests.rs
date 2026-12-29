@@ -1282,9 +1282,15 @@ fn the_person_takes_or_turns_down_a_proposal_once() {
         WorkProposalState::Declined { .. }
     ));
 
-    // Another screen presses it again: the same goal, and nothing more is written.
-    let again = start(&mut h, "one", "p3", true).unwrap();
+    // The very press again, as after a restart: the person's own start.
+    let retried = start(&mut h, "one", "p1", true).unwrap();
+    assert_eq!(retried.get("already"), None);
+    // Another screen presses it, with other words: the goal that is there, and nothing written.
+    let words = (Some("Other words"), None);
+    let again = h.press_start("one", words, "p3", now(), true).unwrap();
     assert_eq!(again["goal"], json!("goal:cache-the-pages"));
+    assert_eq!(again["text"], json!("Cache the pages"));
+    assert_eq!(again["already"], json!(true));
     assert_eq!(h.state.goals.len(), 1);
     let no = h.press_no("one", "p4", now(), true);
     assert_eq!(
@@ -1367,6 +1373,12 @@ fn a_start_is_undone_only_while_nobody_has_the_goal() {
     );
     let again = h.press_unstart("one", "p4", now(), true).unwrap();
     assert_eq!(again["duplicate"], json!(true));
+    // Another screen, which still shows the card: nobody would lead a dropped goal.
+    let start = h.press_start("one", (None, None), "p5", now(), true);
+    assert_eq!(
+        why(start),
+        "it was started and the goal is dropped: see \"Decided\" in its project"
+    );
 
     let mut h = proposed("Cache the pages");
     h.press_start("one", (None, None), "p1", now(), true)
@@ -1377,10 +1389,9 @@ fn a_start_is_undone_only_while_nobody_has_the_goal() {
     });
     says(&mut h, ROOT, given);
     let held = h.press_unstart("one", "p2", now(), true);
-    let said = why(held);
-    assert!(
-        said.ends_with("has the goal already: open the goal and give it up there"),
-        "{said}"
+    assert_eq!(
+        why(held),
+        "lead has the goal already: open it to give it up"
     );
     assert_eq!(
         *h.state.goals["goal:cache-the-pages"].phase(),

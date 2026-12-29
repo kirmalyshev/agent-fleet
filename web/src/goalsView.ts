@@ -25,7 +25,7 @@ export const projectAddress = (project: string) => `#goals/of/${encodeURICompone
 /** The address of the work proposed in a project. */
 export const proposalsAddress = (project: string) => `#goals/proposals/${encodeURIComponent(project)}`;
 /** The address of the rules of a project's repository. */
-export const rulesAddress = (project: string) => `#goals/rules/${encodeURIComponent(project)}`;
+export const rulesAddress = (project: string) => `#rules/${encodeURIComponent(project)}`;
 export const short = (agent: string) => agent.split('/').pop() ?? agent;
 
 /** A time in its largest unit: `25m`, `5h`, `2d`. */

@@ -1084,7 +1084,8 @@ impl Hub {
     }
 
     /// "Start it as a goal": the goal, with the person's yes, and the acceptance that names it,
-    /// both or neither. A second press, from any screen, is answered with the same goal.
+    /// both or neither. A press on one that is started already is answered with that goal,
+    /// `already`, and writes nothing.
     fn press_start(
         &mut self,
         name: &str,
@@ -1096,8 +1097,26 @@ impl Hub {
         let p = self.proposal_of(name, on)?;
         match &p.state {
             WorkProposalState::Made => {}
-            WorkProposalState::Accepted { goal: Some(g), .. } => {
-                return Ok(json!({ "now": now, "goal": g, "duplicate": true }));
+            WorkProposalState::Accepted { goal: Some(id), .. } => {
+                let Some(g) = self.state.goals.get(id) else {
+                    return Err(conflict(
+                        "the goal it was started as is gone: reload the page",
+                    ));
+                };
+                if matches!(g.phase(), GoalPhase::Dropped { .. }) {
+                    return Err(conflict(
+                        "it was started and the goal is dropped: see \"Decided\" in its project",
+                    ));
+                }
+                let mut answer = json!({ "now": now, "goal": id, "text": g.words.text });
+                // Pressed by this very press before a restart, it is the person's own start.
+                let own = self
+                    .store
+                    .mentions_newest(&format!("{PRESS_REF}{press}"), EVENTS_SEARCHED);
+                if !matches!(own, Ok(true)) {
+                    answer["already"] = json!(true);
+                }
+                return Ok(answer);
             }
             _ => {
                 return Err(conflict(
@@ -1105,16 +1124,16 @@ impl Hub {
                 ));
             }
         }
-        let text = text.unwrap_or(&p.text).trim();
+        let text = text.unwrap_or(&p.text).trim().to_string();
         if text.is_empty() {
             return Err(conflict("a goal needs words: write what should be true"));
         }
         let (project, by) = (p.project.clone(), p.by.clone());
-        let goal = self.free_goal_id(text);
+        let goal = self.free_goal_id(&text);
         let created = Known::GoalCreated(GoalCreated {
             goal: goal.clone(),
             project: project.clone(),
-            text: text.into(),
+            text: text.clone(),
             known: (known.map(str::trim).filter(|k| !k.is_empty())).map(str::to_string),
             proposed: false,
         });
@@ -1144,7 +1163,7 @@ impl Hub {
         let hands = format!(
             "the operator started proposal {name} as {goal} in {project}: \"{}\". It is accepted: \
              give it a lead, and ask for no further yes.",
-            start_of(text)
+            start_of(&text)
         );
         let mut tells = vec![(crate::event::COORDINATOR.to_string(), hands)];
         if let Some(agent) = proposer {
@@ -1166,6 +1185,7 @@ impl Hub {
         self.append_all(events)?;
         let mut answer = told(now, told_to);
         answer["goal"] = json!(goal);
+        answer["text"] = json!(text);
         Ok(answer)
     }
 
@@ -1190,15 +1210,16 @@ impl Hub {
             return Ok(json!({ "now": now, "goal": id, "duplicate": true }));
         }
         if let Some(lead) = g.answers().lead() {
+            let lead = lead.rsplit('/').next().unwrap_or(lead);
             return Err(conflict(&format!(
-                "{lead} has the goal already: open the goal and give it up there"
+                "{lead} has the goal already: open it to give it up"
             )));
         }
         if (self.state.tasks.values())
             .any(|t| !t.state().is_terminal() && self.state.goal_of(t) == Some(id.as_str()))
         {
             return Err(conflict(
-                "work is under the goal already: open the goal and give it up there",
+                "work is under the goal already: open it to give it up",
             ));
         }
         let project = g.project.clone();
