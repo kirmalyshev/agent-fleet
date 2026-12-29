@@ -505,7 +505,7 @@ fn another_port_is_refused_while_the_host_still_talks_to_the_old_one() {
     refused(
         &home,
         &[
-            "would not follow",
+            "It keeps that hub until it is started again.",
             "That hub runs.",
             &format!("setup --port {old}"),
         ],
@@ -525,8 +525,8 @@ fn another_port_is_refused_while_the_host_still_talks_to_the_old_one() {
     refused(
         &home,
         &[
-            "Start the hub where the host expects it",
-            &format!("talks to the hub at http://127.0.0.1:{old}"),
+            "Start that hub again:",
+            &format!("uses the hub at http://127.0.0.1:{old}"),
             &format!("setup --port {old}"),
         ],
     );
@@ -535,7 +535,7 @@ fn another_port_is_refused_while_the_host_still_talks_to_the_old_one() {
     std::fs::write(home.at("data/hub"), format!("http://127.0.0.1:{new}\n")).unwrap();
     let before = written(&home);
     let (ok, said) = home.agent_fleet(&["setup", "--program", "claude"]);
-    assert!(!ok && said.contains("would not follow"), "{said}");
+    assert!(!ok && said.contains("Start that hub again:"), "{said}");
     assert_eq!(written(&home), before);
 
     // With the second hub of that run up as well, the stop says to end it first.
@@ -554,7 +554,7 @@ fn another_port_is_refused_while_the_host_still_talks_to_the_old_one() {
             .map(drop)
     });
     home.port = old;
-    let second = format!("A hub of this fleet runs at http://127.0.0.1:{new}. End it first");
+    let second = format!("Another hub of this fleet runs at http://127.0.0.1:{new}. End it first");
     refused(&home, &[&second, &format!("setup --port {old}")]);
     tmux(&home, &["send-keys", "-t", "fleet:second", "C-c"]);
     soon("the new port free", || {
@@ -570,4 +570,25 @@ fn another_port_is_refused_while_the_host_still_talks_to_the_old_one() {
         out.status.success() && said.contains("the coordinator is up"),
         "{said}"
     );
+}
+
+/// #2780: a host that was just ended, its report still fresh, is not said to run.
+#[test]
+fn a_host_just_ended_is_not_said_to_run() {
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    home.kill_the_host();
+    home.port = std::iter::repeat_with(setup_home::free_port)
+        .find(|p| *p != home.port)
+        .unwrap();
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success() && said.contains("This run would start a second one beside it."),
+        "{said}"
+    );
+    assert!(!said.contains("runs on this computer"), "{said}");
 }

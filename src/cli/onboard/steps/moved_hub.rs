@@ -8,7 +8,7 @@
 use anyhow::Result;
 
 use super::super::{ASK_LIMIT, local, named};
-use super::{Halt, last_report};
+use super::Halt;
 use crate::cli::ctx::{Ctx, read_token};
 use crate::client::{Client, HubSays};
 use crate::fleet_config::{host_hub, host_runs};
@@ -101,46 +101,41 @@ fn end(ctx: &Ctx, role: &str) -> String {
         // systemd's command, and launchd's.
         Some(start) => {
             let stop = start.replacen(" start ", " stop ", 1);
-            format!(
-                "stop its service: `{}`",
-                stop.replacen(" load ", " unload ", 1)
-            )
+            format!("`{}`", stop.replacen(" load ", " unload ", 1))
         }
-        None => format!("press ctrl-c where it runs; setup's pane for it is `fleet {role}`"),
+        None => {
+            format!("press ctrl-c where it runs (if setup started it, in the pane `fleet {role}`)")
+        }
     }
 }
 
 fn words(ctx: &Ctx, stop: &Stop, target: &str) -> String {
+    const HOST: &str = "The host, the program that starts the agents, runs on this computer";
     let (what, todo) = match stop {
         Stop::Elsewhere { hub, up, second } => {
-            let what = format!(
-                "The host, which starts the agents, runs on this computer and talks to the hub at \
-                 {hub}. It would not follow to another one."
-            );
             let run = command(hub);
             let todo = match second {
                 Some(second) => format!(
-                    "A hub of this fleet runs at {second}. End it first ({}). Then run:\n  {run}",
+                    "Another hub of this fleet runs at {second}. End it first: {}. Then run:\n  {run}",
                     end(ctx, "hub")
                 ),
                 None if *up => format!("That hub runs. Go on with it:\n  {run}"),
-                None => format!("Start the hub where the host expects it:\n  {run}"),
+                None => format!("Start that hub again:\n  {run}"),
             };
-            (what, todo)
+            let keeps = "It keeps that hub until it is started again.";
+            (format!("{HOST} and uses the hub at {hub}. {keeps}"), todo)
         }
         Stop::Second { runs } => (
             format!(
-                "The fleet's hub already runs at {runs}. This run would start a second one, on the \
-                 same log."
+                "The fleet's hub already runs at {runs}. This run would start a second one beside \
+                 it."
             ),
             format!("Go on with the one that runs:\n  {}", command(runs)),
         ),
         Stop::Unknown => (
-            "A host of this fleet, which starts the agents, runs on this computer, and setup \
-             cannot tell which hub it talks to."
-                .to_string(),
+            format!("{HOST}, and setup cannot tell which hub it uses."),
             format!(
-                "End it ({}). Then run:\n  {}",
+                "End it: {}. Then run:\n  {}",
                 end(ctx, "host"),
                 command(target)
             ),
@@ -170,8 +165,9 @@ pub(super) async fn refuse(ctx: &Ctx, port_given: bool) -> Result<()> {
     let file = file.map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
     let host = match (says, &file) {
         (Some(hub), _) => Host::Says(hub),
-        // Without its lock a host may still run: its last report says.
-        _ if !host_runs(dir)? && last_report(ctx).await.is_none() => Host::None,
+        // A free lock is taken for no host. One from before the lock, or between two starts, is
+        // not seen; its hub, if it runs, is still caught.
+        _ if !host_runs(dir)? => Host::None,
         (None, Some(file)) => Host::Filed(file.clone()),
         (None, None) => Host::Unknown,
     };
