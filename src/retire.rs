@@ -3769,10 +3769,15 @@ fn superseded_up_in<'a>(
 
 /// The pane close of one still-up `agent`: the error a caller reports as its refusal,
 /// phrased for its own context.
-async fn close_pane(agent: &str, pane: Option<&str>, sock: Option<&Mux>) -> Result<()> {
+async fn close_pane(
+    state: &crate::state::State,
+    agent: &str,
+    pane: Option<&str>,
+    sock: Option<&Mux>,
+) -> Result<()> {
     let step = pane_step(true, pane, sock).map_err(|e| anyhow::anyhow!("{agent}: {e}"))?;
     if let Some((p, s)) = step {
-        close_leftover(agent, p, s, true)
+        close_leftover(state, agent, p, s, true)
             .await
             .map_err(|e| anyhow::anyhow!("{agent}: pane {p} did not close: {e:#}"))?;
     }
@@ -3783,6 +3788,7 @@ async fn close_pane(agent: &str, pane: Option<&str>, sock: Option<&Mux>) -> Resu
 /// keeps the tree. `Ok` only when the pane is closed or already gone; every other answer
 /// (`close_leftover` says "left open" for a pane another agent holds) is the error.
 pub(crate) async fn close_pane_only(
+    state: &crate::state::State,
     agent: &str,
     pane: Option<&str>,
     sock: Option<&Mux>,
@@ -3791,7 +3797,7 @@ pub(crate) async fn close_pane_only(
     else {
         return Ok(());
     };
-    let said = close_leftover(agent, p, s, false)
+    let said = close_leftover(state, agent, p, s, false)
         .await
         .map_err(|e| anyhow::anyhow!("{agent}: pane {p} did not close: {e:#}"))?;
     if said == "pane closed" || said.starts_with("no pane to close") {
@@ -3812,8 +3818,8 @@ fn pane_of(state: &crate::state::State, agent: &str, recorded: Option<&str>) -> 
 /// Closes the pane of an agent that is up, only when the multiplexer names that very agent in
 /// it. A pane id is given out again after the multiplexer restarted: it may be another agent's
 /// or a person's by now (#2851). A pane that is gone is no proof either.
-async fn close_up(agent: &str, pane: &str, sock: &Mux) -> Result<()> {
-    match close_leftover(agent, pane, sock, false).await? {
+async fn close_up(state: &crate::state::State, agent: &str, pane: &str, sock: &Mux) -> Result<()> {
+    match close_leftover(state, agent, pane, sock, false).await? {
         said if said == "pane closed" => Ok(()),
         said => bail!("{said}"),
     }
@@ -3826,16 +3832,16 @@ async fn close_up(agent: &str, pane: &str, sock: &Mux) -> Result<()> {
 /// gone answers `*_not_found`, which is the goal met. `own_workspace`: the workspace was the
 /// fleet's for this agent, so it closes after the pane. The text for the retire's answer.
 async fn close_leftover(
+    state: &crate::state::State,
     agent: &str,
     pane: &str,
     sock: &Mux,
     own_workspace: bool,
 ) -> Result<String> {
-    let name = crate::agent_id::short(agent);
     let workspace;
     match crate::mux::herdr_call(sock, "agent.get", serde_json::json!({ "target": pane })).await {
         Ok(info) => match info["agent"]["name"].as_str() {
-            Some(n) if n == name => {
+            Some(n) if state.retire_takes(agent, pane, n) => {
                 workspace = info["agent"]["workspace_id"].as_str().map(str::to_string);
             }
             Some(other) => return Ok(format!("pane {pane} holds {other} now, left open")),
@@ -4145,7 +4151,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 return Ok(d);
             }
             if let Some((p, s)) = step {
-                close_up(&sp.request.agent, p, s)
+                close_up(h.state, &sp.request.agent, p, s)
                     .await
                     .with_context(|| format!("{agent}: pane {p} did not close"))?;
                 closed = "pane closed".into();
@@ -4157,10 +4163,15 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             {
                 // #699: a downed agent's recorded pane may still be open at a shell — the
                 // same leftover a handoff could not close.
-                closed =
-                    close_leftover(&sp.request.agent, p, s, !sp.request.in_place && !sp.adopted)
-                        .await
-                        .with_context(|| format!("{agent}: pane {p} did not close"))?;
+                closed = close_leftover(
+                    h.state,
+                    &sp.request.agent,
+                    p,
+                    s,
+                    !sp.request.in_place && !sp.adopted,
+                )
+                .await
+                .with_context(|| format!("{agent}: pane {p} did not close"))?;
             }
             stopped = stop_detached(h.state, h.host, &sp.request.agent).await;
         }
@@ -4493,12 +4504,14 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             }
             close_bare(&bare, h.sock.as_ref(), &wt, None).await?;
             for (id, pane) in &superseded {
-                close_pane(id, *pane, h.sock.as_ref()).await.map_err(|e| {
-                    anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed")
-                })?;
+                close_pane(h.state, id, *pane, h.sock.as_ref())
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed")
+                    })?;
             }
             if let Some((p, s)) = step
-                && let Err(e) = close_up(&sp.request.agent, p, s).await
+                && let Err(e) = close_up(h.state, &sp.request.agent, p, s).await
             {
                 bail!(
                     "refusing to retire {wt}: {agent} is up and its pane {p} did not close ({e:#}); nothing removed"
@@ -4584,12 +4597,12 @@ async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
         return Ok(d);
     }
     for (id, pane) in &superseded {
-        close_pane(id, *pane, h.sock.as_ref())
+        close_pane(h.state, id, *pane, h.sock.as_ref())
             .await
             .map_err(|e| anyhow::anyhow!("{e:#}; nothing closed"))?;
     }
     if let Some((p, s)) = step {
-        close_up(agent, p, s)
+        close_up(h.state, agent, p, s)
             .await
             .with_context(|| format!("{agent}: pane {p} did not close"))?;
     }
@@ -4959,7 +4972,12 @@ async fn run_unrecorded_rechecked(
 }
 
 /// Closes the pane of an `Unrecorded` agent, or says why nothing is removed.
-async fn close_unrecorded(u: &Unrecorded, sock: Option<&Mux>, wt: &str) -> Result<()> {
+async fn close_unrecorded(
+    state: &crate::state::State,
+    u: &Unrecorded,
+    sock: Option<&Mux>,
+    wt: &str,
+) -> Result<()> {
     let (p, s) = match (u.pane.as_deref(), sock) {
         (Some(p), Some(s)) => (p, s),
         (None, _) => bail!(
@@ -4971,7 +4989,7 @@ async fn close_unrecorded(u: &Unrecorded, sock: Option<&Mux>, wt: &str) -> Resul
             u.agent
         ),
     };
-    close_up(&u.agent, p, s).await.with_context(|| {
+    close_up(state, &u.agent, p, s).await.with_context(|| {
         format!(
             "refusing to retire {wt}: {} is up and its pane {p} did not close; nothing removed",
             u.agent
@@ -5167,7 +5185,7 @@ async fn close_then_leave(l: &Leave<'_>) -> Result<Done> {
     }
     let mut closed = "no pane to close".to_string();
     if let Some((p, s)) = step {
-        close_up(l.agent, p, s)
+        close_up(l.state, l.agent, p, s)
             .await
             .with_context(|| format!("{short}: pane {p} did not close"))?;
         closed = "pane closed".into();
@@ -5175,7 +5193,7 @@ async fn close_then_leave(l: &Leave<'_>) -> Result<Done> {
         && !l.state.agents.returning(l.agent)
         && let (Some(p), Some(s)) = (l.pane, l.sock)
     {
-        closed = close_leftover(l.agent, p, s, false)
+        closed = close_leftover(l.state, l.agent, p, s, false)
             .await
             .with_context(|| format!("{short}: pane {p} did not close"))?;
     }
@@ -5325,7 +5343,7 @@ async fn try_path(
             if let Some(d) = refused_by(recheck).await {
                 return Ok(d);
             }
-            close_unrecorded(u, sock, h.wt).await?;
+            close_unrecorded(h.state, u, sock, h.wt).await?;
             notes = stop_detached(h.state, h.host, &u.agent).await;
         }
         // No repository to ask where its `stash` writes: the default place is looked in.
@@ -5648,7 +5666,7 @@ async fn try_path(
         }
         for (id, pane) in &superseded {
             let sock = up.and_then(|(_, s)| s);
-            close_pane(id, *pane, sock)
+            close_pane(h.state, id, *pane, sock)
                 .await
                 .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed"))?;
         }
@@ -5686,7 +5704,7 @@ async fn try_path(
                     if let Some(d) = refused_by(recheck).await {
                         return Ok(d);
                     }
-                    close_unrecorded(u, sock, &wt).await?;
+                    close_unrecorded(h.state, u, sock, &wt).await?;
                     let clean = Clean {
                         stopped: stop_detached(h.state, h.host, &u.agent).await.join("; "),
                         ..Clean::default()
@@ -5716,7 +5734,7 @@ async fn try_path(
                         return Ok(done(RetireOutcome::Refused, why));
                     }
                     close_bare(&bare, sock, &wt, None).await?;
-                    close_unrecorded(u, sock, &wt).await?;
+                    close_unrecorded(h.state, u, sock, &wt).await?;
                     // The retiring agent's detached jobs go before the tree (#449).
                     let notes = stop_detached(h.state, h.host, &u.agent).await;
                     // No record is left for the host's close-retire to try again.
@@ -6616,6 +6634,74 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
     }
 
+    /// #2864: the one name rule of a retire's pane close, a row per kind of name and of what
+    /// the fold says. A `-prev` pane is closed only for the succession cut off after its rename.
+    #[tokio::test]
+    async fn a_retire_takes_a_prev_pane_only_where_its_own_agent_is_up_in_it() {
+        const OWN: &[(&str, &str)] = &[("p1", "t-1")];
+        const PREV: &[(&str, &str)] = &[("p1", "t-1-prev")];
+        const PREV_2: &[(&str, &str)] = &[("p1", "t-1-prev-2")];
+        const NEXT: &[(&str, &str)] = &[("p1", "t-1-next")];
+        const OTHER: &[(&str, &str)] = &[("p1", "x-9")];
+        let id = "agent:h/s/t-1";
+        let prev = "agent:h/s/t-1-prev";
+        // The pane the agent asked about is up in, and the pane its predecessor is up in under
+        // a folded succession.
+        for (case, holders, up, earlier, closes) in [
+            ("its own name", OWN, None, None, true),
+            ("another agent", OTHER, Some("p1"), None, false),
+            ("a successor's name", NEXT, Some("p1"), None, false),
+            ("cut off", PREV, Some("p1"), None, true),
+            ("cut off, a later -prev", PREV_2, Some("p1"), None, true),
+            (
+                "folded, predecessor up",
+                PREV,
+                Some("p2"),
+                Some("p1"),
+                false,
+            ),
+            (
+                "folded, both in the pane",
+                PREV,
+                Some("p1"),
+                Some("p1"),
+                false,
+            ),
+            (
+                "predecessor down, up elsewhere",
+                PREV,
+                Some("p2"),
+                None,
+                false,
+            ),
+            ("down, its spawn's pane", PREV, None, None, false),
+        ] {
+            let f = fx();
+            let mut s = crate::state::State::default();
+            for (agent, pane) in [(id, up), (prev, earlier)] {
+                if let Some(pane) = pane {
+                    add_up(&mut s, agent, f.wt());
+                    let mut a = s.agents.get(agent).unwrap().clone();
+                    a.pane = Some(pane.into());
+                    s.agents.insert(agent.into(), a);
+                }
+            }
+            if earlier.is_some() {
+                s.successors.insert(prev.into(), id.into());
+            }
+            let (sock, calls) = herdr_holders(f.co.parent().unwrap(), holders);
+            let got = close_pane_only(&s, id, Some("p1"), Some(&sock)).await;
+            assert_eq!(got.is_ok(), closes, "{case}: {got:?}");
+            let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close p1");
+            assert_eq!(closed, closes, "{case}");
+        }
+        // The other way round: a predecessor's retire never takes its successor's pane.
+        let dir = tempfile::tempdir().unwrap();
+        let (sock, _) = herdr_holders(dir.path(), OWN);
+        let got = close_pane_only(&Default::default(), prev, Some("p1"), Some(&sock)).await;
+        assert!(got.is_err(), "{got:?}");
+    }
+
     /// #566: a release closes the pane and leaves the workspace; a pane another agent holds is
     /// left open and is a refusal, never a release.
     #[tokio::test]
@@ -6626,7 +6712,7 @@ mod tests {
             f.co.parent().unwrap(),
             r#"{"id":"fleet","result":{"agent":{"name":"t-1","pane_id":"p1","workspace_id":"w9"}}}"#,
         );
-        close_pane_only(agent, Some("p1"), Some(&sock))
+        close_pane_only(&Default::default(), agent, Some("p1"), Some(&sock))
             .await
             .unwrap();
         assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
@@ -6635,7 +6721,7 @@ mod tests {
             dir2.path(),
             r#"{"id":"fleet","result":{"agent":{"name":"x-9","pane_id":"p1","workspace_id":"w9"}}}"#,
         );
-        let e = close_pane_only(agent, Some("p1"), Some(&other))
+        let e = close_pane_only(&Default::default(), agent, Some("p1"), Some(&other))
             .await
             .unwrap_err()
             .to_string();
@@ -13933,7 +14019,14 @@ pub(crate) mod dev_service_tests {
             .await
             .unwrap();
 
-        let closed = close_leftover("agent:h/s/mine", "t3chat-mine", &port, false).await;
+        let closed = close_leftover(
+            &Default::default(),
+            "agent:h/s/mine",
+            "t3chat-mine",
+            &port,
+            false,
+        )
+        .await;
         assert!(closed.is_err(), "{closed:?}");
         assert!(
             seen.lock()
