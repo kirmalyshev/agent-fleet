@@ -1322,6 +1322,7 @@ impl Host {
             unproven: &extra.kept,
             merged: &merged,
             reviewer,
+            own: false,
             transcripts: &transcripts,
             devin: &devin,
             protect: Some(crate::retire::protect_for(cx.state, &self.cfg.host, None)),

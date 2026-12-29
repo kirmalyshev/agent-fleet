@@ -261,18 +261,32 @@ fn heads_reviewed_elsewhere(sp: &crate::state::Spawn, tree: &Path, sha: &str) ->
     advertises(tree, &remote, &[&crate::forge::pr_ref(&slug, pr)], sha)
 }
 
-/// #2830: what a reviewer's detached tree proves to hold nothing of its own. `Err` names the
-/// part that is missing; no answer from git or from the remote is a missing part. `elsewhere`
-/// asks another repository ([`heads_reviewed_elsewhere`]), after the tree's own remote.
-fn reviewer_tree(
+/// Whose detached tree [`detached_tree`] proves, which says what its HEAD reflog may hold.
+#[derive(Clone, Copy)]
+enum Holder<'a> {
+    /// It changes nothing: every commit of the reflog is on a remote or under HEAD (#2830).
+    Reviewer,
+    /// It worked on branches of its own, which may be squash-merged and deleted since: the
+    /// reflog is read as `repos_pushed` reads it ([`own_only`]), with the merged PRs' heads
+    /// and what a noted bundle holds (#2838).
+    Implementer(MergedHeads<'a>),
+}
+
+/// #2830, #2838: what a detached tree of an agent's own proves to hold nothing of its own. `Err`
+/// names the part that is missing; no answer from git or from the remote is a missing part.
+/// `elsewhere` asks another repository ([`heads_reviewed_elsewhere`]), after the tree's own
+/// remote.
+fn detached_tree(
     tree: &Path,
     elsewhere: &dyn Fn(&str) -> Option<bool>,
     merged: &MergedHead<'_>,
+    holder: Holder<'_>,
 ) -> Result<(), String> {
     if git(tree, &["rev-parse", "--abbrev-ref", "HEAD"]).is_none_or(|s| s.trim() != "HEAD") {
         return Err("its HEAD is not proved detached".into());
     }
-    match changes(tree, "origin/main", "", true) {
+    let reviewer = matches!(holder, Holder::Reviewer);
+    match changes(tree, "origin/main", "", reviewer) {
         Ok(found) => {
             if let Some(c) = found.first() {
                 return Err(format!("it has uncommitted or untracked work: {}", c.path));
@@ -303,6 +317,9 @@ fn reviewer_tree(
             });
         }
     }
+    if let Holder::Implementer(heads) = holder {
+        return implementers_reflog(tree, heads);
+    }
     let unread = "its HEAD reflog cannot be read";
     let (_, log) = head_log(tree).ok_or(unread)?;
     log.map_err(|_| unread)?;
@@ -328,6 +345,35 @@ fn reviewer_tree(
             crate::pr_lifecycle::short_sha(one)
         )),
     }
+}
+
+/// The reflog part of [`detached_tree`] for an implementer. A commit no bundle holds is named.
+fn implementers_reflog(tree: &Path, heads: MergedHeads<'_>) -> Result<(), String> {
+    let Some(own) = own_only(tree, heads).map_err(|why| why.to_string())? else {
+        return Ok(());
+    };
+    let one = git_fed(
+        tree,
+        &[
+            "rev-list",
+            "--missing=allow-any",
+            "--stdin",
+            "--format=%h %s",
+            "-1",
+        ],
+        &own.input,
+    )
+    .ok_or("git could not name what only its HEAD reflog holds")?;
+    let one = one.lines().find(|l| !l.starts_with("commit "));
+    let silent = match own.asked {
+        Ok(()) => String::new(),
+        Err(e) => format!("; GitHub did not say whether a merged PR has it: {e}"),
+    };
+    Err(format!(
+        "only its HEAD reflog or refs/worktree holds commit {}{silent}; a `retire` of the agent \
+         by name writes it to a bundle first",
+        one.unwrap_or("?")
+    ))
 }
 
 /// `wt`'s initialized submodules, None when it has none, else whether each is `pushed_clean`:
@@ -927,32 +973,40 @@ pub(crate) fn open_pr_keeps(
     let unnamed = || Some("the branch of its worktree cannot be named".to_string());
     let current = current.filter(|b| !b.is_empty());
     // #2768: a tree detached on merged work is judged by the branches its reflog names.
-    let own_reviewer =
-        !sp.request.in_place && !crate::state::borrowed(state, sp) && state.reviewer_record(sp);
-    if current.is_none() && !own_reviewer && !tree.as_deref().is_some_and(detached_in_default) {
+    let own_tree = !sp.request.in_place && !crate::state::borrowed(state, sp);
+    let own_reviewer = own_tree && state.reviewer_record(sp);
+    if current.is_none() && !own_tree && !tree.as_deref().is_some_and(detached_in_default) {
         return unnamed();
     }
     let detached = current.is_none();
-    // #2830: a reviewer's own detached tree that proves it holds nothing names no branch, and
-    // the pull request it reviewed does not keep it.
-    let mut reviewed = false;
+    // #2830, #2838: a detached tree of the agent's own that proves it holds nothing needs no
+    // commit in the default branch, as after a squash merge. A reviewer's then names no branch,
+    // and the pull request it reviewed does not keep it.
+    let mut proved = false;
     if detached
-        && own_reviewer
+        && own_tree
         && let Some(t) = &tree
+        && (own_reviewer || !detached_in_default(t))
     {
         let repo = &sp.request.repo;
         let merged = |t: &Path, sha: &str| merged_head(t, repo, sha);
         let elsewhere = |sha: &str| heads_reviewed_elsewhere(sp, t, sha);
-        match reviewer_tree(t, &elsewhere, &merged) {
-            Ok(()) => reviewed = true,
+        let heads = |t: &Path| merged_heads(t, ONE_RETIRE);
+        let (holder, whose) = match own_reviewer {
+            true => (Holder::Reviewer, "a reviewer's"),
+            false => (Holder::Implementer(&heads), "its own detached"),
+        };
+        match detached_tree(t, &elsewhere, &merged, holder) {
+            Ok(()) => proved = true,
             Err(why) if !detached_in_default(t) => {
                 return Some(format!(
-                    "the branch of its worktree cannot be named, and as a reviewer's tree {why}"
+                    "the branch of its worktree cannot be named, and as {whose} tree {why}"
                 ));
             }
             Err(_) => {}
         }
     }
+    let reviewed = proved && own_reviewer;
     branches.extend(current);
     // A shared checkout's reflog (in place, or a reviewer in its author's tree) is not this
     // agent's history.
@@ -966,8 +1020,9 @@ pub(crate) fn open_pr_keeps(
         }
     }
     if detached && !reviewed {
-        let in_default = tree.as_deref().is_some_and(detached_in_default);
-        if !in_default || !branches.iter().any(|b| is_own_branch(b)) {
+        // With no branch of its own to judge, no open pull request can be ruled out.
+        let judged = proved || tree.as_deref().is_some_and(detached_in_default);
+        if !judged || !branches.iter().any(|b| is_own_branch(b)) {
             return unnamed();
         }
     }
@@ -1710,6 +1765,9 @@ pub struct Plan<'a> {
     /// The tree is a reviewer's (`State::reviewer_record`): it changes nothing, so a submodule whose HEAD
     /// its remote advertises (a PR head under `refs/pull/`) holds no work.
     pub reviewer: bool,
+    /// The tree is the retiring agent's own, neither run in place nor borrowed: detached on a
+    /// head that is pushed or merged, it may go (`detached_tree`).
+    pub own: bool,
     /// `[retire] transcripts = "delete"` leftovers of a claude agent (`transcripts::for_agent`):
     /// the exact `<root>/<enc>` folders — the projects dir's transcript folder and the
     /// per-uid scratch dir — each removed after the tree is gone, and only while no path the
@@ -1876,6 +1934,7 @@ pub async fn sweep(
         unproven: &found.kept,
         merged,
         reviewer: false,
+        own: false,
         transcripts: &[],
         devin: &[],
         protect: None,
@@ -2036,8 +2095,9 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
                 ],
             )
             .is_some_and(|n| n.trim() != "0")
-            // #2830: but not a reviewer's proved one, whose commits are its pull request's.
-            && !(plan.reviewer && reviewer_tree(tree, &|_| Some(false), plan.merged).is_ok())
+            // #2830, #2838: but not a proved one of the agent's own, whose commits are its
+            // pull request's.
+            && !proved_detached(plan, tree)
         {
             return Err(Keep::work(format!(
                 "{} has commits {} (a detached HEAD or a rebase in progress), which `git worktree remove` would lose; branch them, or add a `retire` hook",
@@ -2050,6 +2110,17 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
     } else {
         Ok(vec![])
     }
+}
+
+/// [`detached_tree`] for `read`, of a reviewer's tree or the retiring agent's own.
+fn proved_detached(plan: &Plan<'_>, tree: &Path) -> bool {
+    let heads = |t: &Path| merged_heads(t, ONE_RETIRE);
+    let holder = match (plan.reviewer, plan.own) {
+        (true, _) => Holder::Reviewer,
+        (false, true) => Holder::Implementer(&heads),
+        (false, false) => return false,
+    };
+    detached_tree(tree, &|_| Some(false), plan.merged, holder).is_ok()
 }
 
 /// The panes a retire closes, as `clear_to_close` reads them.
@@ -3652,6 +3723,7 @@ pub async fn hold(
         unproven: &[],
         merged: &none_merged,
         reviewer: false,
+        own: false,
         transcripts: &[],
         devin: &[],
         protect: None,
@@ -4425,6 +4497,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         unproven: &extra.kept,
         merged: &merged,
         reviewer: h.state.reviewer_record(sp),
+        own: !sp.request.in_place && !crate::state::borrowed(h.state, sp),
         transcripts: &transcripts,
         devin: &devin,
         protect: Some(protect_for(h.state, h.host, Some(&sp.request.agent))),
@@ -5650,6 +5723,7 @@ async fn try_path(
             unproven: &extra.kept,
             merged: &merged,
             reviewer,
+            own: false,
             transcripts: &transcripts,
             protect: Some(protect_for(h.state, h.host, retiring)),
             agent: retiring,
@@ -5685,6 +5759,7 @@ async fn try_path(
         unproven: &extra.kept,
         merged: &merged,
         reviewer,
+        own: false,
         transcripts: &transcripts,
         devin: &devin,
         protect: Some(protect_for(h.state, h.host, retiring)),
@@ -6218,6 +6293,7 @@ mod tests {
                 unproven: &[],
                 merged: &none_merged,
                 reviewer: false,
+                own: false,
                 transcripts: &[],
                 devin: &[],
                 protect: Some(Box::new(|_: &crate::scan::Procs, _: u32| false)),
@@ -8772,8 +8848,17 @@ profile = "p"
             for sp in s.spawns.values_mut() {
                 sp.by = "agent:h/s/me".into();
             }
-            let why = open_pr_keeps(&s, id, &heads(&[])).expect("no reviewer");
-            assert!(why.contains("cannot be named"), "{why}");
+            // #2838: an implementer's passes on its own remote's word; another repository's PR
+            // head is a proof a reviewer alone has.
+            let kept = open_pr_keeps(&s, id, &heads(&[]));
+            match of {
+                "o/r" => assert_eq!(kept, None),
+                _ => assert!(
+                    kept.as_ref()
+                        .is_some_and(|w| w.contains("its own detached tree")),
+                    "{kept:?}"
+                ),
+            }
         }
     }
 
@@ -8834,6 +8919,152 @@ profile = "p"
         }
     }
 
+    /// [`reviewer_in`]'s tree for an agent that is no reviewer: an implementer detached on a
+    /// head the remote lists only under a pull request's ref, as after a squash merge.
+    fn implementer_on(f: &Fx) -> (crate::state::State, crate::state::Spawn, String) {
+        let (mut s, mut sp, head) = reviewer_in(f, "o/r");
+        sp.by = "agent:h/s/me".into();
+        sp.request.why = "t".into();
+        s.spawns.insert("e1".into(), sp.clone());
+        (s, sp, head)
+    }
+
+    /// A commit only the HEAD reflog of the tree holds, which stays detached on `head`.
+    fn reflog_only(f: &Fx, head: &str) -> String {
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "wip"]);
+        let sha = git(&f.wt, &["rev-parse", "HEAD"]).unwrap();
+        sh(&f.wt, &["switch", "-q", "--detach", head]);
+        sha.trim().to_string()
+    }
+
+    /// #2838: an implementer detached on a squash-merged head goes; an open PR on a branch its
+    /// reflog names still keeps it.
+    #[test]
+    fn an_implementers_detached_tree_on_a_merged_head_is_judged_by_its_reflogs_branches() {
+        let f = fx();
+        let (s, _, _) = implementer_on(&f);
+        let id = "agent:h/s/t-1";
+        assert_eq!(open_pr_keeps(&s, id, &heads(&[])), None);
+        assert_eq!(open_pr_keeps(&s, id, &heads(&["elsewhere"])), None);
+        let why = open_pr_keeps(&s, id, &heads(&["feat"])).expect("open");
+        assert!(why.contains("o/r#7 is open on its branch feat"), "{why}");
+    }
+
+    #[test]
+    fn an_implementers_detached_tree_with_something_of_its_own_stays_and_says_what() {
+        type Spoil = fn(&Fx, &str) -> String;
+        let cases: [Spoil; 4] = [
+            |f, _| {
+                sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "own"]);
+                "on no remote".into()
+            },
+            |f, _| {
+                std::fs::write(f.wt.join("a.txt"), "changed\n").unwrap();
+                "uncommitted or untracked work: a.txt".into()
+            },
+            // In no bundle: named, with its subject.
+            |f, head| {
+                let sha = reflog_only(f, head);
+                format!("holds commit {} wip", &sha[..7])
+            },
+            // The remote does not answer.
+            |f, _| {
+                sh(&f.co, &["remote", "set-url", "origin", "/nowhere/at/all"]);
+                "did not answer".into()
+            },
+        ];
+        for spoil in cases {
+            let f = fx();
+            let (s, _, head) = implementer_on(&f);
+            let said = spoil(&f, &head);
+            let why = open_pr_keeps(&s, "agent:h/s/t-1", &heads(&[])).expect("kept");
+            assert!(why.contains("its own detached tree"), "{why}");
+            assert!(why.contains(&said), "{said}: {why}");
+        }
+    }
+
+    /// With no branch in its reflog there is none to judge, so no open PR can be ruled out.
+    #[test]
+    fn an_implementers_proved_tree_with_no_branch_in_its_reflog_stays() {
+        let f = fx();
+        let (s, _, head) = implementer_on(&f);
+        sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+        sh(&f.co, &["worktree", "add", "-q", "--detach", f.wt(), &head]);
+        let why = open_pr_keeps(&s, "agent:h/s/t-1", &heads(&[])).expect("kept");
+        assert_eq!(why, "the branch of its worktree cannot be named");
+    }
+
+    /// A commit in a noted, whole bundle is held (#1891); a bundle that is gone or of another
+    /// size holds nothing.
+    #[test]
+    fn a_bundled_commit_is_held_only_while_its_bundle_is_whole() {
+        let id = "agent:h/s/t-1";
+        for spoil in ["none", "cut", "gone"] {
+            let f = fx();
+            let (s, _, head) = implementer_on(&f);
+            reflog_only(&f, &head);
+            let data = f.co.parent().unwrap().join("data");
+            let bundle = kept::keep(&f.wt, &data, "t-1").unwrap().expect("bundled");
+            match spoil {
+                "cut" => std::fs::write(&bundle, "cut").unwrap(),
+                "gone" => std::fs::remove_file(&bundle).unwrap(),
+                _ => {}
+            }
+            let why = open_pr_keeps(&s, id, &heads(&[]));
+            assert_eq!(why.is_none(), spoil == "none", "{spoil}: {why:?}");
+        }
+    }
+
+    /// The reflog of an implementer is read with the merged PRs' heads: a branch squash-merged
+    /// and deleted since holds nothing. GitHub silent, it does.
+    #[test]
+    fn an_implementers_reflog_counts_merged_heads_and_no_answer_keeps() {
+        let f = fx();
+        let (_, _, head) = implementer_on(&f);
+        let merged_one = reflog_only(&f, &head);
+        let prove = |heads: MergedHeads<'_>| {
+            let merged = |_: &Path, _: &str| false;
+            let holder = Holder::Implementer(heads);
+            detached_tree(&f.wt, &|_| Some(false), &merged, holder)
+        };
+        assert_eq!(prove(&|_| Ok(vec![merged_one.clone()])), Ok(()));
+        let why = prove(&|_| Err("gh is silent".into())).unwrap_err();
+        assert!(why.contains("GitHub did not say"), "{why}");
+        assert!(why.contains("gh is silent"), "{why}");
+    }
+
+    /// #2838: the retire by name too, also with the early commit only its reflog holds, which
+    /// is in a bundle before the tree goes.
+    #[tokio::test]
+    async fn an_implementers_detached_tree_is_retired_by_name() {
+        for early_commit in [false, true] {
+            let f = fx();
+            let (mut s, sp, head) = implementer_on(&f);
+            if early_commit {
+                reflog_only(&f, &head);
+            }
+            unstoppable(&mut s, "agent:h/s/t-1");
+            crate::spawn::tests::fleet_toml(&f.co);
+            let (sock, _) = herdr(f.co.parent().unwrap());
+            let machine = f.co.parent().unwrap().join("machine");
+            std::fs::create_dir(&machine).unwrap();
+            let repos = format!("[repos]\n\"o/r\" = \"{}\"\n", f.co.display());
+            std::fs::write(machine.join("fleet.toml"), repos).unwrap();
+            let recheck = || None;
+            let mut here = here_with(&f, &s, &sp, sock, &recheck);
+            here.machine = Some(machine);
+            let d = run_here(&here).await;
+            assert_eq!(
+                d.outcome,
+                RetireOutcome::Retired,
+                "{early_commit}: {}",
+                d.text
+            );
+            assert!(!f.wt.exists(), "{early_commit}: {}", d.text);
+            assert_eq!(bundles(&f).len(), usize::from(early_commit), "{}", d.text);
+        }
+    }
+
     /// #2830: another repository's PR head is proved by that repository alone, as the record
     /// names it, and it is not asked while the tree's own remote lists the commit.
     #[test]
@@ -8864,7 +9095,10 @@ profile = "p"
             &["push", "-q", "origin", &format!("{head}:refs/pull/1/head")],
         );
         let asked = |_: &str| panic!("the other repository was asked");
-        assert_eq!(reviewer_tree(&f.wt, &asked, &none_merged), Ok(()));
+        assert_eq!(
+            detached_tree(&f.wt, &asked, &none_merged, Holder::Reviewer),
+            Ok(())
+        );
         let id = "agent:h/s/t-1";
         let gone = |f: &Fx| {
             let other = f.co.parent().unwrap().join("other.git");
