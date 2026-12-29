@@ -184,5 +184,7 @@ export function fleetAlarm(findings: Finding[], tab: string): {found: string; th
   if (!you.length) return null;
   if (you.length > 1) return {found: `${you.length} findings need you.`, then: ''};
   if (you[0]!.kind === 'bug') return {found: 'agent-fleet found a bug in itself.', then: 'Only you can report it.'};
-  return {found: `One finding needs you: ${you[0]!.kind}.`, then: ''};
+  const {who, next} = findingPlain(you[0]!.kind);
+  const first = next.split(/(?<=\.) |; /)[0]!.replaceAll('`', '').replace(/\.?$/, '.');
+  return {found: 'One finding needs you:', then: who ? first : `${you[0]!.kind}.`};
 }

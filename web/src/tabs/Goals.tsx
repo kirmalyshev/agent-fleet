@@ -71,13 +71,15 @@ function note({behind, notLooked}: GoalRow): string | null {
 const waitsSays = ({waits, notAGoal}: GoalRow) => (notAGoal || !waits?.n ? '' : waits.ask === 'close' ? 'Close it?' : waits.ask === 'change' ? 'Change it?' : String(waits.n));
 
 /** `onGive` opens the goal page's window, where nobody answers for the goal (#2881). */
-function LeadCell({lead, noteLine, paneOf, now, isQuiet, onGive}: {lead?: Lead; noteLine: string | null; paneOf: Paneof; now: number; isQuiet: boolean; onGive?: () => void}) {
+function LeadCell({lead, noteLine, paneOf, now, isQuiet, askedAt, onGive}: {lead?: Lead; noteLine: string | null; paneOf: Paneof; now: number; isQuiet: boolean; askedAt?: string; onGive?: () => void}) {
+  const asked = askedAt && <Dim>{`Coordinator asked for a lead ${ago(askedAt, now)}`}</Dim>;
   const give = onGive && (!lead || lead.gone) && <Button size="sm" variant="secondary" label={lead ? 'Give to another' : 'Give to a lead'} onClick={onGive} />;
-  if (!lead) return <VStack gap={1} hAlign="start"><Nobody isQuiet={isQuiet} />{give}</VStack>;
+  if (!lead) return <VStack gap={1} hAlign="start"><Nobody isQuiet={isQuiet} />{asked}{give}</VStack>;
   return (
     <VStack gap={1} hAlign="start">
       <AgentName agent={lead.agent} to={lead.gone ? null : paneOf(lead.agent)} isGone={!!lead.gone} />
       {lead.gone ? <Tagged label={gone(lead, now)} /> : noteLine && <Yellow>{noteLine}</Yellow>}
+      {asked}
       {give}
     </VStack>
   );
@@ -94,8 +96,9 @@ function useNarrowerThan(width: number) {
   }, [width]);
   return [ref, isNarrower] as const;
 }
-/** The columns of a goals table together: narrower than this, "Last moved" is out of sight. */
-const TABLE_WIDTH = 920;
+/** The columns of each goals table together: narrower, "Last moved" is out of sight. */
+const BY_PROJECT_WIDTH = 920;
+const BY_LEAD_WIDTH = 930;
 
 const stillSays = (days: number) => `Has not moved for ${days} days`;
 
@@ -164,6 +167,7 @@ function PhoneGoal({row, lead, now, skew, isLeadNamed = true}: {row: GoalRow; le
           {isLeadNamed && lead && <Text type="code" color={lead.gone ? 'secondary' : 'primary'} wordBreak="break-word">{short(lead.agent)}</Text>}
           {isLeadNamed && !lead && <Nobody isQuiet={isProposed(row)} />}
           {lead?.gone ? <Tagged label={gone(lead, now)} /> : line && <Yellow>{line}</Yellow>}
+          {row.askedAt && <Dim>{`Coordinator asked for a lead ${ago(row.askedAt, now)}`}</Dim>}
           <Dim>
             {!!waitsSays(row) && (
               <span style={{color: 'var(--color-text-orange)', fontWeight: 600}}>{row.waits!.ask && !isProposed(row) ? waitsSays(row) : `${row.waits!.n} wait${row.waits!.n === 1 ? 's' : ''} for you`}</span>
@@ -187,7 +191,7 @@ function Grow<T>({items, row, isWhole}: {items: T[]; row: (item: T) => ReactNode
 
 function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token: string}) {
   const {isMobile} = useAppShellMobile();
-  const [box, isCut] = useNarrowerThan(TABLE_WIDTH);
+  const [box, isCut] = useNarrowerThan(BY_PROJECT_WIDTH);
   const [giving, setGiving] = useState<GoalRow>();
   const leadOf = new Map(goals.byLead.flatMap(g => g.goals.map(id => [id, g.lead] as const)));
   const shown = goals.rows.filter(r => matches(filter, r.text, r.project, r.lead && short(r.lead.agent)));
@@ -227,7 +231,7 @@ function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token
                 foot={foot}
                 columns={[
                   {key: 'goal', header: 'Goal', width: 340, cell: r => <GoalLink row={r} skew={skew} isCut={isCut} />},
-                  {key: 'lead', header: 'Lead', width: 244, isFixed: true, cell: r => <LeadCell lead={r.lead} noteLine={note(r)} paneOf={paneOf} now={now} isQuiet={isProposed(r)} onGive={r.version !== undefined && !isProposed(r) && !r.notAGoal ? () => setGiving(r) : undefined} />},
+                  {key: 'lead', header: 'Lead', width: 244, isFixed: true, cell: r => <LeadCell lead={r.lead} noteLine={note(r)} paneOf={paneOf} now={now} isQuiet={isProposed(r)} askedAt={r.askedAt} onGive={r.version !== undefined && !isProposed(r) && !r.notAGoal ? () => setGiving(r) : undefined} />},
                   ...numbers<GoalRow & {key: string}>(r => r, now),
                 ]}
               />
@@ -246,7 +250,7 @@ type LeadRow = {key: string; lead?: Lead; isFirst: boolean; row?: GoalRow; noGoa
 /** The same goals by who answers for them, in the hub's order. */
 function ByLead({goals, filter, paneOf, now, skew, board}: ListProps & {board: Board}) {
   const {isMobile} = useAppShellMobile();
-  const [box, isCut] = useNarrowerThan(TABLE_WIDTH);
+  const [box, isCut] = useNarrowerThan(BY_LEAD_WIDTH);
   const byId = new Map(goals.rows.map(r => [r.id, r]));
   const groups = goals.byLead
     .map((group, at) => {

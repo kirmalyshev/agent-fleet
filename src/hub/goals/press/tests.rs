@@ -363,12 +363,18 @@ fn a_goal_is_given_moved_and_reopened_by_a_press() {
     proposed_goal(&mut h);
     press(&mut h, "p0", now(), accept(1)).unwrap();
     let choose = json!({"do": "give", "goal": "goal:a"});
+    // What the goals' list says of the row (#2881).
+    let row = |h: &Hub| serde_json::to_value(h.goals_board(now())).unwrap()["rows"][0].clone();
+    assert!(row(&h)["askedAt"].is_null() && row(&h)["lead"].is_null());
     let answer = press(&mut h, "p1", now(), choose).unwrap();
     assert_eq!(answer["said"], "coordinator");
+    assert!(row(&h)["askedAt"].is_string(), "{}", row(&h));
     let give = |lead: &str| json!({"do": "give", "goal": "goal:a", "lead": lead});
     let refused = why(press(&mut h, "p2", now(), give("agent:h/s/worker")));
     assert!(refused.contains("is no lead"), "{refused}");
     press(&mut h, "p3", now(), give(LEAD)).unwrap();
+    assert_eq!(row(&h)["lead"]["agent"], LEAD);
+    assert!(row(&h)["askedAt"].is_null(), "somebody answers for it now");
     assert!(
         told(&h)
             .iter()

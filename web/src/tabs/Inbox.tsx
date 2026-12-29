@@ -31,7 +31,7 @@ import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask, SentTasks} from '../GiveTask.tsx';
 import {
-  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, SENT_BACK, settling, shortText, shortUrl, urlsIn, webUrl, whyYou,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, isSentBack, refLabel, SENT_BACK, settling, shortText, shortUrl, urlsIn, webUrl, whyYou,
   type Ask, type Item,
 } from '../inbox.ts';
 import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept, retakeAsk} from '../inboxStore.ts';
@@ -477,7 +477,8 @@ export function OnTheWay({item, mine, skew, answer, heading}: {
   const isWithdrawing = mine?.phase === 'withdrawing';
   const chose = mine?.isOthers ? 'Answered first elsewhere:' : answer.approve ? 'You approved' : 'You chose';
   const status =
-    mine?.phase === 'saving' ? `Saving “${plain(answer.answer)}”…`
+    isSentBack(answer) && !isWithdrawing && !mine?.isOthers && !mine?.error ? 'Sent back: the lead decides.'
+    : mine?.phase === 'saving' ? `Saving “${plain(answer.answer)}”…`
     : mine?.phase === 'sent' ? `Sent “${plain(answer.answer)}”`
     : isWithdrawing ? `Taking back “${plain(answer.answer)}”…`
     : <>{chose} “{plain(answer.answer)}”.{until && <TimeLeft until={until} skew={skew} />}{mine?.error && ` Undo did not reach the hub: ${mine.error}`}</>;
@@ -531,7 +532,7 @@ export function Answered({item, mine, heading, onChange}: {item: Item; mine?: An
       heading={heading}
       dot="success"
       // A question between agents: the one it waited on hears it too.
-      status={`${lateLine(mine) ?? `${ask.addressee ? 'You answered' : answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}${ask.addressee && short(ask.addressee) !== holder ? ` ${short(ask.addressee)} was told.` : ''}`}
+      status={`${lateLine(mine) ?? (isSentBack(answer) ? 'Sent back: the lead decides.' : `${ask.addressee ? 'You answered' : answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`)} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}${ask.addressee && short(ask.addressee) !== holder ? ` ${short(ask.addressee)} was told.` : ''}`}
       action={<Button label="Change" size="sm" variant="ghost" onClick={onChange} />}
     />
   );

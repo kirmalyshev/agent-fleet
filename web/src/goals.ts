@@ -72,6 +72,8 @@ export type GoalRow = {
   text: string;
   /** Of the words; absent from an older hub. */
   version?: number;
+  /** When the coordinator was asked for a lead, while it has none. */
+  askedAt?: string;
   mark: GoalMark;
   /** Absent: nobody yet. */
   lead?: Lead;

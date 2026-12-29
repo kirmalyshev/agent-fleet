@@ -79,7 +79,8 @@ test('the Inbox has no waiting bars, and an ask with its card is no second one',
 test('the alarm is one line on what only the person can handle, on every tab but Findings (#2881)', () => {
   const found = {found: 'agent-fleet found a bug in itself.', then: 'Only you can report it.'};
   assert.deepEqual(fleetAlarm([finding('rotate-refused'), finding('bug')], 'inbox'), found);
-  assert.deepEqual(fleetAlarm([finding('battery')], 'agents'), {found: 'One finding needs you: battery.', then: ''});
+  assert.deepEqual(fleetAlarm([finding('battery')], 'agents'), {found: 'One finding needs you:', then: 'A machine runs on its battery at 20% or less.'});
+  assert.deepEqual(fleetAlarm([finding('tick')], 'agents')!.then, 'No scheduler completes coordinator tick on the coordinator\'s host, so red or conflicting PRs wake nobody.');
   assert.deepEqual(fleetAlarm(board.findings, 'inbox'), {found: '4 findings need you.', then: ''});
   assert.equal(fleetAlarm([finding('duplicate')], 'inbox'), null);
   assert.equal(fleetAlarm(board.findings, 'findings'), null);

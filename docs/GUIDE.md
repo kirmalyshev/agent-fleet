@@ -2135,8 +2135,9 @@ for you stays yours, and not to raise the same card again. It is no yes to anyth
 stands only on a card an agent raised under `my lead cannot decide this` or `product choice`; a
 merge approval, money, access, any other or no rule, and a host's escalation have none. Such an
 answer is marked as a question that should not have come (`avoidable` in `agent-fleet ask log`);
-no other answer says anything about that, so "needed" is no longer counted: before #2881 a tick
-that was on until taken off marked every answer, "avoidable" also when nobody touched it. When the answer came
+no other answer says anything about that, so nothing adds to the "needed" count since #2881.
+Before it a tick that was on until taken off marked every answer, "avoidable" also when nobody
+touched it. When the answer came
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a merge, a
@@ -2195,7 +2196,7 @@ prompt says so and keeps your text.
 The Goals table says under "Tasks done" how many are blocked, and at the right when each goal last
 moved; where the window cuts that column off, a goal that does not move says so in words under its
 own. By project, a goal whose lead is gone or missing has **Give to another** or **Give to a lead**,
-the window of the goal's page.
+the window of the goal's page. The row then names the new lead, or says when the coordinator was asked for one.
 
 A goal's page shows its way (proposed, your yes, open, closed), the questions its leads answer
 among themselves (**Answer it yourself** steps in), and, for a repository connected on the hub's
@@ -2785,12 +2786,12 @@ the hub's too; version 0.1.10 and older refuse a file that
 has it ([PROTOCOL](PROTOCOL.md#quiet-tells-to-a-lead)).
 
 `agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,
-the rule, the advice, the answer, whether it was sent back and the time to answer, sums per rule and
+the rule, the advice, the answer, the operator's tick or send-back and the time to answer, sums per rule and
 asker, and the `ASK` and `QUESTION` tells between agents (their reply is paired by `ref`, a
-guess). `--guesses <file>` counts judgements of old questions beside the marks, never as marks;
-the command judges nothing itself (#1741). The sums have no "needed" count since #2881, which
-took the tick away: an answer now says only that it was sent back, or nothing. The "avoidable"
-marks from before it include every tick nobody touched.
+guess). `--guesses <file>` counts judgements of old questions beside the ticks, never as ticks;
+the command judges nothing itself (#1741). Since #2881, which took the tick away, an answer says
+only that it was sent back ("avoidable"), or nothing: the "needed" count is of earlier answers and
+grows no more, and the "avoidable" of earlier answers includes every tick nobody touched.
 
 ### Standing leads
 

@@ -102,6 +102,9 @@ struct Row {
     lead: Option<Lead>,
     #[serde(skip_serializing_if = "Option::is_none")]
     behind: Option<Behind>,
+    /// When the coordinator was asked for a lead, while the goal still has none that is up.
+    #[serde(rename = "askedAt", skip_serializing_if = "Option::is_none")]
+    asked_at: Option<DateTime<Utc>>,
     #[serde(rename = "notLooked", skip_serializing_if = "Option::is_none")]
     not_looked: Option<NotLooked>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -350,6 +353,10 @@ impl<'a> Index<'a> {
             text: g.words.text.clone(),
             version: g.words.version,
             mark,
+            asked_at: lead_of(self.state, g, now)
+                .is_none_or(|l| l.gone)
+                .then(|| asked_at(self.state, id, g))
+                .flatten(),
             lead: lead_of(self.state, g, now),
             behind,
             not_looked,
@@ -371,6 +378,17 @@ fn lead_of(state: &State, g: &Goal, now: DateTime<Utc>) -> Option<Lead> {
         gone: gone.is_some(),
         gone_since: gone.flatten(),
     })
+}
+
+/// When "Give to a lead" was last pressed with the coordinator to choose (#2881), as far as the
+/// tells the state still holds say.
+fn asked_at(state: &State, id: &str, g: &Goal) -> Option<DateTime<Utc>> {
+    let start = format!("the operator, on {id} \"{}\": ", g.words.text);
+    (state.mail.values())
+        .filter(|m| m.msg.to == crate::event::COORDINATOR)
+        .filter(|m| m.msg.text == format!("{start}{}", press::ASK_FOR_A_LEAD))
+        .map(|m| m.msg.since)
+        .max()
 }
 
 fn name(id: &str, g: &Goal) -> GoalName {

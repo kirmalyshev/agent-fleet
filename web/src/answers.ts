@@ -42,7 +42,7 @@ export const MOVES: Record<Move, {from: (Phase | null)[]; to: Phase | null}> = {
 export const allowed = (move: Move, phase: Phase | null) => MOVES[move].from.includes(phase);
 
 /** The answer a card folds over, or nothing when the card is open. */
-export function folded(item: Item, mine?: Answer): {answer: string; approve: boolean; held?: string; until?: string} | null {
+export function folded(item: Item, mine?: Answer): {answer: string; approve: boolean; held?: string; until?: string; avoidable?: boolean | null} | null {
   if (mine?.phase === 'failed') return null;
   if (mine?.phase === 'withdrawn' && item.pending?.held === mine.held) return null;
   if (mine && mine.phase !== 'withdrawn' && mine.phase !== 'late') return mine;

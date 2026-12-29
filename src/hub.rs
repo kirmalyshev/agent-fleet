@@ -1662,11 +1662,36 @@ impl Hub {
                 "{text} [this says only that it was decided: {finder} finds what and tells you; do not put it to the operator again]"
             );
         }
-        // What the asker of a card sent back is to do (#2881).
-        if avoidable == Some(true) && answer.starts_with(SENT_BACK) {
-            text = format!(
-                "{text} [the operator sent this back: decide it yourself by your lead's rules, or ask your own lead; what those rules keep for the operator stays the operator's; do not raise the same card again]"
-            );
+        // Who decides a card sent back (#2881): the lead of an implementer that asked, else the
+        // asker, who also owes an answer to those whose questions the card passed on.
+        let sent_back = avoidable == Some(true) && answer.starts_with(SENT_BACK);
+        let deciding_lead = (sent_back && host_of(open).is_none() && self.is_implementer(&open.by))
+            .then(|| self.state.roles.get(&open.by).and_then(|r| r.lead.clone()))
+            .flatten()
+            .filter(|lead| event::is_agent_id(lead));
+        if sent_back {
+            let waiting: Vec<&str> = (open.passes.iter())
+                .filter_map(|id| match self.state.asks.get(id) {
+                    Some(AskState::Passed(p)) => Some(p.ask.by.as_str()),
+                    Some(AskState::Answered(a)) => Some(a.ask.by.as_str()),
+                    _ => None,
+                })
+                .collect();
+            text = match &deciding_lead {
+                Some(lead) => format!(
+                    "{text} [the operator sent this back: your lead {lead} decides, wait for its word; do not raise the same card again]"
+                ),
+                None => format!(
+                    "{text} [the operator sent this back: decide it yourself by your lead's rules, or ask your own lead; what those rules keep for the operator stays the operator's; do not raise the same card again]"
+                ),
+            };
+            if !waiting.is_empty() {
+                let decider = deciding_lead.as_deref().unwrap_or("you");
+                text = format!(
+                    "{text} [{} wait for the answer of {decider}: tell them what is decided]",
+                    waiting.join(", ")
+                );
+            }
         }
         let msg = tell(to, if approve { "APPROVED" } else { "ANSWER" }, text);
         let find_msg = finder.as_ref().map(|finder| {
@@ -1686,14 +1711,17 @@ impl Hub {
             .flatten()
             .filter(|lead| finder.as_ref() != Some(lead));
         let lead_msg = told_lead.as_ref().map(|lead| {
-            tell(
-                lead,
-                "FYI",
-                format!(
+            let said = match deciding_lead {
+                Some(_) => format!(
+                    "the operator sent {}'s ask \"{}\" back: it is yours to decide now, by your lead's rules; what those keep for the operator stays the operator's. Tell {} what you decide",
+                    open.by, open.question, open.by
+                ),
+                None => format!(
                     "the operator answered {}'s ask \"{}\": {answer}",
                     open.by, open.question
                 ),
-            )
+            };
+            tell(lead, "FYI", said)
         });
         // A question that waits on an agent is closed for it too: without this it would not
         // hear (#2823). So are those its reminders reached above it. Once each: not where one of
@@ -1751,10 +1779,18 @@ impl Hub {
                 }
                 _ => continue,
             };
-            let mut text = format!(
-                "the operator answered your question \"{}\", passed on by {}: {answer}",
-                question.question, open.by
-            );
+            let mut text = if sent_back {
+                let decider = deciding_lead.as_deref().unwrap_or(&open.by);
+                format!(
+                    "the operator sent your question \"{}\", passed on by {}, back: {decider} decides and tells you; do not decide it yourself",
+                    question.question, open.by
+                )
+            } else {
+                format!(
+                    "the operator answered your question \"{}\", passed on by {}: {answer}",
+                    question.question, open.by
+                )
+            };
             if approve {
                 text = format!("{text} (approves: {})", open.question);
             }
@@ -9088,6 +9124,50 @@ console.log("ok");
         );
         let stays = "what those rules keep for the operator stays the operator's";
         assert!(m.text.contains(stays), "{}", m.text);
+    }
+
+    /// #2881: an implementer's card sent back is its lead's to decide, and both are told so; a
+    /// question the card passes on is not for its asker to decide either.
+    #[test]
+    fn a_card_sent_back_names_who_decides() {
+        let mut h = hub();
+        let (lead, worker) = ("agent:h/s/lead", "agent:h/s/worker");
+        let passed = lead_asks(&mut h, worker, Level::Implementer);
+        let card = lead_asks(&mut h, lead, Level::DomainLead);
+        let own = lead_asks(&mut h, "agent:h/s/impl", Level::Implementer);
+        h.state.roles.get_mut("agent:h/s/impl").unwrap().lead = Some(lead.into());
+        match h.state.asks.get_mut(&card) {
+            Some(AskState::Open(a)) => a.passes = vec![passed.clone()],
+            _ => panic!("open"),
+        }
+        let asked = h.state.asks[&passed].open().unwrap().clone();
+        let held = AskState::Passed(crate::state::Passed {
+            ask: asked,
+            card: card.clone(),
+        });
+        h.state.asks.insert(passed, held);
+        let said = Said {
+            approve: false,
+            avoidable: Some(true),
+        };
+        let told = |h: &Hub, to: &str| {
+            let mail = h.state.msgs();
+            let texts = mail.values().filter(|m| m.to == to).map(|m| m.text.clone());
+            texts.collect::<Vec<_>>().join("\n")
+        };
+        h.answer(&card, SENT_BACK, said, None).unwrap();
+        let worker_told = told(&h, worker);
+        let waits = format!("{lead} decides and tells you; do not decide it yourself");
+        assert!(worker_told.contains(&waits), "{worker_told}");
+        assert!(!worker_told.contains(SENT_BACK), "{worker_told}");
+        assert!(told(&h, lead).contains(&format!("{worker} wait for the answer of you")));
+        h.answer(&own, SENT_BACK, said, None).unwrap();
+        let impl_told = told(&h, "agent:h/s/impl");
+        assert!(
+            impl_told.contains(&format!("your lead {lead} decides, wait")),
+            "{impl_told}"
+        );
+        assert!(told(&h, lead).contains("it is yours to decide now"));
     }
 
     #[test]

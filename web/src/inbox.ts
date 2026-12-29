@@ -38,6 +38,8 @@ export function whyYou({rule, why}: Ask): string {
 
 /** What "Send it back" answers; the hub knows the card by it and tells the asker what to do (#2881). */
 export const SENT_BACK = 'Decide this yourself';
+/** Whether an answer is a card sent back, not the same words typed. */
+export const isSentBack = (a: {answer: string; avoidable?: boolean | null}) => !!a.avoidable && a.answer.startsWith(SENT_BACK);
 
 /** The hub's Undo time, for an answer it sent without holding it. */
 const UNDO_MS = 5000;

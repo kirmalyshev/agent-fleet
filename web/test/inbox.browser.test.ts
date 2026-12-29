@@ -935,7 +935,7 @@ suite('send it back (#2881)', {concurrency: availableParallelism()}, () => {
           await settle(page);
           await scope('first').getByRole('button', {name: BACK}).click();
           await arrived(hub.posts, 1);
-          await page.getByText(/You chose “Decide this yourself”/).first().waitFor();
+          await page.getByText('Sent back: the lead decides.').first().waitFor();
           await settle(page);
           await page.getByRole('button', {name: 'Undo'}).first().click();
           await scope('first').getByRole('button', {name: BACK}).waitFor();
