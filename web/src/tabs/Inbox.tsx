@@ -32,7 +32,7 @@ import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask, SentTasks} from '../GiveTask.tsx';
 import {
-  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, isSentBack, refLabel, SENT_BACK, settling, shortText, shortUrl, urlsIn, webUrl, whyYou,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, asPressed, isSentBack, refLabel, SENT_BACK, settling, shortText, shortUrl, urlsIn, webUrl, whyYou,
   type Ask, type Item,
 } from '../inbox.ts';
 import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept, retakeAsk} from '../inboxStore.ts';
@@ -505,10 +505,10 @@ export function OnTheWay({item, mine, skew, answer, heading}: {
   const chose = mine?.isOthers ? 'Answered first elsewhere:' : answer.approve ? 'You approved' : 'You chose';
   const status =
     isSentBack(answer) && !isWithdrawing && !mine?.isOthers && !mine?.error ? <>{sentBackSays(item)}{until && <TimeLeft until={until} skew={skew} />}</>
-    : mine?.phase === 'saving' ? `Saving “${plain(answer.answer)}”…`
-    : mine?.phase === 'sent' ? `Sent “${plain(answer.answer)}”`
-    : isWithdrawing ? `Taking back “${plain(answer.answer)}”…`
-    : <>{chose} “{plain(answer.answer)}”.{until && <TimeLeft until={until} skew={skew} />}{mine?.error && ` Undo did not reach the hub: ${mine.error}`}</>;
+    : mine?.phase === 'saving' ? `Saving “${plain(asPressed(answer))}”…`
+    : mine?.phase === 'sent' ? `Sent “${plain(asPressed(answer))}”`
+    : isWithdrawing ? `Taking back “${plain(asPressed(answer))}”…`
+    : <>{chose} “{plain(asPressed(answer))}”.{until && <TimeLeft until={until} skew={skew} />}{mine?.error && ` Undo did not reach the hub: ${mine.error}`}</>;
   return (
     <Folded
       item={item}
@@ -703,7 +703,7 @@ export function FailedPress({item, mine, actions}: {item: Item; mine: Answer; ac
       description={
         <>
           <SentFiles text={mine.answer} />
-          {`${isDone ? 'Your choice was' : 'Your choice is kept:'} “${plain(mine.answer)}”`}
+          {`${isDone ? 'Your choice was' : 'Your choice is kept:'} “${plain(asPressed(mine))}”`}
         </>
       }
       endContent={

@@ -953,6 +953,8 @@ for (const [how, press] of [
       await press(page);
       const refused = card(page, 'first').getByText('Not sent: this question was answered already.');
       await refused.waitFor({timeout: 10_000});
+      // What was pressed, not the words the asker would get.
+      if (how === 'the send back') await card(page, 'first').getByText('Your choice was “Send it back”').waitFor({timeout: 10_000});
       await page.waitForFunction(() => (document.activeElement as HTMLElement | null)?.dataset.card === 'first');
       const box = (await refused.boundingBox())!;
       assert.ok(box.y >= 0 && box.y + box.height <= page.viewportSize()!.height, `in sight, at ${box.y}`);
