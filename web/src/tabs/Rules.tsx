@@ -135,7 +135,7 @@ type Press = {at: 'idle'} | {at: 'sending' | 'done'; mode: string} | {at: 'faile
 function Saved({waits, mode}: {waits?: Waits; mode?: true}) {
   if (!waits) return null;
   const {is, value, mine, holds} = waits;
-  const link = (word: string) => <ExtLink href={waits.url}>{`${word} #${waits.number}`}</ExtLink>;
+  const link = (word: string) => <ExtLink href={waits.url} hasUnderline>{`${word} #${waits.number}`}</ExtLink>;
   const [pr, Pr] = [link('pull request'), link('Pull request')];
   const then = mode ? 'The new rule holds' : value === 'you' ? 'You decide again' : 'The goal lead decides';
   const again = mode ? 'choose it and press Save again' : 'press Change to save again';

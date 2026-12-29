@@ -217,7 +217,7 @@ function DecidedBy({d, project, now}: {d: Decided; project: string; now: number}
   return (
     <Dim>
       {`${by}, by the rule “`}
-      <Link href={rulesAddress(project)} type="supporting">{d.rule}</Link>
+      <Link href={rulesAddress(project)} type="supporting" hasUnderline>{d.rule}</Link>
       {`”${d.why ? `: ${d.why}` : '.'}`}
     </Dim>
   );
@@ -240,7 +240,7 @@ function Claimed({d, project, now}: {d: Decided; project: string; now: number}) 
           ? `${said} ${told} The old decision holds until the lead changes it.`
           : `You left it as it is. ${told} Next time it comes to you.`}
       {' To make it yours for good, '}
-      <Link href={rulesAddress(project)} type="supporting">change the rule</Link>
+      <Link href={rulesAddress(project)} type="supporting" hasUnderline>change the rule</Link>
       {'.'}
     </Dim>
   );
