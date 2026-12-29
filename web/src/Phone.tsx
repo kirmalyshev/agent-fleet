@@ -6,7 +6,8 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, LayoutFooter, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Tab as BarTab, TabList} from '@astryxdesign/core/TabList';
-import {Heading, Text} from '@astryxdesign/core/Text';
+import {StatusDot} from '@astryxdesign/core/StatusDot';
+import {Heading} from '@astryxdesign/core/Text';
 import {ChevronRight, Ellipsis, Inbox, LogOut, MessagesSquare, SquareTerminal, Target, type LucideIcon} from 'lucide-react';
 import type {ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
@@ -34,15 +35,15 @@ export function useCoordinator(board: Board | null, token: string, card: string 
   return {href: pane ?? '#panes', isThere: tab === 'panes' && pane !== null && decodeURIComponent(pane) === `#panes/${card}`};
 }
 
-const GROUPS: {title: string; tabs: Tab[]}[] = [
+export const GROUPS: {title: string; tabs: Tab[]}[] = [
   {title: 'Work', tabs: ['agents', 'kanban', 'tasks', 'tree', 'worktrees']},
   {title: 'Health', tabs: ['findings', 'hosts', 'resources', 'stats', 'flow', 'doorbells']},
 ];
 
 /** Below the content, never over it, so it covers no terminal's input line. */
 export function TabBar({tab, waiting, coordinator}: {tab: Tab; waiting: number; coordinator: Coordinator}) {
-  // A tab without a place of its own in the bar is one of More's.
-  const selected = coordinator.isThere ? 'coordinator' : BAR.some(t => t.id === tab) ? tab : 'more';
+  // A tab without a place of its own in the bar is one of More's; a project's rules hang on Goals.
+  const selected = coordinator.isThere ? 'coordinator' : tab === 'rules' ? 'goals' : BAR.some(t => t.id === tab) ? tab : 'more';
   return (
     <LayoutFooter padding={0} hasDivider>
       {/* Every tab is a link, so the address changes and the choice follows it. */}
@@ -75,18 +76,24 @@ export function TabBar({tab, waiting, coordinator}: {tab: Tab; waiting: number; 
 
 export function More({
   views,
-  counts,
+  looks,
   status,
   onSignOut,
 }: {
   views: Record<Tab, {label: string; icon: LucideIcon}>;
-  counts: Partial<Record<Tab, number>>;
+  /** Which of them have something that needs a look. */
+  looks: Partial<Record<Tab, boolean>>;
   status: ReactNode;
   onSignOut: () => void;
 }) {
   return (
     <VStack gap={5}>
       <Heading level={1}>More</Heading>
+      <Card padding={0}>
+        <List density="spacious">
+          <ListItem href="#rules" label={views.rules.label} startContent={<Icon icon={views.rules.icon} color="secondary" />} endContent={<Icon icon={ChevronRight} color="secondary" />} />
+        </List>
+      </Card>
       {GROUPS.map(group => (
         <VStack key={group.title} gap={2}>
           <Heading level={5} accessibilityLevel={2} color="secondary">
@@ -103,11 +110,7 @@ export function More({
                   startContent={<Icon icon={views[id].icon} color="secondary" />}
                   endContent={
                     <HStack gap={1} vAlign="center">
-                      {counts[id] !== undefined && (
-                        <Text color="secondary" hasTabularNumbers>
-                          {counts[id]}
-                        </Text>
-                      )}
+                      {looks[id] && <StatusDot variant="error" label="something needs a look" />}
                       <Icon icon={ChevronRight} color="secondary" />
                     </HStack>
                   }

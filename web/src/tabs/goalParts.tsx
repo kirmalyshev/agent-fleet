@@ -50,14 +50,14 @@ export const Section = ({title, end, children}: {title: string; end?: ReactNode;
 export const TALL = {display: 'inline-flex', alignItems: 'center', minHeight: 44, minWidth: 44} as const;
 
 /** The line over a page inside the tab: back, where it is, and what can be done with it. */
-export function Crumb({project, end, goal}: {project?: string; end?: ReactNode; /** The page is one below this goal. */ goal?: string}) {
+export function Crumb({project, end, goal, root = {label: 'Goals', href: '#goals'}}: {project?: string; end?: ReactNode; /** The page is one below this goal. */ goal?: string; /** The list it is under. */ root?: {label: string; href: string}}) {
   const {isMobile} = useAppShellMobile();
   return (
     <HStack gap={2} vAlign="center" wrap="wrap">
       {isMobile ? (
-        <IconButton label={goal ? 'Back to the goal' : 'Back to Goals'} variant="secondary" icon={<Icon icon={ChevronLeft} />} href={goal ? goalAddress(goal) : '#goals'} />
+        <IconButton label={goal ? 'Back to the goal' : `Back to ${root.label}`} variant="secondary" icon={<Icon icon={ChevronLeft} />} href={goal ? goalAddress(goal) : root.href} />
       ) : (
-        <Link href="#goals" color="primary">Goals</Link>
+        <Link href={root.href} color="primary">{root.label}</Link>
       )}
       <StackItem size="fill" style={{minWidth: 0}}>
         {project && <Text color="secondary" wordBreak="break-word">{isMobile ? project : `/ ${project}`}</Text>}

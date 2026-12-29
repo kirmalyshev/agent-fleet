@@ -7,6 +7,7 @@ import {TABS} from '../src/address.ts';
 import {freeze, pass, polled, soon} from './clock.ts';
 import {still} from './still.ts';
 import {arrived, fakeHub} from './fakeHub.ts';
+import {unfold} from './harness.ts';
 
 let browser: Browser;
 before(async () => {
@@ -488,6 +489,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
         await card(page, 'second').evaluate(c => c.scrollIntoView());
         await page.waitForTimeout(100);
         const was = await at();
+        await unfold(page);
         await page.getByRole('link', {name: /^Kanban/}).click();
         await page.getByRole('heading', {level: 1, name: 'Kanban'}).waitFor();
         await page.goBack();

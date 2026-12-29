@@ -4,6 +4,7 @@ import {after, before, test} from 'node:test';
 import {chromium, type Browser, type Page} from 'playwright';
 import {fakeHub} from './fakeHub.ts';
 import {fleet} from './kanbanFleet.ts';
+import {unfold} from './harness.ts';
 
 let browser: Browser;
 before(async () => {
@@ -145,6 +146,7 @@ test('the menu opens from anywhere, takes the first result and finds things by n
 
 test('a tab’s tooltip and the filter show their keys, and a phone shows none', async () => {
   await open(async page => {
+    await unfold(page);
     await page.getByRole('link', {name: /^Kanban/}).hover();
     await page.getByRole('tooltip').filter({hasText: 'then'}).waitFor();
     assert.equal(await page.locator('[data-filter] kbd').count(), 1);

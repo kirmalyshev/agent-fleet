@@ -2103,9 +2103,22 @@ A new fleet's Inbox also lists **First steps**: this machine reports, a reposito
 the coordinator is up, the first agent has been started. The first open step shows the command for it.
 A step stays ticked once the log has it, and the list is gone for good when all four are.
 
-On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
-More. More lists the other tabs with their counts, then sign out and the live status; light or
-dark is the button on the page's title line, beside Start new. A phone also has its own look: neutral
+The menu at the left lists Inbox, Goals, Panes, Agents and Rules; the other tabs are folded under
+**Work** and **Health**, and the group of the tab you are on stays open. Only the Inbox has a number.
+A red dot says that there is something to look at: a goal that does not move or has no lead, a
+blocked agent or task, a finding.
+
+**Rules** (`#rules`) is one table of every project that has a goal: who says yes to a merge there,
+who decides what a user sees, a deploy and the shared test server, and who leads it. A project that
+cannot be read says why in its own row. A project's name opens its own screen, `#rules/<project>`
+(`#goals/rules/<project>` opens it too). The models each role starts on stand once
+under the table, the same in every project; a repository that sets one itself is named there with
+its file.
+
+On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Goals, Coordinator,
+Panes and More. More lists Rules, then the other tabs under Work and Health, then sign out and the
+live status; light or dark is the button on the page's title line, beside Start new. A phone also has
+its own look: neutral
 greys, the system font and larger controls.
 
 The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question), "Working"

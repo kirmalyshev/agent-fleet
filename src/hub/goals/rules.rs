@@ -358,7 +358,7 @@ fn models(machine: &Path, slug: &str, checkout: &Path) -> (Vec<Start>, Vec<Choic
     };
     let all = cfg.models();
     let of = |role: Role| named(&cfg, &all.iter().find(|m| m.role == role)?.profiles);
-    let lead_picks = (!cfg.classes.is_empty()).then(|| "The lead picks by the task".to_string());
+    let lead_picks = (!cfg.classes.is_empty()).then(|| "The lead picks".to_string());
     let key = |role: Role| (SET_HERE.iter().find(|(r, _)| *r == role)).map(|(_, k)| *k);
     let rows = [
         (Role::ProjectLead, of(Role::ProjectLead)),
@@ -1158,7 +1158,7 @@ mod tests {
             [
                 ("Project lead", "Opus"),
                 ("Goal lead", "mid"),
-                ("Implementer", "The lead picks by the task"),
+                ("Implementer", "The lead picks"),
                 ("Reviewer", "Opus"),
             ]
         );

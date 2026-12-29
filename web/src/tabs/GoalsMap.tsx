@@ -4,12 +4,13 @@ import {useLayoutEffect, useRef, useState, type CSSProperties} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
 import {Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import type {GoalsBoard} from '../goals.ts';
 import {layout, says, type Box} from '../goalsMapLayout.ts';
 import {goalAddress, matches, plural, rulesAddress, short} from '../goalsView.ts';
-import {markedAs, SAYS, Shape} from './goalParts.tsx';
+import {markedAs, SAYS, Shape, TALL} from './goalParts.tsx';
 
 // A node of a graph is a box placed by hand, whole of it pressed: none of the library's controls
 // is one, so its links and its button are our own.
@@ -46,7 +47,8 @@ export function GoalsMap({goals, filter, onFilter}: {goals: GoalsBoard; filter: 
   const idle = isMobile ? [] : goals.byLead.flatMap(g => (g.lead && !g.goals.length && matches(filter, short(g.lead.agent)) ? [g.lead] : []));
   const m = width ? layout(projects, shown, idle, width, isMobile) : undefined;
   const on = (id: string) => ({onMouseEnter: () => setActive(id), onMouseLeave: () => setActive(undefined), onFocus: () => setActive(id), onBlur: () => setActive(undefined)});
-  const place = (b: Box, id: string): CSSProperties => ({...BOX, left: b.x, top: b.y, width: b.w, height: b.h, ...(active === id && {borderColor: 'var(--color-text-primary)', borderWidth: 2})});
+  const place = (b: Box, id: string): CSSProperties => ({...BOX, left: b.x, top: b.y, width: b.w, height: b.h, // The whole shorthand: React, taking a longhand away, would leave the box no border.
+    ...(active === id && {border: '2px solid var(--color-text-primary)'})});
   const waitsIn = (name: string) => goals.rows.reduce((n, r) => n + (r.project === name && r.waits?.ask !== 'accept' ? (r.waits?.n ?? 0) : 0), 0);
   const chip = (name: string, isLed: boolean) => {
     const n = waitsIn(name);
@@ -75,10 +77,17 @@ export function GoalsMap({goals, filter, onFilter}: {goals: GoalsBoard; filter: 
             </svg>
             {projects.map(p => (
               <div key={p.name}>
-                <a href={rulesAddress(p.name)} style={place(m.heads.get(p.name)!, `p:${p.name}`)} {...on(`p:${p.name}`)}>
-                  <span style={{...NAME, fontSize: 14}}>{p.name}</span>
-                  {p.lead ? <Unseen>{`, led by ${short(p.lead.agent)}`}</Unseen> : <span><Tag label="Nobody leads it" /></span>}
-                </a>
+                <div style={place(m.heads.get(p.name)!, `p:${p.name}`)} {...on(`p:${p.name}`)}>
+                  <span style={{display: 'flex', gap: 8, alignItems: 'center', justifyContent: 'space-between'}}>
+                    {/* Pressed, it leaves this project on the map. */}
+                    <button type="button" style={{...NAME, fontSize: 14, flex: 1, minHeight: isMobile ? 44 : 24, padding: 0, border: 0, background: 'none', color: 'inherit', textAlign: 'start', cursor: 'pointer'}} onClick={() => onFilter(p.name)}>
+                      {p.name}
+                      {p.lead && <Unseen>{`, led by ${short(p.lead.agent)}`}</Unseen>}
+                    </button>
+                    <Link href={rulesAddress(p.name)} type="supporting" hasUnderline style={isMobile ? TALL : undefined}>Rules</Link>
+                  </span>
+                  {!p.lead && <span><Tag label="Nobody leads it" /></span>}
+                </div>
                 {m.inProject.get(p.name)!.map(r => {
                   const s = says(r);
                   return (

@@ -3,6 +3,7 @@
 export {Lightbox} from '@astryxdesign/core/Lightbox';
 export {CommandMenu} from './CommandMenu.tsx';
 export {GoalsTab} from './tabs/Goals.tsx';
+export {RulesTab} from './tabs/RulesTable.tsx';
 export {GivenGoalLine, GoalsInbox, NewGoals} from './tabs/InboxGoals.tsx';
 export {TreeTab} from './tabs/Tree.tsx';
 export {Agents} from './tabs/Agents.tsx';

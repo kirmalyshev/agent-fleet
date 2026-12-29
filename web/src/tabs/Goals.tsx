@@ -19,7 +19,6 @@ import type {Board} from '../board.ts';
 import {FirstSteps} from '../FirstSteps.tsx';
 import {GOAL_PATHS, hasGoals, type GoalPage, type GoalProject, type GoalRow, type GoalsBoard, type GoalTask, type Lead} from '../goals.ts';
 import {ago, brief, day, goalAddress, headed, matches, plural, route, rulesAddress, short} from '../goalsView.ts';
-import {RepoRules} from './Rules.tsx';
 import {usePanes} from '../OpenPane.tsx';
 import {Page} from '../Page.tsx';
 import {openStartNew, TitleStart} from '../StartNew.tsx';
@@ -777,7 +776,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
 }
 
 /** The decisions page, with the panes its cards link to. */
-function DecisionsFor(props: {project: string; board: Board; token: string; skew: number; askedAt: number}) {
+function DecisionsFor(props: {project: string; isByLeads?: boolean; board: Board; token: string; skew: number; askedAt: number}) {
   const paneOf = usePanes(props.token, true);
   return <DecisionsPage {...props} paneOf={paneOf} />;
 }
@@ -805,8 +804,7 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
     );
   }
   if (to.page === 'proposals') return <ProposalsPage key={to.project} project={to.project} token={token} now={now} />;
-  if (to.page === 'rules') return <RepoRules key={to.project} project={to.project} token={token} leads={goals.leads} />;
-  if (to.page === 'decisions') return <DecisionsFor key={to.project} project={to.project} board={board} token={token} skew={skew} askedAt={askedAt ?? 0} />;
+  if (to.page === 'decisions') return <DecisionsFor key={`${to.project} ${to.isByLeads}`} project={to.project} isByLeads={to.isByLeads} board={board} token={token} skew={skew} askedAt={askedAt ?? 0} />;
   if (to.page === 'notes') return <NotesPage token={token} />;
   if (to.page === 'none') return <WorkWithNoGoal key={to.project} project={to.project} token={token} now={now} />;
   if (to.page === 'history') return <OneHistory key={to.id} id={to.id} token={token} />;

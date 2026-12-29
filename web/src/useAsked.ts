@@ -26,59 +26,79 @@ function stored(path: string): Pick<Kept, 'data' | 'readAt' | 'isOld'> | null {
   }
 }
 
-/** The last answer for `path`, or null until the first one lands. With `isStored`, a load of the
- * page starts from the answer the last one had (#2572). */
-export function useAsked<T>(path: string, token: string, everyMs: number, isWanted = true, isStored = false): T | null {
+function entryOf(path: string, token: string, isStored: boolean): Kept {
   const key = `${token} ${path}`;
   let entry = kept.get(key);
   if (!entry) kept.set(key, (entry = {data: null, at: 0, readAt: 0, isBusy: false, isSettled: false, listeners: new Set(), ...(isStored ? stored(path) : null)}));
-  const mine = entry;
+  return entry;
+}
+
+/** Asks `path` now and at every tick, until the answer of this is called. */
+function watch(mine: Kept, path: string, token: string, everyMs: number, isStored: boolean, redraw: () => void): () => void {
+  mine.listeners.add(redraw);
+  const ask = async () => {
+    if (mine.isBusy || Date.now() - mine.at < everyMs) return;
+    mine.isBusy = true;
+    mine.at = Date.now();
+    mine.error = mine.status = undefined;
+    try {
+      const reply = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(ANSWER_MS)});
+      if (!reply.ok) {
+        mine.status = reply.status;
+        mine.error = ((await reply.json().catch(() => ({}))) as {error?: string}).error;
+        // A hub that will not give it, not one that is down: what was stored is not its answer.
+        if (isStored && reply.status < 500) {
+          mine.data = null;
+          mine.isOld = false;
+          save(storedAs(path), null);
+        }
+        throw new Error();
+      }
+      const asked = mine.at;
+      mine.data = await reply.json();
+      mine.readAt = asked;
+      mine.isOld = false;
+      // Not after a sign-out that came while the hub was answering.
+      if (isStored && load(TOKEN) === token) save(storedAs(path), JSON.stringify({data: mine.data, at: asked}));
+    } catch {
+      // Asked again at the next tick; what was there stays.
+      mine.at = 0;
+    } finally {
+      mine.isBusy = false;
+      mine.isSettled = true;
+      mine.listeners.forEach(listener => listener());
+    }
+  };
+  void ask();
+  const timer = setInterval(() => void ask(), TICK_MS);
+  return () => {
+    mine.listeners.delete(redraw);
+    clearInterval(timer);
+  };
+}
+
+/** The last answer for `path`, or null until the first one lands. With `isStored`, a load of the
+ * page starts from the answer the last one had (#2572). */
+export function useAsked<T>(path: string, token: string, everyMs: number, isWanted = true, isStored = false): T | null {
+  const mine = entryOf(path, token, isStored);
   const [, setSeen] = useState(0);
   useEffect(() => {
     if (!isWanted) return;
-    const redraw = () => setSeen(n => n + 1);
-    mine.listeners.add(redraw);
-    const ask = async () => {
-      if (mine.isBusy || Date.now() - mine.at < everyMs) return;
-      mine.isBusy = true;
-      mine.at = Date.now();
-      mine.error = mine.status = undefined;
-      try {
-        const reply = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(ANSWER_MS)});
-        if (!reply.ok) {
-          mine.status = reply.status;
-          mine.error = ((await reply.json().catch(() => ({}))) as {error?: string}).error;
-          // A hub that will not give it, not one that is down: what was stored is not its answer.
-          if (isStored && reply.status < 500) {
-            mine.data = null;
-            mine.isOld = false;
-            save(storedAs(path), null);
-          }
-          throw new Error();
-        }
-        const asked = mine.at;
-        mine.data = await reply.json();
-        mine.readAt = asked;
-        mine.isOld = false;
-        // Not after a sign-out that came while the hub was answering.
-        if (isStored && load(TOKEN) === token) save(storedAs(path), JSON.stringify({data: mine.data, at: asked}));
-      } catch {
-        // Asked again at the next tick; what was there stays.
-        mine.at = 0;
-      } finally {
-        mine.isBusy = false;
-        mine.isSettled = true;
-        mine.listeners.forEach(listener => listener());
-      }
-    };
-    void ask();
-    const timer = setInterval(() => void ask(), TICK_MS);
-    return () => {
-      mine.listeners.delete(redraw);
-      clearInterval(timer);
-    };
+    return watch(mine, path, token, everyMs, isStored, () => setSeen(n => n + 1));
   }, [mine, path, token, everyMs, isWanted, isStored]);
   return mine.data as T | null;
+}
+
+/** As `useAsked`, of as many paths as there are: each is asked and answered on its own. */
+export function useAskedEach<T>(paths: string[], token: string, everyMs: number): (T | null)[] {
+  const [, setSeen] = useState(0);
+  const all = paths.join('\n');
+  useEffect(() => {
+    const redraw = () => setSeen(n => n + 1);
+    const stops = (all ? all.split('\n') : []).map(path => watch(entryOf(path, token, false), path, token, everyMs, false, redraw));
+    return () => stops.forEach(stop => stop());
+  }, [all, token, everyMs]);
+  return paths.map(path => entryOf(path, token, false).data as T | null);
 }
 
 /** `path` is asked again at the next tick: a press has just changed what it says. */

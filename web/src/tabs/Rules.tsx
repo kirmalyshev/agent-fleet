@@ -1,109 +1,30 @@
 // The rules of a project's repository (#2823): who says yes to its merges, and who decides what.
-import {Fragment, useEffect, useRef, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {Divider} from '@astryxdesign/core/Divider';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
-import {Grid} from '@astryxdesign/core/Grid';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
 import {RadioList, RadioListItem} from '@astryxdesign/core/RadioList';
-import {Section} from '@astryxdesign/core/Section';
-import {Selector} from '@astryxdesign/core/Selector';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {GOAL_PATHS, postModels, postRule, postWho, type Rules, type Waits} from '../goals.ts';
+import {GOAL_PATHS, postRule, postWho, type Rules, type Waits} from '../goals.ts';
 import {askError, askSoon, isSettled, useAsked} from '../useAsked.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {short} from '../goalsView.ts';
+import {decisionsAddress} from './Decisions.tsx';
 import {Failed, Foot, Note, NotSaved, usePress, Window} from './GoalActs.tsx';
 import {Crumb, Dim} from './goalParts.tsx';
 
-const CHOICES = [
-  ['ask', 'Ask me every time', 'Your yes for each one'],
+const CHOICES: readonly (readonly [string, string, string?])[] = [
+  ['ask', 'Ask me every time'],
   ['visible', 'Ask me about what a user sees', 'You: screens and texts. Leads: the rest'],
   ['leads', 'Leads decide', 'Tests and another agent’s review still have to pass'],
-  ['never', 'The fleet does not merge', 'People merge'],
-] as const;
-
-/** Which class each role starts on, saved in this computer's settings. */
-function ModelsWindow({rules, token, onClose}: {rules: Rules; token: string; onClose: () => void}) {
-  const choices = rules.choices ?? [];
-  const settable = (rules.models ?? []).flatMap(m => (m.key ? [{key: m.key, role: m.role, was: choices.find(c => c.model === m.model)?.class}] : []));
-  const [chosen, setChosen] = useState<Record<string, string>>({});
-  const [press, setPress] = useState<{isSending?: boolean; error?: string}>({});
-  const changed = Object.fromEntries(Object.entries(chosen).filter(([key, value]) => settable.find(r => r.key === key)?.was !== value));
-  const save = async () => {
-    if (!Object.keys(changed).length) return onClose();
-    setPress({isSending: true});
-    const error = await postModels(token, rules.project, changed);
-    if (error !== null) return setPress({error});
-    askSoon(GOAL_PATHS.rules(rules.project), token);
-    onClose();
-  };
-  return (
-    <Window
-      title="Models"
-      onClose={onClose}
-      foot={
-        <>
-          {press.error !== undefined && <NotSaved error={press.error} />}
-          <HStack gap={2} hAlign="end" wrap="wrap">
-            <Button label="Cancel" variant="ghost" onClick={onClose} />
-            <Button label="Save" variant="primary" isLoading={press.isSending} isDisabled={press.isSending} onClick={() => void save()} />
-          </HStack>
-          <Note>Set in: Your settings, for all projects on the fleet’s computer</Note>
-        </>
-      }>
-      {(rules.models ?? []).map(m => {
-        const r = settable.find(s => s.key === m.key);
-        if (r) return <Selector key={m.role} label={r.role} value={chosen[r.key] ?? r.was} onChange={v => setChosen({...chosen, [r.key]: v})} options={choices.map(c => ({value: c.class, label: c.model}))} />;
-        if (!m.repo) return null;
-        return (
-          <VStack key={m.role} gap={0.5}>
-            <HStack gap={2} hAlign="between" wrap="wrap">
-              <Text>{m.role}</Text>
-              <Text weight="semibold">{m.model}</Text>
-            </HStack>
-            <Dim>Set in: Repository</Dim>
-            {m.repo.link ? <ExtLink href={m.repo.link}>{m.repo.file}</ExtLink> : <Dim>{m.repo.file}</Dim>}
-          </VStack>
-        );
-      })}
-      {rules.models?.some(m => m.role === 'Implementer') && <Note>Implementer: the lead picks by the task.</Note>}
-    </Window>
-  );
-}
-
-function Models({rules, token}: {rules: Rules; token: string}) {
-  const {isMobile} = useAppShellMobile();
-  const [isOpen, setOpen] = useState(false);
-  if (!rules.models) return null;
-  return (
-    <VStack gap={2}>
-      <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
-        <Heading level={2}>Models</Heading>
-        {rules.writes && !!rules.choices?.length && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="Change" onClick={() => setOpen(true)} />}
-      </HStack>
-      {isOpen && <ModelsWindow rules={rules} token={token} onClose={() => setOpen(false)} />}
-      <Card padding={0}>
-        {rules.models.map((m, i) => (
-          <Fragment key={m.role}>
-            {i > 0 && <Divider />}
-            <Section variant="transparent" padding={3}>
-              <HStack gap={2} hAlign="between" wrap="wrap">
-                <Text>{m.role}</Text>
-                <Text weight="semibold">{m.model}</Text>
-              </HStack>
-            </Section>
-          </Fragment>
-        ))}
-      </Card>
-    </VStack>
-  );
-}
+  ['never', 'The fleet does not merge'],
+];
 
 type Line = Rules['rows'][number] & {id: string};
 
@@ -238,6 +159,9 @@ function Asked({rules, token}: {rules: Rules; token: string}) {
   );
 }
 
+/** Where a row is set, said only where it is not the default. */
+const FROM: Partial<Record<Line['source'], string>> = {'Your settings': 'from your settings', Repository: 'from the repository', 'Repository, waits for your yes': 'from the repository, waits for your yes'};
+
 /** Who decides one row, as a pull request of the repository. */
 function RowWindow({row, project, token, onClose}: {row: Line; project: string; token: string; onClose: () => void}) {
   const was = row.who === 'You' ? 'you' : 'lead';
@@ -298,15 +222,23 @@ function Who({rules, token}: {rules: Rules; token: string}) {
     if (r.source === 'Built in') return <Text type="supporting" color="secondary">cannot be changed</Text>;
     return rules.writes && !!r.key && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="Change" onClick={() => setOpen(r.id)} />;
   };
+  const from = (r: Line) => FROM[r.source] && <Dim>{FROM[r.source]!}</Dim>;
+  // Only a lead writes its decisions down.
+  const who = (r: Line) => (
+    <VStack gap={0.5} hAlign="start">
+      <Text weight="semibold">{r.who}</Text>
+      {r.who === 'Goal lead' && <Link href={`${decisionsAddress(rules.project)}/leads`} type="supporting" hasUnderline>Decided so far</Link>}
+    </VStack>
+  );
   const columns: TableColumn<Line>[] = [
     {key: 'decision', header: 'Decision', width: proportional(3), renderCell: r => (
       <VStack gap={0.5}>
         <Text wordBreak="break-word">{r.decision}</Text>
+        {from(r)}
         <Saved waits={r.waits} />
       </VStack>
     )},
-    {key: 'who', header: 'Who decides', width: proportional(1), renderCell: r => <Text weight="semibold">{r.who}</Text>},
-    {key: 'source', header: 'Set in', width: proportional(1), renderCell: r => <Text color="secondary">{r.source}</Text>},
+    {key: 'who', header: 'Who decides', width: proportional(1), renderCell: who},
     {key: 'act', header: '', width: pixel(160), renderCell: act},
   ];
   return (
@@ -319,9 +251,9 @@ function Who({rules, token}: {rules: Rules; token: string}) {
             <Card key={r.id} padding={3}>
               <VStack gap={1}>
                 <Text display="block">{r.decision}</Text>
-                <HStack gap={2} vAlign="center" wrap="wrap">
-                  <Text weight="semibold">{r.who}</Text>
-                  <Text color="secondary">{r.source}</Text>
+                {from(r)}
+                <HStack gap={3} vAlign="center" wrap="wrap">
+                  {who(r)}
                   {act(r)}
                 </HStack>
                 <Saved waits={r.waits} />
@@ -334,9 +266,6 @@ function Who({rules, token}: {rules: Rules; token: string}) {
           <Table idKey="id" data={lines} columns={columns} verticalAlign="top" />
         </Card>
       )}
-      <Text type="supporting" color="secondary" display="block">
-        {rules.writes ? 'Default: neither your settings nor the repository’s own rules say otherwise.' : 'Default: this holds unless the repository’s own rules say otherwise. This page does not read those rules.'}
-      </Text>
     </VStack>
   );
 }
@@ -402,34 +331,19 @@ export function RepoRules({project, token, leads}: {project: string; token: stri
   return (
     <VStack gap={4}>
       <VStack gap={3}>
-        <Crumb project={`${project} / Rules`} />
-        <VStack gap={1}>
-          <div ref={top} tabIndex={-1} style={{outline: 'none'}}>
-            <Heading level={isMobile ? 2 : 1} accessibilityLevel={1}>{`Rules of ${project}`}</Heading>
-          </div>
-          <Text color="secondary" display="block">{rules?.writes ? 'Who decides, and how work gets in. Agents can propose a change here, only you make it.' : 'Who decides, and how work gets in.'}</Text>
-        </VStack>
+        <Crumb project={project} root={{label: 'Rules', href: '#rules'}} />
+        <div ref={top} tabIndex={-1} style={{outline: 'none'}}>
+          <Heading level={isMobile ? 2 : 1} accessibilityLevel={1} wordBreak="break-word">{project}</Heading>
+        </div>
       </VStack>
       {!rules ? (
         isSettled(path, token) ? <EmptyState headingLevel={2} title="No rules to show" description={`${askError(path, token) ?? 'The hub did not give them'}. Asking again.`} /> : [0, 1, 2].map(i => <Skeleton key={i} height={20} width="100%" index={i} />)
       ) : (
         <>
           <Asked rules={rules} token={token} />
-          {/* Drawn beside the merge choice on a wide screen, and last on a phone. */}
-          {!isMobile && rules.models && hasWhen(rules) ? (
-            <Grid columns={2} gap={4} align="start">
-              <When rules={rules} token={token} value={value} onChange={setChosen} />
-              <Models rules={rules} token={token} />
-            </Grid>
-          ) : (
-            <>
-              <When rules={rules} token={token} value={value} onChange={setChosen} />
-              {!isMobile && <Models rules={rules} token={token} />}
-            </>
-          )}
+          <When rules={rules} token={token} value={value} onChange={setChosen} />
           <Who rules={rules} token={token} />
           {rules.writes && <ProjectLead rules={rules} leads={leads} token={token} />}
-          {isMobile && <Models rules={rules} token={token} />}
         </>
       )}
     </VStack>
