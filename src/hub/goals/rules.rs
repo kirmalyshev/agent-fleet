@@ -158,7 +158,7 @@ impl Waits {
                 Some(h) if !crate::pr_lifecycle::same_sha(&h, &self.head) => "moved",
                 _ => "open",
             }),
-            Forge::Closed(at) => (now - at < SAID).then_some("closed"),
+            Forge::Closed(at) => (!self.in_file && now - at < SAID).then_some("closed"),
             Forge::Merged(at) => (!self.in_file && now - at < SAID).then_some("merged"),
             Forge::Unknown => (now - self.pressed < UNSEEN).then_some("open"),
         }
@@ -212,11 +212,11 @@ fn mark_in_file(waiting: &mut [Waiting], machine: &Path, slug: &str, checkout: &
     }
 }
 
-/// [`waiting`], marked. One merged whose value the checkout does not say yet: it is fetched
-/// first, so this reading has the merge.
+/// [`waiting`], marked. One that ended and whose value the checkout does not say yet: it is
+/// fetched first, so this reading has a merge, or the value come in another way.
 fn read_waiting(
     log: &[Event],
-    merged: &dyn Fn(&str) -> bool,
+    ended: &dyn Fn(&str) -> bool,
     machine: &Path,
     slug: &str,
     checkout: &Path,
@@ -226,7 +226,7 @@ fn read_waiting(
         return all;
     }
     mark_in_file(&mut all, machine, slug, checkout);
-    if (all.iter()).any(|w| !w.waits.in_file && merged(&w.waits.pr)) {
+    if (all.iter()).any(|w| !w.waits.in_file && ended(&w.waits.pr)) {
         // A fetch that fails leaves the line; [`SAID`] ends it.
         if save::fetch(checkout).is_ok() {
             mark_in_file(&mut all, machine, slug, checkout);
@@ -896,13 +896,11 @@ pub(crate) async fn get_rules(
             true => asks_in_log(&shared).unwrap_or_default(),
             false => Vec::new(),
         };
-        let merged = |pr: &str| {
-            matches!(
-                has_pull(&shared.lock().unwrap().state, pr),
-                Forge::Merged(_)
-            )
+        let ended = |pr: &str| {
+            let has = has_pull(&shared.lock().unwrap().state, pr);
+            matches!(has, Forge::Merged(_) | Forge::Closed(_))
         };
-        let waiting = read_waiting(&log, &merged, &dir, &slug, &checkout);
+        let waiting = read_waiting(&log, &ended, &dir, &slug, &checkout);
         let rows = who_rows(&dir, &checkout, on, &lead_yes);
         let rules = read(&dir, &project, &slug, &checkout, &yes, rows);
         Some(rules.map(|mut rules| {

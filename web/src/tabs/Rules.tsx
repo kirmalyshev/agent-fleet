@@ -146,7 +146,7 @@ function Saved({waits, mode}: {waits?: Waits; mode?: true}) {
       {is === 'moved' && (
         <>
           {Pr}
-          {` changed after your yes. It waits for your yes again${holds ? '.' : `: ${again}.`}`}
+          {mine ? ' changed after your yes. Look at it before you merge it.' : ` changed after your yes. It waits for your yes again: ${holds ? 'press Save again' : again}.`}
         </>
       )}
       {is === 'closed' && (
@@ -196,8 +196,10 @@ function useRulePress(token: string, project: string, save?: true) {
 function Save({rules, token, mode}: {rules: Rules; token: string; mode: string}) {
   const {isMobile} = useAppShellMobile();
   const {press, send} = useRulePress(token, rules.project, true);
-  // Off while the choice is what holds, while it runs, and for the mode it has already taken.
-  const isOff = !mode || mode === rules.mode?.word || press.at === 'sending' || (press.at === 'done' && press.mode === mode);
+  // A pull request that moved since the yes is saved again, also where its mode holds already.
+  const isAgain = rules.waits?.is === 'moved' && !rules.waits.mine && rules.waits.value === mode;
+  // Off while it runs; else for the choice that holds, and for the mode it has already taken.
+  const isOff = !mode || press.at === 'sending' || (!isAgain && (mode === rules.mode?.word || (press.at === 'done' && press.mode === mode)));
   return (
     <VStack gap={1}>
       <HStack><Button variant="primary" size={isMobile ? 'lg' : 'md'} label="Save" isDisabled={isOff} onClick={() => void send(mode)} /></HStack>

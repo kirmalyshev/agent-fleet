@@ -133,7 +133,12 @@ fn a_press_pushes_one_line_and_a_second_one_names_the_same_pull_request() {
     let again = f.press(&server, "visible", &mut unopened).unwrap();
     assert_eq!(again, (pull.clone(), head));
     let other = f.press(&server, "never", &mut unopened).unwrap_err();
-    assert!(other.to_string().ends_with(&pull.url), "{other}");
+    let other = other.to_string();
+    assert!(other.contains(&pull.url), "{other}");
+    assert!(
+        other.ends_with("close it there, then press Save again"),
+        "{other}"
+    );
     assert_eq!(server.pulls.borrow().len(), 1);
 }
 
@@ -720,7 +725,12 @@ fn a_saves_pull_request_waits_by_what_the_log_knows_and_only_the_newest_of_a_row
     press(&mut h, Change::Mode("never"), 8, "b");
     press(&mut h, sees, 9, "c");
     let read = |h: &Hub| {
-        let merged = |pr: &str| matches!(super::super::has_pull(&h.state, pr), Forge::Merged(_));
+        let merged = |pr: &str| {
+            matches!(
+                super::super::has_pull(&h.state, pr),
+                Forge::Merged(_) | Forge::Closed(_)
+            )
+        };
         read_waiting(&presses(h), &merged, machine, SLUG, &co)
     };
     let shown = |h: &Hub, later: i64| {
@@ -763,6 +773,9 @@ fn a_saves_pull_request_waits_by_what_the_log_knows_and_only_the_newest_of_a_row
     git(&seed, &["push", "-q", origin.to_str().unwrap(), "main"]);
     // The reading fetches, sees the value, and the line goes with the old word.
     assert_eq!(shown(&h, 0), [(None, 8, "closed")]);
+    // A closed one whose value the branch says, come in another way: nothing is said.
+    seen(&mut h, 9, "closed", now);
+    assert_eq!(shown(&h, 0), [(None, 8, "closed")]);
     let at = git(&co, &["show", &format!("origin/main:{FILE}")]);
     assert!(at.contains("user_sees"), "{at}");
 }
@@ -782,4 +795,40 @@ fn a_yes_to_what_the_file_says_leaves_no_line_of_an_older_pull_request() {
     assert_eq!(super::super::waiting(&presses(&h), SLUG).len(), 1);
     record_said(&mut h, "shop", SLUG, change, ("main", &head), false, "p2").unwrap();
     assert!(super::super::waiting(&presses(&h), SLUG).is_empty());
+}
+
+#[test]
+fn a_second_save_of_a_moved_pull_request_is_the_yes_at_its_new_head() {
+    let f = Fleet::new(Some(THEIRS));
+    let (server, mut unopened) = (Fake::default(), Unopened::new());
+    let (pull, head) = f.press(&server, "visible", &mut unopened).unwrap();
+    let mut h = Hub::new(Store::memory().unwrap()).unwrap();
+    let change = Change::Mode("visible");
+    record(&mut h, "shop", SLUG, change, &pull, &head, false, "p1").unwrap();
+    // The branch gets a commit that changes no file: the pull request still holds this one change.
+    let co = f.checkout();
+    let tree = git(&co, &["rev-parse", &format!("{head}^{{tree}}")]);
+    let args = ["commit-tree", tree.trim(), "-p", &head, "-m", "again"];
+    let next = git(&co, &args).trim().to_string();
+    git(
+        &co,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{next}:refs/heads/{BRANCH}"),
+        ],
+    );
+    server.pulls.borrow_mut()[0].1.head = Some(next.clone());
+    seen_at(&mut h, pull.number, "open", chrono::Utc::now(), Some(&next));
+    let says = |h: &Hub| {
+        let all = super::super::waiting(&presses(h), SLUG).into_iter();
+        all.map(|w| w.waits.says(&h.state, chrono::Utc::now()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(says(&h), [Some("moved")]);
+    let (same, at) = f.press(&server, "visible", &mut unopened).unwrap();
+    assert_eq!((same.number, &at), (pull.number, &next));
+    assert!(record(&mut h, "shop", SLUG, change, &same, &at, false, "p2").unwrap());
+    assert_eq!(says(&h), [Some("open")]);
 }

@@ -352,6 +352,21 @@ for (const options of WIDTHS) {
         'Pull request #9(opens in new tab) changed after your yes. It waits for your yes again: press Change to save again.',
       ]);
       await says(undefined, pr(9, 'lead', {is: 'merged'}), ['Pull request #9(opens in new tab) is merged. It holds in a minute.']);
+      // Moved where the person merges it themselves: no yes is waited for.
+      await says(pr(8, 'never', {is: 'moved', holds: true, mine: true}), pr(9, 'lead', {is: 'moved', mine: true}), [
+        'Pull request #8(opens in new tab) changed after your yes. Look at it before you merge it.',
+        'Pull request #9(opens in new tab) changed after your yes. Look at it before you merge it.',
+      ]);
+      // A stricter mode that holds already, moved: Save takes it again.
+      await tab.getByRole('radio', {name: /^Ask me every time/}).click();
+      assert.equal(await save.isDisabled(), true);
+      const posted: unknown[] = [];
+      await tab.route('**/board/goals/rules/save', route => (posted.push(route.request().postDataJSON()), route.fulfill({json: {}})));
+      await says(pr(8, 'ask', {is: 'moved', holds: true}), {number: 9, url: 'https://example.com/9', value: 'lead', is: 'open'}, ['Pull request #8(opens in new tab) changed after your yes. It waits for your yes again: press Save again.']);
+      assert.equal(await save.isDisabled(), false);
+      await save.click();
+      await tab.clock.runFor(1000);
+      assert.deepEqual(posted, [{project: 'storefront', mode: 'ask'}]);
     });
   });
 }

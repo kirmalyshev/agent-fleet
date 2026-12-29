@@ -1420,10 +1420,6 @@ impl State {
 }
 
 impl State {
-    /// The fold of the events only asks read: an ask raised, answered or withdrawn, and an
-    /// answer held or undone.
-    /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
-    /// variants only.
     /// Who was told of a claim: the tells of its write, which name the claimed answer in `re`.
     pub(super) fn note_claim_told(&mut self, answer: &str, to: &str) {
         let claimed = self.asks.values_mut().find_map(|ask| match ask {
@@ -1437,6 +1433,10 @@ impl State {
         }
     }
 
+    /// The fold of the events only asks read: an ask raised, answered or withdrawn, and an
+    /// answer held or undone.
+    /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
+    /// variants only.
     pub(super) fn fold_asks(&mut self, e: &Event, k: &Known) {
         let ts = e.ts;
         match k {

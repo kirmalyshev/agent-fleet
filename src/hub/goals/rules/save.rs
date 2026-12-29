@@ -511,7 +511,11 @@ fn pull_request(
                 if let Some(open) = pulls.iter().find(|p| p.open) {
                     let head = open.head.clone().unwrap_or(head);
                     if !is_the_change(d, checkout, &base, &head, change)? {
-                        bail!("a pull request for this is open already: {}", open.url);
+                        bail!(
+                            "a pull request for this is open already and holds another change \
+                             than this one: {}. Look at it, close it there, then press Save again",
+                            open.url
+                        );
                     }
                     return Ok((open.clone(), head));
                 }
