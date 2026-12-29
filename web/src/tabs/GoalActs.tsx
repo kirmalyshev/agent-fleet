@@ -17,6 +17,8 @@ import {useToast} from '@astryxdesign/core/Toast';
 import {Ellipsis} from 'lucide-react';
 import {pressId} from '../answers.ts';
 import {ExtLink} from '../ExtLink.tsx';
+import {TextInput} from '@astryxdesign/core/TextInput';
+import {RadioList, RadioListItem} from '@astryxdesign/core/RadioList';
 import {cardOf, keepWords, useKept, wordsArrived, wordsPlace} from '../inboxStore.ts';
 import {MAX_CHARS, type Compare, type GoalPage, type GoalPress, type Run} from '../goals.ts';
 import {answered, postPress, pressed, type Answered, type PressBody, type Pressing} from '../goalsPress.ts';
@@ -109,6 +111,25 @@ export const hasLead = (goal: Pick<GoalPage, 'lead'>) => !!goal.lead && !goal.le
 type WindowProps = {goal: GoalPage; token: string; onClose: () => void};
 /** What rewording and accepting read of a goal: a goal's page has it, and so can a line of the Inbox. */
 export type Wording = Pick<GoalPage, 'id' | 'phase' | 'lead'> & {words: {version: number; text: string; known?: string}};
+
+/** "Add a link" on a goal's page. */
+export function AddLink({goal, token, onClose}: {goal: string; token: string; onClose: () => void}) {
+  const [url, setUrl] = useState('');
+  const [title, setTitle] = useState('');
+  const [role, setRole] = useState('related');
+  const press = usePress(token);
+  const add = () => void press.send({do: 'link', goal, url: url.trim(), title: title.trim() || undefined, source: role === 'source' || undefined}, onClose);
+  return (
+    <Window title="Add a link" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Add" isOff={!url.trim()} onPress={add} /></>}>
+      <TextInput label="Link" value={url} onChange={setUrl} />
+      <TextInput label="Name" placeholder="Shown instead of the address" value={title} onChange={setTitle} />
+      <RadioList label="What it is" value={role} onChange={setRole}>
+        <RadioListItem value="source" label="Source" description="Where the goal comes from" />
+        <RadioListItem value="related" label="Related" description="Worth reading beside it" />
+      </RadioList>
+    </Window>
+  );
+}
 
 /** It stands on the words it was opened with: what somebody else writes meanwhile is shown here,
  *  and only a refusal that showed the newest words moves it on to them. */

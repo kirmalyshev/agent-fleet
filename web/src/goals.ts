@@ -301,6 +301,8 @@ export type GoalPress = {press: string} & (
   | {do: 'lead'; project: string; lead?: string}
   /** "Order of projects", every name of `order`, as the window left them. */
   | {do: 'order'; projects: string[]}
+  /** "Add a link"; `source`: where the goal comes from. */
+  | {do: 'link'; goal: string; url: string; title?: string; source?: true}
   /** "Accept" and "Decline" on a proposal of work. */
   | {do: 'proposal'; proposal: string; accept: boolean}
   /** `hold` with `dropped`: "Not a goal", on a proposed one. The hub keeps it for Undo, as an
@@ -344,22 +346,32 @@ export type Rules = {
   asked?: 'ask' | 'visible' | 'leads' | 'never';
   rows: {decision: string; who: string; source: 'Built in' | 'Default'}[];
   /** Absent without `[classes]` on the hub's machine. */
-  models?: {role: string; model: string}[];
+  /** `key`: as `[roles]` writes the role; absent where it has no class to set. */
+  models?: {role: string; model: string; key?: string}[];
+  /** What a role can be set to. */
+  choices?: {class: string; model: string}[];
   writes: boolean;
   /** Who is named to lead the project. */
   projectLead?: Lead;
 };
 
 /** "Allow it" and "Keep mine": `mode` is written for this repository. `null`: done. */
-export async function postRule(token: string, project: string, mode: string, save?: true): Promise<string | null> {
+export function postRule(token: string, project: string, mode: string, save?: true): Promise<string | null> {
+  // Save pushes a branch and opens a pull request: the hub gives that five minutes.
+  return postSetting(token, save ? '/board/goals/rules/save' : '/board/goals/rules', {project, mode}, save ? 310_000 : 30_000);
+}
+
+/** The models window's "Save": the class of each role that changed. `null`: done. */
+export const postModels = (token: string, project: string, roles: Record<string, string>) => postSetting(token, '/board/goals/rules/models', {project, roles}, 30_000);
+
+async function postSetting(token: string, path: string, body: object, within: number): Promise<string | null> {
   let reply: Response;
   try {
-    reply = await fetch(save ? '/board/goals/rules/save' : '/board/goals/rules', {
+    reply = await fetch(path, {
       method: 'POST',
       headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
-      body: JSON.stringify({project, mode}),
-      // Save pushes a branch and opens a pull request: the hub gives that five minutes.
-      signal: AbortSignal.timeout(save ? 310_000 : 30_000),
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(within),
     });
   } catch {
     return 'The hub did not answer.';

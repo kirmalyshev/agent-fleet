@@ -2946,6 +2946,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
             "/board/goals/rules",
             get(goals::rules::get_rules).post(goals::rules::post_rules),
         )
+        .route("/board/goals/rules/models", post(goals::rules::post_models))
         .route(
             "/board/goals/rules/save",
             post(goals::rules::save::post_save),

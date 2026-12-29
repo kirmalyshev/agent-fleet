@@ -26,7 +26,7 @@ import {openStartNew, TitleStart} from '../StartNew.tsx';
 import {markOf} from '../StateMark.tsx';
 import {isSettled, useAsked} from '../useAsked.ts';
 import {useGrowing} from '../useGrowing.ts';
-import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Give, Reopen, Reword, TaskGoal} from './GoalActs.tsx';
+import {Accept, AddLink, ChangeAsked, ChangeGoal, CloseAsked, Give, Reopen, Reword, TaskGoal} from './GoalActs.tsx';
 import {ProjectFoot} from './ProjectFoot.tsx';
 import {WorkWithNoGoal} from './NoGoal.tsx';
 import {OneHistory} from './History.tsx';
@@ -553,15 +553,16 @@ function Facts({goal, now}: {goal: GoalPage; now: number}) {
 const ROLES = [['source', 'Source', 'blue'], ['related', 'Related', 'default']] as const;
 
 /** A row for each role that has links. Only a web address is a link, whatever the fold took. */
-function Links({links}: {links: GoalPage['links']}) {
+function Links({links, goal, writes, token}: {links: GoalPage['links']; goal: string; writes?: boolean; token: string}) {
   const {isMobile} = useAppShellMobile();
+  const [isAdding, setAdding] = useState(false);
   const shown = links?.filter(l => webUrl(l.url)) ?? [];
-  if (!shown.length) return null;
+  // Where one can be added, the heading stands for the first one too.
+  if (!shown.length && !writes) return null;
   const rows = ROLES.map(([role, label, color]) => ({role, label, color, of: shown.filter(l => (l.role ?? 'related') === role)})).filter(r => r.of.length);
   return (
-    <Section
-      // "Add a link" is drawn beside the heading; its window is not, so it is not offered.
-      title={`Links ${shown.length}`}>
+    <Section title={`Links ${shown.length}`} end={writes && <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Add a link" onClick={() => setAdding(true)} />}>
+      {isAdding && <AddLink goal={goal} token={token} onClose={() => setAdding(false)} />}
       {rows.length > 0 && (
         <Card padding={0}>
           <List hasDividers density="balanced">
@@ -763,7 +764,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
             <LeadCard goal={goal} paneOf={paneOf} now={now} leads={board.goals!.leads} token={token} board={board} />
             {goal.projectLead && <ProjectLead lead={goal.projectLead} project={goal.project} paneOf={paneOf} now={now} />}
           </Section>
-          <Links links={goal.links} />
+          <Links links={goal.links} goal={goal.id} writes={goal.writes} token={token} />
         </VStack>
       </div>
       <Facts goal={goal} now={now} />

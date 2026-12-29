@@ -25,11 +25,11 @@ use super::super::{
 use crate::event::{
     AnswerMarked, Body, DecisionRestored, DecisionStruck, Envelope, GoalAccepted,
     GoalChangeAccepted, GoalChangeRefused, GoalChanged, GoalClosed, GoalCreated, GoalGiven,
-    GoalMoved, GoalOutcome, GoalReopened, GoalReturned, Known, MsgSent, TaskGoalSet,
+    GoalMoved, GoalOutcome, GoalReopened, GoalReturned, Known, LinkRole, MsgSent, TaskGoalSet,
     over_goal_limit,
 };
 use crate::state::decisions::{Book, Entry, Kind, Standing, because};
-use crate::state::{AskState, Goal, GoalPhase, State, WorkProposalState};
+use crate::state::{AskState, Goal, GoalPhase, MAX_LINKS, State, WorkProposalState, web_address};
 
 /// How many presses are remembered, so a retried one is taken once.
 const PRESSES_KEPT: usize = 512;
@@ -78,6 +78,15 @@ pub(in crate::hub) struct GoalPress {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "do", rename_all = "kebab-case")]
 enum Action {
+    /// "Add a link" on a goal's page.
+    Link {
+        goal: String,
+        url: String,
+        title: Option<String>,
+        /// "Source", not "Related".
+        #[serde(default)]
+        source: bool,
+    },
     /// "Accept" and "Decline" on a proposal of work.
     Proposal {
         proposal: String,
@@ -222,7 +231,8 @@ impl Action {
             | Self::Give { goal, .. }
             | Self::Move { goal, .. }
             | Self::Reopen { goal } => Some(goal),
-            Self::Proposal { .. }
+            Self::Link { .. }
+            | Self::Proposal { .. }
             | Self::Lead { .. }
             | Self::Order { .. }
             | Self::Task { .. }
@@ -408,6 +418,15 @@ impl Hub {
 
     fn press_once(&mut self, p: &GoalPress, now: DateTime<Utc>) -> Result<Value, Refused> {
         match &p.action {
+            Action::Link {
+                goal,
+                url,
+                title,
+                source,
+            } => {
+                let on = crate::writers::WRITERS_ON;
+                return self.press_link(goal, url, title.as_deref(), *source, now, on);
+            }
             Action::Proposal { proposal, accept } => {
                 let on = crate::writers::WRITERS_ON;
                 return self.press_proposal(proposal, *accept, &p.press, now, on);
@@ -660,7 +679,8 @@ impl Hub {
                     "the goal cannot be reopened so",
                 )
             }
-            Action::Proposal { .. }
+            Action::Link { .. }
+            | Action::Proposal { .. }
             | Action::Lead { .. }
             | Action::Order { .. }
             | Action::TakeBack { .. }
@@ -923,6 +943,46 @@ impl Hub {
         }
         self.append_all(events)?;
         Ok(told(now, to))
+    }
+
+    /// Writes `goal.linked` as the person.
+    fn press_link(
+        &mut self,
+        goal: &str,
+        url: &str,
+        title: Option<&str>,
+        source: bool,
+        now: DateTime<Utc>,
+        on: bool,
+    ) -> Result<Value, Refused> {
+        if !on {
+            return Err(conflict("this release does not write that yet"));
+        }
+        let Some(g) = self.state.goals.get(goal) else {
+            return Err(Reject::BadRequest(format!("no goal {goal}")).into());
+        };
+        let url = url.trim();
+        if !web_address(url) {
+            return Err(conflict("a link is an http:// or https:// address"));
+        }
+        if g.links.len() >= MAX_LINKS && !g.links.iter().any(|l| l.url == url) {
+            return Err(conflict("this goal has as many links as it can"));
+        }
+        let project = g.project.clone();
+        let linked = Known::GoalLinked(crate::event::GoalLinked {
+            goal: goal.into(),
+            url: url.into(),
+            title: (title.map(str::trim))
+                .filter(|t| !t.is_empty())
+                .map(Into::into),
+            role: match source {
+                true => LinkRole::Source,
+                false => LinkRole::Related,
+            },
+            removed: false,
+        });
+        self.append_all(vec![checked(event(&project, now, linked, None))?])?;
+        Ok(json!({ "now": now }))
     }
 
     /// Writes `proposal.accepted` or `proposal.declined` as the person. Accepting starts nothing.

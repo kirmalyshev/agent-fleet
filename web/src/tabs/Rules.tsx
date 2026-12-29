@@ -9,14 +9,15 @@ import {Grid} from '@astryxdesign/core/Grid';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {RadioList, RadioListItem} from '@astryxdesign/core/RadioList';
 import {Section} from '@astryxdesign/core/Section';
+import {Selector} from '@astryxdesign/core/Selector';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
-import {GOAL_PATHS, postRule, type Rules} from '../goals.ts';
+import {GOAL_PATHS, postModels, postRule, type Rules} from '../goals.ts';
 import {askError, askSoon, isSettled, useAsked} from '../useAsked.ts';
 import {short} from '../goalsView.ts';
-import {Failed, Foot, NotSaved, usePress, Window} from './GoalActs.tsx';
+import {Failed, Foot, Note, NotSaved, usePress, Window} from './GoalActs.tsx';
 import {Crumb, Dim} from './goalParts.tsx';
 
 const CHOICES = [
@@ -26,12 +27,52 @@ const CHOICES = [
   ['never', 'The fleet does not merge', 'People merge'],
 ] as const;
 
-function Models({rules}: {rules: Rules}) {
+/** Which class each role starts on, saved in this computer's settings. */
+function ModelsWindow({rules, token, onClose}: {rules: Rules; token: string; onClose: () => void}) {
+  const choices = rules.choices ?? [];
+  const settable = (rules.models ?? []).flatMap(m => (m.key ? [{key: m.key, role: m.role, was: choices.find(c => c.model === m.model)?.class}] : []));
+  const [chosen, setChosen] = useState<Record<string, string>>({});
+  const [press, setPress] = useState<{isSending?: boolean; error?: string}>({});
+  const changed = Object.fromEntries(Object.entries(chosen).filter(([key, value]) => settable.find(r => r.key === key)?.was !== value));
+  const save = async () => {
+    if (!Object.keys(changed).length) return onClose();
+    setPress({isSending: true});
+    const error = await postModels(token, rules.project, changed);
+    if (error !== null) return setPress({error});
+    askSoon(GOAL_PATHS.rules(rules.project), token);
+    onClose();
+  };
+  return (
+    <Window
+      title="Models"
+      onClose={onClose}
+      foot={
+        <>
+          {press.error !== undefined && <NotSaved error={press.error} />}
+          <HStack gap={2} hAlign="end" wrap="wrap">
+            <Button label="Cancel" variant="ghost" onClick={onClose} />
+            <Button label="Save" variant="primary" isLoading={press.isSending} isDisabled={press.isSending} onClick={() => void save()} />
+          </HStack>
+          <Note>Set in: Your settings</Note>
+        </>
+      }>
+      {settable.map(r => <Selector key={r.key} label={r.role} value={chosen[r.key] ?? r.was} onChange={v => setChosen({...chosen, [r.key]: v})} options={choices.map(c => ({value: c.class, label: c.model}))} />)}
+      {rules.models?.some(m => m.role === 'Implementer') && <Note>Implementer: the lead picks by the task.</Note>}
+    </Window>
+  );
+}
+
+function Models({rules, token}: {rules: Rules; token: string}) {
+  const {isMobile} = useAppShellMobile();
+  const [isOpen, setOpen] = useState(false);
   if (!rules.models) return null;
   return (
     <VStack gap={2}>
-      {/* "Change" is drawn here and on the rows below; its window is not, so neither is offered. */}
-      <Heading level={2}>Models</Heading>
+      <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+        <Heading level={2}>Models</Heading>
+        {rules.writes && !!rules.choices?.length && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="Change" onClick={() => setOpen(true)} />}
+      </HStack>
+      {isOpen && <ModelsWindow rules={rules} token={token} onClose={() => setOpen(false)} />}
       <Card padding={0}>
         {rules.models.map((m, i) => (
           <Fragment key={m.role}>
@@ -247,17 +288,17 @@ export function RepoRules({project, token, leads}: {project: string; token: stri
           {!isMobile && rules.models && hasWhen(rules) ? (
             <Grid columns={2} gap={4} align="start">
               <When rules={rules} value={value} onChange={setChosen} />
-              <Models rules={rules} />
+              <Models rules={rules} token={token} />
             </Grid>
           ) : (
             <>
               <When rules={rules} value={value} onChange={setChosen} />
-              {!isMobile && <Models rules={rules} />}
+              {!isMobile && <Models rules={rules} token={token} />}
             </>
           )}
           <Who rules={rules} />
           {rules.writes && <ProjectLead rules={rules} leads={leads} token={token} />}
-          {isMobile && <Models rules={rules} />}
+          {isMobile && <Models rules={rules} token={token} />}
           {rules.writes && <Save rules={rules} token={token} mode={value} />}
         </>
       )}

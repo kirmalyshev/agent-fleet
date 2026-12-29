@@ -1159,6 +1159,17 @@ async fn nobody_but_a_signed_in_board_writes_a_lead_or_an_order_as_the_person() 
             assert_eq!(got, 403, "{token}");
         }
     }
+    // The models are written to a file, not to the log: for the same ones alone.
+    let models = json!({"project": "p", "roles": {"goal-lead": "strong"}});
+    let post = || {
+        let url = format!("{base}/board/goals/rules/models");
+        http.post(url).json(&models)
+    };
+    assert_eq!(post().send().await.unwrap().status(), 401);
+    for token in ["hosttok", "agenttok"] {
+        let got = post().bearer_auth(token).send().await.unwrap().status();
+        assert_eq!(got, 403, "{token}");
+    }
 }
 
 #[test]
@@ -1253,4 +1264,29 @@ fn a_gone_proposers_answer_goes_to_the_coordinator() {
     let start = "the operator accepted agent:h/s/ghost's proposal one \"xxx";
     assert!(said[0].starts_with(start), "{said:?}");
     assert!(said[0].contains("x…\": make it"), "{said:?}");
+}
+
+#[test]
+fn the_person_adds_a_web_link_to_a_goal() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    let add = |h: &mut Hub, url: &str, on| {
+        h.press_link("goal:a", url, Some("  Ticket "), true, now(), on)
+    };
+    let off = add(&mut h, "https://example.com/1", false);
+    assert_eq!(why(off), "this release does not write that yet");
+    let odd = add(&mut h, "javascript:alert(1)", true);
+    assert_eq!(why(odd), "a link is an http:// or https:// address");
+    add(&mut h, " https://example.com/1 ", true).unwrap();
+    let links = &h.state.goals["goal:a"].links;
+    assert_eq!(
+        serde_json::to_value(links).unwrap(),
+        json!([{"url": "https://example.com/1", "title": "Ticket", "role": "source"}])
+    );
+    for n in 2..=MAX_LINKS {
+        add(&mut h, &format!("https://example.com/{n}"), true).unwrap();
+    }
+    let full = add(&mut h, "https://example.com/more", true);
+    assert_eq!(why(full), "this goal has as many links as it can");
+    add(&mut h, "https://example.com/1", true).unwrap();
 }

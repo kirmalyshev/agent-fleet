@@ -4,6 +4,7 @@
 //! repository that asks for a softer mode: the machine's `[merge.repos."owner/repo"] mode`,
 //! never a file of a repository.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ pub(crate) mod save;
 
 use super::super::{Scope, Shared, error, operator_only, reject};
 use crate::event::Event;
-use crate::fleet_config::{MergeMode, Role};
+use crate::fleet_config::{Class, FleetConfig, MergeMode, Role, SetIn};
 use crate::store::Store;
 
 /// How long one reading is served again.
@@ -39,6 +40,9 @@ pub(crate) struct Rules {
     /// Which model each role starts on. Empty without `[classes]`: the rules alone pick.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     models: Vec<Start>,
+    /// What a role can be set to: the classes the machine's file has models of.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    choices: Vec<Choice>,
     writes: bool,
     /// Who is named to lead the project; read at every ask, so never stale.
     #[serde(rename = "projectLead", skip_serializing_if = "Option::is_none")]
@@ -63,16 +67,32 @@ struct Line {
 struct Start {
     role: &'static str,
     model: String,
+    /// As `[roles]` writes the role; none where the role has no class to set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'static str>,
 }
 
-/// The roles of the drawn list, as a spawn in `checkout` reads them; a file it cannot read shows
-/// none. An implementer's class is the lead's estimate, so no model is named for it.
-fn models(machine: &Path, checkout: &Path) -> Vec<Start> {
-    let Ok((cfg, _)) = crate::fleet_config::load_in(checkout, Some(machine)) else {
-        return Vec::new();
-    };
-    let all = cfg.models();
-    // A model's short word is written as a name; an id stays as it is.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Choice {
+    class: &'static str,
+    model: String,
+}
+
+/// The roles whose class a person sets here.
+const SET_HERE: [(Role, &str); 3] = [
+    (Role::ProjectLead, "project-lead"),
+    (Role::GoalLead, "goal-lead"),
+    (Role::Reader, "reader"),
+];
+const CLASSES: [(Class, &str); 3] = [
+    (Class::Strong, "strong"),
+    (Class::Medium, "medium"),
+    (Class::Cheap, "cheap"),
+];
+
+/// What the profiles start, in words: a model's short word as a name, an id as it is, a
+/// profile with none by its own name.
+fn named(cfg: &FleetConfig, profiles: &[String]) -> Option<String> {
     // `--model=` with nothing after it names no model.
     let model =
         |p: &String| crate::starts::model_of(&cfg.profiles[p].args).filter(|m| !m.is_empty());
@@ -83,36 +103,150 @@ fn models(machine: &Path, checkout: &Path) -> Vec<Start> {
         Some(m) => m,
         None => profile.clone(),
     };
-    let of = |role: Role| {
-        let mut names = Vec::new();
-        for n in all
-            .iter()
-            .find(|m| m.role == role)?
-            .profiles
-            .iter()
-            .map(name)
-        {
-            if !names.contains(&n) {
-                names.push(n);
-            }
+    let mut names = Vec::new();
+    for n in profiles.iter().map(name) {
+        if !names.contains(&n) {
+            names.push(n);
         }
-        (!names.is_empty()).then(|| names.join(", "))
+    }
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+/// The roles of the drawn list, as a spawn in `checkout` reads them, and what they can be set
+/// to; a file it cannot read shows none. An implementer's class is the lead's estimate, so no
+/// model is named for it.
+fn models(machine: &Path, checkout: &Path) -> (Vec<Start>, Vec<Choice>) {
+    let Ok((cfg, _)) = crate::fleet_config::load_in(checkout, Some(machine)) else {
+        return Default::default();
     };
+    let all = cfg.models();
+    let of = |role: Role| named(&cfg, &all.iter().find(|m| m.role == role)?.profiles);
     let lead_picks = (!cfg.classes.is_empty()).then(|| "The lead picks by the task".to_string());
-    [
-        ("Project lead", of(Role::ProjectLead)),
-        ("Goal lead", of(Role::GoalLead)),
-        ("Implementer", lead_picks),
-        ("Reviewer", of(Role::Reader)),
-    ]
-    .into_iter()
-    .filter_map(|(role, model)| {
-        Some(Start {
-            role,
-            model: model?,
+    let key = |role: Role| (SET_HERE.iter().find(|(r, _)| *r == role)).map(|(_, k)| *k);
+    let rows = [
+        ("Project lead", Role::ProjectLead, of(Role::ProjectLead)),
+        ("Goal lead", Role::GoalLead, of(Role::GoalLead)),
+        ("Implementer", Role::Implementer, lead_picks),
+        ("Reviewer", Role::Reader, of(Role::Reader)),
+    ];
+    let rows = (rows.into_iter())
+        .filter_map(|(label, role, model)| {
+            Some(Start {
+                role: label,
+                model: model?,
+                key: key(role),
+            })
         })
+        .collect();
+    let mut choices: Vec<Choice> = Vec::new();
+    for (class, word) in CLASSES {
+        if let Some(model) = named(&cfg, &cfg.of_class(class))
+            && !choices.iter().any(|c| c.model == model)
+        {
+            choices.push(Choice { class: word, model });
+        }
+    }
+    (rows, choices)
+}
+
+/// `src` with each role of `set` given its class in `[roles]`, every other line kept. The
+/// result is read again and must say exactly that, or nothing is changed.
+fn with_roles(src: &str, set: &BTreeMap<String, String>) -> Result<String> {
+    let by_hand = "cannot set [roles] in place; write it by hand";
+    let mut want: toml::Table = src.parse()?;
+    let mut roles = match want.remove("roles") {
+        None => toml::Table::new(),
+        Some(toml::Value::Table(t)) => t,
+        Some(_) => bail!(by_hand),
+    };
+    let mut lines: Vec<String> = src.lines().map(String::from).collect();
+    let header =
+        |lines: &[String]| (lines.iter()).position(|l| crate::setup::is_header(l, Some("roles")));
+    if header(&lines).is_none() {
+        lines.extend([String::new(), "[roles]".to_string()]);
+    }
+    let h = header(&lines).context(by_hand)?;
+    for (role, class) in set {
+        roles.insert(role.clone(), class.clone().into());
+        let entry = format!("{role} = {}", toml::Value::String(class.clone()));
+        let end = (h + 1..lines.len())
+            .find(|&i| crate::setup::is_header(&lines[i], None))
+            .unwrap_or(lines.len());
+        let old = (h + 1..end).find(|&i| crate::setup::key_of(&lines[i]).as_deref() == Some(role));
+        match old {
+            Some(i) => lines[i] = entry,
+            None => lines.insert(h + 1, entry),
+        }
+    }
+    want.insert("roles".into(), roles.into());
+    let out = lines.join("\n") + "\n";
+    if out.parse::<toml::Table>().ok().as_ref() != Some(&want) {
+        bail!(by_hand);
+    }
+    Ok(out)
+}
+
+/// "Save" of the models window: each role of `set` gets its class in the machine's file.
+fn set_models(
+    machine: &Path,
+    project: &str,
+    set: &BTreeMap<String, String>,
+    on: bool,
+) -> Result<()> {
+    if !on {
+        bail!("this release does not write that yet");
+    }
+    let (_, checkout) = connected(machine, project)
+        .ok_or_else(|| anyhow!("no repository of {project} is connected on the hub"))?;
+    let (cfg, _) = crate::fleet_config::load_in(&checkout, Some(machine))?;
+    let all = cfg.models();
+    for (key, class) in set {
+        let (role, _) = (SET_HERE.iter().find(|(_, k)| k == key))
+            .with_context(|| format!("{key} has no model to set here"))?;
+        let (class, _) = (CLASSES.iter().find(|(_, c)| c == class))
+            .with_context(|| format!("{class} is no class"))?;
+        if cfg.of_class(*class).is_empty() {
+            bail!("your settings name no model of that class");
+        }
+        let set_in = all.iter().find(|m| m.role == *role).map(|m| m.set_in);
+        if set_in == Some(SetIn::Repository) {
+            bail!("the repository's own file sets {key}: change it there");
+        }
+    }
+    crate::setup::edit_machine(machine, |src| with_roles(src, set))
+        .context("the machine's settings were not changed")
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Models {
+    project: String,
+    /// The class of each role to change, by the role's name in `[roles]`.
+    roles: BTreeMap<String, String>,
+}
+
+/// `POST /board/goals/rules/models`: the person's "Save" on the models.
+pub(crate) async fn post_models(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    Json(b): Json<Models>,
+) -> Response {
+    if let Err(r) = operator_only(&scope) {
+        return reject(r);
+    }
+    let machine = hub.lock().unwrap().machine_dir.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let dir = machine.context("the hub has no settings folder")?;
+        set_models(&dir, &b.project, &b.roles, crate::writers::WRITERS_ON)
     })
-    .collect()
+    .await;
+    match done {
+        Ok(Ok(())) => {
+            hub.lock().unwrap().rules_read.forget_all();
+            Json(serde_json::json!({})).into_response()
+        }
+        Ok(Err(e)) => error(StatusCode::CONFLICT, &format!("{e:#}")),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 /// Readings of the last [`KEPT`], by project.
@@ -128,6 +262,12 @@ impl Readings {
     /// A write: `project` is read again.
     fn forget(&mut self, project: &str) {
         self.by_project.remove(project);
+        self.written += 1;
+    }
+
+    /// A write every project reads.
+    fn forget_all(&mut self) {
+        self.by_project.clear();
         self.written += 1;
     }
 }
@@ -195,6 +335,7 @@ fn read(
         .filter(|a| held.is_some_and(|held| *a < held))
         .map(word)
         .filter(|a| !modes.own || yes(a));
+    let (models, choices) = models(machine, checkout);
     let rows = (crate::decide::rows().iter())
         .map(|r| Line {
             decision: r.decision,
@@ -207,7 +348,8 @@ fn read(
         mode,
         asked,
         rows,
-        models: models(machine, checkout),
+        models,
+        choices,
         writes: crate::writers::WRITERS_ON,
         project_lead: None,
     })
@@ -519,6 +661,60 @@ mod tests {
         let got = read_with("", "");
         assert_eq!((got.mode, got.asked, got.writes), (None, None, false));
         assert_eq!(got.rows.len(), crate::decide::rows().len());
+    }
+
+    #[test]
+    fn the_models_save_writes_roles_and_keeps_every_other_line() {
+        let profiles = "brief = \"b.md\"\n[profiles.big]\nkind = \"claude\"\nargs = [\"--model\", \"opus\"]\n\
+                        [profiles.mid]\nkind = \"claude\"\nargs = [\"--model\", \"sonnet\"]\n\
+                        [[rules]]\nprofile = [\"big\", \"mid\"]\n\
+                        [classes]\nstrong = [\"big\"]\nmedium = [\"mid\"]\n";
+        let set = |pairs: &[(&str, &str)]| {
+            let pairs = pairs.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+            pairs.collect::<BTreeMap<_, _>>()
+        };
+        for before in [
+            "",
+            "# mine\n[roles]\nanalysis = \"cheap\" # kept\ngoal-lead = \"cheap\"\n",
+        ] {
+            let src = format!("{profiles}{before}");
+            let new = with_roles(&src, &set(&[("goal-lead", "strong")])).unwrap();
+            assert!(new.contains("goal-lead = \"strong\""), "{new}");
+            for line in src.lines().filter(|l| !l.starts_with("goal-lead")) {
+                assert!(new.lines().any(|n| n == line), "{line}");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("co");
+        std::fs::create_dir_all(checkout.join(".agent-fleet")).unwrap();
+        let file = dir.path().join("fleet.toml");
+        let yours = format!("{profiles}[repos]\n\"o/shop\" = {checkout:?}\n");
+        std::fs::write(&file, &yours).unwrap();
+        let save = |role, class, on| set_models(dir.path(), "shop", &set(&[(role, class)]), on);
+        let refused = |r: Result<()>| r.unwrap_err().to_string();
+        assert!(refused(save("goal-lead", "strong", false)).contains("does not write"));
+        assert!(refused(save("implementer", "strong", true)).contains("no model to set"));
+        assert!(refused(save("goal-lead", "huge", true)).contains("no class"));
+        assert!(refused(save("goal-lead", "cheap", true)).contains("no model of that class"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), yours);
+        save("goal-lead", "strong", true).unwrap();
+        let (rows, choices) = models(dir.path(), &checkout);
+        let goal = rows.iter().find(|r| r.key == Some("goal-lead")).unwrap();
+        assert_eq!(goal.model, "Opus");
+        let offered: Vec<_> = choices
+            .iter()
+            .map(|c| (c.class, c.model.as_str()))
+            .collect();
+        assert_eq!(offered, [("strong", "Opus"), ("medium", "Sonnet")]);
+        // What the repository's own file sets, this computer's does not change.
+        let theirs = "[roles]\nproject-lead = \"medium\"\n";
+        std::fs::write(checkout.join(".agent-fleet/fleet.toml"), theirs).unwrap();
+        let got = refused(save("project-lead", "strong", true));
+        assert!(
+            got.contains("repository's own file sets project-lead"),
+            "{got}"
+        );
     }
 
     #[test]

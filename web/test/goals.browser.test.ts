@@ -120,15 +120,28 @@ test('links: one row for each role, only web addresses, and "Add a link" only wh
   });
 });
 
-test('links: "Add a link" is not offered while it has no window', () => {
-  page = {...goalPage(), writes: true};
-  return open('#tab=goals&token=good', COMPUTER, async tab => {
-    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
-    await tab.getByRole('heading', {name: 'Who answers'}).waitFor();
-    assert.equal(await tab.getByRole('button', {name: 'Add a link'}).count(), 0);
-    assert.equal(await tab.getByRole('heading', {name: /^Links/}).count(), 0);
+for (const options of WIDTHS) {
+  const {width} = options.viewport;
+  test(`the "Add a link" window at ${width} px: a goal with no link offers it, and sends what was typed`, () => {
+    page = {...goalPage(), writes: true};
+    return open('#tab=goals&token=good', options, async tab => {
+      const sent = await presses(tab);
+      await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+      await tab.getByRole('heading', {name: 'Links 0'}).waitFor();
+      await tab.getByRole('button', {name: 'Add a link'}).click();
+      const window = tab.getByRole('dialog', {name: 'Add a link'});
+      for (const words of ['Shown instead of the address', 'Where the goal comes from', 'Worth reading beside it']) await window.getByText(words).or(window.getByPlaceholder(words)).first().waitFor();
+      assert.equal(await window.getByRole('button', {name: 'Add'}).isEnabled(), false);
+      assert.equal(await window.getByRole('radio', {name: /^Related/}).isChecked(), true);
+      await window.getByRole('textbox', {name: 'Link'}).fill('https://example.com/SHOP-214');
+      await window.getByRole('radio', {name: /^Source/}).check();
+      await window.getByRole('button', {name: 'Add'}).click();
+      await window.waitFor({state: 'detached'});
+      assert.deepEqual(sent[0], {do: 'link', goal: goalPage().id, url: 'https://example.com/SHOP-214', source: true});
+      await fits(tab);
+    });
   });
-});
+}
 
 test('a question between the leads says where it stands', () => {
   const since = new Date(Date.now() - 14 * 60_000).toISOString();
@@ -605,3 +618,30 @@ test('what a lead decided says its row and the reason on a line of its own', () 
     await tab.getByText('A lead’s to decide: code design. One table is read already.', {exact: true}).waitFor();
   });
 });
+
+for (const options of WIDTHS) {
+  const {width} = options.viewport;
+  test(`the models window at ${width} px: a select for each role, and only what changed is saved`, () => {
+    const models = [{role: 'Project lead', model: 'Opus', key: 'project-lead'}, {role: 'Goal lead', model: 'Sonnet', key: 'goal-lead'}, {role: 'Implementer', model: 'The lead picks by the task'}];
+    rules = {project: 'storefront', rows: [], models, choices: [{class: 'strong', model: 'Opus'}, {class: 'medium', model: 'Sonnet'}], writes: true};
+    return open('#tab=goals&token=good', options, async tab => {
+      const sent: unknown[] = [];
+      await tab.route('**/board/goals/rules/models', route => {
+        sent.push(route.request().postDataJSON());
+        return sent.length === 1 ? route.fulfill({status: 409, json: {error: 'the machine’s settings were not changed'}}) : route.fulfill({json: {}});
+      });
+      await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+      await tab.getByRole('button', {name: 'Change', exact: true}).first().click();
+      const window = tab.getByRole('dialog', {name: 'Models'});
+      for (const words of ['Implementer: the lead picks by the task.', 'Set in: Your settings']) await window.getByText(words).waitFor();
+      await window.getByRole('combobox', {name: 'Goal lead'}).click();
+      await tab.getByRole('option', {name: 'Opus'}).click();
+      await window.getByRole('button', {name: 'Save'}).click();
+      await window.getByText('Not saved: the machine’s settings were not changed').waitFor();
+      await window.getByRole('button', {name: 'Save'}).click();
+      await window.waitFor({state: 'detached'});
+      assert.deepEqual(sent[1], {project: 'storefront', roles: {'goal-lead': 'strong'}});
+      await fits(tab);
+    }, /409/);
+  });
+}
