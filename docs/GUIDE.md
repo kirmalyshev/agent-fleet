@@ -2128,15 +2128,16 @@ and its icon carries a dot.
 A finding only you can handle (`agent-fleet doctor`) stands as one line above the questions, and
 above every other tab but Findings, with **Open** to that finding (several: one line with their
 number); it is not in the Inbox's number. On Findings a bug the fleet caught in itself has
-**Report it**: a new issue on agent-fleet's GitHub page with its line filled in, names, paths and
-numbers left out. You read it and send it yourself. Above the other tabs, one line each also stands
+**Report it**: a new issue on agent-fleet's GitHub page with fixed words that name the case and
+nothing from the finding itself. You add what you may share and send it yourself. Above the other tabs, one line each also stands
 for an agent that waits for you: stopped at a prompt in its terminal, or with a question for you
 that has no card. A question between agents has no such line.
 Under each question a small line says why you are asked (`agent-fleet ask --rule <name>
 --why <sentence>`); the rule links to the project's Rules where the hub's machine has the
 repository. While words or files stand unsent in the field, **Not sent yet** says so beside
 **Send my words**. Where the question is not yours to decide, **Send it back: <name> decides**
-(an implementer's lead, else whoever gets the answer) answers it with "Decide this yourself" (words you typed go with it), closes the card and has
+(an implementer's lead as it runs now, else the asker; with that one gone, the next one up)
+answers it with "Decide this yourself" (words you typed go with it), closes the card and has
 Undo; the asker is told to decide by its lead's rules or ask its lead, that what those rules keep
 for you stays yours, and not to raise the same card again. It is no yes to anything. The button
 stands only on a card an agent raised under `my lead cannot decide this` or `product choice`; a

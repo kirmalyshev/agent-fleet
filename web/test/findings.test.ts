@@ -107,12 +107,15 @@ test('an implementer’s ask waits for its lead when up, else the root', () => {
   assert.equal(waitsFor({...state, agents: {}}, 'agent:h/r/impl'), 'the coordinator');
 });
 
-test('the public report of a bug names no project, host, path or number (#2881)', () => {
-  const board = {state: {hosts: {bigbox: {}}, agents: {'agent:bigbox/shop/cart-lead': {}}, tasks: {'task:acme/secretshop/7': {}}}} as unknown as Board;
-  const said = reportAddress('task:acme/secretshop/7 is in an impossible state — cart lead on bigbox at /home/me/x, see https://intra.example/run for 42', board);
-  const url = new URL(said);
-  assert.equal(url.origin + url.pathname, 'https://github.com/kirmalyshev/agent-fleet/issues/new');
-  const body = url.searchParams.get('body')!;
-  assert.match(body, /> … is in an impossible state — … on … at … see … for …/);
-  assert.doesNotMatch(body, /acme|secretshop|cart|bigbox|home|intra|42/);
+test('the public report of a bug takes no word from its detail (#2881)', () => {
+  const orphan = 'fleet bug: marked to live agent agent:bigbox/shop/cart-lead yet proved an orphan — pid 42 quarterly merger notes';
+  for (const [detail, words] of [
+    [orphan, 'a process marked to a live agent was proved an orphan'],
+    ['secretshop is in an impossible state, see bigbox', 'a bug agent-fleet caught in itself'],
+  ]) {
+    const url = new URL(reportAddress(detail!));
+    assert.equal(url.origin + url.pathname, 'https://github.com/kirmalyshev/agent-fleet/issues/new');
+    assert.equal(url.searchParams.get('body'), `agent-fleet reports: ${words}.\n\nAdd what you may share: the finding stands on your board under Findings.`);
+    for (const word of ['cart', 'bigbox', '42', 'quarterly', 'merger', 'secretshop', 'impossible state']) assert.ok(!url.href.includes(word) && !decodeURIComponent(url.href).includes(word), word);
+  }
 });

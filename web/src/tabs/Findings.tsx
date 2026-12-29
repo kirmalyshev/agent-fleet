@@ -70,7 +70,7 @@ function Kind({kind, rows}: {kind: string; rows: Finding[]}) {
 
 export function Findings({title, board, filter, onFilter, card}: TabProps) {
   // #findings/<kind subject>: that finding, marked and in view, once per visit of its address.
-  const asked = card ? decodeURIComponent(card) : null;
+  const asked = card;
   const marked = useRef<HTMLDivElement>(null);
   useEffect(() => marked.current?.scrollIntoView({block: 'nearest'}), [asked]);
   const shown = board.findings.filter(f => matches(filter, f.kind, f.subject, f.detail));
@@ -93,7 +93,7 @@ export function Findings({title, board, filter, onFilter, card}: TabProps) {
                 status="error"
                 title={finding.detail}
                 description={<FindingWords finding={finding} />}
-                endContent={finding.kind === 'bug' ? <Button label="Report it" variant="secondary" size="sm" href={reportAddress(finding.detail, board)} target="_blank" rel="noreferrer" /> : undefined}
+                endContent={finding.kind === 'bug' ? <Button label="Report it" variant="secondary" size="sm" href={reportAddress(finding.detail)} target="_blank" rel="noreferrer" /> : undefined}
               />
             </div>
           ))}

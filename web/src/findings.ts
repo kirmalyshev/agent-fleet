@@ -92,7 +92,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   "forge-broken": ["you", "The server of a repository's `[forge]` entry cannot be asked, or its token's file is open to others; the detail has what fixes it.", true],
   unproven: ["you", "Grok Build on this machine is of a major version the fleet's guard was not proven on; the detail has the proof script.", true],
   tick: ["you", "No scheduler completes `coordinator tick` on the coordinator's host, so red or conflicting PRs wake nobody; the detail has the scheduler line.", true],
-  bug: ["you", "agent-fleet caught a bug in itself: please file an issue with this line.", true],
+  bug: ["you", "agent-fleet caught a bug in itself.", true],
 };
 
 export type Plain = {who: string | null; next: string; you: boolean};
@@ -195,18 +195,14 @@ export function fleetAlarm(findings: Finding[], tab: string): {found: string; th
 }
 
 /**
- * The page where the person reports a bug the fleet caught, with its line filled in. They send it
- * themselves. Public, so only plain words stay: a name, path, address or number is "…", and so is
- * every word the board knows as a name of a host, project, repository or agent.
+ * The page where the person reports a bug the fleet caught. Opening it sends its address to
+ * GitHub before they have read a word, and the finding's detail can hold a process's command
+ * line: so only our own fixed words go, and the detail is read to pick between them.
  */
-export function reportAddress(detail: string, {state}: Board): string {
-  const named = [state.hosts, state.agents, state.tasks, state.worktrees].flatMap(map => Object.keys(map ?? {}));
-  const known = new Set(named.flatMap(name => name.toLowerCase().split(/[^a-z0-9]+/)));
-  const line = detail
-    .split(/\s+/)
-    .map(word => (/^[A-Za-z']+[,.;:]?$|^—$/.test(word) && !known.has(word.toLowerCase().replace(/\W+$/, '')) ? word : '…'))
-    .join(' ')
-    .replace(/…( …)+/g, '…');
-  const body = `agent-fleet caught a bug in itself:\n\n> ${line}\n\nNames, paths and numbers are left out ("…").`;
-  return `https://github.com/kirmalyshev/agent-fleet/issues/new?${new URLSearchParams({title: 'A bug agent-fleet caught in itself', body})}`;
+export function reportAddress(detail: string): string {
+  const which = detail.startsWith('fleet bug: marked to live agent')
+    ? 'a process marked to a live agent was proved an orphan'
+    : 'a bug agent-fleet caught in itself';
+  const body = `agent-fleet reports: ${which}.\n\nAdd what you may share: the finding stands on your board under Findings.`;
+  return `https://github.com/kirmalyshev/agent-fleet/issues/new?${new URLSearchParams({title: which[0]!.toUpperCase() + which.slice(1), body})}`;
 }

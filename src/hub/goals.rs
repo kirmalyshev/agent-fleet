@@ -1378,10 +1378,11 @@ pub(super) async fn get_goal(
 }
 
 impl Hub {
-    /// `board.goals`, without what the person cleared from the list.
+    /// The projects whose Rules screen answers.
     fn with_rules(&self) -> BTreeSet<String> {
         let dir = self.machine_dir.as_deref();
-        dir.map(rules::connected_projects).unwrap_or_default()
+        dir.map(|d| self.rules_read.connected(d))
+            .unwrap_or_default()
     }
 
     pub(super) fn inbox_shown(&self, items: Vec<InboxItem>) -> Vec<Shown> {
@@ -1397,6 +1398,7 @@ impl Hub {
         items.into_iter().map(shown).collect()
     }
 
+    /// `board.goals`, without what the person cleared from the list.
     pub(super) fn goals_board(&self, now: DateTime<Utc>) -> GoalsBoard {
         let mut goals = board(&self.state, &self.goal_presses.held, self.book.get(), now);
         let with_rules = self.with_rules();

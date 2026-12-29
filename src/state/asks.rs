@@ -1198,18 +1198,31 @@ impl State {
     /// yourself" would read as a yes, an unknown rule and none have no such button.
     fn sent_back_to(&self, ask: &Ask) -> Option<String> {
         let rule = ask.rule.as_deref().unwrap_or_default().trim();
-        if ask.by.starts_with("host:") || !crate::decide::chat_may_close(rule) {
+        (crate::decide::chat_may_close(rule))
+            .then(|| self.decides_sent_back(ask))
+            .flatten()
+    }
+
+    /// Who decides `ask` once the operator sends it back (#2881), for the button and the tells
+    /// alike: an implementer's lead where an agent holds that place now, else the asker. With
+    /// that one gone or stopped on its account, the next one up. `None`: a host asked, or
+    /// nobody is up.
+    pub(crate) fn decides_sent_back(&self, ask: &Ask) -> Option<String> {
+        if ask.by.starts_with("host:") {
             return None;
         }
         let role = self.roles.get(&ask.by);
         let lead = (role.filter(|r| r.level == Level::Implementer))
-            .and_then(|r| r.lead.clone())
-            .filter(|lead| crate::event::is_agent_id(lead));
-        match (lead, self.asker_gone(ask)) {
-            (Some(lead), _) => Some(lead),
-            (None, Some(gone)) => gone.to,
-            (None, None) => Some(self.running_now(&ask.by)),
-        }
+            .and_then(|r| r.lead.as_deref())
+            .filter(|l| *l == COORDINATOR || crate::event::is_agent_id(l));
+        let first = match lead {
+            Some(lead) => self.recipient(lead),
+            None => Some(ask.by.as_str()),
+        };
+        let first = first.map(|a| self.running_now(a));
+        first
+            .filter(|a| self.agents.contains_key(a) && !self.stopped_on_account(a))
+            .or_else(|| self.next_up(&ask.by, |_| false))
     }
 
     /// `ask`'s asker is down, and no agent that is up took its place by a rename or a handoff.
@@ -2379,6 +2392,7 @@ mod tests {
         let (lead, worker) = ("agent:h/s/lead", "agent:h/s/impl");
         let mut s = State::default();
         s.apply(&role(worker, Level::Implementer));
+        s.apply(&up_ev(lead));
         s.roles.get_mut(worker).unwrap().lead = Some(lead.into());
         let mut a = raised("q?");
         a.rule = Some("product choice".into());

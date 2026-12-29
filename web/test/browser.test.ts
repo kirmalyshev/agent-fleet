@@ -605,14 +605,15 @@ test('a hub that fails or does not answer is not told as a used link', async () 
 });
 
 test('a finding has an address of its own, and a bug the fleet caught can be reported (#2881)', async () => {
-  serve({...BOARD, findings: [{kind: 'bug', subject: 'host:studio', detail: 'an impossible state'}]});
+  serve({...BOARD, findings: [{kind: 'bug', subject: 'x/100% y', detail: 'an impossible state'}]});
   try {
     await open('#tab=findings&token=good', {}, async tab => {
       const report = tab.getByRole('link', {name: 'Report it'});
       assert.match((await report.getAttribute('href'))!, /^https:\/\/github\.com\/kirmalyshev\/agent-fleet\/issues\/new\?/);
       assert.equal(await tab.locator('[data-marked]').count(), 0);
-      await tab.evaluate(() => void (location.hash = `findings/${encodeURIComponent('bug host:studio')}`));
+      await tab.evaluate(() => void (location.hash = `findings/${encodeURIComponent('bug x/100% y')}`));
       await tab.locator('[data-marked]').waitFor();
+      assert.equal(await tab.getByText('Handled by you.').count(), 0);
     });
   } finally {
     serve(BOARD);

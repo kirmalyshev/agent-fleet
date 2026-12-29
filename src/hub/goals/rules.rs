@@ -104,9 +104,33 @@ fn models(machine: &Path, checkout: &Path) -> Vec<Start> {
     .collect()
 }
 
-/// Readings of the last [`KEPT`], by project.
+/// Readings of the last [`KEPT`], by project; and which projects have a screen, as of the
+/// machine's fleet.toml they were read from.
 #[derive(Default)]
-pub(crate) struct Readings(std::collections::HashMap<String, (Instant, Rules)>);
+pub(crate) struct Readings(
+    std::collections::HashMap<String, (Instant, Rules)>,
+    std::cell::RefCell<Option<(Stamp, std::collections::BTreeSet<String>)>>,
+);
+
+/// The file's time and size.
+type Stamp = Option<(std::time::SystemTime, u64)>;
+
+impl Readings {
+    /// [`connected_projects`], read again only when the file has changed: the board asks every
+    /// few seconds, under the hub's lock.
+    pub(super) fn connected(&self, machine: &Path) -> std::collections::BTreeSet<String> {
+        let stamp = crate::fleet_config::machine_stamp(machine);
+        let mut kept = self.1.borrow_mut();
+        match &*kept {
+            Some((read, projects)) if *read == stamp => projects.clone(),
+            _ => {
+                let projects = connected_projects(machine);
+                *kept = Some((stamp, projects.clone()));
+                projects
+            }
+        }
+    }
+}
 
 fn word(m: MergeMode) -> &'static str {
     match m {
