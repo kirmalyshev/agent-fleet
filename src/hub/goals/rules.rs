@@ -186,6 +186,26 @@ fn with_roles(src: &str, set: &BTreeMap<String, String>) -> Result<String> {
     Ok(out)
 }
 
+/// Refuses where the machine's file as `text` would not give each role of `set` its class in
+/// `checkout`: what is more specific wins there, and the press would change nothing.
+fn takes_effect(checkout: &Path, text: &str, set: &[(&str, Role, Class)]) -> Result<()> {
+    // Read as the machine's file it would be, from a folder of its own.
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("fleet.toml"), text)?;
+    let (cfg, _) = crate::fleet_config::load_in(checkout, Some(dir.path()))?;
+    let all = cfg.models();
+    for &(key, role, class) in set {
+        match all.iter().find(|m| m.role == role) {
+            Some(m) if m.class == class => {}
+            Some(m) if m.set_in == SetIn::Repository => {
+                bail!("the repository's own file sets {key}: change it there")
+            }
+            _ => bail!("the repository's own file keeps your {key} from counting there"),
+        }
+    }
+    Ok(())
+}
+
 /// "Save" of the models window: each role of `set` gets its class in the machine's file.
 fn set_models(
     machine: &Path,
@@ -199,7 +219,7 @@ fn set_models(
     let (_, checkout) = connected(machine, project)
         .ok_or_else(|| anyhow!("no repository of {project} is connected on the hub"))?;
     let (cfg, _) = crate::fleet_config::load_in(&checkout, Some(machine))?;
-    let all = cfg.models();
+    let mut saved = Vec::new();
     for (key, class) in set {
         let (role, _) = (SET_HERE.iter().find(|(_, k)| k == key))
             .with_context(|| format!("{key} has no model to set here"))?;
@@ -208,11 +228,10 @@ fn set_models(
         if cfg.of_class(*class).is_empty() {
             bail!("your settings name no model of that class");
         }
-        let set_in = all.iter().find(|m| m.role == *role).map(|m| m.set_in);
-        if set_in == Some(SetIn::Repository) {
-            bail!("the repository's own file sets {key}: change it there");
-        }
+        saved.push((key.as_str(), *role, *class));
     }
+    let src = std::fs::read_to_string(machine.join("fleet.toml"))?;
+    takes_effect(&checkout, &with_roles(&src, set)?, &saved)?;
     crate::setup::edit_machine(machine, |src| with_roles(src, set))
         .context("the machine's settings were not changed")
 }
@@ -715,6 +734,17 @@ mod tests {
             got.contains("repository's own file sets project-lead"),
             "{got}"
         );
+        // A repository's looser reader is not taken until the machine's is as loose, so the
+        // saved class would lose to it.
+        let theirs = "[roles]\nreader = \"medium\"\n";
+        std::fs::write(checkout.join(".agent-fleet/fleet.toml"), theirs).unwrap();
+        let cheap = format!("{yours}[profiles.small]\nkind = \"claude\"\n")
+            .replace("[classes]\n", "[classes]\ncheap = [\"small\"]\n");
+        std::fs::write(&file, &cheap).unwrap();
+        let got = refused(save("reader", "cheap", true));
+        assert!(got.contains("repository's own file sets reader"), "{got}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), cheap);
+        save("reader", "medium", true).unwrap();
     }
 
     #[test]
