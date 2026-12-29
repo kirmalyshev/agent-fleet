@@ -13,7 +13,7 @@ use crate::ui::{ago, at, dur, hold};
 use crate::update::short;
 
 mod profiles;
-pub use profiles::profile_findings;
+pub use profiles::{profile_findings, window_findings};
 
 /// Idle, done or blocked this long: the agent is stale.
 pub const STALE: Duration = Duration::hours(2);
@@ -2643,7 +2643,6 @@ pub fn hub_finding(h: &crate::state::HubRuns, now: DateTime<Utc>) -> Option<Find
 pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<Finding> {
     let mut out = Vec::new();
     out.extend(s.hub.as_ref().and_then(|h| hub_finding(h, now)));
-    out.extend(profiles::window_findings(s, now));
     for (name, h) in &s.hosts {
         if !host_live(h.ts, now) {
             continue;

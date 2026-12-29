@@ -555,7 +555,8 @@ stateDiagram-v2
 
 The key's host tells the coordinator once, as `FYI`, while the change is under 24 h old; the id is
 made of the key and the time the new set was first reported, so no later report or restart adds
-another. `doctor` says it for 7 days (`limits-changed`).
+another. `agent-fleet doctor` says it for 7 days (`limits-changed`); the board, the TUI and
+`status` do not show it.
 
 `agent-fleet doctor` also says, for each profile of each connected repository, why a spawn of it
 would be refused now (`profile`), judged on the host it is pinned to, else this one: quota and

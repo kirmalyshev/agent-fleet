@@ -93,6 +93,8 @@ pub use tokens::TokenEntry;
 #[cfg(test)]
 pub use tokens::{Above, Billing, OffList};
 pub use tokens::{TOKEN_DAYS, TokenCount};
+#[cfg(test)]
+pub(crate) use windows::Changed;
 pub use windows::Windows;
 
 /// The hub runs another program than the host of its own machine (#2507).

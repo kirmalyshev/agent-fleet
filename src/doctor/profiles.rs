@@ -15,8 +15,9 @@ use crate::state::State;
 const CHANGE_SHOWN: Duration = Duration::days(7);
 
 /// One line for each program account whose windows changed in the last week. The account is named
-/// by its program alone: a key of another one names its folder or its key file.
-pub(super) fn window_findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
+/// by its program alone: a key of another one names its folder or its key file. For the CLI's
+/// `doctor` alone: the board, the TUI and `status` show what `findings_with` gives (#2876).
+pub fn window_findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     let changed = s.windows.iter().filter_map(|(key, w)| {
         let change = w.change(now).filter(|c| now - c.at < CHANGE_SHOWN)?;
         let (host, kind) = key.split_once(':')?;
@@ -254,6 +255,32 @@ profile = "a"
             .iter()
             .map(|f| (f.kind, f.subject.as_str(), f.detail.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn a_change_of_windows_is_in_the_clis_doctor_alone() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let set = |name: &str| BTreeSet::from([name.to_string()]);
+        s.windows.insert(
+            "h:claude@%2Fsomeone".into(),
+            crate::state::Windows {
+                settled: set("week"),
+                differs: None,
+                changed: Some(crate::state::Changed {
+                    from: set("5h"),
+                    at: now - Duration::days(1),
+                }),
+            },
+        );
+        let got = window_findings(&s, now);
+        assert_eq!(
+            (got[0].kind, got[0].subject.as_str()),
+            ("limits-changed", "h:claude")
+        );
+        let shown = crate::doctor::findings(&s, now);
+        assert!(shown.iter().all(|f| f.kind != "limits-changed"));
+        assert!(window_findings(&s, now + Duration::days(7)).is_empty());
     }
 
     /// A finding is about the profile asked for, however far its fallback chain is spent.
