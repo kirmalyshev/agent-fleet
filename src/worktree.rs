@@ -1071,6 +1071,32 @@ fn why_finished(dir: &Path, of: &Listed, base: &str, b: &str, tip: &str) -> Opti
     finished(of, b, tip, in_main, pushed, behind)
 }
 
+/// Fetches `origin`, noting a failure. True when there is one and it did not answer: what was
+/// last heard of it proves nothing is there still (#2851).
+fn fetch(dir: &Path, notes: &mut Vec<String>) -> bool {
+    if git_within(dir, &["fetch", "origin", "--prune", "--quiet"], FETCH_LIMIT).is_some() {
+        return false;
+    }
+    notes.push("fetch failed, origin may be stale".into());
+    let unheard = git(dir, &["remote", "get-url", "origin"]).is_some();
+    if unheard {
+        notes.push("no branch is deleted as pushed or in main until a fetch answers".into());
+    }
+    unheard
+}
+
+/// [`why_finished`] in a scan: with `origin` unheard only a pull request proves a branch done.
+fn why_scanned(
+    dir: &Path,
+    of: &Listed,
+    base: &str,
+    b: &str,
+    tip: &str,
+    unheard: bool,
+) -> Option<&'static str> {
+    why_finished(dir, of, base, b, tip).filter(|&r| !unheard || r == "pr")
+}
+
 /// `dev clean`'s delete for the one branch `b` of `dir`: only while it is at `tip`, finished by
 /// the same rule, not the default branch and in no worktree. The line said, or why it is kept.
 pub(crate) fn delete_if_finished(
@@ -1101,16 +1127,14 @@ async fn scan(
     groups: &Procs,
 ) -> Result<Scan> {
     let mut notes = Vec::new();
-    if git_within(dir, &["fetch", "origin", "--prune", "--quiet"], FETCH_LIMIT).is_none() {
-        notes.push("fetch failed, origin may be stale".into());
-    }
+    let unheard = fetch(dir, &mut notes);
     let Judging { of, base, default } = judging(slug, dir);
     notes.extend(of.note.clone());
     let prs = &of.prs;
     let Some(list) = git(dir, &["worktree", "list", "--porcelain"]) else {
         bail!("{} is not a git checkout", dir.display());
     };
-    let why = |b: &str, tip: &str| why_finished(dir, &of, &base, b, tip);
+    let why = |b: &str, tip: &str| why_scanned(dir, &of, &base, b, tip, unheard);
     let mut rows = Vec::new();
     for (i, (path, tip, branch)) in crate::scan::parse_worktrees(&list).into_iter().enumerate() {
         let Judged {
@@ -2793,6 +2817,59 @@ mod tests {
             Path::new(&tree).exists() && Path::new(&next).exists(),
             "{out}"
         );
+    }
+
+    /// #2851: with a fetch that failed, a stale remote ref is no proof that a branch is pushed
+    /// or in main.
+    #[tokio::test]
+    async fn no_branch_is_deleted_on_a_remote_ref_a_failed_fetch_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, repo) = (dir.path().join("origin.git"), dir.path().join("repo"));
+        git(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        )
+        .unwrap();
+        git(dir.path(), &["clone", "-q", "origin.git", "repo"]).unwrap();
+        for args in [
+            &["checkout", "-qb", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "i",
+                "--allow-empty",
+            ],
+            &["push", "-q", "origin", "main"],
+            &["remote", "set-head", "origin", "main"],
+            &["branch", "done"],
+        ] {
+            git(&repo, args).unwrap();
+        }
+        let tip = git(&repo, &["rev-parse", "done"]).unwrap();
+        let merged = Pr {
+            tip: tip.clone(),
+            branch: "done".into(),
+            state: "MERGED".into(),
+            number: 1,
+        };
+        let judged = |prs: Vec<Pr>| {
+            let mut notes = Vec::new();
+            let unheard = fetch(&repo, &mut notes);
+            let (open, note) = (Open::Known(Vec::new()), None);
+            let of = Listed { prs, open, note };
+            let why = why_scanned(&repo, &of, "origin/main", "done", &tip, unheard);
+            (why, notes.join("; "))
+        };
+        assert_eq!(judged(Vec::new()).0, Some("in main"));
+        std::fs::rename(&origin, dir.path().join("away.git")).unwrap();
+        let (why, notes) = judged(Vec::new());
+        assert_eq!(why, None);
+        assert!(notes.contains("until a fetch answers"), "{notes}");
+        assert_eq!(judged(vec![merged]).0, Some("pr"));
     }
 
     /// Every time the idle rule reads in `tree`, ten days old.

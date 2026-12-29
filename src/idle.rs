@@ -142,6 +142,9 @@ fn exempt(c: &Config, id: &str, tree: Option<&str>) -> bool {
         .any(|e| e == short(id) || Some(e.as_str()) == base)
 }
 
+/// What `cleanup_missing` says of an agent whose rest is too short.
+pub(crate) const NOT_RESTED: &str = "it has not rested for 5 minutes";
+
 /// The proofs of the `task.ended` cleanup that the fleet state shows and `id` lacks (#2674);
 /// none: a lead's `retire` of it needs no card. The host proves the rest before the pane
 /// closes: its settings, the screen, the tree and the open PRs.
@@ -152,7 +155,7 @@ pub(crate) fn cleanup_missing(s: &State, id: &str, now: DateTime<Utc>) -> Vec<St
     let mut out = Vec::new();
     match a.state {
         AgentState::Idle | AgentState::Done if now - a.since < QUIET_BEFORE_RETIRE => {
-            out.push("it has not rested for 5 minutes".into());
+            out.push(NOT_RESTED.into());
         }
         // `ended_keeps` says that it works.
         AgentState::Idle | AgentState::Done | AgentState::Working => {}
@@ -184,7 +187,8 @@ pub(crate) fn cleanup_off(host: &Host, state: &State, id: &str) -> Option<&'stat
         .then_some("its program's state is only read from a file")
 }
 
-/// How long after its last ask the cleanup asks again for a reviewer whose PR has ended.
+/// How long after its last ask the cleanup asks again for a finished reviewer with a tree of its
+/// own, or one whose PR has ended.
 const LANDED_AGAIN: Duration = Duration::hours(1);
 
 /// Whether the PR the reviewer spawn `sp` was made for is merged or closed.
@@ -281,6 +285,11 @@ pub fn due(
         // ask is made again every `LANDED_AGAIN` while nothing below holds it.
         let landed = sp.is_some_and(|sp| crate::state::borrowed(s, sp) && pr_ended(s, sp));
         let done = finished || (landed && tasks_ended(s, id));
+        // #2830: a finished reviewer with a tree of its own, refused for want of a proof (a
+        // remote that did not answer), is asked again as often.
+        let again = landed
+            || finished
+                && sp.is_some_and(|sp| !sp.request.in_place && !crate::state::borrowed(s, sp));
         if done && sp.is_some_and(|sp| !sp.adopted) && pane_idle {
             let asks: Vec<_> = s.retires_of(id).collect();
             let open = asks.iter().any(|r| r.open());
@@ -292,7 +301,7 @@ pub fn due(
             let asked = asks.iter().any(|r| {
                 r.since >= since
                     && (r.request.decide.is_some()
-                        || r.request.rule.is_some() && (!landed || now - r.since < LANDED_AGAIN))
+                        || r.request.rule.is_some() && (!again || now - r.since < LANDED_AGAIN))
             });
             // Its own review task closes after the post, the reviewer implements no PR, and
             // the retire itself checks its tree.
@@ -925,49 +934,10 @@ pub(crate) async fn idle(host: &Host, state: &State) {
             }
         }
     }
-    // One lookup a pass (#1444), the longest-unasked candidate first. A pass is seconds long,
+    // One lookup at a time (#1444), the longest-unasked candidate first. A pass is seconds long,
     // so one a lookup kept is not looked up again for `PR_LOOK_AGAIN`.
-    let now = Utc::now();
-    let next = {
-        let looked = host.pr_looked.lock().unwrap();
-        let due = |agent: &str| {
-            looked
-                .get(agent)
-                .is_none_or(|(at, kept)| !kept || now - *at >= PR_LOOK_AGAIN)
-        };
-        ripe.into_iter()
-            .filter(|(agent, _)| !retiring && due(agent))
-            .min_by_key(|(agent, _)| looked.get(agent).map(|l| l.0))
-    };
-    if let Some((agent, stretch)) = next {
-        let open = host.open_heads.lock().unwrap().clone();
-        // `gh` blocks: off the loop's thread, which also serves spawns and retires.
-        let repo = find_spawn(state, &agent).map(|sp| sp.request.repo.clone());
-        let listed = tokio::task::spawn_blocking(move || repo.map(|r| open(&r)))
-            .await
-            .map_err(|e| e.to_string());
-        let answer = |_: &str| match &listed {
-            Ok(Some(Ok(prs))) => Ok(prs.clone()),
-            Ok(Some(Err(e))) => Err(anyhow::anyhow!("{e:#}")),
-            Ok(None) => Err(anyhow::anyhow!("no repository")),
-            Err(e) => Err(anyhow::anyhow!("{e}")),
-        };
-        let why = crate::retire::open_pr_keeps(state, &agent, &answer);
-        host.pr_looked
-            .lock()
-            .unwrap()
-            .insert(agent.clone(), (Utc::now(), why.is_some()));
-        let away = host
-            .view()
-            .is_ok_and(|v| v.state.agents.away_since(&agent).is_some());
-        match (why, find_spawn(state, &agent)) {
-            (Some(why), _) => eprintln!("agent-fleet host: idle: {agent} is not retired: {why}"),
-            (None, Some(sp)) if !away => {
-                let rule = Some(crate::state::TASK_ENDED_RULE);
-                ask_retire(host, &agent, &sp.project, rule, stretch).await;
-            }
-            _ => {}
-        }
+    if !retiring {
+        look_up(host, state, ripe).await;
     }
     host.pr_looked
         .lock()
@@ -976,6 +946,74 @@ pub(crate) async fn idle(host: &Host, state: &State) {
     // An agent no longer a candidate starts its clock over.
     let mut quiet = host.quiet.lock().unwrap();
     quiet.0.retain(|id, _| candidates.contains(id));
+}
+
+/// How long a pass waits for a lookup before it goes on without the answer.
+const PR_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Asks whether an open PR keeps the longest-unasked of `ripe`, or takes the answer of the lookup
+/// a former pass left running, and asks for its retire when nothing does. `gh` and `git
+/// ls-remote` block (#2830): all of it runs off the loop's thread, and a pass waits
+/// `PR_ANSWER_WAIT` for it at most.
+async fn look_up(host: &Host, state: &State, ripe: Vec<(String, String)>) {
+    let running = host.pr_asking.lock().unwrap().take();
+    // An answer for a rest that has ended says nothing of this one.
+    let running = running.filter(|a| ripe.iter().any(|(id, s)| *id == a.agent && *s == a.stretch));
+    let asking = running.or_else(|| {
+        let now = Utc::now();
+        let looked = host.pr_looked.lock().unwrap();
+        let due = |agent: &str| {
+            looked
+                .get(agent)
+                .is_none_or(|(at, kept)| !kept || now - *at >= PR_LOOK_AGAIN)
+        };
+        let (agent, stretch) = ripe
+            .into_iter()
+            .filter(|(agent, _)| due(agent))
+            .min_by_key(|(agent, _)| looked.get(agent).map(|l| l.0))?;
+        let open = host.open_heads.lock().unwrap().clone();
+        let repo = find_spawn(state, &agent).map(|sp| sp.request.repo.clone());
+        let (state, id) = (state.clone(), agent.clone());
+        let why = tokio::task::spawn_blocking(move || {
+            let listed = repo.map(|r| open(&r));
+            let answer = |_: &str| match &listed {
+                Some(Ok(prs)) => Ok(prs.clone()),
+                Some(Err(e)) => Err(anyhow::anyhow!("{e:#}")),
+                None => Err(anyhow::anyhow!("no repository")),
+            };
+            crate::retire::open_pr_keeps(&state, &id, &answer)
+        });
+        Some(crate::quiet::PrAsking {
+            agent,
+            stretch,
+            why,
+        })
+    });
+    let Some(mut asking) = asking else { return };
+    let why = match tokio::time::timeout(PR_ANSWER_WAIT, &mut asking.why).await {
+        Ok(Ok(why)) => why,
+        Ok(Err(e)) => Some(format!("the lookup ended: {e}")),
+        Err(_) => {
+            *host.pr_asking.lock().unwrap() = Some(asking);
+            return;
+        }
+    };
+    let crate::quiet::PrAsking { agent, stretch, .. } = asking;
+    host.pr_looked
+        .lock()
+        .unwrap()
+        .insert(agent.clone(), (Utc::now(), why.is_some()));
+    let away = host
+        .view()
+        .is_ok_and(|v| v.state.agents.away_since(&agent).is_some());
+    match (why, find_spawn(state, &agent)) {
+        (Some(why), _) => eprintln!("agent-fleet host: idle: {agent} is not retired: {why}"),
+        (None, Some(sp)) if !away => {
+            let rule = Some(crate::state::TASK_ENDED_RULE);
+            ask_retire(host, &agent, &sp.project, rule, stretch).await;
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -1377,12 +1415,12 @@ mod tests {
         let mut working = s.clone();
         working.agents.get_mut(&reviewer).unwrap().state = AgentState::Working;
         assert!(!retires(&working, now + hour), "it works");
-        // Its own tree: not this way.
+        // Its own tree: a finished reviewer is asked again as often (#2830).
         let mut own = s;
         own.spawns
             .values_mut()
             .for_each(|sp| sp.request.worktree = None);
-        assert!(!retires(&own, now + hour), "not borrowed");
+        assert!(retires(&own, now + hour), "its own tree");
     }
 
     /// #2437: a finished reviewer does not count against its profile's cap.
@@ -1629,10 +1667,10 @@ mod tests {
         );
     }
 
-    /// A refused ask still owns its idle stretch, but work moves the stretch: once that work
-    /// ends, the recorded reviewer's end is due again.
+    /// A refused ask owns its idle stretch for an hour (#2830: a remote that did not answer
+    /// keeps the tree of a finished reviewer only until the next ask); new work ends it at once.
     #[test]
-    fn a_refused_review_retire_is_asked_again_only_after_new_work() {
+    fn a_refused_review_retire_is_asked_again_after_an_hour_or_new_work() {
         let (mut s, reviewer) = reviewed_reviewer();
         let recorded = crate::review::recorded_at(&s, &reviewer).unwrap();
         let ask = |since| {
@@ -1652,16 +1690,30 @@ mod tests {
             .answered(crate::event::RetireOutcome::Refused)
         };
         s.retires.insert("r1".into(), ask(recorded));
-        let acts = |s: &State, id: &str| {
-            due(s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+        let at = |s: &State, id: &str, now| {
+            due(s, "h", now, &|_| Config::default(), &|_| false)
                 .into_iter()
                 .filter(|(got, _)| got == id)
                 .collect::<Vec<_>>()
         };
+        let after = |m| recorded + Duration::minutes(m);
+        assert!(at(&s, &reviewer, after(59)).is_empty(), "within the hour");
+        let again = at(&s, &reviewer, after(61));
         assert!(
-            acts(&s, &reviewer).is_empty(),
-            "the same idle stretch is not asked twice"
+            matches!(again.as_slice(), [(_, Act::RetireReviewed)]),
+            "{again:?}"
         );
+        let mut open = s.clone();
+        let asked = crate::retire_state::Retire::requested(
+            s.retires["r1"].request.clone(),
+            "host:h".into(),
+            "p".into(),
+            after(61),
+            None,
+        );
+        open.retires.insert("r2".into(), asked);
+        assert!(at(&open, &reviewer, after(125)).is_empty(), "one is open");
+        let acts = |s: &State, id: &str| at(s, id, after(30));
         s.agents.get_mut(&reviewer).unwrap().worked = Some(recorded + Duration::seconds(1));
         assert!(
             matches!(acts(&s, &reviewer).as_slice(), [(_, Act::RetireReviewed)]),
@@ -2251,6 +2303,38 @@ mod tests {
         assert_eq!(looks(), 3);
     }
 
+    /// #2830: a lookup that does not answer holds no pass: the pass goes on, and a later one
+    /// takes the answer. No second lookup is started meanwhile.
+    #[tokio::test]
+    async fn a_lookup_that_hangs_does_not_hold_the_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = looks.clone();
+        *host.open_heads.lock().unwrap() = Arc::new(move |_: &str| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let waited = std::time::Duration::from_secs(60);
+            let _ = held.lock().unwrap().recv_timeout(waited);
+            Ok(Vec::new())
+        });
+        let s = ended();
+        let start = std::time::Instant::now();
+        quiet_passes(&host, &s).await;
+        idle(&host, &s).await;
+        assert!(start.elapsed() < std::time::Duration::from_secs(40));
+        assert!(retire_asks(&host).is_empty());
+        assert_eq!(looks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        release.send(()).unwrap();
+        idle(&host, &s).await;
+        assert_eq!(retire_asks(&host).len(), 1);
+    }
+
     /// #1444: GitHub has a PR open (or draft, which `--state open` lists too) on the agent's
     /// branch and no `READY` ever bound it: kept, wherever the PR's head moved. A lookup that
     /// fails keeps it. No open PR on its branch, merged or closed: retired.
@@ -2337,6 +2421,153 @@ mod tests {
         .into_iter()
         .filter(|(id, _)| id == "agent:h/s/a")
         .collect()
+    }
+
+    /// Folds what the host reports of `id` `mins` after `t0`.
+    fn reports(s: &mut State, id: &str, mins: i64, to: AgentState) {
+        let body = Known::AgentState(crate::event::AgentStateChanged {
+            bg_job: None,
+            session: None,
+            agent: id.into(),
+            state: to,
+        });
+        let mut e = ev("host:h", body).into_event();
+        e.ts = t0() + Duration::minutes(mins);
+        s.apply(&e);
+    }
+
+    /// The same life seen up again, as a restarted host reports it.
+    fn up_again(s: &mut State, id: &str, mins: i64, to: AgentState) {
+        let body = Known::AgentUp(AgentUp {
+            agent: id.into(),
+            host: "h".into(),
+            kind: None,
+            state: to,
+            pane: None,
+        });
+        let mut e = ev("host:h", body).into_event();
+        e.ts = t0() + Duration::minutes(mins);
+        s.apply(&e);
+    }
+
+    /// #2858: `idle` and `done` are one rest, so what was rung stays rung over a change between
+    /// them, at a report and at a re-up; work and a new rest ring again. IDLE, HELD and the
+    /// root's WAKE share the ring memory.
+    #[test]
+    fn a_flap_between_idle_and_done_rings_nobody_again() {
+        const A: &str = "agent:h/s/a";
+        let ring_of = |s: &State| acts(s, 600, Config::default()).len();
+        for held in [false, true] {
+            for re_up in [false, true] {
+                let mut s = state();
+                spawned(&mut s, A);
+                // The life every later `agent.up` continues.
+                up_again(&mut s, A, 0, AgentState::Idle);
+                s.roles.insert(A.into(), state().roles[A].clone());
+                if held {
+                    let blocker = crate::state::Blocker {
+                        task: None,
+                        what: "waits the operator".into(),
+                        owner: None,
+                        unblocks_when: None,
+                        wake_at: None,
+                        pid: None,
+                        started: None,
+                        by: A.into(),
+                        since: t0(),
+                    };
+                    s.blockers.insert("b1".into(), blocker);
+                }
+                let got = acts(&s, 20, Config::default());
+                let [(_, Act::Ring { kind, text, .. })] = &got[..] else {
+                    panic!("{got:?}")
+                };
+                assert_eq!(*kind, if held { "HELD" } else { "IDLE" });
+                let at = t0() + Duration::minutes(20);
+                match held {
+                    true => held_rung(&mut s, A, at, text, 1),
+                    false => rung(&mut s, A, at),
+                }
+                for n in 0..10 {
+                    let to = [AgentState::Done, AgentState::Idle][n % 2];
+                    reports(&mut s, A, 21 + n as i64, to);
+                    assert_eq!(ring_of(&s), 0, "held {held}, flap {n}");
+                    if re_up {
+                        let other = [AgentState::Idle, AgentState::Done][n % 2];
+                        up_again(&mut s, A, 21 + n as i64, other);
+                        assert_eq!(ring_of(&s), 0, "held {held}, re-up {n}");
+                    }
+                }
+                reports(&mut s, A, 40, AgentState::Working);
+                reports(&mut s, A, 41, AgentState::Done);
+                assert_eq!(ring_of(&s), 1, "held {held}: a new rest");
+            }
+        }
+    }
+
+    /// #2858: 6 minutes of `done` and `idle` in turn every 30 s ring the lead once at most.
+    #[test]
+    fn six_minutes_of_flaps_ring_idle_once() {
+        const A: &str = "agent:h/s/a";
+        let mut s = state();
+        spawned(&mut s, A);
+        let mut idles = 0;
+        for n in 0..(2 * 26) {
+            let mins = n / 2;
+            reports(
+                &mut s,
+                A,
+                mins,
+                [AgentState::Done, AgentState::Idle][n as usize % 2],
+            );
+            let rung_now = acts(&s, mins, Config::default());
+            if matches!(rung_now[..], [(_, Act::Ring { kind: "IDLE", .. })]) {
+                idles += 1;
+                rung(&mut s, A, t0() + Duration::minutes(mins));
+            }
+        }
+        assert_eq!(idles, 1);
+    }
+
+    #[test]
+    fn a_flap_does_not_wake_the_root_again() {
+        let root = "agent:h/s/lead";
+        let mut s = state();
+        s.agents.remove("agent:h/s/a");
+        let mut role = state().roles["agent:h/s/a"].clone();
+        role.level = crate::event::Level::RootCoordinator;
+        role.lead = None;
+        s.roles.insert(root.into(), role);
+        let task = crate::state::task_for_test(
+            "p",
+            "t",
+            crate::event::TaskState::Working,
+            Some(root.into()),
+            t0(),
+        );
+        s.tasks.insert("task:p/t".into(), task);
+        let wakes = |s: &State| {
+            due(
+                s,
+                "h",
+                t0() + Duration::minutes(600),
+                &|_| Config::default(),
+                &|_| false,
+            )
+            .into_iter()
+            .filter(|(_, a)| matches!(a, Act::Ring { kind: "WAKE", .. }))
+            .count()
+        };
+        assert_eq!(wakes(&s), 1);
+        rung(&mut s, root, t0() + Duration::minutes(30));
+        for n in 0..10 {
+            let to = [AgentState::Done, AgentState::Idle][n % 2];
+            reports(&mut s, root, 31 + n as i64, to);
+            assert_eq!(wakes(&s), 0, "flap {n}");
+        }
+        reports(&mut s, root, 50, AgentState::Working);
+        reports(&mut s, root, 51, AgentState::Idle);
+        assert_eq!(wakes(&s), 1);
     }
 
     #[test]
@@ -3383,7 +3614,7 @@ mod tests {
             )
             .answered(crate::event::RetireOutcome::Refused),
         );
-        // idle -> done at +15: a.since moves past the retire, the refusal still stands
+        // `since` past the retire, with no work between: the refusal still stands
         s.agents.get_mut("agent:h/s/a").unwrap().since = t0() + Duration::minutes(15);
         let on = opted_in();
         assert!(!acts(&s, 40, on).iter().any(|(_, a)| *a == Act::RetireEnded));

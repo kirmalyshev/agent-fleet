@@ -466,7 +466,11 @@ agent-fleet repo add team/app ~/code/app --forge gitlab --url https://git.exampl
 `origin` that is not on GitHub. It writes `[forge."team/app"]`, names a token's file of its own
 under the config folder, and asks the server at once, as `doctor` does. The token is never typed
 into the fleet: it prints the command that writes the file, for your own terminal and not an
-agent's chat. An entry that is there is not written over.
+agent's chat. An entry that is there is not written over; `required_jobs` alone is added to one that
+has none.
+
+`agent-fleet setup` takes `--forge`, `--url` and `--required-job` too, asks for the first two on a
+terminal, and ends by saying what still stands between the fleet and the server.
 
 A Developer's token on GitLab merges only if the main branch lets Developers push, which opens it to
 every Developer of the project; a Maintainer's works with the usual protection, and can also change
@@ -615,7 +619,9 @@ the agent; an instance that cannot be read keeps it, and is named.
 These cover the connected repositories, the checkouts the host reports, and the one you are in.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A tip on no remote that is behind the head of a merged PR
-of that branch (commits added on GitHub after the last push) is finished too. A branch with an open
+of that branch (commits added on GitHub after the last push) is finished too. After a `git fetch` that
+failed, only a PR proves a branch finished: what was last heard of `origin` is no proof that the work
+is there still. A branch with an open
 PR, anyone's, or with commits nowhere else, is never deleted. When the list of PRs cannot be had
 (`gh` fails, or 1000 or more are open, so the list may be cut short), no branch counts as finished,
 and one line says so; the next `clean` that gets the list takes them. The same holds for a
@@ -946,12 +952,15 @@ details. A change of `[prices]` takes a restart of the hub.
 ### What the cleanups freed
 
 Closing an agent removes its scratch folder, but not a repository in it that could be somebody's
-work: one whose remote is an address or a path outside the temp dirs. The folder is then moved to
-`.held` beside the sessions' folders, and each such repository is removed only when the host proves
+work: one whose remote is an address or a path outside the temp dirs, or a worktree whose
+repository cannot be read. It is looked for in every folder, build output and packages too, and a
+folder the host cannot look into counts as work. The scratch folder is then moved to `.held` beside
+the sessions' folders, and each such repository is removed only when the host proves
 it holds nothing unique: every commit on the connected checkout's remote, nothing uncommitted or
 stashed, no hook or setting of its own, every ignored file equal to the checkout's. What stays is
 told to the agent's lead with the failing proof and listed by `doctor`; push or copy what is
 needed, then delete the folder.
+Nothing mounted in a scratch folder is removed: unmount it, then delete the folder.
 The sweep and a retire remove a copy by the same proof: an ignored file equal to the checkout's
 does not keep it, a differing one does and is named. A repository with no remote, or one in a
 temp dir, is taken for a test's and goes with the folder.
@@ -2593,7 +2602,10 @@ any profile, and then needs `--reason` too.
    `review.verdict` the gate reads and posts the `VERDICT:` comment as the trail. The host
    spawns the reviewer when the worker's profile in fleet.toml carries `review = "sonnet"`
    (or another reviewer profile). A profile without `review` gets no host reviewer at `READY`
-   and `merge` owes it no review: a lead or the root decides. Any other reviewer started by hand
+   and `merge` owes it no review: a lead or the root decides. While a reviewer named for the PR is
+   up and can review it, the host asks that one and starts none of its own; when it cannot, the
+   host sees to the review and the worker's lead hears why. A `READY` tell of a named reviewer that
+   was started as a reviewer and owns no other task makes it no author. Any other reviewer started by hand
    with `agent-fleet spawn` is an ordinary implementer, and its review and verdict do not count
    until it is named. `agent-fleet spawn <owner/repo> --reviews <owner/repo>#<pr>` starts a
    reviewer and names it in one step. The legacy `reviewer` one, spawned in the PR's repository

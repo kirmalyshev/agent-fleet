@@ -249,11 +249,14 @@ impl Prover {
     /// A linked worktree is no copy: its commits live in its repository. What would go with its
     /// folder is what is not committed, and what git ignores.
     async fn judge_worktree(&mut self, dir: &Path) -> Verdict {
-        let common = repos::common_dir(dir);
+        // Two that cannot be read are not one repository.
+        let Some(common) = repos::common_dir(dir) else {
+            return Verdict::failing("its repository cannot be read");
+        };
         let checkout = self
             .checkouts
             .iter()
-            .find(|c| repos::common_dir(c).map(|d| real(&d)) == common);
+            .find(|c| repos::common_dir(c).is_some_and(|d| real(&d) == common));
         let Some(checkout) = checkout.cloned() else {
             return Verdict::failing("a worktree of no connected checkout");
         };
@@ -1182,6 +1185,22 @@ mod tests {
         Box::pin(async { Ok(false) })
     }
 
+    /// #2567: a worktree and a checkout that both cannot be read are not one repository.
+    #[tokio::test]
+    async fn two_unreadable_repositories_do_not_match() {
+        let t = tempfile::tempdir().unwrap();
+        let (tree, checkout) = (t.path().join("tree"), t.path().join("checkout"));
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(tree.join(".git"), "not a pointer").unwrap();
+        let mut prover = Prover::new(&[checkout], no_pr);
+        let verdict = prover.judge(&tree, &BTreeSet::new()).await;
+        assert_eq!(
+            verdict.fails.as_deref(),
+            Some("its repository cannot be read")
+        );
+    }
+
     /// Says the commit is a PR's, and changes the clone's `.env` while it is being asked.
     fn a_pr_while_env_changes<'a>(dir: &'a Path, _: &'a str) -> Answer<'a> {
         Box::pin(async move {
@@ -1578,7 +1597,7 @@ mod tests {
     async fn a_test_folders_repository_with_a_made_up_remote_goes_unless_a_checkout_has_it() {
         let f = Fixture::new();
         for (at, url) in [
-            (".tmpAbc/co", "https://github.com/o/r"),
+            (".tmpAbc123/co", "https://github.com/o/r"),
             ("forge/co", "http://127.0.0.1:1/team/app"),
         ] {
             put(
@@ -1592,7 +1611,7 @@ mod tests {
         let held = held_dirs(&f.base, "h")[0].0.clone();
         let got = f.settle(&held, no_pr).await;
         assert_eq!((got.kept.len(), got.rubbish), (1, 2), "{got:?}");
-        assert!(held.join(".tmpReal/.git").is_dir() && !held.join(".tmpAbc").exists());
+        assert!(held.join(".tmpReal/.git").is_dir() && !held.join(".tmpAbc123").exists());
     }
 
     #[tokio::test]

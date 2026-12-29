@@ -2107,7 +2107,8 @@ pub struct LeadRead {
 
 /// Why the log forbids handing lead `id` over by force (#2506): the ask read, at rest since it
 /// was sent, no answer and no person's words unread, no person's words within the hour. `Ok`:
-/// the first read ask of this session.
+/// the first read ask of this session. An ask sent before the lead's present spawn was asked
+/// for is its predecessor's (#2847): the old size can still stand under the name.
 pub fn force_refusal(
     state: &State,
     id: &str,
@@ -2122,10 +2123,12 @@ pub fn force_refusal(
         return Err("its context size cannot be read");
     };
     let asked = lead_rotate_ref(&lead_ask_session(state, id, Some(size)));
+    let spawned = state.spawn_of(id).map(|sp| sp.since);
     let read = state
         .mail
         .values()
         .filter(|m| m.msg.to == id && m.msg.kind == "ROTATE" && m.msg.reference == asked)
+        .filter(|m| spawned.is_none_or(|at| m.msg.since >= at))
         .filter_map(|m| match m.state() {
             MailState::Read { at, .. } => Some(LeadRead {
                 sent: m.msg.since,
@@ -4820,6 +4823,36 @@ mod tests {
         working.agents.get_mut(lead).unwrap().state = AgentState::Working;
         assert!(why(&working).contains("at rest since"));
         assert!(!matches!(s.mail["1"].state(), MailState::Sent));
+        // A replacement under the old name, rested 20 minutes, with the old size still on the
+        // wire and the old ask read: that ask was its predecessor's (#2847).
+        let spawned = |at: i64| {
+            let request: crate::event::SpawnRequested = serde_json::from_value(json!({
+                "name": "lead", "agent": lead, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "b", "profile": "p", "brief": "x", "why": "w", "takes_name": true,
+            }))
+            .unwrap();
+            let mut e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(request)),
+            )
+            .into_event();
+            e.ts = ago(at);
+            let mut s = s.clone();
+            s.apply(&e);
+            s.agents.get_mut(lead).unwrap().since = ago(20);
+            s
+        };
+        let replacement = why(&spawned(25));
+        assert!(
+            replacement.contains("has not read the ask"),
+            "{replacement}"
+        );
+        // Asked of the one that is there, the same ask counts.
+        assert_eq!(why(&spawned(200)), "forced");
     }
 
     fn coordinator_state(host: &str, kind: Option<&str>) -> State {

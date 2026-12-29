@@ -128,17 +128,6 @@ struct Done {
     branch: Option<String>,
 }
 
-/// Where to fetch `slug` from: GitHub over the transport `origin` uses (ssh or https).
-fn fetch_remote(origin: &str, slug: &str) -> String {
-    if origin.starts_with("git@github.com:") {
-        format!("git@github.com:{slug}.git")
-    } else if origin.starts_with("ssh://git@github.com/") {
-        format!("ssh://git@github.com/{slug}.git")
-    } else {
-        format!("https://github.com/{slug}.git")
-    }
-}
-
 async fn worktree_create(
     host: &Host,
     checkout: &Path,
@@ -841,16 +830,12 @@ async fn run_spawn(
             .await
             .is_err()
         {
-            let remote = if slug.eq_ignore_ascii_case(&r.repo) {
-                "origin".to_string()
-            } else {
-                // The same transport the checkout's own origin uses, so a private repository
-                // is fetched with the credentials that already work here (#629).
-                let origin = git(&checkout, &["remote", "get-url", "origin"])
-                    .await
-                    .unwrap_or_default();
-                fetch_remote(origin.trim(), slug)
-            };
+            // The same transport the checkout's own origin uses, so a private repository is
+            // fetched with the credentials that already work here (#629).
+            let origin = git(&checkout, &["remote", "get-url", "origin"])
+                .await
+                .unwrap_or_default();
+            let remote = crate::forge::pr_remote(&origin, &r.repo, slug);
             let head = crate::forge::pr_ref(slug, *pr);
             git(&checkout, &["fetch", "-q", &remote, &head])
                 .await
@@ -1237,10 +1222,54 @@ async fn proven_cutoff_tree(
     Some(tree)
 }
 
+/// A process's start time is coarse (on Linux the boot time is in whole seconds), so a shell of
+/// this very start can read as a little older than it.
+const START_SLACK: chrono::Duration = chrono::Duration::seconds(2);
+
+fn born_since(started: Option<DateTime<Utc>>, since: DateTime<Utc>) -> bool {
+    started.is_some_and(|at| at >= since - START_SLACK)
+}
+
+/// Whether the shell of `pane` began with the start made at `since` or after it: a name and a
+/// label outlive a life, so they alone prove nothing of this start (#2851).
+async fn pane_of_start(mux: &crate::mux::Mux, pane: &str, since: Option<DateTime<Utc>>) -> bool {
+    let target = json!({ "pane_id": pane });
+    let Ok(info) = herdr_call(mux, "pane.process_info", target).await else {
+        return false;
+    };
+    let shell = info["process_info"]["shell_pid"].as_u64();
+    let shell = shell.and_then(|p| u32::try_from(p).ok());
+    let (Some(shell), Some(since)) = (shell, since) else {
+        return false;
+    };
+    let started = crate::scan::Procs::read()
+        .0
+        .get(&shell)
+        .and_then(|p| p.started);
+    born_since(started, since)
+}
+
+/// The panes of window `target`: herdr lists every pane with its workspace, tmux those of one
+/// window. `Err` of a multiplexer that cannot say, or of a window that is gone.
+async fn window_panes(mux: &crate::mux::Mux, listed: bool, target: &str) -> Result<Vec<String>> {
+    let (method, params) = match listed {
+        true => ("pane.list", json!({})),
+        false => ("workspace.panes", json!({ "workspace_id": target })),
+    };
+    let got = herdr_call(mux, method, params).await?;
+    let panes = got["panes"].as_array().context("no panes")?;
+    Ok(panes
+        .iter()
+        .filter(|p| !listed || p["workspace_id"].as_str() == Some(target))
+        .filter_map(|p| p["pane_id"].as_str().map(str::to_string))
+        .collect())
+}
+
 /// Hands back what a spawn cut off by the restart took — never a raw kill, and never anything
 /// that is not proved the attempt's own. The pane closes only when the mux shows it named for
-/// this agent with no agent running in it; the workspace only the one the spawn's label names
-/// (the attempt's own window) or, on a proven fresh tree, the mux's window on that tree. The
+/// this agent with no agent running in it, and its shell began since the start; the workspace
+/// only the one the spawn's label names with every pane's shell born since then (the attempt's
+/// own window) or, on a proven fresh tree, the mux's window on that tree. The
 /// tree and branch go only through `reclaim`'s guards — no unpushed commits, a clean tree, no
 /// agent inside, a tree the ownership table reads dead — on a tree the spawn marker proves this attempt made; a handoff's branch is
 /// the replaced agent's work and is never deleted. What cannot be proved stays, and the
@@ -1277,7 +1306,13 @@ async fn undo_cutoff(
         if a["name"].as_str() == Some(r.name.as_str())
             && let Some(pane) = a["pane_id"].as_str()
         {
-            let _ = herdr_call(&host.cfg.mux, "pane.close", json!({ "pane_id": pane })).await;
+            if pane_of_start(&host.cfg.mux, pane, since).await {
+                let _ = herdr_call(&host.cfg.mux, "pane.close", json!({ "pane_id": pane })).await;
+            } else {
+                left.push(format!(
+                    "its pane {pane} is not proved this start's, and stays"
+                ));
+            }
         }
     }
     let fresh = r.worktree.is_none() && !r.in_place;
@@ -1319,20 +1354,19 @@ async fn undo_cutoff(
             left.push(format!("its tree {t} is on no branch, and stays"));
         }
     }
-    // The window the attempt opened is its own wherever it sits, and the label is its proof:
-    // close it always. The running-agent check on `r.name` above covers it: the fleet never
-    // moves an agent into another window, so the only agent that window can hold is the
-    // attempt's own, and undo has already returned when it runs. Where `reclaim` or the
-    // tree removal already took it the close is a harmless not-found; a window the mux
-    // refuses as not its own is exactly the one that must stay.
+    // The window the attempt opened goes wherever it sits. Its label alone may be an earlier
+    // life's of the name, so every pane in it must be of this start. Where `reclaim` or the
+    // tree removal already took it there is nothing to do; a window the mux refuses as not its
+    // own is exactly the one that must stay.
     let label = label_of(r);
     // Real herdr closes workspaces by id only — a label is `workspace_not_found` there, and
     // the window would leak. Where the mux lists workspaces the label resolves to its id
     // first, exactly one match: a close that guesses between two can kill the wrong agent's.
     // The embedded muxes have no `workspace.list`; they resolve a name in the close itself.
-    let mut target = label.clone();
-    let mut close = true;
+    let mut target = Some(label.clone());
+    let mut listed = false;
     if let Ok(list) = herdr_call(&host.cfg.mux, "workspace.list", json!({})).await {
+        listed = true;
         let hits: Vec<String> = list["workspaces"]
             .as_array()
             .into_iter()
@@ -1345,18 +1379,32 @@ async fn undo_cutoff(
                 "its window {label:?} is one of {} of that label, and stays",
                 hits.len()
             ));
-            close = false;
-        } else if let Some(id) = hits.into_iter().next() {
-            target = id;
         }
+        target = hits.first().filter(|_| hits.len() == 1).cloned();
     }
-    if close {
-        let _ = herdr_call(
-            &host.cfg.mux,
-            "workspace.close",
-            json!({ "workspace_id": target }),
-        )
-        .await;
+    if let Some(target) = target {
+        let panes = window_panes(&host.cfg.mux, listed, &target).await;
+        let ours = match &panes {
+            Ok(panes) => {
+                let mut all = !panes.is_empty();
+                for pane in panes {
+                    all = all && pane_of_start(&host.cfg.mux, pane, since).await;
+                }
+                all
+            }
+            Err(_) => false,
+        };
+        let gone = panes
+            .as_ref()
+            .is_err_and(|e| crate::mux::mux_gone(e, &["workspace_not_found"]));
+        if ours {
+            let params = json!({ "workspace_id": target });
+            let _ = herdr_call(&host.cfg.mux, "workspace.close", params).await;
+        } else if !gone {
+            left.push(format!(
+                "its window {label:?} is not proved this start's, and stays"
+            ));
+        }
     }
     if left.is_empty() {
         None
@@ -3239,24 +3287,6 @@ pub(crate) mod tests {
         assert!(b.starts_with("do it\n\n"));
         assert!(b.contains("AGENT_FLEET_AGENT=w-1 AGENT_FLEET_PROJECT=proj"));
         assert_eq!(super::shellless_brief("do it", &[]), "do it");
-    }
-
-    #[test]
-    fn a_cross_repository_fetch_uses_the_transport_of_origin() {
-        use super::fetch_remote;
-        assert_eq!(
-            fetch_remote("git@github.com:o/a.git", "o/b"),
-            "git@github.com:o/b.git"
-        );
-        assert_eq!(
-            fetch_remote("ssh://git@github.com/o/a", "o/b"),
-            "ssh://git@github.com/o/b.git"
-        );
-        assert_eq!(
-            fetch_remote("https://github.com/o/a", "o/b"),
-            "https://github.com/o/b.git"
-        );
-        assert_eq!(fetch_remote("", "o/b"), "https://github.com/o/b.git");
     }
 
     #[test]
@@ -10354,7 +10384,10 @@ profile = "devin"
         let list = json!({ "result": { "worktrees": [
             { "path": crate::scan::real(&wt.to_string_lossy()), "branch": "dv-7", "open_workspace_id": "ws-cut" }
         ] } });
-        let (host, stub) = run(dir.path(), &[("worktree.list", vec![list])]).await;
+        let shell = Shell::born_now();
+        let mut script = own_window(&["ws-cut"], &[shell.pid()]);
+        script.push(("worktree.list", vec![list]));
+        let (host, stub) = run(dir.path(), &script).await;
         let id = asked(&host, &req(None));
         let note = undo_cutoff(&host, &id, &req(None), started(), &State::default()).await;
         assert!(note.is_none(), "nothing left: {note:?}");
@@ -10518,7 +10551,9 @@ profile = "devin"
         let co = checkout(dir.path());
         let mut r = req(None);
         r.in_place = true;
-        let (host, stub) = run(dir.path(), &[]).await;
+        let shell = Shell::born_now();
+        let script = own_window(&["ws-own"], &[shell.pid()]);
+        let (host, stub) = run(dir.path(), &script).await;
         undo_cutoff(&host, "req1", &r, started(), &State::default()).await;
         assert!(co.exists() && !branch_gone(&co, "main"));
         let calls = stub.calls.lock().unwrap().clone();
@@ -10528,7 +10563,7 @@ profile = "devin"
         );
         let close = calls.iter().find(|(m, _)| m == "workspace.close");
         assert!(close.is_some(), "the attempt's window closes: {calls:?}");
-        assert_eq!(close.unwrap().1["workspace_id"], "dv-7 #7", "{calls:?}");
+        assert_eq!(close.unwrap().1["workspace_id"], "ws-own", "{calls:?}");
     }
 
     /// #729 must-fix 3: a borrowed tree (the author's, or a handoff's still-live tree) is not
@@ -10566,11 +10601,9 @@ profile = "devin"
     async fn the_label_close_resolves_to_the_workspaces_id() {
         let dir = tempfile::tempdir().unwrap();
         let (_co, _wt) = cutoff_tree(dir.path());
-        let list = json!({ "result": { "workspaces": [
-            { "label": "dv-7 #7", "workspace_id": "w99" },
-            { "label": "someone else", "workspace_id": "w42" }
-        ] } });
-        let (host, stub) = run(dir.path(), &[("workspace.list", vec![list])]).await;
+        let shell = Shell::born_now();
+        let script = own_window(&["w99"], &[shell.pid()]);
+        let (host, stub) = run(dir.path(), &script).await;
         undo_cutoff(&host, "req1", &req(None), started(), &State::default()).await;
         let calls = stub.calls.lock().unwrap().clone();
         let close = calls.iter().find(|(m, _)| m == "workspace.close");
@@ -10624,6 +10657,103 @@ profile = "devin"
         );
     }
 
+    /// A process that stands for a pane's shell, born now.
+    struct Shell(std::process::Child);
+
+    impl Shell {
+        fn born_now() -> Shell {
+            Shell(
+                std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for Shell {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The replies of a herdr with a window of the spawn's label for each id of `ids`, one
+    /// pane for each of `shells` in the first, and `shells` as their shells, in that order.
+    fn own_window(ids: &[&str], shells: &[u32]) -> Vec<(&'static str, Vec<Value>)> {
+        let label = label_of(&req(None));
+        let windows: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({ "label": label, "workspace_id": id }))
+            .collect();
+        let panes: Vec<Value> = (0..shells.len())
+            .map(|n| json!({ "pane_id": format!("w:{n}"), "workspace_id": ids.first() }))
+            .collect();
+        let processes = shells
+            .iter()
+            .map(|pid| json!({ "result": { "process_info": { "shell_pid": pid } } }))
+            .collect();
+        vec![
+            (
+                "workspace.list",
+                vec![json!({ "result": { "workspaces": windows } })],
+            ),
+            ("pane.list", vec![json!({ "result": { "panes": panes } })]),
+            ("pane.process_info", processes),
+        ]
+    }
+
+    /// #2851: both sides of the slack a coarse start time is given.
+    #[test]
+    fn a_shell_is_of_a_start_from_two_seconds_before_it() {
+        let since = Utc::now();
+        let s = chrono::Duration::seconds;
+        assert!(born_since(Some(since - s(2)), since));
+        assert!(born_since(Some(since + s(60)), since));
+        assert!(!born_since(Some(since - s(3)), since));
+        assert!(!born_since(None, since));
+    }
+
+    /// #2851: a pane and a window of the spawn's name may be an earlier life's: with one shell
+    /// older than the start, both stay and the answer says so.
+    #[tokio::test]
+    async fn a_pane_or_window_older_than_the_start_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, _wt) = cutoff_tree(dir.path());
+        let at_shell = json!({ "result": { "agent": {
+            "name": "dv-7", "agent_status": "idle", "pane_id": "w:0" } } });
+        let shell = Shell::born_now();
+        // The named pane's shell is as old as the machine; in the window one is new and one is
+        // not.
+        let mut script = own_window(&["ws"], &[shell.pid(), 1]);
+        script.retain(|(m, _)| *m != "pane.process_info");
+        let info = |pid: u32| json!({ "result": { "process_info": { "shell_pid": pid } } });
+        script.push((
+            "pane.process_info",
+            vec![info(1), info(shell.pid()), info(1)],
+        ));
+        script.push(("agent.get", vec![at_shell]));
+        let (host, stub) = run(dir.path(), &script).await;
+        let note = undo_cutoff(&host, "req1", &req(None), started(), &State::default()).await;
+        let calls = stub.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c == "pane.close" || c == "workspace.close"),
+            "{calls:?}"
+        );
+        let note = note.unwrap_or_default();
+        assert!(note.contains("its pane w:0 is not proved"), "{note}");
+        assert!(
+            note.contains("its window \"dv-7 #7\" is not proved"),
+            "{note}"
+        );
+    }
+
     /// #729: the pane the attempt named before it died is closed even where no worktree list
     /// answers — `agent.get` finds it by its fleet name, as `adopted_pane` does for adoption.
     #[tokio::test]
@@ -10632,7 +10762,10 @@ profile = "devin"
         let (_co, _wt) = cutoff_tree(dir.path());
         let at_shell = json!({ "result": { "agent": {
             "name": "dv-7", "agent_status": "idle", "pane_id": "w:9" } } });
-        let (host, stub) = run(dir.path(), &[("agent.get", vec![at_shell])]).await;
+        let shell = Shell::born_now();
+        let mut script = own_window(&[], &[shell.pid()]);
+        script.push(("agent.get", vec![at_shell]));
+        let (host, stub) = run(dir.path(), &script).await;
         undo_cutoff(&host, "req1", &req(None), started(), &State::default()).await;
         let calls = stub.calls.lock().unwrap().clone();
         let close = calls.iter().find(|(m, _)| m == "pane.close");

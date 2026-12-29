@@ -21,6 +21,7 @@ use crate::{doctor, fleet_config, kill, platform, setup, ui};
 mod board;
 mod chat;
 mod closing;
+mod elsewhere;
 mod made;
 mod merge_mode;
 mod proof;

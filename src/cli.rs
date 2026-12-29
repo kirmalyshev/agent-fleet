@@ -366,6 +366,17 @@ pub(crate) enum Cmd {
         /// The checkout's `origin` is on no forge: connect it with none, only git.
         #[arg(long)]
         no_forge: bool,
+        /// The checkout's `origin` is not on GitHub: the server that holds it, or `none` for
+        /// only git.
+        #[arg(long, value_parser = ["gitlab", "onedev", "none"], conflicts_with_all = ["check", "remove", "no_forge", "chat_skill", "guide"])]
+        forge: Option<String>,
+        /// The project's address there, `https://<server>/<project path>`.
+        #[arg(long, requires = "forge", conflicts_with_all = ["check", "remove", "no_forge", "chat_skill", "guide"])]
+        url: Option<String>,
+        /// A job there whose build must be green before the fleet lands a change; repeatable.
+        /// With none, the fleet lands nothing there.
+        #[arg(long = "required-job", requires = "forge", conflicts_with_all = ["check", "remove", "no_forge", "chat_skill", "guide"])]
+        required_jobs: Vec<String>,
         /// The agent program that runs the coordinator.
         #[arg(long)]
         program: Option<String>,

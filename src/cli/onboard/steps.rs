@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::chat::{self, Offer};
 use super::closing;
+use super::elsewhere;
 mod migrate;
 
 use super::last_words;
@@ -50,6 +51,10 @@ pub(crate) struct Answers {
     pub repo: Option<String>,
     pub checkout: Option<PathBuf>,
     pub no_forge: bool,
+    /// `gitlab`, `onedev` or `none`, for an `origin` that is not on GitHub.
+    pub forge: Option<String>,
+    pub url: Option<String>,
+    pub required_jobs: Vec<String>,
     pub program: Option<String>,
     pub session: Option<String>,
     pub port: Option<u16>,
@@ -989,6 +994,16 @@ struct Choice {
     program: &'static str,
     repo: Option<(String, PathBuf)>,
     no_forge: bool,
+    /// The server the repository is on, when it is not GitHub.
+    server: Option<setup::OnServer>,
+    /// Where it is kept, still to be said by someone who is asked nothing in place.
+    open: Option<elsewhere::Open>,
+}
+
+impl Choice {
+    fn off_github(&self) -> bool {
+        self.no_forge || self.server.is_some() || self.open.is_some()
+    }
 }
 
 /// Takes `--agreed <yes>` out of the words of a command, in either spelling.
@@ -1258,7 +1273,8 @@ fn before_a_new_fleet(
         || offer == Offer::Chat
         || (answers.service && !has_services)
         || !trust.is_empty()
-        || start.is_some();
+        || start.is_some()
+        || choice.open.is_some();
     if !open {
         return Ok(());
     }
@@ -1279,7 +1295,8 @@ fn before_a_new_fleet(
             _ => "the hub and the host",
         }),
         test: !said(Agreed::TestTask)?,
-        gh,
+        gh: gh && !choice.off_github(),
+        kept: choice.open.as_ref().map(elsewhere::Open::said),
         trust,
         start,
         command: next_command(&typed_args(), &ctx.cli.instance, choice),
@@ -1337,7 +1354,8 @@ fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Resu
         None => here.clone(),
     };
     let repo = match repo {
-        Some(r) if registered.contains_key(&r) => None,
+        // With a server named, the connection is looked at again: the same one changes nothing.
+        Some(r) if registered.contains_key(&r) && answers.forge.is_none() => None,
         Some(r) => {
             let is_here = here.as_ref().is_some_and(|h| h.eq_ignore_ascii_case(&r));
             let checkout = match (&answers.checkout, is_here) {
@@ -1352,23 +1370,13 @@ fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Resu
         }
         None => None,
     };
-    let mut no_forge = answers.no_forge;
-    if let Some((slug, checkout)) = &repo
-        && !no_forge
-        && person
-        && setup::unknown_forge(dir, slug, checkout)
-    {
-        let said = ask(
-            "This origin is not on github.com, and the fleet knows no other forge yet. Connect it \
-             with no forge, only git: no pull requests, issues or checks (y/n)",
-            "n",
-        )?;
-        no_forge = said.eq_ignore_ascii_case("y") || said.eq_ignore_ascii_case("yes");
-    }
+    let kept = elsewhere::kept(dir, answers, repo.as_ref(), person)?;
     Ok(Choice {
         program,
         repo,
-        no_forge,
+        no_forge: kept.no_forge,
+        server: kept.server,
+        open: kept.open,
     })
 }
 
@@ -1828,7 +1836,7 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
 /// Connected before the host starts, so that its first report has it.
 fn connect(dir: &Path, choice: &Choice) -> Result<String> {
     if let Some((slug, checkout)) = &choice.repo {
-        let (top, _) = setup::add(dir, slug, checkout, choice.no_forge)?;
+        let (top, _) = setup::add_on(dir, slug, checkout, choice.no_forge, choice.server.as_ref())?;
         say(good(format!("connected {slug} ({})", top.display())));
         return Ok(slug.clone());
     }
@@ -2471,6 +2479,17 @@ async fn steps(
             person,
         )?;
     } else {
+        if let Some(open) = &choice.open {
+            return Err(Halt::before_anything(
+                "setup has changed nothing",
+                format!(
+                    "Show this to the person and ask. Do not answer for them.\n{}\nThe command \
+                     below does not have their answer yet: add it at its end.",
+                    open.said()
+                ),
+                same_command(&ctx.cli.instance, &ctx.paths.dir, answers.merges.as_deref()),
+            ));
+        }
         // A fleet that runs is moved by its person alone, and no word here moves it.
         if answers.agreed.contains(&Agreed::CoordinatorInT3Code)
             && !run::said_yes(&ctx.paths.dir, Agreed::CoordinatorInT3Code)?
@@ -2594,6 +2613,9 @@ async fn steps(
         say(line);
     }
     if let Some(line) = closing::unproven(dir, &slug).await {
+        say(line);
+    }
+    for line in elsewhere::server_lines(dir, &slug).await? {
         say(line);
     }
     let first_end = run::first_end_due(&ctx.paths.dir)?;
@@ -3206,6 +3228,8 @@ mod tests {
             program: "claude",
             repo: Some(("o/r".into(), PathBuf::from("/nowhere/repo"))),
             no_forge: false,
+            server: None,
+            open: None,
         };
         let mut seen = 0;
         for arg in all {
@@ -3232,6 +3256,8 @@ mod tests {
             program: "claude",
             repo: Some(("o/r".into(), PathBuf::from("/nowhere/repo"))),
             no_forge: false,
+            server: None,
+            open: None,
         };
         let typed: Vec<String> = ["setup", "--agreed", "work-without-asking", "--repo=o/r"]
             .map(String::from)
@@ -3244,6 +3270,36 @@ mod tests {
             ),
             "{said}"
         );
+    }
+
+    /// The stop for a missing address, and the command beside it as its reader completes it.
+    #[test]
+    fn the_next_command_with_the_address_added_is_one_setup_takes() {
+        let choice = Choice {
+            program: "claude",
+            repo: Some(("o/r".into(), PathBuf::from("/nowhere/repo"))),
+            no_forge: false,
+            server: None,
+            open: Some(elsewhere::Open {
+                kind: Some("gitlab".into()),
+                offered: None,
+            }),
+        };
+        let typed: Vec<String> = ["setup", "--forge", "gitlab", "--required-job", "check"]
+            .map(String::from)
+            .into();
+        let command = next_command(&typed, DEFAULT_INSTANCE, &choice);
+        let said = choice.open.as_ref().map(elsewhere::Open::said).unwrap();
+        let add = said.split_once("add: ").expect("what to add").1;
+        let add = add.replace("<address>", "https://git.example.com/team/app");
+        let whole = format!("{command} {add}");
+        let words: Vec<String> = whole.split_whitespace().map(str::to_string).collect();
+        // The whole command line's parser needs more stack than a test's thread has.
+        let parse = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || <crate::cli::Cli as clap::Parser>::try_parse_from(words).map(drop));
+        let parsed = parse.expect("a thread").join().expect("the parser");
+        assert!(parsed.is_ok(), "{whole}: {:?}", parsed.err());
     }
 
     use super::*;

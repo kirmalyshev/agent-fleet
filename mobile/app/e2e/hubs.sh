@@ -35,7 +35,12 @@ case $cmd in
     start
     ;;
   start) start ;;
-  stop) kill "$(cat "$home/pid")" ;;
+  stop)
+    pid=$(cat "$home/pid")
+    kill "$pid"
+    # Gone, not only told to go: the next look at it must find it away.
+    for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    ;;
   link) post /phones/pair '{}' | sed -n 's/.*"link":"\([^"]*\)".*/\1/p' ;;
   remove) post /phones/remove "{\"name\":\"$4\"}" ;;
 esac
