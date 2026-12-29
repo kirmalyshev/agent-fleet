@@ -48,6 +48,9 @@ agent-fleet doctor                     # what needs a look: stuck or hung agents
 agent-fleet doctor --comeback          # if the multiplexer's server ended now, who would come back
 ```
 
+`doctor` also says which profiles could not start an agent now and why, what would start instead,
+whose limits are not known, and when a program's limit windows changed.
+
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
 an empty quota), agent-fleet reads its screen, names the cause and sends a message to the agent's
 lead, or to the agent you made coordinator. agent-fleet types each message into the recipient's

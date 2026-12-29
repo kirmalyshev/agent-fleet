@@ -1466,6 +1466,81 @@ fn the_desktop_jobs_ask_before_they_work_and_the_mac_bundle_does_not() {
     assert!(pull.contains("- 'src/board-next.html'"));
 }
 
+/// #1563: `tail` can end with the run beside gone and the last lines of its log unread. What the
+/// stamped log lacks is printed from the log: every line once, in order.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_printed_log_of_the_run_beside_lacks_no_line() {
+    // `stamping` is the fake of one program the stamping uses; `others` is the run of tests/.
+    let run = |stamping: (&str, &str), others: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = format!("#!/bin/sh\ncase \"$*\" in\n*\"--test \"*) {others} ;;\nesac\n");
+        for (name, body) in [("cargo", cargo.as_str()), stamping] {
+            // A child writes it: a descriptor held here would be shared by another test's fork.
+            let written = Command::new("sh")
+                .args([
+                    "-c",
+                    "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+                    "sh",
+                    body,
+                ])
+                .arg(dir.path().join(name))
+                .status()
+                .unwrap();
+            assert!(written.success());
+        }
+        let path = std::env::var("PATH").unwrap();
+        let out = Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
+            .env("PATH", format!("{}:{path}", dir.path().display()))
+            .env("GITHUB_EVENT_NAME", "pull_request")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (_, beside) = said
+            .split_once("--- the tests of tests/ ---\n")
+            .expect(&said);
+        let lines: Vec<String> = beside.lines().map(String::from).collect();
+        (out.status.success(), lines)
+    };
+    let written = [
+        "test a::one ... ok",
+        "test a::two has been running for over 60 seconds",
+        "test a::two ... FAILED",
+    ];
+    // The last line has no newline, as of a run killed in the middle of it.
+    let others = format!(
+        "printf '%s\\n%s\\n%s' '{}' '{}' '{}'; exit 101",
+        written[0], written[1], written[2]
+    );
+    // Ends early, after the first `bytes` of the log: a line and, the second time, part of one.
+    for bytes in [written[0].len() + 1, written[0].len() + 8] {
+        let tail = format!(
+            "#!/bin/sh\nfor f; do :; done\n\
+             until [ $(wc -c <\"$f\") -ge {bytes} ]; do sleep 0.02; done\n\
+             exec head -c {bytes} \"$f\"\n"
+        );
+        let (ok, lines) = run(("tail", &tail), &others);
+        assert!(!ok, "{lines:?}");
+        for (line, expected) in lines.iter().zip(written) {
+            let (time, text) = line.split_once(' ').expect(line);
+            assert!(time.len() == 9 && time.ends_with('Z'), "{lines:?}");
+            assert_eq!(text, expected, "{lines:?}");
+        }
+        assert!(
+            lines[written.len()].starts_with("::error::a::two ran for over 60 s."),
+            "{lines:?}"
+        );
+    }
+    // The stamping fails altogether: the log as it is.
+    let (ok, lines) = run(
+        ("perl", "#!/bin/sh\nexit 1\n"),
+        "printf 'test a::one ... ok\\n'",
+    );
+    assert!(ok, "{lines:?}");
+    assert_eq!(lines, [written[0]]);
+}
+
 /// #1563: `ci-test.sh` and `ci-test.sh elsewhere` run each file of tests/ once between them.
 #[test]
 fn no_file_of_tests_falls_out_of_both_jobs() {

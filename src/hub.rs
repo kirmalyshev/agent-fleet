@@ -47,6 +47,7 @@ mod panes;
 mod peers;
 mod phones;
 mod said;
+mod unread;
 mod wait;
 
 /// How many recent timings of a posted event the hub keeps for its percentiles.
@@ -3719,7 +3720,8 @@ async fn auth(AxState(tokens): AxState<Arc<Tokens>>, mut req: Request, next: Nex
         .and_then(|v| v.strip_prefix("Bearer "))
         .and_then(|t| tokens.scope_of(t));
     let Some(scope) = scope else {
-        return error(StatusCode::UNAUTHORIZED, "missing or wrong bearer token");
+        let no = error(StatusCode::UNAUTHORIZED, "missing or wrong bearer token");
+        return unread::refuse(req, no).await;
     };
     req.extensions_mut().insert(scope);
     next.run(req).await

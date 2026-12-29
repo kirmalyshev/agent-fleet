@@ -2233,6 +2233,54 @@ pub(crate) async fn handoffs(
     }
 }
 
+/// One FYI to the coordinator for each change of the windows of an account on this host (#2876).
+/// The id is made of the account and when the change began, so a later report, a later pass and a
+/// restarted host or hub add nothing to the log. An old change is not told at all.
+pub(crate) async fn tell_changed_windows(host: &Host, state: &State, told: &mut HashSet<String>) {
+    let Some(to) = state.coordinator() else {
+        return;
+    };
+    let mine = format!("{}:", host.cfg.host);
+    let now = Utc::now();
+    for (key, windows) in &state.windows {
+        let (Some(kind), Some(change)) = (key.strip_prefix(&mine), windows.change(now)) else {
+            continue;
+        };
+        if now - change.at >= Duration::hours(24) {
+            continue;
+        }
+        let at = u64::try_from(change.at.timestamp_millis()).unwrap_or_default();
+        let hash = fnv1a(FNV_START, key.as_bytes());
+        let id = ulid::Ulid::from_parts(at, hash.into()).to_string();
+        if told.contains(&id) {
+            continue;
+        }
+        // The program alone: the rest of an account's key names its folder.
+        let program = kind.split('@').next().unwrap_or(kind);
+        let list = |set: &std::collections::BTreeSet<String>| {
+            set.iter().cloned().collect::<Vec<_>>().join(", ")
+        };
+        let mut env = host.presence(Known::MsgSent(MsgSent {
+            to: to.to_string(),
+            kind: TellKind::Fyi.wire().into(),
+            reference: program.to_string(),
+            text: format!(
+                "the limit windows of {program} on {} changed: it reported {}, now {}. \
+                 `agent-fleet doctor` says which profiles can start.",
+                host.cfg.host,
+                list(change.from),
+                list(change.to)
+            ),
+            closes: Vec::new(),
+            group: None,
+        }));
+        env.id.clone_from(&id);
+        if host.publish(env).await {
+            told.insert(id);
+        }
+    }
+}
+
 /// One `PROFILE-HELD` to the coordinator for each outage of a profile on this host (#1881). The
 /// id is made of the profile and when the outage began, so a probe that fails, a later pass and
 /// a restarted host add nothing to the log.
@@ -2649,6 +2697,77 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].reference, "devin");
+    }
+
+    /// #2876: a change, then silence: told once when it has stood an hour, and not again after a
+    /// later report, a restarted host or a hub that folds its log anew.
+    #[tokio::test]
+    async fn the_coordinator_hears_of_changed_windows_once() {
+        use crate::spawn::tests::{checkout, msgs, run};
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let now = Utc::now();
+        let report = |windows: &[&str], min_ago: i64| {
+            let q = crate::event::AgentQuota {
+                host: "h".into(),
+                kind: "agy".into(),
+                windows: windows
+                    .iter()
+                    .map(|n| crate::event::QuotaWindow {
+                        name: (*n).into(),
+                        used_pct: 1.0,
+                        resets_at: None,
+                    })
+                    .collect(),
+                plan: None,
+                exhausted: false,
+                read_at: now - Duration::minutes(min_ago),
+            };
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            crate::event::Envelope::new(actor, "p", Known::AgentQuota(q)).into_event()
+        };
+        let folded = |reports: &[crate::event::Event]| {
+            let mut s = State::fold(reports);
+            s.roles.insert(
+                "agent:h/s/root".into(),
+                crate::state::Role {
+                    level: crate::event::Level::RootCoordinator,
+                    lead: None,
+                    domain: None,
+                    by: "x".into(),
+                    since: now,
+                },
+            );
+            s.agents
+                .insert("agent:h/s/root".into(), crate::spawn::tests::live_agent());
+            s
+        };
+        let mut log = vec![report(&["gemini 5h", "gemini week"], 180)];
+        log.push(report(&["gemini week"], 59));
+        let mut told = HashSet::new();
+        tell_changed_windows(&host, &folded(&log), &mut told).await;
+        assert!(msgs(&host).is_empty(), "not an hour yet");
+
+        log[1] = report(&["gemini week"], 90);
+        tell_changed_windows(&host, &folded(&log), &mut told).await;
+        log.push(report(&["gemini week"], 1));
+        tell_changed_windows(&host, &folded(&log), &mut told).await;
+        tell_changed_windows(&host, &folded(&log), &mut HashSet::new()).await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].kind.as_str(), got[0].reference.as_str()),
+            ("FYI", "agy")
+        );
+
+        // A first report after a sign-out, which is what an upgrade folds here: nothing.
+        let first = [report(&[], 200), report(&["gemini week"], 100)];
+        tell_changed_windows(&host, &folded(&first), &mut HashSet::new()).await;
+        assert_eq!(msgs(&host).len(), 1);
     }
 
     #[test]
@@ -3508,6 +3627,45 @@ profile = "work"
 
     fn kind(c: Option<Cause>) -> Option<StuckCause> {
         c.map(|c| c.kind)
+    }
+
+    /// #2874: on an account with no 5-hour bucket, the live line still refuses a spawn, and
+    /// only until the next probe, which reports no such bucket and replaces the row.
+    #[test]
+    fn agy_cap_on_an_account_with_no_5_hour_bucket_holds_until_the_next_probe() {
+        let now = Utc::now();
+        let probe = |read_at| AgentQuota {
+            host: "h".into(),
+            kind: "agy".into(),
+            windows: vec![crate::event::QuotaWindow {
+                name: "gemini week".into(),
+                used_pct: 10.0,
+                resets_at: Some(now + Duration::hours(30)),
+            }],
+            plan: None,
+            exhausted: false,
+            read_at,
+        };
+        let mut s = State::default();
+        let mut report = |q| {
+            let host = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let e = crate::event::Envelope::new(host, "p", Known::AgentQuota(q));
+            s.apply(&e.into_event());
+            (
+                crate::spawn::quota_block_reason(&s, "h", "agy", now),
+                agy_capped_quota(&s, "h", Some(now + Duration::hours(4)), now),
+            )
+        };
+        let (held, capped) = report(probe(now - Duration::minutes(1)));
+        assert_eq!(held, None);
+        assert_eq!(
+            report(capped).0.as_deref(),
+            Some("agy Gemini 5-hour quota has 0% left and resets too far out")
+        );
+        assert_eq!(report(probe(now + Duration::seconds(1))).0, None);
     }
 
     #[test]
