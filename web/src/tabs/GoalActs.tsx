@@ -72,15 +72,18 @@ export function Failed({press, again = true, lead}: {press: Press; again?: boole
 
 /** The hub's reasons that a person cannot act on as they are worded. Any other stays as it says it.
  *  `isFinal`: the same press cannot succeed, so it is not offered again. */
-function plain(error: string): {title: string; isFinal?: true; isHosts?: true} | undefined {
+function plain(error: string): {title: string; at?: string; isFinal?: true; isHosts?: true} | undefined {
   if (error === 'this release does not write that yet') return {title: 'Not sent: this version of agent-fleet cannot do it yet.', isFinal: true};
   const older = /^update agent-fleet on (.+) first: it runs another build than the hub$/.exec(error)?.[1]?.split(', ');
   if (older) {
     const names = older.map(n => `“${n}”`).join(', ');
     return {title: `Not saved: the ${older.length > 1 ? `computers ${names} run` : `computer ${names} runs`} another version of agent-fleet. Update ${older.length > 1 ? 'them' : 'it'} first.`, isHosts: true};
   }
-  // The place of the mistake is left to the file: the person opens it either way.
-  if (error.startsWith('fleet.toml cannot be read') || error === 'your settings file has a mistake') return {title: 'Not saved: your settings file has a mistake.'};
+  // Of a mistake only its place is shown: other words of it may be the file's, which may hold a secret.
+  if (error.startsWith('fleet.toml cannot be read') || error === 'your settings file has a mistake') {
+    const [, line, column] = / at line (\d+), column (\d+)$/.exec(error) ?? [];
+    return {title: 'Not saved: your settings file has a mistake.', at: line && `Line ${line}, column ${column}.`};
+  }
 }
 
 export function NotSaved({error, words, onRetry, lead = 'Not saved:'}: {error: string; words?: string; onRetry?: () => void; /** What did not happen. */ lead?: string}) {
@@ -90,7 +93,7 @@ export function NotSaved({error, words, onRetry, lead = 'Not saved:'}: {error: s
     <Banner
       status="error"
       title={said?.title ?? `${lead} ${error}`}
-      description={said?.isHosts ? <Link href="#hosts" type="supporting" hasUnderline>Hosts</Link> : words}
+      description={said?.isHosts ? <Link href="#hosts" type="supporting" hasUnderline>Hosts</Link> : said?.at ?? words}
       endContent={onRetry && !said?.isFinal ? <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Try again" onClick={onRetry} /> : undefined}
     />
   );

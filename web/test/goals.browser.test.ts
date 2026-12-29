@@ -1007,7 +1007,7 @@ test('a Save that waits for the person has an orange dot, on a merge and on a ne
 
 test('the hub’s reasons a person cannot act on are said in their words', () => {
   rules = {project: 'storefront', rows: [{decision: 'Deploy, rollout', key: 'deploy', who: 'You', source: 'Default'}], models: [], writes: true};
-  const reasons = ['update agent-fleet on box first: it runs another build than the hub', 'fleet.toml cannot be read: expected a table at line 3, column 1', 'this release does not write that yet', 'the repository’s file on main says that already'];
+  const reasons = ['update agent-fleet on box first: it runs another build than the hub', 'fleet.toml cannot be read: expected a table at line 3, column 1', 'this release does not write that yet', 'the repository’s file on main says that already', 'your settings file has a mistake'];
   return open('#tab=goals&token=good', COMPUTER, async tab => {
     let asked = 0;
     await tab.route('**/board/goals/rules/save', route => route.fulfill({status: 409, json: {error: reasons[asked++]}}));
@@ -1021,10 +1021,17 @@ test('the hub’s reasons a person cannot act on are said in their words', () =>
     assert.equal(await window.getByRole('link', {name: 'Hosts'}).getAttribute('href'), '#hosts');
     await save();
     await window.getByText('Not saved: your settings file has a mistake.').waitFor();
+    // Where it is, and no word of the file or of the parser.
+    await window.getByText('Line 3, column 1.', {exact: true}).waitFor();
+    assert.equal(await window.getByText(/expected a table/).count(), 0);
     assert.equal(await window.getByRole('link', {name: 'Findings'}).count(), 0);
     await save();
     await window.getByText('Not sent: this version of agent-fleet cannot do it yet.').waitFor();
     await save();
     await window.getByText('Not saved: the repository’s file on main says that already').waitFor();
+    // A reason with no place has no second line.
+    await save();
+    await window.getByText('Not saved: your settings file has a mistake.').waitFor();
+    assert.equal(await window.getByText(/^Line \d/).count(), 0);
   }, /409/);
 });
