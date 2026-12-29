@@ -1214,7 +1214,15 @@ pub fn doctor(f: &[crate::doctor::Finding], shared: &[(String, usize)]) -> Strin
 }
 
 /// Kinds that only inform: below those that may need an act.
-const INFORMS: [&str; 6] = ["shipped", "quota", "build", "slow-ci", "bundles", "heavy"];
+const INFORMS: [&str; 7] = [
+    "shipped",
+    "quota",
+    "build",
+    "slow-ci",
+    "bundles",
+    "heavy",
+    "profile-limits",
+];
 
 /// Why an orphan PR waits, as `orphanpr` words it. Any other ending keeps its own line.
 const PR_WAITS: [&str; 5] = [

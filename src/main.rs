@@ -1628,6 +1628,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             f.extend(doctor::session_record_findings(&|k| std::env::var(k).ok()));
+            f.extend(doctor::window_findings(&state, now));
             f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(
                 program::local(),
@@ -1681,6 +1682,15 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     Some(&d),
                 ));
                 f.extend(doctor::class_findings(&c, Some(&d)));
+                doctor::profile_findings(
+                    &mut f,
+                    &state,
+                    &ctx.host_name(),
+                    &c,
+                    Some(&d),
+                    tmpdir::home().as_deref(),
+                    Utc::now(),
+                );
                 f.extend(doctor::stale_fleet_toml_findings(&c));
                 f.extend(merge::rules::held_rule_findings(&c, &d));
                 let installed = std::env::var_os("BUN_INSTALL")

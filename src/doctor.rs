@@ -12,6 +12,9 @@ use crate::state::{workers, worktree_of};
 use crate::ui::{ago, at, dur, hold};
 use crate::update::short;
 
+mod profiles;
+pub use profiles::{profile_findings, window_findings};
+
 /// Idle, done or blocked this long: the agent is stale.
 pub const STALE: Duration = Duration::hours(2);
 /// Working this long with no CPU and no change in its worktree: the agent may be hung.
