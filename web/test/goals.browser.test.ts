@@ -280,7 +280,7 @@ test('“This was mine to decide” is offered where the hub says it takes, and 
     await press.waitFor({state: 'detached'});
     assert.deepEqual(posted.map(p => [p.do, p.ask]), [['claim', 'd1']]);
     // In the button's place, on the one claimed.
-    const said = tab.getByText(/^You said this was yours, .+\. The lead was told\.$/);
+    const said = tab.getByText(/^You said this was yours, .+\. Passed on\.$/);
     await said.waitFor();
     assert.equal(await said.count(), 1);
   });
