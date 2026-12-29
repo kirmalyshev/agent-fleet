@@ -153,31 +153,36 @@ export function waitsFor({agents, roles = {}}: Board['state'], by?: string): str
   return shortId(up(role?.lead) ? role!.lead! : root || 'the coordinator');
 }
 
-export type Alert = {wait: true; who: string; by?: string; since?: string; text: string} | ({wait: false} & Finding);
+/** Who is waited for: a bar above a tab (#1239). */
+export type Wait = {who: string; by?: string; since?: string; text: string};
 
 /**
- * The bars above a tab (#1239). The Inbox holds only what the operator decides: no bars there.
- * Elsewhere: what waits for a person (an agent stopped on a question; an ask with no Inbox card,
- * since a card already asks it) first, then up to three findings of the kinds that break work.
- * The Findings tab shows every one of those itself, so it gets none of them as bars.
+ * The bars above a tab: what waits for a person (an agent stopped on a question; an ask with no
+ * Inbox card, since a card already asks it). The Inbox holds only what the operator decides: none
+ * there.
  */
-export function boardAlerts({state: s, findings, inbox}: Board, tab: string): Alert[] {
+export function boardWaits({state: s, inbox}: Board, tab: string): Wait[] {
   if (tab === 'inbox') return [];
   const carded = new Set((inbox ?? []).map(item => item.id));
-  const waits: Alert[] = [
+  return [
     ...Object.entries(s.episodes ?? {})
       .filter(([id, stop]) => stop.program?.cause === 'question' && s.agents[id])
-      .map(([id, stop]) => ({wait: true as const, who: id, since: stop.program!.since, text: stop.program!.detail ?? ''})),
+      .map(([id, stop]) => ({who: id, since: stop.program!.since, text: stop.program!.detail ?? ''})),
     ...Object.entries(s.asks ?? {})
       .filter(([id]) => !carded.has(id))
-      .map(([id, ask]) => ({wait: true as const, who: ask.by || id, by: ask.by, since: ask.since, text: codeParts(headingOf(id, ask, s.tasks)).join('')})),
-  ];
-  const found =
-    tab === 'findings'
-      ? []
-      : findings
-          .filter(finding => findingPlain(finding.kind).you)
-          .slice(0, 3)
-          .map(finding => ({wait: false as const, ...finding}));
-  return [...waits.reverse(), ...found];
+      .map(([id, ask]) => ({who: ask.by || id, by: ask.by, since: ask.since, text: codeParts(headingOf(id, ask, s.tasks)).join('')})),
+  ].reverse();
+}
+
+/**
+ * The one line on the findings only the person can handle (#2881), in the Inbox and above the
+ * other tabs: what was found, then what that asks of them. The Findings tab shows each itself.
+ */
+export function fleetAlarm(findings: Finding[], tab: string): {found: string; then: string} | null {
+  if (tab === 'findings') return null;
+  const you = findings.filter(finding => findingPlain(finding.kind).you);
+  if (!you.length) return null;
+  if (you.length > 1) return {found: `${you.length} findings need you.`, then: ''};
+  if (you[0]!.kind === 'bug') return {found: 'agent-fleet found a bug in itself.', then: 'Only you can report it.'};
+  return {found: `One finding needs you: ${you[0]!.kind}.`, then: ''};
 }

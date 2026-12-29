@@ -1,3 +1,4 @@
+import {FleetAlarm} from '../Alerts.tsx';
 import {Divider} from '@astryxdesign/core/Divider';
 import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode} from 'react';
 import {ChatAnswered} from '../FromChats.tsx';
@@ -881,6 +882,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
         </div>
       )}
       <FirstSteps board={board} hasField={isEmpty} />
+      <FleetAlarm board={board} tab="inbox" />
       {isEmpty && hasNone ? (
         <Text type="supporting" color="secondary" display="block" justify="center">
           No questions for you right now.

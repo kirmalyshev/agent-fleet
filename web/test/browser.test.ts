@@ -445,11 +445,12 @@ test('the bars show above the other tabs, not above the Inbox', async () => {
   serve(LONG);
   try {
     await open('#tab=kanban&token=good', {}, async tab => {
-      await tab.getByText(/^rotate: fresh session did not start/).waitFor();
+      await tab.getByRole('link', {name: 'Open', exact: true}).waitFor();
       await tab.getByText(/^Waiting for you: /).waitFor();
       await tab.getByRole('link', {name: /^Inbox\b/}).click();
       await saw(tab, 'Inbox');
-      assert.equal(await tab.getByText(/^rotate: fresh session did not start/).count(), 0);
+      // The Inbox has the fleet's alarm in its own place (#2881), and no bar of a wait.
+      await tab.getByText(/needs? you/).first().waitFor();
       assert.equal(await tab.getByText(/^Waiting for /).count(), 0);
     });
   } finally {
@@ -531,7 +532,8 @@ for (const width of [390, 1440, 2529]) {
     try {
       for (const hash of ['#tab=findings&token=good', '#tab=kanban&token=good']) {
         await open(hash, {viewport}, async tab => {
-          await tab.getByText(/fresh session did not start/).waitFor();
+          // Above Kanban the findings are one line (#2881).
+          await tab.getByText(hash.includes('findings') ? /fresh session did not start/ : /finding(s)? needs? you/).first().waitFor();
           assert.deepEqual(await tab.evaluate(over), []);
           // Nothing is cut off either: a long name or detail wraps.
           const cut = () =>

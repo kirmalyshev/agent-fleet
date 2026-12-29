@@ -954,3 +954,26 @@ suite('send it back (#2881)', {concurrency: availableParallelism()}, () => {
       ));
   }
 });
+
+// #2881: a finding only the person can handle is one line above the questions, and not counted.
+for (const width of [1200, 390]) {
+  test(`the fleet’s own alarm is one line above the questions, with the way to it, at ${width} px`, () =>
+    open(
+      async (page, hub) => {
+        hub.finds([{kind: 'bug', subject: 'host:studio', detail: 'a caught error'}]);
+        await page.clock.runFor(11_000);
+        const line = page.getByText('agent-fleet found a bug in itself.');
+        await line.waitFor();
+        const first = page.locator('[data-card], a[href="#inbox/first"]').first();
+        const at = (await line.boundingBox())!;
+        assert.ok(at.y < (await first.boundingBox())!.y, 'above the questions');
+        assert.ok(at.height < 60, `one line or two: ${at.height}`);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        assert.ok((await page.title()).startsWith('(3) '), 'the red number counts questions only');
+        await page.getByRole('link', {name: 'Open', exact: true}).click();
+        await page.getByRole('heading', {level: 1, name: 'Findings'}).waitFor();
+        assert.equal(await line.count(), 0, 'the Findings tab shows each itself');
+      },
+      {width},
+    ));
+}

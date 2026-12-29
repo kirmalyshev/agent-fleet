@@ -82,6 +82,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   /** Set by `holdBoard`: what every `/board` request waits for before it is answered. */
   let gate: Promise<void> | null = null;
   let items = inbox();
+  let found: Board['findings'] = FINDINGS;
   let version = 0;
   let isUnreachable = false;
   /** The page's name and the one the hub says it serves; `null` is a hub from before names. */
@@ -139,7 +140,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       if (isDown) return request.socket.destroy();
       const etag = `"${version}"`;
       if (held === etag) return reply.writeHead(304, waits).end();
-      const board: Board & {worktree_of: object} = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items, findings: FINDINGS, given, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
+      const board: Board & {worktree_of: object} = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items, findings: found, given, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
       return json(200, board, {etag, ...waits});
     }
     if (request.method !== 'POST') return reply.writeHead(404).end();
@@ -242,6 +243,11 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     },
     set replyLost(value: boolean) {
       isReplyLost = value;
+    },
+    /** What `doctor` found, from the next poll on. */
+    finds(findings: Board['findings']) {
+      found = findings;
+      version += 1;
     },
     /** A change the next poll sees. */
     change(edit: (items: Item[]) => Item[] | void) {

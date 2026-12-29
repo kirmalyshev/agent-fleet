@@ -1,5 +1,6 @@
 // The Inbox on a phone (#1504): a list, and one question a screen at the card's own address,
 // `#inbox/<id>`. The same board, presses and drafts as the cards of a wide screen.
+import {FleetAlarm} from './Alerts.tsx';
 import {ChatAnswered} from './FromChats.tsx';
 import {Fragment, useLayoutEffect, useRef, useState, type ReactNode} from 'react';
 import {FirstSteps} from './FirstSteps.tsx';
@@ -176,6 +177,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
         <GiveTask given={board.given} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
       )}
       <FirstSteps board={board} hasField={isEmpty} />
+      <FleetAlarm board={board} tab="inbox" />
       {/* What was just chosen, with its Undo, and what did not go through. */}
       {all.map(item => {
         const answer = mine[item.id];

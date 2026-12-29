@@ -2124,6 +2124,8 @@ waits for a person, a check when done, a ring when idle, a triangle when stuck. 
 lead when the card names one and else the asker, has a terminal in Panes, **Open pane** (Alt+O on
 the card in focus) goes to it; a Kanban card has the same link for its agent. While questions are open, the browser tab's title starts with their number
 and its icon carries a dot.
+A finding only you can handle (`agent-fleet doctor`) stands as one line above the questions, and
+above every other tab but Findings, with **Open** to that tab; it is not in the Inbox's number.
 Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
 --why <sentence>`, both required). Until you send something, **Nothing sent yet** stands beside
 **Send my words**. Where the question is not yours to decide, **Send it back: the lead decides**

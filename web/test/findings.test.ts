@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Board} from '../src/board.ts';
-import {boardAlerts, codeParts, findingPlain, findingsSummary, groupFindings, home, matches, waitsFor} from '../src/findings.ts';
+import {boardWaits, fleetAlarm, codeParts, findingPlain, findingsSummary, groupFindings, home, matches, waitsFor} from '../src/findings.ts';
 
 const finding = (kind: string, subject = 'x', detail = '') => ({kind, subject, detail});
 
@@ -71,15 +71,18 @@ const board: Board = {
   inbox: [{id: 'carded', ask: {by: 'lead', question: 'on a card', since: '2026-01-01T00:00:00Z'}}],
 };
 
-test('the Inbox has no bars, and an ask with its card is no second one', () => {
-  assert.deepEqual(boardAlerts(board, 'inbox'), []);
-  const other = boardAlerts(board, 'agents');
-  assert.deepEqual(other.filter(a => a.wait).map(a => a.text), ['no card', 'y/n?']);
-  assert.deepEqual(other.filter(a => !a.wait).map(a => a.subject), ['c1', 'c2', 'c3']);
+test('the Inbox has no waiting bars, and an ask with its card is no second one', () => {
+  assert.deepEqual(boardWaits(board, 'inbox'), []);
+  for (const tab of ['agents', 'findings']) assert.deepEqual(boardWaits(board, tab).map(w => w.text), ['no card', 'y/n?']);
 });
 
-test('the Findings tab gets only the waiting bars: it lists the findings itself', () => {
-  assert.deepEqual(boardAlerts(board, 'findings').map(a => a.wait), [true, true]);
+test('the alarm is one line on what only the person can handle, on every tab but Findings (#2881)', () => {
+  const found = {found: 'agent-fleet found a bug in itself.', then: 'Only you can report it.'};
+  assert.deepEqual(fleetAlarm([finding('rotate-refused'), finding('bug')], 'inbox'), found);
+  assert.deepEqual(fleetAlarm([finding('battery')], 'agents'), {found: 'One finding needs you: battery.', then: ''});
+  assert.deepEqual(fleetAlarm(board.findings, 'inbox'), {found: '4 findings need you.', then: ''});
+  assert.equal(fleetAlarm([finding('duplicate')], 'inbox'), null);
+  assert.equal(fleetAlarm(board.findings, 'findings'), null);
 });
 
 test('an implementer’s ask waits for its lead when up, else the root', () => {
