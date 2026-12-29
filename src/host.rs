@@ -269,6 +269,8 @@ pub(crate) struct Host {
     pub(crate) fs: crate::sweep::FsReader,
     /// Finds who has a tree open: `real_probe`; a test's ignores unreadable processes (#1121).
     pub(crate) probe: crate::sweep::Prober,
+    /// What a dead tree's retire asks instead of `real_probe`: set by a test only (#2875).
+    pub(crate) dead_probe: std::sync::OnceLock<crate::sweep::Prober>,
     /// Reads the other instances on this machine, for the idle-tree proof; a test has none.
     pub(crate) others: OthersReader,
     /// The uploaded files not here yet (`files::Fetch`).
@@ -747,6 +749,7 @@ impl Host {
             } else {
                 crate::sweep::real_probe
             },
+            dead_probe: Default::default(),
             others: if cfg!(test) {
                 |_| Box::pin(async { (Ok(Vec::new()), Ok(Default::default()), Ok(Vec::new())) })
             } else {
