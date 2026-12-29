@@ -868,7 +868,7 @@ fn change_of<'a>(saved: &'a Saved, machine: &Path) -> Result<Change<'a>> {
                 said == Some("you") || row.who == Who::Person && said != Some("lead")
             });
             if who == Who::GoalLead && keeps {
-                bail!("your settings keep this one yours: change it there");
+                bail!("your settings keep this one yours. Change it there");
             }
             Ok(Change::Decide(row, who))
         }

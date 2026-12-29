@@ -87,6 +87,18 @@ const SET_HERE: [(Role, &str); 3] = [
     (Role::GoalLead, "goal-lead"),
     (Role::Reader, "reader"),
 ];
+
+/// What the window calls a role.
+fn labelled(role: Role) -> &'static str {
+    match role {
+        Role::ProjectLead => "Project lead",
+        Role::GoalLead => "Goal lead",
+        Role::Reader => "Reviewer",
+        Role::Implementer => "Implementer",
+        Role::Coordinator => "Coordinator",
+        Role::Analysis => "Analysis",
+    }
+}
 const CLASSES: [(Class, &str); 3] = [
     (Class::Strong, "strong"),
     (Class::Medium, "medium"),
@@ -127,15 +139,15 @@ fn models(machine: &Path, checkout: &Path) -> (Vec<Start>, Vec<Choice>) {
     let lead_picks = (!cfg.classes.is_empty()).then(|| "The lead picks by the task".to_string());
     let key = |role: Role| (SET_HERE.iter().find(|(r, _)| *r == role)).map(|(_, k)| *k);
     let rows = [
-        ("Project lead", Role::ProjectLead, of(Role::ProjectLead)),
-        ("Goal lead", Role::GoalLead, of(Role::GoalLead)),
-        ("Implementer", Role::Implementer, lead_picks),
-        ("Reviewer", Role::Reader, of(Role::Reader)),
+        (Role::ProjectLead, of(Role::ProjectLead)),
+        (Role::GoalLead, of(Role::GoalLead)),
+        (Role::Implementer, lead_picks),
+        (Role::Reader, of(Role::Reader)),
     ];
     let rows = (rows.into_iter())
-        .filter_map(|(label, role, model)| {
+        .filter_map(|(role, model)| {
             Some(Start {
-                role: label,
+                role: labelled(role),
                 model: model?,
                 key: key(role),
             })
@@ -191,19 +203,20 @@ fn with_roles(src: &str, set: &BTreeMap<String, String>) -> Result<String> {
 
 /// Refuses where the machine's file as `text` would not give each role of `set` its class in
 /// `checkout`: what is more specific wins there, and the press would change nothing.
-fn takes_effect(checkout: &Path, text: &str, set: &[(&str, Role, Class)]) -> Result<()> {
+fn takes_effect(checkout: &Path, text: &str, set: &[(Role, Class)]) -> Result<()> {
     // Read as the machine's file it would be, from a folder of its own.
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join("fleet.toml"), text)?;
     let (cfg, _) = crate::fleet_config::load_in(checkout, Some(dir.path()))?;
     let all = cfg.models();
-    for &(key, role, class) in set {
+    for &(role, class) in set {
+        let named = labelled(role);
         match all.iter().find(|m| m.role == role) {
             Some(m) if m.class == class => {}
             Some(m) if m.set_in == SetIn::Repository => {
-                bail!("the repository's own file sets {key}: change it there")
+                bail!("the repository's own file sets {named}. Change it there")
             }
-            _ => bail!("the repository's own file keeps your {key} from counting there"),
+            _ => bail!("the repository's own file keeps your {named} from counting there"),
         }
     }
     Ok(())
@@ -231,7 +244,7 @@ fn set_models(
         if cfg.of_class(*class).is_empty() {
             bail!("your settings name no model of that class");
         }
-        saved.push((key.as_str(), *role, *class));
+        saved.push((*role, *class));
     }
     let src = std::fs::read_to_string(machine.join("fleet.toml"))?;
     takes_effect(&checkout, &with_roles(&src, set)?, &saved)?;
@@ -807,7 +820,7 @@ mod tests {
         std::fs::write(checkout.join(".agent-fleet/fleet.toml"), theirs).unwrap();
         let got = refused(save("project-lead", "strong", true));
         assert!(
-            got.contains("repository's own file sets project-lead"),
+            got.contains("repository's own file sets Project lead. Change it there"),
             "{got}"
         );
         // A repository's looser reader is not taken until the machine's is as loose, so the
@@ -818,7 +831,10 @@ mod tests {
             .replace("[classes]\n", "[classes]\ncheap = [\"small\"]\n");
         std::fs::write(&file, &cheap).unwrap();
         let got = refused(save("reader", "cheap", true));
-        assert!(got.contains("repository's own file sets reader"), "{got}");
+        assert!(
+            got.contains("repository's own file sets Reviewer. Change it there"),
+            "{got}"
+        );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), cheap);
         save("reader", "medium", true).unwrap();
     }
