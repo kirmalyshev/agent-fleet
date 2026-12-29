@@ -203,6 +203,7 @@ export function DecidedByLeads({decided, writes, token, now}: {decided: GoalPage
           <Dim>{`${short(d.by)}, ${ago(d.at, now)}.${d.why && !d.rule ? ` ${d.why}` : ''}`}</Dim>
           {d.rule && <Dim>{`A lead’s to decide: ${d.rule}.${d.why ? ` ${d.why}` : ''}`}</Dim>}
           {writes && d.claimable && <Claim ask={d.id} token={token} />}
+          {d.claimedAt && <Dim>{`You said this was yours, ${ago(d.claimedAt, now)}. The lead was told.`}</Dim>}
         </VStack>
       }
     />

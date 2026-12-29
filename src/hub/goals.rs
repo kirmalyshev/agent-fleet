@@ -798,6 +798,9 @@ struct LeadDecided {
     /// claimed yet.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     claimable: bool,
+    /// When the person said it was theirs to decide; the lead was told then.
+    #[serde(rename = "claimedAt", skip_serializing_if = "Option::is_none")]
+    claimed_at: Option<DateTime<Utc>>,
 }
 
 /// Proposed, checked (only where the project has a lead or somebody checked), the person's yes,
@@ -881,6 +884,7 @@ fn leads_asks(state: &State, id: &str) -> (Vec<LeadAsk>, Vec<LeadDecided>) {
                         why: x.why.clone(),
                         rule: x.rule.clone(),
                         claimable: x.event.is_some() && x.claimed_at.is_none(),
+                        claimed_at: x.claimed_at,
                     });
                 }
             }

@@ -749,6 +749,83 @@ pub(super) fn last_is_yes(asks: &[Event], slug: &str, mode: &str) -> bool {
     })
 }
 
+/// The newest Save of one key in the log; no `key`: the merge mode's.
+pub(super) struct Newest {
+    pub key: Option<&'static str>,
+    pub value: &'static str,
+    /// None where the file said it already.
+    pub pull: Option<(u64, String)>,
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The newest Save of the mode and of each row of `slug`, from the log's questions and answers
+/// in its order.
+pub(super) fn newest_saves(log: &[Event], slug: &str) -> Vec<Newest> {
+    let modes = format!("Change how {slug} merges to ");
+    let rows: Vec<(&'static str, String)> = (crate::decide::rows().iter())
+        .filter_map(|r| Some((r.key?, crate::decide::press_begins(slug, r))))
+        .collect();
+    let says = |rest: &str, word: &str| rest.starts_with(&format!("\"{word}\":"));
+    let asked = |q: &str| -> Option<(Option<&'static str>, &'static str)> {
+        if let Some(rest) = q.strip_prefix(&modes) {
+            let mode = ["ask", "visible", "leads", "never"];
+            return Some((None, mode.into_iter().find(|m| says(rest, label(m)))?));
+        }
+        let (key, rest) = rows
+            .iter()
+            .find_map(|(key, begins)| Some((*key, q.strip_prefix(begins.as_str())?)))?;
+        let who = [(Who::Person, "you"), (Who::GoalLead, "lead")];
+        let (_, value) = who.into_iter().find(|(w, _)| says(rest, w.words()))?;
+        Some((Some(key), value))
+    };
+    let mut raised = std::collections::HashMap::new();
+    let mut newest = std::collections::BTreeMap::new();
+    for e in log {
+        let crate::event::Body::Known(body) = &e.body else {
+            continue;
+        };
+        match body {
+            // As [`crate::decide::newest_press_is_yes`] tells a press from a card.
+            Known::AskRaised(a)
+                if e.actor.kind == ActorKind::Host && a.rule.as_deref() == Some(RULE) =>
+            {
+                if let Some((key, value)) = asked(&a.question) {
+                    let number = (a.reference.as_deref())
+                        .and_then(|r| r.rsplit_once("#pr"))
+                        .and_then(|(_, n)| n.parse().ok());
+                    raised.insert(e.id.as_str(), (key, value, number.zip(a.context.clone())));
+                }
+            }
+            Known::AskAnswered(a)
+                if e.actor.kind == ActorKind::Human
+                    && e.actor.id == crate::event::BOARD_ACTOR
+                    && a.approve =>
+            {
+                if let Some((key, value, pull)) = e.re.as_deref().and_then(|re| raised.get(re)) {
+                    let (key, value, pull) = (*key, *value, pull.clone());
+                    let at = e.ts;
+                    newest.insert(
+                        key,
+                        Newest {
+                            key,
+                            value,
+                            pull,
+                            at,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    newest.into_values().collect()
+}
+
+/// The default branch of `checkout`, fetched with a short limit: a reading waits for it.
+pub(super) fn fetch(checkout: &Path) -> Result<()> {
+    base(&Deadline(Instant::now() + Duration::from_secs(5)), checkout).map(drop)
+}
+
 /// A press on the Rules page: a question of rule "merge approval" with the person's answer to
 /// it, and one tell to who leads the project.
 #[allow(clippy::too_many_arguments)]

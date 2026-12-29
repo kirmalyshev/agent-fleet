@@ -184,7 +184,7 @@ export type GoalPage = {
   /** Open questions of the goal's tasks that an agent answers. */
   between?: {id: string; question: string; by: string; to: string; since: string; /** The coordinator has it now. */ escalated?: true; /** And `to` is up: it did not answer in time. */ silent?: true; /** Of the reminder to `to`: read when, or delivered only. */ reminder?: {read?: string}}[];
   /** The ones an agent answered, the newest first. */
-  decided?: {id: string; words: string; by: string; at: string; why?: string; /** The lead's row it was decided by. */ rule?: string; /** "This was mine to decide" would take. */ claimable?: boolean}[];
+  decided?: {id: string; words: string; by: string; at: string; why?: string; /** The lead's row it was decided by. */ rule?: string; /** "This was mine to decide" would take. */ claimable?: boolean; /** When the person said it was theirs to decide. */ claimedAt?: string}[];
   /** The hub writes something new of #2823: "Add a link" and "This was mine to decide" show. */
   writes?: boolean;
   /** The newest three, and how many there are. From the log, as every `Decision`. Both absent
@@ -337,6 +337,9 @@ export type Proposals = {
   writes?: boolean;
 };
 
+/** A pull request a Save opened, while the hub says it waits. */
+export type Waits = {number: number; url: string};
+
 /** `GET /board/goals/rules`. */
 export type Rules = {
   project: string;
@@ -344,8 +347,10 @@ export type Rules = {
   mode?: {word: 'ask' | 'visible' | 'leads' | 'never'; from: 'repository' | 'yours'};
   /** The repository's own mode, looser than yours, so not taken. */
   asked?: 'ask' | 'visible' | 'leads' | 'never';
+  /** What the merge mode's Save opened. */
+  waits?: Waits;
   /** `key`: what its Save writes; absent where nobody can change the row. */
-  rows: {decision: string; key?: string; who: string; source: 'Built in' | 'Default' | 'Your settings' | 'Repository'; elsewhere?: string; noPull?: boolean}[];
+  rows: {decision: string; key?: string; who: string; source: 'Built in' | 'Default' | 'Your settings' | 'Repository' | 'Repository, waits for your yes'; elsewhere?: string; noPull?: boolean; waits?: Waits}[];
   /** Absent without `[classes]` on the hub's machine. */
   /** `key`: as `[roles]` writes the role; absent where it has no class to set. */
   models?: {role: string; model: string; key?: string; repo?: {file: string; link?: string}}[];

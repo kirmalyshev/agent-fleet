@@ -14,7 +14,7 @@ import {Selector} from '@astryxdesign/core/Selector';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {GOAL_PATHS, postModels, postRule, postWho, type Rules} from '../goals.ts';
+import {GOAL_PATHS, postModels, postRule, postWho, type Rules, type Waits} from '../goals.ts';
 import {askError, askSoon, isSettled, useAsked} from '../useAsked.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {short} from '../goalsView.ts';
@@ -110,7 +110,7 @@ type Line = Rules['rows'][number] & {id: string};
 const hasWhen = ({writes, mode}: Rules) => writes || !!mode;
 
 /** `writes` is the switch: off, the screen says what holds and offers no press. */
-function When({rules, value, onChange}: {rules: Rules; value: string; onChange: (word: string) => void}) {
+function When({rules, token, value, onChange}: {rules: Rules; token: string; value: string; onChange: (word: string) => void}) {
   const {writes, mode} = rules;
   if (!hasWhen(rules)) return null;
   return (
@@ -122,6 +122,7 @@ function When({rules, value, onChange}: {rules: Rules; value: string; onChange: 
             {CHOICES.map(([word, label, description]) => <RadioListItem key={word} value={word} label={label} description={description} />)}
           </RadioList>
           {!writes && mode && <Text type="supporting" color="secondary">{`Set in: ${mode.from === 'repository' ? 'Repository' : 'Your settings'}`}</Text>}
+          {writes && <Save rules={rules} token={token} mode={value} />}
         </VStack>
       </Card>
     </VStack>
@@ -129,6 +130,17 @@ function When({rules, value, onChange}: {rules: Rules; value: string; onChange: 
 }
 
 type Press = {at: 'idle'} | {at: 'sending' | 'done'; mode: string} | {at: 'failed'; mode: string; error: string};
+
+/** The pull request a Save opened, where the press was. */
+function Waiting({waits}: {waits?: Waits}) {
+  if (!waits) return null;
+  return (
+    <Text type="supporting" display="block">
+      <ExtLink href={waits.url}>{`Pull request #${waits.number}`}</ExtLink>
+      {' waits'}
+    </Text>
+  );
+}
 
 /** One press that writes a merge rule: `sending` until the hub answers. */
 function useRulePress(token: string, project: string, save?: true) {
@@ -147,13 +159,14 @@ function useRulePress(token: string, project: string, save?: true) {
 function Save({rules, token, mode}: {rules: Rules; token: string; mode: string}) {
   const {isMobile} = useAppShellMobile();
   const {press, send} = useRulePress(token, rules.project, true);
-  // Off while it runs, and for the mode it has already taken.
-  const isOff = !mode || press.at === 'sending' || (press.at === 'done' && press.mode === mode);
+  // Off while the choice is what holds, while it runs, and for the mode it has already taken.
+  const isOff = !mode || mode === rules.mode?.word || press.at === 'sending' || (press.at === 'done' && press.mode === mode);
   return (
     <VStack gap={1}>
       <HStack><Button variant="primary" size={isMobile ? 'lg' : 'md'} label="Save" isDisabled={isOff} onClick={() => void send(mode)} /></HStack>
       <Text type="supporting" color="secondary">{`Opens a pull request in ${rules.project}. Saving is your yes to it.`}</Text>
       {press.at === 'failed' && <NotSaved error={press.error} onRetry={() => void send(press.mode)} />}
+      <Waiting waits={rules.waits} />
     </VStack>
   );
 }
@@ -247,7 +260,12 @@ function Who({rules, token}: {rules: Rules; token: string}) {
     return rules.writes && !!r.key && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="Change" onClick={() => setOpen(r.id)} />;
   };
   const columns: TableColumn<Line>[] = [
-    {key: 'decision', header: 'Decision', width: proportional(3), renderCell: r => <Text wordBreak="break-word">{r.decision}</Text>},
+    {key: 'decision', header: 'Decision', width: proportional(3), renderCell: r => (
+      <VStack gap={0.5}>
+        <Text wordBreak="break-word">{r.decision}</Text>
+        <Waiting waits={r.waits} />
+      </VStack>
+    )},
     {key: 'who', header: 'Who decides', width: proportional(1), renderCell: r => <Text weight="semibold">{r.who}</Text>},
     {key: 'source', header: 'Set in', width: proportional(1), renderCell: r => <Text color="secondary">{r.source}</Text>},
     {key: 'act', header: '', width: pixel(160), renderCell: act},
@@ -267,6 +285,7 @@ function Who({rules, token}: {rules: Rules; token: string}) {
                   <Text color="secondary">{r.source}</Text>
                   {act(r)}
                 </HStack>
+                <Waiting waits={r.waits} />
               </VStack>
             </Card>
           ))}
@@ -360,19 +379,18 @@ export function RepoRules({project, token, leads}: {project: string; token: stri
           {/* Drawn beside the merge choice on a wide screen, and last on a phone. */}
           {!isMobile && rules.models && hasWhen(rules) ? (
             <Grid columns={2} gap={4} align="start">
-              <When rules={rules} value={value} onChange={setChosen} />
+              <When rules={rules} token={token} value={value} onChange={setChosen} />
               <Models rules={rules} token={token} />
             </Grid>
           ) : (
             <>
-              <When rules={rules} value={value} onChange={setChosen} />
+              <When rules={rules} token={token} value={value} onChange={setChosen} />
               {!isMobile && <Models rules={rules} token={token} />}
             </>
           )}
           <Who rules={rules} token={token} />
           {rules.writes && <ProjectLead rules={rules} leads={leads} token={token} />}
           {isMobile && <Models rules={rules} token={token} />}
-          {rules.writes && <Save rules={rules} token={token} mode={value} />}
         </>
       )}
     </VStack>

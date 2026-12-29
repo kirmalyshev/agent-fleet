@@ -268,7 +268,7 @@ test('“This was mine to decide” is offered where the hub says it takes, and 
     const posted: {do?: string; ask?: string}[] = [];
     await tab.route('**/board/goals', route => {
       posted.push(route.request().postDataJSON());
-      page = {...before, decided: [{...d, id: 'd1'}, {...d, id: 'd2'}]};
+      page = {...before, decided: [{...d, id: 'd1', claimedAt: new Date().toISOString()}, {...d, id: 'd2'}]};
       return route.fulfill({json: {}});
     });
     await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
@@ -279,8 +279,49 @@ test('“This was mine to decide” is offered where the hub says it takes, and 
     await tab.clock.runFor(4000);
     await press.waitFor({state: 'detached'});
     assert.deepEqual(posted.map(p => [p.do, p.ask]), [['claim', 'd1']]);
+    // In the button's place, on the one claimed.
+    const said = tab.getByText(/^You said this was yours, .+\. The lead was told\.$/);
+    await said.waitFor();
+    assert.equal(await said.count(), 1);
   });
 });
+
+for (const options of WIDTHS) {
+  const {width} = options.viewport;
+  test(`what a Save opened waits where it was pressed, at ${width} px`, () => {
+    const waits = (number: number) => ({number, url: `https://example.com/o/storefront/pull/${number}`});
+    const row = {decision: 'Deploy, rollout', key: 'deploy', who: 'You', source: 'Repository, waits for your yes', noPull: true};
+    const other = {decision: 'What a user sees', key: 'user_sees', who: 'You', source: 'Default'};
+    rules = {project: 'storefront', mode: {word: 'ask', from: 'yours'}, rows: [row, other], projectLead: {agent: agent('shop-lead')}, writes: true};
+    return open('#tab=goals&token=good', options, async tab => {
+      await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+      await tab.getByText('Repository, waits for your yes').waitFor();
+      assert.equal(await tab.getByText(/waits$/).count(), 0);
+      // The one Save is under the choice it writes, and off until the choice differs from what holds.
+      const save = tab.getByRole('button', {name: 'Save', exact: true});
+      const y = async (at: {boundingBox(): Promise<{y: number} | null>}) => (await at.boundingBox())!.y;
+      assert.ok((await y(save)) > (await y(tab.getByRole('radio', {name: /^The fleet does not merge/}))));
+      assert.ok((await y(save)) < (await y(tab.getByRole('heading', {name: 'Who decides what'}))));
+      assert.equal(await save.isDisabled(), true);
+      await tab.getByRole('radio', {name: /^Leads decide/}).click();
+      assert.equal(await save.isDisabled(), false);
+      await tab.getByRole('radio', {name: /^Ask me every time/}).click();
+      assert.equal(await save.isDisabled(), true);
+
+      rules = {project: 'storefront', mode: {word: 'ask', from: 'yours'}, waits: waits(8), rows: [row, {...other, waits: waits(9)}], writes: true};
+      await tab.clock.runFor(11_000);
+      for (const n of [8, 9]) {
+        const link = tab.getByRole('link', {name: new RegExp(`^Pull request #${n}`)});
+        await link.waitFor();
+        assert.equal(await link.getAttribute('href'), waits(n).url);
+      }
+      const [mode, seen] = [8, 9].map(n => tab.getByRole('link', {name: new RegExp(`^Pull request #${n}`)}));
+      assert.ok((await y(mode)) > (await y(save)) && (await y(mode)) < (await y(tab.getByRole('heading', {name: 'Who decides what'}))));
+      assert.ok((await y(seen)) > (await y(tab.getByText('What a user sees', {exact: true}))));
+      await fits(tab);
+    });
+  });
+}
 
 test('rules the hub cannot read say the hub’s reason', () => {
   rules = undefined;

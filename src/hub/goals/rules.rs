@@ -14,6 +14,7 @@ use axum::Json;
 use axum::extract::{Query, State as AxState};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod save;
@@ -27,6 +28,14 @@ use crate::store::Store;
 /// How long one reading is served again.
 const KEPT: Duration = Duration::from_secs(60);
 
+/// How long after its press a pull request the log does not know yet is said to wait: a tick
+/// sees an open one within that.
+const UNSEEN: TimeDelta = TimeDelta::minutes(10);
+
+/// How long after its merge a pull request is still said to wait, where the default branch does
+/// not say its value by then.
+const MERGED: TimeDelta = TimeDelta::hours(1);
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Rules {
     project: String,
@@ -37,6 +46,9 @@ pub(crate) struct Rules {
     /// after Save's yes to this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     asked: Option<&'static str>,
+    /// The pull request the newest Save of the mode opened, while it waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waits: Option<Waits>,
     rows: Vec<Line>,
     /// Which model each role starts on. Empty without `[classes]`: the rules alone pick.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -72,6 +84,156 @@ struct Line {
     /// Giving it to the lead opens no pull request: the repository's file says so already.
     #[serde(rename = "noPull", skip_serializing_if = "std::ops::Not::not")]
     no_pull: bool,
+    /// The pull request the newest Save of the row opened, while it waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waits: Option<Waits>,
+}
+
+/// A pull request a Save opened. What the log knows of it is all that is asked: the forge is
+/// not.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Waits {
+    number: u64,
+    url: String,
+    /// As [`crate::state::State::verdict_key`] writes it.
+    #[serde(skip)]
+    pr: String,
+    #[serde(skip)]
+    pressed: DateTime<Utc>,
+    /// The repository's file on the default branch, as this reading had it, says what was saved.
+    #[serde(skip)]
+    in_file: bool,
+}
+
+/// How the log has a pull request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Forge {
+    Open,
+    Closed,
+    Merged(DateTime<Utc>),
+    Unknown,
+}
+
+fn has_pull(state: &crate::state::State, pr: &str) -> Forge {
+    use crate::event::PrPhase;
+    use crate::pr_lifecycle::PrLifecycle;
+    let ended = match state.prs.get(pr) {
+        Some(PrLifecycle::Ended(e)) => Some(e),
+        _ => None,
+    };
+    if let Some(e) = ended.filter(|e| !e.closed) {
+        return Forge::Merged(e.at);
+    }
+    match state.pr_states.get(pr).map(|o| (o.state.state, o.at)) {
+        Some((PrPhase::Open | PrPhase::Draft, _)) => Forge::Open,
+        Some((PrPhase::Closed, _)) => Forge::Closed,
+        Some((PrPhase::Merged, at)) => Forge::Merged(at),
+        None if ended.is_some() => Forge::Closed,
+        None => Forge::Unknown,
+    }
+}
+
+impl Waits {
+    /// A merged one waits until the file says its value, so the row never shows the old word
+    /// with nothing under it.
+    fn stands(&self, state: &crate::state::State, now: DateTime<Utc>) -> bool {
+        match has_pull(state, &self.pr) {
+            Forge::Open => true,
+            Forge::Closed => false,
+            Forge::Merged(at) => !self.in_file && now - at < MERGED,
+            Forge::Unknown => now - self.pressed < UNSEEN,
+        }
+    }
+}
+
+/// What the newest Save of one key asked for, and its pull request; no `key`: the merge mode's.
+struct Waiting {
+    key: Option<&'static str>,
+    value: &'static str,
+    waits: Waits,
+}
+
+/// The pull requests of `slug` that `log` has from the newest Save of each key, each with
+/// whether the default branch says its value. A Save that opened none leaves none.
+fn waiting(log: &[Event], slug: &str) -> Vec<Waiting> {
+    save::newest_saves(log, slug)
+        .into_iter()
+        .filter_map(|s| {
+            let (number, url) = s.pull?;
+            Some(Waiting {
+                key: s.key,
+                value: s.value,
+                waits: Waits {
+                    number,
+                    url,
+                    pr: crate::state::State::verdict_key(slug, number),
+                    pressed: s.at,
+                    in_file: false,
+                },
+            })
+        })
+        .collect()
+}
+
+/// Marks each of `waiting` whose value the default branch of `checkout`, as last fetched, says.
+fn mark_in_file(waiting: &mut [Waiting], machine: &Path, slug: &str, checkout: &Path) {
+    let said = crate::decide::said(None, Some(checkout), true);
+    let mode = (crate::merge::rules::modes(slug, checkout, machine).ok())
+        .and_then(|m| m.theirs.as_deref().map(MergeMode::of));
+    for w in waiting {
+        w.waits.in_file = match w.key {
+            Some(key) => said.repo_says(key, w.value),
+            None => mode == Some(MergeMode::of(w.value)),
+        };
+    }
+}
+
+/// [`waiting`], marked. One merged whose value the checkout does not say yet: it is fetched
+/// first, so this reading has the merge.
+fn read_waiting(
+    log: &[Event],
+    merged: &dyn Fn(&str) -> bool,
+    machine: &Path,
+    slug: &str,
+    checkout: &Path,
+) -> Vec<Waiting> {
+    let mut all = waiting(log, slug);
+    if all.is_empty() {
+        return all;
+    }
+    mark_in_file(&mut all, machine, slug, checkout);
+    if (all.iter()).any(|w| !w.waits.in_file && merged(&w.waits.pr)) {
+        // A fetch that fails leaves the line; [`MERGED`] ends it.
+        if save::fetch(checkout).is_ok() {
+            mark_in_file(&mut all, machine, slug, checkout);
+        }
+    }
+    all
+}
+
+impl Rules {
+    /// Puts each of `waiting` under its row, or under the mode.
+    fn give(&mut self, waiting: Vec<Waiting>) {
+        for w in waiting {
+            match w.key {
+                None => self.waits = Some(w.waits),
+                Some(key) => {
+                    if let Some(row) = self.rows.iter_mut().find(|r| r.key == Some(key)) {
+                        row.waits = Some(w.waits);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drops what waits no more: asked at each answer, not only at each reading.
+    fn keep_waiting(&mut self, state: &crate::state::State, now: DateTime<Utc>) {
+        let stands = |w: &Waits| w.stands(state, now);
+        self.waits = self.waits.take().filter(stands);
+        for row in &mut self.rows {
+            row.waits = row.waits.take().filter(stands);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -412,13 +574,25 @@ fn who_rows(
 ) -> Vec<Line> {
     let said = crate::decide::said(Some(machine), Some(checkout), on);
     (crate::decide::answers(&said, lead_yes).rows())
-        .map(|(row, who, source)| Line {
-            decision: row.decision,
-            key: row.key,
-            who: who.words(),
-            source: source.words(),
-            elsewhere: said.machine_keeps(row).then(|| row.who.words()),
-            no_pull: (row.who == Who::Person || said.machine_keeps(row)) && said.repo_gives(row),
+        .map(|(row, who, source)| {
+            // The file hands it over, and only the person's yes is missing.
+            let waits_for_yes = who == Who::Person
+                && row.who == Who::Person
+                && !said.machine_keeps(row)
+                && said.repo_gives(row);
+            Line {
+                decision: row.decision,
+                key: row.key,
+                who: who.words(),
+                source: match waits_for_yes {
+                    true => "Repository, waits for your yes",
+                    false => source.words(),
+                },
+                elsewhere: said.machine_keeps(row).then(|| row.who.words()),
+                no_pull: (row.who == Who::Person || said.machine_keeps(row))
+                    && said.repo_gives(row),
+                waits: None,
+            }
         })
         .collect()
 }
@@ -455,6 +629,7 @@ fn read(
         project: project.into(),
         mode,
         asked,
+        waits: None,
         rows,
         models,
         choices,
@@ -466,7 +641,9 @@ fn read(
 /// `rules` with who leads the project now.
 fn answered(hub: &Shared, mut rules: Rules) -> Response {
     let hub = hub.lock().unwrap();
-    rules.project_lead = super::project_lead(&hub.state, &rules.project, chrono::Utc::now());
+    let now = Utc::now();
+    rules.project_lead = super::project_lead(&hub.state, &rules.project, now);
+    rules.keep_waiting(&hub.state, now);
     axum::Json(rules).into_response()
 }
 
@@ -684,8 +861,24 @@ pub(crate) async fn get_rules(
         let lead_yes = |row: &crate::decide::Row| {
             asks_in_log(&shared).is_ok_and(|log| crate::decide::saved_lead(&log, &slug, row))
         };
+        // Before the rows are read: it may fetch.
+        let log = match on {
+            true => asks_in_log(&shared).unwrap_or_default(),
+            false => Vec::new(),
+        };
+        let merged = |pr: &str| {
+            matches!(
+                has_pull(&shared.lock().unwrap().state, pr),
+                Forge::Merged(_)
+            )
+        };
+        let waiting = read_waiting(&log, &merged, &dir, &slug, &checkout);
         let rows = who_rows(&dir, &checkout, on, &lead_yes);
-        Some(read(&dir, &project, &slug, &checkout, &yes, rows))
+        let rules = read(&dir, &project, &slug, &checkout, &yes, rows);
+        Some(rules.map(|mut rules| {
+            rules.give(waiting);
+            rules
+        }))
     })
     .await;
     match read {
@@ -820,7 +1013,7 @@ mod tests {
         assert_eq!(
             said(true, false),
             [
-                (you, "Default"),
+                (you, "Repository, waits for your yes"),
                 (lead, "Your settings"),
                 (you, "Repository")
             ]

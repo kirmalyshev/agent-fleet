@@ -250,6 +250,11 @@ impl Said {
         (row.key).is_some_and(|key| word(&self.repo, key) == Some("lead"))
     }
 
+    /// Whether the repository's file says `value` of `key`.
+    pub fn repo_says(&self, key: &str, value: &str) -> bool {
+        word(&self.repo, key) == Some(value)
+    }
+
     /// Whether this computer's file keeps `row` the person's: "you", or on a row of theirs a
     /// word nobody reads.
     pub fn machine_keeps(&self, row: &Row) -> bool {

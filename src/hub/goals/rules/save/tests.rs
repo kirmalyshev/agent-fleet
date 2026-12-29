@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 
+use super::super::{Forge, read_waiting};
 use super::*;
 use crate::event::{AgentRole, AgentState, AgentUp};
 use crate::hub::Hub;
@@ -667,4 +668,100 @@ fn with_the_tick_a_row_your_settings_keep_can_be_saved_and_an_unread_file_is_not
         !why.contains("sk-secret") && !why.contains("token"),
         "{why}"
     );
+}
+
+/// The log as the Rules screen reads it.
+fn presses(h: &Hub) -> Vec<Event> {
+    let types = ["ask.raised", "ask.answered"];
+    let log = h.store.of_types(&types, 0, "", usize::MAX).unwrap();
+    log.into_iter().map(|(_, e)| e).collect()
+}
+
+/// `h` with the fleet's last look at `SLUG#number`.
+fn seen(h: &mut Hub, number: u64, phase: &str, at: chrono::DateTime<chrono::Utc>) {
+    let said = serde_json::json!({"repo": SLUG, "pr": number, "state": phase});
+    let state = crate::state::PrObserved {
+        state: serde_json::from_value(said).unwrap(),
+        by: "host:h".into(),
+        at,
+    };
+    let key = crate::state::State::verdict_key(SLUG, number);
+    h.state.pr_states.insert(key, state);
+}
+
+#[test]
+fn a_saves_pull_request_waits_by_what_the_log_knows_and_only_the_newest_of_a_row() {
+    let f = Fleet::new(Some("[decide]\ncode = \"you\"\n"));
+    let (co, machine) = (f.checkout(), f.dir.path());
+    let mut h = Hub::new(Store::memory().unwrap()).unwrap();
+    let pull = |number| Pull {
+        number,
+        url: format!("https://example.com/o/shop/pull/{number}"),
+        head: None,
+        open: true,
+    };
+    let sees = Change::Decide(row("user_sees"), Who::GoalLead);
+    let press = |h: &mut Hub, change, number, head: &str| {
+        let head = head.repeat(40);
+        record(h, "shop", SLUG, change, &pull(number), &head, false, "p").unwrap();
+    };
+    press(&mut h, sees, 7, "a");
+    press(&mut h, Change::Mode("never"), 8, "b");
+    press(&mut h, sees, 9, "c");
+    let read = |h: &Hub| {
+        let merged = |pr: &str| matches!(super::super::has_pull(&h.state, pr), Forge::Merged(_));
+        read_waiting(&presses(h), &merged, machine, SLUG, &co)
+    };
+    let shown = |h: &Hub, later: i64| {
+        let now = chrono::Utc::now() + chrono::TimeDelta::minutes(later);
+        let all = read(h).into_iter();
+        all.filter(|w| w.waits.stands(&h.state, now))
+            .map(|w| (w.key, w.waits.number))
+            .collect::<Vec<_>>()
+    };
+    // The row's older pull request has no line.
+    let both = vec![(None, 8), (Some("user_sees"), 9)];
+    assert_eq!(shown(&h, 0), both);
+    // The log does not know them yet: ten minutes, then nothing.
+    assert_eq!(shown(&h, 9), both);
+    assert!(shown(&h, 11).is_empty());
+    let now = chrono::Utc::now();
+    seen(&mut h, 8, "open", now);
+    seen(&mut h, 9, "open", now);
+    assert_eq!(shown(&h, 60 * 24), both);
+    seen(&mut h, 8, "closed", now);
+    assert_eq!(shown(&h, 0), [(Some("user_sees"), 9)]);
+
+    // Merged on the server, which the checkout has not fetched: the fetch that finds nothing
+    // new leaves the line.
+    seen(&mut h, 9, "merged", now);
+    assert_eq!(shown(&h, 0), [(Some("user_sees"), 9)]);
+    // The line goes at the latest an hour after.
+    assert!(shown(&h, 61).is_empty());
+    let seed = f.dir.path().join("seed");
+    std::fs::write(seed.join(FILE), "[decide]\nuser_sees = \"lead\"\n").unwrap();
+    git(&seed, &["commit", "-q", "-a", "-m", "merged"]);
+    let origin = f.dir.path().join("origin");
+    git(&seed, &["push", "-q", origin.to_str().unwrap(), "main"]);
+    // The reading fetches, sees the value, and the line goes with the old word.
+    assert!(shown(&h, 0).is_empty());
+    let at = git(&co, &["show", &format!("origin/main:{FILE}")]);
+    assert!(at.contains("user_sees"), "{at}");
+}
+
+#[test]
+fn a_yes_to_what_the_file_says_leaves_no_line_of_an_older_pull_request() {
+    let mut h = Hub::new(Store::memory().unwrap()).unwrap();
+    let pull = Pull {
+        number: 7,
+        url: "https://example.com/o/shop/pull/7".into(),
+        head: None,
+        open: true,
+    };
+    let change = Change::Decide(row("user_sees"), Who::GoalLead);
+    let head = "a".repeat(40);
+    record(&mut h, "shop", SLUG, change, &pull, &head, false, "p1").unwrap();
+    assert_eq!(super::super::waiting(&presses(&h), SLUG).len(), 1);
+    record_said(&mut h, "shop", SLUG, change, ("main", &head), false, "p2").unwrap();
+    assert!(super::super::waiting(&presses(&h), SLUG).is_empty());
 }

@@ -193,6 +193,27 @@ fn a_question_between_the_leads_shows_until_the_coordinator_is_rung_and_after() 
 }
 
 #[test]
+fn a_leads_decision_the_person_claimed_says_when() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "Faster", false);
+    l.task("task:p/1", Some("goal:a"));
+    let q = json!({"question": "keep it?", "addressee": LEAD});
+    let q = Known::AskRaised(serde_json::from_value(q).unwrap());
+    let ask = l.say(IDLE, q, Some("task:p/1"));
+    let a = json!({"answer": "yes", "msg": "m"});
+    let a = Known::AskAnswered(serde_json::from_value(a).unwrap());
+    let answer = l.say_re(LEAD, a, Some(ask));
+    let page = l.page("goal:a");
+    assert_eq!(page["decided"][0]["claimable"], true);
+    assert!(page["decided"][0].get("claimedAt").is_none());
+    let claim = Known::DecisionClaimed(Default::default());
+    l.say_re(crate::event::BOARD_ACTOR, claim, Some(answer));
+    let page = l.page("goal:a");
+    assert!(page["decided"][0].get("claimable").is_none());
+    assert!(page["decided"][0]["claimedAt"].is_string(), "{page}");
+}
+
+#[test]
 fn goals_that_all_ended_leave_their_project_with_each_outcome_counted() {
     let mut l = Log::new();
     for (id, outcome) in [
