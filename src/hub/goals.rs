@@ -384,6 +384,11 @@ fn project_lead(state: &State, project: &str, now: DateTime<Utc>) -> Option<Lead
     Some(as_lead(state, state.project_leads.get(project)?, now))
 }
 
+/// The project lead one can turn to: a gone one is shown as nobody, as its questions go.
+fn standing_project_lead(state: &State, project: &str, now: DateTime<Utc>) -> Option<Lead> {
+    project_lead(state, project, now).filter(|l| !l.gone)
+}
+
 /// `agent` as the page draws a lead: by the id it runs as now.
 fn as_lead(state: &State, agent: &str, now: DateTime<Utc>) -> Lead {
     let agent = state.current(agent);
@@ -801,7 +806,7 @@ struct LeadDecided {
 
 /// Proposed, checked (only where the project has a lead or somebody checked), the person's yes,
 /// open, their yes to close. A yes from before its time was kept shows none.
-fn steps(state: &State, g: &Goal) -> Vec<Step> {
+fn steps(state: &State, g: &Goal, now: DateTime<Utc>) -> Vec<Step> {
     let step = |is, mark| Step {
         is,
         mark,
@@ -822,7 +827,8 @@ fn steps(state: &State, g: &Goal) -> Vec<Step> {
         at: g.versions.first().map(|v| v.at),
         ..step("proposed", "done")
     }];
-    let checking = proposed && checked.is_none() && state.project_leads.contains_key(&g.project);
+    let checking =
+        proposed && checked.is_none() && standing_project_lead(state, &g.project, now).is_some();
     if let Some(c) = checked {
         out.push(Step {
             by: Some(who(&c.by)),
@@ -1237,7 +1243,7 @@ pub(super) fn page(
         }
     });
     let (between, decided_by_leads) = leads_asks(state, id);
-    let project_lead = project_lead(state, &g.project, now);
+    let project_lead = standing_project_lead(state, &g.project, now);
     let lead = lead_of(state, g, now);
     let followed = lead.as_ref().is_some_and(|l| !l.gone);
     let others = g.waits.iter().filter(|(_, w)| w.on != OPERATOR);
@@ -1292,7 +1298,7 @@ pub(super) fn page(
         others: others.collect(),
         tasks,
         links: g.links.clone(),
-        steps: steps(state, g),
+        steps: steps(state, g, now),
         project_lead,
         between,
         decided: decided_by_leads,

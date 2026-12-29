@@ -13,7 +13,6 @@ import {Selector} from '@astryxdesign/core/Selector';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {Token} from '@astryxdesign/core/Token';
 import {GOAL_PATHS, postModels, postRule, postWho, type Rules} from '../goals.ts';
 import {askError, askSoon, isSettled, useAsked} from '../useAsked.ts';
 import {short} from '../goalsView.ts';
@@ -287,8 +286,7 @@ function ProjectLead({rules, leads, token}: {rules: Rules; leads: string[]; toke
         <HStack gap={3} vAlign="center" hAlign="between" wrap="wrap">
           <VStack gap={0.5}>
             <HStack gap={2} vAlign="center" wrap="wrap">
-              <Text type="code" weight="semibold" color={lead && !lead.gone ? undefined : 'secondary'}>{lead ? short(lead.agent) : 'Nobody'}</Text>
-              {lead?.gone && <Token size="sm" color="yellow" label="Gone" />}
+              <Text type="code" weight="semibold" color={lead ? undefined : 'secondary'}>{lead ? short(lead.agent) : 'Nobody'}</Text>
             </HStack>
             <Dim>{lead ? 'Answers its leads’ questions and checks new goals before your yes.' : 'Questions go to the coordinator.'}</Dim>
           </VStack>

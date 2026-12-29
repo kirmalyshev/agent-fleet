@@ -504,18 +504,18 @@ function LeadCard({goal, paneOf, now, leads, token, board}: {goal: GoalPage; pan
   );
 }
 
-function ProjectLead({lead, project, paneOf, now}: {lead: Lead; project: string; paneOf: Paneof; now: number}) {
+function ProjectLead({lead, project, paneOf}: {lead: Lead; project: string; paneOf: Paneof}) {
   const {isMobile} = useAppShellMobile();
-  const pane = lead.gone ? null : paneOf(lead.agent);
+  const pane = paneOf(lead.agent);
   return (
     <Card padding={4}>
       <HStack gap={3} vAlign="center" hAlign="between" wrap="wrap">
         <VStack gap={0.5}>
           <HStack gap={2} vAlign="center" wrap="wrap">
-            <Text type="code" weight="semibold" color={lead.gone ? 'secondary' : undefined}>{short(lead.agent)}</Text>
+            <Text type="code" weight="semibold">{short(lead.agent)}</Text>
             <Token size="sm" label="Project lead" />
           </HStack>
-          <Dim>{lead.gone ? `${gone(lead, now)}` : `Answers questions about ${project}`}</Dim>
+          <Dim>{`Answers questions about ${project}`}</Dim>
         </VStack>
         {pane && <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Open pane" href={pane} />}
       </HStack>
@@ -762,7 +762,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
         <VStack gap={6} style={{minWidth: 0}}>
           <Section title="Who answers">
             <LeadCard goal={goal} paneOf={paneOf} now={now} leads={board.goals!.leads} token={token} board={board} />
-            {goal.projectLead && <ProjectLead lead={goal.projectLead} project={goal.project} paneOf={paneOf} now={now} />}
+            {goal.projectLead && <ProjectLead lead={goal.projectLead} project={goal.project} paneOf={paneOf} />}
           </Section>
           <Links links={goal.links} goal={goal.id} writes={goal.writes} token={token} />
         </VStack>

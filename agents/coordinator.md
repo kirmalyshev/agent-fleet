@@ -43,6 +43,8 @@ decision from them.
   domain lead first (`agent-fleet spawn <owner/repo> --title "<area> lead" --level domain-lead`),
   given the work with `agent-fleet tell <lead> GO <ref> "<the work>"`; it starts the agents under
   it. A running lead of that area gets the work that way instead of a new one.
+- A lead that is gone and still named for a project or an open goal: name or start another at
+  once, do not ask the person.
 - Where. The machine the person named (`--host`); else what the `fleet.toml` rule says. A rule
   that names no host starts on your own machine: if another one has the repository
   (`agent-fleet state --json`, `hosts.<host>.repos`) and more room (load, memory and disk in

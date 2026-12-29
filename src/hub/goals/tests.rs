@@ -163,6 +163,9 @@ fn the_board_sends_who_leads_a_project_and_says_when_that_one_is_gone() {
     });
     l.say(ROOT, named, None);
     assert_eq!(l.board()["projects"][0]["lead"]["gone"], true);
+    // On the goal page and under "Rules" it is nobody, as the questions go.
+    assert!(l.page("goal:a").get("projectLead").is_none());
+    assert!(standing_project_lead(&l.s, "p", l.at).is_none());
 }
 
 #[test]

@@ -3335,6 +3335,8 @@ goals first, then of the others, then work on no goal; the tell names it and its
 data dir keeps what was said, and an entry goes once something has waited on the lead again or
 the lead is no longer remembered. While no host has room nothing is sent and nothing is kept. No event or `State` field is added.
 
+**A gone lead** (#2823). Where the lead named for a project or for an open goal is gone, the same pass tells the coordinator to name or start another (`ADVICE`, `ref` `leads:gone`, one tell for all of them): at once, again after 10 minutes, then once a day. A handoff or rename under way is not gone, and a `[leads]` holder whose slot is not stopped is its host's to start again. What was rung stands in `lead_gone.json` in the host's data dir; `doctor` shows each as a `lead` finding. "Rules" and the goal's page show a gone project lead as nobody.
+
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
 to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (default
 150000, #2506) and its snapshot is fresh (written in the last 10 minutes) and at or over the
