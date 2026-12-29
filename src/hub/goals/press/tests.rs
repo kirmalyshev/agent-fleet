@@ -936,8 +936,11 @@ fn a_leads_answer(h: &mut Hub, decider: &str, lead: Option<&str>) -> String {
 fn a_leads_decision_is_claimed_once_and_those_who_made_it_hear() {
     let mut h = hub();
     let ask = a_leads_answer(&mut h, LEAD, Some(ROOT));
-    assert!(h.press_claim(&ask, "p1", now(), false).is_err(), "off");
-    let got = h.press_claim(&ask, "p1", now(), true).unwrap();
+    assert!(
+        h.press_claim(&ask, None, "p1", now(), false).is_err(),
+        "off"
+    );
+    let got = h.press_claim(&ask, None, "p1", now(), true).unwrap();
     assert_eq!(got["told"], json!([LEAD, ROOT]));
     let AskState::Answered(kept) = &h.state.asks[&ask] else {
         panic!("answered");
@@ -949,18 +952,45 @@ fn a_leads_decision_is_claimed_once_and_those_who_made_it_hear() {
         .collect();
     assert_eq!(heard.len(), 2);
     assert_eq!(heard[0].0, "DECIDE");
+    // Who was told stands on the answer, tied by the tells' `re`.
+    assert_eq!(kept.claimed_to, [LEAD, ROOT]);
+    assert_eq!(kept.claimed_words, None);
+    assert!(heard[0].1.contains("Leave it as you decided"), "{heard:?}");
     assert!(
-        heard[0].1.contains("theirs to make: Keep the old form. Do"),
+        heard[0]
+            .1
+            .contains("theirs to make: Keep the old form. Leave"),
         "{heard:?}"
     );
     assert_eq!(
-        why(h.press_claim(&ask, "p2", now(), true)),
+        why(h.press_claim(&ask, None, "p2", now(), true)),
         "you said that of this decision already"
     );
     assert_eq!(
-        why(h.press_claim("unknown", "p3", now(), true)),
+        why(h.press_claim("unknown", None, "p3", now(), true)),
         "this answer is not kept any more"
     );
+}
+
+#[test]
+fn a_claims_words_reach_the_lead_and_stay_on_the_answer() {
+    let mut h = hub();
+    let ask = a_leads_answer(&mut h, LEAD, None);
+    let long = "x".repeat(MAX_WORDS + 1);
+    let refused = why(h.press_claim(&ask, Some(&long), "p0", now(), true));
+    assert!(
+        refused.contains("say it shorter and press Send"),
+        "{refused}"
+    );
+    h.press_claim(&ask, Some(" Say Order and pay. "), "p1", now(), true)
+        .unwrap();
+    let AskState::Answered(kept) = &h.state.asks[&ask] else {
+        panic!("answered");
+    };
+    assert_eq!(kept.claimed_words.as_deref(), Some("Say Order and pay."));
+    assert_eq!(kept.claimed_to, [LEAD]);
+    let mut heard = h.state.mail.values().map(|m| m.msg.text.as_str());
+    assert!(heard.any(|t| t.contains("What they want: Say Order and pay.")));
 }
 
 #[test]
@@ -973,7 +1003,7 @@ fn a_decider_who_is_gone_is_passed_over_and_the_coordinator_hears_last() {
     ] {
         let mut h = hub();
         let ask = a_leads_answer(&mut h, gone, lead);
-        let got = h.press_claim(&ask, "p1", now(), true).unwrap();
+        let got = h.press_claim(&ask, None, "p1", now(), true).unwrap();
         assert_eq!(got["told"], json!([told]), "{lead:?}");
     }
 }

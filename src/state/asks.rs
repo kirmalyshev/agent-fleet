@@ -212,6 +212,12 @@ pub struct Answered {
     /// When the person first said that the decision was theirs to make (#2823).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_at: Option<DateTime<Utc>>,
+    /// What the person said it should be, with that claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_words: Option<String>,
+    /// Who was told of that claim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claimed_to: Vec<String>,
 }
 
 /// A question for a lead that one card to the operator passes on (#1750).
@@ -416,6 +422,8 @@ impl AskState {
                 why: d.why.clone(),
                 event: None,
                 claimed_at: None,
+                claimed_words: None,
+                claimed_to: Vec::new(),
             })),
             (_, AskMove::Answered { agent: Some(_), .. }) => None,
             (AskState::Pending(p), AskMove::Answered { d, at, .. })
@@ -436,6 +444,8 @@ impl AskState {
                     why: d.why.clone(),
                     event: None,
                     claimed_at: None,
+                    claimed_words: None,
+                    claimed_to: Vec::new(),
                 }))
             }
             // The tell of the answer in force may still be acked meanwhile.
@@ -470,6 +480,8 @@ impl AskState {
                 why: d.why.clone(),
                 event: None,
                 claimed_at: None,
+                claimed_words: None,
+                claimed_to: Vec::new(),
             })),
             (
                 AskState::Open(ask)
@@ -1412,6 +1424,19 @@ impl State {
     /// answer held or undone.
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
     /// variants only.
+    /// Who was told of a claim: the tells of its write, which name the claimed answer in `re`.
+    pub(super) fn note_claim_told(&mut self, answer: &str, to: &str) {
+        let claimed = self.asks.values_mut().find_map(|ask| match ask {
+            AskState::Answered(a) if a.event.as_deref() == Some(answer) => Some(a),
+            _ => None,
+        });
+        if let Some(a) = claimed.filter(|a| a.claimed_at.is_some())
+            && !a.claimed_to.iter().any(|t| t == to)
+        {
+            a.claimed_to.push(to.to_string());
+        }
+    }
+
     pub(super) fn fold_asks(&mut self, e: &Event, k: &Known) {
         let ts = e.ts;
         match k {
@@ -1476,15 +1501,17 @@ impl State {
                 }
             }
             // The first claim counts; one of an answer that is not kept changes nothing.
-            Known::DecisionClaimed(_) if e.actor.kind == ActorKind::Human => {
+            Known::DecisionClaimed(d) if e.actor.kind == ActorKind::Human => {
                 let claimed = self.asks.values_mut().find_map(|ask| match ask {
                     AskState::Answered(a) if a.event.is_some() && a.event == e.re => Some(a),
                     _ => None,
                 });
                 if let Some(a) = claimed
                     && a.by.is_some()
+                    && a.claimed_at.is_none()
                 {
-                    a.claimed_at.get_or_insert(ts);
+                    a.claimed_at = Some(ts);
+                    a.claimed_words = d.words.clone();
                 }
             }
             Known::AskWithdrawn(d) => {
@@ -1680,6 +1707,36 @@ mod tests {
         assert_eq!(first, Some(at(answer.clone(), 4).ts));
         s.apply(&claim(&answer.id, ActorKind::Human, 5));
         assert_eq!(claimed(&s), first);
+
+        // The words come with the claim, and who was told with the tells that name the answer.
+        let tell = |to: &str, re: Option<&str>| {
+            let mut tell = ev(
+                ActorKind::Human,
+                Known::MsgSent(MsgSent {
+                    to: to.into(),
+                    kind: "DECIDE".into(),
+                    reference: "press:p".into(),
+                    text: "t".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            );
+            tell.re = re.map(str::to_string);
+            at(tell.into_event(), 6)
+        };
+        s.apply(&tell("agent:h/s/other", None));
+        s.apply(&tell("agent:h/s/other", Some(&card.id)));
+        s.apply(&tell(lead, Some(&answer.id)));
+        let kept = s.asks[&card.id].answered().unwrap();
+        assert_eq!(kept.claimed_to, [lead]);
+
+        // A snapshot from before the two fields loads.
+        let mut old = serde_json::to_value(kept).unwrap();
+        for field in ["claimed_to", "claimed_words"] {
+            old.as_object_mut().unwrap().remove(field);
+        }
+        let old: Answered = serde_json::from_value(old).unwrap();
+        assert_eq!((old.claimed_words, old.claimed_to), (None, Vec::new()));
     }
 
     #[test]
@@ -3078,6 +3135,8 @@ mod tests {
         let given = |answer: &str, msg: &str, hold: Option<AnswerHold>| Answered {
             event: None,
             claimed_at: None,
+            claimed_words: None,
+            claimed_to: Vec::new(),
             rule: None,
             why: None,
             by: None,

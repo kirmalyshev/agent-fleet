@@ -2611,6 +2611,12 @@ impl State {
                 if e.actor.kind == ActorKind::Host {
                     self.note_cards(d);
                 }
+                if e.actor.kind == ActorKind::Human
+                    && d.kind == "DECIDE"
+                    && let Some(re) = &e.re
+                {
+                    self.note_claim_told(re, &d.to);
+                }
                 if d.kind == "HANDOFF?"
                     && let Some((target, _)) = self.spawn_entry_of(&d.reference)
                 {

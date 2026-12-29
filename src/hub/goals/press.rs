@@ -183,6 +183,8 @@ enum Action {
     /// "This was mine to decide", on a question a lead answered.
     Claim {
         ask: String,
+        /// What it should be; none: "Leave it, but ask me next time".
+        words: Option<String>,
     },
     /// The person saw these notes: they are not new any more. No event: a note in the hub's
     /// store, for every screen.
@@ -444,8 +446,9 @@ impl Hub {
             Action::Given { given, to } => return self.press_given(given, to, &p.press, now),
             Action::Strike { note } => return self.press_strike(note, &p.press, now),
             Action::Undo { strike } => return self.press_undo(strike, &p.press, now),
-            Action::Claim { ask } => {
-                return self.press_claim(ask, &p.press, now, crate::writers::WRITERS_ON);
+            Action::Claim { ask, words } => {
+                let on = crate::writers::WRITERS_ON;
+                return self.press_claim(ask, words.as_deref(), &p.press, now, on);
             }
             Action::Seen { notes } => return self.press_seen(notes, now),
             Action::Tell { note, words } => {
@@ -894,12 +897,19 @@ impl Hub {
     fn press_claim(
         &mut self,
         ask: &str,
+        words: Option<&str>,
         press: &str,
         now: DateTime<Utc>,
         on: bool,
     ) -> Result<Value, Refused> {
         if !on {
             return Err(conflict("this release does not write that yet"));
+        }
+        let words = words.map(str::trim).filter(|w| !w.is_empty());
+        if words.is_some_and(|w| w.chars().count() > MAX_WORDS) {
+            return Err(conflict(&format!(
+                "that is longer than {MAX_WORDS} characters: say it shorter and press Send"
+            )));
         }
         let answered = self.state.asks.get(ask).and_then(|a| match a {
             AskState::Answered(a) => Some(a),
@@ -913,9 +923,16 @@ impl Hub {
             return Err(conflict("you said that of this decision already"));
         }
         let project = a.ask.project.clone();
+        let want = match words {
+            Some(words) => format!(
+                "What they want: {words}. Do not start more on the old decision; change it to \
+                 that, or bring them the choice as a card."
+            ),
+            None => "Leave it as you decided; the next time bring them the choice as a card."
+                .to_string(),
+        };
         let text = format!(
-            "The person says this decision was theirs to make: {}. Do not start more on it; \
-             bring them the choice as a card.",
+            "The person says this decision was theirs to make: {}. {want}",
             a.ask.question
         );
         let lead = self.state.project_lead(&project).filter(|l| *l != by);
@@ -928,7 +945,9 @@ impl Hub {
         if to.is_empty() {
             to.push(crate::event::COORDINATOR.into());
         }
-        let claimed = Known::DecisionClaimed(Default::default());
+        let claimed = Known::DecisionClaimed(crate::event::DecisionClaimed {
+            words: words.map(str::to_string),
+        });
         let mut events = vec![checked(event(&project, now, claimed, Some(&re)))?];
         for to in &to {
             let tell = Known::MsgSent(MsgSent {
@@ -939,7 +958,7 @@ impl Hub {
                 closes: Vec::new(),
                 group: None,
             });
-            events.push(checked(event(&project, now, tell, None))?);
+            events.push(checked(event(&project, now, tell, Some(&re)))?);
         }
         self.append_all(events)?;
         Ok(told(now, to))

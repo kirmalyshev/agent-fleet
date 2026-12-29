@@ -801,6 +801,11 @@ struct LeadDecided {
     /// When the person said it was theirs to decide; the lead was told then.
     #[serde(rename = "claimedAt", skip_serializing_if = "Option::is_none")]
     claimed_at: Option<DateTime<Utc>>,
+    #[serde(rename = "claimedWords", skip_serializing_if = "Option::is_none")]
+    claimed_words: Option<String>,
+    /// Who was told of the claim.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    told: Vec<String>,
 }
 
 /// Proposed, checked (only where the project has a lead or somebody checked), the person's yes,
@@ -885,6 +890,8 @@ fn leads_asks(state: &State, id: &str) -> (Vec<LeadAsk>, Vec<LeadDecided>) {
                         rule: x.rule.clone(),
                         claimable: x.event.is_some() && x.claimed_at.is_none(),
                         claimed_at: x.claimed_at,
+                        claimed_words: x.claimed_words.clone(),
+                        told: x.claimed_to.clone(),
                     });
                 }
             }

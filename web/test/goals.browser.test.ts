@@ -260,31 +260,52 @@ test('“Save” sends the chosen mode and says a refusal as other presses do', 
   }, /409/);
 });
 
-test('“This was mine to decide” is offered where the hub says it takes, and goes once taken', () => {
-  const d = {words: 'In three pull requests', by: agent('shop-lead'), at: new Date().toISOString()};
-  const before = {...goalPage(), writes: true};
-  page = {...before, decided: [{...d, id: 'd1', claimable: true}, {...d, id: 'd2'}]};
-  return open('#tab=goals&token=good', COMPUTER, async tab => {
-    const posted: {do?: string; ask?: string}[] = [];
-    await tab.route('**/board/goals', route => {
-      posted.push(route.request().postDataJSON());
-      page = {...before, decided: [{...d, id: 'd1', claimedAt: new Date().toISOString()}, {...d, id: 'd2'}]};
-      return route.fulfill({json: {}});
-    });
-    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
-    const press = tab.getByRole('button', {name: 'This was mine to decide'});
-    await press.waitFor();
-    assert.equal(await press.count(), 1);
-    await press.click();
-    await tab.clock.runFor(4000);
-    await press.waitFor({state: 'detached'});
-    assert.deepEqual(posted.map(p => [p.do, p.ask]), [['claim', 'd1']]);
-    // In the button's place, on the one claimed.
-    const said = tab.getByText(/^You said this was yours, .+\. Passed on\.$/);
-    await said.waitFor();
-    assert.equal(await said.count(), 1);
+for (const options of WIDTHS) {
+  const {width} = options.viewport;
+  test(`“This was mine to decide”, at ${width} px: asks what it should be, and says who was told`, () => {
+    const d = {words: 'In three pull requests', by: agent('shop-lead'), at: new Date().toISOString()};
+    const before = {...goalPage(), writes: true};
+    const taken = {claimedAt: new Date().toISOString(), told: [agent('shop-lead'), agent('storefront-lead')]};
+    page = {...before, decided: [{...d, id: 'd1', claimable: true}, {...d, id: 'd2', claimable: true}, {...d, id: 'd3', claimedAt: new Date().toISOString()}]};
+    return open('#tab=goals&token=good', options, async tab => {
+      const posted: {do?: string; ask?: string; words?: string}[] = [];
+      await tab.route('**/board/goals', route => {
+        const body = route.request().postDataJSON();
+        posted.push(body);
+        if (posted.length === 1) return route.fulfill({status: 409, json: {error: 'say it shorter and press Send'}});
+        const first = {...d, id: 'd1', ...taken, claimedWords: 'Two, please'};
+        page = {...before, decided: [first, body.ask === 'd2' ? {...d, id: 'd2', ...taken, told: ['coordinator']} : {...d, id: 'd2', claimable: true}]};
+        return route.fulfill({json: {}});
+      });
+      await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+      // A claim from before who was told was kept.
+      await tab.getByText(/You said this was yours, .+\. Passed on\./).waitFor();
+      const press = tab.getByRole('button', {name: 'This was mine to decide'});
+      await press.first().click();
+      const field = tab.getByRole('textbox', {name: 'What should it be?'});
+      const send = tab.getByRole('button', {name: 'Send', exact: true});
+      assert.equal(await send.isDisabled(), true);
+      await field.fill(' Two, please ');
+      await fits(tab);
+      await send.click();
+      await tab.getByText('Not saved: say it shorter and press Send').waitFor();
+      assert.equal(await field.inputValue(), ' Two, please ');
+      await tab.getByRole('button', {name: 'Try again'}).click();
+      await tab.clock.runFor(4000);
+      await tab.getByText('You said: “Two, please”. Told shop-lead and storefront-lead just now.', {exact: false}).waitFor();
+      await tab.getByRole('link', {name: 'change the rule'}).first().waitFor();
+      assert.equal(await tab.getByRole('link', {name: 'change the rule'}).first().getAttribute('href'), '#goals/rules/storefront');
+      await tab.getByText('The old decision holds until the lead changes it.', {exact: false}).waitFor();
+      await press.click();
+      await tab.getByRole('button', {name: 'Leave it, but ask me next time'}).click();
+      await tab.clock.runFor(4000);
+      await tab.getByText('You left it as it is. Told the coordinator just now.', {exact: false}).waitFor();
+      const sent = {do: 'claim', ask: 'd1', words: 'Two, please'};
+      assert.deepEqual(posted.map(({do: what, ask, words}) => ({do: what, ask, ...(words && {words})})), [sent, sent, {do: 'claim', ask: 'd2'}]);
+      await fits(tab);
+    }, /409/);
   });
-});
+}
 
 for (const options of WIDTHS) {
   const {width} = options.viewport;
@@ -691,11 +712,12 @@ for (const options of WIDTHS) {
   });
 }
 
-test('what a lead decided says its row and the reason on a line of its own', () => {
+test('what a lead decided says who, by which rule and why on one line', () => {
   page = {...goalPage(), decided: [{id: 'l1', words: 'Read the shared tax table.', by: agent('checkout-lead'), at: new Date().toISOString(), rule: 'code design', why: 'One table is read already.'}]};
   return open('#tab=goals&token=good', COMPUTER, async tab => {
     await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
-    await tab.getByText('A lead’s to decide: code design. One table is read already.', {exact: true}).waitFor();
+    await tab.getByText('checkout-lead, just now, by the rule “code design”: One table is read already.').waitFor();
+    assert.equal(await tab.getByRole('link', {name: 'code design'}).getAttribute('href'), '#goals/rules/storefront');
   });
 });
 

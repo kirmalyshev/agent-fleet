@@ -184,7 +184,7 @@ export type GoalPage = {
   /** Open questions of the goal's tasks that an agent answers. */
   between?: {id: string; question: string; by: string; to: string; since: string; /** The coordinator has it now. */ escalated?: true; /** And `to` is up: it did not answer in time. */ silent?: true; /** Of the reminder to `to`: read when, or delivered only. */ reminder?: {read?: string}}[];
   /** The ones an agent answered, the newest first. */
-  decided?: {id: string; words: string; by: string; at: string; why?: string; /** The lead's row it was decided by. */ rule?: string; /** "This was mine to decide" would take. */ claimable?: boolean; /** When the person said it was theirs to decide. */ claimedAt?: string}[];
+  decided?: {id: string; words: string; by: string; at: string; why?: string; /** The lead's row it was decided by. */ rule?: string; /** "This was mine to decide" would take. */ claimable?: boolean; /** When the person said it was theirs to decide. */ claimedAt?: string; /** What they said it should be. */ claimedWords?: string; /** Who was told. */ told?: string[]}[];
   /** The hub writes something new of #2823: "Add a link" and "This was mine to decide" show. */
   writes?: boolean;
   /** The newest three, and how many there are. From the log, as every `Decision`. Both absent
@@ -319,7 +319,7 @@ export type GoalPress = {press: string} & (
   | {do: 'tell'; note: string; words: string}
   | {do: 'is-decision'; answer: string}
   /** "This was mine to decide", on a question a lead answered. */
-  | {do: 'claim'; ask: string}
+  | {do: 'claim'; ask: string; /** None: leave it, but ask next time. */ words?: string}
   /** "Put under a goal"; no `goal`: take it off. */
   | {do: 'task'; task: string; goal?: string}
   /** "Move" under a sent text. */

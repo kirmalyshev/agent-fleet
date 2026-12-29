@@ -8208,6 +8208,20 @@
                 "null"
               ]
             },
+            "claimed_to": {
+              "description": "Who was told of that claim.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "claimed_words": {
+              "description": "What the person said it should be, with that claim.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "event": {
               "description": "The `ask.answered` this is, by which a `decision.claimed` names it (#2823); `None`: kept\nbefore that was recorded.",
               "type": [

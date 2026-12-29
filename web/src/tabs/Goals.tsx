@@ -757,7 +757,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
       <div style={{display: 'grid', gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))', gap: 'var(--spacing-6)', alignItems: 'start'}}>
         <VStack gap={6} style={{minWidth: 0}}>
           <BetweenLeads between={goal.between} board={board} skew={skew} askedAt={askedAt} />
-          <DecidedByLeads decided={goal.decided} writes={goal.writes} token={token} now={now} />
+          <DecidedByLeads decided={goal.decided} project={goal.project} writes={goal.writes} token={token} now={now} />
         </VStack>
         <VStack gap={6} style={{minWidth: 0}}>
           <Section title="Who answers">

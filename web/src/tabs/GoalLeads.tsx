@@ -8,13 +8,15 @@ import {Card} from '@astryxdesign/core/Card';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Text} from '@astryxdesign/core/Text';
+import {Link} from '@astryxdesign/core/Link';
+import {TextArea} from '@astryxdesign/core/TextArea';
 import {Token} from '@astryxdesign/core/Token';
 import {folded} from '../answers.ts';
 import {Composer} from '../Attach.tsx';
 import {composed, isUploading} from '../attach.ts';
 import type {Board} from '../board.ts';
 import type {GoalPage} from '../goals.ts';
-import {ago, day, short, spelled} from '../goalsView.ts';
+import {ago, brief, day, rulesAddress, short, spelled} from '../goalsView.ts';
 import type {Item} from '../inbox.ts';
 import {answers, setCard, useAnswers, useKept} from '../inboxStore.ts';
 import {Name} from '../Name.tsx';
@@ -179,19 +181,72 @@ export function BetweenLeads({between, board, skew, askedAt}: {between: GoalPage
   );
 }
 
-/** The row's one press; it goes with the next reading of the page. */
+/**
+ * "This was mine to decide" opens the field for what it should be. Each of its two presses says
+ * so to the lead; the field goes with the next reading of the page.
+ */
 function Claim({ask, token}: {ask: string; token: string}) {
   const {isMobile} = useAppShellMobile();
+  const size = isMobile ? ('lg' as const) : ('sm' as const);
   const press = usePress(token);
+  const [isOpen, setOpen] = useState(false);
+  const [words, setWords] = useState('');
+  if (!isOpen) return <Button size={size} variant="secondary" label="This was mine to decide" onClick={() => setOpen(true)} />;
+  const send = (said?: string) => void press.send({do: 'claim', ask, ...(said && {words: said})});
   return (
-    <>
-      <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="This was mine to decide" isDisabled={press.isOff} onClick={() => void press.send({do: 'claim', ask})} />
+    <VStack gap={1.5} width="100%" onKeyDown={e => e.key === 'Escape' && !words && setOpen(false)}>
+      <TextArea label="What should it be?" value={words} onChange={setWords} rows={2} maxLength={500} hasAutoFocus />
+      <HStack gap={2} wrap="wrap">
+        <Button size={size} variant="primary" label="Send" isDisabled={press.isOff || !words.trim()} onClick={() => send(words.trim())} />
+        <Button size={size} variant="secondary" label="Leave it, but ask me next time" isDisabled={press.isOff} onClick={() => send()} />
+      </HStack>
       <Failed press={press} />
-    </>
+    </VStack>
   );
 }
 
-export function DecidedByLeads({decided, writes, token, now}: {decided: GoalPage['decided']; writes?: boolean; token: string; now: number}) {
+type Decided = NonNullable<GoalPage['decided']>[number];
+
+/** A time in a sentence: "just now" in place of "0m ago". */
+const when = (at: string, now: number) => (brief(at, now) === '0m' ? 'just now' : ago(at, now));
+
+/** Who decided, when, and by which of a lead's rows, each rule a link to the project's Rules. */
+function DecidedBy({d, project, now}: {d: Decided; project: string; now: number}) {
+  const by = `${short(d.by)}, ${when(d.at, now)}`;
+  if (!d.rule) return <Dim>{`${by}.${d.why ? ` ${d.why}` : ''}`}</Dim>;
+  return (
+    <Dim>
+      {`${by}, by the rule “`}
+      <Link href={rulesAddress(project)} type="supporting">{d.rule}</Link>
+      {`”${d.why ? `: ${d.why}` : '.'}`}
+    </Dim>
+  );
+}
+
+/** What the person said of a decision, and who heard it. */
+function Claimed({d, project, now}: {d: Decided; project: string; now: number}) {
+  if (!d.claimedAt) return null;
+  const names = (d.told ?? []).map(a => (a === 'coordinator' ? 'the coordinator' : short(a)));
+  const at = when(d.claimedAt, now);
+  const told = names.length ? `Told ${names.join(' and ')}${at === 'just now' ? ' ' : ', '}${at}.` : undefined;
+  const words = d.claimedWords;
+  const said = words && `You said: “${words}”${/[.!?]$/.test(words) ? '' : '.'}`;
+  return (
+    <Dim>
+      <span aria-hidden="true" style={{color: 'var(--color-success)'}}>● </span>
+      {!told
+        ? `You said this was yours, ${at}. Passed on.`
+        : said
+          ? `${said} ${told} The old decision holds until the lead changes it.`
+          : `You left it as it is. ${told} Next time it comes to you.`}
+      {' To make it yours for good, '}
+      <Link href={rulesAddress(project)} type="supporting">change the rule</Link>
+      {'.'}
+    </Dim>
+  );
+}
+
+export function DecidedByLeads({decided, project, writes, token, now}: {decided: GoalPage['decided']; project: string; writes?: boolean; token: string; now: number}) {
   if (!decided?.length) return null;
   const rows: ReactNode = decided.map(d => (
     <ListItem
@@ -200,10 +255,9 @@ export function DecidedByLeads({decided, writes, token, now}: {decided: GoalPage
       label={<Words>{d.words}</Words>}
       description={
         <VStack gap={1.5} hAlign="start">
-          <Dim>{`${short(d.by)}, ${ago(d.at, now)}.${d.why && !d.rule ? ` ${d.why}` : ''}`}</Dim>
-          {d.rule && <Dim>{`A lead’s to decide: ${d.rule}.${d.why ? ` ${d.why}` : ''}`}</Dim>}
+          <DecidedBy d={d} project={project} now={now} />
           {writes && d.claimable && <Claim ask={d.id} token={token} />}
-          {d.claimedAt && <Dim>{`You said this was yours, ${ago(d.claimedAt, now)}. Passed on.`}</Dim>}
+          <Claimed d={d} project={project} now={now} />
         </VStack>
       }
     />
