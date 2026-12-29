@@ -70,6 +70,8 @@ export type GoalRow = {
   id: string;
   project: string;
   text: string;
+  /** Of the words; absent from an older hub. */
+  version?: number;
   mark: GoalMark;
   /** Absent: nobody yet. */
   lead?: Lead;

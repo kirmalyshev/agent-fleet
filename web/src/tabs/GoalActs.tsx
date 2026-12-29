@@ -171,7 +171,7 @@ function End({goal, outcome, token, onClose}: WindowProps & {outcome: 'reached' 
 const ANY = '-';
 
 /** "Give to another": a lead that is up, or the coordinator's choice. */
-export function Give({goal, leads, token, onClose}: WindowProps & {leads: string[]}) {
+export function Give({goal, leads, token, onClose}: {goal: Pick<GoalPage, 'id' | 'lead'> & {words: {version: number; text: string}}; leads: string[]; token: string; onClose: () => void}) {
   const [lead, setLead] = useState(ANY);
   const press = usePress(token);
   const others = leads.filter(agent => agent !== goal.lead?.agent);

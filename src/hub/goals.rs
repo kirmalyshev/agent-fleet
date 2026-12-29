@@ -95,6 +95,8 @@ struct Row {
     id: String,
     project: String,
     text: String,
+    /// The words' version, which "Give to a lead" names (#2881).
+    version: u32,
     mark: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     lead: Option<Lead>,
@@ -346,6 +348,7 @@ impl<'a> Index<'a> {
             id: id.into(),
             project: g.project.clone(),
             text: g.words.text.clone(),
+            version: g.words.version,
             mark,
             lead: lead_of(self.state, g, now),
             behind,

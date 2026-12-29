@@ -1,6 +1,6 @@
 // The Goals tab (#2130): the goals by project and by lead, and one goal. The hub counts and
 // decides (`goals.ts`); this draws it.
-import {useEffect, useRef, useState, type ReactNode} from 'react';
+import {useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
@@ -70,21 +70,40 @@ function note({behind, notLooked}: GoalRow): string | null {
 /** What waits for the person, in orange; "Accept it?" of a proposed goal stands apart. */
 const waitsSays = ({waits, notAGoal}: GoalRow) => (notAGoal || !waits?.n ? '' : waits.ask === 'close' ? 'Close it?' : waits.ask === 'change' ? 'Change it?' : String(waits.n));
 
-function LeadCell({lead, noteLine, paneOf, now, isQuiet}: {lead?: Lead; noteLine: string | null; paneOf: Paneof; now: number; isQuiet: boolean}) {
-  if (!lead) return <Nobody isQuiet={isQuiet} />;
+/** `onGive` opens the goal page's window, where nobody answers for the goal (#2881). */
+function LeadCell({lead, noteLine, paneOf, now, isQuiet, onGive}: {lead?: Lead; noteLine: string | null; paneOf: Paneof; now: number; isQuiet: boolean; onGive?: () => void}) {
+  const give = onGive && (!lead || lead.gone) && <Button size="sm" variant="secondary" label={lead ? 'Give to another' : 'Give to a lead'} onClick={onGive} />;
+  if (!lead) return <VStack gap={1} hAlign="start"><Nobody isQuiet={isQuiet} />{give}</VStack>;
   return (
-    <VStack gap={0.5}>
+    <VStack gap={1} hAlign="start">
       <AgentName agent={lead.agent} to={lead.gone ? null : paneOf(lead.agent)} isGone={!!lead.gone} />
       {lead.gone ? <Tagged label={gone(lead, now)} /> : noteLine && <Yellow>{noteLine}</Yellow>}
+      {give}
     </VStack>
   );
 }
 
+/** Whether a box is narrower than `width`: a table in it is then cut off at the side. */
+function useNarrowerThan(width: number) {
+  const [isNarrower, setNarrower] = useState(false);
+  const ref = useCallback((box: HTMLElement | null) => {
+    if (!box) return;
+    const watch = new ResizeObserver(([entry]) => setNarrower(entry!.contentRect.width < width));
+    watch.observe(box);
+    return () => watch.disconnect();
+  }, [width]);
+  return [ref, isNarrower] as const;
+}
+/** The columns of a goals table together: narrower than this, "Last moved" is out of sight. */
+const TABLE_WIDTH = 920;
+
+const stillSays = (days: number) => `Has not moved for ${days} days`;
+
 const Moved = ({row, now}: {row: GoalRow; now: number}) =>
   row.stillDays ? <Token size="sm" color="yellow" label={`${row.stillDays} days ago`} /> : <Text color="secondary" hasTabularNumbers textWrap="nowrap">{ago(row.moved, now)}</Text>;
 
-/** A goal's words, the link to it, cut after two lines in a table. */
-function GoalLink({row, skew}: {row: GoalRow; skew: number}) {
+/** A goal's words, the link to it, cut after two lines in a table. `isCut`: the table is. */
+function GoalLink({row, skew, isCut}: {row: GoalRow; skew: number; isCut?: boolean}) {
   const not = useNotAGoal(row.id, row);
   return (
     <HStack gap={2} vAlign="start">
@@ -96,6 +115,7 @@ function GoalLink({row, skew}: {row: GoalRow; skew: number}) {
           </Link>
           {isProposed(row) && !not.away && <Proposed />}
           <NotAGoalLine id={row.id} {...not} skew={skew} />
+          {isCut && !!row.stillDays && <Tagged label={stillSays(row.stillDays)} />}
         </VStack>
       </StackItem>
     </HStack>
@@ -106,9 +126,14 @@ const numbers = <T,>(row: (item: T) => GoalRow | undefined, now: number): Column
   {key: 'waits', header: 'Waits for you', width: 120, isFixed: true, end: true, cell: item => <Text weight="semibold">{row(item) && <><span style={{color: 'var(--color-text-orange)'}}>{waitsSays(row(item)!)}</span>{asksToAccept(row(item)!) && ` ${waitsSays(row(item)!) ? '· ' : ''}Accept it?`}</>}</Text>},
   {key: 'done', header: 'Tasks done', width: 104, isFixed: true, end: true, cell: item => {
     const r = row(item);
-    return r && (r.tasks.all ? <Text hasTabularNumbers>{`${r.tasks.done} of ${r.tasks.all}`}</Text> : <Text color="secondary">No task yet</Text>);
+    if (!r) return null;
+    return (
+      <VStack gap={0.5} hAlign="end">
+        {r.tasks.all ? <Text hasTabularNumbers>{`${r.tasks.done} of ${r.tasks.all}`}</Text> : <Text color="secondary">No task yet</Text>}
+        {!!r.tasks.blocked && <Text type="supporting" color="secondary" hasTabularNumbers>{`${r.tasks.blocked} blocked`}</Text>}
+      </VStack>
+    );
   }},
-  {key: 'blocked', header: 'Blocked', width: 80, isFixed: true, end: true, cell: item => <Text hasTabularNumbers>{row(item)?.tasks.blocked || ''}</Text>},
   {key: 'moved', header: 'Last moved', width: 112, isFixed: true, end: true, cell: item => row(item) && <Moved row={row(item)!} now={now} />},
 ];
 
@@ -146,7 +171,7 @@ function PhoneGoal({row, lead, now, skew, isLeadNamed = true}: {row: GoalRow; le
             {asksToAccept(row) && <span style={{color: 'var(--color-text-primary)', fontWeight: 600}}>{`${waitsSays(row) ? ' · ' : ''}Accept it?`}</span>}
             {[waitsSays(row) || asksToAccept(row) ? '' : null, row.tasks.all ? `${row.tasks.done} of ${row.tasks.all} done` : 'No task yet', row.tasks.blocked ? `${row.tasks.blocked} blocked` : null].filter(s => s !== null).join(' · ')}
           </Dim>
-          {!!row.stillDays && <Tagged label={`Has not moved for ${row.stillDays} days`} />}
+          {!!row.stillDays && <Tagged label={stillSays(row.stillDays)} />}
         </VStack>
       }
       endContent={row.stillDays ? undefined : <Text type="supporting" color="secondary" hasTabularNumbers>{brief(row.moved, now)}</Text>}
@@ -162,6 +187,8 @@ function Grow<T>({items, row, isWhole}: {items: T[]; row: (item: T) => ReactNode
 
 function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token: string}) {
   const {isMobile} = useAppShellMobile();
+  const [box, isCut] = useNarrowerThan(TABLE_WIDTH);
+  const [giving, setGiving] = useState<GoalRow>();
   const leadOf = new Map(goals.byLead.flatMap(g => g.goals.map(id => [id, g.lead] as const)));
   const shown = goals.rows.filter(r => matches(filter, r.text, r.project, r.lead && short(r.lead.agent)));
   // A project whose goals all ended still has its foot to show.
@@ -178,7 +205,7 @@ function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token
         const foot = <ProjectFoot project={project} token={token} now={now} />;
         const isWhole = rows.some(r => r.id === opened);
         return (
-          <VStack key={name} gap={2}>
+          <VStack key={name} gap={2} ref={box}>
             <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap">
               <Title>{name}</Title>
               {/* No number of the made ones while the hub still reads its book. */}
@@ -199,8 +226,8 @@ function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token
                 rows={rows}
                 foot={foot}
                 columns={[
-                  {key: 'goal', header: 'Goal', width: 340, cell: r => <GoalLink row={r} skew={skew} />},
-                  {key: 'lead', header: 'Lead', width: 244, isFixed: true, cell: r => <LeadCell lead={r.lead} noteLine={note(r)} paneOf={paneOf} now={now} isQuiet={isProposed(r)} />},
+                  {key: 'goal', header: 'Goal', width: 340, cell: r => <GoalLink row={r} skew={skew} isCut={isCut} />},
+                  {key: 'lead', header: 'Lead', width: 244, isFixed: true, cell: r => <LeadCell lead={r.lead} noteLine={note(r)} paneOf={paneOf} now={now} isQuiet={isProposed(r)} onGive={r.version !== undefined && !isProposed(r) && !r.notAGoal ? () => setGiving(r) : undefined} />},
                   ...numbers<GoalRow & {key: string}>(r => r, now),
                 ]}
               />
@@ -208,6 +235,7 @@ function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token
           </VStack>
         );
       })}
+      {giving && <Give goal={{id: giving.id, lead: giving.lead, words: {version: giving.version!, text: giving.text}}} leads={goals.leads} token={token} onClose={() => setGiving(undefined)} />}
     </>
   );
 }
@@ -218,6 +246,7 @@ type LeadRow = {key: string; lead?: Lead; isFirst: boolean; row?: GoalRow; noGoa
 /** The same goals by who answers for them, in the hub's order. */
 function ByLead({goals, filter, paneOf, now, skew, board}: ListProps & {board: Board}) {
   const {isMobile} = useAppShellMobile();
+  const [box, isCut] = useNarrowerThan(TABLE_WIDTH);
   const byId = new Map(goals.rows.map(r => [r.id, r]));
   const groups = goals.byLead
     .map((group, at) => {
@@ -284,12 +313,13 @@ function ByLead({goals, filter, paneOf, now, skew, board}: ListProps & {board: B
       : [{key: `lead:${g.at}`, lead: g.lead, isFirst: true, noGoalSince: g.noGoalSince}],
   );
   return (
-    <Sheet
-      isRoomy
-      filter=""
-      isWhole={rows.some(r => r.row?.id === opened)}
-      rows={rows}
-      columns={[
+    <div ref={box}>
+      <Sheet
+        isRoomy
+        filter=""
+        isWhole={rows.some(r => r.row?.id === opened)}
+        rows={rows}
+        columns={[
         {key: 'lead', header: 'Lead', width: 254, isFixed: true, cell: ({lead, isFirst, row}) =>
           isFirst && (!lead ? <Nobody isQuiet={!!row && isProposed(row)} /> : (
             <HStack gap={2} vAlign="start">
@@ -303,13 +333,14 @@ function ByLead({goals, filter, paneOf, now, skew, board}: ListProps & {board: B
         {key: 'goal', header: 'Goal', width: 340, cell: ({row, noGoalSince}) =>
           row ? (
             <VStack gap={0.5}>
-              <GoalLink row={row} skew={skew} />
+              <GoalLink row={row} skew={skew} isCut={isCut} />
               {!row.lead?.gone && note(row) && <div style={{paddingInlineStart: 'var(--spacing-6)'}}><Yellow>{note(row)!}</Yellow></div>}
             </VStack>
           ) : noGoalSince && noGoal(noGoalSince)},
         ...numbers<LeadRow>(r => r.row, now),
       ]}
     />
+    </div>
   );
 }
 

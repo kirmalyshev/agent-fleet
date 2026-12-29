@@ -2190,6 +2190,11 @@ work seen for it leaves a day after it was read. The × on a line clears it at o
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
 prompt says so and keeps your text.
 
+The Goals table says under "Tasks done" how many are blocked, and at the right when each goal last
+moved; where the window cuts that column off, a goal that does not move says so in words under its
+own. By project, a goal whose lead is gone or missing has **Give to another** or **Give to a lead**,
+the window of the goal's page.
+
 A goal's page shows its way (proposed, your yes, open, closed), the questions its leads answer
 among themselves (**Answer it yourself** steps in), and, for a repository connected on the hub's
 machine, **Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]

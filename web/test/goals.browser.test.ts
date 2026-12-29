@@ -370,3 +370,31 @@ for (const options of WIDTHS) {
   });
 }
 
+
+// #2881: at 1200 the table shows whether a goal moves, and gives away a goal nobody answers for.
+test('at 1200 px “Last moved” is in sight, and a goal without a lead has the goal page’s window', () =>
+  open('#tab=goals&token=good', {viewport: {width: 1200, height: 800}}, async tab => {
+    await tab.getByRole('columnheader', {name: 'Last moved'}).first().waitFor();
+    assert.equal(await tab.getByRole('columnheader', {name: 'Blocked'}).count(), 0);
+    await tab.getByText('2 blocked').waitFor();
+    const header = (await tab.getByRole('columnheader', {name: 'Last moved'}).first().boundingBox())!;
+    assert.ok(header.x + header.width <= 1200, `cut off: ${header.x + header.width}`);
+    assert.equal(await tab.getByText('Has not moved for 6 days').count(), 0, 'the table says it');
+    await fits(tab);
+    await tab.getByRole('button', {name: 'Give to another'}).first().waitFor();
+    await tab.getByRole('button', {name: 'Give to a lead'}).first().click();
+    await tab.getByRole('dialog', {name: 'Who answers for this goal?'}).waitFor();
+  }));
+
+test('narrower than the table, what does not move is said under the goal', () =>
+  open('#tab=goals&token=good', {viewport: {width: 1000, height: 800}}, async tab => {
+    await tab.getByText('Has not moved for 6 days').waitFor();
+    await fits(tab);
+  }));
+
+test('at 390 px the list is as before: in words, with no button', () =>
+  open('#tab=goals&token=good', PHONE, async tab => {
+    await tab.getByText('Has not moved for 6 days').waitFor();
+    assert.equal(await tab.getByRole('button', {name: /^Give to/}).count(), 0);
+    await fits(tab);
+  }));
