@@ -14,6 +14,7 @@ use super::chat::{self, Offer};
 use super::closing;
 use super::elsewhere;
 mod migrate;
+mod moved_hub;
 
 use super::last_words;
 use super::made::{
@@ -2407,6 +2408,8 @@ async fn steps(
             "run `agent-fleet setup --remove` first",
         ));
     }
+    // A host keeps the hub it started with: before anything is started or written.
+    moved_hub::refuse(ctx, answers.port.is_some()).await?;
     // Without these nothing can start; the rest is said and left to the person.
     let (needed, mut rest): (Vec<_>, Vec<_>) = missing
         .into_iter()
