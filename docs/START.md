@@ -409,15 +409,19 @@ run too after a restart of this machine.
 
 ### F. Connect the repository
 
-Here, run `agent-fleet repo add OWNER/NAME` in the checkout, then `agent-fleet repo ls`. `repo add`
-refuses a folder whose `origin` is another repository: find the right checkout, do not change
-`origin`. A host runs spawns only in the checkouts connected on its own machine.
+Here, run `agent-fleet repo add OWNER/NAME` in the checkout, then `agent-fleet repo ls`. If the
+project is not on GitHub, give `repo add` the same `--forge`, `--url` and `--required-job` as on the
+first machine; the `[forge]` entry in its `fleet.toml` has them. For a server, the person writes the
+token's file here too: `repo add` prints the command. `repo add` refuses a folder whose `origin` is
+another repository: find the right checkout, do not change `origin`. A host runs spawns only in the
+checkouts connected on its own machine.
 
 ### G. The person signs in
 
 Ask them to do this themselves, on this machine:
 
-1. `gh auth login`, if `gh auth status` fails. Their agents must be able to push.
+1. `gh auth login`, if the project is on GitHub and `gh auth status` fails. Their agents must be
+   able to push.
 2. In the checkout, start the agent program once (`claude`, `codex`, `devin` or `agy`), sign in,
    and answer its first questions. In Claude Code, that includes **Yes, I trust this folder and its
    repository**. Then leave the program.
