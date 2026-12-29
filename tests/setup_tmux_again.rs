@@ -452,3 +452,40 @@ fn a_port_in_use_is_not_left_where_a_host_still_runs_on_it() {
     }
     assert!(!said.contains("Use another port"), "{said}");
 }
+
+/// #2780: the hub is gone and the host runs on, on the old port. `setup --port <new>` must not
+/// move the hub away from it: no host would ever ask the new one for anything.
+#[test]
+fn another_port_is_refused_while_the_host_still_talks_to_the_old_one() {
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let closed = home
+        .command("tmux")
+        .args(["kill-window", "-t", "fleet:fleet hub"])
+        .status()
+        .unwrap();
+    assert!(closed.success());
+    let old = home.port;
+    soon("the old port free", || {
+        std::net::TcpListener::bind(("127.0.0.1", old))
+            .ok()
+            .map(drop)
+    });
+    let hub_file = std::fs::read_to_string(home.at("data/hub")).unwrap();
+
+    home.port = std::iter::repeat_with(setup_home::free_port)
+        .find(|p| *p != old)
+        .unwrap();
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    println!("{said}");
+    assert!(!out.status.success(), "green:\n{said}");
+    assert!(!said.contains("started the hub"), "{said}");
+    assert_eq!(
+        std::fs::read_to_string(home.at("data/hub")).unwrap(),
+        hub_file
+    );
+}
