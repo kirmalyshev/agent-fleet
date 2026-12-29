@@ -1131,6 +1131,8 @@ async fn nobody_but_a_signed_in_board_writes_a_lead_or_an_order_as_the_person() 
     for (kind, data) in [
         ("lead.project", json!({"project": "p", "lead": LEAD})),
         ("project.ordered", json!({"project": "p"})),
+        ("proposal.accepted", json!({"proposal": "one"})),
+        ("proposal.declined", json!({"proposal": "one"})),
     ] {
         let mut e = json!({"id": crate::event::new_id(), "v": 1, "ts": now(), "type": kind,
             "actor": {"kind": "human", "id": crate::event::BOARD_ACTOR},
@@ -1146,6 +1148,7 @@ async fn nobody_but_a_signed_in_board_writes_a_lead_or_an_order_as_the_person() 
     for press in [
         json!({"press": "p1", "do": "lead", "project": "p", "lead": LEAD}),
         json!({"press": "p2", "do": "order", "projects": ["p"]}),
+        json!({"press": "p3", "do": "proposal", "proposal": "one", "accept": true}),
     ] {
         let post = || http.post(format!("{base}/board/goals")).json(&press);
         assert_eq!(post().send().await.unwrap().status(), 401, "no sign-in");
@@ -1156,4 +1159,53 @@ async fn nobody_but_a_signed_in_board_writes_a_lead_or_an_order_as_the_person() 
             assert_eq!(got, 403, "{token}");
         }
     }
+}
+
+#[test]
+fn the_person_takes_or_turns_down_a_proposal_once() {
+    let mut h = hub();
+    for name in ["one", "two"] {
+        let made = Known::ProposalMade(crate::event::ProposalMade {
+            proposal: name.into(),
+            project: "p".into(),
+            text: "Cache the pages".into(),
+            gain: None,
+            cost: None,
+        });
+        says(&mut h, LEAD, made);
+    }
+    let waiting = |h: &Hub| {
+        let board = board(&h.state, &Default::default(), None, now());
+        serde_json::to_value(board).unwrap()["projects"][0]["proposals"].clone()
+    };
+    assert_eq!(
+        waiting(&h),
+        json!(2),
+        "a project with proposals alone shows"
+    );
+    let off = h.press_proposal("one", true, now(), false);
+    assert_eq!(why(off), "this release does not write that yet");
+    h.press_proposal("one", true, now(), true).unwrap();
+    h.press_proposal("two", false, now(), true).unwrap();
+    let all = h
+        .store
+        .of_types(&["proposal.accepted", "proposal.declined"], 0, "", 10);
+    let all = all.unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(
+        all.iter()
+            .all(|(_, e)| e.actor.id == crate::event::BOARD_ACTOR)
+    );
+    assert!(matches!(
+        h.state.proposals["one"].state,
+        WorkProposalState::Accepted { .. }
+    ));
+    assert!(matches!(
+        h.state.proposals["two"].state,
+        WorkProposalState::Declined { .. }
+    ));
+    let again = h.press_proposal("one", false, now(), true);
+    assert_eq!(why(again), "this proposal is decided already");
+    let unknown = h.press_proposal("three", true, now(), true);
+    assert_eq!(why(unknown), "there is no such proposal");
 }

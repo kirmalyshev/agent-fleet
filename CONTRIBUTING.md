@@ -170,6 +170,7 @@ installers goes there.
 | `src/hub/chats.rs` | The board's part of work handed in from a chat (#2192): `given.chats` (the tasks, the answers chats gave) and `/board/retake`, "This was not me". |
 | `src/hub/goals.rs` | What the board shows of goals (#2130): `board.goals` and one goal's page, in the types of `web/src/goals.ts`. It orders and words what `src/state/goals/marks.rs` counts. |
 | `src/hub/goals/press.rs` | The presses of that page, `POST /board/goals`, and the held "Not a goal". |
+| `src/hub/goals/proposals.rs` | The work agents propose in a project, `GET /board/goals/proposals` (#2823). |
 | `src/cli/goals.rs` | `agent-fleet goal` and `--goal`: each event is folded first and written only if the fold takes it. |
 | `src/hub/peers.rs` | The link between two hubs (#2570): dialing and accepting it, sending a tell, what the far hub may make this one write, receipts and the reminder. |
 | `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, which multiplexer a seat's pane is in, and each socket's input, refused once the agent left its pane. |

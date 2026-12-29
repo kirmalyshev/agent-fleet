@@ -106,6 +106,8 @@ export type GoalProject = {
   reached: number;
   /** Absent from an older hub. */
   dropped?: number;
+  /** The proposals of work nobody has decided on; absent where there is none. */
+  proposals?: number;
 };
 
 /** Whether the fleet ever had a goal that still shows: open, proposed or ended. */
@@ -132,6 +134,7 @@ export const GOAL_PATHS = {
   rules: (project: string) => `/board/goals/rules?project=${encodeURIComponent(project)}`,
   noGoal: (project: string) => `/board/goals/none?project=${encodeURIComponent(project)}`,
   reached: (project: string) => `/board/goals/reached?project=${encodeURIComponent(project)}`,
+  proposals: (project: string) => `/board/goals/proposals?project=${encodeURIComponent(project)}`,
 } as const;
 
 /** A run of words; `gone` is crossed out, `new` is bold and underlined. The page puts a space
@@ -181,7 +184,7 @@ export type GoalPage = {
   /** Open questions of the goal's tasks that an agent answers. */
   between?: {id: string; question: string; by: string; to: string; since: string; /** The coordinator has it now. */ escalated?: true; /** And `to` is up: it did not answer in time. */ silent?: true; /** Of the reminder to `to`: read when, or delivered only. */ reminder?: {read?: string}}[];
   /** The ones an agent answered, the newest first. */
-  decided?: {id: string; words: string; by: string; at: string; why?: string; /** "This was mine to decide" would take. */ claimable?: boolean}[];
+  decided?: {id: string; words: string; by: string; at: string; why?: string; /** The lead's row it was decided by. */ rule?: string; /** "This was mine to decide" would take. */ claimable?: boolean}[];
   /** The hub writes something new of #2823: "Add a link" and "This was mine to decide" show. */
   writes?: boolean;
   /** The newest three, and how many there are. From the log, as every `Decision`. Both absent
@@ -298,6 +301,8 @@ export type GoalPress = {press: string} & (
   | {do: 'lead'; project: string; lead?: string}
   /** "Order of projects", every name of `order`, as the window left them. */
   | {do: 'order'; projects: string[]}
+  /** "Accept" and "Decline" on a proposal of work. */
+  | {do: 'proposal'; proposal: string; accept: boolean}
   /** `hold` with `dropped`: "Not a goal", on a proposed one. The hub keeps it for Undo, as an
    *  answer (#1269), and the goal stays proposed until then. */
   | {do: 'close'; goal: string; outcome: 'reached' | 'dropped'; proposal?: string; hold?: boolean}
@@ -323,6 +328,14 @@ export type GoalPress = {press: string} & (
 export type GoalRefusal = {error: string; now: string; newest?: Words};
 
 /** `GET /board/goals/rules`. */
+/** `GET /board/goals/proposals`: those that wait first, then the decided ones, newest first. */
+export type Proposals = {
+  project: string;
+  /** `says`: why it was declined, or what came of it. */
+  proposals: {name: string; text: string; gain?: string; cost?: string; by: string; at: string; state: 'made' | 'accepted' | 'declined' | 'ended'; says?: string}[];
+  writes?: boolean;
+};
+
 export type Rules = {
   project: string;
   /** `[merge] mode`; absent where none is set. */

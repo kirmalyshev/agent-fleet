@@ -32,6 +32,7 @@ import {WorkWithNoGoal} from './NoGoal.tsx';
 import {OneHistory} from './History.tsx';
 import {GoalsMap} from './GoalsMap.tsx';
 import {OrderOfProjects} from './ProjectOrder.tsx';
+import {ProposalsPage} from './Proposals.tsx';
 import {BetweenLeads, DecidedByLeads, Steps} from './GoalLeads.tsx';
 import {NewNotes, NotesPage} from './Notes.tsx';
 import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
@@ -163,7 +164,7 @@ function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token
   const leadOf = new Map(goals.byLead.flatMap(g => g.goals.map(id => [id, g.lead] as const)));
   const shown = goals.rows.filter(r => matches(filter, r.text, r.project, r.lead && short(r.lead.agent)));
   // A project whose goals all ended still has its foot to show.
-  const hasFoot = (p: GoalProject) => !filter.trim() && (p.reached + (p.dropped ?? 0) > 0 || p.noGoal.open > 0);
+  const hasFoot = (p: GoalProject) => !filter.trim() && (p.reached + (p.dropped ?? 0) > 0 || p.noGoal.open > 0 || (!!goals.writes && !!p.proposals));
   // Every goal ended: leads with none still stand in "By lead".
   if (!goals.rows.length && !goals.projects.some(hasFoot)) return <EmptyState headingLevel={2} isCompact title="No open goal" description="Say in your own words what should be true in the end." />;
   if (!shown.length && !goals.projects.some(hasFoot)) return <EmptyState headingLevel={2} isCompact title="Nothing matches the filter" description="Clear the filter to see everything." />;
@@ -173,7 +174,7 @@ function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token
         const {name} = project;
         const rows = shown.filter(r => r.project === name).map(r => ({...r, key: r.id}));
         if (!rows.length && !hasFoot(project)) return null;
-        const foot = <ProjectFoot project={project} token={token} now={now} />;
+        const foot = <ProjectFoot project={project} token={token} now={now} isNew={goals.writes} />;
         const isWhole = rows.some(r => r.id === opened);
         return (
           <VStack key={name} gap={2}>
@@ -802,6 +803,7 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
       </VStack>
     );
   }
+  if (to.page === 'proposals') return <ProposalsPage key={to.project} project={to.project} token={token} now={now} />;
   if (to.page === 'rules') return <RepoRules key={to.project} project={to.project} token={token} leads={goals.leads} />;
   if (to.page === 'decisions') return <DecisionsFor key={to.project} project={to.project} board={board} token={token} skew={skew} askedAt={askedAt ?? 0} />;
   if (to.page === 'notes') return <NotesPage token={token} />;

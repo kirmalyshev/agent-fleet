@@ -10,9 +10,11 @@ import {fakeHub, overflow, widen} from './harness.ts';
 let board: Board = withGoals();
 let page: unknown = goalPage();
 let rules: unknown;
+let proposals: unknown;
 const {open} = fakeHub((path, query) => {
   if (path === '/board') return board;
   if (path === '/board/goals/rules') return rules;
+  if (path === '/board/goals/proposals') return proposals;
   if (path === '/board/goals/goal') return query?.get('id') === CHECKOUT ? page : undefined;
   if (path === '/board/panes') return {panes: [{agent: agent('checkout-lead'), role: 'domain-lead', domain: 'storefront', host: 'studio', life: '1', state: 'working'}]};
 });
@@ -565,3 +567,41 @@ for (const options of WIDTHS) {
     });
   });
 }
+
+for (const options of WIDTHS) {
+  const {width} = options.viewport;
+  test(`proposals at ${width} px: the line under a project, its page, and the two presses`, () => {
+    board = withGoals();
+    board.goals!.writes = true;
+    board.goals!.projects[1].proposals = 2;
+    const at = new Date(Date.now() - 2 * 3600e3).toISOString();
+    const one = {by: agent('release-lead'), at, gain: 'A change is ready sooner', cost: 'One day'};
+    proposals = {project: 'search', writes: true, proposals: [
+      {name: 'a', text: 'Cache the pages at the edge', state: 'made', ...one},
+      {name: 'b', text: 'Run the slow tests only on what changed', state: 'made', ...one},
+      {name: 'c', text: 'One shared list of tax rates', state: 'accepted', ...one},
+      {name: 'd', text: 'Build the app once', state: 'ended', says: 'A release takes 12 minutes', ...one},
+      {name: 'e', text: 'Move search away', state: 'declined', says: 'Costs more than it saves', ...one},
+    ]};
+    return open('#tab=goals&token=good', options, async tab => {
+      const sent = await presses(tab);
+      await tab.getByRole('link', {name: '2 proposals wait for a decision'}).click();
+      await tab.getByRole('heading', {name: 'Proposals of search'}).waitFor();
+      for (const words of ['Waits for a decision 2', 'Decided 3', 'No outcome yet', 'A release takes 12 minutes', 'Costs more than it saves']) await tab.getByText(words).first().waitFor();
+      await tab.getByText('release-lead, 2 h ago').first().waitFor();
+      await fits(tab);
+      await tab.getByRole('button', {name: 'Accept'}).first().click();
+      await tab.getByRole('button', {name: 'Decline'}).nth(1).click();
+      await tab.waitForTimeout(300);
+      assert.deepEqual(sent, [{do: 'proposal', proposal: 'a', accept: true}, {do: 'proposal', proposal: 'b', accept: false}]);
+    });
+  });
+}
+
+test('what a lead decided says its row and the reason on a line of its own', () => {
+  page = {...goalPage(), decided: [{id: 'l1', words: 'Read the shared tax table.', by: agent('checkout-lead'), at: new Date().toISOString(), rule: 'code design', why: 'One table is read already.'}]};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+    await tab.getByText('A lead’s to decide: code design. One table is read already.', {exact: true}).waitFor();
+  });
+});

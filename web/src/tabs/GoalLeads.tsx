@@ -200,7 +200,8 @@ export function DecidedByLeads({decided, writes, token, now}: {decided: GoalPage
       label={<Words>{d.words}</Words>}
       description={
         <VStack gap={1.5} hAlign="start">
-          <Dim>{`${short(d.by)}, ${ago(d.at, now)}.${d.why ? ` ${d.why}` : ''}`}</Dim>
+          <Dim>{`${short(d.by)}, ${ago(d.at, now)}.${d.why && !d.rule ? ` ${d.why}` : ''}`}</Dim>
+          {d.rule && <Dim>{`A lead’s to decide: ${d.rule}.${d.why ? ` ${d.why}` : ''}`}</Dim>}
           {writes && d.claimable && <Claim ask={d.id} token={token} />}
         </VStack>
       }

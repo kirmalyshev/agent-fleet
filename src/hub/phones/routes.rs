@@ -40,6 +40,10 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))
         .route(
+            "/board/goals/proposals",
+            get(goals::proposals::get_proposals),
+        )
+        .route(
             "/board/goals/rules",
             get(goals::rules::get_rules).post(goals::rules::post_rules),
         )

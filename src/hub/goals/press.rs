@@ -29,7 +29,7 @@ use crate::event::{
     over_goal_limit,
 };
 use crate::state::decisions::{Book, Entry, Kind, Standing, because};
-use crate::state::{AskState, Goal, GoalPhase, State};
+use crate::state::{AskState, Goal, GoalPhase, State, WorkProposalState};
 
 /// How many presses are remembered, so a retried one is taken once.
 const PRESSES_KEPT: usize = 512;
@@ -78,6 +78,11 @@ pub(in crate::hub) struct GoalPress {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "do", rename_all = "kebab-case")]
 enum Action {
+    /// "Accept" and "Decline" on a proposal of work.
+    Proposal {
+        proposal: String,
+        accept: bool,
+    },
     /// "Who leads": no `lead` is "Nobody".
     Lead {
         project: String,
@@ -217,7 +222,8 @@ impl Action {
             | Self::Give { goal, .. }
             | Self::Move { goal, .. }
             | Self::Reopen { goal } => Some(goal),
-            Self::Lead { .. }
+            Self::Proposal { .. }
+            | Self::Lead { .. }
             | Self::Order { .. }
             | Self::Task { .. }
             | Self::Given { .. }
@@ -402,6 +408,9 @@ impl Hub {
 
     fn press_once(&mut self, p: &GoalPress, now: DateTime<Utc>) -> Result<Value, Refused> {
         match &p.action {
+            Action::Proposal { proposal, accept } => {
+                return self.press_proposal(proposal, *accept, now, crate::writers::WRITERS_ON);
+            }
             Action::Lead { project, lead } => {
                 let on = crate::writers::WRITERS_ON;
                 return self.press_lead(project, lead.as_deref(), &p.press, now, on);
@@ -650,7 +659,8 @@ impl Hub {
                     "the goal cannot be reopened so",
                 )
             }
-            Action::Lead { .. }
+            Action::Proposal { .. }
+            | Action::Lead { .. }
             | Action::Order { .. }
             | Action::TakeBack { .. }
             | Action::Task { .. }
@@ -912,6 +922,41 @@ impl Hub {
         }
         self.append_all(events)?;
         Ok(told(now, to))
+    }
+
+    /// Writes `proposal.accepted` or `proposal.declined` as the person. Accepting starts nothing.
+    fn press_proposal(
+        &mut self,
+        name: &str,
+        accept: bool,
+        now: DateTime<Utc>,
+        on: bool,
+    ) -> Result<Value, Refused> {
+        if !on {
+            return Err(conflict("this release does not write that yet"));
+        }
+        let Some(p) = self.state.proposals.get(name) else {
+            return Err(conflict("there is no such proposal"));
+        };
+        if p.state != WorkProposalState::Made {
+            return Err(conflict("this proposal is decided already"));
+        }
+        let project = p.project.clone();
+        let proposal = name.to_string();
+        let body = if accept {
+            Known::ProposalAccepted(crate::event::ProposalAccepted {
+                proposal,
+                goal: None,
+                task: None,
+            })
+        } else {
+            Known::ProposalDeclined(crate::event::ProposalDeclined {
+                proposal,
+                why: None,
+            })
+        };
+        self.append_all(vec![checked(event(&project, now, body, None))?])?;
+        Ok(json!({ "now": now }))
     }
 
     /// The names of the projects the goals page shows.

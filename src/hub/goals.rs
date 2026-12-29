@@ -24,6 +24,7 @@ use crate::tell::MailState;
 
 pub(super) mod decisions;
 pub(super) mod press;
+pub(super) mod proposals;
 pub(super) mod rules;
 
 #[derive(Serialize)]
@@ -145,6 +146,13 @@ struct Project {
     no_goal: NoGoalCounts,
     reached: usize,
     dropped: usize,
+    /// The proposals of work that nobody has decided on.
+    #[serde(skip_serializing_if = "is_zero")]
+    proposals: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Default)]
@@ -542,6 +550,7 @@ fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
             no_goal: NoGoalCounts::default(),
             reached: 0,
             dropped: 0,
+            proposals: 0,
         })
     }
     for g in state.goals.values() {
@@ -555,6 +564,11 @@ fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
             matches!(g.phase(), GoalPhase::Closing(_)) || matches!(g.asked(), Asked::Waiting(_));
         if asks {
             entry(&mut all, &g.project).decisions.open += 1;
+        }
+    }
+    for p in state.proposals.values() {
+        if p.state == crate::state::WorkProposalState::Made {
+            entry(&mut all, &p.project).proposals += 1;
         }
     }
     for ask in state.asks.values().filter_map(|a| state.operators_open(a)) {
@@ -576,7 +590,7 @@ fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
         }
     }
     // A project whose only news is an open question has nothing to show under it here.
-    let shown = |p: &Project| p.no_goal.open > 0 || p.reached + p.dropped > 0;
+    let shown = |p: &Project| p.no_goal.open > 0 || p.reached + p.dropped + p.proposals > 0;
     out.extend(all.into_values().filter(shown));
     if let Some(book) = book {
         let made = decisions::made(state, book);
@@ -776,6 +790,9 @@ struct LeadDecided {
     at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     why: Option<String>,
+    /// The lead's row it was decided by (`ask answer --rule`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<String>,
     /// "This was mine to decide" would take: the state keeps the answer's event, and it is not
     /// claimed yet.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -861,6 +878,7 @@ fn leads_asks(state: &State, id: &str) -> (Vec<LeadAsk>, Vec<LeadDecided>) {
                         by: by.clone(),
                         at: x.at,
                         why: x.why.clone(),
+                        rule: x.rule.clone(),
                         claimable: x.event.is_some() && x.claimed_at.is_none(),
                     });
                 }
