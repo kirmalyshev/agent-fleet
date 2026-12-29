@@ -825,7 +825,9 @@ are of the project the goal is in now.
   not a parse failure; it folds as no change, exactly as the sequencer would have refused it.
 - **Bearer token.** Every endpoint needs `Authorization: Bearer <token>`; a missing or unknown
   token is `401`. The hub creates a random shared token file (mode 0600) on first start;
-  clients read the same file.
+  clients read the same file. Before that `401` the hub reads and drops the rest of the request's
+  body, at most 10 MiB and for at most 1 s, so that a client still writing gets the answer and no
+  connection reset. It reads none of a body declared longer, or one that waits for `100 Continue`.
 - **The token binds the actor.** `agent-fleet mint-token <scope> --out <file>`, run where the
   hub runs, writes a new token to `<file>` (mode 0600) and appends `<scope> <token>` to the
   hub's token table, `hub-tokens`. The hub reads the table when it starts. A `host:<name>`
