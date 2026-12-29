@@ -2423,6 +2423,153 @@ mod tests {
         .collect()
     }
 
+    /// Folds what the host reports of `id` `mins` after `t0`.
+    fn reports(s: &mut State, id: &str, mins: i64, to: AgentState) {
+        let body = Known::AgentState(crate::event::AgentStateChanged {
+            bg_job: None,
+            session: None,
+            agent: id.into(),
+            state: to,
+        });
+        let mut e = ev("host:h", body).into_event();
+        e.ts = t0() + Duration::minutes(mins);
+        s.apply(&e);
+    }
+
+    /// The same life seen up again, as a restarted host reports it.
+    fn up_again(s: &mut State, id: &str, mins: i64, to: AgentState) {
+        let body = Known::AgentUp(AgentUp {
+            agent: id.into(),
+            host: "h".into(),
+            kind: None,
+            state: to,
+            pane: None,
+        });
+        let mut e = ev("host:h", body).into_event();
+        e.ts = t0() + Duration::minutes(mins);
+        s.apply(&e);
+    }
+
+    /// #2858: `idle` and `done` are one rest, so what was rung stays rung over a change between
+    /// them, at a report and at a re-up; work and a new rest ring again. IDLE, HELD and the
+    /// root's WAKE share the ring memory.
+    #[test]
+    fn a_flap_between_idle_and_done_rings_nobody_again() {
+        const A: &str = "agent:h/s/a";
+        let ring_of = |s: &State| acts(s, 600, Config::default()).len();
+        for held in [false, true] {
+            for re_up in [false, true] {
+                let mut s = state();
+                spawned(&mut s, A);
+                // The life every later `agent.up` continues.
+                up_again(&mut s, A, 0, AgentState::Idle);
+                s.roles.insert(A.into(), state().roles[A].clone());
+                if held {
+                    let blocker = crate::state::Blocker {
+                        task: None,
+                        what: "waits the operator".into(),
+                        owner: None,
+                        unblocks_when: None,
+                        wake_at: None,
+                        pid: None,
+                        started: None,
+                        by: A.into(),
+                        since: t0(),
+                    };
+                    s.blockers.insert("b1".into(), blocker);
+                }
+                let got = acts(&s, 20, Config::default());
+                let [(_, Act::Ring { kind, text, .. })] = &got[..] else {
+                    panic!("{got:?}")
+                };
+                assert_eq!(*kind, if held { "HELD" } else { "IDLE" });
+                let at = t0() + Duration::minutes(20);
+                match held {
+                    true => held_rung(&mut s, A, at, text, 1),
+                    false => rung(&mut s, A, at),
+                }
+                for n in 0..10 {
+                    let to = [AgentState::Done, AgentState::Idle][n % 2];
+                    reports(&mut s, A, 21 + n as i64, to);
+                    assert_eq!(ring_of(&s), 0, "held {held}, flap {n}");
+                    if re_up {
+                        let other = [AgentState::Idle, AgentState::Done][n % 2];
+                        up_again(&mut s, A, 21 + n as i64, other);
+                        assert_eq!(ring_of(&s), 0, "held {held}, re-up {n}");
+                    }
+                }
+                reports(&mut s, A, 40, AgentState::Working);
+                reports(&mut s, A, 41, AgentState::Done);
+                assert_eq!(ring_of(&s), 1, "held {held}: a new rest");
+            }
+        }
+    }
+
+    /// #2858: 6 minutes of `done` and `idle` in turn every 30 s ring the lead once at most.
+    #[test]
+    fn six_minutes_of_flaps_ring_idle_once() {
+        const A: &str = "agent:h/s/a";
+        let mut s = state();
+        spawned(&mut s, A);
+        let mut idles = 0;
+        for n in 0..(2 * 26) {
+            let mins = n / 2;
+            reports(
+                &mut s,
+                A,
+                mins,
+                [AgentState::Done, AgentState::Idle][n as usize % 2],
+            );
+            let rung_now = acts(&s, mins, Config::default());
+            if matches!(rung_now[..], [(_, Act::Ring { kind: "IDLE", .. })]) {
+                idles += 1;
+                rung(&mut s, A, t0() + Duration::minutes(mins));
+            }
+        }
+        assert_eq!(idles, 1);
+    }
+
+    #[test]
+    fn a_flap_does_not_wake_the_root_again() {
+        let root = "agent:h/s/lead";
+        let mut s = state();
+        s.agents.remove("agent:h/s/a");
+        let mut role = state().roles["agent:h/s/a"].clone();
+        role.level = crate::event::Level::RootCoordinator;
+        role.lead = None;
+        s.roles.insert(root.into(), role);
+        let task = crate::state::task_for_test(
+            "p",
+            "t",
+            crate::event::TaskState::Working,
+            Some(root.into()),
+            t0(),
+        );
+        s.tasks.insert("task:p/t".into(), task);
+        let wakes = |s: &State| {
+            due(
+                s,
+                "h",
+                t0() + Duration::minutes(600),
+                &|_| Config::default(),
+                &|_| false,
+            )
+            .into_iter()
+            .filter(|(_, a)| matches!(a, Act::Ring { kind: "WAKE", .. }))
+            .count()
+        };
+        assert_eq!(wakes(&s), 1);
+        rung(&mut s, root, t0() + Duration::minutes(30));
+        for n in 0..10 {
+            let to = [AgentState::Done, AgentState::Idle][n % 2];
+            reports(&mut s, root, 31 + n as i64, to);
+            assert_eq!(wakes(&s), 0, "flap {n}");
+        }
+        reports(&mut s, root, 50, AgentState::Working);
+        reports(&mut s, root, 51, AgentState::Idle);
+        assert_eq!(wakes(&s), 1);
+    }
+
     #[test]
     fn an_agent_idle_past_stale_min_rings_its_lead_then_every_twice_that() {
         let mut s = state();

@@ -1583,7 +1583,10 @@ pub async fn check(
     Some((cause, tail))
 }
 
-/// The agent is not stopped: clear its `agent.stuck` record and its episode.
+/// The agent is not stopped: clear its `agent.stuck` record. Its episode, this host's memory of
+/// what it has done about the stop, goes too unless the agent rests: `done` is read for no cause,
+/// the rest keeps its start over `idle` and `done` (#2858), and an act would come again at each
+/// return. `for_cause` begins anew when the start or the cause differs.
 async fn not_stuck(host: &Arc<Host>, s: &State, eps: &mut HashMap<String, Episode>, id: &str) {
     if s.episodes.get(id).is_some_and(|e| e.recorded) {
         host.publish(host.presence(Known::AgentStuck(AgentStuck {
@@ -1595,7 +1598,10 @@ async fn not_stuck(host: &Arc<Host>, s: &State, eps: &mut HashMap<String, Episod
         })))
         .await;
     }
-    eps.remove(id);
+    let rests = |a: &Agent| crate::presence::at_rest(a.state);
+    if !s.agents.get(id).is_some_and(rests) {
+        eps.remove(id);
+    }
 }
 
 /// With `--stuck-act` off, or for a pane outside the fleet tree (never typed into on the
@@ -2394,6 +2400,8 @@ pub(crate) async fn stuck(
             }
         }
     }
+    // An agent that is down is visited by nothing below: its memory goes here.
+    seen.episodes.retain(|id, _| state.agents.get(id).is_some());
     for (id, a) in &state.agents {
         if !id.starts_with(&prefix) {
             continue;
@@ -4945,6 +4953,133 @@ profile = "work"
         }
         stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
         assert_eq!(msgs(&host).len(), 1);
+    }
+
+    /// Folds what the host wrote since `from` into `s`, as its replica would.
+    fn fold_written(host: &Host, s: &mut State, from: &mut usize) {
+        let all = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &all[*from..] {
+            s.apply(e);
+        }
+        *from = all.len();
+    }
+
+    fn reports_of_a(s: &mut State, state: AgentState) {
+        let body = Known::AgentState(crate::event::AgentStateChanged {
+            bg_job: None,
+            agent: "agent:h/s/a".into(),
+            state,
+            session: None,
+        });
+        s.apply(&Envelope::new(host_actor(), "p", body).into_event());
+    }
+
+    /// #2858: `done` is read for no cause, so a change between it and `idle` must not act again:
+    /// one act over the flaps, one more after work and a new rest. Its record is cleared at
+    /// `done` all the same.
+    #[tokio::test]
+    async fn a_flap_between_idle_and_done_acts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let a = s.agents.get_mut("agent:h/s/a").unwrap();
+        a.since = Utc::now() - chrono::Duration::hours(2);
+        s.episodes.clear();
+        s.stalls.clear();
+        signal(&mut s, "agent:h/s/a", "error", Some("HTTP 500"));
+        let (mut seen, mut from) = (crate::stuck::Seen::default(), 0);
+        let mut pass = async |s: &mut State| {
+            for _ in 0..2 {
+                stuck(&host, s, &[], &mut seen).await;
+                fold_written(&host, s, &mut from);
+            }
+        };
+        pass(&mut s).await;
+        let first: Vec<String> = msgs(&host).into_iter().map(|m| m.kind).collect();
+        assert!(!first.is_empty(), "it acts");
+        for n in 0..10 {
+            reports_of_a(&mut s, [AgentState::Done, AgentState::Idle][n % 2]);
+            pass(&mut s).await;
+            if n % 2 == 0 {
+                assert!(
+                    !s.episodes.get("agent:h/s/a").is_some_and(|e| e.recorded),
+                    "{n}"
+                );
+            }
+            let now: Vec<String> = msgs(&host).into_iter().map(|m| m.kind).collect();
+            assert_eq!(now, first, "flap {n}");
+        }
+        reports_of_a(&mut s, AgentState::Working);
+        pass(&mut s).await;
+        signal(&mut s, "agent:h/s/a", "error", Some("HTTP 500"));
+        reports_of_a(&mut s, AgentState::Idle);
+        s.agents.get_mut("agent:h/s/a").unwrap().since = Utc::now() - chrono::Duration::hours(1);
+        pass(&mut s).await;
+        assert!(msgs(&host).len() > first.len(), "a new rest acts again");
+    }
+
+    /// #2858: a `done` agent's record is cleared, so nothing reads it as waiting or, once its
+    /// credit is back, as limited.
+    #[tokio::test]
+    async fn a_done_agents_record_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Done;
+        s.episodes.insert(
+            "agent:h/s/a".into(),
+            crate::state::Stop {
+                cause: crate::state::EpisodeCause::Quota {
+                    until: Some(Utc::now() + chrono::Duration::hours(5)),
+                },
+                detail: String::new(),
+                program: None,
+                recorded: true,
+                since: Utc::now() - chrono::Duration::minutes(5),
+                session: s.agents["agent:h/s/a"].session.clone(),
+            },
+        );
+        assert!(limited(&s, "agent:h/s/a", Utc::now()));
+        let mut from = 0;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        fold_written(&host, &mut s, &mut from);
+        assert!(!s.episodes.contains_key("agent:h/s/a"));
+        assert!(!limited(&s, "agent:h/s/a", Utc::now()));
+    }
+
+    /// #2858 (and #2838): `done` and `idle` in turn every 30 s for 6 minutes is one rest, so a
+    /// retire is not refused for want of it and one IDLE is all the lead is rung.
+    #[test]
+    fn six_minutes_of_flaps_are_one_rest() {
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let start = Utc::now() - chrono::Duration::minutes(6);
+        let report = |s: &mut State, secs: i64, state: AgentState| {
+            let body = Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
+                agent: "agent:h/s/a".into(),
+                state,
+                session: None,
+            });
+            let mut e = Envelope::new(host_actor(), "p", body).into_event();
+            e.ts = start + chrono::Duration::seconds(secs);
+            s.apply(&e);
+        };
+        report(&mut s, -30, AgentState::Working);
+        for n in 0..12 {
+            report(
+                &mut s,
+                n * 30,
+                [AgentState::Done, AgentState::Idle][n as usize % 2],
+            );
+        }
+        assert_eq!(s.agents["agent:h/s/a"].since, start);
+        let missing = crate::idle::cleanup_missing(&s, "agent:h/s/a", Utc::now());
+        assert!(
+            !missing.iter().any(|m| m == crate::idle::NOT_RESTED),
+            "{missing:?}"
+        );
     }
 
     #[tokio::test]

@@ -761,6 +761,25 @@ impl Host {
                         .await;
                     continue;
                 }
+                // Looked for again under the lock (#2851): a dialog may have opened while it
+                // was waited for, the box check finds no box in one, and Enter would answer it.
+                let shown = crate::stuck::screen_of(&self, &pane).await;
+                if shown
+                    .as_deref()
+                    .is_none_or(crate::program::screen::dialog_open)
+                {
+                    drop(typing);
+                    ring.apply(id, Move::Block);
+                    ring.skip(id, to, "blocked on a dialog (or screen unreadable)");
+                    let why = if shown.is_some() {
+                        "dialog open"
+                    } else {
+                        "screen unreadable"
+                    };
+                    self.held_alert(&mut ring.held, &mut ring.alerted, &view.state, to, msg, why)
+                        .await;
+                    continue;
+                }
                 drafts.remove(to);
                 woke.insert(to.to_string());
                 ring.attempts += 1;
@@ -3242,6 +3261,42 @@ mod tests {
         host.wake.notify_one();
         assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
         assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+    }
+
+    /// #2851: a permission dialog opens between the look for one and the typing, while the
+    /// ring waits for the lock: no text and no Enter go into it.
+    #[tokio::test]
+    async fn a_dialog_that_opens_while_the_ring_waits_for_the_lock_gets_nothing() {
+        const DIALOG: &str = "Allow this command?\n❯ 1. Yes\n  2. No\n\nEsc to cancel";
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let lock = host.typing_lock().await;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| !fake.reads.lock().unwrap().is_empty()).await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        *fake.screen.lock().unwrap() = DIALOG.into();
+        drop(lock);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "typed into a dialog"
+        );
+        assert!(
+            fake.keys.lock().unwrap().is_empty(),
+            "keys sent to a dialog"
+        );
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+        // It closes: the ring is typed.
+        *fake.screen.lock().unwrap() = "> ".into();
+        tokio::time::sleep(RETRY_AFTER).await;
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
     }
 
     #[tokio::test]

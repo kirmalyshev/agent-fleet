@@ -1820,7 +1820,7 @@ impl State {
                 self.profile_worked(agent, ts);
             }
         }
-        if was != Some(state) {
+        if was.is_none_or(|was| crate::presence::new_stretch(was, state)) {
             reset_ring(&mut self.idle, agent);
             if !self.deaf_flip(agent) {
                 self.stall_move(agent, crate::stall::LadderInput::Reset { at: ts });
@@ -2057,7 +2057,10 @@ impl State {
                         self.profile_worked(&d.agent, ts);
                     }
                 } else {
-                    if old.as_ref().is_some_and(|a| a.state != d.state) {
+                    let again = old
+                        .as_ref()
+                        .is_some_and(|a| crate::presence::new_stretch(a.state, d.state));
+                    if again {
                         reset_ring(&mut self.idle, &d.agent);
                     }
                     self.stall_move(
@@ -2066,8 +2069,7 @@ impl State {
                             session: e.id.clone(),
                         },
                     );
-                    if old.as_ref().is_some_and(|a| a.state != d.state) && !self.deaf_flip(&d.agent)
-                    {
+                    if again && !self.deaf_flip(&d.agent) {
                         self.stall_move(&d.agent, crate::stall::LadderInput::Reset { at: ts });
                     }
                     if self.never_started_move(

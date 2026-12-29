@@ -580,7 +580,9 @@ the agent; an instance that cannot be read keeps it, and is named.
 These cover the connected repositories, the checkouts the host reports, and the one you are in.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A tip on no remote that is behind the head of a merged PR
-of that branch (commits added on GitHub after the last push) is finished too. A branch with an open
+of that branch (commits added on GitHub after the last push) is finished too. After a `git fetch` that
+failed, only a PR proves a branch finished: what was last heard of `origin` is no proof that the work
+is there still. A branch with an open
 PR, anyone's, or with commits nowhere else, is never deleted. When the list of PRs cannot be had
 (`gh` fails, or 1000 or more are open, so the list may be cut short), no branch counts as finished,
 and one line says so; the next `clean` that gets the list takes them. The same holds for a
@@ -911,12 +913,15 @@ details. A change of `[prices]` takes a restart of the hub.
 ### What the cleanups freed
 
 Closing an agent removes its scratch folder, but not a repository in it that could be somebody's
-work: one whose remote is an address or a path outside the temp dirs. The folder is then moved to
-`.held` beside the sessions' folders, and each such repository is removed only when the host proves
+work: one whose remote is an address or a path outside the temp dirs, or a worktree whose
+repository cannot be read. It is looked for in every folder, build output and packages too, and a
+folder the host cannot look into counts as work. The scratch folder is then moved to `.held` beside
+the sessions' folders, and each such repository is removed only when the host proves
 it holds nothing unique: every commit on the connected checkout's remote, nothing uncommitted or
 stashed, no hook or setting of its own, every ignored file equal to the checkout's. What stays is
 told to the agent's lead with the failing proof and listed by `doctor`; push or copy what is
 needed, then delete the folder.
+Nothing mounted in a scratch folder is removed: unmount it, then delete the folder.
 The sweep and a retire remove a copy by the same proof: an ignored file equal to the checkout's
 does not keep it, a differing one does and is named. A repository with no remote, or one in a
 temp dir, is taken for a test's and goes with the folder.
