@@ -72,7 +72,7 @@ const waitsSays = ({waits, notAGoal}: GoalRow) => (notAGoal || !waits?.n ? '' : 
 
 /** `onGive` opens the goal page's window, where nobody answers for the goal (#2881). */
 function LeadCell({lead, noteLine, paneOf, now, isQuiet, askedAt, onGive}: {lead?: Lead; noteLine: string | null; paneOf: Paneof; now: number; isQuiet: boolean; askedAt?: string; onGive?: () => void}) {
-  const asked = askedAt && <Dim>{`Coordinator asked for a lead ${ago(askedAt, now)}`}</Dim>;
+  const asked = askedAt && <Dim>{askedSays(askedAt, now)}</Dim>;
   const give = onGive && (!lead || lead.gone) && <Button size="sm" variant="secondary" label={lead ? 'Give to another' : 'Give to a lead'} onClick={onGive} />;
   if (!lead) return <VStack gap={1} hAlign="start"><Nobody isQuiet={isQuiet} />{asked}{give}</VStack>;
   return (
@@ -99,6 +99,9 @@ function useNarrowerThan(width: number) {
 /** The columns of each goals table together: narrower, "Last moved" is out of sight. */
 const BY_PROJECT_WIDTH = 920;
 const BY_LEAD_WIDTH = 930;
+
+/** What the row says after "Give to a lead" with the coordinator to choose (#2881). */
+const askedSays = (at: string, now: number) => `You asked the coordinator for a lead ${now - Date.parse(at) < 60_000 ? 'just now' : ago(at, now)}`;
 
 const stillSays = (days: number) => `Has not moved for ${days} days`;
 
@@ -167,7 +170,7 @@ function PhoneGoal({row, lead, now, skew, isLeadNamed = true}: {row: GoalRow; le
           {isLeadNamed && lead && <Text type="code" color={lead.gone ? 'secondary' : 'primary'} wordBreak="break-word">{short(lead.agent)}</Text>}
           {isLeadNamed && !lead && <Nobody isQuiet={isProposed(row)} />}
           {lead?.gone ? <Tagged label={gone(lead, now)} /> : line && <Yellow>{line}</Yellow>}
-          {row.askedAt && <Dim>{`Coordinator asked for a lead ${ago(row.askedAt, now)}`}</Dim>}
+          {row.askedAt && <Dim>{askedSays(row.askedAt, now)}</Dim>}
           <Dim>
             {!!waitsSays(row) && (
               <span style={{color: 'var(--color-text-orange)', fontWeight: 600}}>{row.waits!.ask && !isProposed(row) ? waitsSays(row) : `${row.waits!.n} wait${row.waits!.n === 1 ? 's' : ''} for you`}</span>

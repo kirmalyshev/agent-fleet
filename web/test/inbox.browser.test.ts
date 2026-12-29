@@ -938,13 +938,15 @@ suite('send it back (#2881)', {concurrency: availableParallelism()}, () => {
           await page.getByText('Sent back: the lead decides.').first().waitFor();
           await settle(page);
           await page.getByRole('button', {name: 'Undo'}).first().click();
+          // A phone went back to the list with the press.
+          await show('first');
           await scope('first').getByRole('button', {name: BACK}).waitFor();
           await scope('first').getByText('Nothing sent yet').waitFor();
           await settle(page);
           await scope('first').getByRole('button', {name: /Yearly first/}).click();
           await arrived(hub.posts, 3);
           const answers = hub.posts.filter(p => p.answer);
-          assert.deepEqual(answers.map(p => [p.answer, p.approve, p.avoidable]), [['Decide this yourself', false, true], ['Yearly first', false, undefined]]);
+          assert.deepEqual(answers.map(p => [p.answer, p.approve, p.avoidable]), [['Decide this yourself', false, true], ['Yearly first — the saving is shown next to the price', false, undefined]]);
           // Where the hub does not offer it, there is no button.
           await show('second');
           await scope('second').getByText('Nothing sent yet').waitFor();

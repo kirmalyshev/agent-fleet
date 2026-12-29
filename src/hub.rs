@@ -1662,6 +1662,18 @@ impl Hub {
                 "{text} [this says only that it was decided: {finder} finds what and tells you; do not put it to the operator again]"
             );
         }
+        // The questions this card passes on that get its answer below (#1750).
+        let passed: Vec<(&String, &crate::state::Ask)> = (open.passes.iter())
+            .filter_map(|id| match self.state.asks.get(id) {
+                Some(AskState::Passed(p)) if p.card == ask => Some((id, &p.ask)),
+                Some(AskState::Answered(a))
+                    if a.by.is_none() && prior.is_some_and(|old| old == a.answer) =>
+                {
+                    Some((id, &a.ask))
+                }
+                _ => None,
+            })
+            .collect();
         // Who decides a card sent back (#2881): the lead of an implementer that asked, else the
         // asker, who also owes an answer to those whose questions the card passed on.
         let sent_back = avoidable == Some(true) && answer.starts_with(SENT_BACK);
@@ -1670,13 +1682,7 @@ impl Hub {
             .flatten()
             .filter(|lead| event::is_agent_id(lead));
         if sent_back {
-            let waiting: Vec<&str> = (open.passes.iter())
-                .filter_map(|id| match self.state.asks.get(id) {
-                    Some(AskState::Passed(p)) => Some(p.ask.by.as_str()),
-                    Some(AskState::Answered(a)) => Some(a.ask.by.as_str()),
-                    _ => None,
-                })
-                .collect();
+            let waiting: Vec<&str> = passed.iter().map(|(_, q)| q.by.as_str()).collect();
             text = match &deciding_lead {
                 Some(lead) => format!(
                     "{text} [the operator sent this back: your lead {lead} decides, wait for its word; do not raise the same card again]"
@@ -1712,8 +1718,9 @@ impl Hub {
             .filter(|lead| finder.as_ref() != Some(lead));
         let lead_msg = told_lead.as_ref().map(|lead| {
             let said = match deciding_lead {
+                // With the words typed beside it: the lead decides, so it reads them.
                 Some(_) => format!(
-                    "the operator sent {}'s ask \"{}\" back: it is yours to decide now, by your lead's rules; what those keep for the operator stays the operator's. Tell {} what you decide",
+                    "the operator sent {}'s ask \"{}\" back ({answer}): it is yours to decide now, by your lead's rules; what those keep for the operator stays the operator's. Tell {} what you decide",
                     open.by, open.question, open.by
                 ),
                 None => format!(
@@ -1769,16 +1776,7 @@ impl Hub {
             .collect();
         // The questions this card passes on get the same answer, in the same transaction
         // (#1750); a changed answer replaces the one they had from this card.
-        for id in &open.passes {
-            let question = match self.state.asks.get(id) {
-                Some(AskState::Passed(p)) if p.card == ask => &p.ask,
-                Some(AskState::Answered(a))
-                    if a.by.is_none() && prior.is_some_and(|old| old == a.answer) =>
-                {
-                    &a.ask
-                }
-                _ => continue,
-            };
+        for (id, question) in passed {
             let mut text = if sent_back {
                 let decider = deciding_lead.as_deref().unwrap_or(&open.by);
                 format!(
@@ -9161,13 +9159,19 @@ console.log("ok");
         assert!(worker_told.contains(&waits), "{worker_told}");
         assert!(!worker_told.contains(SENT_BACK), "{worker_told}");
         assert!(told(&h, lead).contains(&format!("{worker} wait for the answer of you")));
-        h.answer(&own, SENT_BACK, said, None).unwrap();
+        let words = format!("{SENT_BACK} — keep it cheap");
+        h.answer(&own, &words, said, None).unwrap();
         let impl_told = told(&h, "agent:h/s/impl");
         assert!(
             impl_told.contains(&format!("your lead {lead} decides, wait")),
             "{impl_told}"
         );
-        assert!(told(&h, lead).contains("it is yours to decide now"));
+        let lead_told = told(&h, lead);
+        assert!(
+            lead_told.contains("it is yours to decide now"),
+            "{lead_told}"
+        );
+        assert!(lead_told.contains("keep it cheap"), "{lead_told}");
     }
 
     #[test]

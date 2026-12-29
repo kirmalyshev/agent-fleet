@@ -477,7 +477,7 @@ export function OnTheWay({item, mine, skew, answer, heading}: {
   const isWithdrawing = mine?.phase === 'withdrawing';
   const chose = mine?.isOthers ? 'Answered first elsewhere:' : answer.approve ? 'You approved' : 'You chose';
   const status =
-    isSentBack(answer) && !isWithdrawing && !mine?.isOthers && !mine?.error ? 'Sent back: the lead decides.'
+    isSentBack(answer) && !isWithdrawing && !mine?.isOthers && !mine?.error ? <>Sent back: the lead decides.{until && <TimeLeft until={until} skew={skew} />}</>
     : mine?.phase === 'saving' ? `Saving “${plain(answer.answer)}”…`
     : mine?.phase === 'sent' ? `Sent “${plain(answer.answer)}”`
     : isWithdrawing ? `Taking back “${plain(answer.answer)}”…`
