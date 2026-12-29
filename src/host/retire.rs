@@ -4,6 +4,7 @@
 //! of a retired agent's extra trees.
 
 use super::*;
+use crate::retire::bare::{BarePane, Proof};
 use crate::retire::{LATE_CREATE, ended_at};
 use crate::sweep::Keep;
 
@@ -1135,7 +1136,7 @@ impl Host {
             .map(|o| ended_at(cx.state, o, branch.as_deref(), cx.now))
             .max()
             .unwrap_or(cx.now - crate::presence::AWAY_KEPT);
-        let tied: HashMap<u32, &str> = cx
+        let tied: HashMap<u32, &ShellPane> = cx
             .shells
             .iter()
             .filter(|(_, p)| {
@@ -1147,7 +1148,7 @@ impl Host {
             .filter(|(pid, _)| {
                 crate::sweep::untyped_since(crate::platform::terminal_input(**pid), ended)
             })
-            .map(|(pid, p)| (*pid, p.pane.as_str()))
+            .map(|(pid, p)| (*pid, p))
             .collect();
         let shell_panes: BTreeSet<u32> = tied.keys().copied().collect();
         // A same-uid unreadable pid keeps the tree only when it started at or
@@ -1336,10 +1337,23 @@ impl Host {
             crate::retire::Ready::Go => {}
             _ => return,
         }
-        let panes: Vec<String> = probe
+        // Each with the proof it was tied by, asked again right before it closes (#2864).
+        let panes: Vec<BarePane> = probe
             .holders
             .iter()
-            .filter_map(|p| tied.get(p).map(|s| s.to_string()))
+            .filter_map(|pid| {
+                let p = tied.get(pid)?;
+                Some(BarePane {
+                    pane: p.pane.clone(),
+                    workspace: p.workspace.clone(),
+                    shell: *pid,
+                    proof: Proof::Owned {
+                        since: ended,
+                        checkout: PathBuf::from(repo),
+                        owners: shorts.iter().map(|s| s.to_string()).collect(),
+                    },
+                })
+            })
             .collect();
         // The table owns the move: a retire starts only on a dead tree, and ends in one of
         // its two listed exits.
@@ -1385,6 +1399,7 @@ impl Host {
             crate::retire::WAIT,
             &panes,
             &self.cfg.mux,
+            &|| self.panes.read().names(),
         )
         .await;
         let ended = match &outcome {
