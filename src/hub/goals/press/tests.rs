@@ -1183,10 +1183,31 @@ fn the_person_takes_or_turns_down_a_proposal_once() {
         json!(2),
         "a project with proposals alone shows"
     );
-    let off = h.press_proposal("one", true, now(), false);
+    let off = h.press_proposal("one", true, "p0", now(), false);
     assert_eq!(why(off), "this release does not write that yet");
-    h.press_proposal("one", true, now(), true).unwrap();
-    h.press_proposal("two", false, now(), true).unwrap();
+    let got = h.press_proposal("one", true, "p1", now(), true).unwrap();
+    assert_eq!(got["told"], json!([LEAD]));
+    h.press_proposal("two", false, "p2", now(), true).unwrap();
+    let heard = |h: &Hub, press: &str| {
+        let mail = h.state.mail.values();
+        mail.filter(|m| m.msg.reference == format!("{PRESS_REF}{press}"))
+            .map(|m| (m.msg.kind.clone(), m.msg.to.clone(), m.msg.text.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        heard(&h, "p1"),
+        [(
+            "FYI".to_string(),
+            LEAD.to_string(),
+            "the operator accepted your proposal one \"Cache the pages\": make it a goal or a \
+             task, nothing starts by itself"
+                .to_string()
+        )]
+    );
+    assert_eq!(
+        heard(&h, "p2")[0].2,
+        "the operator declined your proposal two \"Cache the pages\""
+    );
     let all = h
         .store
         .of_types(&["proposal.accepted", "proposal.declined"], 0, "", 10);
@@ -1204,8 +1225,32 @@ fn the_person_takes_or_turns_down_a_proposal_once() {
         h.state.proposals["two"].state,
         WorkProposalState::Declined { .. }
     ));
-    let again = h.press_proposal("one", false, now(), true);
+    let again = h.press_proposal("one", false, "p3", now(), true);
     assert_eq!(why(again), "this proposal is decided already");
-    let unknown = h.press_proposal("three", true, now(), true);
+    let unknown = h.press_proposal("three", true, "p4", now(), true);
     assert_eq!(why(unknown), "there is no such proposal");
+}
+
+/// The one who proposed it is gone: the coordinator hears, and whose it was.
+#[test]
+fn a_gone_proposers_answer_goes_to_the_coordinator() {
+    let mut h = hub();
+    let made = Known::ProposalMade(crate::event::ProposalMade {
+        proposal: "one".into(),
+        project: "p".into(),
+        text: "x".repeat(300),
+        gain: None,
+        cost: None,
+    });
+    says(&mut h, LEAD, made);
+    h.state.proposals.get_mut("one").unwrap().by = "agent:h/s/ghost".into();
+    let got = h.press_proposal("one", true, "p1", now(), true).unwrap();
+    assert_eq!(got["told"], json!([crate::event::COORDINATOR]));
+    let mail = h.state.mail.values();
+    let said: Vec<_> = (mail.filter(|m| m.msg.reference == format!("{PRESS_REF}p1")))
+        .map(|m| m.msg.text.clone())
+        .collect();
+    let start = "the operator accepted agent:h/s/ghost's proposal one \"xxx";
+    assert!(said[0].starts_with(start), "{said:?}");
+    assert!(said[0].contains("x…\": make it"), "{said:?}");
 }

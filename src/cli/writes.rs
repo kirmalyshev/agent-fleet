@@ -510,16 +510,18 @@ pub(crate) async fn proposal(ctx: &Ctx) -> Result<()> {
             let task = task.as_deref().map(|t| ctx.task_id(t));
             let (project, body) = accepted(&state, &me, name, goal, task)?;
             let body = Known::ProposalAccepted(body);
-            send(ctx, Envelope::new(me, project, body)).await?;
+            send(ctx, Envelope::new(me.clone(), project.clone(), body)).await?;
             println!(
                 "proposal.accepted {name}. Nothing starts by this: no goal, task or agent is made"
             );
+            tell_proposer(ctx, &state, me, &project, name, true).await?;
         }
         ProposalCmd::Decline { name, why } => {
             let (project, body) = declined(&state, &me, name, why.as_deref())?;
             let body = Known::ProposalDeclined(body);
-            send(ctx, Envelope::new(me, project, body)).await?;
+            send(ctx, Envelope::new(me.clone(), project.clone(), body)).await?;
             println!("proposal.declined {name}");
+            tell_proposer(ctx, &state, me, &project, name, false).await?;
         }
         ProposalCmd::End { name, outcome } => {
             let (project, body) = ended(&state, &me, name, outcome)?;
@@ -529,6 +531,47 @@ pub(crate) async fn proposal(ctx: &Ctx) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What `proposal accept|decline` tells: nothing to the one who decided it.
+fn decided_tell(
+    state: &State,
+    me: &Actor,
+    name: &str,
+    accept: bool,
+    now: DateTime<Utc>,
+) -> Option<(String, String)> {
+    let is_root = root(state, me);
+    let by = match is_root {
+        true => "the coordinator",
+        false => me.id.as_str(),
+    };
+    let (to, text) = state.proposal_tell(name, accept, by, now)?;
+    let own = to == me.id || to == crate::event::COORDINATOR && is_root;
+    (!own).then_some((to, text))
+}
+
+/// Tells who proposed `name` what `me` made of it.
+async fn tell_proposer(
+    ctx: &Ctx,
+    state: &State,
+    me: Actor,
+    project: &str,
+    name: &str,
+    accept: bool,
+) -> Result<()> {
+    let Some((to, text)) = decided_tell(state, &me, name, accept, Utc::now()) else {
+        return Ok(());
+    };
+    let tell = Known::MsgSent(MsgSent {
+        to,
+        kind: "FYI".into(),
+        reference: project.into(),
+        text,
+        closes: Vec::new(),
+        group: None,
+    });
+    send(ctx, Envelope::new(me, project, tell)).await
 }
 
 /// Whether `me` may take `step` on the proposal `name`: the person, the coordinator or any
@@ -690,6 +733,31 @@ mod tests {
         assert_eq!(s.project_lead("p"), None);
         let nobody = why(lead_ended(&s, &agent(ROOT), LEAD, "p"));
         assert!(nobody.contains("nobody leads"), "{nobody}");
+    }
+
+    /// The command tells what the board's press tells, and not the one who decided.
+    #[test]
+    fn a_decided_proposal_is_told_to_who_proposed_it() {
+        let (mut s, now) = (fleet(), Utc::now());
+        let made = json!({"proposal": "one", "project": "p", "text": "Cache it"});
+        says(&mut s, WORKER, known("proposal.made", made));
+        let (to, text) = decided_tell(&s, &agent(ROOT), "one", true, now).unwrap();
+        assert_eq!(to, WORKER);
+        assert_eq!(
+            text,
+            "the coordinator accepted your proposal one \"Cache it\": make it a goal or a \
+             task, nothing starts by itself"
+        );
+        let (_, text) = decided_tell(&s, &agent(LEAD), "one", false, now).unwrap();
+        assert_eq!(
+            text,
+            format!("{LEAD} declined your proposal one \"Cache it\"")
+        );
+        assert_eq!(decided_tell(&s, &agent(WORKER), "one", true, now), None);
+        s.proposals.get_mut("one").unwrap().by = "agent:h/s/ghost".into();
+        let (to, _) = decided_tell(&s, &agent(LEAD), "one", true, now).unwrap();
+        assert_eq!(to, crate::event::COORDINATOR);
+        assert_eq!(decided_tell(&s, &agent(ROOT), "one", true, now), None);
     }
 
     #[test]

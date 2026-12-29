@@ -327,7 +327,6 @@ export type GoalPress = {press: string} & (
 /** 409: `error` says why (a moved "New goal" with tasks or changed words names what is under it); `newest` are the words as they are now, where the press stood on older ones. */
 export type GoalRefusal = {error: string; now: string; newest?: Words};
 
-/** `GET /board/goals/rules`. */
 /** `GET /board/goals/proposals`: those that wait first, then the decided ones, newest first. */
 export type Proposals = {
   project: string;
@@ -336,6 +335,7 @@ export type Proposals = {
   writes?: boolean;
 };
 
+/** `GET /board/goals/rules`. */
 export type Rules = {
   project: string;
   /** `[merge] mode`; absent where none is set. */

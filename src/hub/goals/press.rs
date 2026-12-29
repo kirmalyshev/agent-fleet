@@ -409,7 +409,8 @@ impl Hub {
     fn press_once(&mut self, p: &GoalPress, now: DateTime<Utc>) -> Result<Value, Refused> {
         match &p.action {
             Action::Proposal { proposal, accept } => {
-                return self.press_proposal(proposal, *accept, now, crate::writers::WRITERS_ON);
+                let on = crate::writers::WRITERS_ON;
+                return self.press_proposal(proposal, *accept, &p.press, now, on);
             }
             Action::Lead { project, lead } => {
                 let on = crate::writers::WRITERS_ON;
@@ -929,6 +930,7 @@ impl Hub {
         &mut self,
         name: &str,
         accept: bool,
+        press: &str,
         now: DateTime<Utc>,
         on: bool,
     ) -> Result<Value, Refused> {
@@ -955,8 +957,15 @@ impl Hub {
                 why: None,
             })
         };
-        self.append_all(vec![checked(event(&project, now, body, None))?])?;
-        Ok(json!({ "now": now }))
+        let mut events = vec![checked(event(&project, now, body, None))?];
+        let mut to = Vec::new();
+        if let Some((agent, text)) = self.state.proposal_tell(name, accept, "the operator", now) {
+            let tell = fyi(agent.clone(), press, text);
+            events.push(checked(event(&project, now, tell, None))?);
+            to.push(agent);
+        }
+        self.append_all(events)?;
+        Ok(told(now, to))
     }
 
     /// The names of the projects the goals page shows.
