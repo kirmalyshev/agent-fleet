@@ -1539,9 +1539,12 @@ impl Hub {
             return Err(Reject::BadRequest("the answer is empty".into()));
         }
         // A host's escalation is no asker's question: it takes no tick (#1741).
+        let avoidable = said.avoidable.filter(|_| !open.by.starts_with("host:"));
+        // A card sent back (#2881) is no yes to what it asked, whatever the post says.
+        let sent_back = avoidable == Some(true) && answer.starts_with(SENT_BACK);
         let said = Said {
-            avoidable: said.avoidable.filter(|_| !open.by.starts_with("host:")),
-            ..said
+            avoidable,
+            approve: said.approve && !sent_back,
         };
         if let Some(a) = prior {
             let held = &a.answer;
@@ -1657,6 +1660,12 @@ impl Hub {
         if let Some(finder) = &finder {
             text = format!(
                 "{text} [this says only that it was decided: {finder} finds what and tells you; do not put it to the operator again]"
+            );
+        }
+        // What the asker of a card sent back is to do (#2881).
+        if avoidable == Some(true) && answer.starts_with(SENT_BACK) {
+            text = format!(
+                "{text} [the operator sent this back: decide it yourself by your lead's rules, or ask your own lead; what those rules keep for the operator stays the operator's; do not raise the same card again]"
             );
         }
         let msg = tell(to, if approve { "APPROVED" } else { "ANSWER" }, text);
@@ -1992,6 +2001,9 @@ impl Hub {
 fn host_of(ask: &crate::state::Ask) -> Option<&str> {
     ask.by.strip_prefix("host:")
 }
+
+/// What "Send it back: the lead decides" answers (#2881); `web/src/inbox.ts` writes the same.
+const SENT_BACK: &str = "Decide this yourself";
 
 /// How long a held answer waits for an Undo before the hub sends it (#1269). The page keeps an
 /// answered card at least this long, so there is one clock (#1350).
@@ -9053,6 +9065,29 @@ console.log("ok");
             panic!("a new answer");
         };
         assert_eq!(said.avoidable, None);
+    }
+
+    /// #2881: a card sent back approves nothing, whatever the post says, and its asker is told
+    /// what to do without getting past what stays the operator's.
+    #[test]
+    fn a_card_sent_back_is_no_yes() {
+        let mut h = hub();
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let said = Said {
+            approve: true,
+            avoidable: Some(true),
+        };
+        h.answer(&ask, SENT_BACK, said, None).unwrap();
+        let a = h.state.asks[&ask].answered().unwrap().clone();
+        assert_eq!((a.approve, a.approves.as_deref()), (false, None));
+        let m = h.state.msgs()[&a.msg].clone();
+        assert_eq!(m.kind, "ANSWER");
+        assert!(
+            m.text
+                .starts_with("Decide this yourself [the operator sent this back:")
+        );
+        let stays = "what those rules keep for the operator stays the operator's";
+        assert!(m.text.contains(stays), "{}", m.text);
     }
 
     #[test]

@@ -661,6 +661,13 @@ impl State {
     }
 }
 
+/// `InboxItem::send_back` of `ask`. An allow list: merge approval, where "decide this yourself"
+/// would read as a yes, an unknown rule and none have no such button.
+fn may_send_back(ask: &Ask) -> bool {
+    !ask.by.starts_with("host:")
+        && crate::decide::chat_may_close(ask.rule.as_deref().unwrap_or_default().trim())
+}
+
 /// How long an acked answer stays in the state, measured against later events' `ts`; that of a
 /// merge card stays longer ([`State::answer_kept_for`]).
 pub const ANSWER_KEPT: chrono::Duration = chrono::Duration::hours(24);
@@ -691,6 +698,10 @@ pub struct InboxItem {
     /// a section of its own unless it blocks work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gone: Option<AskerGone>,
+    /// The board may offer to send the card back to the lead (#2881): an agent asked, and by a
+    /// rule a chat may answer too (`decide::chat_may_close`).
+    #[serde(default)]
+    pub send_back: bool,
 }
 
 /// A question that outlived its asker (#1415).
@@ -1158,6 +1169,7 @@ impl State {
                     blocks: self.ask_blocks(ask),
                     lead: self.ask_lead(ask),
                     gone: self.asker_gone(ask),
+                    send_back: may_send_back(ask),
                 }),
                 AskState::Pending(p) => Some(InboxItem {
                     id: id.clone(),
@@ -1169,6 +1181,7 @@ impl State {
                     blocks: p.prior.is_none() && self.ask_blocks(&p.ask),
                     lead: self.ask_lead(&p.ask),
                     gone: p.prior.is_none().then(|| self.asker_gone(&p.ask)).flatten(),
+                    send_back: may_send_back(&p.ask),
                 }),
                 AskState::Answered(a) => Some(InboxItem {
                     id: id.clone(),
@@ -1180,6 +1193,7 @@ impl State {
                     blocks: false,
                     lead: self.ask_lead(&a.ask),
                     gone: None,
+                    send_back: may_send_back(&a.ask),
                 }),
                 AskState::Withdrawn(_) => None,
             })
@@ -2317,6 +2331,33 @@ mod tests {
         let i = s.inbox().into_iter().find(|i| i.id == id).unwrap();
         assert_eq!(i.ask.note_options, vec!["Other".to_string()]);
         assert!(i.ask.not_urgent);
+    }
+
+    /// #2881: the button that sends a card back to the lead stands only where a chat may answer
+    /// too. A merge approval (where "decide this yourself" would read as a yes), an unknown rule
+    /// ("weakening a guard" is written that way) and none have none, nor has a host.
+    #[test]
+    fn only_a_card_a_chat_may_close_is_sent_back() {
+        let offered = |by: &str, rule: Option<&str>| {
+            let mut a = raised("q?");
+            a.rule = rule.map(str::to_string);
+            let mut s = State::default();
+            s.apply(&role("agent:h/s/a", Level::DomainLead));
+            let mut e = agent_ev(Known::AskRaised(a));
+            e.actor.id = by.into();
+            let e = e.into_event();
+            s.apply(&e);
+            let item = s.inbox().into_iter().find(|i| i.id == e.id).unwrap();
+            item.send_back
+        };
+        let a = "agent:h/s/a";
+        assert!(offered(a, Some("my lead cannot decide this")));
+        assert!(offered(a, Some(" Product Choice ")));
+        assert!(!offered(a, Some("merge approval")));
+        assert!(!offered(a, Some("weakening a guard")));
+        assert!(!offered(a, None));
+        assert!(!offered(a, Some("money")));
+        assert!(!offered("host:h", Some("product choice")));
     }
 
     /// #1252: a card names the lead who runs the work: the ask's `lead`, else its `reference`

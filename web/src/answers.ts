@@ -3,7 +3,7 @@
 import type {Item, Pending} from './inbox.ts';
 
 /** `press` is made once per press and sent again on a retry, so the hub takes it once. */
-/** `avoidable` is the card's tick as it stood at the press; left out where none was shown (#1741). */
+/** `avoidable`: true on a card sent back, else left out (#2881). */
 export type Press = {ask: string; press: string; answer: string; approve: boolean; replaces?: string; avoidable?: boolean};
 
 /** `crypto.randomUUID` needs https; a hub is often plain http. */

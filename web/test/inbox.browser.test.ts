@@ -2,10 +2,9 @@
 import assert from 'node:assert/strict';
 import {availableParallelism} from 'node:os';
 import {after, before, suite, test} from 'node:test';
-import {chromium, type Browser, type BrowserContext, type Locator, type Page} from 'playwright';
+import {chromium, type Browser, type BrowserContext, type Page} from 'playwright';
 import {TABS} from '../src/address.ts';
 import {freeze, pass, polled, soon} from './clock.ts';
-import {still} from './still.ts';
 import {arrived, fakeHub} from './fakeHub.ts';
 
 let browser: Browser;
@@ -916,69 +915,40 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
   }
 });
 
-suite('the tick', {concurrency: availableParallelism()}, () => {
-  const TICK = 'The asker should have answered this without me';
-  for (const width of [1440, 390]) {
-    test(`stands under the field, small, and its words tick it, at ${width} px (#1964)`, () =>
-      open(
-        async page => {
-          const scope = width < 600 ? page.locator('body') : card(page, 'first');
-          const field = scope.getByRole('textbox').first();
-          const tick = scope.getByRole('checkbox', {name: TICK});
-          const words = scope.getByText(TICK);
-          await words.waitFor();
-          const size = (text: Locator) => text.evaluate(e => getComputedStyle(e).fontSize);
-          assert.equal(await size(words), await size(scope.getByText(/^Why you/).first()), 'the supporting size');
-          const gap = async () => (await still(page), (await words.boundingBox())!.y - (await field.boundingBox())!.y - (await field.boundingBox())!.height);
-          const before = await gap();
-          assert.ok(before > 0, `under the field: ${before}`);
-          await field.fill('one\ntwo\nthree');
-          assert.ok(Math.abs((await gap()) - before) < 2, 'only moves by what the field grew');
-          const line = (await scope.locator('label', {hasText: TICK}).boundingBox())!.height;
-          if (width < 600) assert.ok(line >= 44, `a finger's line: ${line}`);
-          await words.click();
-          assert.ok(!(await tick.isChecked()));
-          // The box after a pick that needs a note has it under its field too.
-          await field.fill('');
-          await settle(page);
-          await scope.getByRole('button', {name: /Something else/}).first().click();
-          await scope.getByText('What should change?').waitFor();
-          await still(page);
-          assert.ok((await words.boundingBox())!.y > (await field.boundingBox())!.y);
-        },
-        {width, hash: width < 600 ? '#inbox/first' : ''},
-      ));
-    test(`is on, goes with the answer as it stands, and a host has none, at ${width} px (#1741)`, () =>
+suite('send it back (#2881)', {concurrency: availableParallelism()}, () => {
+  const BACK = 'Send it back: the lead decides';
+  for (const width of [1200, 390]) {
+    test(`answers “Decide this yourself” as no approval, with Undo; other answers mark nothing, at ${width} px`, () =>
       open(
         async (page, hub) => {
           hub.change(items => {
-            items[0].ask.rule = 'product choice';
-            items[0].ask.why = 'It changes what visitors see.';
-            items[2].ask.by = 'host:studio';
+            items[0].send_back = true;
           });
           const show = async (id: string) => {
             if (width < 600) await page.goto(`${hub.url}#inbox/${id}`);
           };
-          const press = async (name: string) => {
-            await settle(page);
-            const before = hub.posts.length;
-            await page.getByRole('button', {name: new RegExp(name)}).first().click();
-            await arrived(hub.posts, before + 1);
-          };
+          const scope = (id: string) => (width < 600 ? page.locator('body') : card(page, id));
           await show('first');
-          await page.getByText('Why you: product choice. It changes what visitors see.').waitFor({timeout: 10_000});
-          await press('Yearly first');
+          await scope('first').getByText('Nothing sent yet').waitFor({timeout: 10_000});
+          await scope('first').getByText('Not yours to decide?').waitFor();
+          assert.equal(await page.getByRole('checkbox').count(), 0, 'no tick anywhere');
+          await settle(page);
+          await scope('first').getByRole('button', {name: BACK}).click();
+          await arrived(hub.posts, 1);
+          await page.getByText(/You chose “Decide this yourself”/).first().waitFor();
+          await settle(page);
+          await page.getByRole('button', {name: 'Undo'}).first().click();
+          await scope('first').getByRole('button', {name: BACK}).waitFor();
+          await scope('first').getByText('Nothing sent yet').waitFor();
+          await settle(page);
+          await scope('first').getByRole('button', {name: /Yearly first/}).click();
+          await arrived(hub.posts, 3);
+          const answers = hub.posts.filter(p => p.answer);
+          assert.deepEqual(answers.map(p => [p.answer, p.approve, p.avoidable]), [['Decide this yourself', false, true], ['Yearly first', false, undefined]]);
+          // Where the hub does not offer it, there is no button.
           await show('second');
-          const tick = width < 600 ? page.getByRole('checkbox', {name: TICK}) : card(page, 'second').getByRole('checkbox', {name: TICK});
-          assert.ok(await tick.isChecked());
-          await tick.uncheck();
-          await press('Keep them');
-          await show('third');
-          await page.getByText('Why you: not given').first().waitFor();
-          if (width < 600) assert.equal(await page.getByRole('checkbox', {name: TICK}).count(), 0);
-          else assert.equal(await card(page, 'third').getByRole('checkbox').count(), 0);
-          await press('Publish');
-          assert.deepEqual(hub.posts.map(p => p.avoidable), [true, false, undefined]);
+          await scope('second').getByText('Nothing sent yet').waitFor();
+          assert.equal(await scope('second').getByRole('button', {name: BACK}).count(), 0);
         },
         {width},
       ));

@@ -128,8 +128,9 @@ pub struct Told {
     pub reply_s: Option<i64>,
 }
 
-/// The operator's questions of one rule or asker. `avoidable` and `needed` are ticks; the
-/// `guessed_` pair are judgements, counted apart.
+/// The operator's questions of one rule or asker. `avoidable` counts the cards sent back (and,
+/// before #2881, the ticks); the `guessed_` pair are judgements, counted apart. No count of
+/// "needed": since #2881 an answer no longer says it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Sum {
     pub questions: u32,
@@ -137,7 +138,6 @@ pub struct Sum {
     pub withdrawn: u32,
     pub open: u32,
     pub avoidable: u32,
-    pub needed: u32,
     pub no_tick: u32,
     pub guessed_avoidable: u32,
     pub guessed_needed: u32,
@@ -153,8 +153,7 @@ impl Sum {
         }
         match q.avoidable {
             Some(true) => self.avoidable += 1,
-            Some(false) => self.needed += 1,
-            None => self.no_tick += 1,
+            Some(false) | None => self.no_tick += 1,
         }
         match q.guess.as_ref().and_then(|g| g.avoidable) {
             Some(true) => self.guessed_avoidable += 1,
@@ -164,7 +163,7 @@ impl Sum {
     }
 }
 
-/// How often a guess agrees with the tick, over the questions that have both.
+/// How often a guess agrees, over the guessed questions that are marked avoidable.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Checked {
     pub both: u32,
@@ -355,9 +354,10 @@ pub fn record(events: &[Event], guesses: &[Guess], since: Option<DateTime<Utc>>)
         add(&mut by_asker, &q.asker, q);
         if let Some(g) = &q.guess {
             add(&mut by_guessed_rule, &g.rule, q);
-            if let (Some(tick), Some(guess)) = (q.avoidable, g.avoidable) {
+            // Only against a mark of "avoidable": since #2881 there is no other (see `Sum`).
+            if let (Some(true), Some(guess)) = (q.avoidable, g.avoidable) {
                 checked.both += 1;
-                checked.agree += u32::from(tick == guess);
+                checked.agree += u32::from(guess);
             }
         }
     }
@@ -399,18 +399,17 @@ pub fn text(r: &Record) -> String {
     ];
     for (name, sums) in tables.into_iter().filter(|(_, s)| !s.is_empty()) {
         out += &format!(
-            "\nby {name}: questions, answered, withdrawn, open; ticked avoidable/needed/none; guessed avoidable/needed\n"
+            "\nby {name}: questions, answered, withdrawn, open; marked avoidable/not marked; guessed avoidable/needed\n"
         );
         for (key, s) in sums {
             let key = if name == "asker" { short(key) } else { key };
             out += &format!(
-                "  {key}: {}, {}, {}, {}; {}/{}/{}; {}/{}\n",
+                "  {key}: {}, {}, {}, {}; {}/{}; {}/{}\n",
                 s.questions,
                 s.answered,
                 s.withdrawn,
                 s.open,
                 s.avoidable,
-                s.needed,
                 s.no_tick,
                 s.guessed_avoidable,
                 s.guessed_needed,
@@ -419,7 +418,10 @@ pub fn text(r: &Record) -> String {
     }
     let c = &r.guesses_checked;
     if c.both > 0 {
-        out += &format!("\nguesses against ticks: {} of {} agree\n", c.agree, c.both);
+        out += &format!(
+            "\nguesses on the questions marked avoidable: {} of {} agree\n",
+            c.agree, c.both
+        );
     }
     out += &format!(
         "\n{} question(s) between agents by tell: see --json\n",
@@ -561,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn a_guess_is_counted_apart_from_the_tick_and_checked_against_it() {
+    fn a_guess_is_counted_apart_from_the_mark_and_checked_against_it() {
         let guesses: Vec<Guess> = serde_json::from_value(json!([
             { "id": "old", "rule": "merge approval", "avoidable": "yes", "by": "j", "n": 1 },
             { "id": "ticked", "rule": "money", "avoidable": true, "by": "j", "reason": "small" },
@@ -574,10 +576,12 @@ mod tests {
             (none.questions, none.no_tick, none.guessed_avoidable),
             (2, 2, 1)
         );
-        assert_eq!((none.avoidable, none.needed), (0, 0));
+        assert_eq!(none.avoidable, 0);
         let money = &r.by_guessed_rule["money"];
-        assert_eq!((money.needed, money.guessed_avoidable), (1, 1));
-        assert_eq!(r.guesses_checked, Checked { both: 1, agree: 0 });
+        assert_eq!((money.no_tick, money.guessed_avoidable), (1, 1));
+        // #2881: nothing says "needed" any more, so only a mark of avoidable checks a guess.
+        assert_eq!(r.guesses_checked, Checked { both: 0, agree: 0 });
+        assert!(!text(&r).contains("needed/none"));
         assert!(text(&r).contains("avoidable (guess)"));
     }
 

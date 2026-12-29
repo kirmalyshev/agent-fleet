@@ -26,7 +26,8 @@ export type Answered = {answer: string; approve?: boolean; avoidable?: boolean |
 /** The asker is down with nobody in its place (#1415): `to` gets the answer, `finished` its task. */
 export type Gone = {to?: string | null; finished?: boolean};
 /** `holder`: who has the answer now, the asker or the lead or root it was handed on to (#1350). */
-export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null};
+/** `send_back`: the hub offers to send it back to the lead (#2881); absent from an older hub. */
+export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null; send_back?: boolean};
 
 /** The small line under a question: why the operator is the one asked (#1741). */
 export function whyYou({rule, why}: Ask): string {
@@ -35,14 +36,8 @@ export function whyYou({rule, why}: Ask): string {
   return `Why you: ${said.map((s, i) => (i < said.length - 1 ? s.replace(/[.\s]+$/, '') : s)).join('. ')}`;
 }
 
-/** A host's escalation is no asker's question: it takes no tick (#1741). */
-export const takesTick = (ask: Ask) => !ask.by.startsWith('host:');
-
-/**
- * The tick "the asker should have answered this" as the card shows it: what was set here, else
- * what the answer being sent or in force says, else on.
- */
-export const tickOf = (item: Item, set?: boolean) => set ?? item.pending?.avoidable ?? item.answer?.avoidable ?? true;
+/** What "Send it back" answers; the hub knows the card by it and tells the asker what to do (#2881). */
+export const SENT_BACK = 'Decide this yourself';
 
 /** The hub's Undo time, for an answer it sent without holding it. */
 const UNDO_MS = 5000;

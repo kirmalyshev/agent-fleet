@@ -106,7 +106,7 @@ export const answers = answerStore({
 /** One card's unsent state. `note` is the option waiting for its note. */
 /** `beside`: the field of a question between agents (#2823), which the Inbox does not list: its words
  *  stay until the hub has them. */
-export type Card = {beside?: true; draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]; known?: string; why?: string; base?: {version: number; text: string; known?: string}; at?: number};
+export type Card = {beside?: true; draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; send?: Sending; sent?: string[]; known?: string; why?: string; base?: {version: number; text: string; known?: string}; at?: number};
 /** A pane composer's message (#1465): on its way, or not known to have arrived, and why. */
 /** `since`: when it was refused at a prompt, for a state read after it to lift the note. */
 export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: boolean; since?: number};

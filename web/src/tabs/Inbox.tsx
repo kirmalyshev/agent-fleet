@@ -1,3 +1,4 @@
+import {Divider} from '@astryxdesign/core/Divider';
 import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode} from 'react';
 import {ChatAnswered} from '../FromChats.tsx';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
@@ -5,7 +6,6 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {AspectRatio} from '@astryxdesign/core/AspectRatio';
 import {Card} from '@astryxdesign/core/Card';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Code} from '@astryxdesign/core/CodeBlock';
 import {ClickableCard} from '@astryxdesign/core/ClickableCard';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
@@ -30,7 +30,7 @@ import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask, SentTasks} from '../GiveTask.tsx';
 import {
-  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, takesTick, tickOf, urlsIn, webUrl, whyYou,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, SENT_BACK, settling, shortText, shortUrl, urlsIn, webUrl, whyYou,
   type Ask, type Item,
 } from '../inbox.ts';
 import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept, retakeAsk} from '../inboxStore.ts';
@@ -76,6 +76,7 @@ export type Actions = {
   choose: (item: Item, option: string) => void;
   send: (item: Item) => void;
   sendNote: (item: Item) => void;
+  sendBack: (item: Item) => void;
   retry: (item: Item) => void;
 };
 
@@ -390,10 +391,11 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
         onSend={() => actions.sendNote(item)}
         text={{'aria-label': 'What should change?', rows: 3, onChange: event => setCard(item.id, {draft: event.target.value})}}
       />
-      <Tick item={item} kept={kept} />
-      <HStack gap={2} wrap="wrap">
+      <HStack gap={3} wrap="wrap" vAlign="center">
         <Button label="Back to the options" variant="ghost" onClick={() => setCard(item.id, {note: undefined})} />
+        <NothingSent item={item} />
       </HStack>
+      <SendBack item={item} kept={kept} actions={actions} />
     </VStack>
   );
 }
@@ -414,10 +416,11 @@ export function Reply({item, kept, actions, text}: {item: Item; kept: Kept; acti
       <Text type="supporting" color="secondary" display="block" aria-hidden="true">{label}</Text>
       <Composer field={item.id} hasNoSend onSend={() => actions.send(item)} text={{'aria-label': label, rows: 2, ...text, onChange: event => setCard(item.id, {draft: event.target.value})}} />
       {/* A phone's long answer scrolls in the footer: the press stays at its foot. */}
-      <HStack style={isMobile ? {position: 'sticky', bottom: 0, zIndex: 1, background: 'var(--color-background-surface)'} : undefined}>
+      <HStack gap={3} vAlign="center" wrap="wrap" style={isMobile ? {position: 'sticky', bottom: 0, zIndex: 1, background: 'var(--color-background-surface)'} : undefined}>
         <Button label="Send my words" variant="secondary" size={isMobile ? 'lg' : 'md'} isDisabled={!composed(draft, files) || isUploading(files)} onClick={() => actions.send(item)} />
+        <NothingSent item={item} />
       </HStack>
-      <Tick item={item} kept={kept} />
+      <SendBack item={item} kept={kept} actions={actions} />
     </VStack>
   );
 }
@@ -431,19 +434,23 @@ export function WhyYou({ask}: {ask: Item['ask']}) {
   );
 }
 
-/** The tick saved with the answer (#1741): on until the operator takes it off. It stands under
- * the field, small: the theme gives its words the supporting size and a control's height. */
-export function Tick({item, kept}: {item: Item; kept: Kept}) {
-  if (!takesTick(item.ask)) return null;
+/** In place of an answer: the card goes back to the lead (#2881). Words typed go with it. */
+export function SendBack({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
+  const {isMobile} = useAppShellMobile();
+  if (!item.send_back) return null;
   return (
-    <CheckboxInput
-      size="sm"
-      label="The asker should have answered this without me"
-      value={tickOf(item, kept.avoidable)}
-      onChange={avoidable => setCard(item.id, {avoidable})}
-    />
+    <VStack gap={2} hAlign="start">
+      <Divider />
+      <Text type="supporting" color="secondary" display="block">Not yours to decide?</Text>
+      <Button label="Send it back: the lead decides" variant="secondary" size={isMobile ? 'lg' : 'md'} isDisabled={isUploading(kept.files)} onClick={() => actions.sendBack(item)} />
+      <Text type="supporting" color="secondary" display="block">{`Sends “${SENT_BACK}” to the lead and closes the card. You can undo it.`}</Text>
+    </VStack>
   );
 }
+
+/** Until the card has an answer (#2881). */
+const NothingSent = ({item}: {item: Item}) =>
+  !item.answer && !item.pending && <Text type="supporting" weight="semibold"><span style={{color: 'var(--color-text-orange)'}}>Nothing sent yet</span></Text>;
 
 /** The time left to Undo, by the hub's clock. It shows the deadline; the hub acts on it. */
 export function TimeLeft({until, skew}: {until: string; skew: number}) {
@@ -672,8 +679,7 @@ export function FailedPress({item, mine, actions}: {item: Item; mine: Answer; ac
 /** What a press does, in the Inbox and on a Kanban card. `onPressed` runs once the card folds. */
 export function useActions(onPressed?: (ask: string) => void): Actions {
   // The card folds at once; the hub saves the answer and holds it for Undo (#1269).
-  const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId(),
-    avoidable = takesTick(item.ask) && !cardOf(item.id).beside ? tickOf(item, cardOf(item.id).avoidable) : undefined) => {
+  const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId(), avoidable?: boolean) => {
     if (!answers.press({ask: item.id, press: id, answer, approve, replaces, avoidable})) return;
     // The card folds and what is below moves under the pointer: the second click of a double one must not answer it.
     movedAt = Date.now();
@@ -703,6 +709,11 @@ export function useActions(onPressed?: (ask: string) => void): Actions {
     sendNote(item) {
       const {note} = cardOf(item.id);
       if (unsettled() && ready(item) && note !== undefined && said(item)) press(item, `${note} — ${said(item)}`, false);
+    },
+    sendBack(item) {
+      if (!unsettled() || !ready(item)) return;
+      const note = said(item);
+      press(item, note ? `${SENT_BACK} — ${note}` : SENT_BACK, false, undefined, undefined, true);
     },
     retry(item) {
       const failed = answers.get()[item.id];

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, linksIn, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, takesTick, tickOf, webUrl, whyYou, revealed, splitCommands, type Item} from '../src/inbox.ts';
+import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, linksIn, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, webUrl, whyYou, revealed, splitCommands, type Item} from '../src/inbox.ts';
 
 test('an option that asks for a note needs one', () => {
   for (const option of [
@@ -237,18 +237,6 @@ test('the footnote names the rule and why, and says when none was given (#1741)'
   assert.equal(whyYou({...ask, rule: 'money', why: 'It costs money.'}), 'Why you: money. It costs money.');
   assert.equal(whyYou({...ask, rule: 'money.'}), 'Why you: money.');
   assert.equal(whyYou({...ask, why: 'It costs money.'}), 'Why you: It costs money.');
-});
-
-test('the tick is on until taken off, keeps what the answer says, and a host has none (#1741)', () => {
-  const open = item('a', '2026-01-01T00:00:00Z');
-  assert.equal(tickOf(open), true);
-  assert.equal(tickOf(open, false), false);
-  const answered: Item = {...open, answer: {answer: 'x', avoidable: false}};
-  assert.equal(tickOf(answered), false);
-  assert.equal(tickOf({...answered, pending: {answer: 'y', approve: false, held: 'h', until: '', avoidable: true}}), true);
-  assert.equal(tickOf(answered, true), true);
-  assert.ok(takesTick(open.ask));
-  assert.ok(!takesTick({...open.ask, by: 'host:h'}));
 });
 
 test('the PR form of a forge that numbers apart is text, not a link', () => {

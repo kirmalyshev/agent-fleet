@@ -2125,9 +2125,16 @@ lead when the card names one and else the asker, has a terminal in Panes, **Open
 the card in focus) goes to it; a Kanban card has the same link for its agent. While questions are open, the browser tab's title starts with their number
 and its icon carries a dot.
 Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
---why <sentence>`, both required). A tick under the answer's field, **The asker should have answered this
-without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
-and a host's own escalation has none. It changes nothing in who decides what. When the answer came
+--why <sentence>`, both required). Until you send something, **Nothing sent yet** stands beside
+**Send my words**. Where the question is not yours to decide, **Send it back: the lead decides**
+answers it with "Decide this yourself" (words you typed go with it), closes the card and has
+Undo; the asker is told to decide by its lead's rules or ask its lead, that what those rules keep
+for you stays yours, and not to raise the same card again. It is no yes to anything. The button
+stands only on a card an agent raised under `my lead cannot decide this` or `product choice`; a
+merge approval, money, access, any other or no rule, and a host's escalation have none. Such an
+answer is marked as a question that should not have come (`avoidable` in `agent-fleet ask log`);
+no other answer says anything about that, so "needed" is no longer counted: before #2881 a tick
+that was on until taken off marked every answer, "avoidable" also when nobody touched it. When the answer came
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a merge, a
@@ -2771,10 +2778,12 @@ the hub's too; version 0.1.10 and older refuse a file that
 has it ([PROTOCOL](PROTOCOL.md#quiet-tells-to-a-lead)).
 
 `agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,
-the rule, the advice, the answer, the operator's tick and the time to answer, sums per rule and
+the rule, the advice, the answer, whether it was sent back and the time to answer, sums per rule and
 asker, and the `ASK` and `QUESTION` tells between agents (their reply is paired by `ref`, a
-guess). `--guesses <file>` counts judgements of old questions beside the ticks, never as ticks;
-the command judges nothing itself (#1741).
+guess). `--guesses <file>` counts judgements of old questions beside the marks, never as marks;
+the command judges nothing itself (#1741). The sums have no "needed" count since #2881, which
+took the tick away: an answer now says only that it was sent back, or nothing. The "avoidable"
+marks from before it include every tick nobody touched.
 
 ### Standing leads
 

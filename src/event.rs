@@ -2372,7 +2372,8 @@ pub struct AskAnswered {
     pub approves: Option<String>,
     /// The `msg.sent` that carries the answer to the asker.
     pub msg: String,
-    /// The operator's tick "the asker should have answered this without me" (#1741); absent: not
+    /// The asker should have answered this without the operator (#1741; `true` since #2881 only
+    /// on a card sent back to the lead); absent: not
     /// asked, which is neither yes nor no. Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avoidable: Option<bool>,
