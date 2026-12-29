@@ -524,7 +524,7 @@ minutes, with stdin closed so a logged-out CLI cannot wait for an authentication
 `--log-file` pointed at the null device so the probe itself does not fill agy's log directory.
 agy's rows are normalized to
 `gemini 5h`, `gemini week`, `claude/gpt 5h` and `claude/gpt week`, those the report has (an
-account may have no 5-hour bucket); a bucket of another window keeps its name. Epoch reset times
+account may lack one); a bucket of another window keeps its name. Epoch reset times
 mean the bucket has not started and are omitted. An authentication failure is a report with no windows and
 `exhausted: true`. Unlike the file/cache reads, a successful agy probe is published even when its
 numbers are unchanged: its `read_at` is the probe time and is the freshness fact spawn routing
@@ -4375,11 +4375,13 @@ the old host, so a profile pinned elsewhere cannot take the handoff.
 
 Quota means more than "not already at zero" for agy, because the account is shared by every agy
 on the host. An agy spawn is refused when the host has no fresh quota/login report (10 min), the
-probe says the CLI is logged out, the Gemini 5-hour bucket has under 50% remaining with its reset
-more than 30 min away, or the Gemini weekly bucket is missing or has under 15% remaining. A report
-with no Gemini 5-hour bucket is judged by the week alone, unless it has a Gemini bucket of a
-window the fleet does not know (it may be that one, renamed). The Claude/GPT buckets in the same
-report do not gate a Gemini agy spawn. Every agy spawn is launched with
+probe says the CLI is logged out, or a Gemini bucket of the report is under the floor of its
+length: a 5-hour bucket with under 50% remaining and its reset more than 30 min away, a weekly one
+with under 15% remaining. A bucket the report does not have is not asked for, so an account with
+only a 5-hour bucket, or only a weekly one, is judged by that one. The spawn is also refused when
+the report has no Gemini bucket at all, or has a Gemini bucket of a window the fleet does not know
+(it may be a known one, renamed). The Claude/GPT buckets in the same report do not gate a Gemini
+agy spawn. Every agy spawn is launched with
 `--log-file <host data dir>/agy/<agent>.log`; a profile may not choose another path, because
 the host can watch only the log it assigns. The host reads that file for the program's own
 `Individual quota reached` line.
