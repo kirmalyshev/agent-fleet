@@ -49,6 +49,11 @@ test('"other" stands only beside counted tasks, and one has no "each"', () => {
   assert.deepEqual(facts([{what: 'task', n: 3, each: 2}, {what: 'hung', n: 2, each: 1}]), [['3 tasks without a question to you', '2 min each'], ['2 other hung commands ended', '1 min each'], ['In all', '9 min']]);
 });
 
+test('a kind a newer hub counts is said as other things, and the rows add up', () => {
+  const {facts} = boxes({saved: {lines: [{what: 'task', n: 3, each: 2}, {what: 'made_up', n: 4, each: 5}], minutes: 26}})[0].how!;
+  assert.deepEqual(facts, [['3 tasks without a question to you', '2 min each'], ['4 other things', '5 min each'], ['In all', '26 min']]);
+});
+
 test('rows the hub left out are counted, and answers of no listed rule are said', () => {
   const field = {...fieldOf(), left_out: {changes: 1}};
   assert.match(overviewOf(didOf(), field, null)!.boxes[2].small, /, 300 changes merged$/);

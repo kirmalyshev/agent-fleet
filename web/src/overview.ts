@@ -6,7 +6,8 @@ import {size, type Told} from './freed.ts';
 import {count} from './tokens.ts';
 
 type Apart = {all: number; apart: number};
-export type Saved = {lines: {what: 'task' | 'question' | 'sent_back' | 'hung'; n: number; each: number}[]; minutes: number; since?: string};
+/** `what`: `task`, `question`, `sent_back`, `hung`, or one a newer hub counts. */
+export type Saved = {lines: {what: string; n: number; each: number}[]; minutes: number; since?: string};
 export type Period = {
   /** Absent: the whole log. */
   days?: number;
@@ -41,6 +42,8 @@ function line({what, n: value}: Saved['lines'][number], other: boolean): string 
     case 'question': return `${of(value, `${others}question`, `${others}questions`)} settled`;
     case 'sent_back': return `${of(value, `${others}change`, `${others}changes`)} sent back`;
     case 'hung': return `${of(value, `${others}hung command`, `${others}hung commands`)} ended`;
+    // Said without its name, so that the rows still add up to the hub's sum.
+    default: return of(value, 'other thing', 'other things');
   }
 }
 
