@@ -39,6 +39,10 @@ impl tui::Fleet for Ctx {
         Ok(serde_json::from_value(self.client()?.flow().await?)?)
     }
 
+    async fn rules(&self, project: &str) -> Result<serde_json::Value> {
+        self.client()?.rules(project).await
+    }
+
     async fn task(&self, task: &str, body: Known, attempt: Option<String>) -> Result<String> {
         self.ownership_write(task, body, attempt).await
     }

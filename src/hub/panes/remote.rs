@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::{CHECK, STALLED, Seat, replaced};
 use crate::cmdline::sh_quote;
 use crate::hub::{Shared, Tokens, error};
-use crate::pane_input::{Input, LATE_MS, Sent, refused};
+use crate::pane_input::{Fate, Input, LATE_MS, Sent, refused, refused_keys};
 use crate::remote_pane::{MAX_MESSAGE, MAX_VIEWS, Open, gone};
 
 /// How long a host has to dial the view's socket.
@@ -299,6 +299,7 @@ enum Passed {
     Typed,
     Beat,
     Scrolled,
+    Stale,
     Frame,
     Refused,
     Gone,
@@ -315,6 +316,7 @@ fn passed(text: &str, types: bool) -> Option<Passed> {
         "beat" if types => Some(Passed::Beat),
         // Said to a reader too: what it sees is then not the pane's newest.
         "scrolled" => Some(Passed::Scrolled),
+        "stale" => Some(Passed::Stale),
         "terminal.frame" => Some(Passed::Frame),
         "refused" => Some(Passed::Refused),
         "gone" => Some(Passed::Gone),
@@ -368,7 +370,7 @@ fn beat_of(text: &str) -> Option<String> {
 /// Said at once while the host's beats stay away: it would only refuse it later, as too late.
 fn stalled(text: &str) -> String {
     let n = serde_json::from_str::<Value>(text).map_or(Value::Null, |v| v["n"].clone());
-    let mut said = json!({ "type": "refused", "reason": "the line to that computer is stalled" });
+    let mut said = refused_keys("the line to that computer is stalled", Fate::NotSent);
     if !n.is_null() {
         said["n"] = n;
     }
@@ -378,7 +380,7 @@ fn stalled(text: &str) -> String {
 /// An input of the browser's for a host that does not type, refused under its number.
 fn refusal(text: &str) -> Option<String> {
     let v: Value = serde_json::from_str(text).ok()?;
-    let mut said = json!({ "type": "refused", "reason": "typing there is not built yet" });
+    let mut said = refused_keys("typing there is not built yet", Fate::NotSent);
     if !v["n"].is_null() {
         said["n"] = v["n"].clone();
     }
