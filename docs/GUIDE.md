@@ -2618,8 +2618,9 @@ so a PR cannot change the rules that route it.
 - `agent-fleet handoff <agent> --dry-run` shows the same of a handoff: the profile, model, host and
   worktree the new agent would get, its brief and the real command's warnings, or the refusal in the
   real command's words and with its exit status. It asks for nothing and writes nothing. `--to`,
-  `--worktree`, `--fresh`, `--note` and `--set` work with it. The agent's host checks its limits and
-  the tree on its disk only when it takes the request, so it may still refuse the real one.
+  `--worktree`, `--fresh`, `--note` and `--set` work with it. The host's limits are not known to it: the
+  host checks them, and the tree on its disk once more, when it takes the request, and may still
+  refuse the real one.
 
 ### A model by the size of the work
 

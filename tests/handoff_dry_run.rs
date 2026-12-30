@@ -262,7 +262,10 @@ fn a_dry_run_shows_the_successor_and_leaves_nothing_behind() {
     ] {
         assert!(said.lines().any(|l| l == line), "{line:?} in {said}");
     }
-    assert!(said.contains("may still refuse"), "{said}");
+    assert!(
+        said.contains("\nnot known: the host's limits. The host checks them, "),
+        "{said}"
+    );
     assert!(
         said.contains("mind the gap") && said.contains("half done"),
         "{said}"

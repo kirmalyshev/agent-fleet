@@ -1061,7 +1061,7 @@ fn handoff_dry_run(
 ) -> String {
     let model = crate::starts::model_of(&prof.args)
         .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| "none named in the profile's args".into());
+        .unwrap_or_else(|| "not named in the profile".into());
     let name = match req.takes_name {
         Some(true) => format!(
             "{}, then {} once it is up",
@@ -1086,7 +1086,7 @@ name      {name}
 place     {place}
 level     {level}
 lead      {}
-not known the host's limits and the tree on its disk: the host checks them when it takes the request, and may still refuse
+not known: the host's limits. The host checks them, and the tree on its disk once more, when it takes the request, and may still refuse
 --- brief ---
 {}
 ",
