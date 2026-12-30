@@ -598,8 +598,8 @@ pub const AWAY_QUESTION: &str =
 /// The words while the chat a move started asks before it has taken the role.
 pub const AWAY_NEW_CHAT: &str = "the new coordinator waits for your yes in T3 Code: open the \
     chat `coordinator` and approve what it asks";
-/// The words where the chat a move started rests with nothing open and no claim: its first
-/// request was refused, or its turn or command failed. The move waits for a person until
+/// The words where the chat a move started began, and rests with nothing open and no claim: its
+/// first request was refused, or its turn or command failed. The move waits for a person until
 /// [`crate::seat_move::CLAIM_LIMIT`].
 pub const AWAY_NEW_REFUSED: &str = "the coordinator has no place yet: the new chat stopped \
     before it took it. Its first request was refused, or something failed: the chat shows which. \

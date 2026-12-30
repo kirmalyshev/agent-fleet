@@ -260,6 +260,14 @@ fn status_of(status: &str, waiting_for_input: bool) -> &'static str {
     }
 }
 
+/// [`status_of`] a thread as a list or a read gives it.
+fn word_of(t: &Value) -> &'static str {
+    status_of(
+        t["status"].as_str().unwrap_or_default(),
+        t["waitingForInput"] == json!(true) || t["pendingRequestCount"].as_u64() > Some(0),
+    )
+}
+
 /// The panes of the ledger's open entries, from `t3_thread_list`'s threads. A thread the list does
 /// not hold is left out here: `T3Code::poll` reads it before calling it gone. Only ledger entries
 /// are ever read.
@@ -712,11 +720,15 @@ impl T3Code {
     /// herdr's word for the state of one thread, ledger or not (the coordinator's seat,
     /// `mux/joined.rs`); `None` only on proof the thread is gone.
     pub(super) async fn thread_status(&self, thread: &str) -> Result<Option<&'static str>> {
+        Ok(self.thread_now(thread, &[]).await?.map(|t| word_of(&t)))
+    }
+
+    /// [`Self::thread_status`], and whether a run of the thread was ever begun. T3 Code says
+    /// `idle` of a thread with no run alone; in herdr's words a failed run is `idle` too.
+    pub(super) async fn first_turn(&self, thread: &str) -> Result<Option<(&'static str, bool)>> {
         Ok(self.thread_now(thread, &[]).await?.map(|t| {
-            status_of(
-                t["status"].as_str().unwrap_or_default(),
-                t["waitingForInput"] == json!(true) || t["pendingRequestCount"].as_u64() > Some(0),
-            )
+            let begun = t["status"] != "idle" || t["latestRunId"].is_string();
+            (word_of(&t), begun)
         }))
     }
 

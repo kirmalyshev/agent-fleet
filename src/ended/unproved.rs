@@ -155,16 +155,29 @@ fn in_its_pane(answer: &Answer) -> bool {
 /// Why no coordinator may be started, `None` where nothing stands in the way. What ended is
 /// taken off; what sits in its own pane stays and says nothing.
 pub(crate) fn refusal(data_dir: &Path) -> Option<String> {
-    refusal_but(data_dir, |_| false)
+    blocks_but(data_dir, |_| false).map(|what| no_start(&what))
 }
 
 /// [`refusal`] for a rotation of the session `ours` in the pane: a note of that session or of its
 /// lineage is what the rotation ends itself. Any other one stays in its way, or it would end the
 /// coordinator and then be refused its successor, with nobody left in charge.
 pub(crate) fn refusal_beside(data_dir: &Path, ours: Option<&Held>) -> Option<String> {
-    refusal_but(data_dir, |noted| {
+    blocks_beside(data_dir, ours).map(|what| no_start(&what))
+}
+
+/// What [`refusal_beside`] refuses for, with the command that ends it, for a caller where a
+/// coordinator sits and stays: the words of a start would tell the person to start one.
+pub(crate) fn blocks_beside(data_dir: &Path, ours: Option<&Held>) -> Option<String> {
+    blocks_but(data_dir, |noted| {
         ours.is_some_and(|ours| one_lineage(noted, ours))
     })
+}
+
+fn no_start(what: &str) -> String {
+    format!(
+        "no second coordinator is started: {what}; {LOOK_FIRST}. A record that stays wrong is \
+         taken off by a person, in their own terminal: {FORGET}"
+    )
 }
 
 fn one_lineage(a: &Held, b: &Held) -> bool {
@@ -179,7 +192,7 @@ fn one_lineage(a: &Held, b: &Held) -> bool {
         })
 }
 
-fn refusal_but(data_dir: &Path, passes: impl Fn(&Held) -> bool) -> Option<String> {
+fn blocks_but(data_dir: &Path, passes: impl Fn(&Held) -> bool) -> Option<String> {
     let found = look(data_dir, passes);
     if !found.unread.is_empty() {
         eprintln!(
@@ -189,13 +202,7 @@ fn refusal_but(data_dir: &Path, passes: impl Fn(&Held) -> bool) -> Option<String
         );
     }
     let blocked = found.blocked;
-    (!blocked.is_empty()).then(|| {
-        format!(
-            "no second coordinator is started: {}; {LOOK_FIRST}. A record that stays wrong is \
-             taken off by a person, in their own terminal: {FORGET}",
-            blocked.join("; ")
-        )
-    })
+    (!blocked.is_empty()).then(|| blocked.join("; "))
 }
 
 /// What of the list cannot be told and refuses no start: a note the host's look took.

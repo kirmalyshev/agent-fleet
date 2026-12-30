@@ -110,6 +110,30 @@ pub(crate) const REST_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// How long the new chat may take to claim the role.
 pub(crate) const CLAIM_LIMIT: Duration = Duration::from_secs(30 * 60);
 
+/// Said where T3 Code has the new chat and has begun no turn of it: slow, not refused. Whoever
+/// waits goes on, until [`CLAIM_LIMIT`].
+pub(crate) const NOT_BEGUN: &str = "the new chat has not begun its first turn yet: waiting for \
+    it, up to 30 minutes from its start; after that the coordinator goes back to herdr. To take \
+    it back now, in another terminal: agent-fleet coordinator move --to herdr";
+
+/// What a refused move and `setup` end with, where an earlier coordinator may still run.
+pub(crate) fn take_off() -> String {
+    format!(
+        "If you are sure that it has ended and this still says it may run, take its record off \
+         yourself, in your own terminal: {}",
+        crate::ended::unproved::FORGET
+    )
+}
+
+/// Why the coordinator that sits is not moved: `what` of an earlier one may still run.
+pub(crate) fn not_moved(what: &str) -> String {
+    format!(
+        "the coordinator is not moved: {what}. The coordinator that sits now stays at work: start \
+         no other. Once the earlier one has ended, try the move again. {}",
+        take_off()
+    )
+}
+
 const NOT_CLAIMED: &str = "the new chat did not claim the role within 30 minutes, so the \
     coordinator goes back to herdr";
 
@@ -225,6 +249,12 @@ mod tests {
             home_gone: true,
             age: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn the_wait_for_a_first_turn_says_its_real_limit() {
+        let minutes = format!("up to {} minutes", CLAIM_LIMIT.as_secs() / 60);
+        assert!(NOT_BEGUN.contains(&minutes), "{NOT_BEGUN}");
     }
 
     #[test]
