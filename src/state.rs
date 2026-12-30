@@ -1821,12 +1821,7 @@ impl State {
             .agents
             .get(agent)
             .is_some_and(|a| a.worked.is_some() || a.state == AgentState::Working);
-        // Where the turn that ends here began: the start of the work, when some was seen.
-        let begun = self
-            .agents
-            .get(agent)
-            .filter(|a| a.state == AgentState::Working)
-            .map_or(ts, |a| a.since);
+        let before = self.agents.get(agent).map(|a| (a.state, a.since));
         let run = Move::Run {
             session,
             state,
@@ -1836,6 +1831,7 @@ impl State {
         if !self.agents.apply(agent, run) {
             return;
         }
+        let begun = self.turn_begun(agent, before, ts);
         self.prompt_move(agent, ts, begun);
         if state == AgentState::Working {
             clear_asks(&mut self.waiting, &mut self.idle, agent);
@@ -2066,10 +2062,9 @@ impl State {
                     self.end_life(&d.agent);
                     self.forget_rings(&d.agent);
                 }
-                let begun = old
-                    .as_ref()
-                    .filter(|a| a.state == AgentState::Working)
-                    .map_or(ts, |a| a.since);
+                // A new life has no turn behind it.
+                let before = old.as_ref().filter(|_| !new_incarnation);
+                let begun = self.turn_begun(&d.agent, before.map(|a| (a.state, a.since)), ts);
                 self.prompt_move(&d.agent, ts, begun);
                 // A handoff's replacement continues its predecessor's PR only once the
                 // current incarnation's handoff proof names it (#477, #553).

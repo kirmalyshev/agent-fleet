@@ -26,11 +26,18 @@ pub(crate) const TURN_SLACK: Duration = Duration::seconds(30);
 /// How soon after it came up the first prompt of a spawned agent is its brief.
 const BRIEF_WITHIN: Duration = Duration::minutes(5);
 
-/// The last prompt a program said it was given, and whether a person gave it.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// What an up agent was given to do since it last rested, as far as the log says.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PromptSaid {
-    pub at: DateTime<Utc>,
-    pub person: bool,
+    /// When its turn began: where work followed a rest, not where it followed a prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub began: Option<DateTime<Utc>>,
+    /// The last prompt a person gave it. A doorbell takes it away never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<DateTime<Utc>>,
+    /// It said it was given a prompt: the next one is not its spawn's brief.
+    #[serde(default)]
+    pub heard: bool,
 }
 
 /// How often a ring for one message may end at a prompt before it is not rung again.
@@ -91,7 +98,9 @@ fn next(
         since: ts,
         life: life.to_string(),
         begun: Some(begun),
-        person: said.is_some_and(|s| s.person && s.at >= begun - TURN_SLACK),
+        person: said
+            .and_then(|s| s.person)
+            .is_some_and(|at| at >= begun - TURN_SLACK),
         phase: Blocked,
         first: unread.to_vec(),
         met: unread.iter().map(|id| (id.clone(), 1)).collect(),
@@ -185,7 +194,7 @@ impl State {
         let Some(a) = self.agents.get(agent) else {
             return;
         };
-        let brief = !self.prompt_said.contains_key(agent)
+        let brief = !self.prompt_said.get(agent).is_some_and(|s| s.heard)
             && at - State::ulid_ts(&a.life) < BRIEF_WITHIN
             && self
                 .spawn_of(agent)
@@ -194,8 +203,33 @@ impl State {
         if person {
             self.prompts.remove(agent);
         }
-        self.prompt_said
-            .insert(agent.to_string(), PromptSaid { at, person });
+        let said = self.prompt_said.entry(agent.to_string()).or_default();
+        said.heard = true;
+        if person {
+            said.person = Some(at);
+        }
+    }
+
+    /// Where the turn of `agent` began, seen after `was` (its state and since when) at `ts`.
+    pub(super) fn turn_begun(
+        &mut self,
+        agent: &str,
+        was: Option<(AgentState, DateTime<Utc>)>,
+        ts: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        use AgentState::{Blocked, Done, Idle, Unknown, Working};
+        let now = self.agents.get(agent).map(|a| a.state);
+        match was {
+            Some((Idle | Done, _)) if now == Some(Working) => {
+                self.prompt_said.entry(agent.to_string()).or_default().began = Some(ts);
+                ts
+            }
+            Some((Working | Blocked | Unknown, since)) => {
+                let began = self.prompt_said.get(agent).and_then(|s| s.began);
+                began.unwrap_or(since)
+            }
+            _ => ts,
+        }
     }
 
     /// Whether, for all the log knows, a person began the turn that ended at the first question

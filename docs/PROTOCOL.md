@@ -3915,10 +3915,13 @@ person, or none; a limit, an error or an account's stop is not one, and `unknown
 The time runs from the first question. It goes on over a gap to the next one, and over the rest
 after a denial, only while a message unread at the first question still is, and there was no new
 task, commit, tell or read of its own and no prompt a person typed, and each turn between met a
-prompt and took under 2 minutes (`PROMPT_GAP_WORK`). Else the next question starts it anew. The
+prompt and took under 2 minutes (`PROMPT_GAP_WORK`). Else the next question starts it anew.
 By itself the cleanup also leaves an agent whose turn that ended at the first question a person
 began (a prompt that is no doorbell and not the spawn's brief, or a key that is not the fleet's),
 or where that cannot be told, as after a host restart: a lead above who asks may still take it.
+A turn begins where work followed a rest, and a ring taken in during it takes nothing from the
+person's prompt. Not seen: a program with no prompt signal (`agy`) that took a ring after the
+person's key in one turn.
 The log holds no tool call: one approved prompt followed by under 2 minutes of work, with the message
 still unread, counts as nothing done. The host also reads the pane's terminal: a key of a person
 since the first question, or a time that cannot be read, starts the 10 minutes there (the fleet's

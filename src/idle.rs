@@ -5196,31 +5196,58 @@ mod prompt_tests {
     /// be talking with it, so only a lead above who asks takes it.
     #[test]
     fn the_cleanup_leaves_the_turn_a_person_began_to_its_lead() {
-        // The turn runs from second 30 to 60; its prompt signal lands at 35.
-        let begun_by = |doorbell: Option<&str>, brief: &str| {
+        // Its first turn runs from second 30 to its question at 60; the doorbell of a ring
+        // carries an id, a person's prompt none.
+        let talk = |brief: &str, events: &[(i64, Result<Option<&str>, AgentState>)]| {
             let mut s = blocked();
             s.spawns.get_mut("sp").unwrap().request.brief = brief.into();
             s.prompts.clear();
-            s.apply(&state(62, AgentState::Working));
-            s.agents.get_mut(A).unwrap().since = after(30);
-            let signal = serde_json::json!({ "agent": A, "program": "claude",
-                "signal": "prompt", "detail": doorbell });
-            let signal = serde_json::from_value(signal).unwrap();
-            let signal = crate::event::Known::AgentSignal(signal);
-            let mut signal = crate::state::prompts_tests::at(35, "host:h", signal);
-            // Within `BRIEF_WITHIN` of the life, whose id is of the moment the test runs.
-            let life = State::ulid_ts(&s.agents[A].life);
-            signal.ts = life;
-            s.apply(&signal);
-            s.prompt_said.get_mut(A).unwrap().at = after(35);
-            s.apply(&state(64, AgentState::Blocked));
+            s.apply(&state(61, AgentState::Done));
+            s.apply(&state(100, AgentState::Working));
+            for (secs, event) in events {
+                match event {
+                    Err(to) => s.apply(&state(*secs, *to)),
+                    Ok(doorbell) => {
+                        let signal = serde_json::json!({ "agent": A, "program": "claude",
+                            "signal": "prompt", "detail": doorbell });
+                        let signal = serde_json::from_value(signal).unwrap();
+                        let signal = crate::event::Known::AgentSignal(signal);
+                        s.apply(&crate::state::prompts_tests::at(*secs, "host:h", signal));
+                    }
+                }
+            }
             s
         };
-        let person = begun_by(None, "");
-        assert!(!taken(&person, 800), "a person's prompt");
-        assert_eq!(missing(&person, 800), "", "its lead's ask");
-        assert!(taken(&begun_by(Some("01X"), ""), 800), "a ring");
-        assert!(taken(&begun_by(None, "do the task"), 800), "the brief");
+        use AgentState::{Blocked, Done, Working};
+        let (person, ring): (Result<_, AgentState>, _) = (Ok(None), Ok(Some("01X")));
+        let asked = talk("", &[(105, person), (130, Err(Blocked))]);
+        assert!(!taken(&asked, 900), "a person's prompt");
+        assert_eq!(missing(&asked, 900), "", "its lead's ask");
+        let ring_in_it = [(105, person), (110, ring), (130, Err(Blocked))];
+        assert!(
+            !taken(&talk("", &ring_in_it), 900),
+            "a ring in the same turn"
+        );
+        let answered = [
+            (105, person),
+            (130, Err(Blocked)),
+            (140, Err(Working)),
+            (440, ring),
+            (450, Err(Blocked)),
+        ];
+        assert!(!taken(&talk("", &answered), 1200), "five minutes on");
+        let ended = [
+            (105, person),
+            (130, Err(Done)),
+            (300, Err(Working)),
+            (301, ring),
+            (330, Err(Blocked)),
+        ];
+        assert!(taken(&talk("", &ended), 1100), "that turn ended");
+        assert!(taken(
+            &talk("do the task", &[(105, person), (130, Err(Blocked))]),
+            900
+        ));
         let mut unknown = blocked();
         unknown.prompts.get_mut(A).unwrap().begun = None;
         assert!(!taken(&unknown, 800), "not known");

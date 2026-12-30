@@ -13366,20 +13366,30 @@
           "type": "object"
         },
         "PromptSaid": {
-          "description": "The last prompt a program said it was given, and whether a person gave it.",
+          "description": "What an up agent was given to do since it last rested, as far as the log says.",
           "properties": {
-            "at": {
+            "began": {
+              "description": "When its turn began: where work followed a rest, not where it followed a prompt.",
               "format": "date-time",
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "heard": {
+              "default": false,
+              "description": "It said it was given a prompt: the next one is not its spawn's brief.",
+              "type": "boolean"
             },
             "person": {
-              "type": "boolean"
+              "description": "The last prompt a person gave it. A doorbell takes it away never.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
-          "required": [
-            "at",
-            "person"
-          ],
           "type": "object"
         },
         "Prompted": {
