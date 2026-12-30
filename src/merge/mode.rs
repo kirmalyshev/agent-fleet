@@ -961,3 +961,174 @@ mod tests {
         assert_eq!(passes(&state).await, [false, false]);
     }
 }
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+
+    /// A server's merge reads the head's mode and its changed paths from the checkout: `gh`
+    /// fails here if it is called.
+    #[tokio::test]
+    async fn a_server_merge_reads_the_head_from_the_checkout_and_asks_no_gh() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = dir.path().to_path_buf();
+        let git = |args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+            let out = cmd.arg("-C").arg(&co).args(id).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let commit = |path: &str, text: &str| {
+            std::fs::create_dir_all(co.join(path).parent().unwrap()).unwrap();
+            std::fs::write(co.join(path), text).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", path]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let file = |mode: &str| {
+            format!(
+                "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[merge]\nmode = \"{mode}\"\n"
+            )
+        };
+        git(&["init", "-q"]);
+        let gh = co.join("../no-gh").display().to_string();
+        let tip = commit(".agent-fleet/fleet.toml", &file("visible"));
+        let other = commit("docs/a.md", "a");
+        let loosens = commit(".agent-fleet/fleet.toml", &file("leads"));
+
+        let machine = Config::default();
+        let checkout = || -> Result<std::path::PathBuf> { panic!("no carry is asked for") };
+        let ask = Ask {
+            gh: &gh,
+            repo: "o/r",
+            pr: 7,
+            sha: &other,
+            allow_pin_rewind: None,
+            skip_review: None,
+            caller: None,
+            hub: None,
+            hub_now: None,
+            machine: &machine,
+            checkout: &checkout,
+            tick: std::time::Duration::ZERO,
+            gh_limit: std::time::Duration::from_secs(5),
+        };
+        let held = async |mode: &str, head: &str, paths: &[&str]| {
+            let mut cfg = super::super::of_base(&file(mode), &machine).unwrap();
+            cfg.review.one_more_for = paths.iter().map(|p| p.to_string()).collect();
+            cfg.on_server = Some((co.clone(), tip.clone()));
+            let state = State::default();
+            let mut proven = HashSet::new();
+            hold(&ask, &cfg, Some(&state), "main", head, &mut proven, &|_| {})
+                .await
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(held("leads", &other, &[]).await, Ok(()));
+        // Nothing raised a card, so `visible` alone holds nothing and a loosening head asks.
+        assert_eq!(held("visible", &other, &[]).await, Ok(()));
+        let asks = held("visible", &loosens, &[]).await.unwrap_err();
+        assert!(asks.contains("needs the operator's yes"), "{asks}");
+        let read = held("leads", &other, &["docs/*"]).await.unwrap_err();
+        assert!(read.contains("no reader shows"), "{read}");
+        assert_eq!(held("leads", &other, &["src/*"]).await, Ok(()));
+    }
+
+    /// #2898: while the operator changes an answer, the card is no yes and hides every older
+    /// one; an Undo brings the answer back.
+    #[tokio::test]
+    async fn an_answer_being_changed_is_no_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = dir.path().to_path_buf();
+        let git = |args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+            let out = cmd.arg("-C").arg(&co).args(id).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "a"]);
+        let head = git(&["rev-parse", "HEAD"]);
+
+        let event = |id: &str, re: Option<&str>, minute: u32, kind: &str, data| {
+            let who = match kind {
+                "ask.raised" => serde_json::json!({"kind": "agent", "id": "agent:h/s/lead"}),
+                _ => serde_json::json!({"kind": "human", "id": "human:board"}),
+            };
+            serde_json::from_value::<crate::event::Event>(serde_json::json!({
+                "id": id, "re": re, "v": 1, "project": "p", "actor": who, "type": kind,
+                "ts": format!("2026-12-01T00:{minute:02}:00Z"), "data": data,
+            }))
+            .unwrap()
+        };
+        let question = format!("Merge o/r#7 at {head}?");
+        let raised = |id: &str, minute| {
+            let data =
+                serde_json::json!({"question": question, "reference": "o/r#7", "rule": RULE});
+            event(id, None, minute, "ask.raised", data)
+        };
+        let word = |yes: bool| if yes { "yes" } else { "no" };
+        let answered = |id: &str, card: &str, minute, yes: bool| {
+            let data = serde_json::json!({"answer": word(yes), "approve": yes, "msg": "m",
+                "approves": yes.then_some(&question)});
+            event(id, Some(card), minute, "ask.answered", data)
+        };
+        let machine = Config::default();
+        let checkout = || -> Result<std::path::PathBuf> { panic!("no carry is asked for") };
+        let ask = Ask {
+            gh: "/no-gh",
+            repo: "o/r",
+            pr: 7,
+            sha: &head,
+            allow_pin_rewind: None,
+            skip_review: None,
+            caller: None,
+            hub: None,
+            hub_now: None,
+            machine: &machine,
+            checkout: &checkout,
+            tick: std::time::Duration::ZERO,
+            gh_limit: std::time::Duration::from_secs(5),
+        };
+        let held = async |mode: &str, state: &State| {
+            let file = format!("[merge]\nmode = \"{mode}\"\n");
+            let mut cfg = super::super::of_base(&file, &machine).unwrap();
+            cfg.on_server = Some((co.clone(), head.clone()));
+            let mut proven = HashSet::new();
+            hold(&ask, &cfg, Some(state), "main", &head, &mut proven, &|_| {})
+                .await
+                .map_err(|e| e.to_string())
+        };
+        for mode in ["visible", "ask"] {
+            for older_yes in [false, true] {
+                for (before, after) in [(false, false), (false, true), (true, false)] {
+                    let at = format!("{mode} {older_yes} {before}->{after}");
+                    let mut events = vec![raised("a1", 1), answered("b1", "a1", 2, before)];
+                    if older_yes {
+                        events.insert(0, answered("b0", "a0", 0, true));
+                        events.insert(0, raised("a0", 0));
+                    }
+                    let mut state = State::fold(&events);
+                    assert_eq!(held(mode, &state).await.is_ok(), before, "{at}");
+                    let data = serde_json::json!({"answer": word(after), "approve": after,
+                        "replaces": word(before), "press": "p1", "until": "2026-12-01T00:04:00Z"});
+                    state.apply(&event("c1", Some("a1"), 3, "answer.held", data));
+                    assert!(state.asks["a1"].pending().is_some(), "{at}");
+                    let said = held(mode, &state).await.unwrap_err();
+                    assert!(
+                        said.contains("is changing the answer: retry"),
+                        "{at}: {said}"
+                    );
+                    let mut sent = state.clone();
+                    let undo = serde_json::json!({"held": "c1"});
+                    state.apply(&event("d1", Some("a1"), 3, "answer.undone", undo));
+                    assert!(state.asks["a1"].pending().is_none(), "{at}: undone");
+                    assert_eq!(held(mode, &state).await.is_ok(), before, "{at}: undone");
+                    sent.apply(&answered("d2", "a1", 4, after));
+                    assert_eq!(held(mode, &sent).await.is_ok(), after, "{at}: sent");
+                }
+            }
+        }
+    }
+}
