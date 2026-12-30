@@ -28,7 +28,8 @@ export function TipBox({tip}: {tip: Tip}) {
         {tip.facts.map(([label, value]) => (
           <HStack key={label} gap={4} hAlign="between">
             <Text type="supporting" color="secondary">{label}</Text>
-            <Text type="supporting" hasTabularNumbers>{value}</Text>
+            {/* The words wrap, not the value, unless it is a long name itself. */}
+            <div style={{display: 'flex', flexShrink: 0, maxWidth: '60%'}}><Text type="supporting" hasTabularNumbers>{value}</Text></div>
           </HStack>
         ))}
       </VStack>

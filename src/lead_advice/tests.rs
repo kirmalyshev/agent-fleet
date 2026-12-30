@@ -621,3 +621,55 @@ fn a_lead_something_waits_on_is_offered_nothing() {
     tell(&mut s, 20, DV, LEAD, "READY");
     assert!(offered(&s, 31).offers.is_empty());
 }
+
+#[test]
+fn a_gone_lead_is_named_with_what_it_leaves_unless_the_fleet_brings_it_back() {
+    const ROOT: &str = "agent:h/s/root";
+    const OTHER: &str = "agent:h/s/other";
+    const GHOST: &str = "agent:h/s/ghost";
+    let mut s = team();
+    up(&mut s, 0, ROOT, "root-coordinator", None);
+    up(&mut s, 0, OTHER, "domain-lead", None);
+    for (goal, lead) in [("goal:a", LEAD), ("goal:b", OTHER)] {
+        let data = json!({"goal": goal, "project": "p", "text": "Faster"});
+        put(&mut s, 1, crate::event::BOARD_ACTOR, "goal.created", data);
+        let data = json!({"goal": goal, "lead": lead});
+        put(&mut s, 1, ROOT, "goal.given", data);
+    }
+    let data = json!({"project": "p", "lead": LEAD});
+    put(&mut s, 1, ROOT, "lead.project", data);
+    assert!(gone_leads(&s, at(2)).is_empty(), "up");
+
+    put(&mut s, 3, "host:h", "agent.down", json!({"agent": LEAD}));
+    assert!(gone_leads(&s, at(4)).is_empty(), "down for a moment");
+    let both = vec![Lost::Project("p".into()), Lost::Goal("goal:a".into())];
+    assert_eq!(
+        gone_leads(&s, at(120)),
+        BTreeMap::from([(LEAD.into(), both)])
+    );
+    // Back: nothing. Replaced: nothing.
+    let mut back = s.clone();
+    up(&mut back, 130, LEAD, "domain-lead", None);
+    assert!(gone_leads(&back, at(131)).is_empty());
+    let mut replaced = s.clone();
+    let data = json!({"goal": "goal:a", "lead": OTHER});
+    put(&mut replaced, 130, ROOT, "goal.given", data);
+    let data = json!({"project": "p", "lead": OTHER});
+    put(&mut replaced, 130, ROOT, "lead.project", data);
+    assert!(gone_leads(&replaced, at(131)).is_empty());
+
+    // The holder of a [leads] slot is its host's to start again, until that slot is stopped.
+    let mut slot = s.clone();
+    let declared = json!({"host": "h", "leads": [
+        {"repo": "o/r", "agent": LEAD, "profile": "claude", "brief": "b"}]});
+    put(&mut slot, 4, "host:h", "lead.declared", declared);
+    assert!(gone_leads(&slot, at(120)).is_empty());
+    let stopped = json!({"host": "h", "repo": "o/r", "why": "w"});
+    put(&mut slot, 121, "host:h", "lead.stopped", stopped);
+    assert_eq!(gone_leads(&slot, at(122)).len(), 1);
+
+    // Never here at all is gone too.
+    let data = json!({"project": "q", "lead": GHOST});
+    put(&mut s, 121, ROOT, "lead.project", data);
+    assert_eq!(gone_leads(&s, at(122))[GHOST], [Lost::Project("q".into())]);
+}

@@ -161,12 +161,17 @@ impl State {
             .collect()
     }
 
-    /// Whether `agent` is gone: retired, or down `GONE_AFTER` with nobody in its place. The one
-    /// meaning for a lead and for who else had work on a goal. `None`: it is not. Gone holds
+    /// Whether `agent` is gone: retired, or down `GONE_AFTER` with nobody in its place. Judged
+    /// on who runs its work now, so one handed over is not gone, nor one whose replacement is
+    /// still to come up. The one meaning for a lead and for who else had work on a goal.
+    /// `None`: it is not. Gone holds
     /// the time it went, or nothing where the log has none.
     pub fn agent_gone(&self, agent: &str, now: DateTime<Utc>) -> Option<Option<DateTime<Utc>>> {
         use crate::presence::Life;
-        let agent = self.current(agent);
+        let agent = &*self.running_now(agent);
+        if self.handoff_under_way(agent, now) {
+            return None;
+        }
         match self.life(agent, now) {
             Life::Up | Life::Retiring | Life::Requested { .. } => None,
             Life::Retired => {
@@ -201,10 +206,36 @@ impl State {
         }
     }
 
+    /// Where an open goal stands in a list: what waits for the person first, then a new goal, then
+    /// one that needs a look. `waits` is its `goal_waits_for_operator`.
+    pub fn goal_rank(waits: usize, g: &Goal, marks: Marks) -> u8 {
+        if waits > 0 {
+            0
+        } else if g.phase == GoalPhase::Proposed {
+            1
+        } else if marks.does_not_move || marks.no_lead.is_some() {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// Who a goal can be given to: the leads that are up.
+    pub fn leads_up(&self, now: DateTime<Utc>) -> Vec<String> {
+        let up = |agent: &str| self.life(agent, now) == crate::presence::Life::Up;
+        let leads = self.roles.iter().filter(|(_, r)| is_lead_level(r.level));
+        leads
+            .filter(|(agent, _)| up(agent))
+            .map(|(agent, _)| agent.clone())
+            .collect()
+    }
+
     /// Whether `agent` is a lead that started `GONE_AFTER` ago or more and answers for no goal.
     pub fn lead_without_goal(&self, agent: &str, now: DateTime<Utc>) -> bool {
         let lead = (self.roles.get(agent)).is_some_and(|r| is_lead_level(r.level));
         lead && (self.agents.get(agent)).is_some_and(|a| now - Self::ulid_ts(&a.life) >= GONE_AFTER)
-            && !(self.goals.values()).any(|g| !g.phase.ended() && g.answers.lead() == Some(agent))
+            && !(self.goals.values()).any(|g| {
+                !g.phase.ended() && (g.answers.lead()).is_some_and(|l| self.running_now(l) == agent)
+            })
     }
 }

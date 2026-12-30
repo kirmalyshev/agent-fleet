@@ -140,7 +140,11 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
             None => (false, format!("no clone of {} on this host", req.repo)),
             Some(c) => {
                 let clones = clones(state, &host.cfg.host, &c);
-                let merged = |t: &std::path::Path, sha: &str| merged_head(t, &req.repo, sha);
+                let merged = |t: &std::path::Path, sha: &str| {
+                    merged_head(t, &req.repo, sha)
+                        || super::reviewed::saved(state, Some(&req.agent), &req.repo, t, sha)
+                            == Some(true)
+                };
                 sweep(state, &clones, &req.agent, &merged).await
             }
         };
@@ -719,6 +723,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                             data_dir: &host.cfg.data_dir,
                             rule: req.request.rule.is_some(),
                             given_up: None,
+                            persons_yes: false,
                             prs: &crate::retire::gh_prs,
                         };
                         (
@@ -829,6 +834,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     text: done.text.clone(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ));
         }
@@ -873,6 +879,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     text: done.text.clone(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ));
         }
@@ -923,6 +930,7 @@ pub(crate) async fn run_retire<'a>(
     let plan = super::Plan {
         checkout,
         script: Some(retire),
+        unhooked: None,
         base,
         patches: &patches,
         decide_cmd: &cmd,
@@ -961,6 +969,16 @@ pub(crate) async fn retire_in(
         return Err(crate::fleet_config::no_checkout(repo));
     };
     let (cfg, _) = crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    // #2882: this repository's hook has no say over another's tree. A closed pane asked for no
+    // retire: the sweep of dead trees takes it.
+    if !by_place
+        && cfg.retire_script().is_some()
+        && let Ok(view) = host.view()
+        && super::reviewed::foreign(&view.state, Some(agent), repo, Path::new(worktree)).await
+    {
+        eprintln!("agent-fleet host: {worktree} is of a repository it reviewed: left to the sweep");
+        return Ok(());
+    }
     // `by_place`: whether a script found by its place (#1897) runs too. It does where the fleet
     // removes the tree anyway (a failed spawn), and not on a closed pane, which asked for no
     // retire.

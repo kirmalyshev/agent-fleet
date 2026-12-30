@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
-import {diskOf, fieldOf} from './fieldFixture.ts';
+import {didOf, diskOf, fieldOf, namesOf} from './fieldFixture.ts';
 import {ACROSS, acrossAt} from './acrossFixture.ts';
 import {FLOW, NOW, rest, STATS} from './fleetFixture.ts';
-import {cutTables, fakeHub, overflow, shortened, widen} from './harness.ts';
+import {cutTables, fakeHub, overflow, shortened, widen, unfold} from './harness.ts';
 import type {Page} from 'playwright';
 
 let data = rest();
-const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW, '/disk': diskOf(), '/did/field': fieldOf()})[path], {now: NOW});
+const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW, '/disk': diskOf(), '/did': didOf(), '/did/names': namesOf(), '/did/field': fieldOf()})[path], {now: NOW});
 beforeEach(() => {
   data = rest();
   asked.length = 0;
@@ -23,10 +23,12 @@ test('/stats and /flow are asked only by the tabs that show them, and once', () 
   open('#token=good', {}, async tab => {
     await tab.getByRole('heading', {level: 1}).waitFor();
     assert.deepEqual(asked.filter(path => path !== '/board' && !path.startsWith('/board/app/')), []);
+    await unfold(tab);
     for (const name of [/^Doorbells\b/, /^Hosts\b/, /^Doorbells\b/]) await tab.getByRole('link', {name}).click();
     await tab.getByText('send → working, median').waitFor();
     assert.equal(asked.filter(path => path === '/stats').length, 1);
     assert.equal(asked.includes('/flow'), false);
+    await unfold(tab);
     await tab.getByRole('link', {name: /^Flow\b/}).click();
     await tab.getByText('#13867').waitFor();
     assert.equal(asked.filter(path => path === '/flow').length, 1);
@@ -180,9 +182,11 @@ test('the heavy queue names each job, and a waiting agent shows its place (#2598
     await filter.fill('');
     await tab.getByRole('link', {name: /^Agents\b/}).click();
     await tab.getByText('waits for the machine, place 3 of 12').waitFor();
+    await unfold(tab);
     await tab.getByRole('link', {name: /^Tree\b/}).click();
     await tab.getByRole('heading', {level: 1}).waitFor();
     data.heavy = [];
+    await unfold(tab);
     await tab.getByRole('link', {name: /^Resources\b/}).click();
     await tab.reload();
     await tab.getByRole('heading', {name: 'Capacity rules'}).waitFor();

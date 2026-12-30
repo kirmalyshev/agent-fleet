@@ -280,6 +280,10 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State, own:
         eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
         return false;
     }
+    if let Some(why) = stale.as_deref().and_then(crate::sweep::before_fleet) {
+        eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
+        return false;
+    }
     eprintln!("agent-fleet host: spawn: clearing stale leftovers of {branch}");
     let _lock = stale.as_deref().map(|p| {
         crate::treelock::release_gone(checkout, p);
@@ -307,7 +311,7 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State, own:
     {
         let _ = git(checkout, &["worktree", "remove", "--force", p]).await;
     }
-    let _ = git(checkout, &["worktree", "prune"]).await;
+    crate::treelock::forget_gone(checkout, stale.as_deref(), branch);
     let _ = git(checkout, &["branch", "-D", branch]).await;
     true
 }
@@ -346,7 +350,7 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
     let mut cmd =
         tokio::process::Command::from(crate::platform::class_command(script.as_os_str(), lower));
     cmd.args(args).arg(worktree).current_dir(worktree);
-    let out = crate::kill::limited(cmd, Duration::from_secs(15 * 60))
+    let out = crate::kill::limited(cmd, crate::state::START_READY)
         .await
         .with_context(|| "ready script did not finish".to_string())?;
     if !out.status.success() {
@@ -480,6 +484,35 @@ async fn check_handed_tree(state: &State, checkout: &Path, r: &SpawnRequested) -
     Ok(())
 }
 
+// A test whose fetch hangs shortens the wait.
+#[cfg(test)]
+thread_local!(static SHORT_FETCH: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn fetch_time() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_FETCH.get() {
+        return short;
+    }
+    crate::state::START_FETCH
+}
+
+/// One git fetch of a start, within what is `left` for all of its fetches. One cut off there is a
+/// `TimedOut` (#3033): without a limit it held up every other spawn of the host.
+async fn fetch(checkout: &Path, args: &[&str], left: &mut Duration) -> Result<()> {
+    let began = Instant::now();
+    let args = [&["fetch"], args].concat();
+    let out = crate::kill::limited(crate::git::command_async(checkout, &args), *left).await;
+    *left = left.saturating_sub(began.elapsed());
+    let out = out.with_context(|| format!("git {}", args.join(" ")))?;
+    if !out.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// The whole request: worktree or workspace, ready, env scrub, agent start, brief. `made`
 /// accumulates what was created so the caller can hand it back on failure.
 async fn run_spawn(
@@ -609,6 +642,7 @@ async fn run_spawn(
         );
     }
     let mut other_branch = None;
+    let mut fetching = fetch_time();
     let res = match &existing {
         Some(wt) => {
             if !Path::new(wt).is_dir() {
@@ -625,7 +659,7 @@ async fn run_spawn(
         }
         None => {
             // A handoff `--fresh` (#779): git still holds the branch for a gone tree until
-            // its admin entry is pruned.
+            // its record is taken away.
             let handoff = r.replaces.is_some();
             let target = r
                 .replaces
@@ -642,13 +676,18 @@ async fn run_spawn(
                 bail!("{p}, where a fresh handoff makes its tree, is taken");
             }
             if handoff {
-                if let Some(p) = target.and_then(|t| t.result()?.worktree.as_deref()) {
+                let gone = target.and_then(|t| t.result()?.worktree.as_deref());
+                if let Some(p) = gone {
                     crate::treelock::release_gone(&checkout, p);
                 }
-                let _ = git(&checkout, &["worktree", "prune"]).await;
+                crate::treelock::forget_gone(&checkout, gone, &r.branch);
             }
             // A stale base still exists when fetch has no network; create fails clearly without it.
-            if let Err(e) = git(&checkout, &["fetch", "origin"]).await {
+            // One that hangs ends the start instead.
+            if let Err(e) = fetch(&checkout, &["origin"], &mut fetching).await {
+                if e.is::<crate::kill::TimedOut>() {
+                    return Err(e);
+                }
                 eprintln!(
                     "agent-fleet host: spawn {}: git fetch origin: {}",
                     r.name,
@@ -837,7 +876,7 @@ async fn run_spawn(
                 .unwrap_or_default();
             let remote = crate::forge::pr_remote(&origin, &r.repo, slug);
             let head = crate::forge::pr_ref(slug, *pr);
-            git(&checkout, &["fetch", "-q", &remote, &head])
+            fetch(&checkout, &["-q", &remote, &head], &mut fetching)
                 .await
                 .with_context(|| format!("fetching {head} of {slug}"))?;
         }
@@ -1015,6 +1054,7 @@ async fn run_spawn(
             real: crate::scan::real(&wt),
             home: home.as_deref(),
             level: r.level,
+            scratch: scratch.as_deref(),
             args: &prof.args,
         })?;
         prof.args.extend(more);
@@ -1093,6 +1133,7 @@ async fn run_spawn(
             },
             env: fleet_env,
             origin: crate::starts::Origin::Fleet,
+            asks_nothing: Program::of(&prof.kind).is_some_and(|p| p.asking.widest(&prof.args)),
             fleet_session: None,
             at: Some(Utc::now()),
         },
@@ -1349,7 +1390,7 @@ async fn undo_cutoff(
                 let _lock = crate::treelock::lift(Path::new(t));
                 let _ = git(co, &["worktree", "remove", "--force", t]).await;
             }
-            let _ = git(co, &["worktree", "prune"]).await;
+            crate::treelock::forget_gone(co, Some(t), branch.as_deref().unwrap_or_default());
         } else if let Some(b) = branch {
             if !reclaim(host, co, b, state, id).await {
                 left.push(format!(
@@ -1516,7 +1557,7 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
                 .await;
             return;
         }
-        let _ = git(&checkout, &["worktree", "prune"]).await;
+        crate::treelock::forget_gone(&checkout, made.worktree.as_deref(), &made.branch);
         if !made.branch.is_empty() {
             let name = format!("refs/heads/{}", made.branch);
             let at = git(&checkout, &["rev-parse", "--verify", "-q", &name]).await;
@@ -1843,6 +1884,7 @@ async fn write_reject(
                 },
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })))
             .await;
         }
@@ -3897,6 +3939,7 @@ profile = "devin"
         std::fs::create_dir_all(&co).unwrap();
         for args in [
             vec!["init", "-b", "main"],
+            vec!["config", "maintenance.auto", "false"],
             vec![
                 "-c",
                 "user.email=t@t",
@@ -4797,7 +4840,9 @@ profile = "devin"
             &[("worktree.create", vec![created(wt.to_str().unwrap())])],
         )
         .await;
+        let begun = crate::treelock::unfinished_add(&co);
         execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+        assert!(begun.exists(), "another add under way");
 
         let res = result(&host).unwrap();
         assert!(res.ok, "{res:?}");
@@ -4827,7 +4872,7 @@ profile = "devin"
             .output()
             .unwrap();
         let list = String::from_utf8_lossy(&list.stdout);
-        assert!(!list.contains(gone.to_str().unwrap()), "pruned: {list}");
+        assert!(!list.contains(gone.to_str().unwrap()), "its record: {list}");
     }
 
     /// #779 I4 and minor: on the host a fresh handoff never reaches `reclaim`, refuses a branch
@@ -7549,6 +7594,7 @@ profile = "devin"
             ],
         )
         .await;
+        let begun = crate::treelock::unfinished_add(&co);
         execute(
             &host,
             "req1",
@@ -7557,6 +7603,7 @@ profile = "devin"
             busy(&host),
         )
         .await;
+        assert!(begun.exists(), "another add under way");
         let calls = stub.calls();
         assert!(calls.contains(&"pane.close".into()), "{calls:?}");
         assert!(calls.contains(&"worktree.remove".into()), "{calls:?}");
@@ -9658,6 +9705,12 @@ profile = "devin"
             .status()
             .unwrap();
         assert!(st.success());
+        // A tree somebody deleted still holds the branch: only its record goes.
+        let gone = dir.path().join("gone");
+        let add = ["worktree", "add", "-q", gone.to_str().unwrap(), "dv-7"];
+        git(&co, &add).await.unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+        let begun = crate::treelock::unfinished_add(&co);
         let wt = co.join("wt");
         std::fs::create_dir(&wt).unwrap();
         let (host, stub) = run(
@@ -9694,7 +9747,8 @@ profile = "devin"
             .unwrap();
         // Reclaim deleted the stale branch; create's retry succeeded.
         assert!(result(&host).unwrap().ok);
-        let _ = branches;
+        assert!(branches.stdout.is_empty(), "{branches:?}");
+        assert!(begun.exists(), "another add under way");
     }
 
     // ---------- review regressions ----------
@@ -10594,7 +10648,9 @@ profile = "devin"
         let mut r = req(None);
         r.replaces = Some("agent:h/s/dv-6".into());
         let (host, _stub) = run(dir.path(), &[]).await;
+        let begun = crate::treelock::unfinished_add(&co);
         undo_cutoff(&host, "req1", &r, started(), &State::default()).await;
+        assert!(begun.exists(), "another add under way");
         assert!(!wt.exists(), "the attempt's own tree goes");
         assert!(
             !branch_gone(&co, "dv-7"),
@@ -11706,6 +11762,7 @@ profile = "devin"
                     text: "t".into(),
                     closes: vec![],
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event();
@@ -12565,6 +12622,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
                 real: "/w/a".into(),
                 home: None,
                 level,
+                scratch: None,
                 args,
             };
             Program::of(kind).unwrap().start.args.unwrap()(&at).unwrap()
@@ -12596,6 +12654,96 @@ env = { API_KEY = "sk-made-up-env" }"#,
                 _ => None,
             })
             .collect()
+    }
+
+    /// #2894: an agy in a person's own checkout has no guard hook; at the widest level it asks
+    /// nothing either.
+    #[tokio::test]
+    async fn an_agy_with_no_question_and_no_guard_is_said_once() {
+        for (own_checkout, asks_nothing, said) in [
+            (true, true, 1),
+            (true, false, 0),
+            (false, true, 0),
+            (false, false, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = run(dir.path(), &[]).await;
+            let mut s = stalled_state(None);
+            s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("agy".into());
+            let folder = dir.path().join("tree");
+            std::fs::create_dir(&folder).unwrap();
+            if own_checkout {
+                std::fs::create_dir(folder.join(".git")).unwrap();
+            } else {
+                std::fs::write(folder.join(".git"), "gitdir: /x\n").unwrap();
+            }
+            let record = crate::starts::Record {
+                agent: "agent:h/s/a".into(),
+                kind: "agy".into(),
+                folder: folder.to_string_lossy().into_owned(),
+                asks_nothing,
+                ..Default::default()
+            };
+            crate::starts::save(&host.cfg.data_dir, &record);
+            let signals = || {
+                let all = host.replica.lock().unwrap().all().unwrap();
+                all.iter()
+                    .filter(|e| matches!(&e.body, Body::Known(Known::AgentSignal(x)) if x.signal == "unguarded"))
+                    .count()
+            };
+            let tells = || {
+                let all = msgs(&host).into_iter();
+                all.filter(|m| m.text.contains("no guard"))
+                    .collect::<Vec<_>>()
+            };
+            let mut logs = crate::stuck::AgyLogs::default();
+            for _ in 0..2 {
+                crate::stuck::agy_logs(&host, &s, &mut logs).await;
+            }
+            let case = format!("own checkout {own_checkout}, asks nothing {asks_nothing}");
+            assert_eq!((signals(), tells().len()), (said, said), "{case}");
+            if let [m] = &tells()[..] {
+                assert_eq!(m.kind, "INFO");
+                assert!(m.text.contains("worktree") && m.text.contains("lower level"));
+            }
+            // A host that starts again finds it said in the log.
+            let life = s.agents["agent:h/s/a"].life.clone();
+            let asks = s.permission_asks.entry("agent:h/s/a".into()).or_default();
+            (asks.life, asks.unguarded) = (life, true);
+            let mut logs = crate::stuck::AgyLogs::default();
+            crate::stuck::agy_logs(&host, &s, &mut logs).await;
+            assert_eq!(tells().len(), said, "{case}");
+        }
+    }
+
+    /// #2985: a start's record may be written after the host first looks at the agent.
+    #[tokio::test]
+    async fn an_agy_whose_record_comes_later_is_said_once_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(None);
+        s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("agy".into());
+        let folder = dir.path().join("tree");
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        let tells = || {
+            let all = msgs(&host).into_iter();
+            all.filter(|m| m.text.contains("no guard")).count()
+        };
+        let mut logs = crate::stuck::AgyLogs::default();
+        crate::stuck::agy_logs(&host, &s, &mut logs).await;
+        assert_eq!(tells(), 0, "no record yet");
+        let record = crate::starts::Record {
+            agent: "agent:h/s/a".into(),
+            kind: "agy".into(),
+            folder: folder.to_string_lossy().into_owned(),
+            asks_nothing: true,
+            ..Default::default()
+        };
+        crate::starts::save(&host.cfg.data_dir, &record);
+        for pass in ["second", "third"] {
+            crate::stuck::agy_logs(&host, &s, &mut logs).await;
+            assert_eq!(tells(), 1, "{pass} pass");
+        }
     }
 
     #[tokio::test]
@@ -13210,6 +13358,26 @@ env = { API_KEY = "sk-made-up-env" }"#,
     }
 
     #[tokio::test]
+    async fn reclaim_leaves_a_worktree_from_before_the_fleet() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path()).canonicalize().unwrap();
+        for args in [
+            &["branch", "dv-7"][..],
+            &["worktree", "add", "-q", "old", "dv-7"],
+        ] {
+            git(&co, args).await.unwrap();
+        }
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let gone = async || reclaim(&host, &co, "dv-7", &State::default(), "req1").await;
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            assert!(!gone().await && co.join("old").exists());
+        }
+        let _line = crate::since::tests::fleet_was_first();
+        assert!(gone().await && !co.join("old").exists());
+    }
+
+    #[tokio::test]
     async fn reclaim_never_removes_a_worktree_an_agent_uses() {
         let dir = tempfile::tempdir().unwrap();
         // git worktree list resolves symlinks; on macOS the temp dir is reached through one.
@@ -13615,6 +13783,48 @@ env = { API_KEY = "sk-made-up-env" }"#,
             .unwrap_err()
             .to_string();
         assert!(e.contains("dirty"), "{e}");
+    }
+    /// A `retire` key of `co` whose script notes that it ran in `<root>/hook-ran`, and refuses.
+    pub(crate) fn refusing_hook(co: &Path, root: &Path) {
+        fleet_toml(co);
+        retire_cfg(
+            co,
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> '{}/hook-ran'\necho no merged PR names this HEAD >&2\nexit 1\n",
+                root.display()
+            ),
+        );
+    }
+    /// #2882: a closed pane's tree of another repository is left to the sweep: the clone's hook
+    /// is asked about the clone's own pull requests alone.
+    #[tokio::test]
+    async fn a_closed_pane_of_a_foreign_tree_runs_no_hook_of_its_clone() {
+        for (slug, asked) in [("other/lib", false), ("o/r", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let (host, _stub) = run(dir.path(), &[]).await;
+            refusing_hook(&co, dir.path());
+            let wt = dir.path().join("wt");
+            let wt = wt.to_str().unwrap();
+            crate::worktree::git(&co, &["worktree", "add", "-q", "--detach", wt]).unwrap();
+            let mut request = req(None);
+            request.why =
+                crate::retire::reviewed::tests::elsewhere(dir.path(), Path::new(wt), slug);
+            let a = request.agent.clone();
+            let by = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let request = Known::SpawnRequested(Box::new(request));
+            let request = crate::event::Envelope::new(by, "p", request);
+            (host.replica.lock().unwrap())
+                .append(&request.into_event())
+                .unwrap();
+            let got = retire_in(&host, "o/r", wt, &a, false).await;
+            assert_eq!(got.is_err(), asked, "{slug}: {got:?}");
+            assert_eq!(dir.path().join("hook-ran").exists(), asked, "{slug}");
+            assert!(Path::new(wt).exists());
+        }
     }
     /// #1897: nobody asked for a retire, so a `retire.sh` found by its place starts none.
     #[tokio::test]
@@ -14038,6 +14248,39 @@ env = { API_KEY = "sk-made-up-env" }"#,
             .1
             .clone();
         assert_eq!(create["base"], "origin/main", "{create}");
+    }
+
+    /// #3033: a fetch that hangs ends the start with an answer, before any tree is made.
+    #[tokio::test]
+    async fn a_fetch_past_its_limit_answers_the_spawn_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let hang = dir.path().join("hang");
+        crate::write_script(&hang, "#!/bin/sh\nexec sleep 60\n");
+        for (k, v) in [
+            ("remote.origin.url", "ssh://nowhere.invalid/o/r"),
+            ("core.sshCommand", hang.to_str().unwrap()),
+        ] {
+            git(&co, &["config", k, v]).await.unwrap();
+        }
+        let (host, stub) = run(dir.path(), &[]).await;
+        SHORT_FETCH.set(Some(Duration::from_millis(300)));
+        let sp = spawn_of(req(None));
+        execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
+        SHORT_FETCH.set(None);
+        let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
+        let got = evs.iter().find_map(|e| match &e.body {
+            Body::Known(Known::SpawnResult(r)) => Some(r.clone()),
+            _ => None,
+        });
+        let got = got.expect("an answer");
+        assert!(!got.ok);
+        let why = got.error.unwrap();
+        assert!(
+            why.contains("git fetch origin") && why.contains("timed out"),
+            "{why}"
+        );
+        assert!(!stub.calls().contains(&"worktree.create".to_string()));
     }
 
     #[tokio::test]

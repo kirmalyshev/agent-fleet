@@ -2433,6 +2433,7 @@ pub fn nudge_tell(due: &Due) -> MsgSent {
         ),
         closes: vec![],
         group: None,
+        answer_by: None,
     }
 }
 
@@ -4992,6 +4993,7 @@ mod tests {
                 text: "x".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();

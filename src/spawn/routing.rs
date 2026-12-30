@@ -65,8 +65,25 @@ pub struct Decision {
     pub profile: String,
     pub host: String,
     pub level: Level,
+    /// The class the profile was chosen by, where `[classes]` chose.
+    pub class: Option<Class>,
     /// Every step of the decision.
     pub why: String,
+}
+
+/// What `spawn.requested` records of a choice by role: nothing until `on`, as an older hub or
+/// host reads neither (`writers::WRITERS_ON`).
+pub fn recorded(
+    class: Option<Class>,
+    estimate: Option<Estimate>,
+    role: Option<Role>,
+    on: bool,
+) -> (Option<String>, Option<String>, Option<String>) {
+    (
+        class.filter(|_| on).map(word),
+        estimate.filter(|_| on).map(word),
+        role.filter(|_| on).map(word),
+    )
 }
 
 /// `--profile`/`--host`/`--level` overrides from the CLI.
@@ -93,6 +110,9 @@ enum HostRule {
         preferred: String,
         allowed: Vec<String>,
     },
+    /// Neither the command nor a rule names a host: the one it runs on, and no other. `by_rule`:
+    /// a rule chose, so its `host` list could name more.
+    Unnamed { here: String, by_rule: bool },
 }
 
 impl HostRule {
@@ -100,6 +120,7 @@ impl HostRule {
         match self {
             Self::Strict(h) => h,
             Self::Open { preferred, .. } => preferred,
+            Self::Unnamed { here, .. } => here,
         }
     }
 }
@@ -151,13 +172,18 @@ fn spawn_disk_needed(floor: u64) -> u64 {
 }
 
 /// The free disk of `host` less the room kept for the trees its last report may not show yet,
-/// and how many those are (#2830). A spawn into a given tree or the checkout makes none.
-fn disk_left(state: &State, host: &str, h: &crate::state::Host) -> (u64, u64) {
-    let trees = state
+/// and the spawns those are of (#2830). A spawn into a given tree or the checkout makes none.
+fn disk_left<'a>(
+    state: &'a State,
+    host: &'a str,
+    h: &crate::state::Host,
+) -> (u64, Vec<&'a crate::state::Spawn>) {
+    let trees: Vec<_> = state
         .unseen_spawns(host, h.ts, Utc::now())
         .filter(|sp| sp.request.worktree.is_none() && !sp.request.in_place)
-        .count() as u64;
-    let left = h.disk_free.saturating_sub(trees.saturating_mul(SPAWN_DISK));
+        .collect();
+    let kept = (trees.len() as u64).saturating_mul(SPAWN_DISK);
+    let left = h.disk_free.saturating_sub(kept);
     (left, trees)
 }
 
@@ -182,11 +208,20 @@ pub(crate) fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec
         && h.disk_free >= limits.min_disk_free
         && left < spawn_disk_needed(limits.min_disk_free)
     {
-        let kept = match trees {
+        // Each by name and since when, so that one which is stuck shows (#3033).
+        let named: Vec<String> = trees
+            .iter()
+            .map(|sp| {
+                let since = sp.start().map_or(sp.since, |s| s.at);
+                format!("{} since {} UTC", sp.request.name, since.format("%H:%M"))
+            })
+            .collect();
+        let kept = match named.len() {
             0 => String::new(),
             n => format!(
-                ", {:.1} GB of it kept for {n} just started",
-                (h.disk_free - left) as f64 / 1e9
+                ", {:.1} GB of it kept for {n} just started ({})",
+                (h.disk_free - left) as f64 / 1e9,
+                named.join(", ")
             ),
         };
         out.push(format!(
@@ -302,8 +337,9 @@ fn choose_host(
     if matches!(rule, HostRule::Strict(_)) {
         return Err(OverLimits(detail).into());
     }
-    let HostRule::Open { allowed, .. } = rule else {
-        unreachable!()
+    let allowed: &[String] = match rule {
+        HostRule::Open { allowed, .. } => allowed,
+        HostRule::Strict(_) | HostRule::Unnamed { .. } => &[],
     };
     // Every host the rule allows that is under its limits competes on 5-minute load per core
     // (#738); list order breaks ties within `LOAD_MARGIN`. Missing measurements never condemn
@@ -313,34 +349,12 @@ fn choose_host(
     if preferred_pressure.is_empty() {
         eligible.push((preferred.clone(), load_of(&preferred).unwrap_or(0.0)));
     }
-    let fresh = chrono::Duration::minutes(3);
     for host in allowed {
-        let Some(h) = state.hosts.get(host) else {
-            continue;
-        };
-        if Utc::now() - h.ts > fresh || h.machine.is_none() {
-            continue;
+        match alternate(cfg, state, repo, profile, host) {
+            Ok(()) => eligible.push((host.clone(), load_of(host).unwrap_or(f64::MAX))),
+            Err(Some(reason)) => why.push(format!("{host} skipped: {reason}")),
+            Err(None) => {}
         }
-        // A new-format host reports the repositories it serves; an empty list means none. A
-        // pre-upgrade report has no machine stats and proves nothing either way.
-        if h.machine.is_some() && !h.repos.iter().any(|r| r == repo) {
-            continue;
-        }
-        if let Some(reason) = no_start(state, host) {
-            why.push(format!("{host} skipped: {reason}"));
-            continue;
-        }
-        let pressure = host_pressure(cfg, state, host);
-        if !pressure.is_empty() {
-            why.push(format!("{host} skipped: {}", pressure.join("; ")));
-            continue;
-        }
-        let now = Utc::now();
-        if let Some(reason) = profile_refused(cfg, state, host, profile, now) {
-            why.push(format!("{host} skipped: {reason}"));
-            continue;
-        }
-        eligible.push((host.clone(), load_of(host).unwrap_or(f64::MAX)));
     }
     let lightest = eligible.iter().map(|(_, l)| *l).fold(f64::MAX, f64::min);
     if let Some((host, load)) = eligible.iter().find(|(_, l)| *l <= lightest + LOAD_MARGIN) {
@@ -376,7 +390,63 @@ fn choose_host(
         };
         return Err(CannotStart(format!("{d}{none}")).into());
     }
-    Err(OverLimits(format!("{detail}; no allowed host can take it")).into())
+    let hint = match rule {
+        HostRule::Unnamed { by_rule, .. } => state
+            .hosts
+            .keys()
+            .filter(|h| **h != preferred && alternate(cfg, state, repo, profile, h).is_ok())
+            .min_by(|a, b| {
+                let load = |h: &str| load_of(h).unwrap_or(f64::MAX);
+                load(a).total_cmp(&load(b))
+            })
+            .map(|h| elsewhere(&preferred, h, repo, *by_rule)),
+        _ => None,
+    };
+    let hint = hint.unwrap_or_default();
+    Err(OverLimits(format!("{detail}; no allowed host can take it{hint}")).into())
+}
+
+/// What a refusal says when nobody named a host and `other` has room (#3033): the fleet moves no
+/// spawn to a machine nobody chose.
+fn elsewhere(here: &str, other: &str, repo: &str, by_rule: bool) -> String {
+    let list = match by_rule {
+        true => format!(", or list both in the rule: host = [{here:?}, {other:?}]"),
+        false => String::new(),
+    };
+    format!(
+        ". Host {other} serves {repo} and has room, and nothing named it: spawn with --host \
+         {other} (`agent-fleet unqueue` a queued one first){list}"
+    )
+}
+
+/// Whether `host`, not the preferred one, can take a spawn of `profile` in `repo` now: it reports,
+/// serves the repository and is under its limits. `Err` says why not, where there is more to say
+/// than that it is no candidate.
+fn alternate(
+    cfg: &FleetConfig,
+    state: &State,
+    repo: &str,
+    profile: &str,
+    host: &str,
+) -> Result<(), Option<String>> {
+    let now = Utc::now();
+    let h = state.hosts.get(host).ok_or(None)?;
+    // A new-format host reports the repositories it serves; an empty list means none. A
+    // pre-upgrade report has no machine stats and proves nothing either way.
+    if now - h.ts > HOST_DOWN_AFTER || h.machine.is_none() || !h.repos.iter().any(|r| r == repo) {
+        return Err(None);
+    }
+    if let Some(reason) = no_start(state, host) {
+        return Err(Some(reason));
+    }
+    let pressure = host_pressure(cfg, state, host);
+    if !pressure.is_empty() {
+        return Err(Some(pressure.join("; ")));
+    }
+    match profile_refused(cfg, state, host, profile, now) {
+        Some(reason) => Err(Some(reason)),
+        None => Ok(()),
+    }
 }
 
 /// Why no agent can start on `host`, if its report says so.
@@ -486,9 +556,9 @@ pub fn decide(
             allowed: rule_host[1..].to_vec(),
         }
     } else {
-        HostRule::Open {
-            preferred: local_host.to_string(),
-            allowed: Vec::new(),
+        HostRule::Unnamed {
+            here: local_host.to_string(),
+            by_rule: o.profile.is_none(),
         }
     };
     // A profile may pin its host. An explicit `--host` wins; otherwise the pin replaces the
@@ -625,6 +695,7 @@ pub fn decide(
                 profile,
                 host,
                 level,
+                class: classed,
                 why: why.join("; "),
             });
         }
@@ -692,6 +763,7 @@ pub fn decide(
         profile,
         host,
         level,
+        class: classed,
         why: why.join("; "),
     })
 }
@@ -717,6 +789,19 @@ mod tests {
     #[test]
     fn the_pr_form_of_a_forge_that_numbers_apart_is_no_spawn_target() {
         assert!(parse_target("team/app#pr2").is_err());
+    }
+
+    #[test]
+    fn nothing_of_a_role_is_recorded_until_the_writers_are_on() {
+        let (c, e) = (Some(Class::Strong), Some(Estimate::Hard));
+        let r = Some(Role::Reader);
+        assert_eq!(recorded(c, e, r, false), (None, None, None));
+        let all = (
+            Some("strong".into()),
+            Some("hard".into()),
+            Some("reader".into()),
+        );
+        assert_eq!(recorded(c, e, r, true), all);
     }
 
     /// A rule listing two classes, a single account's rule, and no `[classes]` at all.
@@ -911,6 +996,144 @@ mod tests {
             serde_json::json!({ "in_place": true }),
         ] {
             assert!(!full(given.clone(), 0, None).0, "{given} makes no tree");
+        }
+    }
+
+    /// #3033: what keeps the room of two spawns asked 56 minutes ago, each case folded.
+    /// `started`, `answered` and `report` are minutes ago.
+    fn decide_3033(started: Option<i64>, answered: Option<i64>, report: i64) -> Result<Decision> {
+        use crate::event::{Actor, ActorKind, Envelope, Known, SpawnResult, SpawnStarted};
+        let now = Utc::now();
+        let ago = |m| now - chrono::Duration::minutes(m);
+        let mut s = State::default();
+        let mut h = machine_host(0.1);
+        h.disk_free = 10_700_000_000;
+        h.ts = ago(report);
+        s.hosts.insert("h".into(), h);
+        let by_host = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        for n in ["a", "b"] {
+            let agent = format!("agent:h/s/{n}");
+            let req = serde_json::from_value(serde_json::json!({
+                "name": n, "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+                "branch": n, "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            let lead = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            };
+            let mut ask = Envelope::new(lead, "p", Known::SpawnRequested(Box::new(req)));
+            ask.ts = ago(56);
+            let id = ask.id.clone();
+            s.apply(&ask.into_event());
+            if let Some(m) = started {
+                let k = Known::SpawnStarted(SpawnStarted {
+                    agent: agent.clone(),
+                    run: "run1".into(),
+                });
+                let mut e = Envelope::new(by_host(), "p", k).re(&id);
+                e.ts = ago(m);
+                s.apply(&e.into_event());
+            }
+            if let Some(m) = answered {
+                let k = Known::SpawnResult(SpawnResult {
+                    branch: None,
+                    agent,
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                });
+                let mut e = Envelope::new(by_host(), "p", k).re(&id);
+                e.ts = ago(m);
+                s.apply(&e.into_event());
+            }
+        }
+        let o = Overrides {
+            host: Some("h"),
+            ..Default::default()
+        };
+        decide(&cfg(CFG).unwrap(), &issue("x", &[]), &o, &s, "h")
+    }
+
+    const KEPT_3033: &str = "disk free 10.7 GB, 10.0 GB of it kept for 2 just started";
+
+    /// The one case that holds for 56 minutes: started, and never answered.
+    #[test]
+    fn room_is_given_back_of_a_start_that_was_never_answered() {
+        let got = decide_3033(Some(55), None, 0);
+        assert!(got.is_ok(), "{:#}", got.unwrap_err());
+        // The edges: the last step of a slow start, at minute 34, still has its room.
+        let limit = crate::state::START_KEEPS_ROOM.num_minutes();
+        assert_eq!(limit, 35);
+        let e = decide_3033(Some(limit - 1), None, 0).unwrap_err();
+        assert!(e.to_string().contains(KEPT_3033), "{e:#}");
+        assert!(decide_3033(Some(limit), None, 0).is_ok());
+    }
+
+    #[test]
+    fn no_other_case_keeps_room_for_an_hour() {
+        // Asked and never started: 15 minutes at most.
+        assert!(decide_3033(None, None, 0).is_ok());
+        // Answered: the five minutes of `UNSEEN`, whatever the age of a report that still counts.
+        assert!(decide_3033(Some(55), Some(54), 0).is_ok());
+        assert!(decide_3033(Some(55), Some(6), 2).is_ok());
+        let e = decide_3033(Some(55), Some(4), 2).unwrap_err();
+        assert!(e.to_string().contains(KEPT_3033), "{e:#}");
+        // Each is named with the time it began.
+        let e = decide_3033(Some(7), None, 0).unwrap_err().to_string();
+        let at = (Utc::now() - chrono::Duration::minutes(7)).format("%H:%M");
+        let before = (Utc::now() - chrono::Duration::minutes(8)).format("%H:%M");
+        let named = |t| format!("just started (a since {t} UTC, b since {t} UTC)");
+        assert!(e.contains(&named(at)) || e.contains(&named(before)), "{e}");
+        // A report from before the answer: the host is down, which no queue waits for.
+        let e = decide_3033(Some(55), Some(54), 55).unwrap_err();
+        assert!(e.downcast_ref::<OverLimits>().is_none(), "{e:#}");
+        assert!(e.to_string().contains("is down"), "{e:#}");
+    }
+
+    /// #3033: nobody named a host, and another has room: said, never taken.
+    #[test]
+    fn a_refusal_names_the_host_with_room_only_where_nobody_named_one() {
+        let full = || {
+            let mut h = machine_host(0.1);
+            h.disk_free = 6_000_000_000;
+            h
+        };
+        let mut s = State::default();
+        s.hosts.insert("h".into(), full());
+        s.hosts.insert("far".into(), machine_host(0.1));
+        let c = cfg(CFG).unwrap();
+        let refusal = |s: &State, o: &Overrides| {
+            let e = decide(&c, &issue("x", &[]), o, s, "h").unwrap_err();
+            assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
+            e.to_string()
+        };
+        let none = Overrides::default();
+        let e = refusal(&s, &none);
+        assert!(e.contains("spawn with --host far"), "{e}");
+        assert!(e.contains("host = [\"h\", \"far\"]"), "{e}");
+        // A profile given by hand goes past the rules: a rule's list would not help.
+        let by_hand = Overrides {
+            profile: Some("devin"),
+            ..Default::default()
+        };
+        let e = refusal(&s, &by_hand);
+        assert!(e.contains("--host far") && !e.contains("the rule"), "{e}");
+        let named = Overrides {
+            host: Some("h"),
+            ..Default::default()
+        };
+        assert!(!refusal(&s, &named).contains("far"));
+        // It has no room itself, or does not serve the repository.
+        let mut no_repo = machine_host(0.1);
+        no_repo.repos.clear();
+        for far in [full(), no_repo] {
+            s.hosts.insert("far".into(), far);
+            assert!(!refusal(&s, &none).contains("far"));
         }
     }
 

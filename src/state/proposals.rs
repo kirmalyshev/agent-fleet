@@ -91,6 +91,44 @@ impl WorkProposalState {
 }
 
 impl State {
+    /// Whom to tell that `by` ("the operator", "the coordinator", a lead) takes or turns down
+    /// the proposal `name`, and in what words: who proposed it, the coordinator where that one
+    /// is gone. Accepting starts nothing, so without this nobody acts on a yes.
+    pub(crate) fn proposal_tell(
+        &self,
+        name: &str,
+        accept: bool,
+        by: &str,
+        now: DateTime<Utc>,
+    ) -> Option<(String, String)> {
+        let p = self.proposals.get(name)?;
+        let proposer = self.running_now(&p.by);
+        let gone = self.agent_gone(&proposer, now).is_some();
+        let (to, whose) = match gone {
+            true => (
+                crate::event::COORDINATOR.to_string(),
+                format!("{proposer}'s"),
+            ),
+            false => (proposer, "your".to_string()),
+        };
+        // Words of any length were proposed; a tell keeps the start of them.
+        let mut text: String = p.text.chars().take(200).collect();
+        if text.len() < p.text.len() {
+            text.push('…');
+        }
+        let (did, then) = match accept {
+            true => (
+                "accepted",
+                ": make it a goal or a task, nothing starts by itself",
+            ),
+            false => ("declined", ""),
+        };
+        Some((
+            to,
+            format!("{by} {did} {whose} proposal {name} \"{text}\"{then}"),
+        ))
+    }
+
     pub(super) fn fold_proposals(&mut self, e: &Event, k: &Known) {
         if over_goal_limit(k).is_some() {
             return;

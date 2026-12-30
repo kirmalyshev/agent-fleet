@@ -164,6 +164,7 @@ pub fn rings(s: &State, now: DateTime<Utc>, spooled: &[MsgSent]) -> Vec<MsgSent>
                 ),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         })
         .collect()

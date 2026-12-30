@@ -229,6 +229,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
         ))}
       {board.given?.chats?.answered.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={retakeAsk} />)}
       <Agents board={board} token={token} skew={skew} />
+      {onGoals.suggested}
       {board.given && <SentTasks given={board.given} hasHosts={hasHosts(board)} skew={skew} under={onGoals.under} />}
     </VStack>
   );
@@ -296,7 +297,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                 </HStack>
                 <ForGoal item={item} />
                 {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
-                <Context text={ask.context} question={ask.question} />
+                <Context text={ask.context} question={ask.question} cause={ask.cause} />
                 {shots.map(name => (
                   <Shot key={name} ask={id} name={name} token={token} />
                 ))}

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::Level;
 use crate::fleet_config::LeadLimits;
-use crate::state::{CARD, State, Wait};
+use crate::state::{CARD, LeadPhase, NoLead, State, Wait};
 
 mod offers;
 pub use offers::{OLD, Offer, Offers, offers};
@@ -149,6 +149,67 @@ fn areas(s: &State, lead: &str, repo: Option<&str>) -> Vec<(String, usize)> {
     }
     let mut out: Vec<(String, usize)> = per.into_iter().map(|(a, n)| (a.into(), n)).collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// What a lead that is gone is still named for (#2823).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lost {
+    Project(String),
+    Goal(String),
+}
+
+impl Lost {
+    pub fn what(&self) -> String {
+        match self {
+            Lost::Project(p) => format!("project {p}"),
+            Lost::Goal(g) => format!("goal {g}"),
+        }
+    }
+
+    /// The command that names another.
+    fn mend(&self) -> String {
+        let quoted = crate::cmdline::sh_quote;
+        match self {
+            Lost::Project(p) => format!("agent-fleet role <agent> --leads {}", quoted(p)),
+            Lost::Goal(g) => format!("agent-fleet goal give {} <agent>", quoted(g)),
+        }
+    }
+}
+
+/// `lost` of one gone lead, as its tell and `doctor` say it.
+pub fn left_by(lead: &str, lost: &[Lost]) -> String {
+    let each: Vec<String> = (lost.iter())
+        .map(|l| format!("{} (`{}`)", l.what(), l.mend()))
+        .collect();
+    let lead = crate::agent_id::short(lead);
+    format!("{lead} is gone and still leads {}", each.join(", "))
+}
+
+/// Each gone lead still named for a project or an open goal, by who ran its work last, that the
+/// fleet does not bring back by itself: the host of a `[leads]` slot that is not stopped does.
+pub fn gone_leads(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Vec<Lost>> {
+    let projects = s
+        .project_leads
+        .iter()
+        .filter(|(_, lead)| s.agent_gone(lead, now).is_some())
+        .map(|(project, lead)| (lead.as_str(), Lost::Project(project.clone())));
+    let goals = s
+        .goals
+        .iter()
+        .filter(|(id, _)| s.goal_marks(id, now).no_lead == Some(NoLead::Gone))
+        .filter_map(|(id, g)| Some((g.answers().lead()?, Lost::Goal(id.clone()))));
+    let mut out = BTreeMap::<String, Vec<Lost>>::new();
+    for (lead, lost) in projects.chain(goals) {
+        let lead = s.running_now(lead);
+        let restarted = s.standing_leads.values().any(|slot| {
+            s.running_now(&slot.holder) == lead
+                && !matches!(slot.phase(), LeadPhase::Stopped { .. })
+        });
+        if !restarted {
+            out.entry(lead).or_default().push(lost);
+        }
+    }
     out
 }
 

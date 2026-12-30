@@ -2,6 +2,8 @@
 //! `y` only, and at most once.
 
 use super::*;
+use crate::event::MergeYes;
+use crate::pr_lifecycle::short_sha;
 use crate::state::{Ask, InboxItem};
 
 /// What words are typed for. They belong to it: a field never opens with the words of another.
@@ -27,9 +29,39 @@ pub(super) struct Answer {
 }
 
 impl Answer {
-    /// Only what was typed after `A` is an approval, never a pick or the words of an answer.
-    pub(super) fn approves(&self) -> bool {
-        self.typed == Some(For::Approval)
+    fn picked(option: String) -> Self {
+        Self {
+            text: option,
+            typed: None,
+        }
+    }
+
+    /// Whether the hub records it as the approval of `ask`. Where the asker marked the yes
+    /// (#2898) that is the marked option alone, however it was given. Else it is what was typed
+    /// after `A`, never a pick or the words of an answer.
+    fn approves(&self, ask: &Ask) -> bool {
+        match &ask.merge_yes {
+            // Trimmed, as the hub takes it.
+            Some(mark) => mark.is_yes(self.text.trim()),
+            None => self.typed == Some(For::Approval),
+        }
+    }
+}
+
+/// The merges a yes to the card approves: "the merge of owner/repo#7 at 1f2e3d4c".
+fn merges(s: &State, mark: &MergeYes) -> String {
+    let named: Vec<String> = (mark.merges.iter())
+        .map(|m| {
+            format!(
+                "{} at {}",
+                s.pr_reference(&m.repo, m.pr),
+                short_sha(&m.head)
+            )
+        })
+        .collect();
+    match &named[..] {
+        [one] => format!("the merge of {one}"),
+        all => format!("the merges of {}", all.join(" and ")),
     }
 }
 
@@ -137,8 +169,40 @@ fn close(app: &mut App) -> Option<String> {
     if !o.words.is_empty() {
         app.drafts.insert(o.item.id.clone(), o.words);
     }
-    app.choose(Tab::Inbox, &o.item.id);
+    if !app.choose(Tab::Inbox, &o.item.id) {
+        // `n` led out of the one goal the list was of.
+        app.show_all();
+        app.choose(Tab::Inbox, &o.item.id);
+    }
     Some(o.item.id)
+}
+
+/// A question left for its goal, its task or its pane; its words are among the drafts.
+pub(super) struct Left {
+    item: InboxItem,
+    step: Step,
+    scroll: usize,
+}
+
+/// Nothing is typed, asked back or on its way: a letter is a key here, not a word.
+pub(super) fn at_rest(app: &App) -> bool {
+    (app.open.as_ref()).is_none_or(|o| matches!(o.step, Step::Reading | Step::Sent(_)))
+}
+
+pub(super) fn leave(app: &mut App) -> Option<Left> {
+    let o = app.open.as_ref()?;
+    let (item, step, scroll) = (o.item.clone(), o.step.clone(), o.scroll);
+    close(app);
+    Some(Left { item, step, scroll })
+}
+
+/// The question again, at the step it was left at and as the hub has it now.
+pub(super) fn again(app: &mut App, left: Left) {
+    open(app, left.item);
+    if let Some(o) = &mut app.open {
+        (o.step, o.scroll) = (left.step, left.scroll);
+    }
+    refreshed(app);
 }
 
 /// Takes in what the hub says of the open question now.
@@ -169,16 +233,17 @@ fn place(s: &State, id: &str) -> (Vec<InboxItem>, Option<usize>) {
     (all, at)
 }
 
-/// The next open question after `id`; from the last one, the first.
-fn after(s: &State, id: &str) -> Option<InboxItem> {
+/// The other open questions, from the one after `id` on; after the last one, the first.
+fn after(s: &State, id: &str) -> Vec<InboxItem> {
     let (mut all, at) = place(s, id);
     all.rotate_left(at.map_or(0, |at| at + 1));
-    all.into_iter().find(|i| i.id != id)
+    all.retain(|i| i.id != id);
+    all
 }
 
 fn next(app: &mut App) {
     let Some(o) = &app.open else { return };
-    match after(&app.state, &o.item.id) {
+    match after(&app.state, &o.item.id).into_iter().next() {
         Some(item) => {
             close(app);
             open(app, item);
@@ -249,10 +314,12 @@ fn read(app: &mut App, code: KeyCode) {
         // An answered one is done with: the list goes on with the next that is open.
         KeyCode::Esc => {
             let done = matches!(o.step, Step::Sent(_));
-            let next = after(&app.state, &o.item.id).filter(|_| done);
+            let id = o.item.id.clone();
             close(app);
-            if let Some(next) = next {
-                app.choose(Tab::Inbox, &next.id);
+            if done {
+                // On the list of one goal, the next of that goal.
+                let others = after(&app.state, &id);
+                let _ = others.iter().any(|i| app.choose(Tab::Inbox, &i.id));
             }
         }
         KeyCode::Down | KeyCode::Char('j') => o.scroll = (o.scroll + 1).min(o.last.get()),
@@ -267,7 +334,10 @@ fn read(app: &mut App, code: KeyCode) {
         }
         KeyCode::Char('A') if can => {
             o.refused = None;
-            o.go(Move::Write(For::Approval));
+            o.go(match &o.item.ask.merge_yes {
+                Some(mark) => Move::Pick(Answer::picked(mark.option.clone())),
+                None => Move::Write(For::Approval),
+            });
         }
         KeyCode::Char(c @ '1'..='9') if can => {
             let at = c as usize - '1' as usize;
@@ -277,10 +347,7 @@ fn read(app: &mut App, code: KeyCode) {
             o.refused = None;
             o.go(match needs_words(&o.item.ask, &option) {
                 true => Move::Write(For::Option(option)),
-                false => Move::Pick(Answer {
-                    text: option,
-                    typed: None,
-                }),
+                false => Move::Pick(Answer::picked(option)),
             });
         }
         _ => {}
@@ -301,11 +368,11 @@ pub(super) fn paste(app: &mut App, text: &str) {
     }
 }
 
-/// The answer on its way: the question's id and what is sent.
-pub(super) fn sending(app: &App) -> Option<(String, Answer)> {
+/// The answer on its way: the question's id, what is sent, and whether it approves.
+pub(super) fn sending(app: &App) -> Option<(String, String, bool)> {
     let o = app.open.as_ref()?;
     match &o.step {
-        Step::Sending(a) => Some((o.item.id.clone(), a.clone())),
+        Step::Sending(a) => Some((o.item.id.clone(), a.text.clone(), a.approves(&o.item.ask))),
         _ => None,
     }
 }
@@ -418,13 +485,20 @@ fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
                 None => named(&o.item.ask, &a.text),
                 Some(_) => &a.text,
             };
-            let ask = match a.approves() {
-                true => format!("{on}Approve, and tell {to} “{said}”?   "),
-                false => format!("{on}Send “{said}” to {to}?   "),
+            let approves = a.approves(&o.item.ask);
+            let ask = match &o.item.ask.merge_yes {
+                Some(mark) if approves => {
+                    format!("{on}Approve {}?   ", merges(&app.state, mark))
+                }
+                Some(_) if a.typed.is_some() => {
+                    format!("{on}Send “{said}” to {to}? Your words approve no merge.   ")
+                }
+                _ if approves => format!("{on}Approve, and tell {to} “{said}”?   "),
+                _ => format!("{on}Send “{said}” to {to}?   "),
             };
             let ask = Span::styled(flat(&ask), waits());
             let line = |no| {
-                let yes = if a.approves() { "approve" } else { "send" };
+                let yes = if approves { "approve" } else { "send" };
                 let keys = keys_line(&[("y", yes), no]);
                 Line::from([vec![ask.clone()], keys.spans].concat())
             };
@@ -440,30 +514,28 @@ fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
             Style::new().bold(),
         )),
     }
-    let note = app.fresh_note().filter(|_| out.is_empty());
+    let quiet = out.is_empty() || matches!(o.step, Step::Sent(_));
+    let note = app.fresh_note().filter(|_| quiet);
     out.extend(note.map(|n| Line::raw(n.to_string())));
     out
 }
 
-fn keys_of(o: &Open) -> Line<'static> {
-    let open = is_open(&o.item) && o.step == Step::Reading;
-    keys_line(match &o.step {
-        Step::Writing(_) => &[("Enter", "check and send"), ("Esc", "stop writing")],
-        Step::Asking(_) | Step::Sending(_) => &[],
-        _ if open => &[
-            ("A", "approve"),
-            ("↑ ↓", "scroll"),
-            ("n", "next question"),
-            ("Esc", "back"),
-            ("?", "all keys"),
-        ],
-        _ => &[
-            ("↑ ↓", "scroll"),
-            ("n", "next question"),
-            ("Esc", "back"),
-            ("?", "all keys"),
-        ],
-    })
+fn keys_of(app: &App, o: &Open, width: usize) -> Line<'static> {
+    let (goal, pane) = offers(app);
+    let mut keys = Vec::new();
+    match &o.step {
+        Step::Writing(_) => keys.extend([("Enter", "check and send"), ("Esc", "stop writing")]),
+        Step::Asking(_) | Step::Sending(_) => {}
+        _ => {
+            let can = is_open(&o.item) && o.step == Step::Reading;
+            keys.extend(can.then_some(("A", "approve")));
+            keys.extend((o.last.get() > 0).then_some(("↑ ↓", "scroll")));
+            keys.extend(goal.then_some(("g", "its goal")));
+            keys.extend(pane.then_some(("p", "its pane")));
+            keys.extend([("n", "next question"), ("Esc", "back"), ("?", "all keys")]);
+        }
+    }
+    fitting(keys, width)
 }
 
 /// The question over the whole screen.
@@ -486,7 +558,7 @@ pub(super) fn draw_open(f: &mut Frame, app: &App, o: &Open, on: &str, now: DateT
             if !foot.is_empty() && foot.len() + 2 < rows {
                 foot.push(Line::raw(""));
             }
-            foot.push(keys_of(o));
+            foot.push(keys_of(app, o, width));
         }
     }
     if foot.len() < rows {
@@ -503,7 +575,7 @@ pub(super) fn draw_open(f: &mut Frame, app: &App, o: &Open, on: &str, now: DateT
     .areas(area);
     let (all, at) = place(&app.state, &o.item.id);
     let of = at.map_or(String::new(), |at| format!(" {} of {}", at + 1, all.len()));
-    let lines = reading(&app.state, &o.item, now, width, true);
+    let lines = reading(&app.state, &o.item, now, width, true, false);
     let room = body.height as usize;
     let last = lines.len().saturating_sub(room);
     o.last.set(last);

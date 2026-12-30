@@ -1018,7 +1018,7 @@ struct Here {
 }
 
 /// `hub`, one URL or a list, as it may be written to a file.
-fn no_login(hub: &str) -> String {
+pub(crate) fn no_login(hub: &str) -> String {
     let one = |u: &str| match reqwest::Url::parse(u.trim()) {
         Ok(mut u) if !u.username().is_empty() || u.password().is_some() => {
             let _ = u.set_username("");

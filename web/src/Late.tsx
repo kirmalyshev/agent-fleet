@@ -56,6 +56,8 @@ export function useInboxGoals(board: Board, token: string, skew: number) {
     unanswered,
     failed,
     sections: !goals || !count ? null : late ? <late.GoalsInbox goals={goals} token={token} now={Date.now() + skew} /> : <Loading what="Goals" error={error} />,
+    /** What agents propose, at the end of the Inbox and outside its number. */
+    suggested: goals?.suggested && late ? <late.Suggested suggested={goals.suggested} writes={goals.writes} token={token} now={Date.now() + skew} /> : null,
     /** A card for each proposed goal, among the questions. */
     cards: goals && late ? <late.NewGoals goals={goals} board={board} token={token} now={Date.now() + skew} /> : null,
     /** One of the coordinator's unanswered questions, opened from its line on a phone. */

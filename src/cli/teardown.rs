@@ -19,6 +19,18 @@ pub(crate) async fn asker(ctx: &Ctx) -> Result<Actor> {
     }
 }
 
+/// What `sweep` says while it waits (#2965). A host starts the sweep at one of its scans and
+/// answers at a later one.
+fn waiting(hosts: &[String]) -> String {
+    format!(
+        "asked {}; waiting for the sweep. It often takes about {} minutes; after {} this command \
+         stops waiting and the sweep goes on.",
+        hosts.join(", "),
+        2 * crate::scan::EVERY.as_secs() / 60,
+        crate::sweep::ASK_WAIT.as_secs() / 60,
+    )
+}
+
 pub(crate) async fn sweep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let Cmd::Sweep { host } = &ctx.cli.cmd else {
         unreachable!()
@@ -48,7 +60,7 @@ pub(crate) async fn sweep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     }
     let body = Known::SweepRequested(crate::event::SweepRequested { host: host.clone() });
     let id = ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
-    eprintln!("asked {}; waiting for the sweep", hosts.join(", "));
+    eprintln!("{}", waiting(&hosts));
     let client = ctx.client()?;
     crate::sweep::wait_asked(
         || client.state(),
@@ -229,7 +241,7 @@ where
 }
 
 /// Whether this command is a person's own (#2674); `Err` says why it is taken for an agent's.
-fn person() -> Result<(), String> {
+pub(crate) fn person() -> Result<(), String> {
     use std::io::IsTerminal;
     let table = crate::kill::names().map_err(|e| format!("the processes cannot be read: {e:#}"))?;
     let terminal = std::io::stdin().is_terminal();
@@ -294,7 +306,13 @@ async fn gate(
     let state = hub_state(ctx).await?;
     let now = chrono::Utc::now();
     match by_agent_may(&state, by, agent, card, plain, now) {
-        Ok(ask) => Ok(ask),
+        Ok(ask) => {
+            // What it leaves open is named, or nobody would think of it again (#3010).
+            if ask.is_some() && !crate::work_ended::nobodys(&state, agent).is_empty() {
+                eprintln!("{}: give it on", crate::idle::given_up(&state, agent));
+            }
+            Ok(ask)
+        }
         Err((mut refused, next)) => {
             if refused.contains(crate::idle::NOT_RESTED) {
                 refused.push_str(&state_changes(ctx, &state, agent, now).await);
@@ -396,7 +414,13 @@ fn by_agent_may(
         }
         None => "an agent retires another only with the person's yes".into(),
     };
-    let next = if root {
+    let leaves = crate::idle::cleanup_leaves(state, agent, now);
+    let next = if root && leaves {
+        format!(
+            "The cleanup does not take it by itself. If it has to go by hand: agent-fleet ask \
+             retire {agent} '<why>', then agent-fleet retire {agent} --card <id>."
+        )
+    } else if root {
         format!(
             "Close its task and the cleanup takes the agent. If it has to go by hand: \
              agent-fleet ask retire {agent} '<why>', then agent-fleet retire {agent} --card <id>."
@@ -404,13 +428,21 @@ fn by_agent_may(
     } else if above {
         match crate::idle::at_prompt(state, agent, now) {
             Some(p) if crate::idle::only_waits(state, agent, by, now) => format!(
-                "Run it again in {} min, or leave it to the cleanup.",
-                (p.left.num_seconds() + 59) / 60
+                "Run it again in {} min{}.",
+                (p.left.num_seconds() + 59) / 60,
+                if leaves {
+                    ""
+                } else {
+                    ", or leave it to the cleanup"
+                }
             ),
             // Nothing is read or answered at a prompt: only what is done from outside clears.
             Some(_) => "Its open task, its tree, the agents it leads and another sender's \
                         message are dealt with from outside its window; else ask the \
                         coordinator."
+                .into(),
+            None if leaves => "Clear that and run it again: the cleanup does not take it by \
+                               itself; unsure: ask the coordinator."
                 .into(),
             None => "Clear that and run it again, or leave it to the cleanup; unsure: ask the \
                      coordinator."
@@ -525,6 +557,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
             data_dir: &ctx.paths.dir,
             rule: false,
             given_up: None,
+            persons_yes: person().is_ok(),
             prs: &crate::retire::gh_prs,
         })
         .await;
@@ -876,8 +909,24 @@ mod tests {
         let (why, next) = may(&s, "agent:h/s/lead", None, true).unwrap_err();
         assert!(why.contains("no task that ended"), "{why}");
         assert!(next.contains("ask the coordinator"), "{next}");
+        assert!(!next.contains("leave it to the cleanup"), "{next}");
         let (_, next) = may(&s, "agent:h/s/root", None, true).unwrap_err();
         assert!(next.contains("ask retire"), "{next}");
+        assert!(!next.contains("the cleanup takes"), "{next}");
+        // #3010: it gave its task up and nobody holds it: only a lead above it ends it.
+        let mut gave = s.clone();
+        let nobodys = crate::state::task_for_test("p", "t", done, None, now);
+        gave.tasks.insert("task:p/t".into(), nobodys);
+        let back = crate::state::GivenBack {
+            by_lead: false,
+            at: now,
+        };
+        let back = std::collections::BTreeMap::from([("task:p/t".to_string(), back)]);
+        gave.given_back.insert(A.into(), back);
+        assert!(may(&gave, "agent:h/s/lead", None, true).unwrap().is_some());
+        for by in ["agent:h/s/other", "agent:h/s/peer"] {
+            assert!(may(&gave, by, None, true).is_err(), "{by}");
+        }
         assert_eq!(
             super::not_asked(&s, A),
             "it has worked since it was found at rest"
@@ -986,5 +1035,14 @@ mod tests {
         let long = std::time::Duration::from_secs(60);
         let got = wait_giveup(state, &id, none, long).await.unwrap();
         assert_eq!(got, Some(result));
+    }
+
+    #[test]
+    fn a_sweep_says_how_long_its_answer_can_take() {
+        assert_eq!(
+            waiting(&["a".into(), "b".into()]),
+            "asked a, b; waiting for the sweep. It often takes about 10 minutes; after 20 this \
+             command stops waiting and the sweep goes on."
+        );
     }
 }

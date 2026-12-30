@@ -31,7 +31,9 @@ pub struct Msg {
     pub since: DateTime<Utc>,
 }
 
-/// An agent's last `BLOCKED` or `QUESTION`, open until the lead tells it anything or it works.
+/// An agent's last `BLOCKED`, open until the lead tells it anything or it works. A `QUESTION` in
+/// it is only what a state folded by a build before #2967 holds, and ends by the same rule; this
+/// build folds the log anew and has it in `State::owed`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Waiting {
     /// The id of the `msg.sent`.
@@ -253,7 +255,7 @@ const DIGEST_ENVELOPE: usize = 4 * 1024;
 
 /// How many of `lines` (event id and text line, oldest first) one digest event holds, counted
 /// as written: each line JSON-escaped, plus its id in `closes`.
-fn digest_fit(lines: &[(&String, String)]) -> usize {
+pub(super) fn digest_fit(lines: &[(&String, String)]) -> usize {
     let mut left = crate::event::MAX_EVENT_BYTES - DIGEST_ENVELOPE;
     lines
         .iter()
@@ -270,6 +272,9 @@ pub const UNREAD: &str = "UNREAD";
 
 /// The kind of the tell that re-rings a lead whose agent's BLOCKED or QUESTION got no reply.
 pub const STILL_WAITING: &str = "STILL-WAITING";
+
+/// The kind of the tell that tells a sender, once, that nobody answered its question (#2967).
+pub const UNANSWERED: &str = "UNANSWERED";
 
 /// A tell to a working agent still unread this long after its send goes back to its sender.
 pub const UNREAD_ESCALATE: chrono::Duration = chrono::Duration::minutes(10);
@@ -582,8 +587,10 @@ impl State {
             return true;
         }
         let gone = m.from.starts_with("agent:") && !self.agents.contains_key(&m.from);
+        // A `QUESTION` is in `owed`, or in the `waiting` of a build before #2967.
         let answered = ["BLOCKED", "QUESTION"].contains(&m.kind.as_str())
-            && !self.waiting.values().any(|w| w.id == id);
+            && !self.waiting.values().any(|w| w.id == id)
+            && !self.owed.get(id).is_some_and(|o| self.still_owed(o));
         !gone && !answered
     }
 
@@ -617,6 +624,8 @@ impl State {
         }
         if moved {
             self.peer_follow(id);
+            self.owed_follow(id);
+            self.closing_follow(id);
         }
         moved
     }
@@ -817,6 +826,7 @@ impl State {
                         text,
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     },
                 ))
             })
@@ -859,7 +869,8 @@ impl State {
         quiet: bool,
         untried: &dyn Fn(&str) -> Option<String>,
     ) -> Vec<(String, MsgSent)> {
-        type Group<'a> = (String, Vec<(&'a String, &'a Msg)>);
+        // The recipient's state, and each tell with why it was not rung.
+        type Group<'a> = (String, Vec<(&'a String, &'a Msg, Option<String>)>);
         let mut groups: BTreeMap<(&str, &str), Group> = BTreeMap::new();
         for (id, m, delivered) in self
             .queued()
@@ -898,7 +909,8 @@ impl State {
             // An agent that just turned idle or blocked has had no chance to read yet: give it
             // `UNREAD_ESCALATE` from the delivery (which working<->idle flaps do not reset).
             let grace = delivered.is_some_and(|d| now - d >= UNREAD_ESCALATE);
-            let why = match a.state {
+            let mut unrung = None;
+            let is = match a.state {
                 AgentState::Working if now - a.since >= WORKING_HUNG => {
                     let t = now - a.since;
                     format!(
@@ -921,47 +933,55 @@ impl State {
                         && !m.silent()
                         && now - m.since.max(a.since) >= UNREAD_ESCALATE =>
                 {
-                    let state = match a.state {
-                        AgentState::Blocked => "blocked",
-                        _ => "idle",
-                    };
-                    match untried(id) {
-                        Some(why) => format!("{state} (not rung: {why})"),
-                        None => format!("{state} (ring not delivered)"),
+                    unrung = Some(match untried(id) {
+                        Some(why) => format!(" (not rung: {why})"),
+                        None => " (ring not delivered)".into(),
+                    });
+                    match a.state {
+                        AgentState::Blocked => "blocked".into(),
+                        _ => "idle".into(),
                     }
                 }
                 AgentState::Blocked | AgentState::Idle | AgentState::Done => continue,
             };
             groups
                 .entry((m.from.as_str(), to))
-                .or_insert_with(|| (why, Vec::new()))
+                .or_insert_with(|| (is, Vec::new()))
                 .1
-                .push((id, m));
+                .push((id, m, unrung));
         }
         groups
             .into_iter()
-            .map(|((from, to), (why, mut tells))| {
-                tells.sort_by_key(|(id, m)| (m.since, *id));
-                let line = |(_, m): &(&String, &Msg)| {
+            .map(|((from, to), (is, mut tells))| {
+                tells.sort_by_key(|(id, m, _)| (m.since, *id));
+                // One reason for all is said once; else each tell's line has its own.
+                let same = tells.iter().all(|t| t.2 == tells[0].2);
+                let why = match &tells[0].2 {
+                    Some(unrung) if same => format!("{is}{unrung}"),
+                    _ => is.clone(),
+                };
+                let line = |(_, m, unrung): &(&String, &Msg, Option<String>)| {
                     let age = now - m.since;
                     format!(
-                        "{} {} ({}h{:02}m): {}",
+                        "{} {} ({}h{:02}m){}: {}",
                         m.kind,
                         m.reference,
                         age.num_hours(),
                         age.num_minutes() % 60,
+                        unrung.as_deref().filter(|_| !same).unwrap_or_default(),
                         m.text
                     )
                 };
                 // The oldest that fit one written event; the rest go back on a later pass.
                 let lines: Vec<(&String, String)> = tells.iter().map(|t| (t.0, line(t))).collect();
                 tells.truncate(digest_fit(&lines).max(1));
-                let text = if let [(_, m)] = tells.as_slice() {
+                let text = if let [(_, m, unrung)] = tells.as_slice() {
                     let age = now - m.since;
                     format!(
-                        "[unread {}h{:02}m: {to} is {why} and has not read it] {} {}: {}",
+                        "[unread {}h{:02}m: {to} is {is}{} and has not read it] {} {}: {}",
                         age.num_hours(),
                         age.num_minutes() % 60,
+                        unrung.as_deref().unwrap_or_default(),
                         m.kind,
                         m.reference,
                         m.text
@@ -974,14 +994,15 @@ impl State {
                         lines.join("\n")
                     )
                 };
-                let first = tells[0];
+                let first = &tells[0];
                 let letter = MsgSent {
                     to: from.into(),
                     kind: UNREAD.into(),
                     reference: first.1.reference.clone(),
                     text,
-                    closes: tells[1..].iter().map(|(id, _)| (*id).clone()).collect(),
+                    closes: tells[1..].iter().map(|(id, ..)| (*id).clone()).collect(),
                     group: None,
+                    answer_by: None,
                 };
                 (first.0.clone(), letter)
             })
@@ -1156,6 +1177,7 @@ impl State {
                 text,
                 closes: ids,
                 group: None,
+                answer_by: None,
             },
         ));
         plan
@@ -1213,6 +1235,7 @@ impl State {
                 text,
                 closes: ids,
                 group: None,
+                answer_by: None,
             },
         ))
     }
@@ -1361,6 +1384,7 @@ mod tests {
                     text: "hi".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event();
@@ -1411,6 +1435,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let mut e = Envelope::new(actor, "p", body).into_event();
             e.ts = t0 + chrono::Duration::minutes(m);
@@ -1432,7 +1457,7 @@ mod tests {
             });
             s.apply(&Envelope::new(actor, "p", up).into_event());
         }
-        tell(&mut s, 10, a, lead, "QUESTION");
+        tell(&mut s, 10, a, lead, "BLOCKED");
         tell(&mut s, 9, lead, a, "FIX");
         assert!(s.waiting.contains_key(a));
         tell(&mut s, 11, lead, a, "FIX");
@@ -1464,6 +1489,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         };
         let mut s = State::default();
@@ -1529,7 +1555,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_or_question_tell_stays_unanswered_until_the_lead_tells_the_agent_or_it_works() {
+    fn a_blocked_tell_stays_unanswered_until_the_lead_tells_the_agent_or_it_works() {
         let t0 = Utc::now();
         let at = |mins: i64, kind: ActorKind, actor: &str, id: &str, re: Option<&str>, body| {
             let mut e = Envelope::new(
@@ -1555,6 +1581,7 @@ mod tests {
                 text: "which way?".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         };
         let up = |state| {
@@ -1642,7 +1669,7 @@ mod tests {
             a,
             "m",
             None,
-            msg(COORDINATOR, "QUESTION"),
+            msg(COORDINATOR, "BLOCKED"),
         ));
         assert_eq!(s.unanswered("h", at20, min).len(), 1);
     }
@@ -1678,6 +1705,7 @@ mod tests {
             text: "t".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let delivered = || {
             Known::MsgDelivered(MsgDelivered {
@@ -1750,6 +1778,7 @@ mod tests {
                 text: "old".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert_eq!(s.unread_for(to, t0 + chrono::Duration::hours(23)).len(), 1);
@@ -1769,6 +1798,7 @@ mod tests {
                 text: "later".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert_eq!(s.mail_status("e0"), None);
@@ -1805,6 +1835,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         };
         let mut s = State::default();
@@ -2658,6 +2689,7 @@ mod tests {
                     text: "nothing to do".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event();
@@ -3017,6 +3049,26 @@ mod tests {
             s.escalations("h", now, false, &|_| None).is_empty(),
             "all three marked"
         );
+    }
+
+    /// #2972: in one letter each tell has its own reason, not that of the oldest.
+    #[test]
+    fn a_letter_about_a_held_and_a_rung_tell_gives_each_its_own_reason() {
+        let now = Utc::now();
+        let mut s = esc_state("idle", 30, now);
+        for id in ["held", "rung"] {
+            esc_tell(&mut s, id, now);
+        }
+        let msg = s.mail["held"].msg.clone();
+        s.mail.insert("held".into(), crate::tell::Mail::sent(msg));
+        let held = |_: &str| Some("it waits for a digest".to_string());
+        let got = s.escalations("h", now, false, &held);
+        assert_eq!(got.len(), 1);
+        let lines: Vec<&str> = got[0].1.text.lines().collect();
+        assert!(lines[0].contains("is idle and has not read 2"), "{lines:?}");
+        let of = |id: &str| *lines.iter().find(|l| l.contains(id)).unwrap();
+        assert!(of("x#held").contains("(not rung: it waits for a digest)"));
+        assert!(!of("x#rung").contains("digest"), "{lines:?}");
     }
 
     #[test]
@@ -3491,6 +3543,7 @@ mod tests {
             Known::AskRaised(AskRaised {
                 addressee: to.map(Into::into),
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -4470,6 +4523,7 @@ mod tests {
                 text: "t".into(),
                 closes: closes.iter().map(|s| s.to_string()).collect(),
                 group: None,
+                answer_by: None,
             })
         };
         let ring = |ack| {
@@ -4544,6 +4598,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         };
         let ring = |session: Option<&str>| {
@@ -4594,6 +4649,7 @@ mod tests {
                 text: "t".into(),
                 closes: closes.iter().map(|s| s.to_string()).collect(),
                 group: None,
+                answer_by: None,
             })
         };
         let up = Known::AgentUp(AgentUp {
@@ -4683,6 +4739,7 @@ mod tests {
             text: "t".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         apply(&mut s, "u1", 1, "agent:h/s/b", None, up("b"));
         apply(&mut s, "r1", 2, "agent:h/s/b", None, role("b"));
@@ -4731,6 +4788,7 @@ mod tests {
                 .into(),
             closes: vec!["t1".into(), "t2".into()],
             group: None,
+            answer_by: None,
         };
         let mut sent = ev(ActorKind::Host, Known::MsgSent(digest)).into_event();
         sent.id = "d1".into();
@@ -4782,6 +4840,7 @@ mod tests {
             text: "2 relayed tells".into(),
             closes: vec!["t1".into(), "t2".into()],
             group: None,
+            answer_by: None,
         };
         let mut sent = ev(ActorKind::Host, Known::MsgSent(digest)).into_event();
         sent.id = "d1".into();

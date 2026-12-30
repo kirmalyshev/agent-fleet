@@ -14,7 +14,7 @@ import {TextArea} from '@astryxdesign/core/TextArea';
 import {pressId} from '../answers.ts';
 import {cardOf, keepWords, useKept, wordsArrived, wordsPlace} from '../inboxStore.ts';
 import {GOAL_PATHS, MAX_CHARS, type GoalsBoard, type Note, type Notes} from '../goals.ts';
-import {postPress} from '../goalsPress.ts';
+import {postPress, type PressBody} from '../goalsPress.ts';
 import {dayTime, short} from '../goalsView.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {askError, isSettled, useAsked} from '../useAsked.ts';
@@ -89,9 +89,9 @@ function Withdrawn({note, strike, told, token, onUndone}: {note: Note; strike: s
   const place = wordsPlace('note', note.id);
   const right = useKept().cards[place]?.draft ?? '';
   const [isSaying, setSaying] = useState(told !== undefined || !!right);
-  const say = () => {
+  const say = (body: PressBody = {do: 'tell', note: note.id, words: right.trim()}) => {
     const sent = cardOf(place);
-    void tell.send({do: 'tell', note: note.id, words: right.trim()}, () => wordsArrived(place, sent));
+    void tell.send(body, () => wordsArrived(place, sent));
   };
   const who = short(note.by);
   return (
@@ -107,10 +107,10 @@ function Withdrawn({note, strike, told, token, onUndone}: {note: Note; strike: s
           <StackItem size="fill" style={{minWidth: 200}}>
             <TextArea label={`Tell ${who} what is right (if you like)`} rows={1} value={right} maxLength={MAX_CHARS.words} onChange={draft => keepWords(place, draft ? {draft} : null)} />
           </StackItem>
-          <Button size={size} variant="secondary" label="Tell" isDisabled={tell.isOff || !right.trim()} isLoading={tell.isSending} onClick={say} />
+          <Button size={size} variant="secondary" label="Tell" isDisabled={tell.isOff || !right.trim()} isLoading={tell.isSending} onClick={() => say()} />
         </HStack>
       )}
-      <Failed press={tell} />
+      <Failed press={tell} typed={right.trim()} resend={say} />
     </VStack>
   );
 }

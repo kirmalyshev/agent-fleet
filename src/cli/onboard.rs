@@ -21,6 +21,7 @@ use crate::{doctor, fleet_config, kill, platform, setup, ui};
 mod board;
 mod chat;
 mod closing;
+mod downgrade;
 mod elsewhere;
 mod made;
 mod merge_mode;
@@ -37,6 +38,8 @@ mod last_words;
 mod stop;
 mod units;
 
+pub(crate) use downgrade::prepare_downgrade;
+pub(crate) use merge_mode::an_agents;
 pub(crate) use merge_mode::of_added as merges_of_added;
 pub(crate) use run::Agreed;
 
@@ -58,6 +61,14 @@ pub(crate) fn guide() {
 
 /// How long a program may take to say whether it is signed in, and a hub to answer.
 const ASK_LIMIT: Duration = Duration::from_secs(10);
+
+/// `limit`, a time that something which goes well may take; at least as long as a test sets, so
+/// that a slow machine makes no test red.
+fn patience(limit: Duration) -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_PATIENCE_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    limit.max(Duration::from_secs(set.unwrap_or(0)))
+}
 /// How many of the health check's findings are listed here.
 const FINDINGS_SHOWN: usize = 5;
 

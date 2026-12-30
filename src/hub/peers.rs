@@ -28,7 +28,7 @@ use crate::event::{
     TellKind,
 };
 use crate::peers::{self, Carried, Dialed, Frame, LinkState, Receipt};
-use crate::state::{PeerPhase, STILL_WAITING};
+use crate::state::{STILL_WAITING, TellPhase};
 
 /// How often the hub looks for reminders, receipts and links to dial.
 const TICK: Duration = Duration::from_secs(1);
@@ -559,6 +559,7 @@ impl Hub {
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let actor = Actor {
             kind: ActorKind::Hub,
@@ -584,9 +585,9 @@ impl Hub {
         };
         let at = Utc::now();
         let phase = match what {
-            Receipt::Delivered => PeerPhase::Delivered { at },
-            Receipt::Read => PeerPhase::Read { at },
-            Receipt::Failed => PeerPhase::Failed { at },
+            Receipt::Delivered => TellPhase::Delivered { at },
+            Receipt::Read => TellPhase::Read { at },
+            Receipt::Failed => TellPhase::Failed { at },
         };
         if p.phase.next(phase).is_none() {
             return Ok(());
@@ -645,10 +646,10 @@ impl Hub {
             .filter(|(_, p)| !p.outgoing())
             .filter_map(|(id, p)| {
                 let what = match p.phase {
-                    PeerPhase::Delivered { .. } => Receipt::Delivered,
-                    PeerPhase::Read { .. } => Receipt::Read,
-                    PeerPhase::Failed { .. } => Receipt::Failed,
-                    PeerPhase::Sent | PeerPhase::Answered { .. } => return None,
+                    TellPhase::Delivered { .. } => Receipt::Delivered,
+                    TellPhase::Read { .. } => Receipt::Read,
+                    TellPhase::Failed { .. } => Receipt::Failed,
+                    TellPhase::Sent | TellPhase::Answered { .. } => return None,
                 };
                 let link = self.peers.links.get(p.peer())?;
                 (self.peers.receipted.get(id) != Some(&what)
@@ -664,7 +665,7 @@ impl Hub {
             .state
             .peer_tells
             .iter()
-            .filter(|(_, p)| p.outgoing() && p.unanswered() && !p.reminded)
+            .filter(|(_, p)| p.outgoing() && p.unanswered() && !p.chase.told())
             .filter(|(_, p)| {
                 let hours = dialed
                     .iter()
@@ -687,6 +688,7 @@ impl Hub {
                     text,
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 };
                 (id.clone(), tell)
             })
@@ -800,6 +802,7 @@ async fn send(hub: &Shared, scope: &Scope, b: TellBody) -> Result<Accepted, Reje
         text: b.text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     });
     let mut e = Envelope::new(b.actor, &b.project, body);
     e.id = id;

@@ -48,12 +48,12 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       // Nothing else in it: the line alone keeps the prompt away, as a new goal does.
       board = {...board, inbox: []};
       board.goals!.counts.proposed = 3;
-      await tab.getByRole('link', {name: '3 proposed goals wait for your yes'}).waitFor();
+      await tab.getByRole('link', {name: '3 new goals wait for your yes'}).waitFor();
       await tab.getByRole('button', {name: /Start new/}).waitFor();
       assert.equal(await tab.getByText('Nothing waits for you', {exact: false}).count(), 0);
       await fits(tab);
       board.goals!.counts.proposed = 1;
-      await tab.getByRole('link', {name: '1 proposed goal waits for your yes'}).click();
+      await tab.getByRole('link', {name: '1 new goal waits for your yes'}).click();
       await tab.getByRole('heading', {name: 'Goals'}).first().waitFor();
     }));
 }
@@ -72,7 +72,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
         for (const words of ['New goal', 'Written by orders-lead.', 'Reached when:', 'What blocks work comes first.']) await tab.getByText(words).first().waitFor();
         for (const press of ['Reword', 'Not a goal']) await tab.getByRole('button', {name: press}).first().waitFor();
       }
-      assert.equal(await tab.getByText('proposed goal waits for your yes', {exact: false}).count(), 0);
+      assert.equal(await tab.getByText('new goal waits for your yes', {exact: false}).count(), 0);
       await fits(tab);
     }));
 }
@@ -129,6 +129,44 @@ for (const what of ['a letter', 'a file'] as const) {
       }
       await tab.clock.runFor(11_000);
       if (what === 'a letter') assert.equal(await field.evaluate((e: HTMLElement) => ((e as HTMLTextAreaElement).value ?? e.innerText).trim()), 'N');
+      else await tab.locator('[data-attached="done"]').waitFor({timeout: 2000});
+    }));
+}
+
+// React draws a new board first and reads it for the cards after a pause, and a key press may fall
+// between the two (#3001). Here it always does: right after the drawing, before anything else runs.
+for (const what of ['a letter', 'a file'] as const) {
+  test(`${what} in a lead’s place stays when it comes between a board’s drawing and its reading`, () =>
+    at('inbox', COMPUTER, async tab => {
+      board = {...board, inbox: []};
+      const ask = {id: 'q9', by: agent('shop-lead'), to: agent('coordinator'), question: 'May two agents?', since: new Date().toISOString()};
+      board.goals!.unanswered = [ask];
+      await tab.route(/\/files\?name=/, route => route.fulfill({json: {file: 'a.txt', name: 'notes.txt', marker: '[file "notes.txt" af:a.txt]'}}));
+      await tab.getByRole('button', {name: 'Answer it yourself'}).click();
+      const field = tab.getByRole('textbox', {name: 'Your answer'});
+      await field.focus();
+      // A board of before drops what the press alone made.
+      await tab.clock.runFor(11_000);
+      await field.evaluate((area, isLetter) => {
+        const seen = new MutationObserver(() => {
+          if (!document.body.innerText.includes('May three agents?')) return;
+          seen.disconnect();
+          document.body.dataset.put = 'yes';
+          if (isLetter) return void document.execCommand('insertText', false, 'N');
+          const picked = new DataTransfer();
+          picked.items.add(new File(['words'], 'notes.txt', {type: 'text/plain'}));
+          area.dispatchEvent(new ClipboardEvent('paste', {clipboardData: picked, bubbles: true, cancelable: true}));
+        });
+        seen.observe(document.body, {subtree: true, childList: true, characterData: true});
+      }, what === 'a letter');
+      board.goals!.unanswered = [{...ask, question: 'May three agents?'}];
+      await tab.clock.runFor(4000);
+      await tab.locator('[data-put="yes"]').waitFor();
+      if (what === 'a letter') assert.equal(await field.inputValue(), 'N');
+      else await tab.locator('[data-attached="done"]').waitFor({timeout: 2000});
+      // And the next board keeps it.
+      await tab.clock.runFor(11_000);
+      if (what === 'a letter') assert.equal(await field.inputValue(), 'N');
       else await tab.locator('[data-attached="done"]').waitFor({timeout: 2000});
     }));
 }
@@ -237,6 +275,14 @@ test('new notes are one quiet line of the Inbox, with nothing to press there', (
     await tab.route('**/board/goals/notes', route => route.fulfill({json: {notes: [note('n1', 'keep it'), note('n2', 'drop it')]}}));
     await tab.getByRole('link', {name: 'Check them in Goals'}).click();
     await tab.getByRole('heading', {name: 'What you told your leads'}).waitFor();
+  }));
+
+test('a task whose address is no web address is named, without a link', () =>
+  at('goals', COMPUTER, async tab => {
+    const bad = note('n1', 'keep it');
+    board.goals = {...board.goals!, noted: [{...bad, task: {...bad.task, url: 'javascript:alert(1)'}}], notedAll: 1};
+    await tab.getByText(/^About acme\/storefront\/?#?41, Invoice payment/).first().waitFor();
+    assert.equal(await tab.getByRole('link', {name: /storefront.*41/}).count(), 0);
   }));
 
 for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {

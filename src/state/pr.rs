@@ -13,6 +13,26 @@ pub struct PrObserved {
     pub at: DateTime<Utc>,
 }
 
+/// How long a merge waits for a reviewer that is up and was asked at the READY's sha (#2830).
+pub(crate) const REVIEW_WAIT: chrono::Duration = chrono::Duration::minutes(30);
+
+/// Somebody asked to review a READY's sha who has not answered (`State::reviewing`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Reading {
+    pub agent: String,
+    /// When a merge stops waiting for it: past, it was not waited for any longer.
+    pub until: DateTime<Utc>,
+    /// It is not up yet: `until` is the end of its start, and once up it has `REVIEW_WAIT`.
+    pub starting: bool,
+}
+
+/// Who already has the review of a READY's sha (`State::review_taken`), by name.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ReviewTaken {
+    Reading(Vec<String>),
+    Reviewed(Vec<String>),
+}
+
 /// What keeps a worker's READY from taking a PR over from its implementer.
 #[derive(Debug, Clone, PartialEq)]
 enum TakeoverGap {
@@ -97,6 +117,102 @@ impl State {
         }
     }
 
+    /// Who still reviews `<repo>#<pr>` at its newest READY (#2830): each agent asked at that sha
+    /// that is up or starting and gave no review and no verdict there, nor at `head`, the commit
+    /// about to be merged. One that is blocked, or whose state cannot be read, counts: it may hold
+    /// a finding. The READY's sha, and nobody where the state is of a hub that keeps no `asked`.
+    pub(crate) fn reviewing(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        now: DateTime<Utc>,
+    ) -> Option<(String, Vec<Reading>)> {
+        let open = self.open_pr(repo, pr)?;
+        let sha = open.asked.first()?.sha.clone();
+        let reading = open
+            .asked
+            .iter()
+            .filter(|a| !a.answered(&[sha.as_str(), head]))
+            .filter(|a| crate::pr_lifecycle::author(open, &a.agent).is_none())
+            .filter_map(|a| self.reading(&a.agent, a.at, now))
+            .collect();
+        Some((sha, reading))
+    }
+
+    /// Who already has the review of `<repo>#<pr>` at its newest READY, and that sha: whoever
+    /// reads it and is still waited for, else whoever reviewed it there. `None` where another
+    /// reviewer is of use: no READY, nobody asked, or all of them gone or silent past their time.
+    pub(crate) fn review_taken(
+        &self,
+        repo: &str,
+        pr: u64,
+        now: DateTime<Utc>,
+    ) -> Option<(String, ReviewTaken)> {
+        use crate::pr_lifecycle::{ReviewState, author, newest_ready, same_sha};
+        let open = self.open_pr(repo, pr)?;
+        let (sha, _) = newest_ready(open)?;
+        let reading: Vec<String> = (self.reviewing(repo, pr, &sha, now).into_iter())
+            .filter(|(at, _)| same_sha(at, &sha))
+            .flat_map(|(_, reading)| reading)
+            .filter(|r| r.until > now)
+            .map(|r| r.agent)
+            .collect();
+        if !reading.is_empty() {
+            return Some((sha, ReviewTaken::Reading(reading)));
+        }
+        let mut answered: Vec<String> = (open.asked.iter())
+            .filter(|a| open.reviewed_by(&a.agent, &sha) && author(open, &a.agent).is_none())
+            .map(|a| a.agent.clone())
+            .collect();
+        if let ReviewState::Reviewed { sha: at, by, .. } = &open.review
+            && same_sha(at, &sha)
+            && !answered.contains(by)
+        {
+            answered.push(by.clone());
+        }
+        (!answered.is_empty()).then_some((sha, ReviewTaken::Reviewed(answered)))
+    }
+
+    /// `agent`, asked at `asked`, as somebody a merge waits for; `None` when it is gone, was
+    /// retired or never came.
+    fn reading(&self, agent: &str, asked: DateTime<Utc>, now: DateTime<Utc>) -> Option<Reading> {
+        use crate::presence::Life;
+        use crate::state::{Coming, GONE_AFTER, SpawnPhase};
+        let coming = self.coming(agent, now);
+        let up = match self.life(agent, now) {
+            Life::Up => true,
+            // It was up and may be back.
+            Life::Down { since } => {
+                now - since < GONE_AFTER
+                    && !matches!(coming, Coming::Starting | Coming::Failed)
+                    && self.agents.last_session(agent).is_some()
+            }
+            Life::Retiring | Life::Retired | Life::Gone { .. } => return None,
+            Life::Requested { .. } | Life::Unknown => false,
+        };
+        if up {
+            let since = self.spawn_of(agent).map_or(asked, |sp| match &sp.phase {
+                SpawnPhase::Up { answer } => answer.at,
+                SpawnPhase::Running { start } => start.at,
+                _ => sp.since,
+            });
+            return Some(Reading {
+                agent: agent.to_string(),
+                until: asked.max(since) + REVIEW_WAIT,
+                starting: false,
+            });
+        }
+        if coming != Coming::Starting {
+            return None;
+        }
+        Some(Reading {
+            agent: agent.to_string(),
+            until: self.start_ends(agent)?,
+            starting: true,
+        })
+    }
+
     /// Whether this `<repo>#<pr>` key's lifecycle ended, merged or closed. Terminal lifecycle
     /// state is the only done set: late verdicts or READYs cannot resurrect entries beside it.
     pub fn pr_ended(&self, key: &str) -> bool {
@@ -112,6 +228,78 @@ impl State {
             self.prs.get(key),
             Some(crate::pr_lifecycle::PrLifecycle::Ended(e)) if !e.closed
         )
+    }
+
+    /// How `<repo>#<pr>` ended, once it did.
+    pub(crate) fn ended_pr(&self, repo: &str, pr: u64) -> Option<&crate::pr_lifecycle::PrEnded> {
+        match self.prs.get(&Self::verdict_key(repo, pr))? {
+            crate::pr_lifecycle::PrLifecycle::Ended(end) => Some(end),
+            crate::pr_lifecycle::PrLifecycle::Open(_) => None,
+        }
+    }
+
+    /// Who is told what `by` said of a PR after its merge (#2830): the lead of its author and who
+    /// asked for the merge, each once and never `by` itself. For one that is gone, the agent that
+    /// took it over, else the first lead above that is up.
+    pub(crate) fn hears_late(&self, end: &crate::pr_lifecycle::PrEnded, by: &str) -> Vec<String> {
+        let lead = end.lead.clone().or_else(|| {
+            let author = end.ready_by.as_deref()?;
+            crate::state::lead_of_agent(self, author)
+        });
+        let mut out: Vec<String> = Vec::new();
+        for who in [lead, end.merged_by.clone()].into_iter().flatten() {
+            let now = self.hears_for(&who);
+            if now != by && !out.iter().any(|a| a == now) {
+                out.push(now.to_string());
+            }
+        }
+        out
+    }
+
+    /// Who is told how a PR ended (#3051): whoever sent its last READY, else that one's lead. None
+    /// is told of a merge it asked for itself, nor while nobody of them is up.
+    pub(crate) fn hears_end<'a>(
+        &'a self,
+        end: &'a crate::pr_lifecycle::PrEnded,
+    ) -> Option<&'a str> {
+        let author = self.hears_for(end.ready_by.as_deref()?);
+        let who = match (self.agents.contains_key(author), &end.lead) {
+            (false, Some(lead)) => self.hears_for(lead),
+            _ => author,
+        };
+        let asked = end.merged_by.as_deref().map(|by| (by, self.hears_for(by)));
+        let own = asked.is_some_and(|(by, now)| who == by || who == now);
+        (self.agents.contains_key(who) && !own).then_some(who)
+    }
+
+    /// Who hears what was for `who`: itself while it is up, else the agent that took it over, else
+    /// the first lead above that is up.
+    fn hears_for<'a>(&'a self, who: &'a str) -> &'a str {
+        let up = |a: &str| self.agents.contains_key(a);
+        let mut now = who;
+        // A handoff chain ends; the bound is for a record that says otherwise.
+        for _ in 0..16 {
+            match self.superseded(now).filter(|_| !up(now)) {
+                Some(next) => now = next,
+                None => break,
+            }
+        }
+        if up(now) {
+            return now;
+        }
+        self.chain(now).into_iter().find(|a| up(a)).unwrap_or(now)
+    }
+
+    /// Who asked the fleet for the merge of `<repo>#<pr>`: the newest request that was not
+    /// refused.
+    fn merge_asker(&self, repo: &str, pr: u64) -> Option<String> {
+        self.merges
+            .values()
+            .filter(|m| m.request.pr == pr && m.request.repo.eq_ignore_ascii_case(repo))
+            .filter(|m| m.result.as_ref().is_none_or(|r| r.ok))
+            .max_by_key(|m| m.since)
+            .map(|m| m.by.clone())
+            .filter(|by| crate::event::is_agent_id(by))
     }
 
     /// The canonical verdict state of `<repo>#<pr>`, while the PR lifecycle is open.
@@ -150,6 +338,14 @@ impl State {
         };
         let number: u64 = n.parse().ok()?;
         (n.bytes().all(|c| c.is_ascii_digit()) && !n.starts_with('0')).then_some((repo, number))
+    }
+
+    /// The reference [`State::referred_pr`] reads as the pull request `n` of `repo`.
+    pub(crate) fn pr_reference(&self, repo: &str, n: u64) -> String {
+        match self.numbers_apart(repo) {
+            true => format!("{repo}#pr{n}"),
+            false => format!("{repo}#{n}"),
+        }
     }
 
     /// Whether `reference` is the pull request `<repo>#<pr>`.
@@ -218,6 +414,36 @@ impl State {
             .values()
             .filter(|sp| sp.request.agent == agent && self.reviews_pr(sp, repo, pr, None))
             .max_by_key(|sp| sp.since)
+    }
+
+    /// #2882: the pull requests the records say `agent` reviewed, and those reviewed at `sha`:
+    /// by a host's spawn of a reviewer, a posted review, or a naming. Which repository to ask
+    /// about a commit, never a proof of it.
+    pub(crate) fn reviewed_prs(&self, agent: Option<&str>, sha: &str) -> Vec<(String, u64)> {
+        use crate::pr_lifecycle::{PrLifecycle, same_sha};
+        let theirs = |id: &str| agent == Some(id);
+        let mut out = std::collections::BTreeSet::new();
+        for sp in self.spawns.values().filter(|sp| crate::state::made(sp)) {
+            if let Some((_, slug, pr, at)) = crate::state::made_parts(&sp.request.why)
+                && (theirs(&sp.request.agent) || same_sha(&at, sha))
+            {
+                out.insert((slug.to_ascii_lowercase(), pr));
+            }
+        }
+        for (key, pr) in &self.prs {
+            let (posts, named) = match pr {
+                PrLifecycle::Open(o) => (&o.recorded_reviews, o.named_reviewer.as_ref()),
+                PrLifecycle::Ended(e) => (&e.recorded_reviews, None),
+            };
+            if (posts.iter().any(|p| theirs(&p.by) || same_sha(&p.sha, sha))
+                || named.is_some_and(|n| theirs(&n.reviewer)))
+                && let Some((slug, n)) = key.rsplit_once('#')
+                && let Ok(n) = n.parse()
+            {
+                out.insert((slug.to_string(), n));
+            }
+        }
+        out.into_iter().collect()
     }
 
     /// Whether the fold takes this observation: not a late older one, nor a move GitHub never
@@ -637,7 +863,7 @@ impl State {
     /// it at this sha nor a lead or root (the implementer's chain, or a domain-lead or
     /// root-coordinator anywhere). `None` when it counts. A `CHANGES` is a veto — anyone's
     /// counts — so a refused writer can never lose the right to stop a merge.
-    fn verdict_refused(
+    pub(crate) fn verdict_refused(
         &self,
         writer: &str,
         d: &crate::event::ReviewVerdict,
@@ -832,6 +1058,7 @@ impl State {
                     let observed = self.pr_states.get(&key).map(|o| PrEvent::Observed {
                         phase: o.state.state,
                         head: o.state.head.clone(),
+                        by: self.merge_asker(&slug, pr),
                         at: o.at,
                     });
                     one.push((
@@ -876,6 +1103,7 @@ impl State {
                         PrEvent::Observed {
                             phase: d.state,
                             head: d.head.clone(),
+                            by: self.merge_asker(&d.repo, d.pr),
                             at: ts,
                         },
                     ));
@@ -1037,12 +1265,19 @@ impl State {
                 }
             }
             Known::MergeDone(d) => {
+                // The writer merged it on its own machine, or for a batch it started; a host did
+                // it for who asked.
+                let by = match crate::event::is_agent_id(&e.actor.id) {
+                    true => Some(e.actor.id.clone()),
+                    false => self.merge_asker(&d.repo, d.pr),
+                };
                 one.push((
                     Self::verdict_key(&d.repo, d.pr),
                     PrEvent::MergeDone {
                         sha: d.sha.clone(),
                         commit: d.commit.clone(),
                         skip_review: d.skip_review.clone(),
+                        by,
                         at: ts,
                     },
                 ));
@@ -1479,7 +1714,7 @@ impl State {
 
 /// Whether `text` names the PR `key` (`<owner>/<repo>#<n>`, or `#<n>` of any repository) as a
 /// whole: `o/r#12` is named neither by `o/r#123` nor by `foo/r#12`'s tail.
-fn names_pr(text: &str, key: &str) -> bool {
+pub(super) fn names_pr(text: &str, key: &str) -> bool {
     let slug = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
     text.match_indices(key).any(|(i, m)| {
         !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit())
@@ -2840,6 +3075,300 @@ mod tests {
         .re(&req.id)
         .into_event();
         [req, result]
+    }
+
+    fn posted(by: &str, sha: &str) -> Event {
+        let mut e = ev(
+            ActorKind::Agent,
+            Known::ReviewPosted(crate::event::ReviewPosted {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: sha.into(),
+                findings: 0,
+            }),
+        );
+        e.actor.id = by.into();
+        e.into_event()
+    }
+
+    const RV: [&str; 2] = ["agent:h/s/rv-1", "agent:h/s/rv-2"];
+
+    /// o/r#7 with a READY, and both of `RV` spawned, up and named, one after the other.
+    fn two_asked() -> State {
+        let mut s = leads();
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
+        for rv in RV {
+            for e in spawned("agent:h/s/lead", rv, None) {
+                s.apply(&e);
+            }
+            s.apply(&agent_up(rv));
+            s.apply(&naming("agent:h/s/lead", rv));
+        }
+        s
+    }
+
+    /// Who is waited for at `head`, and whether its time is over at `now`.
+    fn waited(s: &State, head: &str, now: DateTime<Utc>) -> Vec<(String, bool)> {
+        let read = s.reviewing("o/r", 7, head, now);
+        let read = read.map(|(_, r)| r).unwrap_or_default();
+        read.into_iter().map(|r| (r.agent, r.until < now)).collect()
+    }
+
+    /// #2830: one posted review settles the sha and says nothing of the others asked at it. A
+    /// naming replaced by a newer one still counts.
+    #[test]
+    fn everybody_asked_at_the_readys_sha_is_waited_for_until_it_answers() {
+        let moved = "ffffffffffffffffffffffffffffffffffffffff";
+        let other = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let is = |rv: &str| (rv.to_string(), false);
+        let mut s = two_asked();
+        assert_eq!(waited(&s, PR_SHA, Utc::now()), [is(RV[0]), is(RV[1])]);
+        s.apply(&posted(RV[1], PR_SHA));
+        let open = s.open_pr("o/r", 7).unwrap();
+        assert!(matches!(
+            open.review,
+            crate::pr_lifecycle::ReviewState::Reviewed { .. }
+        ));
+        assert_eq!(waited(&s, PR_SHA, Utc::now()), [is(RV[0])]);
+
+        // Its answer: at the READY's sha, or at the head about to be merged, and at no other.
+        for (sha, head, answers) in [
+            (PR_SHA, PR_SHA, true),
+            (PR_SHA, moved, true),
+            (moved, moved, true),
+            (moved, PR_SHA, false),
+            (other, moved, false),
+        ] {
+            for event in [posted(RV[0], sha), verdict_by_agent(RV[0], sha)] {
+                let mut s = s.clone();
+                s.apply(&event);
+                let left = waited(&s, head, Utc::now());
+                assert_eq!(left.is_empty(), answers, "{sha} at {head}: {left:?}");
+            }
+        }
+
+        // A READY at another sha asks only whoever is named now.
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, moved));
+        assert_eq!(waited(&s, moved, Utc::now()), [is(RV[1])]);
+        s.apply(&posted(RV[0], PR_SHA));
+        assert_eq!(waited(&s, moved, Utc::now()), [is(RV[1])]);
+    }
+
+    #[test]
+    fn a_reviewer_is_waited_for_thirty_minutes_once_it_is_up_and_not_when_it_is_gone() {
+        let second = chrono::Duration::seconds(1);
+        let mut s = two_asked();
+        s.apply(&posted(RV[1], PR_SHA));
+        let until = s.reviewing("o/r", 7, PR_SHA, Utc::now()).unwrap().1[0].until;
+        let asked = s.open_pr("o/r", 7).unwrap().asked[0].at;
+        assert_eq!(until, asked + REVIEW_WAIT);
+        assert_eq!(waited(&s, PR_SHA, until), [(RV[0].to_string(), false)]);
+        // Past it, it is still named: the merge says for whom it waited no longer.
+        assert_eq!(
+            waited(&s, PR_SHA, until + second),
+            [(RV[0].to_string(), true)]
+        );
+        // Blocked, or not readable: it may hold a finding.
+        for state in [AgentState::Blocked, AgentState::Unknown] {
+            let mut s = s.clone();
+            s.agents.get_mut(RV[0]).unwrap().state = state;
+            assert_eq!(waited(&s, PR_SHA, Utc::now()).len(), 1);
+        }
+        // Down: it may be back within ten minutes, then it is gone.
+        let mut down = s.clone();
+        let mut e = ev(
+            ActorKind::Host,
+            Known::AgentDown(crate::event::AgentDown {
+                agent: RV[0].into(),
+                reason: Some("closed".into()),
+                session: None,
+            }),
+        );
+        e.actor.id = "host:h".into();
+        let e = e.into_event();
+        down.apply(&e);
+        assert!(!down.agents.contains_key(RV[0]));
+        assert_eq!(waited(&down, PR_SHA, e.ts + second).len(), 1);
+        assert!(waited(&down, PR_SHA, e.ts + crate::state::GONE_AFTER).is_empty());
+        // Its author now: nobody waits for an author.
+        let mut author = s.clone();
+        if let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = author.prs.get_mut("o/r#7") {
+            open.implementer_predecessors.push(RV[0].into());
+        }
+        assert!(waited(&author, PR_SHA, Utc::now()).is_empty());
+        // A state of an older hub names nobody.
+        if let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get_mut("o/r#7") {
+            open.asked.clear();
+        }
+        assert_eq!(s.reviewing("o/r", 7, PR_SHA, Utc::now()), None);
+    }
+
+    /// #2830: what a queued `--reviews` spawn asks before it starts one more.
+    #[test]
+    fn a_review_is_taken_while_somebody_reads_it_and_once_it_is_answered() {
+        let names = |rv: &[&str]| rv.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        let taken = |s: &State, now| s.review_taken("o/r", 7, now);
+        let reads = |rv: &[&str]| Some((PR_SHA.to_string(), ReviewTaken::Reading(names(rv))));
+        let answered = |rv: &[&str]| Some((PR_SHA.to_string(), ReviewTaken::Reviewed(names(rv))));
+        let mut s = leads();
+        assert_eq!(taken(&s, Utc::now()), None, "no pull request");
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
+        assert_eq!(taken(&s, Utc::now()), None, "nobody asked");
+
+        let mut s = two_asked();
+        assert_eq!(taken(&s, Utc::now()), reads(&RV));
+        // Silent past its time: the merge waits no longer, and a replacement may start.
+        let late = Utc::now() + REVIEW_WAIT + chrono::Duration::minutes(1);
+        assert_eq!(taken(&s, late), None);
+        // Gone: an empty list of readers does not say that it is reviewed.
+        let mut gone = s.clone();
+        for rv in RV {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::AgentDown(crate::event::AgentDown {
+                    agent: rv.into(),
+                    reason: Some("closed".into()),
+                    session: None,
+                }),
+            );
+            e.actor.id = "host:h".into();
+            gone.apply(&e.into_event());
+        }
+        let after = Utc::now() + crate::state::GONE_AFTER;
+        let (_, left) = gone.reviewing("o/r", 7, PR_SHA, after).unwrap();
+        assert!(left.is_empty());
+        assert_eq!(taken(&gone, after), None);
+
+        s.apply(&posted(RV[1], PR_SHA));
+        assert_eq!(taken(&s, Utc::now()), reads(&RV[..1]), "one still reads");
+        assert_eq!(taken(&s, late), answered(&RV[1..]), "the other is silent");
+        // A READY at another sha owes a new review.
+        let mut moved = s.clone();
+        let next = "ffffffffffffffffffffffffffffffffffffffff";
+        moved.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, next));
+        let read = ReviewTaken::Reading(names(&RV[1..]));
+        assert_eq!(taken(&moved, Utc::now()), Some((next.into(), read)));
+        assert_eq!(taken(&moved, late), None);
+        s.apply(&posted(RV[0], PR_SHA));
+        assert_eq!(taken(&s, Utc::now()), answered(&RV));
+    }
+
+    /// #2830: one that says it does not review is waited for no longer, and has reviewed nothing:
+    /// only whoever posted is named, and where nobody did a queued reviewer starts.
+    #[test]
+    fn a_reviewer_that_stopped_has_not_reviewed() {
+        let (with_spawn, own, _) = running_review();
+        let (id, spawn) = with_spawn.spawns.iter().next().unwrap();
+        let mut s = leads();
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
+        let request = Known::SpawnRequested(Box::new(spawn.request.clone()));
+        let mut req = ev(ActorKind::Host, request);
+        req.id = id.clone();
+        s.apply(&req.into_event());
+        s.apply(&agent_up(&own));
+        let stop = Known::MsgSent(crate::event::MsgSent {
+            to: "agent:h/s/lead".into(),
+            kind: "BLOCKED".into(),
+            reference: "o/r#7".into(),
+            text: "HEAD is aaaa1111aaaa1111, not 01234567: not reviewed".into(),
+            closes: Vec::new(),
+            group: None,
+            answer_by: None,
+        });
+        let stop = from(&own, stop).into_event();
+        s.apply(&stop);
+        let asked = &s.open_pr("o/r", 7).unwrap().asked;
+        assert!(asked[0].agent == own && asked[0].answered(&[PR_SHA]));
+        assert_eq!(s.review_taken("o/r", 7, Utc::now()), None);
+
+        s.apply(&agent_up(RV[0]));
+        s.apply(&naming("agent:h/s/lead", RV[0]));
+        let taken = |s: &State| s.review_taken("o/r", 7, Utc::now()).map(|(_, t)| t);
+        let second = || vec![RV[0].to_string()];
+        assert_eq!(taken(&s), Some(ReviewTaken::Reading(second())));
+        s.apply(&posted(RV[0], PR_SHA));
+        assert_eq!(taken(&s), Some(ReviewTaken::Reviewed(second())));
+    }
+
+    #[test]
+    fn a_reviewer_that_starts_is_waited_for_as_long_as_a_start_takes() {
+        let mut s = leads();
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
+        let [req, mut ok] = spawned("agent:h/s/lead", RV[0], None);
+        ok.ts += chrono::Duration::minutes(5);
+        s.apply(&req);
+        s.apply(&naming("agent:h/s/lead", RV[0]));
+        let end = req.ts + crate::state::REQUEST_MAX_AGE;
+        let (_, read) = s.reviewing("o/r", 7, PR_SHA, end).unwrap();
+        assert_eq!(
+            read,
+            [Reading {
+                agent: RV[0].into(),
+                until: end,
+                starting: true
+            }]
+        );
+        let late = end + chrono::Duration::seconds(1);
+        assert!(waited(&s, PR_SHA, late).is_empty(), "it never came");
+        // Up: thirty minutes from then, not from the naming.
+        s.apply(&ok);
+        s.apply(&agent_up(RV[0]));
+        let (_, read) = s.reviewing("o/r", 7, PR_SHA, Utc::now()).unwrap();
+        assert_eq!(
+            (read[0].until, read[0].starting),
+            (ok.ts + REVIEW_WAIT, false)
+        );
+    }
+
+    /// Also when its spawn folds after the named one's post settled the sha.
+    #[test]
+    fn the_hosts_own_reviewer_is_waited_for_beside_the_named_one_that_posted() {
+        let (with_spawn, own, _) = running_review();
+        let (id, spawn) = with_spawn.spawns.iter().next().unwrap();
+        for settled_first in [true, false] {
+            let mut s = leads();
+            s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
+            let mut req = ev(
+                ActorKind::Host,
+                Known::SpawnRequested(Box::new(spawn.request.clone())),
+            );
+            req.id = id.clone();
+            let req = req.into_event();
+            let others = [
+                agent_up(RV[0]),
+                naming("agent:h/s/lead", RV[0]),
+                posted(RV[0], PR_SHA),
+            ];
+            if !settled_first {
+                s.apply(&req);
+            }
+            others.iter().for_each(|e| s.apply(e));
+            if settled_first {
+                s.apply(&req);
+            }
+            s.apply(&agent_up(&own));
+            assert_eq!(waited(&s, PR_SHA, Utc::now()), [(own.clone(), false)]);
+            s.apply(&posted(&own, PR_SHA));
+            assert!(waited(&s, PR_SHA, Utc::now()).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_list_of_those_asked_is_bounded_and_the_oldest_goes_first() {
+        let mut s = leads();
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
+        for n in 0..10 {
+            s.apply(&naming("agent:h/s/lead", &format!("agent:h/s/rv-{n}")));
+        }
+        for n in 0..6 {
+            s.apply(&posted("agent:h/s/rv-9", &format!("{n}").repeat(40)));
+        }
+        let asked = &s.open_pr("o/r", 7).unwrap().asked;
+        assert_eq!(
+            (asked.len(), asked[0].agent.as_str()),
+            (8, "agent:h/s/rv-2")
+        );
+        assert_eq!(asked[7].said.len(), 4);
     }
 
     fn agent_up(id: &str) -> Event {
@@ -4394,6 +4923,7 @@ mod tests {
                 text: format!("gates green at {sha}"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         e.actor.id = "agent:h/s/dv-7".into();
@@ -4582,6 +5112,7 @@ mod tests {
                     text: text.into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event()
@@ -4606,6 +5137,22 @@ mod tests {
             "the attempt failed rather than finished: {:?}",
             s.open_pr("o/r", 7).unwrap().review
         );
+        // #2830: nobody waits for one that said it does not review, also after a second stop, which
+        // leaves its attempt running.
+        s.apply(&agent_up(&reviewer));
+        assert!(waited(&s, PR_SHA, Utc::now()).is_empty());
+        // Nor is the sha reviewed: a queued reviewer is still of use.
+        assert_eq!(s.review_taken("o/r", 7, Utc::now()), None);
+        let (mut twice, ..) = running_review();
+        twice.apply(&agent_up(&reviewer));
+        assert_eq!(waited(&twice, PR_SHA, Utc::now()).len(), 1);
+        if let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = twice.prs.get_mut("o/r#7") {
+            open.review_mismatches.push(PR_SHA.into());
+        }
+        twice.apply(&blocked(&reviewer, "o/r#7", mismatch));
+        let review = &twice.open_pr("o/r", 7).unwrap().review;
+        assert!(matches!(review, ReviewState::Running { .. }), "{review:?}");
+        assert!(waited(&twice, PR_SHA, Utc::now()).is_empty());
     }
 
     #[test]
@@ -5542,6 +6089,66 @@ mod tests {
             "a late verdict resurrected the lifecycle"
         );
         assert_eq!(s.implementer_of("o/r", 7), None);
+    }
+
+    /// #2725: `merge` writes the title of a PR no tick saw as a `pr.state` beside its
+    /// `merge.done`. The merge is over by then: nothing but the observation itself changes, so
+    /// no lifecycle, task, tell or card moves a second time.
+    #[test]
+    fn a_title_written_beside_merge_done_moves_nothing_a_second_time() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let lead = "agent:h/s/lead";
+        let mut s = State::default();
+        s.apply(&role(lead, Level::DomainLead));
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, sha));
+        s.apply(&verdict_by(lead, crate::event::Verdict::Ready, sha));
+        // The task of its implementer, and an open card about the PR.
+        let worker = "agent:h/s/dv-7";
+        for (ty, data) in [
+            ("task.created", serde_json::json!({"title": "a task"})),
+            ("task.assigned", serde_json::json!({"agent": worker})),
+            (
+                "ask.raised",
+                serde_json::json!({"question": "Merge o/r#7?", "options": ["yes", "no"]}),
+            ),
+        ] {
+            let body = serde_json::from_value(serde_json::json!({"type": ty, "data": data}));
+            s.apply(&agent_ev(body.unwrap()).task("task:r/1").into_event());
+        }
+        assert_eq!((s.tasks.len(), s.asks.len()), (1, 1));
+        let done = agent_ev(Known::MergeDone(MergeDone {
+            repo: "o/r".into(),
+            pr: 7,
+            sha: sha.into(),
+            commit: Some("m1".into()),
+            skip_review: None,
+        }))
+        .into_event();
+        s.apply(&done);
+        let rest = |s: &State| {
+            let mut v = serde_json::to_value(s).unwrap();
+            for own in ["pr_states", "last"] {
+                v.as_object_mut().unwrap().remove(own);
+            }
+            v
+        };
+        let before = rest(&s);
+        let mut title = agent_ev(Known::PrState(PrState {
+            repo: "o/r".into(),
+            pr: 7,
+            state: crate::event::PrPhase::Merged,
+            head: Some(sha.into()),
+            checks: None,
+            review: None,
+            mergeable: None,
+            ci: None,
+            title: crate::event::ForgeTitle::said("A title"),
+        }))
+        .into_event();
+        title.ts = done.ts;
+        s.apply(&title);
+        assert!(s.pr_states.contains_key("o/r#7"));
+        assert_eq!(rest(&s), before);
     }
 
     const OLD: &str = "agent:h/s/old";

@@ -1133,6 +1133,8 @@ impl ReviewHub {
             sock.spawn(
                 Self::bin(h, &addr)
                     .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+                    // The hub reads a verdict's PR head itself: a test that gives one puts it here.
+                    .env("AGENT_FLEET_GH", h.join("gh"))
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null()),
                 &watch,
@@ -1275,14 +1277,15 @@ fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
     );
 }
 
-/// #1268: without `--no-wait` the reviewer is named once the host answers that it is up; a spawn
-/// that failed exits non-zero and leaves the earlier naming.
+/// #2830, #1268: without `--no-wait` the reviewer is named as soon as its spawn is asked for where
+/// nobody is named, else once the host answers that it is up; a spawn that failed exits non-zero
+/// and leaves the earlier naming.
 #[test]
-fn a_waited_reviews_spawn_names_the_reviewer_only_once_it_is_up() {
+fn a_waited_reviews_spawn_names_its_reviewer_over_nobody_at_once_and_over_another_once_up() {
     use std::time::{Duration, Instant};
     let fleet = ReviewHub::start(&[]);
     // Runs the spawn of `agent`, answers it as the host, and returns how it ended.
-    let spawn = |n: u32, name: &str, ok: bool| {
+    let spawn = |n: u32, name: &str, ok: bool, over_another: bool| {
         let agent = format!("agent:h/s/{name}");
         let mut cli = fleet
             .cli()
@@ -1310,6 +1313,14 @@ fn a_waited_reviews_spawn_names_the_reviewer_only_once_it_is_up() {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        // The naming follows the request at once; over an earlier one it must not come.
+        let soon = Instant::now() + Duration::from_secs(10);
+        while fleet.named().is_empty() && Instant::now() < soon {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if over_another {
+            std::thread::sleep(Duration::from_millis(500));
+        }
         let before = fleet.named();
         let answer = if ok {
             serde_json::json!({ "agent": agent, "ok": true, "pane": "w:1", "worktree": "/w" })
@@ -1319,18 +1330,84 @@ fn a_waited_reviews_spawn_names_the_reviewer_only_once_it_is_up() {
         fleet.post(n, "host:h", "spawn.result", answer, Some(&id));
         (before, cli.wait_with_output().unwrap())
     };
-    let (before, out) = spawn(1, "o-one", true);
+    // The first fails while it is the only one named; the next that comes up takes its place.
+    let (before, out) = spawn(1, "o-none", false, false);
+    assert_eq!(before, "agent:h/s/o-none", "named while it starts");
+    assert!(!out.status.success());
+
+    let (before, out) = spawn(2, "o-one", true, true);
     let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(before, "", "named before it was up");
+    assert_eq!(
+        before, "agent:h/s/o-none",
+        "one is named: not before it is up"
+    );
     assert!(out.status.success(), "{err}");
     assert!(!err.contains("is not named"), "{err}");
     assert_eq!(fleet.named(), "agent:h/s/o-one");
 
-    let (_, out) = spawn(2, "o-two", false);
+    let (_, out) = spawn(3, "o-two", false, true);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{err}");
     assert!(err.contains("spawn failed: no pane"), "{err}");
     assert_eq!(fleet.named(), "agent:h/s/o-one", "the earlier naming stays");
+}
+
+/// #2830: after the merge `review-posted` and `verdict CHANGES` are recorded and say so with exit
+/// code 0, the CHANGES also on the PR; no other answer asks for a retry that cannot land.
+#[test]
+fn a_review_after_the_merge_is_recorded_and_says_who_hears_it() {
+    const SHA: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    let fleet = ReviewHub::start(&[]);
+    let said = fleet.home.path().join("gh.log");
+    let gh = fleet.home.path().join("gh");
+    write_script(
+        &gh,
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*headRefOid*) echo {SHA} ;;\n*) echo \"$@\" >> '{}' ;;\nesac\n",
+            said.display()
+        ),
+    );
+    let run = |me: &str, args: &[&str]| {
+        let out = fleet
+            .cli()
+            .env("AGENT_FLEET_GH", &gh)
+            .args(["--as", me])
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), err)
+    };
+    let ready = serde_json::json!({ "to": "agent:h/s/lead", "kind": "READY", "ref": "o/r#7",
+        "text": format!("done {SHA}") });
+    fleet.post(1, "agent:h/s/dv", "msg.sent", ready, None);
+    let (ok, err) = run("agent:h/s/dv", &["verdict", "o/r#7", "READY", SHA]);
+    assert!(
+        !ok && !err.contains("again") && !err.contains("retry"),
+        "{err}"
+    );
+    let done = serde_json::json!({ "repo": "o/r", "pr": 7, "sha": SHA, "commit": "m" });
+    fleet.post(2, "agent:h/s/lead", "merge.done", done, None);
+
+    let rv = "agent:h/s/rv";
+    let (ok, err) = run(rv, &["review-posted", "o/r#7", SHA, "2"]);
+    assert!(ok, "{err}");
+    assert!(err.contains("o/r#7 was merged at"), "{err}");
+    assert!(err.contains("tells agent:h/s/lead"), "{err}");
+    assert!(!said.exists(), "a post writes no comment itself");
+    let (ok, err) = run(rv, &["verdict", "o/r#7", "CHANGES", SHA]);
+    assert!(ok, "{err}");
+    assert!(err.contains("recorded; o/r#7 was merged at"), "{err}");
+    let comment = std::fs::read_to_string(&said).unwrap();
+    assert!(comment.contains("CHANGES"), "{comment}");
+    let (ok, err) = run("agent:h/s/lead", &["verdict", "o/r#7", "READY", SHA]);
+    assert!(!ok, "{err}");
+    assert!(
+        err.contains("was merged at") && !err.contains("again"),
+        "{err}"
+    );
+    let late = &fleet.state()["prs"]["o/r#7"];
+    assert!(late.to_string().contains("\"late\":[{"), "{late}");
 }
 
 /// #1268, #565: with `[review] max_waiting` PRs waiting for a review an ordinary spawn is queued,
@@ -1366,6 +1443,124 @@ fn the_review_backlog_queues_an_ordinary_spawn_and_not_a_reviews_one() {
     assert_eq!(state["queued"].as_object().unwrap().len(), 1, "{state}");
     assert_eq!(state["spawns"].as_object().unwrap().len(), 1, "{state}");
     assert_eq!(fleet.named(), "agent:h/s/o-rv7");
+}
+
+/// #3033: the retry of a queued spawn reads the rules anew, so a second host listed after it was
+/// queued takes it, once.
+#[test]
+fn a_queued_spawn_goes_to_the_second_host_its_rule_lists() {
+    let machine = serde_json::json!({ "load1": 0.1, "load5": 0.1, "load15": 0.1, "cores": 8,
+        "memory_used": 1_000_000_000u64, "memory_total": 32_000_000_000u64 });
+    let report = |host: &str, free: u64| {
+        serde_json::json!({ "host": host, "disk_free": free, "disk_total": 1_000_000_000_000u64,
+            "agents": 0, "machine": machine, "repos": ["o/r"] })
+    };
+    let lead = "agent:h/s/lead";
+    for listed_first in [true, false] {
+        let fleet = ReviewHub::start(&[]);
+        let toml = fleet.home.path().join("repo/.agent-fleet/fleet.toml");
+        // `post` writes under the project `p`: the session the hosts then say they run.
+        let src = std::fs::read_to_string(&toml).unwrap();
+        let src = src.replace("session = \"s\"", "session = \"p\"");
+        std::fs::write(&toml, &src).unwrap();
+        let list = || std::fs::write(&toml, format!("{src}host = [\"h\", \"far\"]\n")).unwrap();
+        fleet.post(1, "host:h", "host.health", report("h", 6_000_000_000), None);
+        let far = |n, free| fleet.post(n, "host:far", "host.health", report("far", free), None);
+        far(2, 6_000_000_000);
+        if listed_first {
+            list();
+        }
+        let out = fleet.spawn(lead, &["--title", "fix it"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        let state = fleet.state();
+        let (id, entry) = state["queued"].as_object().unwrap().iter().next().unwrap();
+        let kept: Vec<&str> = (entry["request"]["args"].as_array().unwrap().iter())
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        let end = ["--no-queue", "--no-wait", "--queued", id.as_str()];
+        // What the host's queue runs (`queued::retry_args`).
+        let retry = || {
+            let args = [&["--as", lead][..], &kept, &end].concat();
+            fleet.cli().args(args).output().unwrap()
+        };
+        assert_eq!(retry().status.code(), Some(75), "no host has room yet");
+        far(3, 900_000_000_000);
+        if !listed_first {
+            let out = retry();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(75), "nothing names far: {err}");
+            assert!(err.contains("--host far"), "{err}");
+            list();
+        }
+        let out = retry();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        // A second retry of the entry starts nothing more.
+        retry();
+        let state = fleet.state();
+        let spawns = state["spawns"].as_object().unwrap();
+        assert_eq!(spawns.len(), 1, "{state}");
+        let asked = spawns.values().next().unwrap();
+        assert_eq!(asked["request"]["host"], "far", "{state}");
+        let phase = &state["queued"][id]["phase"];
+        assert_eq!(
+            (&phase["phase"], &phase["outcome"]),
+            (&"left".into(), &"started".into())
+        );
+    }
+}
+
+/// #2830: the retry of a queued `--reviews` spawn starts nobody where somebody reads the READY or
+/// has answered it, with room or without; one that a lead types still goes on.
+#[test]
+fn a_queued_reviews_spawn_is_not_needed_once_somebody_has_the_review() {
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    let (lead, rv) = ("agent:h/s/lead", "agent:h/s/rv");
+    let full = r#"{"host":"h","disk_free":2000000000,"disk_total":1000000000000,"agents":0}"#;
+    let fleet = ReviewHub::start(&[("host.health", full)]);
+    let ready = serde_json::json!({ "to": lead, "kind": "READY", "ref": "o/r#7",
+        "text": format!("done {SHA}") });
+    fleet.post(1, "agent:h/s/dv", "msg.sent", ready, None);
+    let typed = ["--reviews", "o/r#7", "--profile", "opus"];
+    let out = fleet.spawn(lead, &typed);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let state = fleet.state();
+    let (id, entry) = state["queued"].as_object().unwrap().iter().next().unwrap();
+    let kept: Vec<&str> = (entry["request"]["args"].as_array().unwrap().iter())
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let end = ["--no-queue", "--no-wait", "--queued", id.as_str()];
+    // What the host's queue runs (`queued::retry_args`).
+    let retry = || {
+        let args = [&["--as", lead][..], &kept, &end].concat();
+        let out = fleet.cli().args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let last = err.lines().last().unwrap_or_default().to_string();
+        (out.status.code(), last)
+    };
+    let (code, err) = retry();
+    assert_eq!(code, Some(75), "nobody was asked: it waits for room: {err}");
+
+    let named = serde_json::json!({ "repo": "o/r", "pr": 7, "reviewer": rv });
+    fleet.post(2, lead, "review.named", named, None);
+    let up = serde_json::json!({ "agent": rv, "host": "h", "state": "working" });
+    fleet.post(3, "host:h", "agent.up", up, None);
+    let reads = format!("not started: {rv} already reviews o/r#7 at 01234567");
+    assert_eq!(retry(), (Some(80), reads));
+    let out = fleet.spawn(lead, &[&typed[..], &["--no-queue"]].concat());
+    assert_eq!(out.status.code(), Some(75), "a lead's own second reviewer");
+
+    let posted = serde_json::json!({ "repo": "o/r", "pr": 7, "sha": SHA, "findings": 0 });
+    fleet.post(4, rv, "review.posted", posted, None);
+    let read = format!("not started: o/r#7 is already reviewed at 01234567 by {rv}");
+    assert_eq!(retry(), (Some(80), read));
+    let state = fleet.state();
+    assert!(
+        state["spawns"].as_object().is_none_or(|s| s.is_empty()),
+        "{state}"
+    );
 }
 
 /// #1830: `--give-up --host` asks as the pane's own agent whatever `--as` says, since who asks is
@@ -3690,5 +3885,141 @@ fn the_guard_answers_antigravity_in_its_own_form() {
     for call in [run_command("pkill -0 -f no-such-probe"), "not json".into()] {
         let said: serde_json::Value = serde_json::from_str(&hook(&call)).unwrap();
         assert_eq!(said["decision"], "deny", "{call}");
+    }
+}
+
+/// #2725: the hub takes a `merge.done` and refuses the title written beside it: the PR is merged,
+/// the title is tried once and one line says so. A hub that takes both has the title.
+#[test]
+fn a_merge_whose_title_the_hub_refuses_is_still_a_merge() {
+    use std::io::Read as _;
+    use std::sync::{Arc, Mutex};
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    for refuses in [false, true] {
+        let fleet = ReviewHub::start(&[]);
+        let h = fleet.home.path();
+        let gh = h.join("gh");
+        write_script(
+            &gh,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *contents*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;; esac\necho '{{\"state\":\"MERGED\",\"headRefOid\":\"{sha}\",\"baseRefName\":\"main\",\"mergeable\":\"UNKNOWN\",\"mergeCommit\":{{\"oid\":\"m1\"}},\"title\":\"A title\"}}'\n"
+            ),
+        );
+        // The hub behind a door that sees every request, one a connection.
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = door.local_addr().unwrap().to_string();
+        let tried = Arc::new(Mutex::new(0));
+        let (hub, count) = (fleet.addr.clone(), tried.clone());
+        std::thread::spawn(move || {
+            for mut c in door.incoming().flatten() {
+                let (mut asked, mut buf) = (Vec::new(), [0; 4096]);
+                let (head, body) = loop {
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    asked.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&asked).into_owned();
+                    if n == 0 {
+                        break (text, String::new());
+                    }
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().unwrap())
+                    });
+                    if body.len() >= length.unwrap_or(0) {
+                        break (head.to_string(), body.to_string());
+                    }
+                };
+                if body.contains("\"pr.state\"") {
+                    *count.lock().unwrap() += 1;
+                    if refuses {
+                        let _ = write!(
+                            c,
+                            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 19\r\nconnection: close\r\n\r\n{{\"error\":\"refused\"}}"
+                        );
+                        continue;
+                    }
+                }
+                let lines: Vec<_> = (head.lines())
+                    .filter(|l| !l.to_ascii_lowercase().starts_with("connection:"))
+                    .collect();
+                let Ok(mut on) = std::net::TcpStream::connect(&hub) else {
+                    continue;
+                };
+                let _ = write!(
+                    on,
+                    "{}\r\nconnection: close\r\n\r\n{body}",
+                    lines.join("\r\n")
+                );
+                let _ = std::io::copy(&mut on, &mut c);
+            }
+        });
+        let out = ReviewHub::bin(h, &at)
+            .env("AGENT_FLEET_GH", &gh)
+            .args(["--as", "agent:h/s/lead", "merge", "o/r#7", sha])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(*tried.lock().unwrap(), 1, "one try: {err}");
+        let lines = err.lines().filter(|l| l.contains("title was not logged"));
+        assert_eq!(lines.count(), usize::from(refuses), "{err}");
+        let state = fleet.state();
+        let title = &state["pr_states"]["o/r#7"]["state"]["title"];
+        assert_eq!(title.as_str(), (!refuses).then_some("A title"), "{state}");
+        let spool = h.join("data/agent-fleet/spool.jsonl");
+        let left = std::fs::read_to_string(spool).unwrap_or_default();
+        assert!(!left.contains("pr.state"), "sent again later: {left}");
+    }
+}
+
+/// #2894: agy's own payload, with what the fleet's hook line sets for one that asks nothing.
+#[test]
+fn the_guard_of_an_antigravity_that_asks_nothing_refuses_more() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (tree, scratch) = (root.join("a tree"), root.join("it's"));
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let hook = |line: &str, wide: bool| {
+        let call = serde_json::json!({ "cwd": tree, "toolCall": {
+            "name": "run_command", "args": { "CommandLine": line } } });
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        cmd.args(["hook", "bash", "--agy"])
+            .env("HOME", &root)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("TMPDIR", &scratch)
+            .current_dir(&tree)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        for name in ["INSTANCE", "HOME", "CONFIG_DIR", "WIDE", "TREE", "SCRATCH"] {
+            cmd.env_remove(format!("AGENT_FLEET_{name}"));
+        }
+        cmd.env_remove("HERDR_ENV").env_remove("CLAUDE_PROJECT_DIR");
+        if wide {
+            cmd.env("AGENT_FLEET_WIDE", "1")
+                .env("AGENT_FLEET_TREE", &tree)
+                .env("AGENT_FLEET_SCRATCH", &scratch);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let _ = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(call.to_string().as_bytes());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{line}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for line in ["rm -rf ~", "git push --force origin main", "gh pr merge"] {
+        assert_eq!(hook(line, false), "", "{line}");
+        assert!(hook(line, true).contains("deny"), "{line}");
+    }
+    assert!(hook("tmux kill-server", true).contains("deny"));
+    for line in ["rm -rf sub", "rm -rf \"$TMPDIR/x\"", "git status"] {
+        assert_eq!(hook(line, true), "", "{line}");
     }
 }

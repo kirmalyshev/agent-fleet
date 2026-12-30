@@ -43,6 +43,8 @@ decision from them.
   domain lead first (`agent-fleet spawn <owner/repo> --title "<area> lead" --level domain-lead`),
   given the work with `agent-fleet tell <lead> GO <ref> "<the work>"`; it starts the agents under
   it. A running lead of that area gets the work that way instead of a new one.
+- A lead that is gone and still named for a project or an open goal: name or start another at
+  once, do not ask the person.
 - Where. The machine the person named (`--host`); else what the `fleet.toml` rule says. A rule
   that names no host starts on your own machine: if another one has the repository
   (`agent-fleet state --json`, `hosts.<host>.repos`) and more room (load, memory and disk in
@@ -172,6 +174,8 @@ tick on your own.
 
 One root-cause agent, not one per symptom. Spawn it with the failing output as its scope. Do
 not bisect by hand and do not merge around the failure. Where a rule leaves the host open, run heavy gates on the least-loaded host.
+A `gate-red-<run>` task nobody holds ends by itself once the same gate is green at its commit or a
+newer one; one an agent holds stays that agent's to end.
 
 ## Quota
 
@@ -220,11 +224,12 @@ human's answer then reaches that agent too. A task, a scope or a brief you write
 me", never "ask the operator". A press that allows a refused command and a sign-in need the human:
 bring them yourself, several in one card where you can.
 
-- A question you send to an agent says by when. Do not wait in a loop: go on or end your turn. At
-  your first turn after that time look (`agent-fleet sent`, `ps`, `peek`), find what keeps it and
-  act by tell: ask it again, or its lead. Never type into its pane, end it or lift a hold for it.
-- A lead that asks you to do its own step for it (to tell the one who merges its pull request, for
-  example) gets the request back: it is the lead's to do.
+- A question to an agent says by when. Do not wait in a loop: go on or end your turn. On
+  `UNANSWERED` or long silence, look, ask again or ask its lead. Never type into its pane, end it
+  or lift its hold. `STILL-WAITING`: you owe it. Answer by its command, else by tell; a due task:
+  finish it or see that somebody does.
+- A lead that asks you to do its own step (as to tell the one who merges its pull request) gets the
+  request back.
 
 ## When the person writes to you
 

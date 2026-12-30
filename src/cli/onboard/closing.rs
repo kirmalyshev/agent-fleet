@@ -1,11 +1,10 @@
 //! What the end of a good `setup` says beyond that it is up (#2823): a repository where the fleet
-//! could merge nothing, and to a new fleet, once, where own rules go and that the fleet can look
-//! for improvements.
+//! could merge nothing, and to a new fleet, once, that the fleet can look for improvements.
 
 use std::path::Path;
 use std::time::Duration;
 
-use super::{Line, fyi, note};
+use super::{Line, note};
 use crate::forge::Forge;
 use crate::{forge, merge};
 
@@ -17,10 +16,8 @@ const CHECKS_GUIDE: &str =
     "https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#give-a-repository-a-check";
 
 /// Said once, last of the sentences of a new fleet's first good run.
-pub(super) const IMPROVEMENTS: &str = "\
-The fleet can also look through your repository and propose improvements. Nothing starts by
-itself: when you want it, ask the coordinator. The look changes nothing in your project.
-It is paid by your own subscription to Claude, Codex or another AI program.";
+/// What the look costs and does is the agent's to say: `setup --guide` has it.
+pub(super) const IMPROVEMENTS: &str = "Want ideas for your project? Ask the coordinator.";
 
 /// The `!` line on `repo`, where `agent-fleet merge` would refuse every pull request for want of
 /// a proof. `None` too where GitHub does not say: nothing is claimed that was not read.
@@ -29,7 +26,7 @@ pub(super) async fn unproven(dir: &Path, repo: &str) -> Option<Line> {
         return None;
     }
     let gh = forge::program();
-    let looked = tokio::time::timeout(LIMIT, proves_nothing(&gh, dir, repo));
+    let looked = tokio::time::timeout(super::patience(LIMIT), proves_nothing(&gh, dir, repo));
     looked
         .await
         .is_ok_and(|nothing| nothing)
@@ -52,15 +49,6 @@ fn nothing_merges(repo: &str) -> Line {
     note(format!(
         "{repo} requires no checks on GitHub and has no gate of its own, so the fleet can merge \
          nothing there, also with your yes. How to add one: {CHECKS_GUIDE}"
-    ))
-}
-
-/// Where a new fleet's person writes rules of their own.
-pub(super) fn own_rules(dir: &Path) -> Line {
-    fyi(format!(
-        "your own rules for the agents go into {}. The fleet's rules come with the program and \
-         are renewed with it",
-        dir.join(crate::roles::RULES).display()
     ))
 }
 
@@ -149,18 +137,13 @@ mod tests {
     }
 
     #[test]
-    fn the_lines_have_the_agreed_words() {
+    fn the_line_has_the_agreed_words() {
         assert_eq!(
             nothing_merges("o/r").render(false),
             format!(
                 "  ! o/r requires no checks on GitHub and has no gate of its own, so the fleet \
                  can merge nothing there, also with your yes. How to add one: {CHECKS_GUIDE}\n"
             )
-        );
-        assert_eq!(
-            own_rules(Path::new("/s")).render(false),
-            "  · your own rules for the agents go into /s/rules.md. The fleet's rules come with \
-             the program and are renewed with it\n"
         );
     }
 
@@ -175,10 +158,14 @@ mod tests {
         assert!(has, "no section #{anchor}");
     }
 
-    /// The agent tells it in the words the program prints.
+    /// The program prints one short line, so the person learns only from their agent who pays,
+    /// that nothing starts by itself and that the look changes nothing.
     #[test]
-    fn the_setup_guide_tells_the_improvements_in_the_same_words() {
+    fn the_setup_guide_says_what_a_look_for_improvements_costs_and_does() {
         let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat(super::super::GUIDE).contains(&flat(IMPROVEMENTS)));
+        assert!(flat(super::super::GUIDE).contains(
+            "You can ask the coordinator to look through your repository for improvements. It \
+             uses your own AI subscription, nothing starts by itself, and the look changes nothing."
+        ));
     }
 }

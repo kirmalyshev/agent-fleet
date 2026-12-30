@@ -28,6 +28,7 @@ const GO: [string, Tab, string][] = [
   ['k', 'kanban', 'Kanban'],
   ['r', 'tree', 'Tree'],
   ['a', 'agents', 'Agents'],
+  ['u', 'rules', 'Rules'],
   ['w', 'worktrees', 'Worktrees'],
   ['t', 'tasks', 'Tasks'],
   ['s', 'resources', 'Resources'],

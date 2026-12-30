@@ -339,6 +339,14 @@ impl Store {
         })
     }
 
+    /// `open_readonly` of a host's replica, which a host has opened before: a refused row is not
+    /// read.
+    pub fn open_replica_readonly(path: &Path) -> Result<Self> {
+        let mut s = Self::open_readonly(path)?;
+        s.tail_sql = Self::TAIL_SQL;
+        Ok(s)
+    }
+
     /// One consistent copy of the log at `dest` (must not exist): `VACUUM INTO` reads a single
     /// snapshot even while a writer appends in WAL mode.
     pub fn snapshot_into(&self, dest: &Path) -> Result<()> {
@@ -605,6 +613,12 @@ impl Store {
             .prepare_cached("SELECT standing FROM events WHERE id = ?1")?
             .query_row([id], |r| r.get(0))
             .optional()?)
+    }
+
+    /// Where the event `id` stands; `None` without such a row.
+    pub fn standing_of(&self, id: &str) -> Result<Option<Standing>> {
+        let row = self.standing(id)?;
+        Ok(row.map(|s| Standing::from_column(s.as_deref())))
     }
 
     pub fn is_refused(&self, id: &str) -> Result<bool> {

@@ -9,7 +9,7 @@ import {chromium, type Browser, type BrowserContextOptions, type Page} from 'pla
 import {polled, soon} from './clock.ts';
 import {BOARD, EVERY_TASK, LONG, REDS, TABLES} from './fixture.ts';
 import {fontAt} from './fontFiles.ts';
-import {widen} from './harness.ts';
+import {widen, unfold} from './harness.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const page = boardPage();
@@ -222,6 +222,7 @@ test('a refresh and a tab change keep the filter, the caret, closed groups and t
       assert.equal(await filter.inputValue(), 'agent');
       assert.equal(await filter.evaluate((input: HTMLInputElement) => input.selectionStart), 4);
       assert.equal(await stale.getAttribute('aria-expanded'), 'false');
+      await unfold(tab);
       await tab.getByRole('link', {name: /^Kanban\b/}).click();
       await saw(tab, 'Kanban');
       await tab.goBack();
@@ -279,6 +280,7 @@ test('Agents and Tasks are tables with the old columns; a phone drops Branch and
       await tab.getByRole('table').waitFor();
       const head = () => tab.getByRole('columnheader').allInnerTexts();
       assert.deepEqual(await head(), ['Agent', 'State', 'For', 'CPU', 'Memory', 'Task', 'Role', 'Branch', 'Host', 'Findings']);
+      await unfold(tab);
       await tab.getByRole('link', {name: /^Tasks\b/}).click();
       await tab.getByRole('heading', {level: 2, name: 'Release gates'}).waitFor();
       await tab.getByRole('heading', {level: 2, name: 'Tasks'}).waitFor();
@@ -354,6 +356,7 @@ test('Agents and Tasks show red only for what a person must act on', async () =>
       await tab.getByRole('table').waitFor();
       await tab.getByRole('table').getByText('stale', {exact: true}).waitFor();
       assert.deepEqual(await red(), ['bug']);
+      await unfold(tab);
       await tab.getByRole('link', {name: /^Tasks\b/}).click();
       await tab.getByText('Failed import').waitFor();
       // The newest run of the gate and its red lane; the older run and the failed task are not red.
@@ -461,6 +464,7 @@ test('the bars show above the other tabs, not above the Inbox', async () => {
 test('every tab is a link with its address, and Back returns', () =>
   open('#token=good', {}, async tab => {
     await saw(tab, 'Inbox');
+    await unfold(tab);
     for (const label of LABELS) {
       const link = tab.getByRole('link', {name: new RegExp(`^${label}\\b`)});
       assert.equal(await link.getAttribute('href'), `#${label.toLowerCase()}`);

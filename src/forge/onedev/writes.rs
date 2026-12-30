@@ -84,6 +84,13 @@ impl Server {
             .transpose()
     }
 
+    /// The open pull request whose source is `branch` of the repository itself.
+    pub async fn open_of_branch(&self, branch: &str) -> Result<Option<Opened>> {
+        let (_, user) = self.user().await?;
+        let project = self.project_id(&user).await?;
+        self.open_of(project, branch).await
+    }
+
     /// The open pull request of `branch`, made if there is none. The server's `branch` must be
     /// at `head`. `base` is the default branch unless said.
     pub async fn open(

@@ -602,6 +602,7 @@ impl Host {
             ),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let event = self.comeback_event(list, agent, "turn", body);
         !matches!(
@@ -694,6 +695,7 @@ impl Host {
         let card = Known::AskRaised(AskRaised {
             addressee: None,
             passes: vec![],
+            merge_yes: None,
             note_options: vec![],
             not_urgent: false,
             rule: Some("only a person can clear it".into()),

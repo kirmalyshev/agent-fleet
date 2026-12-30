@@ -117,7 +117,7 @@ fn a_host_writes_the_line_first_and_no_restart_moves_it() {
 
     std::fs::write(&file, r#"{"state":"later"}"#).unwrap();
     let said = m.doctor();
-    assert!(said.contains("counts as older than the fleet"), "{said}");
+    assert!(said.contains("Run `agent-fleet setup`"), "{said}");
 }
 
 /// With the line refused, nothing the host makes may be there: its log's copy would make a new

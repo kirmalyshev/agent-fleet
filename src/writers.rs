@@ -4,10 +4,29 @@
 /// Off: what would write is neither shown nor offered.
 pub const WRITERS_ON: bool = false;
 
+/// Refuses a command that would write `what` while the switch is off.
+pub fn require(what: &str) -> anyhow::Result<()> {
+    require_if(WRITERS_ON, what)
+}
+
+pub(crate) fn require_if(on: bool, what: &str) -> anyhow::Result<()> {
+    if !on {
+        anyhow::bail!("this release does not write {what} yet");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn nothing_new_is_written_yet() {
         const { assert!(!super::WRITERS_ON) }
+    }
+
+    #[test]
+    fn with_the_switch_off_a_command_says_the_release_does_not_write_it() {
+        let why = super::require("a link").unwrap_err().to_string();
+        assert_eq!(why, "this release does not write a link yet");
+        super::require_if(true, "a link").unwrap();
     }
 }

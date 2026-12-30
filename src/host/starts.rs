@@ -304,6 +304,7 @@ impl Host {
                 ),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             if !self.publish(self.presence(m)).await {
                 unsent.extend(agents.iter().map(|(a, _)| *a));
@@ -650,6 +651,8 @@ impl Host {
             source,
             env,
             origin: Origin::Fleet,
+            asks_nothing: crate::program::Program::of(&run.kind)
+                .is_some_and(|p| p.asking.widest(&run.args)),
             fleet_session: run.session.or_else(|| self.named_session(agent, run.pid)),
             at: Some(Utc::now()),
             kind: run.kind,

@@ -462,6 +462,7 @@ mod tests {
         sh(&dir, &["init", "-q", "--bare", "origin"]);
         std::fs::create_dir(&co).unwrap();
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         std::fs::create_dir(co.join(".agent-fleet")).unwrap();
         std::fs::write(
@@ -571,6 +572,7 @@ esac
         let dir = tempfile::tempdir().unwrap();
         let co = dir.path();
         sh(co, &["init", "-q", "-b", "main"]);
+        sh(co, &["config", "maintenance.auto", "false"]);
         let base = commit(co, "a", "a\n");
         let with = |bytes: &[u8]| {
             sh(co, &["checkout", "-q", &base]);

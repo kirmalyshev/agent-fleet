@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {tabCounts} from '../src/board.ts';
 import {brief, headed, matches, route} from '../src/goalsView.ts';
-import {BOARD} from './fixture.ts';
 import {withGoals} from './goalsFixture.ts';
 
 test('the address says which page: by project, by lead, one goal', () => {
@@ -32,11 +30,6 @@ test('the filter looks at every word given to it', () => {
   assert.ok(matches(' SEARCH ', 'A goal', 'search'));
   assert.ok(matches('', undefined));
   assert.ok(!matches('cart', 'A goal', undefined));
-});
-
-test('a hub that sends goals counts them beside the tab; one that sends none has no number', () => {
-  assert.equal(tabCounts(withGoals()).goals, 12);
-  assert.equal('goals' in tabCounts(BOARD), false);
 });
 
 // By lead draws the hub's groups and nothing else: a goal in none of them would not be seen there.

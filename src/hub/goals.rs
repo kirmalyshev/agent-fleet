@@ -18,18 +18,20 @@ use crate::pr_lifecycle::PrLifecycle;
 use crate::state::decisions::Book;
 use crate::state::{
     Answers, AskState, Asked, Goal, GoalPhase, InboxItem, OPERATOR, Reminder, State, Task, TaskRow,
-    is_lead_level,
 };
 use crate::tell::MailState;
 
 pub(super) mod decisions;
 pub(super) mod press;
+pub(super) mod proposals;
 pub(super) mod rules;
 
 #[derive(Serialize)]
 pub(super) struct GoalsBoard {
     rows: Vec<Row>,
     projects: Vec<Project>,
+    /// Their names as the order of projects stands, for the window that changes it.
+    order: Vec<String>,
     #[serde(rename = "byLead")]
     by_lead: Vec<ByLead>,
     leads: Vec<String>,
@@ -39,6 +41,8 @@ pub(super) struct GoalsBoard {
     fresh: Vec<Fresh>,
     /// Questions the coordinator was reminded of and still has not answered.
     unanswered: Vec<Unanswered>,
+    /// The work agents propose, outside the Inbox's number.
+    suggested: proposals::Suggested,
     /// The goals that wait for the person's yes, a card each in the Inbox.
     proposed: Vec<Fresh>,
     /// The ones the person has not seen on the goals page.
@@ -49,6 +53,9 @@ pub(super) struct GoalsBoard {
     /// Why the decisions cannot be read; absent else, also while they are being read.
     #[serde(rename = "decisionsFailed", skip_serializing_if = "Option::is_none")]
     decisions_failed: Option<String>,
+    /// Whether the page offers what shows or writes something new: [`crate::writers::WRITERS_ON`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    writes: bool,
 }
 
 #[derive(Serialize)]
@@ -61,7 +68,7 @@ struct BoardCounts {
     nobody: usize,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 struct Lead {
     agent: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -137,14 +144,24 @@ struct RowTasks {
 #[derive(Serialize)]
 struct Project {
     name: String,
+    /// The agent named to lead it above the leads of its goals (`lead.project`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lead: Option<Lead>,
     decisions: OpenMade,
     #[serde(rename = "noGoal")]
     no_goal: NoGoalCounts,
     reached: usize,
     dropped: usize,
+    /// The proposals of work that nobody has decided on.
+    #[serde(skip_serializing_if = "is_zero")]
+    proposals: usize,
     /// Its Rules screen answers.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     rules: bool,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Default)]
@@ -353,15 +370,7 @@ impl<'a> Index<'a> {
                 tasks,
                 since: current,
             });
-        let rank = if n > 0 {
-            0
-        } else if proposed {
-            1
-        } else if marks.does_not_move || marks.no_lead.is_some() {
-            2
-        } else {
-            3
-        };
+        let rank = State::goal_rank(n, g, marks);
         Row {
             id: id.into(),
             project: g.project.clone(),
@@ -386,13 +395,23 @@ impl<'a> Index<'a> {
 }
 
 fn lead_of(state: &State, g: &Goal, now: DateTime<Utc>) -> Option<Lead> {
-    let agent = state.current(g.answers().lead()?);
+    Some(as_lead(state, g.answers().lead()?, now))
+}
+
+/// The project lead one can turn to: a gone one is shown as nobody, as its questions go.
+fn project_lead(state: &State, project: &str, now: DateTime<Utc>) -> Option<Lead> {
+    Some(as_lead(state, state.project_leads.get(project)?, now)).filter(|l| !l.gone)
+}
+
+/// `agent` as the page draws a lead: who runs its work now.
+fn as_lead(state: &State, agent: &str, now: DateTime<Utc>) -> Lead {
+    let agent = &*state.running_now(agent);
     let gone = state.agent_gone(agent, now);
-    Some(Lead {
+    Lead {
         agent: agent.into(),
         gone: gone.is_some(),
         gone_since: gone.flatten(),
-    })
+    }
 }
 
 /// When "Give to a lead" was last pressed with the coordinator to choose (#2881), as far as the
@@ -453,7 +472,10 @@ pub(super) fn board(
     }
     // What moved last is first among equals.
     rows.sort_by(|a, b| (a.rank, b.moved, &a.id).cmp(&(b.rank, a.moved, &b.id)));
-    let projects = projects(state, &rows, book);
+    let mut projects = projects(state, &rows, book);
+    for p in &mut projects {
+        p.lead = project_lead(state, &p.name, now);
+    }
     // The rows go project by project, in the order of the page's sections.
     let at = |name: &str| projects.iter().position(|p| p.name == name);
     rows.sort_by_key(|r| at(&r.project));
@@ -525,10 +547,13 @@ pub(super) fn board(
     fresh.sort_by_key(|f| std::cmp::Reverse(f.at));
     asked_for.sort_by_key(|f| std::cmp::Reverse(f.at));
     let noted = book.map_or_else(Vec::new, |b| decisions::noted(state, b));
+    let names: Vec<String> = projects.iter().map(|p| p.name.clone()).collect();
+    let order = state.projects_standing(&names);
     GoalsBoard {
+        order,
         decisions_failed: None,
         by_lead: by_lead(state, &rows, now),
-        leads: leads(state, now),
+        leads: state.leads_up(now),
         inbox: state.waits_for_operator(),
         rows,
         projects,
@@ -537,8 +562,10 @@ pub(super) fn board(
         fresh,
         proposed: asked_for,
         unanswered: unanswered(state, now),
+        suggested: proposals::suggested(state),
         noted_all: noted.len(),
         noted,
+        writes: crate::writers::WRITERS_ON,
     }
 }
 
@@ -549,10 +576,12 @@ fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
     fn entry<'a, 'b>(all: &'b mut BTreeMap<&'a str, Project>, name: &'a str) -> &'b mut Project {
         all.entry(name).or_insert_with(|| Project {
             name: name.into(),
+            lead: None,
             decisions: OpenMade::default(),
             no_goal: NoGoalCounts::default(),
             reached: 0,
             dropped: 0,
+            proposals: 0,
             rules: false,
         })
     }
@@ -567,6 +596,11 @@ fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
             matches!(g.phase(), GoalPhase::Closing(_)) || matches!(g.asked(), Asked::Waiting(_));
         if asks {
             entry(&mut all, &g.project).decisions.open += 1;
+        }
+    }
+    for p in state.proposals.values() {
+        if p.state == crate::state::WorkProposalState::Made {
+            entry(&mut all, &p.project).proposals += 1;
         }
     }
     for ask in state.asks.values().filter_map(|a| state.operators_open(a)) {
@@ -588,7 +622,7 @@ fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
         }
     }
     // A project whose only news is an open question has nothing to show under it here.
-    let shown = |p: &Project| p.no_goal.open > 0 || p.reached + p.dropped > 0;
+    let shown = |p: &Project| p.no_goal.open > 0 || p.reached + p.dropped + p.proposals > 0;
     out.extend(all.into_values().filter(shown));
     if let Some(book) = book {
         let made = decisions::made(state, book);
@@ -661,16 +695,6 @@ fn by_lead(state: &State, rows: &[Row], now: DateTime<Utc>) -> Vec<ByLead> {
     });
     let leads = leads.into_iter().map(|(_, l)| l);
     nobody.into_iter().chain(leads).collect()
-}
-
-/// Who a goal can be given to: the leads that are up.
-fn leads(state: &State, now: DateTime<Utc>) -> Vec<String> {
-    (state.roles.iter())
-        .filter(|(agent, r)| {
-            is_lead_level(r.level) && state.life(agent, now) == crate::presence::Life::Up
-        })
-        .map(|(agent, _)| agent.clone())
-        .collect()
 }
 
 // ---- One goal's page ----
@@ -788,11 +812,26 @@ struct LeadDecided {
     at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     why: Option<String>,
+    /// The lead's row it was decided by (`ask answer --rule`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<String>,
+    /// "This was mine to decide" would take: the state keeps the answer's event, and it is not
+    /// claimed yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    claimable: bool,
+    /// When the person said it was theirs to decide; the lead was told then.
+    #[serde(rename = "claimedAt", skip_serializing_if = "Option::is_none")]
+    claimed_at: Option<DateTime<Utc>>,
+    #[serde(rename = "claimedWords", skip_serializing_if = "Option::is_none")]
+    claimed_words: Option<String>,
+    /// Who was told of the claim.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    told: Vec<String>,
 }
 
 /// Proposed, checked (only where the project has a lead or somebody checked), the person's yes,
 /// open, their yes to close. A yes from before its time was kept shows none.
-fn steps(state: &State, g: &Goal) -> Vec<Step> {
+fn steps(state: &State, g: &Goal, now: DateTime<Utc>) -> Vec<Step> {
     let step = |is, mark| Step {
         is,
         mark,
@@ -813,7 +852,7 @@ fn steps(state: &State, g: &Goal) -> Vec<Step> {
         at: g.versions.first().map(|v| v.at),
         ..step("proposed", "done")
     }];
-    let checking = proposed && checked.is_none() && state.project_leads.contains_key(&g.project);
+    let checking = proposed && checked.is_none() && project_lead(state, &g.project, now).is_some();
     if let Some(c) = checked {
         out.push(Step {
             by: Some(who(&c.by)),
@@ -869,6 +908,11 @@ fn leads_asks(state: &State, id: &str) -> (Vec<LeadAsk>, Vec<LeadDecided>) {
                         by: by.clone(),
                         at: x.at,
                         why: x.why.clone(),
+                        rule: x.rule.clone(),
+                        claimable: x.event.is_some() && x.claimed_at.is_none(),
+                        claimed_at: x.claimed_at,
+                        claimed_words: x.claimed_words.clone(),
+                        told: x.claimed_to.clone(),
                     });
                 }
             }
@@ -1226,15 +1270,7 @@ pub(super) fn page(
         }
     });
     let (between, decided_by_leads) = leads_asks(state, id);
-    let project_lead = state.project_leads.get(&g.project).map(|l| {
-        let agent = state.current(l);
-        let gone = state.agent_gone(agent, now);
-        Lead {
-            agent: agent.into(),
-            gone: gone.is_some(),
-            gone_since: gone.flatten(),
-        }
-    });
+    let project_lead = project_lead(state, &g.project, now);
     let lead = lead_of(state, g, now);
     let followed = lead.as_ref().is_some_and(|l| !l.gone);
     let others = g.waits.iter().filter(|(_, w)| w.on != OPERATOR);
@@ -1289,7 +1325,7 @@ pub(super) fn page(
         others: others.collect(),
         tasks,
         links: g.links.clone(),
-        steps: steps(state, g),
+        steps: steps(state, g, now),
         project_lead,
         between,
         decided: decided_by_leads,
@@ -1320,7 +1356,7 @@ fn page_task(state: &State, id: &str, task: &Task, row: TaskRow, not_looked: boo
         reference: task.url.as_deref().and_then(reference),
         pr: open_pull(state, task),
         why: (kind == "blocked")
-            .then(|| why_blocked(state, id, task))
+            .then(|| state.why_blocked(id, task))
             .flatten(),
         not_looked,
         agents: agents.into_iter().collect(),
@@ -1335,21 +1371,6 @@ fn sort_tasks(tasks: &mut [PageTask]) {
             .position(|k| *k == kind)
     };
     tasks.sort_by(|a, b| (order(a.kind), b.since, &a.id).cmp(&(order(b.kind), a.since, &b.id)));
-}
-
-/// What holds a blocked task up: its open blocker's words, the task it waits for, or that it
-/// failed.
-fn why_blocked(state: &State, id: &str, task: &Task) -> Option<String> {
-    if task.state() == TaskState::Failed {
-        return Some("failed".into());
-    }
-    if let Some((_, b)) = state.holding(id).next() {
-        return Some(b.what.clone());
-    }
-    task.blocked_by.iter().find_map(|on| {
-        let t = state.tasks.get(on)?;
-        (!t.state().is_terminal()).then(|| format!("waits for: {}", t.title))
-    })
 }
 
 #[derive(Deserialize)]

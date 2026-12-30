@@ -40,12 +40,19 @@ pub struct Ask {
     /// `ask.raised`'s `passes` (#1750).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<String>,
+    /// `ask.raised`'s `merge_yes` (#2898).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_yes: Option<crate::event::MergeYes>,
     /// How far the reminders of the one it waits on are (#1750, #2823).
     #[serde(flatten, default, with = "reminder_wire")]
     #[schemars(with = "reminder_wire::Wire")]
     pub reminder: Reminder,
     pub since: DateTime<Utc>,
 }
+
+/// What the hub's refusal of a withdrawal without words says of a card whose answer is in its
+/// Undo time; a host reads it as "later".
+pub const BEING_ANSWERED: &str = "is being answered: retry in a few seconds";
 
 /// The host's `--waiting-min` when not set, in minutes: the term of a reminder. The hub, which
 /// does not know a host's flag, reads it too.
@@ -205,6 +212,19 @@ pub struct Answered {
     pub rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// The `ask.answered` this is, by which a `decision.claimed` names it (#2823); `None`: kept
+    /// before that was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    /// When the person first said that the decision was theirs to make (#2823).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<DateTime<Utc>>,
+    /// What the person said it should be, with that claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_words: Option<String>,
+    /// Who was told of that claim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claimed_to: Vec<String>,
 }
 
 /// A question for a lead that one card to the operator passes on (#1750).
@@ -322,17 +342,25 @@ impl Ask {
     /// A host's card with no stall behind it: its offer to have a repository's cleanup written
     /// (#1891), cause `cleanup:<reason>:<owner/repo>@<host>`, or its worktrees nobody owns
     /// (#1830), cause `ownerless@<host>`, the agents its return after a crash did not bring
-    /// back with nobody up to hear it (#2215), cause `comeback:<when>@<host>`, or a held input
-    /// box (#2566), cause `box:<agent>@<host>`. The slow pass neither withdraws it nor rings it
-    /// as an
-    /// escalation, and it blocks no work. Only the host that raised it knows whether it still
-    /// stands.
+    /// back with nobody up to hear it (#2215), cause `comeback:<when>@<host>`, a held input box
+    /// (#2566), cause `box:<agent>@<host>`, or a `since` line it cannot read (#2968), cause
+    /// `since@<host>`. The slow pass neither withdraws it nor rings it as an escalation, and it
+    /// blocks no work. Only the host that raised it knows whether it still stands.
     pub fn no_stall(&self) -> bool {
         self.cause.as_deref().is_some_and(|c| {
-            ["cleanup:", "ownerless@", "comeback:", "box:"]
+            ["cleanup:", "ownerless@", "comeback:", "box:", "since@"]
                 .iter()
                 .any(|kind| c.starts_with(kind))
         })
+    }
+}
+
+impl Ask {
+    /// The one card about the worktrees from before the fleet (#2968), cause
+    /// `ownerless@<host>/before-fleet`.
+    pub(crate) fn about_old_trees(&self) -> bool {
+        let ours = |c: &str| c.starts_with("ownerless@") && c.ends_with("/before-fleet");
+        self.cause.as_deref().is_some_and(ours)
     }
 }
 
@@ -407,6 +435,10 @@ impl AskState {
                 by: Some((*agent).into()),
                 rule: d.rule.clone(),
                 why: d.why.clone(),
+                event: None,
+                claimed_at: None,
+                claimed_words: None,
+                claimed_to: Vec::new(),
             })),
             (_, AskMove::Answered { agent: Some(_), .. }) => None,
             (AskState::Pending(p), AskMove::Answered { d, at, .. })
@@ -425,6 +457,10 @@ impl AskState {
                     by: None,
                     rule: d.rule.clone(),
                     why: d.why.clone(),
+                    event: None,
+                    claimed_at: None,
+                    claimed_words: None,
+                    claimed_to: Vec::new(),
                 }))
             }
             // The tell of the answer in force may still be acked meanwhile.
@@ -457,8 +493,14 @@ impl AskState {
                 by: None,
                 rule: d.rule.clone(),
                 why: d.why.clone(),
+                event: None,
+                claimed_at: None,
+                claimed_words: None,
+                claimed_to: Vec::new(),
             })),
             (
+                // Pending without words too: the hub refuses to write one ([`BEING_ANSWERED`]), but a
+                // log that has it already must fold as it always did.
                 AskState::Open(ask)
                 | AskState::Passed(Passed { ask, .. })
                 | AskState::Pending(Pending { ask, .. }),
@@ -629,21 +671,65 @@ pub mod ask_wire {
 const UNKNOWN_PR_KEPT: chrono::Duration = chrono::Duration::days(30);
 
 impl State {
+    /// The closed asks whose time in the state is up at `now`. On a merge card a word that holds
+    /// stays past its own time while a yes to the same pull request, not newer than it, stands
+    /// (#2898): without the word that yes would count again. A yes is kept by no other card, so
+    /// no two keep each other.
+    pub(super) fn asks_to_forget(&self, now: DateTime<Utc>) -> Vec<String> {
+        let is_over = |a: &AskState| {
+            let (ask, since) = match a {
+                AskState::Answered(a) => (&a.ask, a.acked.unwrap_or(a.at)),
+                AskState::Withdrawn(w) if w.answer.is_some() => (&w.ask, w.at),
+                AskState::Withdrawn(w) => return now - w.at > ANSWER_KEPT,
+                AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => return false,
+            };
+            // The age first: this runs on every event.
+            let age = now - since;
+            age > ANSWER_KEPT && (self.answer_kept_for(ask)).is_some_and(|kept| age > kept)
+        };
+        let mut over: Vec<(&String, &AskState)> =
+            self.asks.iter().filter(|(_, a)| is_over(a)).collect();
+        if over
+            .iter()
+            .any(|(_, a)| !self.merge_prs(a.ask()).is_empty())
+        {
+            let yeses: Vec<(DateTime<Utc>, Vec<String>)> = (self.asks.iter())
+                .filter(|(id, _)| !over.iter().any(|(gone, _)| gone == id))
+                .filter_map(|(_, a)| Some((a.merge_yes_at()?, self.merge_prs(a.ask()))))
+                .collect();
+            over.retain(|(_, a)| {
+                let prs = self.merge_prs(a.ask());
+                !a.merge_word().is_some_and(|(at, word)| {
+                    word != MergeWord::Yes
+                        && (yeses.iter())
+                            .any(|(yes, of)| *yes <= at && of.iter().any(|pr| prs.contains(pr)))
+                })
+            });
+        }
+        over.into_iter().map(|(id, _)| id.clone()).collect()
+    }
+
     /// How long the answer of `ask` stays once read; `None`: as long as its pull request has not
-    /// ended. Longer than `ANSWER_KEPT` for a merge card alone, so that a no is not forgotten
-    /// (#2823).
+    /// ended. Longer than `ANSWER_KEPT` for a merge card, so that a no is not forgotten
+    /// (#2823), and for the one card about the worktrees from before the fleet.
     pub(super) fn answer_kept_for(&self, ask: &Ask) -> Option<chrono::Duration> {
-        let rule = ask.rule.as_deref().map(str::trim).unwrap_or_default();
-        let Some(reference) = ask
-            .reference
-            .as_deref()
-            .filter(|_| rule.eq_ignore_ascii_case("merge approval"))
-        else {
+        if ask.about_old_trees() {
+            return Some(ONE_CARD_KEPT);
+        }
+        if !is_merge_approval(ask.rule.as_deref()) {
             return Some(ANSWER_KEPT);
-        };
-        let Some((repo, pr)) = self.referred_pr(reference) else {
-            return Some(ANSWER_KEPT);
-        };
+        }
+        let marked = ask.merge_yes.iter().flat_map(|m| &m.merges);
+        let mut prs: Vec<(&str, u64)> = marked.map(|m| (m.repo.as_str(), m.pr)).collect();
+        prs.extend(ask.reference.as_deref().and_then(|r| self.referred_pr(r)));
+        // As long as the one that needs it longest: one card may ask for several merges.
+        prs.into_iter()
+            .map(|(repo, pr)| self.pr_kept_for(repo, pr))
+            .try_fold(ANSWER_KEPT, |longest, kept| Some(longest.max(kept?)))
+    }
+
+    /// [`Self::answer_kept_for`] of one pull request a merge card asks for.
+    fn pr_kept_for(&self, repo: &str, pr: u64) -> Option<chrono::Duration> {
         let key = Self::verdict_key(repo, pr);
         if let Some(lifecycle) = self.prs.get(&key) {
             return match lifecycle {
@@ -664,6 +750,10 @@ impl State {
 /// How long an acked answer stays in the state, measured against later events' `ts`; that of a
 /// merge card stays longer ([`State::answer_kept_for`]).
 pub const ANSWER_KEPT: chrono::Duration = chrono::Duration::hours(24);
+
+/// The same for the card about the worktrees from before the fleet (#2968): it comes once, its
+/// host may be off for days, and only its answer in the state lets anything go.
+pub const ONE_CARD_KEPT: chrono::Duration = chrono::Duration::days(30);
 
 /// One Inbox row: a question from a lead or the root coordinator, open or answered.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1060,7 +1150,7 @@ impl State {
     /// Whether the term of a reminder to `to` is over. It begins when the tell that carries the
     /// question was delivered, or at `from` where no tell is known, and begins again when a turn
     /// of `to` ends. Three terms after `from` it is over whatever the tell and the turn say.
-    fn term_over(
+    pub(super) fn term_over(
         &self,
         tell: Option<&str>,
         from: DateTime<Utc>,
@@ -1096,17 +1186,38 @@ impl State {
         }
     }
 
-    /// The question that the tell `d` puts to somebody: `agent-fleet ask` names it as the ref,
-    /// `tell <x> ASK` only in the words of [`how_to_answer`].
-    pub(super) fn ask_carried<'a>(&self, d: &'a crate::event::MsgSent) -> Option<&'a str> {
+    /// The open question that the tell `d` of `by` puts to its recipient: `agent-fleet ask` names
+    /// it as the ref, `tell <x> ASK` only in the words of [`how_to_answer`]. One that `by` did not
+    /// raise, or that is not for the recipient, is only talked about (#2967): a lead that asks the
+    /// coordinator about its agent's ask names that one as the ref and its own in the words.
+    pub(super) fn ask_carried<'a>(
+        &self,
+        by: &str,
+        d: &'a crate::event::MsgSent,
+    ) -> Option<&'a str> {
         if d.kind != "ASK" {
             return None;
         }
-        if self.asks.contains_key(&d.reference) {
-            return Some(&d.reference);
-        }
-        let (_, tail) = d.text.rsplit_once("[ask ")?;
-        tail.split_once(':').map(|(id, _)| id)
+        let name = |id: &str| self.running_now(self.recipient(id).unwrap_or(id));
+        let to = name(&d.to);
+        let put = |id: &str| {
+            matches!(self.asks.get(id), Some(AskState::Open(a))
+                if name(&a.by) == name(by)
+                    && (self.asked_of(a).is_some_and(|x| name(x) == to)
+                        || self.answerer(a).as_ref() == Some(&to)
+                        // `agent-fleet ask` goes to the coordinator when the addressee is not
+                        // up, also past a project lead that waits on it then.
+                        || self.coordinator() == Some(to.as_str())
+                            && (self.asked_of(a))
+                                .is_some_and(|x| !self.agents.contains_key(&name(x)))))
+        };
+        let quoted = (d.text.rsplit_once("[ask "))
+            .and_then(|(_, tail)| tail.split_once(':'))
+            .map(|(id, _)| id);
+        [Some(d.reference.as_str()), quoted]
+            .into_iter()
+            .flatten()
+            .find(|id| put(id))
     }
 
     /// A host rang `to` about `ask` by the tell `tell`.
@@ -1434,6 +1545,19 @@ impl State {
 }
 
 impl State {
+    /// Who was told of a claim: the tells of its write, which name the claimed answer in `re`.
+    pub(super) fn note_claim_told(&mut self, answer: &str, to: &str) {
+        let claimed = self.asks.values_mut().find_map(|ask| match ask {
+            AskState::Answered(a) if a.event.as_deref() == Some(answer) => Some(a),
+            _ => None,
+        });
+        if let Some(a) = claimed.filter(|a| a.claimed_at.is_some())
+            && !a.claimed_to.iter().any(|t| t == to)
+        {
+            a.claimed_to.push(to.to_string());
+        }
+    }
+
     /// The fold of the events only asks read: an ask raised, answered or withdrawn, and an
     /// answer held or undone.
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
@@ -1474,6 +1598,7 @@ impl State {
                         why: d.why.clone(),
                         addressee: d.addressee.clone(),
                         passes: d.passes.clone(),
+                        merge_yes: d.merge_yes.clone(),
                         reminder: Reminder::default(),
                         since: ts,
                     }),
@@ -1493,9 +1618,26 @@ impl State {
                         (self.asks.get(re)).is_some_and(|a| self.may_answer(w, a.ask()))
                     })
                     && let Some(ask) = self.asks.get_mut(re)
-                    && let Some(next) = ask.next(&AskMove::Answered { d, agent, at: ts })
+                    && let Some(mut next) = ask.next(&AskMove::Answered { d, agent, at: ts })
                 {
+                    if let AskState::Answered(a) = &mut next {
+                        a.event = Some(e.id.clone());
+                    }
                     *ask = next;
+                }
+            }
+            // The first claim counts; one of an answer that is not kept changes nothing.
+            Known::DecisionClaimed(d) if e.actor.kind == ActorKind::Human => {
+                let claimed = self.asks.values_mut().find_map(|ask| match ask {
+                    AskState::Answered(a) if a.event.is_some() && a.event == e.re => Some(a),
+                    _ => None,
+                });
+                if let Some(a) = claimed
+                    && a.by.is_some()
+                    && a.claimed_at.is_none()
+                {
+                    a.claimed_at = Some(ts);
+                    a.claimed_words = d.words.clone();
                 }
             }
             Known::AskWithdrawn(d) => {
@@ -1629,6 +1771,7 @@ mod tests {
         AskRaised {
             addressee: None,
             passes: vec![],
+            merge_yes: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -1641,6 +1784,87 @@ mod tests {
             context: None,
             cause: None,
         }
+    }
+
+    /// #2823: `decision.claimed` marks the answer it names, once, and only a lead's.
+    #[test]
+    fn a_claimed_decision_marks_a_leads_answer_once_and_no_other() {
+        let at = |mut e: Event, m: i64| {
+            e.ts = chrono::DateTime::UNIX_EPOCH + chrono::Duration::minutes(m);
+            e
+        };
+        let lead = "agent:h/s/lead";
+        let mut s = State::default();
+        let mut card = agent_ev(Known::AskRaised(AskRaised {
+            addressee: Some(lead.into()),
+            ..raised("which?")
+        }));
+        card.actor.id = "agent:h/s/a".into();
+        let card = at(card.into_event(), 1);
+        s.apply(&card);
+        let mut answer = ev(
+            ActorKind::Agent,
+            Known::AskAnswered(AskAnswered {
+                rule: None,
+                why: None,
+                avoidable: None,
+                answer: "this one".into(),
+                approve: false,
+                approves: None,
+                msg: "m".into(),
+            }),
+        );
+        answer.actor.id = lead.into();
+        answer.re = Some(card.id.clone());
+        let answer = at(answer.into_event(), 2);
+        s.apply(&answer);
+        let claim = |re: &str, kind, m| {
+            let mut claim = ev(kind, Known::DecisionClaimed(Default::default()));
+            claim.re = Some(re.into());
+            at(claim.into_event(), m)
+        };
+        let claimed = |s: &State| s.asks[&card.id].answered().unwrap().claimed_at;
+        let before = s.clone();
+        s.apply(&claim(&card.id, ActorKind::Human, 3));
+        s.apply(&claim("unknown", ActorKind::Human, 3));
+        s.apply(&claim(&answer.id, ActorKind::Agent, 3));
+        assert_eq!(s.asks, before.asks, "none of these names a claim");
+        s.apply(&claim(&answer.id, ActorKind::Human, 4));
+        let first = claimed(&s);
+        assert_eq!(first, Some(at(answer.clone(), 4).ts));
+        s.apply(&claim(&answer.id, ActorKind::Human, 5));
+        assert_eq!(claimed(&s), first);
+
+        // The words come with the claim, and who was told with the tells that name the answer.
+        let tell = |to: &str, re: Option<&str>| {
+            let mut tell = ev(
+                ActorKind::Human,
+                Known::MsgSent(MsgSent {
+                    to: to.into(),
+                    kind: "DECIDE".into(),
+                    reference: "press:p".into(),
+                    text: "t".into(),
+                    closes: Vec::new(),
+                    group: None,
+                    answer_by: None,
+                }),
+            );
+            tell.re = re.map(str::to_string);
+            at(tell.into_event(), 6)
+        };
+        s.apply(&tell("agent:h/s/other", None));
+        s.apply(&tell("agent:h/s/other", Some(&card.id)));
+        s.apply(&tell(lead, Some(&answer.id)));
+        let kept = s.asks[&card.id].answered().unwrap();
+        assert_eq!(kept.claimed_to, [lead]);
+
+        // A snapshot from before the two fields loads.
+        let mut old = serde_json::to_value(kept).unwrap();
+        for field in ["claimed_to", "claimed_words"] {
+            old.as_object_mut().unwrap().remove(field);
+        }
+        let old: Answered = serde_json::from_value(old).unwrap();
+        assert_eq!((old.claimed_words, old.claimed_to), (None, Vec::new()));
     }
 
     #[test]
@@ -1744,6 +1968,7 @@ mod tests {
             text: text.into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let kind = match re {
             Some(_) => ActorKind::Host,
@@ -1913,6 +2138,37 @@ mod tests {
                 pr(&mut s, merged, later + 1);
                 assert!(!s.asks.contains_key(&card), "{rule} {reference} {end}");
             }
+        }
+        // A card of several merges stays for the one that is still open.
+        for other_open in [true, false] {
+            let (mut s, card) = answered("merge approval", "o/r#8", "answered");
+            let mark = serde_json::json!({"option": "yes", "merges": [
+                {"repo": "o/r", "pr": 8, "head": "a".repeat(40)},
+                {"repo": "o/r", "pr": 7, "head": "a".repeat(40)}]});
+            match s.asks.get_mut(&card).unwrap() {
+                AskState::Answered(a) => a.ask.merge_yes = serde_json::from_value(mark).unwrap(),
+                other => panic!("{other:?}"),
+            }
+            pr(
+                &mut s,
+                if other_open {
+                    crate::event::PrPhase::Open
+                } else {
+                    merged
+                },
+                3,
+            );
+            // Over the 30 days of `o/r#8`, which the state does not know.
+            pr(
+                &mut s,
+                if other_open {
+                    crate::event::PrPhase::Open
+                } else {
+                    merged
+                },
+                31 * 24 * 60,
+            );
+            assert_eq!(s.asks.contains_key(&card), other_open);
         }
         // Where an issue and a pull request are numbered apart, `#7` names the issue: as any
         // other card.
@@ -2111,6 +2367,7 @@ mod tests {
                 Known::AskRaised(AskRaised {
                     addressee: to.map(Into::into),
                     passes,
+                    merge_yes: None,
                     ..raised("q")
                 }),
             )
@@ -2384,6 +2641,7 @@ mod tests {
         );
         assert!(offered(a, Some(" Product Choice ")).is_some());
         assert!(offered(a, Some("merge approval")).is_none());
+        assert!(offered(a, Some(" Merge Approval ")).is_none());
         assert!(offered(a, Some("weakening a guard")).is_none());
         assert!(offered(a, None).is_none());
         assert!(offered(a, Some("money")).is_none());
@@ -2661,6 +2919,7 @@ mod tests {
         let ask = agent_ev(Known::AskRaised(AskRaised {
             addressee: None,
             passes: vec![],
+            merge_yes: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -2683,6 +2942,7 @@ mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         let mid = m.id.clone();
@@ -2722,6 +2982,7 @@ mod tests {
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2854,6 +3115,7 @@ mod tests {
                 text: "b".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         msg.actor.id = "human:board".into();
@@ -2920,6 +3182,7 @@ mod tests {
                 text: "b".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         msg.actor.id = crate::event::BOARD_ACTOR.into();
@@ -3081,6 +3344,10 @@ mod tests {
         let open = s.asks[&raised.id].clone();
         let ask = open.ask().clone();
         let given = |answer: &str, msg: &str, hold: Option<AnswerHold>| Answered {
+            event: None,
+            claimed_at: None,
+            claimed_words: None,
+            claimed_to: Vec::new(),
             rule: None,
             why: None,
             by: None,

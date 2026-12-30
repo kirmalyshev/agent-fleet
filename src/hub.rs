@@ -43,6 +43,7 @@ mod files;
 mod fonts;
 mod goals;
 mod link;
+mod owed;
 mod panes;
 mod peers;
 mod phones;
@@ -107,6 +108,8 @@ pub struct Hub {
     did: Arc<tokio::sync::Mutex<(crate::did::Tally, i64)>>,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
+    #[cfg(test)]
+    stats_hold: Arc<StatsHold>,
     /// Events read into `freed` and `did`: a test counts what a second opening reads.
     tally_reads: u64,
     /// What this machine can show of the leads' panes (#1397).
@@ -122,6 +125,8 @@ pub struct Hub {
     /// The machine's settings folder, and what was last read there for the Rules screens.
     machine_dir: Option<PathBuf>,
     rules_read: goals::rules::Readings,
+    /// One "Save" of Rules at a time.
+    saving: Arc<tokio::sync::Mutex<()>>,
     /// The decisions of the log (#2191); `None` while they are being read.
     book: book::ReadingBook,
     /// Commits what the writes leave waiting (#2649); `None`: each write commits itself.
@@ -134,6 +139,16 @@ pub struct Hub {
 /// fold holds the gate even if the request that started it goes away; queued callers then
 /// take the cached `log` instead of folding again (#774). `Some((when, window seconds, log))`.
 type StatsGate = Arc<tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>>;
+
+/// While a test holds `lock`, each `/stats` fold waits at the first event it reads.
+#[cfg(test)]
+#[derive(Default)]
+struct StatsHold {
+    lock: tokio::sync::Mutex<()>,
+    /// The folds that have read an event. A test asks here and not the hub, whose lock a broken
+    /// fold may hold: it then fails and does not hang.
+    reading: std::sync::atomic::AtomicU64,
+}
 
 /// How long a `/stats` answer may be served again: the page polls every 30 s, so a 25 s
 /// answer is never older than one poll.
@@ -409,6 +424,8 @@ impl Hub {
             freed: Default::default(),
             did: Default::default(),
             stats_folds: 0,
+            #[cfg(test)]
+            stats_hold: Default::default(),
             tally_reads: 0,
             local: panes::Local::default(),
             remote: Default::default(),
@@ -417,6 +434,7 @@ impl Hub {
             quiet_tells: false,
             machine_dir: None,
             rules_read: Default::default(),
+            saving: Default::default(),
             pane_message_field: false,
         })
     }
@@ -613,6 +631,16 @@ impl Hub {
         self.not_in_fold(&e).map(str::to_string)
     }
 
+    /// With the release's switch off (`on`) every `project.ordered` is taken, as before: the
+    /// fold leaves the order as it is for one that does not move.
+    fn refuses_order(&self, on: bool, e: &event::Event) -> Option<String> {
+        let project = matches!(e.body, event::Body::Known(Known::ProjectOrdered(_)));
+        if project && !on {
+            return None;
+        }
+        self.state.refuses_order(e)
+    }
+
     /// `submit_seen` with no search made: the log is read here where it is needed.
     #[cfg(test)]
     pub fn submit_as(&mut self, raw: &Value, scope: &Scope) -> Result<Accepted, Reject> {
@@ -669,7 +697,7 @@ impl Hub {
         if let Some(why) = self.state.refuses_goal(&e.body) {
             return Err(Reject::Conflict(why));
         }
-        if let Some(why) = self.state.refuses_order(&e.clone().into_event()) {
+        if let Some(why) = self.refuses_order(crate::writers::WRITERS_ON, &e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
         self.refuses_start_text(&e)?;
@@ -792,6 +820,9 @@ impl Hub {
                     )));
                 }
             }
+            if let Some(why) = self.state.refuses_merge_yes(d) {
+                return Err(Reject::BadRequest(why));
+            }
         }
         // The chat that handed a task in closes a question of it with the person's words
         // (#2192), and nothing else.
@@ -808,7 +839,7 @@ impl Hub {
         // A withdrawal decides nothing, but it still closes someone's ask: only the asker, an
         // agent on its lead chain or the root coordinator may write it, and only while the ask
         // is undecided.
-        if let (Known::AskWithdrawn(_), Some(ask)) = (&e.body, &e.re)
+        if let (Known::AskWithdrawn(d), Some(ask)) = (&e.body, &e.re)
             && !from_chat
         {
             match self.state.asks.get(ask) {
@@ -828,6 +859,12 @@ impl Hub {
                         "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator; one about a PR's review rounds, also a lead of that work)",
                         e.actor.id
                     )));
+                }
+                // The person has pressed: without words of theirs it would erase the press, and the
+                // answer it changes (#2898).
+                Some(AskState::Pending(_)) if d.answer.is_none() => {
+                    let being = crate::state::BEING_ANSWERED;
+                    return Err(Reject::Conflict(format!("{ask} {being}")));
                 }
                 _ => {}
             }
@@ -1224,6 +1261,7 @@ impl Hub {
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         e.ts = now;
@@ -1543,9 +1581,14 @@ impl Hub {
         let avoidable = said.avoidable.filter(|_| !open.by.starts_with("host:"));
         // A card sent back (#2881) is no yes to what it asked, whatever the post says.
         let sent_back = avoidable == Some(true) && answer.starts_with(SENT_BACK);
+        // Where the asker marked the yes (#2898), only that option is one, whatever the post says.
+        let approve = match &open.merge_yes {
+            Some(mark) => mark.is_yes(answer),
+            None => said.approve,
+        };
         let said = Said {
             avoidable,
-            approve: said.approve && !sent_back,
+            approve: approve && !sent_back,
         };
         if let Some(a) = prior {
             let held = &a.answer;
@@ -1634,6 +1677,7 @@ impl Hub {
                     text,
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
         };
@@ -1642,6 +1686,11 @@ impl Hub {
         } else {
             answer.to_string()
         };
+        if !approve && (open.merge_yes.as_ref()).is_some_and(|m| m.is_yes_with_note(answer)) {
+            text = format!(
+                "{text} [a yes with a note approves no merge yet: do what the note says, then ask again at the head you have]"
+            );
+        }
         if let Some(old) = prior {
             text = format!("{text} (replaces: {old})");
         }
@@ -1658,6 +1707,9 @@ impl Hub {
                     .as_deref()
                     .and_then(|c| crate::cleanup_watch::order(c, answer))
                 {
+                    text = format!("{text} {order}");
+                }
+                if let Some(order) = crate::old_trees::order(open, prior, answer) {
                     text = format!("{text} {order}");
                 }
                 event::COORDINATOR
@@ -1765,23 +1817,28 @@ impl Hub {
             }),
         };
         // A question that waits on an agent is closed for it too: without this it would not
-        // hear (#2823). So are those its reminders reached above it. Once each: not where one of
+        // hear (#2823). So are those its reminders reached above it; an escalated one has passed
+        // the project lead too, though it keeps no trace of that. Once each: not where one of
         // the tells above already goes there.
+        let lead = || self.state.project_lead(&open.project);
         let above = match open.reminder {
-            crate::state::Reminder::Raised { .. } => self.state.project_lead(&open.project),
+            crate::state::Reminder::Raised { .. } => [lead(), None],
             crate::state::Reminder::Escalated { .. } => {
-                self.state.coordinator().map(str::to_string)
+                [self.state.coordinator().map(str::to_string), lead()]
             }
-            _ => None,
+            _ => [None, None],
         };
-        let mut waiting: Vec<String> = self.state.answerer(open).into_iter().chain(above).collect();
-        waiting.dedup();
-        waiting.retain(|a| {
-            *a != to
-                && finder.as_ref() != Some(a)
-                && told_lead.as_ref() != Some(a)
-                && decider.as_ref() != Some(a)
-        });
+        let mut waiting: Vec<String> = Vec::new();
+        for a in (self.state.answerer(open).into_iter()).chain(above.into_iter().flatten()) {
+            let told = a == to
+                || a == open.by
+                || finder.as_ref() == Some(&a)
+                || told_lead.as_ref() == Some(&a)
+                || decider.as_ref() == Some(&a);
+            if !told && !waiting.contains(&a) {
+                waiting.push(a);
+            }
+        }
         let waits_msgs = waiting.iter().map(|agent| {
             tell(
                 agent,
@@ -2106,6 +2163,7 @@ impl Hub {
                         ),
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     }),
                 );
                 checked(e)
@@ -2272,13 +2330,15 @@ async fn look_at_own_host_forever(hub: Shared) {
     }
 }
 
-/// How often the hub looks for due tasks.
+/// How often the hub looks for due tasks and for questions nobody answered.
 const DUE_POLL: Duration = Duration::from_secs(60);
 
 async fn ring_due_forever(hub: Shared) {
     loop {
         tokio::time::sleep(DUE_POLL).await;
-        hub.lock().unwrap().ring_due(chrono::Utc::now());
+        let (mut hub, now) = (hub.lock().unwrap(), chrono::Utc::now());
+        hub.ring_due(now);
+        hub.remind_owed(now);
     }
 }
 
@@ -2299,6 +2359,7 @@ impl Hub {
                 text: ring.text,
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let mut e = event::Envelope::new(actor, ring.project, tell).task(ring.task);
             e.ts = now;
@@ -2379,6 +2440,7 @@ fn answer_tell(to: &str, reference: &str, kind: &str, text: String) -> Known {
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     })
 }
 
@@ -2767,6 +2829,22 @@ pub fn hub_file_for(db: Option<&Path>, paths: &crate::client::Paths) -> Option<P
         .then(|| paths.hub_file())
 }
 
+/// Puts `url` in the hub file by a file beside it and a rename: a client that reads meanwhile finds
+/// the old address or the new one, never an empty file, which it takes for the default hub (#2780).
+fn write_hub_file(file: &Path, url: &str) -> std::io::Result<()> {
+    let tmp = file.with_extension("tmp");
+    let put = || {
+        std::fs::write(&tmp, url)?;
+        if let Ok(was) = std::fs::metadata(file) {
+            std::fs::set_permissions(&tmp, was.permissions())?;
+        }
+        std::fs::rename(&tmp, file)
+    };
+    put().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// Serves the hub on every address in `listen`. Once bound, writes one URL to `hub_file` when
 /// given (#809: not for a hub on a db that is not the instance's), where this instance's clients
 /// look: the loopback one when given, so a client on this host does not
@@ -2872,7 +2950,7 @@ pub async fn serve(
         );
     }
     if let Some(f) = hub_file {
-        std::fs::write(f, format!("http://{}\n", hub_file_addr(&bound)?))?;
+        write_hub_file(f, &format!("http://{}\n", hub_file_addr(&bound)?))?;
     }
     let shared: Shared = Arc::new(Mutex::new(hub));
     commit::start(&shared, db, Box::new(|_| Ok(())))?;
@@ -3074,6 +3152,8 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/disk", get(get_disk))
         .route("/did", get(get_did))
         .route("/did/field", get(get_field))
+        .route("/did/names", get(get_names))
+        .route("/did/sent-back", get(get_sent_back))
         .route("/kept", get(get_kept))
         .route("/tokens", get(get_tokens))
         .route("/board", get(get_board))
@@ -3084,10 +3164,22 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/retake", post(chats::post_retake))
         .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
-        .route("/board/goals/rules", get(goals::rules::get_rules))
+        .route(
+            "/board/goals/rules",
+            get(goals::rules::get_rules).post(goals::rules::post_rules),
+        )
+        .route("/board/goals/rules/models", post(goals::rules::post_models))
+        .route(
+            "/board/goals/rules/save",
+            post(goals::rules::save::post_save),
+        )
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))
+        .route(
+            "/board/goals/proposals",
+            get(goals::proposals::get_proposals),
+        )
         .route("/board/goals/notes", get(goals::decisions::get_notes))
         .route(
             "/board/goals/decisions",
@@ -4144,9 +4236,23 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
         h.stats_folds += 1;
         (h.db.clone(), h.state.clone(), h.quiet_tells)
     };
+    #[cfg(test)]
+    let (hold, mut first) = (hub.lock().unwrap().stats_hold.clone(), true);
     let mut fold = stats::Window::new(chrono::Utc::now(), window).quiet(quiet);
     let from = fold.read_from_ms();
-    let mut read = |s: &Store| s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| fold.add(e, at));
+    let mut read = |s: &Store| {
+        s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| {
+            #[cfg(test)]
+            {
+                if std::mem::take(&mut first) {
+                    hold.reading
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                drop(hold.lock.blocking_lock());
+            }
+            fold.add(e, at)
+        })
+    };
     match db {
         Some(db) => read(&Store::open_readonly(&db)?)?,
         None => read(&hub.lock().unwrap().store)?,
@@ -4212,7 +4318,19 @@ async fn get_did(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response 
 }
 
 async fn read_did(hub: Shared) -> anyhow::Result<crate::did::Report> {
-    read_tally(hub, |tally, _| tally.report(chrono::Utc::now())).await
+    read_tally(hub, |tally, hub| {
+        // Only what it needs is taken under the lock; the counting is done without it.
+        let held = {
+            let hub = hub.lock().unwrap();
+            crate::did::kinds::Held::of(&hub.state, hub.book.get())
+        };
+        let now = chrono::Utc::now();
+        crate::did::Report {
+            kinds: Some(tally.kinds(&held, now)),
+            ..tally.report(now)
+        }
+    })
+    .await
 }
 
 /// `GET /did/field?days=<n>`: the rows the Stats page draws (#2573), off the same tally as
@@ -4229,6 +4347,74 @@ async fn get_field(
         tally.field(&hub.state, &hub.prices, chrono::Utc::now(), days)
     });
     match answer.await {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct OfNames {
+    days: Option<u64>,
+    list: Option<crate::did::names::List>,
+}
+
+/// The logged event of an id, read beside the hub: only one kept in memory needs its lock.
+fn logged(hub: &Shared) -> anyhow::Result<impl Fn(&str) -> anyhow::Result<Option<event::Event>>> {
+    let db = hub.lock().unwrap().db.clone();
+    let own = db.as_deref().map(Store::open_readonly).transpose()?;
+    let hub = hub.clone();
+    Ok(move |id: &str| {
+        if let Some(own) = &own
+            && let Some(e) = own.event(id)?
+        {
+            return Ok(Some(e));
+        }
+        hub.lock().unwrap().store.event(id)
+    })
+}
+
+/// `GET /did/names?days=<n>&list=<list>`: what the fleet did, by name (#2725). As open as
+/// `/did/field`, and stored by no page either.
+async fn get_names(
+    AxState(hub): AxState<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<OfNames>,
+) -> Response {
+    use crate::did::names::Held;
+    let answer = read_tally(hub, move |tally, hub| {
+        // The lists are sorted, and their words read, without the lock.
+        let held = {
+            let hub = hub.lock().unwrap();
+            Held::of(&hub.state, hub.book.get(), &hub.prices)
+        };
+        let mut names = tally.names(held, chrono::Utc::now(), q.days, q.list);
+        names.titles(&hub.lock().unwrap().state);
+        names.fill(logged(hub)?)?;
+        anyhow::Ok(names)
+    });
+    match answer.await.and_then(|v| v) {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct OfChange {
+    repo: String,
+    pr: u64,
+}
+
+/// `GET /did/sent-back?repo=<owner/repo>&pr=<n>`: why that change was sent back, each `CHANGES`
+/// whole.
+async fn get_sent_back(
+    AxState(hub): AxState<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<OfChange>,
+) -> Response {
+    let answer = read_tally(hub, move |tally, hub| {
+        crate::did::names::sent_back(&tally.sent_back_by(&q.repo, q.pr), logged(hub)?)
+    });
+    match answer.await.and_then(|v| v) {
         Ok(v) => zipped_json(&headers, &v),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -5093,6 +5279,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             serde_json::to_value(Envelope::new(actor, "p", body)).unwrap()
         };
@@ -5313,6 +5500,7 @@ mod tests {
                 text: "make it so".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             Envelope::new(from, "p", body).into_event()
         };
@@ -5356,6 +5544,7 @@ mod tests {
                 text: "the operator, on goal:c: accepted it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             Envelope::new(board_operator(), "p", body).into_event()
         };
@@ -5475,6 +5664,7 @@ mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         serde_json::to_value(e).unwrap()
@@ -5519,6 +5709,7 @@ mod tests {
                     text: "a idle".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .re(re)
@@ -5594,6 +5785,7 @@ mod tests {
                     text: "hi".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
         };
@@ -5970,6 +6162,7 @@ mod tests {
                     text: "t".into(),
                     closes: vec![],
                     group: None,
+                    answer_by: None,
                 }),
                 None,
             )
@@ -6775,63 +6968,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("hub.db")).unwrap();
         store
-            .bulk(&(0..60_000).map(task_event).collect::<Vec<_>>())
+            .bulk(&(0..300).map(task_event).collect::<Vec<_>>())
             .unwrap();
         let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
-        let gate = shared.lock().unwrap().stats_gate.clone();
+        let hold = shared.lock().unwrap().stats_hold.clone();
+        let held = hold.lock.lock().await;
         let app = router_shared(shared.clone(), Tokens::new("tok".into()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::new();
-        let stats = tokio::spawn({
-            let (http, base) = (http.clone(), base.clone());
-            async move {
-                let t = Instant::now();
-                http.get(format!("{base}/stats?since=86400"))
-                    .bearer_auth("tok")
-                    .send()
-                    .await
-                    .unwrap()
-                    .bytes()
-                    .await
-                    .unwrap();
-                t.elapsed()
-            }
-        });
-        // The poll fires only once the fold is really running: the gate is held for the fold's
-        // whole run, so the first moment it cannot be taken is the fold's start signal.
+        let get = |path: &str| {
+            let get = http.get(format!("{base}{path}")).bearer_auth("tok");
+            async move { get.timeout(Duration::from_secs(10)).send().await }
+        };
+        let stats = tokio::spawn(get("/stats?since=86400"));
+        // Not asked of the hub: a fold that holds the hub's lock would stop this test there.
         let t = Instant::now();
-        while gate.try_lock().is_ok() {
+        while hold.reading.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             assert!(
                 t.elapsed() < Duration::from_secs(10),
                 "the stats fold never started"
             );
-            std::thread::yield_now();
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let board = {
-            let t = Instant::now();
-            let r = http
-                .get(format!("{base}/board"))
-                .bearer_auth("tok")
-                .send()
-                .await
-                .unwrap();
-            assert!(r.status().is_success());
-            r.bytes().await.unwrap();
-            t.elapsed()
-        };
-        let board_done = Instant::now();
-        let stats_took = stats.await.unwrap();
-        assert!(
-            stats_took > Duration::from_millis(400),
-            "the fold was not slow enough to race: {stats_took:?}"
-        );
-        let lead = Instant::now() - board_done;
-        assert!(
-            lead > Duration::from_millis(300),
-            "the board waited on the stats fold: board {board:?} answered, stats still {stats_took:?} (lead {lead:?})"
-        );
+        let board = get("/board").await;
+        let board = board.expect("the board waited on the stats fold");
+        assert!(board.status().is_success());
+        assert!(!stats.is_finished(), "the fold was not held");
+        drop(held);
+        assert!(stats.await.unwrap().unwrap().status().is_success());
     }
 
     /// #774: two `/stats` calls in flight share one fold; a whole-log read each was the waste
@@ -6841,10 +7007,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("hub.db")).unwrap();
         store
-            .bulk(&(0..60_000).map(task_event).collect::<Vec<_>>())
+            .bulk(&(0..300).map(task_event).collect::<Vec<_>>())
             .unwrap();
         let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
-        let gate = shared.lock().unwrap().stats_gate.clone();
+        let (gate, hold) = {
+            let h = shared.lock().unwrap();
+            (h.stats_gate.clone(), h.stats_hold.clone())
+        };
+        let held = hold.lock.lock().await;
         let app = router_shared(shared.clone(), Tokens::new("tok".into()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -6860,26 +7030,30 @@ mod tests {
                     .unwrap()
             }
         };
+        let folds = || hold.reading.load(std::sync::atomic::Ordering::SeqCst);
+        let until = async |what: &str, so: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !so() {
+                assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
         let a = tokio::spawn(get(&base));
-        // B goes out only once A's fold holds the gate: it queues there and takes the result.
-        let t = Instant::now();
-        while gate.try_lock().is_ok() {
-            assert!(
-                t.elapsed() < Duration::from_secs(10),
-                "the stats fold never started"
-            );
-            std::thread::yield_now();
-        }
-        let b = get(&base);
+        until("the stats fold never started", &|| folds() == 1).await;
+        // The fold ends only once B is in flight too: B then has a handle on the gate beside
+        // the hub's, this test's and the one A's fold holds, or it runs a fold of its own.
+        let b = tokio::spawn(get(&base));
+        until("the second call never came", &|| {
+            Arc::strong_count(&gate) > 3 || folds() > 1
+        })
+        .await;
+        drop(held);
         let (a, b) = tokio::join!(a, b);
-        for r in [a.unwrap(), b] {
+        for r in [a.unwrap(), b.unwrap()] {
             assert!(r.status().is_success());
         }
-        assert_eq!(
-            shared.lock().unwrap().stats_folds,
-            1,
-            "two callers in flight must run one fold"
-        );
+        let folds = shared.lock().unwrap().stats_folds;
+        assert_eq!(folds, 1, "two callers in flight must run one fold");
     }
 
     /// #1722: `types` narrows the read, and its cursor works on an event of any type.
@@ -7033,6 +7207,61 @@ mod tests {
             assert_eq!(got.headers()[header::CONTENT_ENCODING], "gzip", "{path}");
         }
         assert_eq!(shared.lock().unwrap().tally_reads, read);
+    }
+
+    /// #2725: the words of the lists come from the log, for a hub on a file and one in memory.
+    #[tokio::test]
+    async fn names_and_why_a_change_was_sent_back_are_read_from_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        for store in [
+            Store::open(&dir.path().join("hub.db")).unwrap(),
+            Store::memory().unwrap(),
+        ] {
+            let ago = |min: i64| chrono::Utc::now() - chrono::Duration::minutes(min);
+            let agent = |id: &str| json!({"kind": "agent", "id": id});
+            for (i, (by, ty, re, data)) in [
+                ("agent:h/s/w", "ask.raised", None, json!({"question": "Which?", "options": [], "addressee": "agent:h/s/l"})),
+                ("agent:h/s/l", "ask.answered", Some("01J00000000000000000000000"), json!({"answer": "This.", "msg": "01J"})),
+                ("agent:h/s/l", "msg.sent", None, json!({"to": "agent:h/s/w", "kind": "CHANGES", "ref": "o/r#7", "text": "Too slow."})),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut v = json!({"id": format!("01J{i:023}"), "v": 1, "ts": ago(9 - i as i64),
+                    "actor": agent(by), "project": "p", "type": ty, "data": data});
+                if let Some(re) = re {
+                    v["re"] = re.into();
+                }
+                store.append(&serde_json::from_value(v).unwrap()).unwrap();
+            }
+            let app = router(Hub::new(store).unwrap(), "tok".into());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let get = async |path: &str| {
+                let got = reqwest::Client::new().get(format!("{base}{path}"));
+                got.bearer_auth("tok").send().await.unwrap()
+            };
+            for path in ["/did/names?days=7", "/did/names?list=settled"] {
+                let names: Value = get(path).await.json().await.unwrap();
+                let row = &names["lists"]["settled"]["rows"][0];
+                assert_eq!(
+                    (&row["text"], &row["said"]),
+                    (&json!("Which?"), &json!("This.")),
+                    "{path}"
+                );
+            }
+            let why: Value = get("/did/sent-back?repo=o/r&pr=7")
+                .await
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                (&why[0]["by"], &why[0]["text"]),
+                (&json!("l"), &json!("Too slow."))
+            );
+            assert_eq!(get("/did/names?list=made_up").await.status(), 400);
+        }
     }
 
     /// #1716: `/kept` answers what the state holds of sweeps' kept items.
@@ -7718,7 +7947,7 @@ mod tests {
         let page = include_str!("../web/src/findings.ts");
         let table = &page[page.find("export const FINDING_PLAIN").unwrap()..];
         let table = &table[table.find(" = {").unwrap()..table.find("\n};\n").unwrap() + 3];
-        let only_you = crate::doctor::ONLY_YOU;
+        let only_you = serde_json::to_string(&crate::doctor::ONLY_YOU).unwrap();
         let harness = format!(
             r#"
 const assert = (ok, name) => {{ if (!ok) throw new Error(name); }};
@@ -7732,8 +7961,9 @@ assert(!you("duplicate") && !you("hung") && !you("hog"), "the fleet's own");
 assert(/restarts nothing/.test(next("hung")), "hung: the host restarts nothing");
 assert(/only when every member is a proven orphan/.test(next("hog")), "hog: only proven orphans");
 assert(you("bug") && you("rotate"), "these need a person");
-const same = Object.keys(FINDING_PLAIN).filter(you).sort().join() === {only_you:?}.sort().join();
-assert(same, "the kinds only a person can fix differ from doctor::ONLY_YOU");
+const rows = Object.keys(FINDING_PLAIN).filter(you).map(k => [k, next(k)]);
+const same = JSON.stringify(rows.sort()) === JSON.stringify({only_you}.sort());
+assert(same, "the kinds only a person can fix, or their words, differ from doctor::ONLY_YOU");
 console.log("ok");
 "#
         );
@@ -7860,6 +8090,7 @@ console.log("ok");
             crate::state::AskState::Open(crate::state::Ask {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8053,6 +8284,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8090,6 +8322,7 @@ console.log("ok");
                 reference: None,
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 question: "who signs in?".into(),
                 options: vec!["done".into()],
                 recommendation: None,
@@ -8170,6 +8403,64 @@ console.log("ok");
         let _ = lead_asks(&mut h, "agent:h/s/root", Level::RootCoordinator);
         h.hand_on(chrono::Utc::now() + chrono::Duration::minutes(10));
         assert_eq!(told(&h, &ask).len(), 2);
+    }
+
+    /// #2968: a person who types "Delete" on the one card about the old worktrees is told that
+    /// nothing went. The tell is written with the answer, once, and waits for a coordinator.
+    #[test]
+    fn own_words_on_the_old_worktrees_card_wait_for_the_coordinator_and_say_nothing_went() {
+        use crate::old_trees::{Tree, options};
+        let mut h = hub();
+        let tree = Tree {
+            path: "/w/shop-login".into(),
+            real: "/w/shop-login".into(),
+            repo: "/co".into(),
+            made: chrono::Utc::now(),
+            tip: "a".into(),
+            script: None,
+        };
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let card = Known::AskRaised(crate::leftovers::old::card("h", &[tree]));
+        let card = Envelope::new(host, "p", card);
+        let ask = card.id.clone();
+        let raw = serde_json::to_value(&card).unwrap();
+        h.submit(&raw).unwrap();
+        h.answer(&ask, "Delete", false, None).unwrap();
+        let tells = told(&h, &ask);
+        assert_eq!(tells.len(), 1);
+        let (to, _, text) = &tells[0];
+        assert_eq!(to, "coordinator");
+        assert!(text.starts_with("Delete ["), "{text}");
+        assert!(
+            text.contains("NOTHING WAS DELETED") && text.contains("/w/shop-login"),
+            "{text}"
+        );
+        // Nobody is up yet: it waits, and is there for the one who comes.
+        let waits = |h: &Hub| h.state.pending_for(event::COORDINATOR).0;
+        assert_eq!(waits(&h), 1);
+        let _ = lead_asks(&mut h, "agent:h/s/root", Level::RootCoordinator);
+        assert_eq!(waits(&h), 1);
+        // The same answer again is the same; the option itself, by Change, is the yes.
+        assert!(h.answer(&ask, "Delete", false, None).unwrap().duplicate);
+        assert_eq!(told(&h, &ask).len(), 1);
+        let [_, delete] = options(1);
+        h.answer(&ask, &delete, false, Some("Delete")).unwrap();
+        assert!(told(&h, &ask)[1].2.contains("those still to be looked at"));
+        // Keep, and then own words: some may have gone by the Delete before.
+        let [keep, _] = options(1);
+        h.answer(&ask, &keep, false, Some(&delete)).unwrap();
+        h.answer(&ask, "stop it", false, Some(&keep)).unwrap();
+        for (_, _, text) in &told(&h, &ask)[2..] {
+            assert!(
+                text.contains("what an earlier Delete removed is gone")
+                    && !text.contains("NOTHING WAS DELETED"),
+                "{text}"
+            );
+        }
+        assert_eq!(told(&h, &ask).len(), 4);
     }
 
     /// #1758: a held answer to a host's escalation can be taken back, and is sent otherwise.
@@ -8384,6 +8675,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8437,6 +8729,7 @@ console.log("ok");
         let ask = |to: Option<&str>, passes: Vec<String>| {
             Known::AskRaised(AskRaised {
                 passes,
+                merge_yes: None,
                 addressee: to.map(Into::into),
                 ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
             })
@@ -8505,6 +8798,7 @@ console.log("ok");
         let ask = |to: Option<&str>, passes: Vec<String>| {
             Known::AskRaised(AskRaised {
                 passes,
+                merge_yes: None,
                 addressee: to.map(Into::into),
                 ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
             })
@@ -8646,6 +8940,7 @@ console.log("ok");
                 text: "press it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent("agent:h/s/a"), "p", body);
             let got = h.submit(&serde_json::to_value(e).unwrap());
@@ -8855,6 +9150,19 @@ console.log("ok");
     }
 
     #[test]
+    fn with_the_switch_off_every_order_of_projects_is_taken() {
+        let h = hub();
+        let body = Known::ProjectOrdered(event::ProjectOrdered {
+            project: "shop".into(),
+            before: None,
+        });
+        // No coordinator writes it here, so with the switch on the hub refuses it.
+        let e = Envelope::new(agent("agent:h/s/x"), "p", body).into_event();
+        assert!(h.refuses_order(true, &e).is_some());
+        assert_eq!(h.refuses_order(false, &e), None);
+    }
+
+    #[test]
     fn a_withdrawal_decides_nothing_but_not_anyones_to_write() {
         let mut h = hub();
         let worker = "agent:h/s/worker";
@@ -8894,6 +9202,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8935,6 +9244,7 @@ console.log("ok");
                     Known::AskRaised(AskRaised {
                         addressee: None,
                         passes: vec![],
+                        merge_yes: None,
                         note_options: vec![],
                         not_urgent: false,
                         rule: None,
@@ -9011,6 +9321,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -9185,6 +9496,151 @@ console.log("ok");
         );
         h.send_due(t0 + secs(20));
         assert_eq!(h.state.msgs().len(), 1, "sent once");
+    }
+
+    /// #2898: what is approved stays with its own press through a hold, an Undo and a change,
+    /// from an approval to a no and back.
+    #[test]
+    fn an_approval_and_a_no_do_not_mix_through_undo_and_change() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let (yes, no) = ("Yes, merge", "No — the phone page first");
+        let pending = |h: &Hub| h.state.asks[&ask].pending().map(|p| p.approve);
+        let stands = |h: &Hub| {
+            let a = h.state.asks[&ask].answered().unwrap();
+            (a.answer.clone(), a.approve, a.approves.is_some())
+        };
+        let first = h.hold(&ask, yes, true, None, "p1", t0).unwrap();
+        assert_eq!(pending(&h), Some(true));
+        h.undo(&ask, &held(&first), t0 + secs(1)).unwrap();
+        h.hold(&ask, no, false, None, "p2", t0 + secs(2)).unwrap();
+        assert_eq!(pending(&h), Some(false));
+        h.send_due(t0 + secs(7));
+        assert_eq!(stands(&h), (no.into(), false, false));
+
+        let back = h
+            .hold(&ask, yes, true, Some(no), "p3", t0 + secs(10))
+            .unwrap();
+        h.undo(&ask, &held(&back), t0 + secs(11)).unwrap();
+        assert_eq!(stands(&h), (no.into(), false, false), "the no stands again");
+        h.hold(&ask, yes, true, Some(no), "p4", t0 + secs(12))
+            .unwrap();
+        h.send_due(t0 + secs(17));
+        assert_eq!(stands(&h), (yes.into(), true, true));
+
+        h.hold(&ask, no, false, Some(yes), "p5", t0 + secs(20))
+            .unwrap();
+        h.send_due(t0 + secs(25));
+        assert_eq!(stands(&h), (no.into(), false, false));
+    }
+
+    /// #2898: on a card whose asker marked the yes, that option alone approves, whatever the post
+    /// says: each option, bare and with a note, sent at once, held and sent, undone and changed.
+    #[test]
+    fn only_the_marked_option_approves_a_merge() {
+        let lead = "agent:h/s/lead";
+        let head = "0123456789".repeat(4);
+        let yes = "Yes, merge";
+        let options = [
+            yes,
+            "Yes, merge \u{2014} after the release",
+            "Only the first",
+            "No",
+        ];
+        let raise = |h: &mut Hub, change: serde_json::Value| {
+            let mut card = json!({"question": "Merge o/r#7?", "reference": "o/r#7",
+                "rule": "merge approval", "options": options,
+                "merge_yes": {"option": yes, "merges": [{"repo": "o/r", "pr": 7, "head": head}]}});
+            for (k, v) in change.as_object().unwrap() {
+                card[k.as_str()] = v.clone();
+            }
+            let body = Known::AskRaised(serde_json::from_value(card).unwrap());
+            let e = Envelope::new(agent(lead), "p", body).task("task:p/1");
+            h.submit(&serde_json::to_value(e).unwrap()).map(|a| a.id)
+        };
+        let mut h = hub();
+        lead_asks(&mut h, lead, Level::DomainLead);
+        // A mark that does not fit is refused at raising, with the reason: no card is made.
+        let before = h.state.asks.len();
+        match raise(&mut h, json!({ "options": ["No"] })) {
+            Err(Reject::BadRequest(why)) => assert!(why.contains("not exactly one"), "{why}"),
+            r => panic!("taken: {r:?}"),
+        }
+        assert_eq!(h.state.asks.len(), before);
+
+        let mut answers: Vec<(String, bool)> = Vec::new();
+        for option in options {
+            answers.push((option.into(), option == yes));
+            answers.push((format!("{option} \u{2014} fix the title first"), false));
+            answers.push((option.to_lowercase(), false));
+        }
+        answers.push(("yes".into(), false));
+        answers.push((format!("  {yes}\n"), true)); // the hub trims every answer
+        let t0 = chrono::Utc::now();
+        let stands = |h: &Hub, ask: &str| {
+            let a = h.state.asks[ask].answered().unwrap();
+            (a.approve, a.approves.is_some())
+        };
+        for (answer, approves) in &answers {
+            for post in [true, false] {
+                let at = format!("{answer:?}, the post says {post}");
+                let ask = raise(&mut h, json!({})).unwrap();
+                h.answer(&ask, answer, post, None).unwrap();
+                assert_eq!(stands(&h, &ask), (*approves, *approves), "{at}");
+                // The same answer again is a repeat, whatever the post says.
+                let again = h.answer(&ask, answer, !post, None).unwrap();
+                assert!(again.duplicate, "{at}");
+                let msg = &h.state.asks[&ask].answered().unwrap().msg;
+                let tell = &h.state.mail[msg].msg;
+                let noted = answer.starts_with(&format!("{yes} \u{2014} "));
+                assert_eq!(
+                    tell.text.contains("a yes with a note approves no merge"),
+                    noted,
+                    "{at}"
+                );
+
+                let ask = raise(&mut h, json!({})).unwrap();
+                let first = h.hold(&ask, answer, post, None, "p1", t0).unwrap();
+                assert_eq!(
+                    h.state.asks[&ask].pending().unwrap().approve,
+                    *approves,
+                    "{at}"
+                );
+                h.undo(&ask, &held(&first), t0 + secs(1)).unwrap();
+                assert!(h.state.asks[&ask].open().is_some(), "{at}");
+                h.hold(&ask, answer, post, None, "p2", t0 + secs(2))
+                    .unwrap();
+                h.send_due(t0 + secs(7));
+                assert_eq!(stands(&h, &ask), (*approves, *approves), "{at}");
+                // Changed to the other word, undone, and changed for good.
+                let other = if *approves { "No" } else { yes };
+                let held_answer = answer.trim();
+                let change = h
+                    .hold(&ask, other, post, Some(held_answer), "p3", t0 + secs(8))
+                    .unwrap();
+                h.undo(&ask, &held(&change), t0 + secs(9)).unwrap();
+                assert_eq!(stands(&h, &ask).0, *approves, "{at}");
+                h.hold(&ask, other, post, Some(held_answer), "p4", t0 + secs(10))
+                    .unwrap();
+                h.send_due(t0 + secs(15));
+                assert_eq!(stands(&h, &ask).0, !*approves, "{at}, changed");
+            }
+        }
+        // Sent back it is no yes, and a chat's words are none.
+        let ask = raise(&mut h, json!({})).unwrap();
+        let back = Said {
+            approve: true,
+            avoidable: Some(true),
+        };
+        h.answer(&ask, SENT_BACK, back, None).unwrap();
+        assert_eq!(stands(&h, &ask), (false, false));
+        // An agent answers none, with the very words.
+        let ask = raise(&mut h, json!({})).unwrap();
+        let body = json!({"answer": yes, "approve": true, "msg": "m"});
+        let body = Known::AskAnswered(serde_json::from_value(body).unwrap());
+        let e = Envelope::new(agent(lead), "p", body).re(&ask);
+        assert!(h.submit(&serde_json::to_value(e).unwrap()).is_err());
+        assert!(h.state.asks[&ask].open().is_some());
     }
 
     /// #1741: a tick already held in the log goes out with the answer at its deadline.
@@ -9624,7 +10080,14 @@ console.log("ok");
             withdraw(&mut h, "agent:h/s/other", &ask),
             Err(Reject::Forbidden(_))
         ));
-        withdraw(&mut h, lead, &ask).unwrap();
+        // The hub takes none without words now (#2898); a log that has one folds as it did.
+        assert!(matches!(
+            withdraw(&mut h, lead, &ask),
+            Err(Reject::Conflict(_))
+        ));
+        let gone = serde_json::from_value(json!({ "reason": "stale" })).unwrap();
+        let gone = Envelope::new(agent(lead), "p", Known::AskWithdrawn(gone)).re(&ask);
+        h.append(gone.into_event()).unwrap();
         h.send_due(t0 + secs(5));
         assert!(h.state.asks[&ask].withdrawal().is_some());
         assert!(h.state.msgs().is_empty());
@@ -9816,6 +10279,67 @@ console.log("ok");
         assert!(late["at"].is_string() && late["now"].is_string());
     }
 
+    /// #2898: over HTTP: a card in its Undo time, of a first press or of a change, is not
+    /// withdrawn without words; after the Undo it is, and after the send it is answered.
+    #[tokio::test]
+    async fn an_answer_in_its_undo_time_is_not_withdrawn_away() {
+        let lead = "agent:h/s/lead";
+        for (changes, undone) in [(false, true), (false, false), (true, true), (true, false)] {
+            let at = format!("a change: {changes}, undone: {undone}");
+            let shared: Shared = Arc::new(Mutex::new(hub()));
+            let ask = lead_asks(&mut shared.lock().unwrap(), lead, Level::DomainLead);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let http = reqwest::Client::new();
+            let post = async |path: &str, body: Value| {
+                let sent = http.post(format!("{base}{path}")).bearer_auth("tok");
+                let r = sent.json(&body).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap())
+            };
+            let withdraw = async || {
+                let data = json!({ "reason": "stale" });
+                let body = Known::AskWithdrawn(serde_json::from_value(data).unwrap());
+                let e = Envelope::new(agent(lead), "p", body).re(&ask);
+                let (status, said) = post("/events", serde_json::to_value(e).unwrap()).await;
+                (
+                    status,
+                    said["error"].as_str().unwrap_or_default().to_string(),
+                )
+            };
+            let card = || shared.lock().unwrap().state.asks[&ask].clone();
+            if changes {
+                let first = json!({ "ask": ask, "answer": "a" });
+                assert_eq!(post("/board/answer", first).await.0, 200, "{at}");
+            }
+            let mut press = json!({ "ask": ask, "answer": "b", "hold": true, "press": "p1" });
+            if changes {
+                press["replaces"] = "a".into();
+            }
+            let (status, first) = post("/board/answer", press).await;
+            assert_eq!(status, 200, "{at}: {first}");
+            let before = card();
+            assert_eq!(before.pending().unwrap().prior.is_some(), changes, "{at}");
+            let being = format!("{ask} {}", crate::state::BEING_ANSWERED);
+            assert_eq!(withdraw().await, (409, being), "{at}");
+            assert_eq!(card(), before, "{at}: the card is as it was");
+            let answered = (409, format!("{ask} is already answered"));
+            if undone {
+                let undo = json!({ "ask": ask, "held": first["held"] });
+                assert_eq!(post("/board/undo", undo).await.0, 200, "{at}");
+                match changes {
+                    true => assert_eq!(withdraw().await, answered, "{at}"),
+                    false => assert_eq!(withdraw().await.0, 200, "{at}"),
+                }
+            } else {
+                let late = chrono::Utc::now() + secs(6);
+                assert!(shared.lock().unwrap().send_due(late));
+                assert_eq!(withdraw().await, answered, "{at}");
+            }
+        }
+    }
+
     /// #1496: the board's task field over HTTP: who gets it, one press once, what it refuses,
     /// and what the board says became of it.
     #[tokio::test]
@@ -9945,6 +10469,7 @@ console.log("ok");
                 text: "fix it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         {
@@ -10027,6 +10552,7 @@ console.log("ok");
                 text: "theirs".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let task = Envelope::new(agent(&chat), "p", task);
             h.submit(&serde_json::to_value(task).unwrap()).unwrap();
@@ -10064,10 +10590,17 @@ console.log("ok");
                     tell: None,
                     at: None,
                 },
-                vec![other, root],
+                vec![other, root, project],
             ),
         ];
-        for (reminder, hear) in cases {
+        // The project lead: somebody else, the one asked, the one who asks.
+        let leads = [project, other, asker];
+        for ((reminder, mut hear), leads) in
+            (cases.into_iter()).flat_map(|c| leads.map(|l| (c.clone(), l)))
+        {
+            if leads != project {
+                hear.retain(|who| *who != project);
+            }
             let mut h = hub();
             for (who, level) in [
                 (root, Level::RootCoordinator),
@@ -10079,7 +10612,7 @@ console.log("ok");
                 h.submit(&serde_json::to_value(role).unwrap()).unwrap();
                 presence(&mut h, who, Some(AgentState::Idle));
             }
-            h.state.project_leads.insert("p".into(), project.into());
+            h.state.project_leads.insert("p".into(), leads.into());
             let q = serde_json::json!({ "question": "keep it?", "addressee": other });
             let body = Known::AskRaised(serde_json::from_value(q).unwrap());
             let e = Envelope::new(agent(asker), "p", body).task("task:p/1");
@@ -10098,7 +10631,7 @@ console.log("ok");
             let mut expected: Vec<_> = hear.iter().map(|who| (*who, "FYI")).collect();
             expected.push((asker, "ANSWER"));
             expected.sort();
-            assert_eq!(told, expected, "{reminder:?}");
+            assert_eq!(told, expected, "{reminder:?}, project lead {leads}");
         }
     }
 
@@ -10122,6 +10655,7 @@ console.log("ok");
                 text: "work".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent(from), "p", body);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -10302,6 +10836,7 @@ console.log("ok");
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent(from), "p", body);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -10354,6 +10889,7 @@ console.log("ok");
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent(from), "p", body);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -10578,6 +11114,7 @@ console.log("ok");
                     text: text.into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             );
             h.submit(&serde_json::to_value(e).unwrap())
@@ -10623,6 +11160,7 @@ console.log("ok");
                 text: "do it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         h.submit(&serde_json::to_value(go).unwrap()).unwrap();
@@ -10663,6 +11201,7 @@ console.log("ok");
                 text: "Already there.".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         h.submit(&serde_json::to_value(done).unwrap()).unwrap();
@@ -10764,6 +11303,7 @@ console.log("ok");
                     text: "t".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             );
             let post = reqwest::Client::new()
@@ -11065,6 +11605,65 @@ console.log("ok");
         assert!(url.starts_with("http://127.0.0.1:"), "{url}");
         assert!(!task.is_finished(), "hub exited: {:?}", task.await);
         task.abort();
+    }
+
+    /// #2780: who has the file open while a hub starts reads the old address whole: the new one
+    /// comes as another file, with the mode of the old.
+    #[tokio::test]
+    async fn a_hub_that_starts_never_leaves_a_reader_half_a_hub_file() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, file) = (dir.path().join("h.db"), dir.path().join("hub"));
+        let old = "http://127.0.0.1:1\n";
+        std::fs::write(&file, old).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        // What a hub that crashed between the two steps left.
+        std::fs::write(dir.path().join("hub.tmp"), "http://127.0.0.1:2 and more\n").unwrap();
+        let mut reader = std::fs::File::open(&file).unwrap();
+
+        let at = file.clone();
+        let task = tokio::spawn(async move {
+            serve(
+                &["127.0.0.1:0".parse().unwrap()],
+                &db,
+                Some(&at),
+                Tokens::new("t".into()),
+                Default::default(),
+                "h".into(),
+                "i".into(),
+                None,
+            )
+            .await
+        });
+        let now = || std::fs::read_to_string(&file).unwrap();
+        for _ in 0..500 {
+            if now() != old && now().ends_with('\n') {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let new = now();
+        assert!(!task.is_finished(), "hub exited: {:?}", task.await);
+        task.abort();
+        assert!(new != old && new.starts_with("http://127.0.0.1:"), "{new}");
+        assert_eq!(new.lines().count(), 1, "{new}");
+        let mut read = String::new();
+        reader.read_to_string(&mut read).unwrap();
+        assert_eq!(read, old, "the open file was written over");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert!(!dir.path().join("hub.tmp").exists());
+    }
+
+    #[test]
+    fn a_hub_file_that_cannot_be_put_leaves_no_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hub");
+        // A folder in its place: the rename fails.
+        std::fs::create_dir(&file).unwrap();
+        assert!(write_hub_file(&file, "http://127.0.0.1:1\n").is_err());
+        assert!(!dir.path().join("hub.tmp").exists());
     }
 
     /// #809: only the instance's own db (however spelled) repoints the instance's clients.
@@ -11388,6 +11987,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -11423,6 +12023,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

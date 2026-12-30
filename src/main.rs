@@ -30,6 +30,7 @@ mod cli;
 mod client;
 mod cmdline;
 mod comeback;
+mod connected;
 mod context_snapshot;
 mod daemon_log;
 mod decide;
@@ -53,8 +54,10 @@ mod hidden;
 mod hog;
 mod host;
 mod host_loops;
+mod host_start;
 mod hostseal;
 mod hub;
+mod hub_file;
 mod idle;
 mod idle_state;
 mod job;
@@ -66,9 +69,11 @@ mod leftovers;
 mod limits;
 mod load_watch;
 mod lock;
+mod lockowner;
 mod mask;
 mod merge;
 mod mux;
+mod old_trees;
 mod orphanpr;
 #[cfg(test)]
 mod page_source;
@@ -107,6 +112,7 @@ mod roles;
 mod room;
 mod rotate;
 mod run_mode;
+mod saved;
 mod scan;
 mod scan_held;
 mod scorecard;
@@ -380,7 +386,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 }
                 // What a claude the fleet widened to no questions is refused beside that.
                 let env = |k: &str| std::env::var(k).ok();
-                if let Some(msg) = kill::wide_refusal(&input, &env, &git::untrusted) {
+                if let Some(msg) = kill::wide_refusal(&input, &env, &git::untrusted, *agy) {
                     refuse(&msg);
                 }
                 let queue = paths
@@ -440,9 +446,17 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     let var = |k: &str| std::env::var(k).ok();
                     // A `Stop` with a question and no card is refused: the turn goes on, so no
                     // `turn_end` is written for it.
-                    if let Some(out) =
-                        signal::card_hook(paths, hub, token, &host, &input, var).await
-                    {
+                    let machine = fleet_config::machine_dir(&cli.instance);
+                    let card = signal::card_hook(
+                        paths,
+                        hub,
+                        token,
+                        &host,
+                        machine.as_deref(),
+                        &input,
+                        var,
+                    );
+                    if let Some(out) = card.await {
                         let _ = std::io::Write::write_all(
                             &mut std::io::stdout().lock(),
                             format!("{out}\n").as_bytes(),
@@ -596,7 +610,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         // then be listed. It starts on that instance when it is listed, else on the first.
         let fleets = every_instance(&matches, &Paths::base()?)?;
         let on = fleets.iter().position(|c| c.cli.instance == cli.instance);
-        return tui::run(&fleets, on.unwrap_or(0)).await;
+        return cli::ctx::screen(&fleets, on.unwrap_or(0)).await;
     }
     // Before the context, as `setup --check`: it only looks.
     if let Cmd::Repo {
@@ -619,6 +633,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     } = &cli.cmd
     {
         return cli::onboard::chat_skill(&cli.instance, *remove);
+    }
+    if let Cmd::PrepareDowngrade { apply } = cli.cmd {
+        let paths = Paths::resolve(&cli.instance)?;
+        let ctx = Ctx { cli, paths };
+        return cli::onboard::prepare_downgrade(&ctx, apply).await;
     }
     // Before the context: no data dir is made before `setup` changes something.
     if let Cmd::Setup {
@@ -688,6 +707,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::PrepareDowngrade { .. }
         | Cmd::Rules { .. }
         | Cmd::Release { .. }
         | Cmd::Setup { .. }
@@ -729,6 +749,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             ..
         } => return cli::coordinator_move::claim(&ctx, word).await,
         Cmd::Hub { listen, db, check } => {
+            checkpoint::note_build();
             if *check {
                 let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
                 println!("ok: {} events", hub::check(&db, &ctx.paths.hub_tokens())?);
@@ -832,7 +853,23 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             stall_min,
             waiting_min,
             stuck_act,
+            check,
         } => {
+            checkpoint::note_build();
+            if *check {
+                // Whoever started it may be gone: it never runs on for good.
+                std::thread::spawn(|| {
+                    std::thread::sleep(update::FOLD_AHEAD_MAX + std::time::Duration::from_secs(60));
+                    std::process::exit(1)
+                });
+                // Read before the log: a refusal that comes later is new to the host's start.
+                let refused = client::verdicts_of(&ctx.paths.spool())?;
+                let refused = refused.into_iter().map(|v| v.id).collect();
+                let events = checkpoint::host::ahead(&ctx.paths.replica(), refused)?;
+                println!("the state of {events} events is saved");
+                return Ok(());
+            }
+            host_start::clock();
             // Before the host hides itself: after that it cannot set its own score (#2216).
             limits::leave("host", &ctx.paths.dir);
             hostseal::adopt();
@@ -965,9 +1002,14 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             tick.extend(["coordinator".into(), "tick".into()]);
             let instance = ctx.cli.instance.clone();
             let (client, hub_db) = (ctx.client()?, ctx.paths.hub_db());
+            let (dir, given) = (ctx.paths.dir.clone(), ctx.cli.hub.clone());
+            let named = instance.clone();
+            tokio::spawn(async move {
+                hub_file::keep(&Paths { dir }, &named, given.as_deref(), tokio::time::sleep).await;
+            });
             host_loops::run(cfg, settled, client, hub_db, tick, instance).await?;
         }
-        Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
+        Cmd::Tui { all: false } => cli::ctx::screen(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
         Cmd::Dev { cmd } => {
             let read = match worktree::ownership(&ctx).await {
@@ -998,7 +1040,21 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             match cmd {
                 dev::Cmd::Ls { repo } | dev::Cmd::Clean { repo, .. } => {
                     let clean = matches!(cmd, dev::Cmd::Clean { .. });
-                    let repos = worktree::repos(registered, &s, &host, here, repo.as_deref())?;
+                    let mut repos =
+                        worktree::repos(registered, &s, &host, here.clone(), repo.as_deref())?;
+                    if clean {
+                        let list = Ok(cli::ctx::connected(&ctx.cli.instance)?);
+                        let ground = connected::Ground::new(list, Default::default());
+                        // A person may clean the one they are in; an agent only stands in it.
+                        let here = here.filter(|_| cli::teardown::person().is_ok());
+                        repos.retain(|(slug, dir)| {
+                            let may = ground.serves(dir) || here.as_ref() == Some(dir);
+                            if !may {
+                                eprintln!("agent-fleet: {slug} is not connected: left as it is");
+                            }
+                            may
+                        });
+                    }
                     let mut out = worktree::run(&ctx, &repos, read.as_ref(), clean).await;
                     if !clean {
                         // In the repository's own line, as `repo ls` says it (#1891).
@@ -1505,6 +1561,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 println!("{line}");
             }
             missing.extend(since);
+            // Before the hub as well: with an old file the hub is not found.
+            if let Some((file, host)) = hub_file::old(&ctx.paths).await {
+                let at = format!("{}:{}", ctx.host_name(), ctx.paths.hub_file().display());
+                missing.push(doctor::hub_file_finding(at, &file, &host));
+            }
             let state = match ctx.state().await {
                 Ok(s) => s,
                 Err(e) => {
@@ -1653,6 +1714,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             ));
             let listed = state.coordinator().is_some();
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
+            f.extend(doctor::host_start_finding(&ctx.host_name(), &ctx.paths.dir));
             f.extend(doctor::free_lead_findings(&lead_watch::offered(
                 &state,
                 crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
@@ -1808,7 +1870,15 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let seen: std::collections::HashSet<String> =
                 f.iter().map(|x| x.subject.clone()).collect();
             f.extend(extra.into_iter().filter(|x| !seen.contains(&x.subject)));
-            f.extend(doctor::ownerless_findings(&state, &ctx.host_name()));
+            let host = ctx.host_name();
+            let trees = doctor::ownerless(&state, &host).into_iter();
+            let mut trees = trees.map(|(_, w)| w.state.path.as_str());
+            let others = match worktree::asks_other_fleets(&state, &mut trees) {
+                true => tui::Fleet::other_states(&ctx).await,
+                false => Ok(Vec::new()),
+            };
+            f.extend(doctor::ownerless_findings(&state, &host, &others));
+            f.extend(leftovers::old::findings(&state, &host, &ctx.paths.dir));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
             // the finding says "fleet bug" and offers no kill (#449).
@@ -1930,7 +2000,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             events,
             concurrency,
         } => print!("{}", bench::run(*events, *concurrency).await?),
-        Cmd::Priority { json } => {
+        Cmd::Proposal { .. } => return cli::writes::proposal(&ctx).await,
+        Cmd::Priority {
+            cmd: Some(cli::PriorityCmd::Before { project, before }),
+            ..
+        } => return cli::writes::project_before(&ctx, project, before.as_deref()).await,
+        Cmd::Priority { json, cmd: None } => {
             let state = ctx.state().await?;
             if *json {
                 let v = cli::priority::listed(&state, now);
@@ -1943,11 +2018,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::State { .. } => println!("{}", serde_json::to_string_pretty(&ctx.state().await?)?),
         Cmd::Ui { text: true, .. } => print!("{}", ui::board(&ctx.state().await?, now)),
         Cmd::Ui { url, link, .. } => {
-            let mut hub = tui::Fleet::hub(&ctx);
-            // A browser takes one address: of a list, the one that answers.
-            if hub.contains(',') {
-                hub = ctx.client()?.hub_url().await.to_string();
-            }
+            let hub = ctx.hub_in_use().await?;
             if *url {
                 println!("{hub}/");
             } else if *link {
@@ -2195,7 +2266,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             lead,
             domain,
             clear,
+            leads,
+            no_longer_leads,
         } => {
+            if leads.is_some() || no_longer_leads.is_some() {
+                let (named, ended) = (leads.as_deref(), no_longer_leads.as_deref());
+                return cli::writes::project_lead(&ctx, agent, named, ended, now).await;
+            }
             let id = ctx.role_agent(agent).await?;
             if let (None, false) = (level, clear) {
                 print!("{}", ui::role(&ctx.state().await?, &id, now));
@@ -2332,6 +2409,7 @@ async fn tell_root(ctx: &Ctx, s: &state::State, key: &str, text: &str) -> String
             text: format!("{key} has no live agent: {text}"),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
         ctx.write(Envelope::new(
             ctx.me().await?,
@@ -2547,8 +2625,8 @@ mod tests {
         let fleets = every_instance(&matches, base.path()).unwrap();
         let names: Vec<&str> = fleets.iter().map(|c| c.cli.instance.as_str()).collect();
         assert_eq!(names, ["default", "side"]);
-        assert_eq!(tui::Fleet::hub(&fleets[0]), "http://127.0.0.1:9");
-        assert_eq!(tui::Fleet::hub(&fleets[1]), "http://127.0.0.1:19");
+        assert_eq!(fleets[0].hub_in_use().await.unwrap(), "http://127.0.0.1:9");
+        assert_eq!(fleets[1].hub_in_use().await.unwrap(), "http://127.0.0.1:19");
         // A command from the screen names its instance and no other instance's hub or token.
         let argv = tui::Fleet::cli(&fleets[1]);
         assert!(

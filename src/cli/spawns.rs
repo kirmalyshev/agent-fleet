@@ -225,6 +225,25 @@ fn review_spawn_refused(s: &State, slug: &str, pr: u64, agent: &str, by: &str) -
         .map(|why| format!("{why}; start another agent with --name"))
 }
 
+/// Why the retry of a queued `--reviews` spawn starts nobody: somebody has reviewed the PR's
+/// newest READY since, or still does (#2830). One line: the queue tells its last.
+fn review_not_needed(s: &State, slug: &str, pr: u64, now: chrono::DateTime<Utc>) -> Option<String> {
+    use crate::state::ReviewTaken;
+    let (sha, taken) = s.review_taken(slug, pr, now)?;
+    let at = sha.get(..8).unwrap_or(&sha);
+    Some(match taken {
+        ReviewTaken::Reading(who) => {
+            let verb = if who.len() == 1 { "reviews" } else { "review" };
+            let who = who.join(" and ");
+            format!("not started: {who} already {verb} {slug}#{pr} at {at}")
+        }
+        ReviewTaken::Reviewed(who) => {
+            let who = who.join(" and ");
+            format!("not started: {slug}#{pr} is already reviewed at {at} by {who}")
+        }
+    })
+}
+
 /// Who a `--reviews` spawn is written as. It names the PR's reviewer, so in a herdr pane it is the
 /// pane's own agent, as for `agent-fleet reviewer` (#1268). The host's retry of a queued spawn is
 /// written as its requester instead, whatever pane the host runs in: that requester was pinned
@@ -360,12 +379,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         eprintln!("agent-fleet: fleet.toml has no [classes], so --role changes nothing");
     }
     // What the program runs again by itself needs none.
+    let mut unreasoned = None;
     if reason.is_none() && queued.is_none() {
         if estimate.is_some() {
             bail!("--estimate is a judgement: say why with --reason \"<why>\"");
         }
         if !cfg.classes.is_empty() && profile.is_some() {
-            bail!("--profile goes past the role's class: say why with --reason \"<why>\"");
+            let on = crate::writers::WRITERS_ON;
+            let agents = on && crate::cli::onboard::an_agents(ctx).await?;
+            unreasoned = Some(profile_without_reason(on, agents)?);
         }
     }
     let profile = profile
@@ -383,13 +405,21 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         Some(_) => Ok(reviews_writer(ctx, &state, queued.as_deref()).await?),
         None => ctx.me().await,
     };
+    // Only the retry asks: a lead that types a second `--reviews` spawn wants a second reviewer.
+    if queued.is_some()
+        && let Some((slug, pr)) = &reviews
+        && let Some(why) = review_not_needed(&state, slug, *pr, Utc::now())
+    {
+        eprintln!("{why}");
+        std::process::exit(queued::EXIT_NOT_NEEDED);
+    }
     let overrides = spawn::Overrides {
         profile,
         host: host.as_deref(),
         level: *level,
         role: *role,
         estimate: *estimate,
-        reason: reason.as_deref(),
+        reason: reason.as_deref().or(unreasoned),
         reviews: reviews.is_some(),
     };
     let decided = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name());
@@ -717,10 +747,18 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     )
     .task(&task);
     let agent_id = agent.clone();
+    // At every spawn, so that no later change of a level or of a project's lead moves a count.
+    let by_level = crate::fleet_config::Role::of(d.level, reviews.is_some());
+    let (recorded_class, recorded_estimate, recorded_role) = spawn::recorded(
+        d.class,
+        *estimate,
+        Some(role.unwrap_or(by_level)),
+        crate::writers::WRITERS_ON,
+    );
     let req = SpawnRequested {
-        class: None,
-        estimate: None,
-        role: None,
+        class: recorded_class,
+        estimate: recorded_estimate,
+        role: recorded_role,
         name,
         agent,
         host: d.host.clone(),
@@ -769,7 +807,10 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         eprintln!("warning: {note}");
     }
     // Named once the agent is up, so a failed spawn replaces no earlier naming; with --no-wait
-    // there is no later moment to do it.
+    // there is no later moment to do it. Where nobody is named, already while it starts.
+    if let (Some((slug, pr)), false) = (&reviews, *no_wait) {
+        super::merges::name_the_starting(ctx, me.clone(), slug, *pr, &agent_id).await;
+    }
     let waited = if *no_wait {
         Ok(())
     } else {
@@ -1088,6 +1129,47 @@ fn sends_to_the_operator(text: &str) -> bool {
             .iter()
             .any(|no| before.ends_with(no))
     })
+}
+
+/// `--profile` without `--reason` where there are classes: a reason is asked of an agent of the
+/// fleet only (#2823). Anybody else goes through, and `why` says so. With the release's switch
+/// off (`on`) everybody is refused, as before.
+fn profile_without_reason(on: bool, an_agent: bool) -> Result<&'static str> {
+    if !on || an_agent {
+        bail!("--profile goes past the role's class: say why with --reason \"<why>\"");
+    }
+    Ok("profile named without a reason, not by an agent of the fleet")
+}
+
+#[cfg(test)]
+mod unreasoned_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_agent_of_the_fleet_owes_a_reason_for_a_profile() {
+        // Switch off: a person is refused as an agent is, in the words there were.
+        for an_agent in [true, false] {
+            let refused = profile_without_reason(false, an_agent).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                "--profile goes past the role's class: say why with --reason \"<why>\""
+            );
+        }
+        assert!(profile_without_reason(true, true).is_err());
+        let why = profile_without_reason(true, false).unwrap();
+        assert!(why.ends_with("not by an agent of the fleet"), "{why}");
+        // The pages' own examples are a person's: none of them names a reason or an estimate.
+        let start = include_str!("../../docs/START.md");
+        let spawns: Vec<&str> = (start.lines())
+            .filter(|l| l.contains("agent-fleet spawn OWNER/NAME") && l.contains("--profile"))
+            .collect();
+        assert_eq!(spawns.len(), 3, "{spawns:?}");
+        assert!(
+            spawns
+                .iter()
+                .all(|l| !l.contains("--reason") && !l.contains("--estimate"))
+        );
+    }
 }
 
 /// A spawn that is queued and not refused: its machine is full, or its class is.

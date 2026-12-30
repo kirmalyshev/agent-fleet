@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {availableParallelism} from 'node:os';
 import {suite, test} from 'node:test';
 import {at, heading, open, signIn} from './addresses.ts';
+import {unfold} from './harness.ts';
 
 // Side by side: each test has its own hub and browser context.
 suite('addresses', {concurrency: availableParallelism()}, () => {
@@ -10,6 +11,7 @@ suite('addresses', {concurrency: availableParallelism()}, () => {
     open(async (page, root, hub) => {
       await signIn(page, root);
       await page.getByRole('button', {name: /Yearly first/}).click();
+      await unfold(page);
       await page.getByRole('link', {name: /^Resources/}).click();
       await heading(page, 'Resources');
       assert.equal(hub.posts.length, 1);
@@ -82,6 +84,7 @@ suite('addresses', {concurrency: availableParallelism()}, () => {
       for (const tab of ['Kanban', 'Tasks', 'Tree', 'Worktrees', 'Findings', 'Hosts', 'Resources', 'Flow', 'Doorbells']) {
         assert.equal(await page.getByRole('link', {name: new RegExp(`^${tab}`)}).count(), 1, tab);
       }
+      await unfold(page);
       await page.getByRole('link', {name: /^Kanban/}).click();
       await heading(page, 'Kanban');
       // A tab of More's keeps More chosen.

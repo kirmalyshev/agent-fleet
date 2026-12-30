@@ -27,6 +27,26 @@ pub struct Paths {
 
 pub const DEFAULT_INSTANCE: &str = "default";
 
+/// `text` with every command in it naming the fleet `instance`: typed as printed, one without the
+/// name acts on another fleet (#2180). The default fleet's commands stay as they are.
+pub(crate) fn in_fleet(text: &str, instance: &str) -> String {
+    if instance == DEFAULT_INSTANCE {
+        return text.to_string();
+    }
+    // What stands before a command in the texts; prose says "the agent-fleet repository".
+    ["`", ": ", "; ", "TMUX "]
+        .iter()
+        .fold(text.to_string(), |out, before| {
+            let named = format!("{before}agent-fleet --instance {instance} ");
+            // A command that names a fleet already keeps that name alone.
+            out.replace(&format!("{before}agent-fleet "), &named)
+                .replace(
+                    &format!("{named}--instance "),
+                    &format!("{before}agent-fleet --instance "),
+                )
+        })
+}
+
 pub(crate) fn valid_instance_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -365,6 +385,26 @@ impl Hubs {
     }
 }
 
+/// The hubs of a command and the one it uses, for every client it makes: one that stays open
+/// (`agent-fleet tui`) neither asks a dead address at each read nor says the same change again.
+#[derive(Default)]
+pub(crate) struct KeptHubs(std::sync::Mutex<Option<(String, std::sync::Arc<Hubs>)>>);
+
+impl KeptHubs {
+    /// Those of `list`, chosen anew once the list is another one.
+    fn of(&self, list: &str) -> std::sync::Arc<Hubs> {
+        let mut kept = self.0.lock().unwrap();
+        match &*kept {
+            Some((of, hubs)) if of == list => hubs.clone(),
+            _ => {
+                let hubs = std::sync::Arc::new(Hubs::parse(list));
+                *kept = Some((list.to_string(), hubs.clone()));
+                hubs
+            }
+        }
+    }
+}
+
 /// A hub writes its log at least this often: each host reports every minute.
 const LOG_FRESH: Duration = Duration::from_secs(10 * 60);
 
@@ -650,6 +690,19 @@ pub struct Verdict {
     pub why: String,
 }
 
+/// `Client::verdicts` of the spool at `spool`, for a program that never asks the hub.
+pub(crate) fn verdicts_of(spool: &Path) -> Result<Vec<Verdict>> {
+    let path = spool.with_extension("verdicts.jsonl");
+    match std::fs::read(&path) {
+        Ok(t) => Ok(t
+            .split(|&b| b == b'\n')
+            .filter_map(|l| serde_json::from_slice(l).ok())
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
 /// What a hub's address gave ([`Client::hub_says`]).
 pub(crate) enum HubSays {
     State(Box<State>),
@@ -762,6 +815,14 @@ impl Client {
             before_spool_append: None,
             #[cfg(test)]
             dies_at: None,
+        }
+    }
+
+    /// `new`, with the hub in use taken from `kept` and left there.
+    pub(crate) fn keeping(kept: &KeptHubs, base: &str, token: String, spool: PathBuf) -> Self {
+        Self {
+            hubs: kept.of(base),
+            ..Self::new(base, token, spool)
         }
     }
 
@@ -1188,15 +1249,7 @@ impl Client {
     /// Every refusal recorded so far. A line torn by a full disk or a kill is skipped: its event
     /// was still spooled, so a later replay recorded it again on a fresh line.
     pub fn verdicts(&self) -> Result<Vec<Verdict>> {
-        let path = self.spool.with_extension("verdicts.jsonl");
-        match std::fs::read(&path) {
-            Ok(t) => Ok(t
-                .split(|&b| b == b'\n')
-                .filter_map(|l| serde_json::from_slice(l).ok())
-                .collect()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-        }
+        verdicts_of(&self.spool)
     }
 
     /// Marks every refused event in `replica`, whichever process replayed it. Returns the ones
@@ -2656,6 +2709,7 @@ mod tests {
                 text: "old news".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         tell.ts -= chrono::Duration::days(6);

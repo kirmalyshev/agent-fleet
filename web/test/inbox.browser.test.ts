@@ -6,6 +6,7 @@ import {chromium, type Browser, type BrowserContext, type Page} from 'playwright
 import {TABS} from '../src/address.ts';
 import {freeze, pass, polled, soon} from './clock.ts';
 import {arrived, fakeHub} from './fakeHub.ts';
+import {unfold} from './harness.ts';
 
 let browser: Browser;
 before(async () => {
@@ -82,6 +83,23 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       },
       {isRealClock: true},
     ));
+
+  test('the worktrees from before the fleet: three by name, and "and N more" opens every path (#2968)', () =>
+    open(async (page, hub) => {
+      const names = ['login', 'cart', 'search', 'invoices', 'emails'];
+      hub.change(items => {
+        items[0].ask.cause = 'ownerless@studio/before-fleet';
+        items[0].ask.context = `Their commits are pushed.\n\n${names.map(n => `- ${n}: /code/worktrees/${n}`).join('\n')}`;
+      });
+      const shown = card(page, 'first');
+      const more = shown.getByRole('button', {name: 'and 2 more'});
+      await soon(page, more.waitFor());
+      assert.equal(await shown.getByText('search', {exact: true}).count(), 1);
+      assert.equal(await shown.getByText('/code/worktrees/', {exact: false}).filter({visible: true}).count(), 0);
+      await more.click();
+      await soon(page, shown.getByRole('button', {name: 'all 5'}).waitFor());
+      for (const n of names) await soon(page, shown.getByText(`/code/worktrees/${n}`, {exact: true}).waitFor());
+    }));
 
   test('line 1: only decisions, each once, with no finding and no warning', () =>
     open(async page => {
@@ -487,6 +505,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
         await card(page, 'second').evaluate(c => c.scrollIntoView());
         await page.waitForTimeout(100);
         const was = await at();
+        await unfold(page);
         await page.getByRole('link', {name: /^Kanban/}).click();
         await page.getByRole('heading', {level: 1, name: 'Kanban'}).waitFor();
         await page.goBack();
@@ -929,7 +948,7 @@ for (const width of [1200, 390]) {
         const scope = width < 600 ? page.locator('body') : card(page, 'first');
         await scope.getByRole('link', {name: 'A customer can pay on one page'}).waitFor({timeout: 10_000});
         assert.equal(await scope.getByRole('link', {name: 'A customer can pay on one page'}).getAttribute('href'), '#goals/goal:pay');
-        assert.equal(await scope.getByRole('link', {name: 'product choice'}).getAttribute('href'), '#goals/rules/storefront');
+        assert.equal(await scope.getByRole('link', {name: 'product choice'}).getAttribute('href'), '#rules/storefront');
         assert.equal(await page.getByRole('link', {name: 'Open pane'}).count(), 0);
       },
       {width},
