@@ -10,7 +10,7 @@ mod common;
 #[allow(dead_code)]
 mod setup_home;
 
-use setup_home::{git, soon, tmux_machine};
+use setup_home::{Home, git, soon, tmux_machine};
 
 #[test]
 fn another_session_than_fleet_toml_names_is_refused_before_anything_starts() {
@@ -359,8 +359,14 @@ fn a_coordinator_queued_for_the_hosts_limit_is_said_with_its_reason() {
     };
     home.env.push(("AGENT_FLEET_TEST_ROLE_WAIT_S", "5"));
     home.limit_load("0.000001");
-    for _ in 0..2 {
-        let out = home.setup(&[]);
+    let trusted = serde_json::json!({ "projects": {
+        two_repositories(&home).to_string_lossy(): { "hasTrustDialogAccepted": true },
+        home.at("repo").canonicalize().unwrap().to_string_lossy(): { "hasTrustDialogAccepted": true }
+    }, "hasCompletedOnboarding": true});
+    std::fs::write(home.at("h/.claude.json"), trusted.to_string()).unwrap();
+    // A run about another repository finds the request that waits, too, and asks no second.
+    for more in [&[][..], &[], &["--repo", "o/two"]] {
+        let out = home.setup(more);
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(!out.status.success(), "{said}");
         assert!(
@@ -423,4 +429,53 @@ fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
     std::fs::remove_file(&seat).unwrap();
     assert!(ok && said.contains("is the chat \"coordinator\""), "{said}");
     assert!(!said.contains(talk), "{said}");
+}
+
+/// Connects `o/r` and `o/two` before any setup. The second's checkout, which claude does not trust.
+fn two_repositories(home: &Home) -> std::path::PathBuf {
+    let two = home.at("two");
+    std::fs::create_dir(&two).unwrap();
+    git(&two, &["init", "-q"]);
+    let origin = "https://github.com/o/two.git";
+    git(&two, &["remote", "add", "origin", origin]);
+    for (slug, checkout) in [("o/r", &home.at("repo")), ("o/two", &two)] {
+        let (ok, said) = home.agent_fleet(&["repo", "add", slug, &checkout.to_string_lossy()]);
+        assert!(ok, "{said}");
+    }
+    two.canonicalize().unwrap()
+}
+
+/// `--repo` with one that is connected already: the run is about that one, not about the first.
+#[test]
+fn setup_goes_by_the_connected_repository_that_was_asked_for() {
+    let Some(home) = tmux_machine() else { return };
+    let two = two_repositories(&home);
+
+    // The folder claude is to trust is that repository's, where the coordinator starts.
+    let out = home.setup(&["--repo", "o/two"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let folder = two.display().to_string();
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains(&format!("cd {folder}")), "{said}");
+    let trusted = serde_json::json!({ "projects": {
+        folder: { "hasTrustDialogAccepted": true }
+    }, "hasCompletedOnboarding": true});
+    std::fs::write(home.at("h/.claude.json"), trusted.to_string()).unwrap();
+
+    let out = home.setup(&["--repo", "o/two"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("✓ o/two is connected\n"),
+        "{said}"
+    );
+    assert!(!said.contains("o/r"), "{said}");
+    let state: serde_json::Value =
+        serde_json::from_str(&home.agent_fleet(&["state", "--json"]).1).unwrap();
+    let spawns = state["spawns"].as_object().unwrap();
+    assert_eq!(spawns.len(), 1);
+    assert_eq!(spawns.values().next().unwrap()["request"]["repo"], "o/two");
+
+    // With none asked for it is the first, as ever.
+    let (ok, said) = home.agent_fleet(&["setup"]);
+    assert!(ok && said.contains("✓ o/r is connected\n"), "{said}");
 }
