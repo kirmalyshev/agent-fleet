@@ -1049,7 +1049,8 @@ pub(crate) enum Cmd {
     /// Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` READY at the
     /// head sha (a READY at an ancestor sha carries across clean merges of the base) written by
     /// the PR's reviewer, a lead or a root — never by the PR's own implementer — its head is
-    /// still `sha`, a due independent reviewer has written `review.posted` (unless
+    /// still `sha`, a due independent reviewer has written `review.posted` and everybody else asked
+    /// to review that sha has answered or had 30 minutes, which the merge waits for (unless
     /// `--skip-review <reason>` overrides), no submodule pin moves backwards, and the
     /// repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required
     /// checks pass (a required check cancelled before any step of its job ran is re-run once per
