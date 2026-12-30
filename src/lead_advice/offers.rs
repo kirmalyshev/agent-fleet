@@ -30,6 +30,9 @@ pub struct Offer {
     pub why: String,
     /// The number of its goal in the order of goals (#2576), when it is next there.
     pub goal_no: Option<usize>,
+    /// For a red gate's root-cause task: the commit the gate has passed at since (#3030). Git
+    /// says so, so whoever rings fills it in.
+    pub gate_green: Option<String>,
 }
 
 impl Offer {
@@ -44,8 +47,11 @@ impl Offer {
             Some(n) => format!(". Next in the order: {task} \"{title}\", goal {n} ({why})"),
             None => format!(", and nobody holds {task} \"{title}\" ({why})"),
         };
+        let green = self.gate_green.as_ref().map_or_else(String::new, |sha| {
+            format!(" (the gate is already green again at {sha})")
+        });
         format!(
-            "{free}{what}. Will you give it? `agent-fleet task add {task} --to {}`",
+            "{free}{what}{green}. Will you give it? `agent-fleet task add {task} --to {}`",
             self.lead
         )
     }
@@ -236,11 +242,37 @@ pub fn offers(
             title,
             why,
             goal_no,
+            gate_green: None,
         });
     }
     Offers {
         offers,
         old: old.len(),
         no_room: false,
+    }
+}
+
+#[cfg(test)]
+mod green_tests {
+    use super::*;
+
+    #[test]
+    fn an_offer_says_that_the_gate_is_green_again() {
+        let mut o = Offer {
+            lead: "agent:h/s/lead".into(),
+            free_for: Duration::hours(1),
+            task: "task:r/gate-red-x".into(),
+            title: "t".into(),
+            why: "w".into(),
+            goal_no: None,
+            gate_green: None,
+        };
+        assert!(!o.text().contains("green again"));
+        o.gate_green = Some("abc1234".into());
+        let text = o.text();
+        assert!(
+            text.contains("(the gate is already green again at abc1234)"),
+            "{text}"
+        );
     }
 }
