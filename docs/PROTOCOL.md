@@ -4889,7 +4889,9 @@ stale and retried as a newer one. The retry itself is the same `spawn` run as th
 entry, so the fold that takes the request is the one that moves the entry to `Left` `started` —
 a lost write after it cannot start it twice (the host also writes `spawn.unqueued` `started`, for hubs and CLIs that drop an entry only on that) — only a request by the entry's requester counts, whichever host it names (the retry can reroute), and one naming a `Left` entry is refused, so whichever
 of a drop and a start folds first wins and a dropped spawn cannot start. Exit 75 leaves the
-attempt `Trying` (stale, retried); any other failure, a wrong-shaped entry or a missing
+attempt `Trying` (stale, retried); the host keeps what that retry said for the tell of an entry that
+waits out the 2 h, and logs it when more than its numbers changed (#3033). The entry itself, and so
+`ps`, shows the first refusal only. Any other failure, a wrong-shaped entry or a missing
 directory writes `spawn.unqueued` `failed`; the next pass sends the requester's `SPAWN-FAILED`
 tell, `re` = the entry, from the folded `Left`, so a close the fold refused tells nobody, and the
 tell's own fold marks `told`, so a lost tell is re-sent.
