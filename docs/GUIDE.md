@@ -694,7 +694,7 @@ the earliest:
   every path.
 - **Delete** is for the worktrees of that card and no other. The host looks at each again right before
   it goes. One used or changed since the card, or that you locked with `git worktree lock`, stays, and the coordinator and `agent-fleet doctor` say which and
-  why. The branch stays; the files git ignores, such as `.env`, go with the folder.
+  why. An edited `.env` counts; a file edited in place inside an ignored folder is not seen. The branch stays; the files git ignores, such as `.env`, go with the folder.
 - **Keep**, or no answer: nothing goes, and you are not asked again.
 - **An answer in your own words deletes nothing**, also "Delete" typed by hand: only the option itself
   does. The coordinator gets your words with the paths, and tells you so. The card

@@ -2289,7 +2289,8 @@ with the answer), and the board shows the card for as long as the hub has it, to
 this card for 30 days after its answer is read, not one: its host may be off for days. The host does it
 itself, tree by tree: it reads the answer again before each and right before the removal, and proves the
 tree again. While it does not follow the hub it has no answer: nothing goes and the state stays. One with
-another tip or time of making, used or changed later than the card's id was made, or whose path is a link by then, stays. So does one with any lock but the fleet's own
+another tip or time of making, used or changed later than the card's id was made
+(also a file git ignores, by its own time; an ignored folder counts as one entry), or whose path is a link by then, stays. So does one with any lock but the fleet's own
 of an agent that is up in no instance here (`lockowner::owner_of`); for a program that is gone the reason
 names `git worktree unlock`. Such a lock also keeps a tree off the card. The host alone removes
 on this card: an agent's `retire` is refused as without it. A changed answer counts until every tree was looked at; a

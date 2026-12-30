@@ -164,6 +164,37 @@ pub(crate) fn card(host: &str, trees: &[Tree]) -> AskRaised {
 /// Also what the fleet's own removal of build output in a tree does to its times.
 const USED: &str = "it was used or changed since the card";
 
+/// Whether a file git ignores in the tree at `path` changed at `at` (milliseconds) or later, or
+/// why that cannot be told. An `.env` is edited in place, which `last_used` does not see, and is
+/// on no remote. An ignored folder is one entry: a file edited inside it is not seen.
+fn ignored_since(path: &str, at: i64) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let list = [
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+        "-z",
+    ];
+    let files = crate::worktree::git(Path::new(path), &list)
+        .ok_or("git cannot list the files it ignores there")?;
+    for file in files.split('\0').filter(|f| !f.is_empty()) {
+        match std::fs::symlink_metadata(Path::new(path).join(file)) {
+            // The second one also tells of an older file moved over it.
+            Ok(m) => {
+                let ms = |s: i64, ns: i64| s.saturating_mul(1000).saturating_add(ns / 1_000_000);
+                if ms(m.mtime(), m.mtime_nsec()).max(ms(m.ctime(), m.ctime_nsec())) >= at {
+                    return Err(USED.into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(USED.into()),
+            Err(e) => return Err(format!("{file} cannot be read: {e}")),
+        }
+    }
+    Ok(())
+}
+
 /// Judges one tree the person said "Delete" to and removes it. `None`: the answer changed
 /// meanwhile, or cannot be read, and nothing is decided about the tree.
 async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
@@ -200,7 +231,9 @@ async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
         // The answer may come long after the card. The id tells milliseconds.
         let at = card.at().timestamp_millis();
         match crate::worktree::last_used(&t.path) {
-            Some(used) if used.timestamp_millis() < at => Ok(()),
+            Some(used) if used.timestamp_millis() < at => {
+                ignored_since(&t.path, at).map_err(crate::sweep::Keep::plain)
+            }
             _ => Err(crate::sweep::Keep::plain(USED)),
         }
     };
@@ -923,6 +956,55 @@ mod tests {
         assert_eq!(judged.gone, [w.path("fine")]);
         assert_eq!(judged.stayed[0].why, USED);
         assert_eq!(w.stands(&["env", "fine"]), [true, false]);
+    }
+
+    /// The card names `.env`, and one is edited in place: only the file's own time tells of it.
+    #[tokio::test]
+    async fn an_ignored_file_edited_in_place_after_the_card_keeps_the_tree() {
+        let _line = since::fleet_comes_later();
+        let mut w = World::new(&["top", "below", "alone", "fine"]);
+        std::fs::write(w.root.join("co/.git/info/exclude"), ".env\nout/\n").unwrap();
+        for tree in ["top", "below", "alone", "fine"] {
+            let at = w.root.join(tree);
+            for dir in ["app", "conf", "out"] {
+                std::fs::create_dir(at.join(dir)).unwrap();
+            }
+            // `app` has a tracked file beside it, `conf` nothing else.
+            std::fs::write(at.join("app/main"), "x").unwrap();
+            for env in [".env", "app/.env", "conf/.env", "out/.env"] {
+                std::fs::write(at.join(env), "x").unwrap();
+            }
+            git(&at, &["add", "app/main"]);
+            git(&at, &["commit", "-q", "-m", "app"]);
+            let pushed = format!("refs/remotes/origin/{tree}");
+            git(&at, &["update-ref", &pushed, "HEAD"]);
+        }
+        let asked = w.asked().await;
+        w.days = 10;
+        // The folders keep their times, as with every edit in place.
+        for (tree, env) in [
+            ("top", ".env"),
+            ("below", "app/.env"),
+            ("alone", "conf/.env"),
+            // What it does not see: a file inside an ignored folder.
+            ("fine", "out/.env"),
+        ] {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(w.root.join(tree).join(env))
+                .unwrap();
+            file.set_modified((asked.card().at() + HOUR).into())
+                .unwrap();
+        }
+        w.say(&delete(4));
+        let done = w.follow(&asked).await;
+        let judged = done.judged().unwrap();
+        assert_eq!(judged.gone, [w.path("fine")], "{judged:?}");
+        assert_eq!(judged.stayed.len(), 3);
+        assert!(judged.stayed.iter().all(|s| s.why == USED), "{judged:?}");
+        // What git cannot list is not taken for unchanged.
+        let none = w.root.join("no-tree").display().to_string();
+        assert!(ignored_since(&none, i64::MAX).unwrap_err().contains("git"));
     }
 
     /// Only the fleet's own lock, of an agent that is not up, says nothing against a tree: with
