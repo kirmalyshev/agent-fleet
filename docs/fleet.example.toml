@@ -286,8 +286,9 @@ prefix = "g-"
 cap = 2                             # the chain's end: a shared account, so few seats
 # host = "linux-box"                # agy is installed only there in this example; an explicit --host can override
 # Spawning agy is refused when its host has no fresh quota/login report, is logged out, has under
-# 50% of the Gemini 5-hour bucket with a reset over 30m away, or no Gemini week or under 15% of it.
-# An account with no 5-hour bucket is judged by the week alone.
+# 50% of the Gemini 5-hour bucket with a reset over 30m away, or under 15% of the Gemini week. A
+# bucket the account lacks is not asked for. A report with no Gemini bucket, or with one of another
+# window, is refused too.
 # agy (Google Antigravity CLI) asks "Do you trust this folder?" in every new folder and stays
 # blocked until answered: a `ready` script can add the worktree path to the
 # `trustedWorkspaces` list in its settings.json.

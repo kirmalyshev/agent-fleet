@@ -410,7 +410,7 @@ pub(crate) enum Cmd {
         /// Move the hub and the host of a fleet with services back into panes. No agent is ended.
         #[arg(long, conflicts_with_all = ["check", "remove", "service", "guide", "chat_skill", "test"])]
         no_service: bool,
-        /// Run the last test: one small task through the fleet, on the plan of the agent
+        /// Run the last test: one small task through the fleet, on your own subscription to the AI
         /// program. Needs `--agreed test-task`, now or in a run before.
         #[arg(long, conflicts_with_all = ["check", "remove"])]
         test: bool,
