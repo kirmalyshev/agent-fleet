@@ -40,3 +40,11 @@ test('a line says only what the hub said', () => {
   assert.equal(lineOf('settled', {id: 'a', at}, TODAY).said, undefined);
   assert.equal(lineOf('tasks', {id: 'task:p/1', at}, TODAY).name, 'task:p/1');
 });
+
+test('only a web address of a task becomes a link', () => {
+  const at = '2026-03-22T06:59:00Z';
+  for (const list of ['tasks', 'reports'] as const) {
+    for (const url of ['javascript:alert(1)', 'data:text/html,x', '//evil.example', ' https://a.example']) assert.equal(lineOf(list, {id: 'a', at, url}, TODAY).href, undefined, url);
+    assert.equal(lineOf(list, {id: 'a', at, url: 'https://a.example/1'}, TODAY).href, 'https://a.example/1');
+  }
+});

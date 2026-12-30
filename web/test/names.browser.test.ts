@@ -70,4 +70,15 @@ test('Stats: an older hub has no lists, and its boxes lead nowhere', () =>
     await tab.getByRole('group', {name: 'Work done'}).waitFor();
     assert.equal(await tab.getByRole('link', {name: /show them by name$/}).count(), 0);
     assert.equal(await tab.getByRole('heading', {name: 'What was done, by name'}).count(), 0);
+    assert.equal(await tab.getByText('What was done by name cannot be shown').count(), 0);
   }, /status of 404/));
+
+test('Stats: a hub that cannot give the lists says so in a line, and the rest stands', () =>
+  hub.open('#tab=board&token=good', wide, async tab => {
+    await tab.route('**/did/names?*', route => route.fulfill({status: 500, json: {error: 'the log cannot be read'}}));
+    await tab.goto(tab.url().replace(/#.*/, '#stats'));
+    await tab.getByText('What was done by name cannot be shown now. The hub says: the log cannot be read. Asking again.').waitFor();
+    await tab.getByRole('group', {name: 'Work done'}).waitFor();
+    await tab.locator('[data-square]').first().waitFor();
+    assert.equal(await tab.getByRole('link', {name: /show them by name$/}).count(), 0);
+  }, /status of 500/));

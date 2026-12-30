@@ -3,6 +3,7 @@
 import type {Field} from './field.ts';
 import {dayName, size} from './freed.ts';
 import {goalAddress} from './goalsView.ts';
+import {webUrl} from './inbox.ts';
 import type {Period} from './overview.ts';
 
 export type List = 'goals_reached' | 'goals_open' | 'decisions' | 'tasks' | 'reports' | 'folders' | 'settled';
@@ -35,12 +36,14 @@ export function lineOf(list: List, row: NameRow, today: string): Line {
   const key = `${row.id} ${row.at}`;
   const at = when(row.at, today);
   const name = row.text ?? row.id;
+  // An agent wrote it: only a web address becomes a link.
+  const href = webUrl(row.url) ? row.url : undefined;
   switch (list) {
     case 'goals_open': return {key, name, href: goalAddress(row.id), about: joined(row.by && `${row.by} leads it`, `since ${dayName(row.at.slice(0, 10), false)}`)};
     case 'goals_reached': return {key, name, href: goalAddress(row.id), about: joined(at, row.project)};
     case 'decisions': return {key, name: row.text ?? 'A question whose text is no longer kept', about: joined(at, row.project), said: row.said && `Your answer: ${row.said}`};
-    case 'tasks': return {key, name, href: row.url, mark: row.asked_you ? 'asked you' : undefined, about: joined(at, row.project)};
-    case 'reports': return {key, name, href: row.url, about: joined(at, row.project), said: row.said && `Report: ${row.said}`};
+    case 'tasks': return {key, name, href, mark: row.asked_you ? 'asked you' : undefined, about: joined(at, row.project)};
+    case 'reports': return {key, name, href, about: joined(at, row.project), said: row.said && `Report: ${row.said}`};
     case 'folders': return {key, name: row.id, about: joined(at, row.project, row.bytes !== undefined && size(row.bytes))};
     case 'settled': return {
       key, name: row.text ?? 'A question whose text is no longer kept',
