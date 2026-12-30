@@ -532,10 +532,12 @@ programs and their sums as a third argument, and install the result from a local
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
 checks formatting and runs clippy with warnings as errors in one job (`clippy`) and tests in another
 (`test`), both required of a PR; on macOS it runs
-the tests on the Intel macOS runner image, without debug info, with the whole job bounded at
-44 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
-build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
-the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
+the tests on the Intel macOS runner image, without debug info, in two jobs that each build only
+what they run: `mac-unit` the program's unit tests, `mac-rest` every test of `tests/`, the install
+check and the Homebrew formula. `build-macos` is their sum, the one name to ask for. Every step
+has its own timeout; a cache step that hits its timeout leaves a cold build, not a failed job. The
+macOS jobs have no separate build step because `cargo test` already compiles what it runs;
+`mac-rest` alone saves their cache. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
 beside the crate's own; the few it names run in `setup-e2e` instead (`ci-test.sh elsewhere`). Both
 runs get an empty `TMPDIR` that must be empty afterwards: a test takes away what
 it makes, also when it fails. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
@@ -546,11 +548,11 @@ builds clean. The `test` job alone optimises the dependencies (`.github/cargo-te
 cache key). After each push `prune-caches` leaves the newest 2 Rust caches of each job.
 
 **No PR waits for a Mac before its merge** (#1563). `main` is checked on a Mac after each merge or
-lot of merges: a push to `main` always runs `build-macos`, a macOS host takes only a commit that it
+lot of merges: a push to `main` always runs the Mac jobs, a macOS host takes only a commit that it
 passed on, and a release needs it green on its very commit. The label `mac` is a tool, not a gate:
 an author sets it to see a Mac run before the merge, for code no Mac has run (code only macOS
 compiles, or a change to how processes are found, stopped or files deleted there). Nobody waits
-for that job: it is not a required check, and this repository sets no `[merge] label_checks`.
+for them: `build-macos` is not a required check, and this repository sets no `[merge] label_checks`.
 
 The phone app's `ios` job (`.github/workflows/mobile.yml`) follows the same rule: on a PR only with
 the label `mac`; on each push to `main` that can change the app, one running and one waiting, a
@@ -569,9 +571,10 @@ the Mac target on Linux (`scripts/clippy-mac.sh`: it finds what a Mac would not 
 not what it would do differently) and, on a PR, `scripts/lint-agents.sh`.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes (beside a PR that no red workflow's `paths` can reach) only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
-macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs two at a
+macOS runners. Each push to `main` runs its Linux jobs at once; each Mac job there runs two at a
 time (a push takes the second slot when its run's number is odd), a running one is not cancelled,
-and GitHub replaces a waiting one of the same slot with a newer push's. The web tests
+and GitHub replaces a waiting one of the same slot with a newer push's. `build-macos` is then
+skipped, unless a part failed. The web tests
 run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
 the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
 did, and `setup-e2e`, which runs `agent-fleet setup` on a clean machine beside them. One of the three builds the page from `web/` and fails if the committed file differs.
