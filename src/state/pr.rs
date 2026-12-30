@@ -13,6 +13,19 @@ pub struct PrObserved {
     pub at: DateTime<Utc>,
 }
 
+/// How long a merge waits for a reviewer that is up and was asked at the READY's sha (#2830).
+pub(crate) const REVIEW_WAIT: chrono::Duration = chrono::Duration::minutes(30);
+
+/// Somebody asked to review a READY's sha who has not answered (`State::reviewing`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Reading {
+    pub agent: String,
+    /// When a merge stops waiting for it: past, it was not waited for any longer.
+    pub until: DateTime<Utc>,
+    /// It is not up yet: `until` is the end of its start, and once up it has `REVIEW_WAIT`.
+    pub starting: bool,
+}
+
 /// What keeps a worker's READY from taking a PR over from its implementer.
 #[derive(Debug, Clone, PartialEq)]
 enum TakeoverGap {
@@ -95,6 +108,68 @@ impl State {
             Some(crate::pr_lifecycle::PrLifecycle::Open(open)) => Some(open),
             _ => None,
         }
+    }
+
+    /// Who still reviews `<repo>#<pr>` at its newest READY (#2830): each agent asked at that sha
+    /// that is up or starting and gave no review and no verdict there, nor at `head`, the commit
+    /// about to be merged. One that is blocked, or whose state cannot be read, counts: it may hold
+    /// a finding. The READY's sha, and nobody where the state is of a hub that keeps no `asked`.
+    pub(crate) fn reviewing(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        now: DateTime<Utc>,
+    ) -> Option<(String, Vec<Reading>)> {
+        let open = self.open_pr(repo, pr)?;
+        let sha = open.asked.first()?.sha.clone();
+        let reading = open
+            .asked
+            .iter()
+            .filter(|a| !a.answered(&[sha.as_str(), head]))
+            .filter(|a| crate::pr_lifecycle::author(open, &a.agent).is_none())
+            .filter_map(|a| self.reading(&a.agent, a.at, now))
+            .collect();
+        Some((sha, reading))
+    }
+
+    /// `agent`, asked at `asked`, as somebody a merge waits for; `None` when it is gone, was
+    /// retired or never came.
+    fn reading(&self, agent: &str, asked: DateTime<Utc>, now: DateTime<Utc>) -> Option<Reading> {
+        use crate::presence::Life;
+        use crate::state::{Coming, GONE_AFTER, SpawnPhase};
+        let coming = self.coming(agent, now);
+        let up = match self.life(agent, now) {
+            Life::Up => true,
+            // It was up and may be back.
+            Life::Down { since } => {
+                now - since < GONE_AFTER
+                    && !matches!(coming, Coming::Starting | Coming::Failed)
+                    && self.agents.last_session(agent).is_some()
+            }
+            Life::Retiring | Life::Retired | Life::Gone { .. } => return None,
+            Life::Requested { .. } | Life::Unknown => false,
+        };
+        if up {
+            let since = self.spawn_of(agent).map_or(asked, |sp| match &sp.phase {
+                SpawnPhase::Up { answer } => answer.at,
+                SpawnPhase::Running { start } => start.at,
+                _ => sp.since,
+            });
+            return Some(Reading {
+                agent: agent.to_string(),
+                until: asked.max(since) + REVIEW_WAIT,
+                starting: false,
+            });
+        }
+        if coming != Coming::Starting {
+            return None;
+        }
+        Some(Reading {
+            agent: agent.to_string(),
+            until: self.start_ends(agent)?,
+            starting: true,
+        })
     }
 
     /// Whether this `<repo>#<pr>` key's lifecycle ended, merged or closed. Terminal lifecycle
@@ -2940,6 +3015,213 @@ mod tests {
         [req, result]
     }
 
+    fn posted(by: &str, sha: &str) -> Event {
+        let mut e = ev(
+            ActorKind::Agent,
+            Known::ReviewPosted(crate::event::ReviewPosted {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: sha.into(),
+                findings: 0,
+            }),
+        );
+        e.actor.id = by.into();
+        e.into_event()
+    }
+
+    const RV: [&str; 2] = ["agent:h/s/rv-1", "agent:h/s/rv-2"];
+
+    /// o/r#7 with a READY, and both of `RV` spawned, up and named, one after the other.
+    fn two_asked() -> State {
+        let mut s = leads();
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
+        for rv in RV {
+            for e in spawned("agent:h/s/lead", rv, None) {
+                s.apply(&e);
+            }
+            s.apply(&agent_up(rv));
+            s.apply(&naming("agent:h/s/lead", rv));
+        }
+        s
+    }
+
+    /// Who is waited for at `head`, and whether its time is over at `now`.
+    fn waited(s: &State, head: &str, now: DateTime<Utc>) -> Vec<(String, bool)> {
+        let read = s.reviewing("o/r", 7, head, now);
+        let read = read.map(|(_, r)| r).unwrap_or_default();
+        read.into_iter().map(|r| (r.agent, r.until < now)).collect()
+    }
+
+    /// #2830: one posted review settles the sha and says nothing of the others asked at it. A
+    /// naming replaced by a newer one still counts.
+    #[test]
+    fn everybody_asked_at_the_readys_sha_is_waited_for_until_it_answers() {
+        let moved = "ffffffffffffffffffffffffffffffffffffffff";
+        let other = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let is = |rv: &str| (rv.to_string(), false);
+        let mut s = two_asked();
+        assert_eq!(waited(&s, PR_SHA, Utc::now()), [is(RV[0]), is(RV[1])]);
+        s.apply(&posted(RV[1], PR_SHA));
+        let open = s.open_pr("o/r", 7).unwrap();
+        assert!(matches!(
+            open.review,
+            crate::pr_lifecycle::ReviewState::Reviewed { .. }
+        ));
+        assert_eq!(waited(&s, PR_SHA, Utc::now()), [is(RV[0])]);
+
+        // Its answer: at the READY's sha, or at the head about to be merged, and at no other.
+        for (sha, head, answers) in [
+            (PR_SHA, PR_SHA, true),
+            (PR_SHA, moved, true),
+            (moved, moved, true),
+            (moved, PR_SHA, false),
+            (other, moved, false),
+        ] {
+            for event in [posted(RV[0], sha), verdict_by_agent(RV[0], sha)] {
+                let mut s = s.clone();
+                s.apply(&event);
+                let left = waited(&s, head, Utc::now());
+                assert_eq!(left.is_empty(), answers, "{sha} at {head}: {left:?}");
+            }
+        }
+
+        // A READY at another sha asks only whoever is named now.
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, moved));
+        assert_eq!(waited(&s, moved, Utc::now()), [is(RV[1])]);
+        s.apply(&posted(RV[0], PR_SHA));
+        assert_eq!(waited(&s, moved, Utc::now()), [is(RV[1])]);
+    }
+
+    #[test]
+    fn a_reviewer_is_waited_for_thirty_minutes_once_it_is_up_and_not_when_it_is_gone() {
+        let second = chrono::Duration::seconds(1);
+        let mut s = two_asked();
+        s.apply(&posted(RV[1], PR_SHA));
+        let until = s.reviewing("o/r", 7, PR_SHA, Utc::now()).unwrap().1[0].until;
+        let asked = s.open_pr("o/r", 7).unwrap().asked[0].at;
+        assert_eq!(until, asked + REVIEW_WAIT);
+        assert_eq!(waited(&s, PR_SHA, until), [(RV[0].to_string(), false)]);
+        // Past it, it is still named: the merge says for whom it waited no longer.
+        assert_eq!(
+            waited(&s, PR_SHA, until + second),
+            [(RV[0].to_string(), true)]
+        );
+        // Blocked, or not readable: it may hold a finding.
+        for state in [AgentState::Blocked, AgentState::Unknown] {
+            let mut s = s.clone();
+            s.agents.get_mut(RV[0]).unwrap().state = state;
+            assert_eq!(waited(&s, PR_SHA, Utc::now()).len(), 1);
+        }
+        // Down: it may be back within ten minutes, then it is gone.
+        let mut down = s.clone();
+        let mut e = ev(
+            ActorKind::Host,
+            Known::AgentDown(crate::event::AgentDown {
+                agent: RV[0].into(),
+                reason: Some("closed".into()),
+                session: None,
+            }),
+        );
+        e.actor.id = "host:h".into();
+        let e = e.into_event();
+        down.apply(&e);
+        assert!(!down.agents.contains_key(RV[0]));
+        assert_eq!(waited(&down, PR_SHA, e.ts + second).len(), 1);
+        assert!(waited(&down, PR_SHA, e.ts + crate::state::GONE_AFTER).is_empty());
+        // Its author now: nobody waits for an author.
+        let mut author = s.clone();
+        if let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = author.prs.get_mut("o/r#7") {
+            open.implementer_predecessors.push(RV[0].into());
+        }
+        assert!(waited(&author, PR_SHA, Utc::now()).is_empty());
+        // A state of an older hub names nobody.
+        if let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get_mut("o/r#7") {
+            open.asked.clear();
+        }
+        assert_eq!(s.reviewing("o/r", 7, PR_SHA, Utc::now()), None);
+    }
+
+    #[test]
+    fn a_reviewer_that_starts_is_waited_for_as_long_as_a_start_takes() {
+        let mut s = leads();
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
+        let [req, mut ok] = spawned("agent:h/s/lead", RV[0], None);
+        ok.ts += chrono::Duration::minutes(5);
+        s.apply(&req);
+        s.apply(&naming("agent:h/s/lead", RV[0]));
+        let end = req.ts + crate::state::REQUEST_MAX_AGE;
+        let (_, read) = s.reviewing("o/r", 7, PR_SHA, end).unwrap();
+        assert_eq!(
+            read,
+            [Reading {
+                agent: RV[0].into(),
+                until: end,
+                starting: true
+            }]
+        );
+        let late = end + chrono::Duration::seconds(1);
+        assert!(waited(&s, PR_SHA, late).is_empty(), "it never came");
+        // Up: thirty minutes from then, not from the naming.
+        s.apply(&ok);
+        s.apply(&agent_up(RV[0]));
+        let (_, read) = s.reviewing("o/r", 7, PR_SHA, Utc::now()).unwrap();
+        assert_eq!(
+            (read[0].until, read[0].starting),
+            (ok.ts + REVIEW_WAIT, false)
+        );
+    }
+
+    /// Also when its spawn folds after the named one's post settled the sha.
+    #[test]
+    fn the_hosts_own_reviewer_is_waited_for_beside_the_named_one_that_posted() {
+        let (with_spawn, own, _) = running_review();
+        let (id, spawn) = with_spawn.spawns.iter().next().unwrap();
+        for settled_first in [true, false] {
+            let mut s = leads();
+            s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
+            let mut req = ev(
+                ActorKind::Host,
+                Known::SpawnRequested(Box::new(spawn.request.clone())),
+            );
+            req.id = id.clone();
+            let req = req.into_event();
+            let others = [
+                agent_up(RV[0]),
+                naming("agent:h/s/lead", RV[0]),
+                posted(RV[0], PR_SHA),
+            ];
+            if !settled_first {
+                s.apply(&req);
+            }
+            others.iter().for_each(|e| s.apply(e));
+            if settled_first {
+                s.apply(&req);
+            }
+            s.apply(&agent_up(&own));
+            assert_eq!(waited(&s, PR_SHA, Utc::now()), [(own.clone(), false)]);
+            s.apply(&posted(&own, PR_SHA));
+            assert!(waited(&s, PR_SHA, Utc::now()).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_list_of_those_asked_is_bounded_and_the_oldest_goes_first() {
+        let mut s = leads();
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
+        for n in 0..10 {
+            s.apply(&naming("agent:h/s/lead", &format!("agent:h/s/rv-{n}")));
+        }
+        for n in 0..6 {
+            s.apply(&posted("agent:h/s/rv-9", &format!("{n}").repeat(40)));
+        }
+        let asked = &s.open_pr("o/r", 7).unwrap().asked;
+        assert_eq!(
+            (asked.len(), asked[0].agent.as_str()),
+            (8, "agent:h/s/rv-2")
+        );
+        assert_eq!(asked[7].said.len(), 4);
+    }
+
     fn agent_up(id: &str) -> Event {
         ev(
             ActorKind::Host,
@@ -4706,6 +4988,20 @@ mod tests {
             "the attempt failed rather than finished: {:?}",
             s.open_pr("o/r", 7).unwrap().review
         );
+        // #2830: nobody waits for one that said it does not review, also after a second stop, which
+        // leaves its attempt running.
+        s.apply(&agent_up(&reviewer));
+        assert!(waited(&s, PR_SHA, Utc::now()).is_empty());
+        let (mut twice, ..) = running_review();
+        twice.apply(&agent_up(&reviewer));
+        assert_eq!(waited(&twice, PR_SHA, Utc::now()).len(), 1);
+        if let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = twice.prs.get_mut("o/r#7") {
+            open.review_mismatches.push(PR_SHA.into());
+        }
+        twice.apply(&blocked(&reviewer, "o/r#7", mismatch));
+        let review = &twice.open_pr("o/r", 7).unwrap().review;
+        assert!(matches!(review, ReviewState::Running { .. }), "{review:?}");
+        assert!(waited(&twice, PR_SHA, Utc::now()).is_empty());
     }
 
     #[test]

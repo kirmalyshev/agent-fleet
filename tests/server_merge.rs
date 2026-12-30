@@ -567,6 +567,68 @@ fn a_merge_of_another_tree_is_not_pushed() {
     assert!(!fleet.pushed(), "{said}");
 }
 
+/// #2830: with one review there, the command says for whom it waits and until when, and goes on
+/// or refuses by what that reviewer then says.
+#[test]
+fn a_merge_waits_for_the_second_reviewer_and_heeds_it() {
+    use std::io::{BufRead, BufReader};
+    for changes in [false, true] {
+        let fleet = Fleet::start();
+        let token = std::fs::read_to_string(fleet.at().join("token")).unwrap();
+        let (pr, head) = ("team/app#pr2", fleet.head.as_str());
+        for (n, name) in [(4, "rv-1"), (5, "rv-2")] {
+            let id = format!("agent:h/s/{name}");
+            let up = format!(
+                r#"{{"id":"01J00000000000000000000{n:03}","v":1,"type":"agent.up","ts":"{}","project":"p","actor":{{"kind":"host","id":"host:h"}},"data":{{"agent":"{id}","host":"h","kind":"claude","state":"working"}}}}"#,
+                chrono::Utc::now().to_rfc3339()
+            );
+            post(&fleet.addr, token.trim(), &up);
+            let (ok, said) = fleet.run("lead", &["reviewer", pr, &id]);
+            assert!(ok, "{said}");
+        }
+        let (ok, said) = fleet.run("rv-2", &["review-posted", pr, head, "0"]);
+        assert!(ok, "{said}");
+        let mut merge = fleet
+            .command()
+            .args(["--as", "agent:h/s/lead", "merge", pr, head])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(merge.stderr.take().unwrap()).lines();
+        let waits = format!(
+            "waits for the review of agent:h/s/rv-1 at {}, until ",
+            &head[..8]
+        );
+        // The end of the output, where the command never waits: the assert below says what it said.
+        let mut said: Vec<String> = Vec::new();
+        for line in lines.by_ref().map_while(Result::ok) {
+            said.push(line);
+            if said.last().unwrap().contains(&waits) {
+                break;
+            }
+        }
+        assert!(said.last().unwrap().contains(&waits), "{said:?}");
+        assert!(!fleet.pushed(), "{said:?}");
+        let answer = match changes {
+            true => ["verdict", pr, "CHANGES", head],
+            false => ["review-posted", pr, head, "0"],
+        };
+        fleet.run("rv-1", &answer);
+        said.extend(lines.map_while(Result::ok));
+        merge.wait().unwrap();
+        let told = said.iter().filter(|l| l.contains(&waits)).count();
+        assert_eq!(told, 1, "said once: {said:?}");
+        let end = match changes {
+            true => "CHANGES at",
+            // The stand-in server takes no push: the merge went on to it.
+            false => "the push was refused",
+        };
+        assert!(said.iter().any(|l| l.contains(end)), "{said:?}");
+        assert_eq!(fleet.pushed(), !changes, "{said:?}");
+    }
+}
+
 /// The rewrites a person has for their own pushes, often to SSH, take nothing of the fleet's.
 #[test]
 fn a_rewrite_of_the_address_in_the_checkout_does_not_move_the_push() {

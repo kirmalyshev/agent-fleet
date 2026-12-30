@@ -877,26 +877,27 @@ async fn merge_one(
     }
     let here = git_toplevel().ok().map(PathBuf::from);
     let co = || merge::checkout(&repo, machine.as_deref(), here.clone());
-    let hub = brake_state(ctx).await?;
+    let mut hub = brake_state(ctx).await?;
     let caller = ctx.me().await?.id;
     let hub_now = hub_now(ctx.client().ok());
-    let ask = merge::Ask {
-        gh: &gh,
-        repo: &repo,
-        pr,
-        sha,
-        allow_pin_rewind,
-        skip_review,
-        caller: Some(&caller),
-        hub: Some(&hub),
-        hub_now: Some(&hub_now),
-        machine: &machine_cfg,
-        checkout: &co,
-        tick: tick(),
-        gh_limit: crate::forge::LIMIT,
-        place: merge::Place::now(),
-    };
+    let place = merge::Place::now();
     let merged = loop {
+        let ask = merge::Ask {
+            gh: &gh,
+            repo: &repo,
+            pr,
+            sha,
+            allow_pin_rewind,
+            skip_review,
+            caller: Some(&caller),
+            hub: Some(&hub),
+            hub_now: Some(&hub_now),
+            machine: &machine_cfg,
+            checkout: &co,
+            tick: tick(),
+            gh_limit: crate::forge::LIMIT,
+            place: place.clone(),
+        };
         let out = merge::run(&ask, &|l| eprintln!("{l}")).await;
         match out {
             Err(e) => match e.downcast::<merge::UpdateFirst>() {
@@ -904,7 +905,16 @@ async fn merge_one(
                     eprintln!("{repo}#{pr}: {first}");
                     first.wait().await;
                 }
-                Err(e) => break Err(e),
+                Err(e) => match e.downcast::<merge::StillRead>() {
+                    Ok(read) if read.waits() => {
+                        let tell = |l| eprintln!("{repo}#{pr}: {l}");
+                        if let Some(fresh) = read.wait(&ask, &tell).await {
+                            hub = fresh;
+                        }
+                    }
+                    Ok(read) => break Err(read.into()),
+                    Err(e) => break Err(e),
+                },
             },
             out => break out,
         }
