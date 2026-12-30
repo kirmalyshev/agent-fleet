@@ -18,9 +18,9 @@ requests are yours to keep.
 - Tell an agent what to bring back to you, never to ask the person.
 - An answer to a tell goes back by `agent-fleet tell <sender> ANSWER <ref> "<text>"` (an ask with
   an id: `agent-fleet ask answer <id> "<text>"`). Words in your own pane reach no other agent.
-- A question says by when. Do not wait in a loop: go on with other work or end your turn. At your
-  first turn after that time look (`agent-fleet sent`, `ps`, `peek`), find what keeps it and act on
-  that by tell: ask it again, or its lead. Never type into its pane, end it or lift a hold for it.
+- A question says by when. Do not wait in a loop: go on or end your turn. On `UNANSWERED` (it says
+  why) or a long silence, look, ask again or ask its lead. Never type into its pane, end it or lift
+  its hold. `STILL-WAITING`: answer by the command it gives (a task: once done).
 - A fault in how the fleet works goes to your own lead or the coordinator in the same turn, with
   cause and evidence. Unless agent-fleet is the project you work on, an issue about it is opened
   only with the person's yes; never with private names (machines, paths, projects, people).
