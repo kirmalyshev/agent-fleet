@@ -3751,7 +3751,7 @@ another agent's tree or not. TERM, then KILL after `--grace` seconds. Each refus
 `agent-fleet hook bash` is a PreToolUse hook for Claude Code (tool `Bash`) and Devin CLI (tool
 `exec`, which also reads hooks from `.claude/settings.json`) that refuses (exit 2) a shell command
 running a raw `kill`, `pkill` or `killall`, also behind `sudo`, `xargs`, `timeout`, `sh -c`,
-`eval`, `find -exec` or `ssh <host>`. `kill -0` and `kill -l` pass. It also refuses a herdr
+`eval`, `find -exec`, `env -S` (`--split-string`) or `ssh <host>`. `kill -0` and `kill -l` pass. It also refuses a herdr
 write (`herdr pane send-text|send-keys|run`, `herdr agent prompt|send-keys`) whose target pane
 another agent holds, as herdr answers `agent.get` (every write in the line, all lookups within a
 second; `--session <name>` asks that session's socket: `<root>/herdr.sock` for `default`,
@@ -3788,6 +3788,14 @@ command), and a repo the command redirects with `--git-dir` or a `GIT_DIR` assig
 (`--work-tree` and `GIT_WORK_TREE` name only where files land, so the pane's own repo stays
 guarded). The HEAD movers it does not match pass too: `pull --rebase`,
 `merge`, `cherry-pick`, `branch -f`, `update-ref`.
+
+A line with a `#` is read three ways, as only the shell knows where a comment starts, and the
+commands of all three are judged in one list. A move refused only for a `cd` that stands after it
+passes (#2959): each reading by itself, and the list without what stands later, must put every
+move outside such a checkout. The refusal stays where the text does not say what runs first or
+in which shell: a loop, a function, `eval`, `source`, `trap` or `alias` (their words count in a
+comment too), `$(…)` or a backtick in a line with a `"`, the same move at two places, or a `cd`
+in a subshell, a pipe or on a condition.
 
 `hook bash` also refuses a command that ends a whole multiplexer server, and every agent on it
 (#2946), found as a raw `kill` is, and in every command of a `tmux a \; b` line. It asks no hub
