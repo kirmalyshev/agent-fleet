@@ -23,7 +23,9 @@ pub(crate) fn refusal(
     stdin: &str,
     env: &dyn Fn(&str) -> Option<String>,
     git: &Git,
+    agy: bool,
 ) -> Option<String> {
+    let _ = agy;
     if !marked(env) {
         return None;
     }
@@ -1355,7 +1357,7 @@ mod tests {
     use super::*;
 
     fn refusal(stdin: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-        super::refusal(stdin, env, &crate::git::untrusted)
+        super::refusal(stdin, env, &crate::git::untrusted, false)
     }
 
     /// `tree/`: the agent's own repository on branch `work`, `origin`'s default is `trunk`;
@@ -2202,6 +2204,62 @@ mod tests {
                 "{pattern} {name}"
             );
         }
+    }
+
+    /// agy's own call, with what the fleet's hook line for it sets (`program/agy.rs`).
+    #[test]
+    fn an_agy_that_asks_nothing_is_judged_by_its_own_tree() {
+        let r = rig();
+        let path = |p: &Path| p.to_str().unwrap().to_string();
+        let says = |line: &str, env: &dyn Fn(&str) -> Option<String>| {
+            let line = line.replace("{other}", r.other.to_str().unwrap());
+            let call = serde_json::json!({ "cwd": r.tree, "toolCall": {
+                "name": "run_command", "args": { "CommandLine": line } } });
+            let known = crate::kill::from_agy(&call.to_string()).unwrap().unwrap();
+            super::refusal(&known, env, &crate::git::untrusted, true)
+        };
+        let env = |k: &str| match k {
+            "AGENT_FLEET_TREE" => Some(path(&r.tree)),
+            "AGENT_FLEET_SCRATCH" => Some(path(&r.scratch)),
+            "CLAUDE_PROJECT_DIR" => None,
+            k => r.env(k),
+        };
+        for line in [
+            "rm -rf ~",
+            "rm -rf {other}",
+            "rm -rf .",
+            "git push --force origin main",
+            "gh pr merge 1",
+            // agy's shell has no such name: this is `/x`.
+            "rm -rf $CLAUDE_PROJECT_DIR/x",
+        ] {
+            assert!(says(line, &env).is_some(), "{line}");
+        }
+        for line in ["rm -rf sub", "rm -rf \"$TMPDIR/x\"", "git push origin work"] {
+            assert_eq!(says(line, &env), None, "{line}");
+        }
+        // A name another program left in its environment is neither its tree nor read in a line.
+        let left = |k: &str| match k {
+            "CLAUDE_PROJECT_DIR" => Some(path(&r.other)),
+            k => env(k),
+        };
+        assert!(says("rm -rf {other}/x", &left).is_some());
+        assert!(says("rm -rf $CLAUDE_PROJECT_DIR/x", &left).is_some());
+        assert_eq!(says("rm -rf sub", &left), None);
+        // A hook that has another agent's `TMPDIR` takes neither for its own.
+        let foreign = |k: &str| match k {
+            "TMPDIR" => Some(path(&r.other)),
+            k => env(k),
+        };
+        for line in ["rm -rf $TMPDIR/x", "rm -rf {other}/x"] {
+            assert!(says(line, &foreign).is_some(), "{line}");
+        }
+        // The tree of the hook line counts for agy alone.
+        let bare = |k: &str| match k {
+            "CLAUDE_PROJECT_DIR" => None,
+            k => env(k),
+        };
+        assert!(refusal(&call(&r.tree, "rm -rf sub"), &bare).is_some());
     }
 
     /// The list the operator is shown stays true: each of these passes.

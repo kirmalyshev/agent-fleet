@@ -1015,6 +1015,7 @@ async fn run_spawn(
             real: crate::scan::real(&wt),
             home: home.as_deref(),
             level: r.level,
+            scratch: scratch.as_deref(),
             args: &prof.args,
         })?;
         prof.args.extend(more);
@@ -12565,6 +12566,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
                 real: "/w/a".into(),
                 home: None,
                 level,
+                scratch: None,
                 args,
             };
             Program::of(kind).unwrap().start.args.unwrap()(&at).unwrap()

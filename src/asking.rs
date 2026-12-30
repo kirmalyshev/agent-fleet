@@ -286,6 +286,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_widest_level_is_known_in_each_spelling() {
+        let agy = Program::of("agy").unwrap().asking;
+        let args = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let skip = "--dangerously-skip-permissions";
+        for a in [
+            &[skip][..],
+            &["--dangerously-skip-permissions=true"],
+            &["--dangerously-skip-permissions=1"],
+            &["-dangerously-skip-permissions"],
+            &["--mode", "auto", skip],
+            &["--model", "x", skip, "--mode=accept-edits"],
+        ] {
+            assert!(agy.widest(&args(a)), "{a:?}");
+        }
+        for a in [
+            &[][..],
+            &["--mode", "auto"],
+            &["--mode=accept-edits"],
+            &["--dangerously-skip-permissions=false"],
+            &["--dangerously"],
+        ] {
+            assert!(!agy.widest(&args(a)), "{a:?}");
+        }
+        assert_eq!(
+            agy.level(&args(&["--dangerously-skip-permissions=true"])),
+            skip
+        );
+    }
+
     /// Each program reads the levels it has, the ones a file answers for too.
     #[test]
     fn each_program_reads_its_levels() {

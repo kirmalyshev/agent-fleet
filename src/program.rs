@@ -43,6 +43,11 @@ impl Asking {
         questions: &[],
     };
 
+    /// Whether `args` start it at its widest level, whatever else they name.
+    pub fn widest(&self, _args: &[String]) -> bool {
+        false
+    }
+
     /// The level `args` start it at, in the arguments' own words: `none` without any, the flag
     /// and value as written where its value names no level of the list, `unknown` where two are
     /// named.
