@@ -93,14 +93,17 @@ export function overviewOf(did: Did, field: Field, disk: Told | null): Overview 
   const asked = all(field, 'questions');
   const bytes = (disk?.measured?.cuts ?? []).filter(c => c.day >= field.from && c.day <= field.to).reduce((sum, c) => sum + c.bytes, 0);
   const [freed, unit] = size(bytes).split(' ');
+  // As beside the time saved: the disk was measured for fewer days than the box is about.
+  const measured = disk?.measured?.since?.slice(0, 10);
+  const late = measured && measured > field.from ? ` since ${longDay(measured)}` : '';
   const boxes: (Box | false | undefined)[] = [
     p.saved && time(p.saved),
     p.settled.all > 0 && {name: 'Attention saved', to: 'settled', big: n(p.settled.all), unit: `${p.settled.all === 1 ? 'question' : 'questions'} settled without you`, small: asked ? `${n(asked)} came to you` : ''},
-    bytes > 0 && {name: 'Space freed', to: 'folders', big: freed, unit, small: p.folders ? `${of(p.folders, 'agent’s folder', 'agents’ folders')} and other leftovers` : ''},
+    bytes > 0 && {name: 'Space freed', to: 'folders', big: freed, unit: `${unit}${late}`, small: p.folders ? `${of(p.folders, 'agent’s folder', 'agents’ folders')} and other leftovers` : ''},
     p.tasks > 0 && work(p, all(field, 'changes')),
     p.decisions && p.decisions.product > 0 && decisions(p.decisions),
-    p.goals_reached > 0 ? {name: 'Goals', to: 'goals', big: n(p.goals_reached), unit: 'closed', small: open ? `${n(open)} open` : ''}
-      : open > 0 && {name: 'Goals', to: 'goals', big: n(open), unit: 'open', small: 'none closed in these days'},
+    p.goals_reached > 0 ? {name: 'Goals', to: 'goals', big: n(p.goals_reached), unit: 'reached', small: open ? `${n(open)} open` : ''}
+      : open > 0 && {name: 'Goals', to: 'goals', big: n(open), unit: 'open', small: 'none reached in these days'},
   ];
   const tokens = field.tokens.total.output;
   const row: (Small | false)[] = [

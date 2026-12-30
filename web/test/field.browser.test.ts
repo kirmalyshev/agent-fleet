@@ -54,6 +54,7 @@ test('Stats: a day before the disk was measured is not shown as nothing cleared'
     await tab.getByText(/^Counted since 20 Mar\. One square is 1 GB\./).waitFor();
     assert.equal(await tab.getByRole('group', {name: /^(today|\d+ Mar): /}).count(), 3);
     assert.equal(await tab.getByText('0 GB').count(), 0);
+    assert.match(await tab.getByRole('group', {name: 'Space freed'}).innerText(), /GB since 20 March/);
   }));
 
 for (const width of [390, 1440]) {
@@ -102,7 +103,7 @@ for (const width of [390, 1440]) {
       hub.open('#tab=stats&token=good', {viewport: {width, height: 900}, colorScheme}, async tab => {
         await tab.getByRole('group', {name: 'Time saved'}).waitFor();
         for (const [name, said] of [['Time saved', /about\s*3\s*hours/], ['Attention saved', /21\s*questions settled without you/], ['Space freed', /GB/],
-          ['Work done', /84\s*tasks finished/], ['Your decisions', /12\s*about the product/], ['Goals', /1\s*closed\s*2 open/]] as const) {
+          ['Work done', /84\s*tasks finished/], ['Your decisions', /12\s*about the product/], ['Goals', /1\s*reached\s*2 open/]] as const) {
           const box = tab.getByRole('group', {name, exact: true});
           assert.match(await box.innerText(), said);
           assert.equal(await box.getByRole('link').count(), 1);
@@ -140,4 +141,26 @@ test('Stats: a hub that does not count them yet shows its squares and no box', (
   uncounted.open('#tab=stats&token=good', {}, async tab => {
     await tab.locator('[data-square]').first().waitFor();
     assert.equal(await tab.getByRole('group', {name: /^(Time saved|Work done|Goals)$/}).count(), 0);
+  }));
+
+test('Stats: a hub that fails to count says so in a line, and its squares stand', () =>
+  hub.open('#tab=board&token=good', {}, async tab => {
+    await tab.route('**/did', route => route.fulfill({status: 500, json: {error: 'the log cannot be read'}}));
+    await tab.goto(tab.url().replace(/#.*/, '#stats'));
+    await tab.getByText('What use the fleet was cannot be said now. The hub says: the log cannot be read. Asking again.').waitFor();
+    await tab.locator('[data-square]').first().waitFor();
+    assert.equal(await tab.getByRole('group', {name: 'Work done'}).count(), 0);
+  }, /status of 500/));
+
+test('Stats: the boxes wait for the disk, so that none moves', () =>
+  hub.open('#tab=board&token=good', {}, async tab => {
+    let answer = () => {};
+    const held = new Promise<void>(done => (answer = done));
+    await tab.route('**/disk', async route => { await held; await route.fallback(); });
+    await tab.goto(tab.url().replace(/#.*/, '#stats'));
+    await tab.waitForResponse('**/did/field');
+    await tab.waitForTimeout(200);
+    assert.equal(await tab.getByRole('group', {name: 'Work done'}).count(), 0);
+    answer();
+    await tab.getByRole('group', {name: 'Space freed'}).waitFor();
   }));

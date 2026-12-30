@@ -21,7 +21,20 @@ test('what has not happened has no box, and nothing is a zero', () => {
   assert.deepEqual(boxes({decisions: {product: 0, unnamed: 3}}), []);
   assert.deepEqual(boxes({tasks: 1}), [{name: 'Work done', big: '1', unit: 'task finished', small: '', to: 'tasks'}]);
   assert.equal(boxes({tasks: 2, without_card: 2})[0].small, 'without a question to you');
-  assert.deepEqual(boxes({}, 5), [{name: 'Goals', big: '5', unit: 'open', small: 'none closed in these days', to: 'goals'}]);
+  assert.deepEqual(boxes({}, 5), [{name: 'Goals', big: '5', unit: 'open', small: 'none reached in these days', to: 'goals'}]);
+});
+
+test('a goal is reached, as the hub counts it, not only closed', () => {
+  assert.deepEqual(boxes({goals_reached: 1}, 2), [{name: 'Goals', big: '1', unit: 'reached', small: '2 open', to: 'goals'}]);
+});
+
+test('the space freed says its first day when the disk was measured from later on', () => {
+  const unit = (since: string) => {
+    const disk = diskOf();
+    return overviewOf(didOf(), fieldOf(), {...disk, measured: {...disk.measured!, since}})!.boxes[2].unit;
+  };
+  assert.equal(unit('2026-03-16T09:00:00Z'), 'GB');
+  assert.equal(unit('2026-03-20T09:00:00Z'), 'GB since 20 March');
 });
 
 test('the days counted are said, over the end of a month too', () => {

@@ -73,7 +73,7 @@ export function kindsOf(names: Names, field: Field, period?: Period): Kind[] {
   const finished = hub('tasks', 'tasks', tasks?.n === 1 ? 'Task finished' : 'Tasks finished', `All ${n(tasks?.n ?? 0)} tasks finished`);
   const back = changesOf(field.changes.filter(c => c.sent_back), today, true);
   const kinds: (Kind | false)[] = [
-    hub('goals_reached', 'goals', 'Goals closed', `All ${n(goals_reached?.n ?? 0)} goals closed`),
+    hub('goals_reached', 'goals', 'Goals reached', `All ${n(goals_reached?.n ?? 0)} goals reached`),
     hub('goals_open', goals_reached ? 'goals-open' : 'goals', goals_reached ? `${n(goals_open?.n ?? 0)} still open` : 'Goals, still open', `All ${n(goals_open?.n ?? 0)} goals${goals_reached ? ' still open' : ''}`, !!goals_reached),
     hub('decisions', 'decisions', 'Your decisions', `All ${n(names.lists.decisions?.n ?? 0)} decisions`),
     finished && {...finished, marked: finished.ask && asked > 0 ? `The ${n(asked)} that asked you` : undefined},

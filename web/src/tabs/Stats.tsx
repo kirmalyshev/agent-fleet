@@ -21,8 +21,8 @@ export function StatsTab({title, token}: TabProps) {
   const names = useAsked<Names>('/did/names?days=7', token, 300_000);
   const [view, setView] = useState<View>('work');
   const disk = useAsked<Told>('/disk', token, 60_000, true, true);
-  // The boxes come at once, not one by one: they wait for the answer of `/did`, or for its failure.
-  const isReady = field && (did || isSettled('/did', token));
+  // The boxes come at once, not one by one: they wait for each answer, or for its failure.
+  const isReady = field && (did || isSettled('/did', token)) && (disk || isSettled('/disk', token));
   const overview = did && field && overviewOf(did, field, disk);
   // A hub from before the lists has no card of them, and its boxes lead nowhere.
   const kinds = field && names ? kindsOf(names, field, did?.kinds?.periods.find(period => period.days === 7)) : [];
@@ -35,10 +35,12 @@ export function StatsTab({title, token}: TabProps) {
   const refused = askStatus('/did/field', token) === 404
     ? 'This hub is older than this page. Update it to see what the fleet did.'
     : `The hub says: ${askError('/did/field', token) ?? 'no answer'}. Asking again.`;
+  // An older hub has no such numbers, and says so by its 404; any other failure is said.
+  const failed = !did && askStatus('/did', token) !== 404;
   return (
     <Page title={title} summary={field ? daysSaid(field.from, field.to) : undefined}>
       <VStack gap={4}>
-        {isReady ? <>{overview && <OverviewBoxes overview={overview} places={places} go={go} />}<FieldCard field={field} disk={disk} view={view} setView={setView} /><NamesCard kinds={kinds} today={field.to} days={daysOf(field.from, field.to).length} token={token} /></>
+        {isReady ? <>{overview && <OverviewBoxes overview={overview} places={places} go={go} />}{failed && <Text color="secondary">{`What use the fleet was cannot be said now. The hub says: ${askError('/did', token) ?? 'no answer'}. Asking again.`}</Text>}<FieldCard field={field} disk={disk} view={view} setView={setView} /><NamesCard kinds={kinds} today={field.to} days={daysOf(field.from, field.to).length} token={token} /></>
           : !field && isSettled('/did/field', token) ? <Text color="secondary">{refused}</Text>
             : <Skeleton height={600} width="100%" />}
       </VStack>
