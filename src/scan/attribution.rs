@@ -656,20 +656,27 @@ pub struct Sight {
 /// with no terminal, no login shell, and no job of the service manager nor under one. What
 /// cannot be told is a no.
 pub fn seen_detached(procs: &Procs, d: &crate::state::Detached, seen: &Sight) -> bool {
-    let Some(p) = procs.0.get(&d.pid) else {
-        return false;
-    };
-    let fresh = seen.arrived.is_some_and(|at| {
+    begun_with_record(procs, d, seen.arrived)
+        && seen.terminal == Some(false)
+        && (seen.logins.as_ref()).is_some_and(|l| !l.contains(&d.pid))
+        && (seen.services.as_ref()).is_some_and(|s| !procs.under_any(d.pid, s))
+}
+
+/// The part of `seen_detached` that the process table answers, before any program is asked.
+pub fn begun_with_record(
+    procs: &Procs,
+    d: &crate::state::Detached,
+    arrived: Option<DateTime<Utc>>,
+) -> bool {
+    let fresh = arrived.is_some_and(|at| {
         let age = at - d.started;
         age >= chrono::Duration::zero() && age <= RECORDED_WITHIN
     });
     fresh
-        && p.sid == Some(d.pid)
         && d.sid == Some(d.pid)
-        && p.service.is_none()
-        && seen.terminal == Some(false)
-        && (seen.logins.as_ref()).is_some_and(|l| !l.contains(&d.pid))
-        && (seen.services.as_ref()).is_some_and(|s| !procs.under_any(d.pid, s))
+        && procs.0.get(&d.pid).is_some_and(|p| {
+            p.started == Some(d.started) && p.sid == Some(d.pid) && p.service.is_none()
+        })
 }
 
 /// Whether a job that `started` may be missing from a process table read at `read_at`: it
@@ -852,6 +859,7 @@ mod tests {
             change(&mut p);
             seen_detached(&table(&p), &d, &good)
         };
+        assert!(!other(&|p| p.started = None), "start not told");
         assert!(!other(&|p| p.sid = Some(29)), "in another's session");
         assert!(!other(&|p| p.sid = None), "session not told");
         assert!(!other(&|p| p.service = Some("com.example.x".into())));

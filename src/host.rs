@@ -3092,7 +3092,7 @@ impl Host {
         }
         let key = (d.pid, d.started, d.agent.clone());
         let arrived = self.detached_seen.lock().unwrap().get(&key).copied();
-        if arrived.is_none() {
+        if !scan::begun_with_record(procs, d, arrived) {
             return false;
         }
         let pid = d.pid;

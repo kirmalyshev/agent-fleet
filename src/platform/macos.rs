@@ -230,10 +230,11 @@ pub fn hides_environments() -> bool {
     true
 }
 
+/// `PROC_FLAG_CONTROLT` of `sys/proc_info.h`: it has a controlling terminal.
+const CONTROLT: u32 = 0x80;
+
 /// Only for a process of the same user, as [`bsd_info`].
 pub fn has_terminal(pid: u32) -> Option<bool> {
-    /// `PROC_FLAG_CONTROLT` of `sys/proc_info.h`: it has a controlling terminal.
-    const CONTROLT: u32 = 2;
     let info = bsd_info(pid)?;
     Some(info.pbi_flags & CONTROLT != 0 || !matches!(info.e_tdev, 0 | u32::MAX))
 }
@@ -548,6 +549,46 @@ mod tests {
     fn a_base_priority_is_read_only_of_a_process_that_is_there() {
         assert!(super::base_priority(std::process::id()).is_some());
         assert_eq!(super::base_priority(u32::MAX), None);
+    }
+
+    /// #3083: the kernel's flag by itself, as `has_terminal` has a second proof beside it.
+    #[test]
+    fn the_flag_of_a_terminal_is_set_only_on_a_process_that_has_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let mut on = std::process::Command::new("/usr/bin/script")
+            .args(["-q", "/dev/null", "/bin/sh", "-c"])
+            .args(["echo $$ > \"$0\"; sleep 60; :".as_ref(), file.as_os_str()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut off = std::process::Command::new("/usr/bin/perl");
+        off.args(["-MPOSIX", "-e", "POSIX::setsid(); sleep 60"]);
+        let mut off = off.spawn().unwrap();
+        let flag = |pid: u32| super::bsd_info(pid).map(|i| i.pbi_flags & super::CONTROLT != 0);
+        // SAFETY: getsid only looks the number up.
+        let own = |pid: u32| unsafe { libc::getsid(pid as i32) } == pid as i32;
+        let shell = (0..3000).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let said = std::fs::read_to_string(&file).ok()?;
+            let pid = said.strip_suffix('\n')?.parse::<u32>().ok()?;
+            own(off.id()).then_some(pid)
+        });
+        let got = shell.map(|pid| (flag(pid), flag(off.id())));
+        if let Some(pid) = shell {
+            // SAFETY: the shell started above, the leader of a session of its own.
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        }
+        for child in [&mut on, &mut off] {
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+        assert_eq!(
+            got,
+            Some((Some(true), Some(false))),
+            "on a terminal, without one"
+        );
     }
 
     /// #3083: a job of launchd is told from one of an agent by launchd's own word, so that word
