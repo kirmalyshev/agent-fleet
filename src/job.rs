@@ -37,6 +37,10 @@ pub(crate) struct Spec {
     pub head: String,
     #[serde(default)]
     pub allow_pin_rewind: Option<String>,
+    /// When the merge was asked for, its place in the line for the gate (`merge::Place`); none
+    /// from an older binary, and an older one ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<DateTime<Utc>>,
     /// Whether the job lives on when the host's service stops.
     #[serde(default)]
     pub survives: bool,
@@ -174,6 +178,15 @@ pub(crate) fn has(data_dir: &Path, request: &str) -> bool {
     dirs(data_dir)
         .iter()
         .any(|d| read::<Spec>(&d.join(SPEC)).is_some_and(|s| s.request == request))
+}
+
+/// When the merge of `request` was asked for, as its job was told.
+pub(crate) fn asked(data_dir: &Path, request: &str) -> Option<DateTime<Utc>> {
+    dirs(data_dir)
+        .iter()
+        .filter_map(|d| read::<Spec>(&d.join(SPEC)))
+        .find(|s| s.request == request)?
+        .asked
 }
 
 /// The checkouts whose gate is a running job that a restart of the host does not stop.
@@ -363,6 +376,7 @@ mod tests {
             gate: "gate.sh".into(),
             head: "abc1234".into(),
             allow_pin_rewind: None,
+            asked: None,
             survives: true,
         }
     }
@@ -385,6 +399,27 @@ mod tests {
         start: &(dyn Fn(&Path) -> Result<Child> + Sync),
     ) -> Result<()> {
         run(data, &spec(request), start, &|_| {}, &|_| {}, POLL).await
+    }
+
+    /// #2979: the time a merge was asked for goes to its job and back to a restarted host. A
+    /// spec without it, and one with a field this binary does not know, still read.
+    #[test]
+    fn a_jobs_spec_keeps_when_its_merge_was_asked_for() {
+        let data = tempfile::tempdir().unwrap();
+        let mut s = spec("r1");
+        let at = dir(data.path(), &s).join(SPEC);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        write(&at, &s).unwrap();
+        assert!(!std::fs::read_to_string(&at).unwrap().contains("asked"));
+        assert_eq!(asked(data.path(), "r1"), None);
+        s.asked = Some(Utc::now());
+        write(&at, &s).unwrap();
+        assert_eq!(asked(data.path(), "r1"), s.asked);
+        assert_eq!(asked(data.path(), "r2"), None);
+        let mut newer = serde_json::to_value(&s).unwrap();
+        newer["of_a_later_binary"] = 1.into();
+        write(&at, &newer).unwrap();
+        assert_eq!(asked(data.path(), "r1"), s.asked);
     }
 
     /// #2714: a step of the clock moves the start as a time of day; the job still runs.
@@ -431,7 +466,7 @@ mod tests {
         run(data.path(), &spec("req"), &start, &|_| {}, &on, POLL)
             .await
             .unwrap();
-        let wait = crate::event::MergeWait::Gate { pr: 6 };
+        let wait = crate::event::MergeWait::gate(6);
         assert_eq!(told.lock().unwrap().first(), Some(&GateStep::Waits(wait)));
     }
 

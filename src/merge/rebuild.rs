@@ -231,7 +231,7 @@ pub(super) async fn listed(script: &str, co: &Path) -> anyhow::Result<Vec<String
 }
 
 /// Builds in a scratch worktree of `commit`, like a gate: under the gate's lock, in its own
-/// process group, and named so the next run removes it if this one dies. Ok is the built tree.
+/// process group, in the line at its merge's own place, and named so the next run removes it if this one dies. Ok is the built tree.
 async fn build(
     a: &Ask<'_>,
     co: &Path,
@@ -249,7 +249,7 @@ async fn build(
     )
     .await?;
     let lock = PathBuf::from(common).join(GATE_LOCK);
-    let _held = crate::lock::lock_file(&lock, GATE_MAX, "another merge gate")
+    let _held = super::line::take(&lock, a.pr, &a.place, GATE_MAX, say)
         .await
         .map_err(|e| format!("{e:#}"))?;
     reap_scratch(&co).await.map_err(|e| format!("{e:#}"))?;
