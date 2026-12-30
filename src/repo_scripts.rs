@@ -215,7 +215,7 @@ pub fn report(repo: &str, found: &[(Script, Found)]) -> String {
     for (s, f) in found {
         let says = match f {
             Found::Uses(command) => format!("uses {command}"),
-            Found::Unusable(why) => format!("! there, but cannot be used: {}", one_line(why)),
+            Found::Unusable(why) => format!("! cannot be used: {}", one_line(why)),
             Found::Sample => "still the unedited sample, not used".to_string(),
             Found::Unknown => format!("not known. {}", s.without()),
         };

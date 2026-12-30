@@ -119,7 +119,7 @@ fn a_broken_one_stands_out_beside_an_unknown_one() {
     put(t, ".agent-fleet/clean.sh", "#!/bin/no-such\n", 0o755);
     commit(t);
     let said = fleet(t, &["repo", "check"]);
-    let broken = "! there, but cannot be used: ";
+    let broken = "! cannot be used: ";
     let retire = of(&said, JOBS[1]);
     assert!(retire.starts_with(broken), "{said}");
     assert!(retire.contains(".agent-fleet/retire.sh"), "{said}");
@@ -152,7 +152,7 @@ fn the_commands_of_fleet_toml_are_named_and_a_broken_one_too() {
     let said = fleet(t, &["repo", "check"]);
     for job in JOBS {
         let is = of(&said, job);
-        assert!(is.starts_with("! there, but cannot be used: "), "{said}");
+        assert!(is.starts_with("! cannot be used: "), "{said}");
         assert!(is.contains("./dev"), "{said}");
     }
 }

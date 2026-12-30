@@ -165,7 +165,7 @@ pub fn card(reason: Reason, seen: &Seen, host: &str) -> Card {
         Reason::Fails => ("its cleanup fails", RAN),
         Reason::Leftovers => ("its cleanup leaves things behind", RAN),
         Reason::Missing => (
-            "the fleet knows of no cleanup of its own, and things stay",
+            "the fleet knows of no cleanup command there, and things stay",
             "The fleet looked at what stays behind.",
         ),
     };

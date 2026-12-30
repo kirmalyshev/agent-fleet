@@ -722,8 +722,8 @@ no process working in it. Else it leaves the checkout and tells the repository's
 
 `agent-fleet repo check [owner/repo]` says what is known of four jobs: prepare a new worktree,
 clean up after a worktree, clean leftovers, list what is left. For each it names the command the
-fleet uses (a key of `fleet.toml` or the script), or says why one that is there cannot be used
-(the line has a `!`), or that it is still the unedited sample. "Not known" means that the fleet
+fleet uses (a key of `fleet.toml` or the script), or says why it cannot be used (the line has a
+`!`), or that it is still the unedited sample. "Not known" means that the fleet
 uses no command for the job, and what it does without: the repository may have one all the same,
 in a Makefile or its package scripts, and `repo sample` has an agent look. `repo ls` says it in a
 word, and `repo add` prints the same lines. It runs none of them.
