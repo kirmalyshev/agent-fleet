@@ -1326,12 +1326,18 @@ async fn undo_cutoff(
         left.push("its tree and branch are unproven or held, and stay".to_string());
     }
     if let (true, Some((t, branch)), Some(co)) = (fresh, &tree, &checkout) {
-        let dirty = git(Path::new(t), &["status", "--porcelain"])
-            .await
-            .map(|d| !d.trim().is_empty())
-            .unwrap_or(true);
-        if dirty {
-            left.push(format!("its tree {t} holds uncommitted work, and stays"));
+        // The removal below is `--force`: nothing of the tree may live only here (#902, #2960).
+        let kept = match git(Path::new(t), &["rev-parse", "HEAD"]).await {
+            Ok(head) => crate::sweep::unchanged(Path::new(t), head.trim())
+                .await
+                .err()
+                .map(|why| why.to_string()),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        if let Some(why) = kept {
+            left.push(format!(
+                "its tree {t} holds uncommitted work, and stays: {why}"
+            ));
         } else if r.replaces.is_some() {
             // The tree is the attempt's own scratch, but the branch continues the replaced
             // agent's work: the tree goes, the branch never. No workspace lookup by branch
@@ -10507,6 +10513,31 @@ profile = "devin"
         assert!(note.is_some(), "the answer names the dirty tree");
         assert!(wt.exists(), "the dirty tree stays");
         assert!(!branch_gone(&co, "dv-7"), "and its branch");
+    }
+
+    /// #2960: a cut-off start takes no tree with a change git was told not to look at, a
+    /// handoff's scratch tree included.
+    #[tokio::test]
+    async fn hidden_changes_keep_a_cutoff_tree() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            for handoff in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (_co, wt) = cutoff_tree(dir.path());
+                std::fs::write(wt.join("a"), "x\n").unwrap();
+                let run_git = |args: &[&str]| crate::worktree::git(&wt, args).unwrap();
+                run_git(&["add", "a"]);
+                commit_in(&wt, "a");
+                run_git(&["update-ref", "refs/remotes/origin/a", "HEAD"]);
+                run_git(&["update-index", flag, "a"]);
+                std::fs::write(wt.join("a"), "hidden\n").unwrap();
+                let mut r = req(None);
+                r.replaces = handoff.then(|| "agent:h/s/dv-6".into());
+                let (host, _stub) = run(dir.path(), &[]).await;
+                let note = undo_cutoff(&host, "req1", &r, started(), &State::default()).await;
+                assert!(wt.join("a").exists(), "{flag} {handoff}: {note:?}");
+                assert!(note.is_some(), "{flag} {handoff}");
+            }
+        }
     }
 
     /// #729 must-fix 1: a branch with unpushed commits is never deleted — `reclaim`'s own
