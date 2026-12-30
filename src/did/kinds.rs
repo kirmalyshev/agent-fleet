@@ -12,6 +12,7 @@ use super::Tally;
 use crate::event::{
     ActorKind, BOARD_ACTOR, Event, Known, RetireOutcome, TaskState, TaskStateChanged,
 };
+use crate::saved::{Saved, What};
 use crate::state::decisions::{Book, Kind, Standing, Whose};
 use crate::state::{BOARD_TASK, GoalPhase, PASSES, SETUP_TEST_CHAT, State};
 
@@ -54,8 +55,8 @@ struct SetupTest {
     /// The ids of its `TASK`s.
     given: BTreeSet<String>,
     agents: BTreeSet<String>,
-    /// The agents asked for since the first test.
-    spawned: BTreeSet<String>,
+    /// The agents asked for since the first test, by the id of their `spawn.requested`.
+    spawned: BTreeMap<String, String>,
     tasks: BTreeSet<String>,
     cards: BTreeSet<String>,
     /// The changes its agents called ready.
@@ -66,10 +67,18 @@ impl SetupTest {
     fn has(&self, agent: &str) -> bool {
         self.agents.contains(agent)
     }
+
+    /// Whether a handover's `replaces` means an agent of the test: it is the id of that agent's
+    /// spawn, or the agent itself (#640).
+    fn is_replaced(&self, replaces: &str) -> bool {
+        self.has(self.spawned.get(replaces).map_or(replaces, String::as_str))
+    }
 }
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct Kinds {
+    /// The day of the first event.
+    first: Option<NaiveDate>,
     /// When each task was completed; one opened again after its end is not in it.
     completed: BTreeMap<String, DateTime<Utc>>,
     asks: BTreeMap<String, Ask>,
@@ -118,6 +127,7 @@ fn is_setup_test(e: &Event) -> bool {
 
 impl Kinds {
     pub(super) fn add(&mut self, e: &Event, k: &Known) {
+        self.first.get_or_insert(e.ts.date_naive());
         match k {
             Known::MsgSent(m) => {
                 if m.kind.eq_ignore_ascii_case("READY")
@@ -132,7 +142,7 @@ impl Kinds {
                     if m.to == BOARD_ACTOR {
                         // Its report is the id of the card it ended in, and nothing else.
                         self.setup.cards.insert(m.text.trim().to_string());
-                    } else if m.kind == PASSES && self.setup.spawned.contains(&m.to) {
+                    } else if m.kind == PASSES && self.setup.spawned.values().any(|a| *a == m.to) {
                         let held = self.held.get(&m.to).into_iter().flatten();
                         self.setup.tasks.extend(held.cloned());
                         self.setup.agents.insert(m.to.clone());
@@ -204,18 +214,20 @@ impl Kinds {
                 }
             }
             Known::SpawnRequested(d) => {
-                match &d.replaces {
+                let of_test = match &d.replaces {
                     // The test goes on with the new one, and is no handover of anybody's work.
-                    Some(old) if self.setup.has(old) => {
+                    Some(old) if self.setup.is_replaced(old) => {
                         self.setup.agents.insert(d.agent.clone());
+                        true
                     }
                     Some(_) => {
                         self.handoffs.insert(e.id.clone());
+                        false
                     }
-                    None => {}
-                }
-                if !self.setup.given.is_empty() && d.replaces.is_none() {
-                    self.setup.spawned.insert(d.agent.clone());
+                    None => !self.setup.given.is_empty(),
+                };
+                if of_test {
+                    self.setup.spawned.insert(e.id.clone(), d.agent.clone());
                 }
             }
             Known::SpawnResult(d) if d.ok => {
@@ -229,7 +241,7 @@ impl Kinds {
             Known::RetireResult(d)
                 if matches!(d.outcome(), RetireOutcome::Retired | RetireOutcome::Stashed) =>
             {
-                self.setup.spawned.remove(&d.agent);
+                self.setup.spawned.retain(|_, a| *a != d.agent);
                 if self.setup.agents.remove(&d.agent) {
                     self.trees.remove(&d.agent);
                     return;
@@ -281,10 +293,11 @@ impl Kinds {
         if let Some(tree) = self.trees.remove(from) {
             self.trees.insert(to.to_string(), tree);
         }
-        for agents in [&mut self.setup.agents, &mut self.setup.spawned] {
-            if agents.remove(from) {
-                agents.insert(to.to_string());
-            }
+        if self.setup.agents.remove(from) {
+            self.setup.agents.insert(to.to_string());
+        }
+        for agent in self.setup.spawned.values_mut().filter(|a| *a == from) {
+            *agent = to.to_string();
         }
         let hung = self.hung.values_mut().chain(self.ended.values_mut());
         for agent in hung.filter_map(|(_, a)| a.as_mut()).filter(|a| *a == from) {
@@ -352,6 +365,22 @@ pub struct Period {
     /// Absent while the hub has not read its decisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decisions: Option<Decided>,
+    /// The time of the person this saved, from the first day it can be counted; absent under one
+    /// minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<Saved>,
+}
+
+impl Period {
+    /// How many of a kind the time saved counts: nothing twice.
+    fn counted(&self, what: What) -> u64 {
+        match what {
+            What::Task => self.without_card,
+            What::Question => self.settled.apart,
+            What::SentBack => self.sent_back.apart,
+            What::Hung => self.hung.apart,
+        }
+    }
 }
 
 /// The first day the log holds each kind; absent where it has none.
@@ -457,11 +486,7 @@ impl Tally {
         };
         let day = |at: &DateTime<Utc>| at.date_naive();
         let first = |days: &mut dyn Iterator<Item = NaiveDate>| days.min();
-        let period = |days: Option<u64>| {
-            let from = days.and_then(|n| {
-                now.date_naive()
-                    .checked_sub_days(chrono::Days::new(n.max(1) - 1))
-            });
+        let period = |days: Option<u64>, from: Option<NaiveDate>| {
             let within = |at: &DateTime<Utc>| from.is_none_or(|from| day(at) >= from);
             let count = |list: &[DateTime<Utc>]| list.iter().filter(|at| within(at)).count() as u64;
             let finished = || {
@@ -516,6 +541,23 @@ impl Tally {
             });
             p
         };
+        let whole = |days: Option<u64>| {
+            let from = days.and_then(|n| {
+                now.date_naive()
+                    .checked_sub_days(chrono::Days::new(n.max(1) - 1))
+            });
+            let mut p = period(days, from);
+            // A log that begins later is whole: nothing is left out of it, so nothing is said.
+            let first_day = crate::saved::first_day();
+            let early = from.max(k.first).is_some_and(|d| d < first_day);
+            p.saved = if early {
+                let counted = period(days, Some(first_day));
+                Saved::of(|w| counted.counted(w), Some(first_day))
+            } else {
+                Saved::of(|w| p.counted(w), None)
+            };
+            p
+        };
         Report {
             goals_open: held.goals_open,
             since: KindsSince {
@@ -532,7 +574,7 @@ impl Tally {
                     .map(|(at, _)| day(at))
                     .min(),
             },
-            periods: PERIODS.into_iter().map(period).collect(),
+            periods: PERIODS.into_iter().map(whole).collect(),
         }
     }
 }
@@ -546,6 +588,13 @@ pub fn rows(r: &Report, out: &mut String) {
         }
         out.push('\n');
     };
+    let named = |days: Option<u64>| days.map_or("all time".into(), |n| format!("{n} days"));
+    let mut saved = String::new();
+    for p in &r.periods {
+        if let Some(s) = &p.saved {
+            saved.push_str(&format!("  {:<10}about {}\n", named(p.days), s.beside()));
+        }
+    }
     row("tasks finished", &|p| p.tasks.to_string());
     row("  without a card for you", &|p| p.without_card.to_string());
     // "apart": on no task of the row above, so that nothing is counted twice.
@@ -568,6 +617,10 @@ pub fn rows(r: &Report, out: &mut String) {
         });
     }
     out.push_str(&format!("goals open now: {}\n", r.goals_open));
+    if !saved.is_empty() {
+        out.push_str("time saved, our estimate and not measured:\n");
+        out.push_str(&saved);
+    }
 }
 
 #[cfg(test)]
@@ -853,6 +906,13 @@ mod tests {
 
     #[test]
     fn setups_own_test_is_no_work() {
+        // A handover names the agent it replaces, or the spawn of that agent (#640).
+        for by_spawn in [false, true] {
+            setups_test(by_spawn);
+        }
+    }
+
+    fn setups_test(by_spawn: bool) {
         let mut log = Log::new();
         let root = "agent:h/s/coordinator";
         let chat = format!("agent:h/chat/{SETUP_TEST_CHAT}01ab");
@@ -869,12 +929,13 @@ mod tests {
             let asked = log.add(root, "spawn.requested", v);
             let up = json!({"agent": agent, "ok": true, "worktree": "/w/a"});
             log.with("host:h", "spawn.result", up, &[("re", &asked)]);
+            asked
         };
         let closed = |log: &mut Log, agent: &str| {
             let v = json!({"agent": agent, "ok": true, "outcome": "retired", "text": ""});
             log.add("host:h", "retire.result", v);
         };
-        spawn(&mut log, W, None);
+        let first = spawn(&mut log, W, None);
         log.give(W, "task:r/n");
         log.add(
             root,
@@ -886,7 +947,7 @@ mod tests {
         log.settled(W, "task:r/n");
         log.hung(W, 70);
         log.sent_back(W, 7, 1);
-        spawn(&mut log, X, Some(W));
+        spawn(&mut log, X, Some(if by_spawn { &first } else { W }));
         closed(&mut log, W);
         log.with(
             root,
@@ -931,6 +992,53 @@ mod tests {
         let p = log.week();
         assert_eq!((p.settled, p.hung, p.sent_back), (one, one, one));
         assert_eq!(p.closed, 1);
+    }
+
+    /// The sum counts from 27 December, and says so where the period begins earlier; a log that
+    /// begins later says nothing.
+    #[test]
+    fn the_time_saved_counts_from_the_first_day_it_can() {
+        let day = |d: &str| -> DateTime<Utc> { format!("2026-12-{d}T12:00:00Z").parse().unwrap() };
+        let of = |first: &str| {
+            let mut log = Log::new();
+            log.give(W, "task:r/1");
+            log.task("task:r/1", "completed");
+            for e in &mut log.events {
+                e.ts = day(first);
+            }
+            let n = log.events.len();
+            log.give(X, "task:r/2");
+            log.task("task:r/2", "completed");
+            for e in &mut log.events[n..] {
+                e.ts = day("29");
+            }
+            let mut tally = Tally::default();
+            log.events.iter().for_each(|e| tally.add(e));
+            tally.kinds(&Held::default(), day("30"))
+        };
+        let since = Some(crate::saved::first_day());
+        for (first, minutes, since) in [("26", 2, since), ("28", 4, None)] {
+            let r = of(first);
+            for p in &r.periods {
+                assert_eq!(p.tasks, 2);
+                let s = p.saved.as_ref().unwrap();
+                assert_eq!(
+                    (s.minutes, s.since),
+                    (minutes, since),
+                    "{first} {:?}",
+                    p.days
+                );
+            }
+            let mut out = String::new();
+            rows(&r, &mut out);
+            let says = out.contains("about 2 minutes since 27 December");
+            assert_eq!(says, since.is_some(), "{out}");
+        }
+        assert!(
+            Tally::default().kinds(&Held::default(), day("30")).periods[0]
+                .saved
+                .is_none()
+        );
     }
 
     #[test]

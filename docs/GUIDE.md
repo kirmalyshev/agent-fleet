@@ -984,6 +984,12 @@ tasks" leaves out what an agent did that held one of the tasks finished without 
 adding the rows counts nothing twice. A task opened again is not finished, and `setup`'s own test
 is in none of these.
 
+Last comes the time this saved you: two minutes for each task finished without a card, for each
+other question settled and for each other change sent back, and one for each other hung command,
+rounded down. It is an estimate, set low, and not measured: "other" leaves out all that an agent did
+that held one of those tasks, so for a lead that lives long it counts too little. It counts from 27 December 2026, as
+older logs do not hold all of it, and says so beside the number where the period begins earlier.
+
 ### What the tokens went to
 
 `agent-fleet stats --tokens` prints the tokens the hosts counted (#1721): per task, per lead with
