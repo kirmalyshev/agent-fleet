@@ -841,6 +841,18 @@ refuses a tree an agent or a shell stands in (a login shell, or one started with
 the rest itself: judge any other process in the tree (an editor, a command somebody runs there),
 stop the processes it started, drop its databases and containers, and remove the worktree.
 
+A reviewer's worktree can stand in a clone of one repository and hold a commit of another, the one
+it reviewed. When that other repository's remote shows the commit, no script of the clone is asked
+about the worktree: it looks for the commit in its own repository and would refuse. The fleet's own
+checks decide, as with no script: nothing uncommitted, no process in it, no lock. The fleet then
+looks at docker for what the clone's `ready` may have made. A running container that has a folder of
+the worktree mounted keeps it, and the reason gives the `docker stop` to run. A stopped one, or one
+that only compose's label ties to the worktree, is named in the answer and stays as it is. Without
+docker there is nothing to look for; a docker that is there and does not answer keeps the worktree
+until the next pass. No look finds a database on a shared server or a volume: the answer says that
+one may remain. The TUI's `x`, `dev clean` for a finished branch and the card about old worktrees
+still run the clone's script.
+
 With no script, `retire` of a down agent also closes a shell left standing in its tree, as a herdr
 restart leaves one, on the proof the sweep asks below: a pane no agent runs in, in the tree's own
 window labelled for that agent or for the tree's directory, its shell idle, and nothing typed into

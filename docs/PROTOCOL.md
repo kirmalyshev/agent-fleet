@@ -2651,6 +2651,19 @@ rewritten since lists the old commit no more: the tree stays. So it does when th
 answer, which the reason says, and when `origin` is a folder of the machine. `retire`, the sweep of
 dead and idle trees and the give-up ask this one proof; uncommitted or hidden changes, commits on
 top, a stash, the reflog and a lock are judged as before.
+**The hook of the clone it stands in** (#2882) is not run on such a tree: when its HEAD is on no ref
+of its `origin` and the repository of a reviewed pull request, another than the clone's own, holds it,
+the tree goes as in a repository with no `retire` hook. No answer, a pull request of the clone's own
+repository and a clone whose `origin` names none leave the hook to judge. It holds for `retire`, the
+sweep of dead and idle trees, `dev clean` of idle ones and a closed pane, whose tree is then left to
+the sweep; not for a failed spawn, the TUI's `x`, `dev clean` of a finished branch, nor the card about
+trees from before the fleet. In the hook's place the fleet asks this machine's docker
+(`src/retire/containers.rs`), before a pane closes and again before the removal: a container not
+stopped with a bind mount at or below the tree refuses, naming it and its `docker stop`; a stopped
+one, or one whose `com.docker.compose.project.working_dir` is at or below the tree, is named in the
+answer. No docker, or one of another machine: nothing to look for. One that fails, or does not answer
+in the 30 s that all trees of a pass share, refuses for that pass. Nothing found is stopped or
+deleted, and the answer says that a database on a shared server, or a volume, may remain.
 Only the rule's own asks count, so a
 `retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
 does (#913) — the same locked retire, which stops on uncommitted work and rings the lead. A retire
