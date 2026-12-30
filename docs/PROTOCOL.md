@@ -2185,7 +2185,9 @@ takes the operator's answer, the one asked about the tree, or the root coordinat
 still have no owner, have nothing to lose, and run nothing but idle shells untouched for a day, or never typed into since they started.
 A tree whose commit the repository it reviewed holds and that has nothing else to lose is asked
 about by nobody (#2882): no tell, no card, and an open card is replaced by one without it or
-withdrawn; the idle cleanup takes it.
+withdrawn; the idle cleanup takes it. A pass waits 10 s for all its trees together to find that
+out; a tree whose look has not ended is asked about no further until a later pass hears it, and
+no second look starts beside it.
 Nothing to lose (#2348) is: every commit on a remote or in the repository it reviewed, no `keep`, rebase or bisect, and a status
 that is empty, or names only tracked files deleted from the work tree and untracked directories
 that the `.gitignore` files of `HEAD` ignore (the build output; a name such as `build` or
@@ -4345,7 +4347,10 @@ root coordinator with `ref` `<host>:<path>` (#455). It carries the `agent-fleet 
 `orphan-<host>-<path words>`; trees whose keys differ only in punctuation share it, each ask
 naming its own `--context`) that puts the worktree to the operator (push, remove it, or keep
 it); nothing pushes it. A tree whose commits the repository it reviewed holds, with nothing else
-unique, raises none, and the host withdraws the open ask about it (#2882). Agentless is `Worktree.orphaned`, set when the tree's last worker
+unique, raises none (#2882). When the ask is already open, the host tells the coordinator once
+(`INFO`, `ref` the same key) with the `agent-fleet ask withdraw` to run: the hub takes a
+withdrawal from the asker, not from a host. While the host does not know yet whether the tree has
+something unique, it sends neither. Agentless is `Worktree.orphaned`, set when the tree's last worker
 goes down and kept across changes to its data, and moved to the time of each `agent.usage` that
 puts a worker's cwd in the tree (#477): one that leaves without a down leaves it counting from
 its last sight; a tree no worker was seen in counts from its

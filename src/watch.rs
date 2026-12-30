@@ -10,6 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::event::{Body, Event, Known, MsgSent, ProcessHung};
 use crate::host::Host;
+use crate::retire::reviewed::Look;
 use crate::scan::{Proc, Procs};
 use crate::short_cmd::ShortCmd;
 use crate::state::State;
@@ -2208,33 +2209,66 @@ fn episode(procs: &Procs, pid: u32, fallback: DateTime<Utc>) -> DateTime<Utc> {
 pub(crate) async fn tell_orphans(host: &Host, now: DateTime<Utc>) {
     let Ok(view) = host.view() else { return };
     let s = &view.state;
-    for m in orphan_tells(s, &view.events, &host.cfg.host, now) {
-        // #2882: nothing in it is unique, so there is nothing to ask.
-        if let Some(w) = s.worktrees.get(&m.reference)
-            && crate::leftovers::settles(s, &w.state.path, &w.state.head).await
-        {
-            continue;
-        }
-        host.publish(host.presence(Known::MsgSent(m))).await;
-    }
-    for (id, w) in orphan_cards(s, &host.cfg.host) {
-        if crate::leftovers::settles(s, &w.state.path, &w.state.head).await {
-            let answer = Known::AskWithdrawn(crate::event::AskWithdrawn {
-                reason: format!(
-                    "nothing in {} is unique: the repository of the pull request reviewed there \
-                     has its commits; the cleanup takes the tree",
-                    w.state.path
-                ),
-                answer: None,
-                standing: None,
-            });
-            host.publish(host.presence(answer).re(&id)).await;
-        }
+    let here = &host.cfg.host;
+    let tells: Vec<(MsgSent, &crate::state::Worktree)> = orphan_tells(s, &view.events, here, now)
+        .into_iter()
+        .filter_map(|m| {
+            let w = s.worktrees.get(&m.reference)?;
+            Some((m, w))
+        })
+        .collect();
+    let cards = settled_tells(orphan_cards(s, here), &view.events);
+    // #2882: with nothing unique in a tree there is nothing to ask. One wait for all of them.
+    let trees: Vec<(&str, &str)> = tells
+        .iter()
+        .chain(&cards)
+        .map(|(_, w)| (w.state.path.as_str(), w.state.head.as_str()))
+        .collect();
+    let looks = crate::leftovers::settles(s, &trees, crate::leftovers::pass_limit()).await;
+    let (of_tells, of_cards) = looks.split_at(tells.len());
+    let asks = (tells.iter().zip(of_tells)).filter(|(_, l)| **l == Look::Unsettled);
+    let settled = (cards.iter().zip(of_cards)).filter(|(_, l)| **l == Look::Settled);
+    for ((m, _), _) in asks.chain(settled) {
+        host.publish(host.presence(Known::MsgSent(m.clone()))).await;
     }
 }
 
+/// What the coordinator is told once of each open card, for when its tree is settled: the hub
+/// takes the withdrawal from the asker, its leads and the root, not from a host.
+fn settled_tells<'a>(
+    cards: Vec<(&str, &'a crate::state::Ask, &'a crate::state::Worktree)>,
+    events: &[Event],
+) -> Vec<(MsgSent, &'a crate::state::Worktree)> {
+    let mut out = Vec::new();
+    for (id, ask, w) in cards {
+        let key = crate::state::worktree_key(&w.state.host, &w.state.path);
+        let why = "nothing in the worktree is unique: the repository of the pull request reviewed \
+                   there has its commits, and the cleanup takes it";
+        let to = vec![crate::event::COORDINATOR.into()];
+        for to in untold(events, to, "INFO", &key, ask.since, Some(id)) {
+            let m = MsgSent {
+                to,
+                kind: "INFO".into(),
+                reference: key.clone(),
+                text: format!(
+                    "{key}: {why}. Its question needs no answer any more. Run: agent-fleet ask \
+                     withdraw {id} --reason {}",
+                    crate::cmdline::sh_quote(why)
+                ),
+                closes: Vec::new(),
+                group: None,
+            };
+            out.push((m, w));
+        }
+    }
+    out
+}
+
 /// The open cards an `ORPHAN` tell led to, each with the tree of `host` it names as its context.
-fn orphan_cards<'a>(s: &'a State, host: &str) -> Vec<(String, &'a crate::state::Worktree)> {
+fn orphan_cards<'a>(
+    s: &'a State,
+    host: &str,
+) -> Vec<(&'a str, &'a crate::state::Ask, &'a crate::state::Worktree)> {
     s.asks
         .iter()
         .filter(|(_, a)| matches!(a, crate::state::AskState::Open(_)))
@@ -2243,7 +2277,7 @@ fn orphan_cards<'a>(s: &'a State, host: &str) -> Vec<(String, &'a crate::state::
             let task = ask.task.as_deref()?;
             let name = task.rsplit(['/', ':']).next()?;
             let w = s.worktrees.get(ask.context.as_deref()?.trim())?;
-            (name.starts_with("orphan-") && w.state.host == host).then(|| (id.clone(), w))
+            (name.starts_with("orphan-") && w.state.host == host).then_some((id.as_str(), ask, w))
         })
         .collect()
 }
@@ -2555,10 +2589,7 @@ mod tests {
         let other = ask("task:o/r/12", "h:/w/gone");
         let away = ask("orphan-h-w-else", "h:/w/else");
         let s = State::fold(&[tree, card, other, away]);
-        let found: Vec<String> = orphan_cards(&s, "h")
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
+        let found: Vec<&str> = orphan_cards(&s, "h").iter().map(|c| c.0).collect();
         assert_eq!(found, [id]);
         assert!(orphan_cards(&s, "elsewhere").is_empty());
     }

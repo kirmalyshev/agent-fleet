@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::{ActorKind, AskRaised, AskWithdrawn, GiveupResult, Known, MsgSent};
 use crate::host::Host;
 use crate::mux::Mux;
+use crate::retire::reviewed::{Look, Wanted};
 use crate::state::{AskState, Giveup, State, Worktree};
 
 /// How long the one asked has before the next is.
@@ -103,8 +104,8 @@ pub struct Tree {
     pub lead: Option<String>,
     /// Somebody is using it: it goes on no card.
     pub busy: bool,
-    /// Nothing in it is unique ([`settles`]): nobody is asked, and it leaves the card.
-    pub settled: bool,
+    /// Settled: nobody is asked, and it leaves the card. Running: nothing is asked anew.
+    pub look: Look,
 }
 
 /// The host's latest card.
@@ -169,7 +170,7 @@ pub fn plan(
         .trees
         .retain(|p, s| *s == Stage::Kept || trees.iter().any(|t| t.path == *p));
     let answered = apply_answer(&mut ledger, card, now);
-    for t in trees.iter().filter(|t| !t.settled) {
+    for t in trees.iter().filter(|t| t.look == Look::Unsettled) {
         let due = |at: &DateTime<Utc>| now - *at >= ANSWER_IN;
         let lead = || {
             t.lead.clone().map(|to| {
@@ -218,24 +219,29 @@ pub fn plan(
             });
         }
     }
+    let open = card.filter(|c| c.open);
+    let on_card = open.map(|c| listed(&c.question)).unwrap_or_default();
+    let lists = |t: &Tree| match t.look {
+        Look::Settled => false,
+        Look::Unsettled => true,
+        Look::Running => on_card.contains(&t.path),
+    };
     let wanted: Vec<String> = ledger
         .trees
         .iter()
         .filter(|(p, s)| {
             matches!(s, Stage::Card { .. })
-                && trees.iter().any(|t| t.path == **p && !t.busy && !t.settled)
+                && trees.iter().any(|t| t.path == **p && !t.busy && lists(t))
         })
         .map(|(p, _)| p.clone())
         .take(LISTED)
         .collect();
-    let open = card.filter(|c| c.open);
     if card.is_some_and(|c| c.pending) {
         return (steps, ledger);
     }
-    let same = open.is_some_and(|c| {
-        let has = listed(&c.question);
-        has.len() == wanted.len() && wanted.iter().all(|p| has.contains(p))
-    });
+    let same = open.is_some()
+        && on_card.len() == wanted.len()
+        && wanted.iter().all(|p| on_card.contains(p));
     let soon = !answered && ledger.raised.is_some_and(|at| now - at < CARD_EVERY);
     if wanted.is_empty() {
         steps.extend(open.map(|c| Step::Withdraw(c.id.clone())));
@@ -320,8 +326,8 @@ pub fn may_give_up(
     clean_and_pushed(s, Path::new(&crate::scan::real(path)))
 }
 
-/// How long one pass waits, for all its asks of leads together, to hear what a give-up would
-/// refuse.
+/// How long one pass waits, for all its trees together, to hear which of them are settled and
+/// what a give-up would refuse.
 const HINT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What a give-up of `tree` would refuse now; `None` too once `until` is past.
@@ -598,27 +604,47 @@ fn reviewed_by_name(s: &State, path: &str) -> crate::retire::reviewed::Prs {
     s.reviewed_prs(who.as_deref(), head.unwrap_or_default().trim())
 }
 
-/// Whether nobody needs to be asked about the tree at `path` (#2882): its HEAD is saved in the
-/// repository of a pull request that was reviewed, and nothing else in it is unique. The cleanup
-/// takes it by its own rules. For a question only: a removal proves it again.
-pub(crate) async fn settles(s: &State, path: &str, head: &str) -> bool {
-    let reviewed = reviewed_by_name(s, path);
-    if reviewed.is_empty() {
-        return false;
+/// Which of these trees, each with the HEAD on record, nobody needs to be asked about (#2882):
+/// the HEAD is saved in the repository of a pull request that was reviewed, and nothing else in
+/// the tree is unique. The cleanup takes it by its own rules. For a question only: a removal
+/// proves it again. The caller's loop waits, for all of them together, until `until`.
+pub(crate) async fn settles(
+    s: &State,
+    trees: &[(&str, &str)],
+    until: tokio::time::Instant,
+) -> Vec<Look> {
+    let mut wanted = Vec::new();
+    let mut asked = Vec::new();
+    for &(path, head) in trees {
+        let who = crate::scan::marked_agent(path).or_else(|| maker_of(s, path));
+        let reviewed = s.reviewed_prs(who.as_deref(), head);
+        asked.push(!reviewed.is_empty());
+        if reviewed.is_empty() {
+            continue;
+        }
+        let at = PathBuf::from(path);
+        wanted.push(Wanted {
+            path: path.to_string(),
+            head: head.to_string(),
+            look: Box::new(move || {
+                proven(&at, &reviewed).is_ok_and(|p| p.clean())
+                    && crate::retire::repos_pushed_in_pass(&at).is_ok()
+            }),
+        });
     }
-    let (path, head) = (path.to_string(), head.to_string());
-    let look = move || {
-        crate::retire::reviewed::remembered(&path, &head, || {
-            let tree = Path::new(&path);
-            proven(tree, &reviewed).is_ok_and(|p| p.clean())
-                && crate::retire::repos_pushed_in_pass(tree).is_ok()
-        })
+    let mut looks = crate::retire::reviewed::looks(wanted, until)
+        .await
+        .into_iter();
+    let of = |asked| match asked {
+        true => looks.next().unwrap_or(Look::Running),
+        false => Look::Unsettled,
     };
-    // The host's loop waits: past the limit the answer is remembered for a later pass.
-    match tokio::time::timeout(HINT_WAIT, tokio::task::spawn_blocking(look)).await {
-        Ok(Ok(settles)) => settles,
-        _ => false,
-    }
+    asked.into_iter().map(of).collect()
+}
+
+/// The end of a pass's wait that begins now.
+pub(crate) fn pass_limit() -> tokio::time::Instant {
+    tokio::time::Instant::now() + HINT_WAIT
 }
 
 /// [`proven`] off the runtime.
@@ -949,14 +975,21 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 maker,
                 lead,
                 busy: busy(s, w, now),
-                settled: false,
+                look: Look::Unsettled,
             }
         })
         .collect();
-    for t in &mut trees {
-        let key = crate::state::worktree_key(name, &t.path);
-        let head = s.worktrees.get(&key).map(|w| w.state.head.as_str());
-        t.settled = settles(s, &t.path, head.unwrap_or_default()).await;
+    // One limit for the whole pass: this loop also spawns and retires.
+    let until = pass_limit();
+    let heads: Vec<(&str, &str)> = (trees.iter())
+        .map(|t| {
+            let w = s.worktrees.get(&crate::state::worktree_key(name, &t.path));
+            (t.path.as_str(), w.map_or("", |w| w.state.head.as_str()))
+        })
+        .collect();
+    let found = settles(s, &heads, until).await;
+    for (t, look) in trees.iter_mut().zip(found) {
+        t.look = look;
     }
     let (steps, after) = plan(&trees, ledger, card_of(s, name).as_ref(), now);
     // Saved first: a pass that cannot remember what it asked asks nothing.
@@ -970,14 +1003,13 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             return eprintln!("agent-fleet host: {}: {err}", file.display());
         }
     }
-    let hints_until = tokio::time::Instant::now() + HINT_WAIT;
     for step in steps {
         let event = match step {
             Step::Ask { to, path, lead } => {
                 let mut text = ask_text(&path, name, lead);
                 // The one told to give it up hears now what would refuse (#2441). The host's
                 // loop waits for the pass: past its deadline the tells go without it.
-                if lead && let Some(why) = refusal_by(s, &path, hints_until).await {
+                if lead && let Some(why) = refusal_by(s, &path, until).await {
                     text += &format!(" As it is now, that is refused: {why}.");
                 }
                 host.presence(Known::MsgSent(MsgSent {
@@ -1021,7 +1053,7 @@ mod tests {
             maker: maker.map(Into::into),
             lead: lead.map(Into::into),
             busy: false,
-            settled: false,
+            look: Look::Unsettled,
         }
     }
 
@@ -1124,7 +1156,7 @@ mod tests {
     fn a_settled_tree_raises_no_question_and_leaves_the_open_card() {
         let t0 = Utc::now();
         let settled = Tree {
-            settled: true,
+            look: Look::Settled,
             ..tree("/w/a", Some("m"), Some("l"))
         };
         let (steps, l) = plan(std::slice::from_ref(&settled), Ledger::default(), None, t0);
@@ -1140,6 +1172,30 @@ mod tests {
         let open = card("c2", &["/w/a"], None);
         let (steps, _) = plan(&now[..1], l, Some(&open), later);
         assert_eq!(steps, [Step::Withdraw("c2".into())]);
+    }
+
+    /// #2882: while a look runs nobody is told, no card is raised for its tree, and the open
+    /// card that lists it stands as it is.
+    #[test]
+    fn a_tree_whose_look_still_runs_is_asked_about_no_further() {
+        let t0 = Utc::now();
+        let runs = |maker, lead| Tree {
+            look: Look::Running,
+            ..tree("/w/a", maker, lead)
+        };
+        for t in [runs(Some("m"), Some("l")), runs(None, None)] {
+            let (steps, l) = plan(&[t], Ledger::default(), None, t0);
+            assert!(steps.is_empty() && l.trees.is_empty(), "{steps:?}");
+        }
+        let seen = [tree("/w/a", None, None)];
+        let (steps, l) = plan(&seen, Ledger::default(), None, t0);
+        assert_eq!(steps, [raise(&["/w/a"])]);
+        let later = t0 + Duration::hours(2);
+        let open = card("c1", &["/w/a"], None);
+        let (steps, l) = plan(&[runs(None, None)], l, Some(&open), later);
+        assert!(steps.is_empty(), "the card stands: {steps:?}");
+        let (steps, _) = plan(&[runs(None, None)], l, None, later);
+        assert!(steps.is_empty(), "no card anew: {steps:?}");
     }
 
     /// #2882: the proof is the reviewed repository's, for the question and for the give-up.
@@ -1159,7 +1215,12 @@ mod tests {
         git(&tree, &["commit", "-q", "--allow-empty", "-m", "the PR"]);
         let head = crate::worktree::git(&tree, &["rev-parse", "HEAD"]).unwrap();
         let head = head.trim();
-        assert!(!settles(&s, &path, "before").await, "no record names a PR");
+        let look = async |s: &State, head: &str| settles(s, &[(&path, head)], pass_limit()).await;
+        assert_eq!(
+            look(&s, head).await,
+            [Look::Unsettled],
+            "no record names a PR"
+        );
         assert!(clean_and_pushed(&s, &tree).is_err());
         let other = d.path().join("other.git");
         git(d.path(), &["init", "-q", "--bare", "other.git"]);
@@ -1182,10 +1243,11 @@ mod tests {
         let ended = serde_json::from_value(ended).unwrap();
         s.prs.insert("other/lib#7".into(), ended);
         assert_eq!(clean_and_pushed(&s, &tree), Ok(()));
-        assert!(settles(&s, &path, head).await);
+        assert_eq!(look(&s, head).await, [Look::Settled]);
         std::fs::write(tree.join("mine"), "x").unwrap();
         assert!(clean_and_pushed(&s, &tree).is_err());
-        assert!(!settles(&s, &path, "asked anew").await);
+        let short = &head[..12];
+        assert_eq!(look(&s, short).await, [Look::Unsettled], "looked at anew");
         std::fs::remove_file(tree.join("mine")).unwrap();
         std::fs::remove_dir_all(&other).unwrap();
         let why = clean_and_pushed(&s, &tree).unwrap_err();

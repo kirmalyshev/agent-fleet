@@ -4,7 +4,7 @@
 //! is the answer of that repository's own remote, asked at that moment. No answer proves nothing.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::{LS_REMOTE_LIMIT, git, git_fed, here, listed};
@@ -138,20 +138,149 @@ pub(crate) const SILENT: &str = "the repository of the pull request it reviewed 
 /// How long an answer keeps a question from being raised or lets one be: a removal always asks.
 const PROVED: Duration = Duration::from_secs(3600);
 const UNPROVED: Duration = Duration::from_secs(600);
+/// Looks at once: each asks a remote.
+const AT_ONCE: usize = 4;
 
-/// `look` for the tree at `path` with HEAD `head`, asked again once its answer is old.
-pub(crate) fn remembered(path: &str, head: &str, look: impl FnOnce() -> bool) -> bool {
-    type Known = BTreeMap<PathBuf, (String, Instant, bool)>;
-    static KNOWN: std::sync::Mutex<Known> = std::sync::Mutex::new(BTreeMap::new());
-    let at = PathBuf::from(path);
-    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((of, when, said)) = known().get(&at)
-        && of == head
-        && when.elapsed() < if *said { PROVED } else { UNPROVED }
-    {
-        return *said;
+/// What a pass knows of one tree it may ask about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// Nothing in it is unique: nobody is asked.
+    Settled,
+    /// It is asked about as any other.
+    Unsettled,
+    /// Not known yet: nothing is asked anew about it.
+    Running,
+}
+
+/// One look for a question: the tree, its HEAD, and what finds out whether it is settled.
+pub(crate) struct Wanted {
+    pub path: String,
+    pub head: String,
+    pub look: Box<dyn FnOnce() -> bool + Send>,
+}
+
+enum Known {
+    /// Not ended: no second one starts beside it, whatever the HEAD is now.
+    Running,
+    Ended {
+        head: String,
+        at: Instant,
+        settled: bool,
+    },
+}
+
+static KNOWN: std::sync::Mutex<BTreeMap<String, Known>> = std::sync::Mutex::new(BTreeMap::new());
+static ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(AT_ONCE);
+
+fn known() -> std::sync::MutexGuard<'static, BTreeMap<String, Known>> {
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What is known of each of `wanted`, in their order, by `until`: one wait for all of them. A
+/// look that has not ended by then goes on, and a later pass hears its answer.
+pub(crate) async fn looks(wanted: Vec<Wanted>, until: tokio::time::Instant) -> Vec<Look> {
+    let paths: Vec<String> = wanted.iter().map(|w| w.path.clone()).collect();
+    for w in wanted {
+        {
+            let mut known = known();
+            let fresh = match known.get(&w.path) {
+                Some(Known::Running) => true,
+                Some(Known::Ended { head, at, settled }) => {
+                    *head == w.head && at.elapsed() < if *settled { PROVED } else { UNPROVED }
+                }
+                None => false,
+            };
+            if fresh {
+                continue;
+            }
+            known.insert(w.path.clone(), Known::Running);
+        }
+        tokio::spawn(async move {
+            let turn = TURNS.acquire().await;
+            // One that panicked settles nothing, and must not stay `Running`.
+            let settled = tokio::task::spawn_blocking(w.look).await.unwrap_or(false);
+            drop(turn);
+            let ended = Known::Ended {
+                head: w.head,
+                at: Instant::now(),
+                settled,
+            };
+            known().insert(w.path, ended);
+            ENDED.notify_waiters();
+        });
     }
-    let said = look();
-    known().insert(at, (head.to_string(), Instant::now(), said));
-    said
+    loop {
+        let mut next = std::pin::pin!(ENDED.notified());
+        // Before the look at the answers: one that ends in between is not missed.
+        next.as_mut().enable();
+        let now: Vec<Look> = {
+            let known = known();
+            let of = |path: &String| match known.get(path) {
+                Some(Known::Ended { settled: true, .. }) => Look::Settled,
+                Some(Known::Running) => Look::Running,
+                _ => Look::Unsettled,
+            };
+            paths.iter().map(of).collect()
+        };
+        if !now.contains(&Look::Running) || tokio::time::timeout_at(until, next).await.is_err() {
+            return now;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    /// #2882: a remote that hangs holds a pass for its one limit, not for one a tree; the next
+    /// pass starts no second look beside one that runs, and hears its answer once it ends.
+    #[tokio::test]
+    async fn looks_that_hang_end_a_pass_in_one_limit_and_run_once_each() {
+        let limit = Duration::from_millis(400);
+        let started = Arc::new(AtomicUsize::new(0));
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let wanted = |head: &str| -> Vec<Wanted> {
+            (0..3)
+                .map(|n| {
+                    let (started, gate) = (started.clone(), gate.clone());
+                    Wanted {
+                        path: format!("/looks/that/hang/{n}"),
+                        head: head.into(),
+                        look: Box::new(move || {
+                            started.fetch_add(1, Ordering::SeqCst);
+                            // Ends when the sender goes.
+                            let _ = gate.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                            true
+                        }),
+                    }
+                })
+                .collect()
+        };
+        for head in ["a", "a", "moved"] {
+            let from = Instant::now();
+            let got = looks(wanted(head), tokio::time::Instant::now() + limit).await;
+            assert_eq!(got, [Look::Running; 3]);
+            let took = from.elapsed();
+            assert!(took >= limit && took < limit * 2, "one limit: {took:?}");
+        }
+        drop(go);
+        let later = tokio::time::Instant::now() + Duration::from_secs(30);
+        assert_eq!(looks(wanted("a"), later).await, [Look::Settled; 3]);
+        assert_eq!(started.load(Ordering::SeqCst), 3, "one look each");
+    }
+
+    #[tokio::test]
+    async fn a_look_that_panics_settles_nothing_and_does_not_stay_running() {
+        let wanted = vec![Wanted {
+            path: "/looks/that/panic".into(),
+            head: "a".into(),
+            look: Box::new(|| panic!("a look that fails")),
+        }];
+        let later = tokio::time::Instant::now() + Duration::from_secs(30);
+        assert_eq!(looks(wanted, later).await, [Look::Unsettled]);
+    }
 }

@@ -779,9 +779,8 @@ fn repos_pushed_by(tree: &Path, reviewer: bool, merged: MergedHeads) -> Result<(
         let s = |n: u64| if n == 1 { "" } else { "s" };
         if let Some(why) = rewritten_on_remote(g) {
             return Err(why.within(&format!("{}: ", g.display())).then(&format!(
-                " ({shown}); put what you need on a branch and push it, then drop the rest with \
-                 `git -C {} reflog expire --expire-unreachable=now --all`",
-                g.display()
+                " ({shown}); put what is needed on a branch and push it; the rest may exist \
+                 nowhere else, so what becomes of it is the lead's question"
             )));
         }
         return Err(Keep::work(if on_refs == 0 {
@@ -9694,43 +9693,60 @@ profile = "p"
     /// work of this machine; with some of its own, those are said. The way out ends it.
     #[test]
     fn what_a_rewritten_remote_branch_had_is_said_as_that() {
-        let f = fx();
-        let dir = f.co.parent().unwrap();
-        sh(dir, &["init", "-q", "--bare", "up.git"]);
-        let up = dir.join("up.git");
-        sh(&f.co, &["push", "-q", up.to_str().unwrap(), "main"]);
-        let old = ["commit", "-q", "--allow-empty", "-m", "old"];
-        sh(&f.co, &["switch", "-qc", "f"]);
-        sh(&f.co, &old);
-        sh(&f.co, &["push", "-q", up.to_str().unwrap(), "f"]);
-        let inner = f.wt.join("inner");
-        sh(
-            &f.wt,
-            &["clone", "-q", "-b", "main", up.to_str().unwrap(), "inner"],
-        );
-        assert_eq!(rewritten_on_remote(&inner), None);
-        sh(
-            &f.co,
-            &["commit", "-q", "--amend", "--allow-empty", "-m", "new"],
-        );
-        sh(&f.co, &["push", "-qf", up.to_str().unwrap(), "f"]);
-        sh(&inner, &["fetch", "-q"]);
-        let why = rewritten_on_remote(&inner).expect("said").to_string();
-        assert!(why.starts_with("1 commit only the log of "), "{why}");
-        assert!(why.contains("origin/f holds: the remote had them"), "{why}");
-        let kept = repos_pushed(&f.wt, false).unwrap_err().to_string();
-        assert!(
-            kept.contains(&why) && !kept.contains("only a reflog"),
-            "{kept}"
-        );
-        sh(&inner, &["switch", "-q", "--detach"]);
-        sh(&inner, &["commit", "-q", "--allow-empty", "-m", "mine"]);
-        sh(&inner, &["switch", "-q", "main"]);
-        let kept = repos_pushed(&f.wt, false).unwrap_err().to_string();
-        assert!(kept.contains("only a reflog holds"), "{kept}");
-        let drop = ["reflog", "expire", "--expire-unreachable=now", "--all"];
-        sh(&inner, &drop);
-        assert_eq!(repos_pushed(&f.wt, false), Ok(()));
+        for push in [true, false] {
+            let f = fx();
+            let dir = f.co.parent().unwrap();
+            sh(dir, &["init", "-q", "--bare", "up.git"]);
+            let up = dir.join("up.git");
+            sh(&f.co, &["push", "-q", up.to_str().unwrap(), "main"]);
+            let old = ["commit", "-q", "--allow-empty", "-m", "old"];
+            sh(&f.co, &["switch", "-qc", "f"]);
+            sh(&f.co, &old);
+            sh(&f.co, &["push", "-q", up.to_str().unwrap(), "f"]);
+            let inner = f.wt.join("inner");
+            sh(
+                &f.wt,
+                &["clone", "-q", "-b", "main", up.to_str().unwrap(), "inner"],
+            );
+            assert_eq!(rewritten_on_remote(&inner), None);
+            sh(
+                &f.co,
+                &["commit", "-q", "--amend", "--allow-empty", "-m", "new"],
+            );
+            sh(&f.co, &["push", "-qf", up.to_str().unwrap(), "f"]);
+            sh(&inner, &["fetch", "-q"]);
+            let why = rewritten_on_remote(&inner).expect("said").to_string();
+            assert!(why.starts_with("1 commit only the log of "), "{why}");
+            assert!(why.contains("origin/f holds: the remote had them"), "{why}");
+            let kept = repos_pushed(&f.wt, false).unwrap_err().to_string();
+            assert!(
+                kept.contains(&why) && !kept.contains("only a reflog"),
+                "{kept}"
+            );
+            // Whether the rest may be lost is not the reader's to decide.
+            assert!(!kept.contains("expire"), "{kept}");
+            assert!(kept.contains("the lead's question"), "{kept}");
+            if push {
+                let old = git(&inner, &["rev-parse", "origin/f@{1}"]);
+                let old = old.or_else(|| {
+                    let log =
+                        std::fs::read_to_string(inner.join(".git/logs/refs/remotes/origin/f"));
+                    log.ok()?.split(' ').next().map(String::from)
+                });
+                sh(&inner, &["branch", "kept", old.unwrap().trim()]);
+                sh(&inner, &["push", "-q", "origin", "kept"]);
+                assert_eq!(repos_pushed(&f.wt, false), Ok(()));
+                continue;
+            }
+            sh(&inner, &["switch", "-q", "--detach"]);
+            sh(&inner, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+            sh(&inner, &["switch", "-q", "main"]);
+            let kept = repos_pushed(&f.wt, false).unwrap_err().to_string();
+            assert!(kept.contains("only a reflog holds"), "{kept}");
+            let drop = ["reflog", "expire", "--expire-unreachable=now", "--all"];
+            sh(&inner, &drop);
+            assert_eq!(repos_pushed(&f.wt, false), Ok(()));
+        }
     }
 
     /// #2830: a remote that never answers ends at the limit, and the tree stays.
