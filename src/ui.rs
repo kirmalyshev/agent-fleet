@@ -1477,9 +1477,12 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn the_browser_gets_no_key_typed_here() {
-        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        // In a file, so it is there before the process starts: written to a pipe it can come
+        // after the end of a process that reads no key (#3070).
+        let typed = dir.path().join("typed");
+        std::fs::write(&typed, "y\n").unwrap();
         let (browser, got) = (dir.path().join("browser"), dir.path().join("got"));
         let script = format!(
             "#!/bin/sh\nread -r key\necho \"$1 [$key]\" > {}\n",
@@ -1487,15 +1490,13 @@ mod tests {
         );
         std::fs::write(&browser, script).unwrap();
         std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut run = std::process::Command::new(std::env::current_exe().unwrap())
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "ui::tests::opens_a_page", "--ignored"])
             .env("BROWSER", &browser)
-            .stdin(std::process::Stdio::piped())
+            .stdin(std::fs::File::open(&typed).unwrap())
             .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        run.stdin.take().unwrap().write_all(b"y\n").unwrap();
-        assert!(run.wait().unwrap().success());
+            .status();
+        assert!(run.unwrap().success());
         assert_eq!(std::fs::read_to_string(got).unwrap(), "http://page []\n");
     }
 
