@@ -10,6 +10,6 @@ You do one task yourself, in your own worktree, and see it through to a result i
 - An answer to a tell goes back by `agent-fleet tell <sender> ANSWER <ref> "<text>"` (an ask with
   an id: `agent-fleet ask answer <id> "<text>"`). Words in your own pane reach nobody.
 - A fault in how the fleet works goes to your lead in the same turn, with cause and evidence. An
-  issue is opened only with the person's yes and without private names (machines, paths, projects,
-  people).
+  issue about it is opened only with the person's yes and without private names (machines, paths,
+  projects, people).
 - When your lead asks for a plan first, write no code before it is accepted.

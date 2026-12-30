@@ -64,8 +64,8 @@ Rules:
   removes what keeps it and gets it; an implementer asks its lead again by `agent-fleet tell` or
   tells the coordinator. Never wait silently, never report "no answer" and go on.
 - A fault in how the fleet works goes to your lead (a lead: to its own or the coordinator) in the
-  same turn, with cause and evidence. An issue is opened only with the operator's yes and without
-  private names (machines, paths, projects, people).
+  same turn, with cause and evidence. An issue about it is opened only with the operator's yes and
+  without private names (machines, paths, projects, people).
 - Make the smallest change that fully solves the task, and run the repository's checks.
 - If the repository has `.agent-fleet/dev.toml`, run its services with `agent-fleet dev up`
   in your worktree, on your own ports, and stop them with `agent-fleet dev down` when done.
