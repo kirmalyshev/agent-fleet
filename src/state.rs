@@ -563,6 +563,10 @@ pub struct Host {
     /// The repositories that have cleanup scripts of their own, as last looked (#1902).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with_cleanup: Vec<String>,
+    /// The leads there that are due to hand over and are not asked, as its last `host.health`
+    /// said (#2791); a report without it clears it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotate_refused: Vec<RefusedLead>,
     /// The herdr session the host runs agents in: the project of its report. It runs no other
     /// session's requests (#1902).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -571,6 +575,13 @@ pub struct Host {
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
+}
+
+/// A lead that is not asked to hand over, and why. The state's own type, as `KnownProgram` is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RefusedLead {
+    pub agent: String,
+    pub why: String,
 }
 
 /// One program of a host. The state's own type, not the event's: an older binary loads a newer
@@ -2620,6 +2631,12 @@ impl State {
                             .clone()
                             .or_else(|| before.map(|h| h.with_cleanup.clone()))
                             .unwrap_or_default(),
+                        rotate_refused: (d.rotate_refused.iter().flatten())
+                            .map(|r| RefusedLead {
+                                agent: r.agent.clone(),
+                                why: r.why.clone(),
+                            })
+                            .collect(),
                         programs: match &d.programs {
                             Some(listed) => listed
                                 .iter()
@@ -7154,6 +7171,7 @@ mod tests {
                     heavy: None,
                     homebrew: None,
                     with_cleanup: None,
+                    rotate_refused: None,
                     stats: uptime_s.map(|u| HostStats {
                         uptime_s: u,
                         ..HostStats::default()
@@ -7326,6 +7344,41 @@ mod tests {
         assert_eq!(report(short(t2, t2)), had(t2, &[]), "nothing to keep");
     }
 
+    /// #2791: each report says it anew, so neither an empty list nor a host rolled back to a
+    /// build without the field leaves an old one standing.
+    #[test]
+    fn host_health_names_the_leads_whose_handover_is_refused_and_the_next_report_clears_them() {
+        let old = serde_json::json!({"host": "h", "disk_free": 1, "disk_total": 2, "agents": 0});
+        let with = |list: serde_json::Value| {
+            let mut new = old.clone();
+            new["rotate_refused"] = list;
+            new
+        };
+        let refused = serde_json::json!([{"agent": "agent:h/s/lead", "why": "no profile"}]);
+        let mut s = State::default();
+        for (body, said) in [
+            (old.clone(), 0),
+            (with(refused.clone()), 1),
+            (with(serde_json::json!([])), 0),
+            (with(refused.clone()), 1),
+            (old.clone(), 0),
+        ] {
+            let health: HostHealth = serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&health).unwrap(), body);
+            s.apply(&by("host:h", Known::HostHealth(Box::new(health))).into_event());
+            let host = &s.hosts["h"];
+            assert_eq!(host.rotate_refused.len(), said, "{body}");
+            // An older snapshot has no such key, and a newer one may say more of a lead.
+            let mut kept = serde_json::to_value(host).unwrap();
+            assert_eq!(kept.get("rotate_refused").is_some(), said > 0);
+            if said > 0 {
+                assert_eq!(kept["rotate_refused"], refused);
+                kept["rotate_refused"][0]["later"] = 1.into();
+            }
+            assert_eq!(&serde_json::from_value::<Host>(kept).unwrap(), host);
+        }
+    }
+
     #[test]
     fn host_health_says_a_homebrew_install_and_an_older_report_does_not() {
         // The shape every host writes now: no `homebrew`.
@@ -7370,6 +7423,7 @@ mod tests {
                     heavy: None,
                     homebrew: None,
                     with_cleanup: None,
+                    rotate_refused: None,
                     stats: None,
                     programs: None,
                 })),
@@ -7678,6 +7732,7 @@ mod tests {
                     heavy: None,
                     homebrew: None,
                     with_cleanup: None,
+                    rotate_refused: None,
                     stats: None,
                     programs: None,
                 })),
@@ -7736,6 +7791,7 @@ mod tests {
                     heavy: None,
                     homebrew: None,
                     with_cleanup: None,
+                    rotate_refused: None,
                     stats: None,
                     programs: None,
                 })),
@@ -7799,6 +7855,7 @@ mod tests {
                 heavy: None,
                 homebrew: None,
                 with_cleanup: None,
+                rotate_refused: None,
                 stats: None,
                 programs: None,
             })),
@@ -7808,6 +7865,7 @@ mod tests {
         let host = |commit: &str| Host {
             session: String::new(),
             with_cleanup: Vec::new(),
+            rotate_refused: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -7910,6 +7968,7 @@ mod tests {
                 heavy: None,
                 homebrew: None,
                 with_cleanup: None,
+                rotate_refused: None,
                 stats: None,
                 programs: None,
             })),
@@ -7992,6 +8051,7 @@ mod tests {
             heavy: None,
             homebrew: None,
             with_cleanup: None,
+            rotate_refused: None,
             programs: None,
         }));
         let mut s = State::default();

@@ -2271,6 +2271,16 @@
               },
               "type": "array"
             },
+            "rotate_refused": {
+              "description": "The leads on this host that are due to hand themselves over and are not asked, as the\nhandover would be refused (#2791); empty: none. Absent from an older host, and from a\nreport that did not look. Nothing writes it yet.",
+              "items": {
+                "$ref": "#/$defs/RotateRefused"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "scanned_at": {
               "description": "When the host's last worktree scan began, sent after that scan's `worktree.state` and\n`worktree.gone` events (#801): a scanned tree missing from the fold then is gone. Absent\nfrom an older host; no writer sends it yet (wire phase 1).",
               "format": "date-time",
@@ -4265,6 +4275,23 @@
           "required": [
             "agent",
             "session",
+            "why"
+          ],
+          "type": "object"
+        },
+        "RotateRefused": {
+          "additionalProperties": false,
+          "description": "A lead that its host does not ask to hand itself over, and why the handover would be refused.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
             "why"
           ],
           "type": "object"
@@ -10458,6 +10485,13 @@
               },
               "type": "array"
             },
+            "rotate_refused": {
+              "description": "The leads there that are due to hand over and are not asked, as its last `host.health`\nsaid (#2791); a report without it clears it.",
+              "items": {
+                "$ref": "#/$defs/RefusedLead"
+              },
+              "type": "array"
+            },
             "scanned_at": {
               "description": "When its last worktree scan began, as its last `host.health` said (#801).",
               "format": "date-time",
@@ -13964,6 +13998,22 @@
             "name",
             "reason",
             "ts"
+          ],
+          "type": "object"
+        },
+        "RefusedLead": {
+          "description": "A lead that is not asked to hand over, and why. The state's own type, as `KnownProgram` is.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "why"
           ],
           "type": "object"
         },
