@@ -227,6 +227,16 @@ impl State {
         }
     }
 
+    /// What a yes to `ask` approves, for its tell: the merges of a marked card, each at its full
+    /// head, as two cards may read alike; else the question.
+    pub(crate) fn what_a_yes_approves(&self, ask: &Ask) -> String {
+        let Some(mark) = &ask.merge_yes else {
+            return ask.question.clone();
+        };
+        let name = |m: &MergeAsked| format!("{} at {}", self.pr_reference(&m.repo, m.pr), m.head);
+        mark.merges.iter().map(name).collect::<Vec<_>>().join(", ")
+    }
+
     /// The other open cards that ask for a merge the new marked card `new` asks for too, a line
     /// each for `me`, who raised it (#2898): a no pressed late on one holds that merge. A card
     /// whose answer is in its Undo time is none: the hub refuses its withdrawal.

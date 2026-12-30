@@ -115,6 +115,8 @@ impl State {
     /// is one withdrawn with no answer: it decided nothing, and a badly worded card is
     /// withdrawn to be raised again. Two cards that mark a yes to other merges, or to other
     /// heads, are different questions, whatever their words: `mark` is the new card's (#2898).
+    /// While a card that marks the same merges at the same heads is open, whoever raised it and
+    /// whenever, the new one is a repeat in any words.
     pub fn repeated_card(
         &self,
         task: &str,
@@ -130,6 +132,13 @@ impl State {
             .filter(|(_, a)| !matches!(a, AskState::Withdrawn(w) if w.answer.is_none()))
             .filter_map(|(id, state)| {
                 let a = state.ask();
+                let open = matches!(state, AskState::Open(_) | AskState::Passed(_));
+                if open
+                    && (a.merge_yes.as_ref().zip(mark))
+                        .is_some_and(|(old, new)| old.same_merges(new))
+                {
+                    return Some((a.since, id.as_str(), true));
+                }
                 let here = a
                     .task
                     .as_deref()
@@ -142,7 +151,6 @@ impl State {
                 {
                     return None;
                 }
-                let open = matches!(state, AskState::Open(_) | AskState::Passed(_));
                 let same =
                     a.question.trim() == question.trim() || same_question(&a.question, question);
                 let refuses = same || (!open && (!standing || share_two(&a.question, question)));

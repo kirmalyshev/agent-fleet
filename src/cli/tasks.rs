@@ -1121,6 +1121,17 @@ where
                 Ok(s) if passes.is_empty() => s.addressee_of(&ctx.me().await?.id),
                 _ => None,
             };
+            if mark.is_some()
+                && let Some(to) = &addressee
+            {
+                let to = match to.as_str() {
+                    event::COORDINATOR => "the coordinator".to_string(),
+                    lead => format!("your lead {lead}"),
+                };
+                bail!(
+                    "nothing was raised: your question goes to {to}, who raises the merge card; leave --merge-yes and --head out"
+                );
+            }
             let new_fact = match new_fact.as_deref().map(str::trim) {
                 Some("") => bail!("--new-fact says what changed"),
                 fact => fact,
@@ -1234,15 +1245,11 @@ where
                         .or_else(|| s.coordinator().map(str::to_string))
                 })
             });
-            let warn = |s: &crate::state::State, reference: &Option<String>| {
-                if merge_card && addressee.is_none() && mark.is_none() {
-                    eprintln!(
-                        "agent-fleet: {}",
-                        unmarked(s, reference.as_deref(), question)
-                    );
-                }
+            let without_mark = merge_card && addressee.is_none() && mark.is_none();
+            let warning = |s: &State, reference: &Option<String>| {
+                without_mark.then(|| unmarked(s, reference.as_deref(), question))
             };
-            let (lead, reference) = match state {
+            let (lead, reference, warning) = match state {
                 Ok(s) => {
                     let me = ctx.me().await?.id;
                     let (lead, reference, fallback) =
@@ -1252,14 +1259,14 @@ where
                             "agent-fleet: no lead is known for this work, so the card names you; name another with --lead <agent>"
                         );
                     }
-                    warn(&s, &reference);
-                    (lead, reference)
+                    let warning = warning(&s, &reference);
+                    (lead, reference, warning)
                 }
                 // No hub and no replica: the ask is still spooled, with what was given.
                 Err(e) => {
                     eprintln!("agent-fleet: the lead is not looked up ({e:#})");
-                    warn(&crate::state::State::default(), reference);
-                    (lead, reference.clone())
+                    let warning = warning(&State::default(), reference);
+                    (lead, reference.clone(), warning)
                 }
             };
             let body = Known::AskRaised(AskRaised {
@@ -1278,9 +1285,15 @@ where
                 context,
                 cause: None,
             });
+            let warn = |id: &str| {
+                if let Some(warning) = &warning {
+                    eprintln!("agent-fleet: {}", mark_it(id, warning));
+                }
+            };
             // The hub may refuse a mark, and the asker must hear that now: never spooled.
             if pictures.is_empty() && mark.is_none() {
                 let id = ctx.task_event(task, body).await?;
+                warn(&id);
                 if let Some(to) = waits_on {
                     ring_lead(ctx, to, &id, question, options, recommendation.as_deref()).await?;
                 }
@@ -1291,6 +1304,7 @@ where
             let (client, id) = (ctx.client()?, e.id.clone());
             client.write_unspooled(&e).await?;
             println!("ask.raised {id}");
+            warn(&id);
             // Only now, so that a refused card costs no older one.
             if let Some(mark) = &mark
                 && let Ok(s) = ctx.state().await
@@ -1361,9 +1375,9 @@ fn with_fact(context: Option<&str>, fact: Option<&str>) -> Option<String> {
     }
 }
 
-/// What is said of a merge card that marks no yes (#2898), with the flags that mark it.
-fn unmarked(s: &State, reference: Option<&str>, question: &str) -> String {
-    let (what, head) = match s.merge_named(reference, question) {
+/// Why a merge card that marks no yes approves nothing, and the flags that mark it (#2898).
+fn unmarked(s: &State, reference: Option<&str>, question: &str) -> (String, String) {
+    let (why, head) = match s.merge_named(reference, question) {
         Ok(m) => (
             "a press on the board approves no merge on this card".to_string(),
             format!("{}@{}", s.pr_reference(&m.repo, m.pr), m.head),
@@ -1374,7 +1388,15 @@ fn unmarked(s: &State, reference: Option<&str>, question: &str) -> String {
         ),
     };
     let flags = crate::state::mark_flags("<the option that is the yes>", &head);
-    format!("{what}. Mark the yes: {flags}")
+    (why, flags)
+}
+
+/// The way on from the unmarked card `id`, in its order: while it is open, the marked one would be
+/// a repeat.
+fn mark_it(id: &str, (why, flags): &(String, String)) -> String {
+    format!(
+        "{why}. First withdraw it: agent-fleet ask withdraw {id} --reason \"it marks no yes\". Then ask again with: {flags}"
+    )
 }
 
 /// What was asked and answered before on `task` and in like words, for the asker to see; with
@@ -2458,6 +2480,81 @@ mod tests {
         assert!(s.asks[&third].merge_yes_at().is_some());
         assert!(s.asks[&second].merge_yes_at().is_none());
 
+        // Other words, another task and a day later: the open card asks for the same merges.
+        let next = [format!("o/r#7@{new}"), format!("o/r#8@{one}")];
+        ask(Q, "Merge it", &next, now).await.unwrap();
+        let open = raised().await[3].0.clone();
+        let (other, day) = ("Take o/r#8 and o/r#7 in?", now + chrono::Duration::days(1));
+        let twice = ask(other, "Merge it", &next, day).await.unwrap_err();
+        let twice = twice.to_string();
+        assert!(
+            twice.contains("still open") && twice.contains(&open),
+            "{twice}"
+        );
+
+        // An unmarked card is raised; its warning, followed word for word, raises the marked one.
+        let run = |me: &str, args: &[&str]| {
+            let mut all = vec!["agent-fleet", "--hub", &base, "--token-file"];
+            all.push(token.to_str().unwrap());
+            all.extend(["--as", me, "--project", "r"]);
+            all.extend(args);
+            let ctx = Ctx {
+                cli: Cli::try_parse_from(all).unwrap(),
+                paths: Paths { dir: data.clone() },
+            };
+            async move { ask_with(&ctx, now, |_, _, _| async { Ok(None) }).await }
+        };
+        let words = format!("Merge o/r#9 at {one}?");
+        let mut bare = vec!["ask", "task:r/9", &words, "--ref", "o/r#9"];
+        bare.extend(["--rule", "merge approval", "--why", "Yours."]);
+        bare.extend(["--option", "Merge it", "--option", "No"]);
+        run(ME, &bare).await.unwrap();
+        let (id, card) = raised().await[4].clone();
+        assert!(card.merge_yes.is_none());
+        let s = client.state().await.unwrap();
+        let said = mark_it(&id, &unmarked(&s, Some("o/r#9"), &words));
+        let said = said.replace("<the option that is the yes>", "Merge it");
+        let (first, then) = said.split_once(". Then ask again with: ").unwrap();
+        let args = |line: &str| -> Vec<String> {
+            let parts = line.split('"').enumerate();
+            let of = |(i, part): (usize, &str)| match i % 2 {
+                1 => vec![part.to_string()],
+                _ => part.split_whitespace().map(String::from).collect(),
+            };
+            parts.flat_map(of).collect()
+        };
+        let withdraw = args(first.split_once("agent-fleet ").unwrap().1);
+        let flags = args(then);
+        let mut marked = bare.clone();
+        marked.extend(flags.iter().map(String::as_str));
+        let early = run(ME, &marked).await.unwrap_err();
+        assert!(early.to_string().contains("still open"), "{early}");
+        run(ME, &withdraw.iter().map(String::as_str).collect::<Vec<_>>())
+            .await
+            .unwrap();
+        run(ME, &marked).await.unwrap();
+        let mark = raised().await[5].1.merge_yes.clone().unwrap();
+        assert_eq!((mark.merges[0].pr, &mark.merges[0].head), (9, &one));
+
+        // An implementer's question goes to its lead: the flags are refused before anything is sent.
+        const WORKER: &str = "agent:h/s/worker";
+        let role = Known::AgentRole(AgentRole {
+            agent: WORKER.into(),
+            level: Some(Level::Implementer),
+            lead: Some(ME.into()),
+            domain: None,
+        });
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let role = Envelope::new(host, "r", role);
+        client.write_unspooled(&role).await.unwrap();
+        let said = run(WORKER, &marked).await.unwrap_err().to_string();
+        assert!(said.contains(&format!("goes to your lead {ME}")), "{said}");
+        assert!(said.contains("leave --merge-yes and --head out"), "{said}");
+        assert_eq!(raised().await.len(), 6);
+
         // With no hub it fails, and nothing waits to be sent.
         server.abort();
         let _ = server.await;
@@ -2470,14 +2567,19 @@ mod tests {
     #[test]
     fn a_merge_card_without_a_mark_is_told_the_flags() {
         let (s, head) = (State::default(), "a".repeat(40));
-        let said = unmarked(&s, Some("o/r#7"), &format!("Merge o/r#7 at {head}?"));
+        let said = |question: &str| mark_it("01A", &unmarked(&s, Some("o/r#7"), question));
+        let (named, unnamed) = (
+            said(&format!("Merge o/r#7 at {head}?")),
+            said("Merge o/r#7?"),
+        );
+        let said = named;
         assert!(
             said.contains(&format!(
                 "--merge-yes \"<the option that is the yes>\" --head o/r#7@{head}"
             )),
             "{said}"
         );
-        let said = unmarked(&s, Some("o/r#7"), "Merge o/r#7?");
+        let said = unnamed;
         assert!(said.contains("names no full head"), "{said}");
         assert!(
             said.contains("--head <owner/repo>#<n>@<full sha>"),

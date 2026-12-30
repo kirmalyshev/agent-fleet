@@ -1977,7 +1977,8 @@ none away. Read now, written by nothing yet: an older binary refuses a `[merge]`
   asker does what the note says and asks again. `agent-fleet ask --merge-yes "<option>" --head
   <owner/repo>#<n>@<full sha>` (one `--head` per merge) writes it: the first merge is the default of
   `--ref`, and the card is sent at once or fails, never spooled. Marked cards with other merges or
-  heads are different questions: an answer at an old head is shown to the asker and refuses no card
+  heads are different questions, and one with the same merges and heads as an open card is a repeat in
+  any words: an answer at an old head is shown to the asker and refuses no card
   at a new one. Once such a card is raised, `ask` names each older open one of the same pull request:
   with the command that withdraws it, with its asker where the hub would refuse that, or with the pull
   requests the new card leaves out (#2898).
@@ -1985,7 +1986,9 @@ none away. Read now, written by nothing yet: an older binary refuses a `[merge]`
   operator's approved (`approve`) answer to a question that names exactly one full 40-hex head and,
   where it names a pull request (the first `owner/repo#n`), the one of `--ref`. Any other card of
   the rule approves no merge. The board sends `approve: false` with every press,
-  so on such a card only the terminal's `A` is a yes; `ask` says so and names the flags of the mark.
+  so on such a card only the terminal's `A` is a yes; `ask` says so, and how to
+  withdraw the card and ask again with the mark. The tell of a yes on a marked card names each merge
+  with its full head.
 - The newest card decides, for each pull request on its own. Any word but a yes holds the merge,
   whatever head the card names: open, a no, a yes with a note, or an answer in its Undo time. A yes
   counts only at its head; one that names another head, or no one merge, is passed over: of several
