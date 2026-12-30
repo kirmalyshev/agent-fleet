@@ -49,6 +49,7 @@ mod git;
 mod handoff;
 mod heavy;
 mod held;
+mod hidden;
 mod hog;
 mod host;
 mod host_loops;

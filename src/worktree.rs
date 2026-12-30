@@ -632,20 +632,6 @@ pub(crate) async fn idle_tree(
         Ok(tip) => tip,
         Err(why) => return Idle::Keep(why),
     };
-    // `status` says nothing of a file the index is told not to look at.
-    match git(tree, &["ls-files", "-v"]) {
-        Some(files)
-            if files
-                .lines()
-                .any(|l| l.starts_with(|c: char| c == 'S' || c.is_ascii_lowercase())) =>
-        {
-            return Idle::Keep(Keep::unproven(
-                "the index hides changes (assume-unchanged or skip-worktree)",
-            ));
-        }
-        Some(_) => {}
-        None => return Idle::Keep(Keep::unproven("index unreadable")),
-    }
     // Nested repositories in ignored directories, and the HEAD reflog that goes with the tree.
     let t = tree.to_path_buf();
     match tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&t)).await {
@@ -3063,7 +3049,7 @@ mod tests {
         git(at, &["update-ref", "refs/remotes/origin/done", "HEAD"]).unwrap();
         git(at, &["update-index", "--assume-unchanged", "new"]).unwrap();
         std::fs::write(at.join("new"), "y").unwrap();
-        keeps(ruled().await, "the index hides changes");
+        keeps(ruled().await, "new, which git is told not to look at");
         git(at, &["update-index", "--no-assume-unchanged", "new"]).unwrap();
         git(at, &["checkout", "-q", "new"]).unwrap();
         // A repository of its own under an ignored dir, its commit nowhere else.
@@ -3086,6 +3072,69 @@ mod tests {
         assert!(matches!(ruled().await, Idle::Keep(_)), "{tip}");
         std::fs::remove_dir_all(at.join("ign")).unwrap();
         assert!(matches!(ruled().await, Idle::Ready { .. }));
+    }
+
+    /// `pushed`, with the files `a` and `d/b`.
+    fn pushed_files() -> (tempfile::TempDir, PathBuf, String) {
+        let (dir, repo, tree, _) = pushed();
+        let at = Path::new(&tree);
+        std::fs::create_dir(at.join("d")).unwrap();
+        for f in ["a", "d/b"] {
+            std::fs::write(at.join(f), "x\n").unwrap();
+        }
+        git(at, &["add", "."]).unwrap();
+        git(at, &["commit", "-q", "-m", "files"]).unwrap();
+        git(at, &["update-ref", "refs/remotes/origin/done", "HEAD"]).unwrap();
+        (dir, repo, tree)
+    }
+
+    /// #2960: a sparse checkout marks every file it leaves out. With only pushed work it goes;
+    /// with a changed file on disk it stays, and so does a tree with either mark on one.
+    #[tokio::test]
+    async fn hidden_changes_keep_an_idle_tree_and_a_sparse_checkout_alone_does_not() {
+        let (_dir, repo, tree) = pushed_files();
+        let at = Path::new(&tree);
+        git(at, &["sparse-checkout", "set", "--cone", "e"]).unwrap();
+        assert!(!at.join("d").exists());
+        let ruled = async || ruled(&repo, &tree, &no_owner(), 4).await;
+        let got = ruled().await;
+        assert!(matches!(got, Idle::Ready { .. }), "{got:?}");
+        std::fs::create_dir(at.join("d")).unwrap();
+        std::fs::write(at.join("d/b"), "y\n").unwrap();
+        keeps(ruled().await, "dirty");
+        std::fs::remove_dir_all(at.join("d")).unwrap();
+        // In a sparse checkout git takes the mark off a file that is on disk by itself.
+        git(at, &["sparse-checkout", "disable"]).unwrap();
+        std::fs::write(at.join("a"), "y\n").unwrap();
+        for flag in ["assume-unchanged", "skip-worktree"] {
+            git(at, &["update-index", &format!("--{flag}"), "a"]).unwrap();
+            keeps(ruled().await, "a, which git is told not to look at");
+            git(at, &["update-index", &format!("--no-{flag}"), "a"]).unwrap();
+        }
+        git(at, &["checkout", "-q", "a"]).unwrap();
+        assert!(matches!(ruled().await, Idle::Ready { .. }));
+        assert!(reaped(&repo, &tree).await.is_ok());
+        assert!(!at.exists());
+    }
+
+    /// #2960: what `dev clean` and the TUI's `x` remove a tree with, by git and by a script.
+    #[tokio::test]
+    async fn hidden_changes_stop_dev_clean() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            for script in [false, true] {
+                let (_dir, repo, tree) = pushed_files();
+                if script {
+                    stand_in(&repo, "git worktree remove --force \"$2\"");
+                }
+                let at = Path::new(&tree);
+                git(at, &["update-index", flag, "a"]).unwrap();
+                std::fs::write(at.join("a"), "y\n").unwrap();
+                let got = crate::tui::retire(&repo.to_string_lossy(), &tree, None).await;
+                let why = got.err().map(|n| n.to_string()).unwrap_or_default();
+                assert!(why.contains(" a "), "{flag}, script {script}: {why:?}");
+                assert!(at.join("a").exists(), "{flag}, script {script}");
+            }
+        }
     }
 
     #[tokio::test]
