@@ -5337,7 +5337,8 @@ the machine knows it (an older one refuses the whole file), and take it out befo
 An agent's brief is followed by three layers, put together at each start (`spawn`, a handover, a
 standing lead the host starts): the program's text for its role (`agents/implementer.md`,
 `project-lead.md` for the standing lead of the repository or the one the log names for its
-project, `goal-lead.md` for every other domain lead and implementation lead), the operator's
+project, `goal-lead.md` for every other domain lead and implementation lead, with
+`interview.md` after it: how a new goal starts), the operator's
 `rules.md` in the settings folder, and `.agent-fleet/rules.md` of the repository, read from its
 default branch alone (`origin/HEAD`, else the local `main` or `master`; never a working tree). A
 `rules.md` with only headings and comments says nothing; comments and the file's own first

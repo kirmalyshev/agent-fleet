@@ -2480,9 +2480,9 @@ recommendation first. The goal's page and your Inbox say how many questions wait
 and on which machine. Say "I answer on <machine>" with the goal, or keep it as a line in your
 rules, and the lead starts there. When nothing is open you get one card with what the goal means,
 when it is reached, the form of the solution, what is not wanted and the open risks: **Yes, that
-is it** or **Not yet**. For a small goal, say "start without questions". Goals already open go on as
-before. The program does not enforce any of this yet: the agents' texts ask them to. The method is
-that of `grilling` in [mattpocock/skills](https://github.com/mattpocock/skills) (MIT), in our own
+is it** or **Not yet**. The yes counts only as a press on that card. For a small goal, say "start
+without questions". Goals already open go on as before. The program does not enforce any of this
+yet: the agents' texts ask them to. The method is that of `grilling` in [mattpocock/skills](https://github.com/mattpocock/skills) (MIT), in our own
 words.
 
 **Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
