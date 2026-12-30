@@ -14,11 +14,12 @@ use crate::stats::Dist;
 
 pub mod field;
 pub mod kinds;
+pub mod names;
 mod waiting;
 pub use waiting::{On, Wait};
 
 /// The event types a `Tally` reads: a reader of the log asks for these and no others.
-pub const TYPES: [&str; 24] = [
+pub const TYPES: [&str; 25] = [
     "agent.down",
     "agent.renamed",
     "agent.role",
@@ -43,6 +44,7 @@ pub const TYPES: [&str; 24] = [
     "task.state",
     "task.unassigned",
     "worktree.gone",
+    "worktree.state",
 ];
 
 /// `agent.renamed` of this rule gives a successor the name its predecessor had: the name stays
@@ -62,6 +64,8 @@ struct Pr {
     /// The first sign that it was reviewed: a `CHANGES`, a posted review or a merge by the fleet.
     reviewed: Option<DateTime<Utc>>,
     sent_back: bool,
+    /// The `CHANGES` that did so.
+    changes: Vec<String>,
     /// The agent that told that `READY`, and the task it held then if it held exactly one.
     worker: Option<String>,
     task: Option<String>,
@@ -177,7 +181,10 @@ impl Tally {
                     // of a plan, sends none back, and nor does one after the merge.
                     let named = crate::state::pr::pr_of(&m.reference, "").is_some();
                     let pr = self.pr(&repo, n);
-                    pr.sent_back |= named && pr.merged.is_none();
+                    if named && pr.merged.is_none() {
+                        pr.sent_back = true;
+                        pr.changes.push(e.id.clone());
+                    }
                     pr.saw(at);
                 }
             }

@@ -113,6 +113,11 @@ pub fn said_by_answer(text: &str) -> Option<u64> {
     said(text, false).map(|s| s.bytes)
 }
 
+/// What a retire's answer says was measured, exactly; `None` where nothing was, as on a Mac.
+pub fn measured_by_answer(text: &str) -> Option<u64> {
+    said(text, false)?.measured.filter(|bytes| *bytes > 0)
+}
+
 /// The record `e` carries, and whether it is a sweep's. Only a host's own words count: a tell
 /// that quotes a notice, and a notice relayed late (it starts with `[`), do not.
 fn record(e: &Event) -> Option<(Said, bool)> {
