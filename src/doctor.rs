@@ -372,9 +372,9 @@ const MOVE_STUCK: std::time::Duration = std::time::Duration::from_secs(45 * 60);
 /// A seated chat that the fleet does not list this long gets no tells and no cards.
 const CHAT_UNLISTED: std::time::Duration = std::time::Duration::from_secs(3 * 60);
 
-/// How long this machine's host took to start the last time (#3019).
+/// The last start of this machine's host took a minute or more (#3019).
 pub fn host_start_finding(host: &str, data_dir: &std::path::Path) -> Option<Finding> {
-    crate::host_start::line(data_dir).map(|said| finding("host-start", host, said))
+    crate::host_start::slow(data_dir).map(|said| finding("host-start", host, said))
 }
 
 /// #2227: the coordinator's seat file cannot be read, so the fleet starts and ends nothing for

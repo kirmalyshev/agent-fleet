@@ -3737,6 +3737,8 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         overloaded: std::cell::RefCell<Option<String>>,
         merging: std::cell::RefCell<Option<String>>,
         gate: std::cell::RefCell<Option<String>>,
+        /// A merge gate that starts while the new program reads the log.
+        gate_in_fold: std::cell::RefCell<Option<String>>,
         outside: std::cell::RefCell<Option<String>>,
         notes: std::cell::RefCell<Vec<String>>,
         results: std::cell::RefCell<Vec<UpdateResult>>,
@@ -3806,6 +3808,9 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         async fn fold_ahead(&self, _exe: &Path) {
             assert!(!self.log.borrow().iter().any(|l| l.contains("drain")));
             self.order.borrow_mut().push("fold");
+            if let Some(gate) = self.gate_in_fold.borrow_mut().take() {
+                *self.gate.borrow_mut() = Some(gate);
+            }
         }
         async fn installed(&self) {
             self.order.borrow_mut().push("installed");
@@ -5114,6 +5119,57 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         // #3019: merge gates may start while the new program reads the log, and none after it.
         let order = io.order.borrow();
         assert_eq!(order[order.len() - 3..], ["clear", "fold", "installed"]);
+    }
+
+    /// #3019: the hold over merges and tells (three hours, 15 min) ends when the host asks for the
+    /// update. A gate that starts while the log is read is waited for once, by the restart's own
+    /// bound, and starts no hold anew.
+    #[tokio::test]
+    async fn a_gate_begun_while_the_log_is_read_is_waited_for_once() {
+        for ends in [true, false] {
+            let (_t, origin, clone, exe) = fixture();
+            let first = sh(&clone, &["rev-parse", "HEAD"]);
+            newer(&origin);
+            let exe = Ok(exe);
+            let io = Fake::default();
+            io.passes(0);
+            // Held by a merge until its limit is over.
+            *io.any_merge.borrow_mut() = Some("a merge".into());
+            let long = Duration::from_secs(3600);
+            let c = Ctx {
+                gate_drain_max: if ends {
+                    long
+                } else {
+                    Duration::from_millis(300)
+                },
+                ..ctx(&clone, &exe, Some(&first))
+            };
+            let mut t = Timer::default();
+            timer(&io, &c, &mut t).await;
+            assert_eq!(io.asked.get(), 0);
+            io.passes(180);
+            t.last = None;
+            timer(&io, &c, &mut t).await;
+            assert_eq!(io.asked.get(), 1);
+
+            *io.gate_in_fold.borrow_mut() = Some("a merge gate is running".into());
+            let waits = |n: &String| n.contains("the restart waits because");
+            let mut seen = HostUpdates::default();
+            tokio::join!(tick(&io, &c, &mut seen), async {
+                while !io.notes.borrow().iter().any(waits) {
+                    tokio::time::sleep(POLL).await;
+                }
+                assert!(!io.log.borrow().iter().any(|l| l.starts_with("exit")));
+                if ends {
+                    *io.gate.borrow_mut() = None;
+                }
+            });
+            assert_eq!(io.log.borrow().last().unwrap(), "exit 75", "ends: {ends}");
+            assert_eq!(io.notes.borrow().iter().filter(|n| waits(n)).count(), 1);
+            let order = io.order.borrow();
+            assert_eq!(order[order.len() - 3..], ["clear", "fold", "installed"]);
+            assert_eq!(io.asked.get(), 1);
+        }
     }
 
     /// #3019: whatever the new program does with `--check`, there is a line and the update goes on.

@@ -1166,7 +1166,8 @@ machine's hub and host together.
 supervisor starts the new binary.
 Before it exits, the new program reads the host's log beside it (`agent-fleet host --check`, at most
 15 minutes) and saves what it read, so that the restart itself is short. The host works on
-meanwhile. `doctor` says how long the last start took, and why when it was over a minute.
+meanwhile. The host's log says how long each start took; `doctor` names a last one of a minute or
+more, and why.
 A macOS host takes only a commit that CI published a build of, so no Mac runs code that no Mac
 has tested: it follows a merge later than a Linux host (CI publishes about one build in five
 merges on a busy day, typically more than an hour after the merge, so wait for that too between the

@@ -78,6 +78,17 @@ impl Start {
         });
     }
 
+    /// The state at hand is dropped and the whole log folded, for `why`: the start's own reason
+    /// too while its first look is not done.
+    pub(crate) fn again(&self, why: &str) {
+        eprintln!("agent-fleet host: folds the whole log: {why}");
+        if let Some(t) = &mut *self.times.lock().unwrap()
+            && t.fold.is_none()
+        {
+            t.whole = Some(why.into());
+        }
+    }
+
     /// The first look is done and folded `events`.
     pub(crate) fn folded(&self, data_dir: &Path, events: u64) {
         self.write(data_dir, |t, now| {
@@ -105,6 +116,9 @@ impl Start {
         let mut times = self.times.lock().unwrap();
         let t = times.get_or_insert_default();
         set(t, self.begun.elapsed().as_secs_f64());
+        if let Some(said) = says(t) {
+            eprintln!("agent-fleet host: {said}");
+        }
         let wrote = serde_json::to_vec(t)
             .map_err(std::io::Error::from)
             .and_then(|json| crate::files::write_private(data_dir, FILE, &json));
@@ -114,10 +128,19 @@ impl Start {
     }
 }
 
-/// `doctor`'s line; `None` where no host wrote one, or its file cannot be read.
-pub(crate) fn line(data_dir: &Path) -> Option<String> {
+/// `doctor`'s line, of a slow start only: the host's log has the times of each. `None` also where
+/// no host wrote them, or the file cannot be read.
+pub(crate) fn slow(data_dir: &Path) -> Option<String> {
     let json = std::fs::read(data_dir.join(FILE)).ok()?;
-    says(&serde_json::from_slice(&json).ok()?)
+    let t: Times = serde_json::from_slice(&json).ok()?;
+    (t.took() >= SLOW.as_secs_f64()).then(|| says(&t)).flatten()
+}
+
+impl Times {
+    fn took(&self) -> f64 {
+        let ends = [self.fold, self.panes, self.trees];
+        ends.into_iter().flatten().fold(0.0, f64::max)
+    }
 }
 
 fn says(t: &Times) -> Option<String> {
@@ -136,8 +159,7 @@ fn says(t: &Times) -> Option<String> {
     parts.push(format!("{} reading the log", took(fold - open)));
     parts.extend(after(t.panes).map(|s| format!("{} to the first look at the panes", took(s))));
     parts.extend(after(t.trees).map(|s| format!("{} to the first look at the worktrees", took(s))));
-    let whole = [t.fold, t.panes, t.trees].into_iter().flatten();
-    let whole = whole.fold(0.0, f64::max);
+    let whole = t.took();
     let why = (whole >= SLOW.as_secs_f64())
         .then_some(t.whole.as_deref())
         .flatten()
@@ -192,7 +214,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let start = Start::default();
         start.first(dir.path(), First::Panes);
-        assert_eq!(line(dir.path()), None, "nothing before the log is read");
+        assert!(
+            !dir.path().join(FILE).exists(),
+            "nothing before the log is read"
+        );
         let asked = std::cell::Cell::new(0);
         for _ in 0..2 {
             start.begin(|| {
@@ -209,7 +234,15 @@ mod tests {
         assert_eq!(read(), once);
         let t: Times = serde_json::from_slice(&once).unwrap();
         assert!(t.events == 7 && t.whole.is_none() && t.panes.is_some() && t.trees.is_none());
+        start.again("late");
+        assert_eq!(slow(dir.path()), None, "a quick one is no finding");
+        let long = Times {
+            fold: Some(60.0),
+            ..t
+        };
+        std::fs::write(dir.path().join(FILE), serde_json::to_vec(&long).unwrap()).unwrap();
+        assert!(slow(dir.path()).unwrap().contains("took 60 s"));
         std::fs::write(dir.path().join(FILE), "{").unwrap();
-        assert_eq!(line(dir.path()), None);
+        assert_eq!(slow(dir.path()), None);
     }
 }

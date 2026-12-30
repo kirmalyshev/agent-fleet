@@ -1018,6 +1018,10 @@ impl Host {
                             ..(**cur).clone()
                         }
                     } else {
+                        // A view with nothing in it has nothing to fold again.
+                        if cur.state.last.is_some() {
+                            self.start.again("an event in the state was refused since");
+                        }
                         anew()
                     });
                 }

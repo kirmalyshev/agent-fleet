@@ -192,7 +192,11 @@ fn restore(
             eprintln!("agent-fleet {who}: {what}: starts from the saved one at {id}");
             f
         }
-        Some(Ok(_)) => empty,
+        Some(Ok(_)) => {
+            let why = "the saved state was folded with other refusals, or is of another kind";
+            eprintln!("agent-fleet {who}: {what}: folds the whole log: {why}");
+            empty
+        }
         Some(Err(e)) => {
             eprintln!("agent-fleet {who}: {what}: folds the whole log: {e:#}");
             empty
