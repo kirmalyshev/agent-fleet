@@ -64,12 +64,12 @@ export function lineOf(list: List, row: NameRow, today: string, marksFrom = ''):
   }
 }
 
-/** The tasks most tokens were written for, for the view of the tokens. */
-export function mostOf(names: Names | null, today: string): Kind | null {
+/** The tasks most tokens were written for, for the view of the tokens. `isAll`: of more days than the squares above it. */
+export function mostOf(names: Names | null, today: string, isAll = false): Kind | null {
   const of = names?.lists.tokens;
   if (!of) return null;
   return {
-    id: 'most', title: 'The tasks that wrote the most tokens', n: of.n, lines: of.rows.map(row => lineOf('tokens', row, today)),
+    id: 'most', title: `The tasks that wrote the most tokens${isAll ? ', of all days' : ''}`, n: of.n, lines: of.rows.map(row => lineOf('tokens', row, today)),
     all: `All ${n(of.n)} tasks`, ask: of.n > of.rows.length ? 'tokens' : undefined, first: 'largest',
   };
 }

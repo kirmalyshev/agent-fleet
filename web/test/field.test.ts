@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {colorsOf, groupsOf, itemsOf, marksOf, shapeOf, show, tilesOf, total} from '../src/field.ts';
+import {colorsOf, groupsOf, itemsOf, marksOf, shapeOf, show, partSaid, tilesOf, total} from '../src/field.ts';
 import {DAYS, diskOf, fieldOf} from './fieldFixture.ts';
 
 test('a change is named by its own title, else its task’s, else its number', () => {
@@ -73,4 +73,11 @@ test('a share of tokens never says all of them while the dearest model wrote som
     return `${tile.big} ${tile.said.split(' were ')[0]}`;
   };
   assert.deepEqual([400, 100, 30, 6, 5, 1].map(said), ['6 in 10 tokens', '9 in 10 tokens', '97% of the tokens', '99% of the tokens', 'over 99% of the tokens', 'over 99% of the tokens']);
+});
+
+test('the line on the days drawn names as many boxes as there are', () => {
+  assert.deepEqual([0, 1, 2, 3].map(tiles => partSaid(tiles, 30)), [
+    'The squares show the last 30 days.', 'The squares and the box under them show the last 30 days.',
+    'The squares and the two boxes under them show the last 30 days.', 'The squares and the three boxes under them show the last 30 days.',
+  ]);
 });

@@ -101,7 +101,7 @@ for (const [name, options] of [['390', phone], ['1440', wide], ['1280', {viewpor
       await tab.getByRole('radio', {name: 'All', exact: true}).click();
       await work.getByText('702').waitFor();
       await tab.getByText('Since 5 January').waitFor();
-      await tab.getByText('The squares and what stands under them show the last 30 days.').waitFor();
+      await tab.getByText('The squares and the three boxes under them show the last 30 days.').waitFor();
       assert.deepEqual(await overflow(tab), []);
       await tab.getByRole('link', {name: 'All 84 tasks finished'}).click();
       await tab.getByRole('list', {name: 'Tasks finished'}).getByRole('listitem').nth(83).waitFor();
@@ -119,6 +119,15 @@ for (const [name, options] of [['390', phone], ['1440', wide]] as const) {
       await tab.getByRole('link', {name: /^All \d+ tasks$/}).click();
       await list.getByRole('listitem').nth(23).waitFor();
       assert.deepEqual(await overflow(tab), []);
+      assert.equal(await tab.getByText(/of all days|show the last/).count(), 0);
+      // The list counts the days of the switch, the squares above it 30 at most: both say so.
+      await tab.getByRole('radio', {name: 'All', exact: true}).click();
+      await tab.getByRole('list', {name: 'The tasks that wrote the most tokens, of all days'}).waitFor();
+      await tab.getByText('The squares and the three boxes under them show the last 30 days.').waitFor();
+      assert.deepEqual(await overflow(tab), []);
+      await tab.getByRole('radio', {name: '30 days'}).click();
+      await list.waitFor();
+      assert.equal(await tab.getByText(/of all days|show the last/).count(), 0);
       await tab.getByRole('radio', {name: /^Work/}).click();
       assert.equal(await list.count(), 0);
     }));

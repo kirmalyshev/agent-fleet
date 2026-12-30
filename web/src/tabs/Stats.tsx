@@ -35,7 +35,7 @@ export function StatsTab({title, board, token}: TabProps) {
   const overview = did && field && overviewOf(did, field, disk, span);
   // A hub from before the lists has no card of them, and its boxes lead nowhere.
   const kinds = field && names ? kindsOf(names, field.to, periodOf(did, span), did ? cardsFrom(did, field, span) : undefined) : [];
-  const most = field && mostOf(names, field.to);
+  const most = field && mostOf(names, field.to, span === 'all');
   const narrow = useMediaQuery('(max-width: 640px)');
   // On the first day the boxes say it all. A hub with no boxes always has its squares.
   const isDrawn = !!field && (!overview || hasDays(field));
@@ -57,7 +57,7 @@ export function StatsTab({title, board, token}: TabProps) {
   return (
     <Page title={title} summary={field ? said(field) : undefined} aside={hasSpans && <Spans span={span} setSpan={setSpan} />}>
       <VStack gap={4}>
-        {isReady ? <>{overview && <OverviewBoxes overview={overview} since={did.kinds?.since?.log} findings={board.findings} places={places} go={go} />}{failed && <Text color="secondary">{`What use the fleet was cannot be said now. The hub says: ${askError('/did', token) ?? 'no answer'}. Asking again.`}</Text>}{isDrawn && <FieldCard field={field} disk={disk} most={most && <KindRows key={`most ${days}`} kind={most} today={field.to} days={days} token={token} narrow={narrow} />} note={span === 'all' ? `The squares and what stands under them show the last ${SQUARES} days.` : undefined} view={view} setView={setView} />}<NamesCard kinds={kinds} today={field.to} days={days} token={token} />{noNames && <Text color="secondary">{`What was done by name cannot be shown now. The hub says: ${askError(NAMES, token) ?? 'no answer'}. Asking again.`}</Text>}</>
+        {isReady ? <>{overview && <OverviewBoxes overview={overview} since={did.kinds?.since?.log} findings={board.findings} places={places} go={go} />}{failed && <Text color="secondary">{`What use the fleet was cannot be said now. The hub says: ${askError('/did', token) ?? 'no answer'}. Asking again.`}</Text>}{isDrawn && <FieldCard field={field} disk={disk} most={most && <KindRows key={`most ${days}`} kind={most} today={field.to} days={days} token={token} narrow={narrow} />} isPart={span === 'all'} view={view} setView={setView} />}<NamesCard kinds={kinds} today={field.to} days={days} token={token} />{noNames && <Text color="secondary">{`What was done by name cannot be shown now. The hub says: ${askError(NAMES, token) ?? 'no answer'}. Asking again.`}</Text>}</>
           : !field && isSettled(FIELD, token) ? <Text color="secondary">{refused}</Text>
             : <Skeleton height={600} width="100%" />}
       </VStack>

@@ -1013,8 +1013,8 @@ space cleared (a square is 1 GB, by project only). The first three split by team
 team is named after the agent that leads it, and what the log does not say is "not recorded". A
 change is named by its title, else by the task its author held, else by its number. A question's
 text is there only while the Inbox lists it. The squares and tiles show 30 days at most, and a line
-says so under "All". The view of the tokens also names the tasks that wrote the most, with a list
-price where every token of a task has one. Under the squares, three tiles open their examples: the
+says so under "All". The view of the tokens also names the tasks that wrote the most in the days
+chosen, under "All" of all days, with a list price where every token of a task has one. Under the squares, three tiles open their examples: the
 changes sent back before the merge, each task's time to its first change, and the share of tokens
 from a cheaper model.
 

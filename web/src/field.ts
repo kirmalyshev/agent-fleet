@@ -115,6 +115,12 @@ export function groupsOf(items: Item[], by: By, colors: Map<string, string>): Gr
   ].filter(g => g.total > 0);
 }
 
+/** What of the page shows only the last `days`: the squares and as many tiles as are drawn. */
+export const partSaid = (tiles: number, days: number): string => {
+  const boxes = tiles === 0 ? '' : tiles === 1 ? ' and the box under them' : ` and the ${tiles === 3 ? 'three' : 'two'} boxes under them`;
+  return `The squares${boxes} show the last ${days} days.`;
+};
+
 /** The days of the period a kind is held for: one before its first day is not a day with nothing. */
 export const heldDays = (field: Field, since?: string | null): string[] => daysOf(field.from, field.to).filter(day => !since || day >= since);
 

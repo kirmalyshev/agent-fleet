@@ -10,7 +10,7 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
-import {colorsOf, heldDays, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
+import {colorsOf, daysOf, heldDays, partSaid, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
 import {dayName, type Told} from '../freed.ts';
 import {count} from '../tokens.ts';
 import {idOf} from './NamesCard.tsx';
@@ -187,7 +187,7 @@ function TileCard({tile, isOpen, toggle}: {tile: Tile; isOpen: boolean; toggle: 
 }
 
 /** `view` is the page's, so that a number above can open its own. */
-export function FieldCard({field, disk, note, most, view, setView}: {field: Field; /** Under the view of the tokens. */ most?: ReactNode; disk: Told | null; /** Said when the page is about more days. */ note?: string; view: View; setView: (view: View) => void}) {
+export function FieldCard({field, disk, isPart, most, view, setView}: {field: Field; /** Under the view of the tokens. */ most?: ReactNode; disk: Told | null; /** The page is about more days than are drawn here. */ isPart?: boolean; view: View; setView: (view: View) => void}) {
   const [last, setLast] = useState(view);
   const [split, setSplit] = useState<By>('team');
   const [only, setOnly] = useState<number | null>(null);
@@ -227,7 +227,7 @@ export function FieldCard({field, disk, note, most, view, setView}: {field: Fiel
         <VStack gap={4}>
           <HStack gap={3} vAlign="end" wrap="wrap">
             <Heading level={3} accessibilityLevel={2}>Day by day</Heading>
-            {note && <Text color="secondary">{note}</Text>}
+            {isPart && <Text color="secondary">{partSaid(tiles.length, daysOf(field.from, field.to).length)}</Text>}
           </HStack>
           <HStack gap={2} wrap="wrap">
             <SegmentedControl label="What is counted" layout={narrow ? 'fill' : 'hug'} size={narrow ? 'sm' : 'md'} value={view} onChange={value => { setView(value as View); }}>
