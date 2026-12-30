@@ -4172,9 +4172,9 @@ card and for the cleanup by itself, in two cases (`src/work_ended.rs`):
   the agent, and the refusal says so. Not for a reviewer, a borrowed or in-place tree, an adopted
   agent or one that leads.
 - *A task it gave back.* Every task it held in this life and does not any more is held or was
-  finished by another agent. While one is nobody's it stays, whoever released it, with one
-  exception: a lead above it, or the coordinator, took the task (`task.unassigned` by that agent);
-  then a lead's `retire` goes through, and the cleanup by itself waits. This is judged again right
+  finished by another agent. While one is nobody's the cleanup by itself waits,
+  whoever released it: it cannot know whether that part is done. A lead's `retire` goes through
+  (#3010), and names each such task that is still open. This is judged again right
   before the close, while the agent is up: for one whose pane a restarted host closed already, the
   proofs of the tree decide.
 
