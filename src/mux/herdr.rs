@@ -295,9 +295,15 @@ mod tests {
             Broke::of(&asked.await.err().unwrap())
         };
         assert_eq!(kind("a").await, Broke::NothingSent(ErrorKind::NotFound));
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        assert_eq!(kind("a").await, Broke::NoAnswer);
-        drop(listener);
+        // It never listens. A listener that was closed may take one more: a child that another
+        // test just started holds it until its exec.
+        let (family, stream) = (
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+        );
+        let silent = rustix::net::socket(family, stream, None).unwrap();
+        let at = rustix::net::SocketAddrUnix::new(&sock).unwrap();
+        rustix::net::bind(&silent, &at).unwrap();
         assert_eq!(
             kind("a").await,
             Broke::NothingSent(ErrorKind::ConnectionRefused)
@@ -305,6 +311,9 @@ mod tests {
 
         std::fs::remove_file(&sock).unwrap();
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        assert_eq!(kind("a").await, Broke::NoAnswer);
+        // The one that nobody answered.
+        drop(listener.accept().await.unwrap());
         let answer = async |reads: bool, reply: &str| {
             let (stream, _) = listener.accept().await.unwrap();
             let (rd, mut wr) = stream.into_split();
