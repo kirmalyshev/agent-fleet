@@ -22,7 +22,7 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::agent_id::short;
-use crate::doctor::{Finding, findings};
+use crate::doctor::{Finding, Kill, findings};
 use crate::event::{AgentState, Known, TaskState, TaskStateChanged, TaskUnassigned};
 use crate::flow::ProjectFlow;
 use crate::retire::NotRemoved;
@@ -31,6 +31,8 @@ use crate::sweep::Keep;
 use crate::ui::ago;
 
 mod command;
+mod goals;
+mod going;
 mod help;
 mod inbox;
 mod question;
@@ -39,6 +41,8 @@ mod text;
 mod top;
 
 use command::*;
+use goals::*;
+use going::*;
 use help::*;
 use inbox::*;
 use rows::*;
@@ -59,10 +63,16 @@ pub trait Fleet {
     async fn tell(&self, agent: &str, text: &str) -> Result<String>;
     /// Answers an Inbox ask, as the board does.
     async fn answer(&self, ask: &str, text: &str, approve: bool) -> Result<String>;
+    /// Hands the page to a browser of the person's; what comes back says whether one took it.
+    /// `None`: none can be opened from here, as over ssh.
+    fn open_page(&self, _address: &str) -> Option<mpsc::Receiver<bool>> {
+        None
+    }
     /// The CLI as a command line: this binary and the flags the screen runs under.
     fn cli(&self) -> Vec<String>;
     fn instance(&self) -> &str;
-    fn hub(&self) -> String;
+    /// The one address the hub is asked at now, of those it has.
+    async fn hub(&self) -> String;
     fn host(&self) -> String;
     /// The state of each other instance on this machine that has a fleet, by name.
     async fn other_states(&self) -> Result<Vec<(String, Result<State>)>> {
@@ -90,27 +100,94 @@ const FLOW_REFRESH: Duration = Duration::from_secs(300);
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Inbox,
+    Goals,
     Agents,
-    Worktrees,
     Tasks,
-    Findings,
+    Worktrees,
     Resources,
-    Hosts,
     Flow,
+    Findings,
+    Machines,
     Usage,
 }
 
-const TABS: [(Tab, &str); 9] = [
+/// Every list, in the order of `Tab`.
+const TABS: [(Tab, &str); 10] = [
     (Tab::Inbox, "Inbox"),
+    (Tab::Goals, "Goals"),
     (Tab::Agents, "Agents"),
-    (Tab::Worktrees, "Worktrees"),
     (Tab::Tasks, "Tasks"),
-    (Tab::Findings, "Findings"),
+    (Tab::Worktrees, "Worktrees"),
     (Tab::Resources, "Resources"),
-    (Tab::Hosts, "Hosts"),
     (Tab::Flow, "Flow"),
+    (Tab::Findings, "Findings"),
+    (Tab::Machines, "Machines"),
     (Tab::Usage, "Usage"),
 ];
+
+/// One tab of the line at the top: its number, its name and the lists it holds, one shown at a
+/// time.
+struct Page {
+    number: char,
+    name: &'static str,
+    lists: &'static [Tab],
+}
+
+const PAGES: [Page; 6] = [
+    Page {
+        number: '1',
+        name: "Inbox",
+        lists: &[Tab::Inbox],
+    },
+    Page {
+        number: '2',
+        name: "Goals",
+        lists: &[Tab::Goals],
+    },
+    Page {
+        number: '3',
+        name: "Agents",
+        lists: &[Tab::Agents],
+    },
+    Page {
+        number: '4',
+        name: "Tasks",
+        lists: &[Tab::Tasks],
+    },
+    Page {
+        number: '6',
+        name: "Work",
+        lists: &[Tab::Worktrees, Tab::Resources, Tab::Flow],
+    },
+    Page {
+        number: '7',
+        name: "Health",
+        lists: &[Tab::Findings, Tab::Machines, Tab::Usage],
+    },
+];
+
+impl Tab {
+    fn name(self) -> &'static str {
+        TABS[self as usize].1
+    }
+
+    /// The tab of the top line that holds this list: its place in `PAGES`.
+    fn page(self) -> usize {
+        (PAGES.iter().position(|p| p.lists.contains(&self))).expect("every list is in a tab")
+    }
+
+    /// `by` tabs further, on the first list there.
+    fn further(self, by: usize) -> Tab {
+        PAGES[(self.page() + by) % PAGES.len()].lists[0]
+    }
+
+    /// `by` lists further in the same tab.
+    fn beside(self, by: usize) -> Tab {
+        let lists = PAGES[self.page()].lists;
+        let at = lists.iter().position(|t| *t == self).unwrap_or(0);
+        lists[(at + by) % lists.len()]
+    }
+}
 
 /// An action waiting for `y`.
 enum Pending {
@@ -307,10 +384,19 @@ struct App {
     drafts: BTreeMap<String, question::Words>,
     /// The screen as last drawn, once it was: columns and rows.
     screen: std::cell::Cell<Option<(u16, u16)>>,
-    tables: [TableState; 9],
+    tables: [TableState; 10],
     state: State,
+    /// Read off `state` at each refresh.
+    goals: Goals,
+    /// The goal whose questions or tasks alone are listed.
+    of: Option<String>,
+    /// Where `Esc` leads, the last step last.
+    back: Vec<Place>,
+    /// The page a browser was asked to open.
+    opening: Option<(String, mpsc::Receiver<bool>)>,
     found: Vec<Finding>,
     warn: Option<String>,
+    /// What is said, and until when.
     note: Option<(String, Instant)>,
     mode: Mode,
     loaded: Option<Instant>,
@@ -392,6 +478,10 @@ impl App {
             screen: Default::default(),
             tables: Default::default(),
             state: State::default(),
+            goals: Goals::default(),
+            of: None,
+            back: Vec::new(),
+            opening: None,
             found: Vec::new(),
             warn: None,
             note: None,
@@ -438,6 +528,9 @@ impl App {
         }
         self.on = (self.on + if forward { 1 } else { n - 1 }) % n;
         self.state = State::default();
+        self.goals = Goals::default();
+        self.of = None;
+        self.back.clear();
         self.known = false;
         self.found.clear();
         self.flow.clear();
@@ -461,12 +554,13 @@ impl App {
     fn ids(&self, tab: Tab) -> Vec<String> {
         let s = &self.state;
         match tab {
-            Tab::Inbox => s.inbox_ordered().into_iter().map(|i| i.id).collect(),
+            Tab::Inbox => entries(self).iter().map(|e| e.id().to_string()).collect(),
+            Tab::Goals => self.goals.rows.iter().map(|g| g.id.clone()).collect(),
             Tab::Agents => (agents_in_order(s).into_iter())
                 .map(|(id, _)| id.clone())
                 .collect(),
             Tab::Worktrees => self.worktree_keys(),
-            Tab::Tasks => (tasks_in_order(s).into_iter())
+            Tab::Tasks => (tasks_shown(self).into_iter())
                 .map(|(id, _)| id.clone())
                 .collect(),
             Tab::Findings => (self.found.iter())
@@ -477,9 +571,9 @@ impl App {
                 .chain(s.quotas.keys())
                 .cloned()
                 .collect(),
-            Tab::Hosts => s.hosts.keys().cloned().collect(),
-            Tab::Flow => (self.flow.iter())
-                .flat_map(|(p, f)| f.waiting.iter().map(move |w| format!("{p}#{}", w.pr)))
+            Tab::Machines => s.hosts.keys().cloned().collect(),
+            Tab::Flow => (flow_rows(self).into_iter())
+                .map(|(p, w)| flow_id(p, w))
                 .collect(),
             Tab::Usage => (usage_agents(s).into_iter())
                 .map(|(id, _)| id.clone())
@@ -528,8 +622,8 @@ impl App {
     }
 
     fn fresh_note(&self) -> Option<&str> {
-        let (note, at) = self.note.as_ref()?;
-        (at.elapsed() < Duration::from_secs(6)).then_some(note)
+        let (note, until) = self.note.as_ref()?;
+        (Instant::now() < *until).then_some(note)
     }
 
     /// Worktrees, then orphaned directories (gone, but processes still run there).
@@ -553,7 +647,11 @@ impl App {
     }
 
     fn say(&mut self, s: impl Into<String>) {
-        self.note = Some((s.into(), Instant::now()));
+        self.say_for(s, Duration::from_secs(6));
+    }
+
+    fn say_for(&mut self, s: impl Into<String>, time: Duration) {
+        self.note = Some((s.into(), Instant::now() + time));
     }
 
     fn select(&mut self, delta: isize) {
@@ -622,6 +720,7 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
         while let Ok(done) = app.rx.try_recv() {
             finished(&mut app, done);
         }
+        opened(&mut app);
         if removing.is_none()
             && let Some(r) = app.removal.clone()
         {
@@ -722,6 +821,7 @@ fn loaded(app: &mut App, i: usize, got: Result<(State, Option<String>)>, now: Da
             app.found = findings(&s, now);
             // What only the person can fix comes first.
             app.found.sort_by_key(|f| !f.only_you());
+            app.goals = goals_of(&s, now);
             app.state = s;
             app.warn = warn;
             app.known = true;
@@ -786,6 +886,11 @@ async fn press<F: Fleet>(app: &mut App, fleets: &[F], code: KeyCode) -> bool {
             }
             _ => app.mode = Mode::Input(what, buf),
         },
+        Mode::Normal if is_going(app, code) => {
+            if let KeyCode::Char(c) = code {
+                going(app, c, fleet).await;
+            }
+        }
         Mode::Normal if app.open.is_some() => question::key(app, code),
         Mode::Normal if app.multi() && matches!(code, KeyCode::Char('[' | ']')) => {
             app.switch(code == KeyCode::Char(']'))
@@ -840,18 +945,34 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
         KeyCode::PageDown => app.select(10),
         KeyCode::PageUp => app.select(-10),
         KeyCode::Char('r') => app.loaded = None,
-        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
-            app.tab = TABS[(app.tab as usize + 1) % TABS.len()].0
+        KeyCode::Right | KeyCode::Char('l') => app.turn(app.tab.further(1)),
+        KeyCode::Left | KeyCode::Char('h') => app.turn(app.tab.further(PAGES.len() - 1)),
+        KeyCode::Tab => app.turn(app.tab.beside(1)),
+        KeyCode::BackTab => {
+            let lists = PAGES[app.tab.page()].lists.len();
+            app.turn(app.tab.beside(lists - 1));
         }
-        KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
-            app.tab = TABS[(app.tab as usize + TABS.len() - 1) % TABS.len()].0
-        }
-        KeyCode::Char(c @ '1'..='9') => app.tab = TABS[(c as u8 - b'1') as usize].0,
-        KeyCode::Enter if app.tab == Tab::Findings => jump(app),
-        KeyCode::Enter if app.tab == Tab::Inbox => {
-            if let Some(item) = app.state.inbox_ordered().into_iter().nth(app.at()) {
-                question::open(app, item);
+        KeyCode::Char(c @ '1'..='9') => {
+            if let Some(p) = PAGES.iter().find(|p| p.number == c) {
+                app.turn(p.lists[0]);
             }
+        }
+        KeyCode::Enter if app.tab == Tab::Findings => jump(app),
+        KeyCode::Enter if app.tab == Tab::Inbox => match entries(app).into_iter().nth(app.at()) {
+            Some(Entry::Question(item)) => question::open(app, *item),
+            Some(Entry::Goal(_)) => app.say(ANSWER_THERE),
+            None => {}
+        },
+        KeyCode::Enter if matches!(app.tab, Tab::Agents | Tab::Tasks) => {
+            going(app, 'p', fleet).await
+        }
+        KeyCode::Enter if app.tab == Tab::Goals => {
+            if let Some(goal) = app.chosen() {
+                app.go(Tab::Inbox, None, Some(goal));
+            }
+        }
+        KeyCode::Esc => {
+            app.back();
         }
         KeyCode::Char(c) => action(app, c, fleet).await,
         _ => {}
@@ -870,11 +991,18 @@ fn about(app: &App, f: &Finding) -> Option<(Tab, String)> {
 
 /// The processes `K` ends for a finding, on `host`; else why it ends none.
 fn to_kill(f: &Finding, host: &str) -> Result<Vec<u32>, String> {
-    let pids = pids_of(f);
-    if pids.is_empty() || !matches!(f.kind, "hung" | "orphan") {
+    let Some((_, by, pids)) = f.kill().filter(|_| matches!(f.kind, "hung" | "orphan")) else {
         return Err("only a hung or orphaned process finding may be killed here".into());
+    };
+    let on = f.subject.split_once(':').map_or("", |(h, _)| h);
+    if by == Kill::Person {
+        let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+        return Err(format!(
+            "The fleet may not stop it. A person can, on {on}: kill {}",
+            pids.join(" ")
+        ));
     }
-    match f.subject.split_once(':').map_or("", |(h, _)| h) {
+    match on {
         on if on != host => Err(format!("those run on {on}; kill them there")),
         _ => Ok(pids),
     }
@@ -887,24 +1015,60 @@ fn jump(app: &mut App) {
     };
     match about(app, f) {
         Some((tab, id)) => {
-            app.choose(tab, &id);
-            app.tab = tab;
+            app.go(tab, Some(&id), None);
         }
         None => app.say("It is about nothing in these tabs."),
     }
+}
+
+/// The limit the chosen row of Resources is about.
+fn limit_at(app: &App) -> Option<&crate::event::ResourceLimit> {
+    let at = app.at().checked_sub(app.state.resources.len())?;
+    app.state.limits.values().nth(at)
+}
+
+/// What a blocked task waits on, first of all.
+fn blocker_of<'a>(app: &'a App, task: &str) -> Option<&'a str> {
+    let mut all = app.state.blockers.iter();
+    let found = all.find(|(_, b)| b.task.as_deref() == Some(task));
+    found.map(|(id, _)| id.as_str())
+}
+
+/// What a removed folder left running on `host`, for the chosen worktree; else why `K` ends
+/// nothing there. `agent-fleet kill` judges each pid itself (#2714).
+fn left_running<'a>(app: &'a App, host: &str) -> Result<&'a crate::event::WorktreeProcs, String> {
+    let key = app.chosen().unwrap_or_default();
+    let Some(p) = app.state.worktree_procs.get(&key).map(|p| &p.procs) else {
+        return Err("nothing runs there".into());
+    };
+    if p.host != host {
+        return Err(format!("those run on {}; kill them there", p.host));
+    }
+    if !matches!(Path::new(&p.path).try_exists(), Ok(false)) {
+        return Err("its folder is still there: K kills only what a removed folder left".into());
+    }
+    Ok(p)
+}
+
+/// The chosen task failed: it stands on the list of its goal, and nothing more is done to it.
+fn has_failed(app: &App) -> bool {
+    let task = app.chosen().and_then(|id| app.state.tasks.get(&id));
+    app.tab == Tab::Tasks && task.is_some_and(|t| t.state() == TaskState::Failed)
 }
 
 async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     let at = app.at();
     match (app.tab, c) {
         // Opens the question with the field of its approval.
-        (Tab::Inbox, 'A') => {
-            if let Some(item) = app.state.inbox_ordered().into_iter().nth(at) {
-                question::open(app, item);
+        (Tab::Inbox, 'A') => match entries(app).into_iter().nth(at) {
+            Some(Entry::Question(item)) => {
+                question::open(app, *item);
                 question::key(app, KeyCode::Char('A'));
             }
-        }
-        (Tab::Agents, 't') => {
+            Some(Entry::Goal(_)) => app.say(ANSWER_THERE),
+            None => {}
+        },
+        (Tab::Agents, 'm') => {
             if let Some(agent) = app.chosen() {
                 app.mode = Mode::Input(Input::Tell(agent.clone()), String::new());
             }
@@ -922,23 +1086,26 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                 );
             }
         }
+        (Tab::Goals, 'L') => {
+            if let Some(goal) = app.chosen() {
+                command(app, &format!("goal give {goal} "));
+            }
+        }
         (Tab::Tasks, 'n') => command(app, "task add "),
-        (Tab::Tasks, 'a' | 'b' | 'B' | 'p' | 'P') => {
+        (Tab::Tasks, 'a' | 'b' | 'B' | 'w' | 'W' | 'd' | 'x' | 'u') if has_failed(app) => {
+            app.say("This task has failed: n adds a new one.");
+        }
+        (Tab::Tasks, 'a' | 'b' | 'B' | 'w' | 'W') => {
             let chosen = app.chosen();
             let Some((task, t)) = chosen.and_then(|id| app.state.tasks.get_key_value(&id)) else {
                 return;
             };
-            let blocker = app
-                .state
-                .blockers
-                .iter()
-                .find(|(_, b)| b.task.as_deref() == Some(task))
-                .map(|(id, _)| id.as_str());
+            let blocker = blocker_of(app, task);
             let line = match c {
                 'a' => format!("task add {task} --to "),
                 'b' => format!("block {task} "),
-                'p' => format!("dep add {task} "),
-                'P' => match t.blocked_by.iter().next() {
+                'w' => format!("dep add {task} "),
+                'W' => match t.blocked_by.iter().next() {
                     Some(on) => format!("dep rm {task} {on}"),
                     None => return app.say("it waits for no task"),
                 },
@@ -960,11 +1127,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
         }
         (Tab::Resources, 'L') => command(app, "resource limit "),
         (Tab::Resources, 'U') => {
-            let rule = app
-                .at()
-                .checked_sub(app.state.resources.len())
-                .and_then(|i| app.state.limits.values().nth(i));
-            let Some(l) = rule else {
+            let Some(l) = limit_at(app) else {
                 return app.say("Choose a limit first.");
             };
             let args = ["resource", "unlimit", &l.name, "--host", &l.host].map(str::to_string);
@@ -972,17 +1135,6 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                 format!("remove the limit {} on {}?", l.name, l.host),
                 Pending::Run(args.to_vec()),
             );
-        }
-        (Tab::Agents, 'f') => {
-            let chosen = app.chosen();
-            let Some((id, a)) = chosen
-                .and_then(|id| Some((app.state.agents.get(&id)?, id)))
-                .map(|(a, id)| (id, a))
-            else {
-                return;
-            };
-            let msg = focus(fleet, &id, &a.host, a.pane.as_deref()).await;
-            app.say(msg);
         }
         (Tab::Tasks, 'd' | 'x' | 'u') => {
             let chosen = app.chosen();
@@ -1015,28 +1167,13 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                 Pending::Task(task, Box::new(body), verb, attempt),
             );
         }
-        (Tab::Worktrees, 'K') => {
-            let Some(key) = app.worktree_keys().get(at).cloned() else {
-                return;
-            };
-            let Some(p) = app.state.worktree_procs.get(&key) else {
-                return app.say("nothing runs there");
-            };
-            if p.procs.host != fleet.host() {
-                return app.say(format!("those run on {}; kill them there", p.procs.host));
+        (Tab::Worktrees, 'K') => match left_running(app, &fleet.host()) {
+            Ok(p) => {
+                let what = format!(" ({}, in {})", p.names.join(", "), home(&p.path));
+                app.mode = ask_kill(&p.pids, &what);
             }
-            // Only what a removed folder left; `agent-fleet kill` judges each pid itself (#2714).
-            if !matches!(Path::new(&p.procs.path).try_exists(), Ok(false)) {
-                return app
-                    .say("its folder is still there: K kills only what a removed folder left");
-            }
-            let what = format!(
-                " ({}, in {})",
-                p.procs.names.join(", "),
-                home(&p.procs.path)
-            );
-            app.mode = ask_kill(&p.procs.pids, &what);
-        }
+            Err(why) => app.say(why),
+        },
         (Tab::Worktrees, 'x') => {
             let Some(key) = app.worktree_keys().get(at).cloned() else {
                 return;
@@ -1069,7 +1206,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
         (_, ':') => command(app, ""),
         (_, 'S') => command(app, "spawn "),
         (_, 'c') => command(app, "tell coordinator NOTE tui "),
-        (_, 'o') => match app.last.clone() {
+        (_, 'O') => match app.last.clone() {
             Some(out) => app.mode = Mode::Output(out, 0),
             None => app.say("no command has run yet"),
         },
@@ -1089,13 +1226,6 @@ fn ask_kill(pids: &[u32], what: &str) -> Mode {
         ),
         Pending::Run(args),
     )
-}
-
-/// The pids a hung or orphan finding says to kill (`… kill 12 34`).
-fn pids_of(f: &Finding) -> Vec<u32> {
-    f.detail.rsplit_once("kill ").map_or(vec![], |(_, t)| {
-        t.split_whitespace().map_while(|w| w.parse().ok()).collect()
-    })
 }
 
 async fn act(fleet: &impl Fleet, pending: Pending) -> String {
@@ -1229,7 +1359,7 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
 }
 
 /// The lines under the tabs: what is asked or typed, else what just happened, and the keys.
-fn foot(app: &App, on: &str, host: &str) -> Vec<Line<'static>> {
+fn foot(app: &App, on: &str, host: &str, width: usize) -> Vec<Line<'static>> {
     match &app.mode {
         Mode::Confirm(q, _) => {
             let mut line = vec![Span::styled(format!("{on}{q}   "), waits())];
@@ -1254,6 +1384,9 @@ fn foot(app: &App, on: &str, host: &str) -> Vec<Line<'static>> {
                 Span::styled("█", dim()),
             ])];
             lines.extend(note.map(|(n, _)| Line::raw(n.clone())));
+            if let (Input::Command, Some(g)) = (what, to_lead(app, buf)) {
+                lines.extend(leads_line(app, g, width));
+            }
             lines.push(keys_line(&keys));
             lines
         }
@@ -1263,7 +1396,7 @@ fn foot(app: &App, on: &str, host: &str) -> Vec<Line<'static>> {
                 lines.push(Line::raw(format!("running: {}", app.jobs.join(" · "))));
             }
             lines.extend(app.fresh_note().map(|n| Line::raw(n.to_string())));
-            lines.push(footer(app, host));
+            lines.push(footer(app, host, width));
             lines
         }
     }
@@ -1285,28 +1418,37 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
     }
     top.extend(tab_lines(app, width));
     top.push(Line::raw(""));
-    let rule = || Line::styled("─".repeat(width), dim());
-    let mut low = vec![rule()];
-    let under = foot(app, on, &fleet.host());
+    let mut low = vec![rule(width, "")];
+    let under = foot(app, on, &fleet.host(), width);
     low.extend(under.iter().flat_map(|l| wrap(l, width, 0)));
     let most = (area.height as usize / 3).max(3);
     low.truncate(most);
 
     let (header, widths, rows, about) = match app.tab {
         Tab::Inbox => inbox(app, now, area.width),
+        Tab::Goals => goals(app, now, area.width),
         Tab::Agents => agents(app, now, area.width),
         Tab::Worktrees => worktrees(app, now),
         Tab::Tasks => tasks(app, now, area.width),
-        Tab::Findings => found(app, area.width),
+        Tab::Findings => found(app, &fleet.host(), fleet.instance(), area.width),
         Tab::Resources => resources(app, now, area.width),
-        Tab::Hosts => hosts(app, now),
+        Tab::Machines => machines(app, now, area.width),
         Tab::Flow => flow(app),
         Tab::Usage => usage(app, now),
     };
+    // Names between the rows: none is a row of `ids`, so none can be chosen and no key reaches one.
+    let mut rows = rows;
+    let names = groups(app);
+    let shown_at = |at: usize| at + names.iter().filter(|(before, _)| *before <= at).count();
+    for (at, name) in names.iter().rev() {
+        let name = Cell::from(name.clone()).style(Style::new().bold());
+        rows.insert(*at, Row::new(vec![name]));
+    }
+    let titled = usize::from(header.iter().any(|h| !h.is_empty()));
     let left = (area.height).saturating_sub((top.len() + low.len()) as u16);
     // The Inbox gives the question all that its list does not need, and half at the least.
     let list = match app.tab {
-        Tab::Inbox => (rows.len().max(1) as u16 + 2).min(left / 2),
+        Tab::Inbox => ((rows.len().max(1) + titled + 1) as u16).min(left / 2),
         _ => left - (left / 3).max(7).min(left / 2),
     };
     let [head, table, detail, bottom] = Layout::vertical([
@@ -1317,9 +1459,8 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
     ])
     .areas(area);
     f.render_widget(Paragraph::new(top), head);
-    f.render_widget(Paragraph::new(low), bottom);
-
     let empty = rows.is_empty();
+    let (mut above, mut below) = (0, 0);
     // The sessions outside the fleet go right under the agents, apart from the table: no
     // row of theirs can be selected, so no key reaches one.
     let group = match app.tab {
@@ -1339,10 +1480,6 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
         f.render_widget(Paragraph::new(group), under.intersection(table));
         table.height = own;
     }
-    let title = match app.tab {
-        Tab::Inbox => Style::new().bold(),
-        _ => dim(),
-    };
     // The chosen row is the terminal's own two colours, swapped, whatever its cells have.
     let chosen = Style::new()
         .fg(Color::Reset)
@@ -1353,16 +1490,44 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
     if empty {
         f.render_widget(Paragraph::new(nothing(app)), table);
     } else {
-        let t = Table::new(rows, widths)
-            .header(Row::new(header).style(title))
-            .row_highlight_style(chosen)
-            .highlight_symbol("› ");
+        let mut t = Table::new(rows, widths);
+        if titled > 0 {
+            t = t.header(Row::new(header).style(dim()));
+        }
+        let t = t.row_highlight_style(chosen).highlight_symbol("› ");
         let mut ts = app.tables[app.tab as usize].clone();
+        ts.select(ts.selected().map(shown_at));
         f.render_stateful_widget(t, table, &mut ts);
+        let end = ts.offset() + (table.height as usize).saturating_sub(titled);
+        let places = (0..app.rows()).map(shown_at);
+        above = places.clone().filter(|at| *at < ts.offset()).count();
+        below = places.filter(|at| *at >= end).count();
     }
-    let mut text = vec![rule()];
-    text.extend(about);
-    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), detail);
+    let mut more = Vec::new();
+    if above > 0 {
+        more.push(format!("{above} more above ↑"));
+    }
+    if below > 0 {
+        more.push(format!("{below} more below ↓"));
+    }
+    let mut text: Vec<Line> = (about.iter()).flat_map(|l| wrap(l, width, 0)).collect();
+    let room = (detail.height as usize).saturating_sub(1);
+    if text.len() > room {
+        low[0] = rule(width, "more below ↓");
+    }
+    text.insert(0, rule(width, &more.join("   ")));
+    f.render_widget(Paragraph::new(text), detail);
+    f.render_widget(Paragraph::new(low), bottom);
+}
+
+/// A line across the screen; at its right end, what of the part over it does not fit.
+fn rule(width: usize, more: &str) -> Line<'static> {
+    let more = match cells_of(more) + 2 {
+        n if n > 2 && n < width => format!(" {more} "),
+        _ => String::new(),
+    };
+    let line = "─".repeat(width.saturating_sub(cells_of(&more)));
+    Line::from(vec![Span::styled(line, dim()), Span::raw(more)])
 }
 
 type View<'a> = (
@@ -1479,15 +1644,12 @@ fn worktrees(app: &App, now: DateTime<Utc>) -> View<'_> {
     )
 }
 
-fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
+/// Every number whole at 80 columns: the columns are as wide as what is in them, and only the
+/// machine's name gives way.
+fn machines(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let gb = |b: u64| b as f64 / 1e9;
-    let rows = app
-        .state
-        .hosts
-        .iter()
+    let all: Vec<_> = (app.state.hosts.iter())
         .map(|(name, h)| {
-            let pressure = h.pressure(&crate::state::Limits::default());
-            let bad = !pressure.is_empty();
             let load_bad = h.machine.as_ref().is_some_and(|m| {
                 m.cores > 0
                     && m.load5 > crate::fleet_config::DEFAULT_MAX_LOAD_PER_CORE * m.cores as f64
@@ -1497,35 +1659,39 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
                     < crate::fleet_config::disk_floor_bytes(
                         crate::fleet_config::DEFAULT_MIN_DISK_FREE_GB,
                     );
-            let (load, mem) = h.machine.as_ref().map_or_else(
-                || ("-".into(), "-".into()),
-                |m| {
-                    (
-                        format!(
-                            "{:.1}/{:.1}/{:.1} · {}c",
-                            m.load1, m.load5, m.load15, m.cores
-                        ),
-                        format!("{:.1}/{:.1} GB", gb(m.memory_used), gb(m.memory_total)),
-                    )
-                },
-            );
+            let over = !h.pressure(&crate::state::Limits::default()).is_empty();
+            let load = h.machine.as_ref().map_or(String::new(), |m| {
+                let (one, five, fifteen) = (m.load1, m.load5, m.load15);
+                format!("{one:.1}/{five:.1}/{fifteen:.1} · {}", m.cores)
+            });
+            let memory = h.machine.as_ref().map_or(String::new(), |m| {
+                format!("{:.1}/{:.1} GB", gb(m.memory_used), gb(m.memory_total))
+            });
+            let disk = format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total));
+            let seen = age(now, h.ts);
+            (name, [load, memory, disk, seen], load_bad, disk_bad, over)
+        })
+        .collect();
+    let heads = ["LOAD · CORES", "MEMORY", "DISK FREE", "SEEN"];
+    let columns: [u16; 4] = std::array::from_fn(|i| {
+        let cells = all.iter().map(|(_, c, ..)| cells_of(&c[i]));
+        cells.chain([cells_of(heads[i])]).max().unwrap_or(0) as u16
+    });
+    let over = 4;
+    let room = left_of(width, &[&columns[..], &[over]].concat());
+    let named = (all.iter()).map(|(name, ..)| cells_of(name));
+    let room = room.min(named.max().unwrap_or(0).max(7));
+    let yellow = |bad: bool| Style::new().fg(if bad { Color::Yellow } else { Color::Reset });
+    let rows = (all.iter())
+        .map(|(name, cells, load_bad, disk_bad, is_over)| {
+            let [load, memory, disk, seen] = cells.clone();
             Row::new(vec![
-                Cell::from(name.clone()),
-                Cell::from(load).fg(if load_bad {
-                    Color::Yellow
-                } else {
-                    Color::Green
-                }),
-                Cell::from(mem),
-                Cell::from(format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total))).fg(
-                    if disk_bad {
-                        Color::Yellow
-                    } else {
-                        Color::Reset
-                    },
-                ),
-                Cell::from(ago(now, h.ts)),
-                Cell::from(if bad { "OVER" } else { "" }).fg(Color::Yellow),
+                Cell::from(cut(name, room)),
+                Cell::from(load).style(yellow(*load_bad)),
+                Cell::from(memory),
+                Cell::from(disk).style(yellow(*disk_bad)),
+                Cell::from(seen),
+                Cell::from(if *is_over { "OVER" } else { "" }).style(waits()),
             ])
         })
         .collect();
@@ -1577,23 +1743,58 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
             l
         });
     (
-        vec!["HOST", "LOAD 1/5/15", "MEMORY", "DISK FREE", "SEEN", "OVER"],
-        vec![
-            Constraint::Length(18),
-            Constraint::Length(22),
-            Constraint::Length(16),
-            Constraint::Length(16),
-            Constraint::Length(8),
-            Constraint::Min(5),
-        ],
+        vec!["MACHINE", heads[0], heads[1], heads[2], heads[3], ""],
+        ([room as u16].into_iter().chain(columns).chain([over]))
+            .map(Constraint::Length)
+            .collect(),
         rows,
         about,
     )
 }
 
-fn found(app: &App, width: u16) -> View<'_> {
+/// A process of another machine: what is said of it, and the command to run there. The command is
+/// the plain `kill` where the fleet only reports it.
+fn on_another(f: &Finding, host: &str, instance: &str) -> Option<Vec<Line<'static>>> {
+    let (said, by, pids) = f.kill()?;
+    let there = f.subject.split_once(':').map_or("", |(h, _)| h);
+    if !matches!(f.kind, "hung" | "orphan") || there == host {
+        return None;
+    }
+    let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+    let pids = pids.join(" ");
+    let (said, run) = match by {
+        Kill::Person => (&*f.detail, format!("`kill {pids}`")),
+        _ => (
+            said,
+            crate::client::in_fleet(&format!("`agent-fleet kill {pids}`"), instance),
+        ),
+    };
+    let run = Line::from(commands(&format!("On {there}, run {run}")));
+    Some(vec![Line::raw(flat(said)), run])
+}
+
+/// `words` with the commands in it, between backticks, heavier.
+fn commands(words: &str) -> Vec<Span<'static>> {
+    let part = |(i, part): (usize, &str)| match i % 2 {
+        0 => Span::raw(part.to_string()),
+        _ => Span::styled(part.to_string(), Style::new().bold()),
+    };
+    words.split('`').enumerate().map(part).collect()
+}
+
+/// What only the person can do about a finding.
+fn what_to_do(words: &str) -> Line<'static> {
+    let mut l = Line::from("What to do: ".bold());
+    l.extend(commands(words));
+    l
+}
+
+fn found<'a>(app: &'a App, host: &str, instance: &str, width: u16) -> View<'a> {
     // The longest kind on the list, up to the longest that is only the person's to fix.
-    let most = (app.found.iter()).map(|f| f.kind.len()).max().unwrap_or(0);
+    let most = (app.found.iter())
+        .map(|f| cells_of(f.kind))
+        .max()
+        .unwrap_or(0);
     let kind = most.clamp(4, 20);
     let rest = (width as usize).saturating_sub(kind + 4);
     let subject = rest * 2 / 5;
@@ -1609,17 +1810,22 @@ fn found(app: &App, width: u16) -> View<'_> {
         })
         .collect();
     let about = app.found.get(app.at()).map_or(vec![], |f| {
-        let mut l = vec![
-            Line::styled(
-                format!("{} · {}", f.kind, home(&f.subject)),
-                Style::new().bold(),
-            ),
-            Line::raw(f.detail.clone()),
-        ];
+        let mut l = vec![Line::styled(
+            format!("{} · {}", f.kind, home(&f.subject)),
+            Style::new().bold(),
+        )];
+        l.extend(f.what_to_do().map(what_to_do));
+        if f.kind == "bug" {
+            l.push(Line::raw("Report it on the board: o"));
+        }
+        l.extend(match on_another(f, host, instance) {
+            Some(lines) => lines,
+            None => vec![Line::raw(flat(&f.detail))],
+        });
         // What `agent-fleet proc` says of each pid the finding names; with no process
         // table, `None` start fails attempt-scoped verdicts closed.
         let host = f.subject.split_once(':').map_or("", |(h, _)| h);
-        for pid in pids_of(f) {
+        for pid in f.kill().map_or(vec![], |(_, _, pids)| pids) {
             let (verdict, why) = crate::watch::verdict_of(&app.state, host, pid, None, Utc::now());
             l.push(Line::styled(
                 format!(
@@ -1809,16 +2015,26 @@ fn resources(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     )
 }
 
+/// The pull requests that wait for a review, the oldest first.
+fn flow_rows(app: &App) -> Vec<(&String, &crate::flow::Waiting)> {
+    let mut all: Vec<_> = (app.flow.iter())
+        .flat_map(|(p, f)| f.waiting.iter().map(move |w| (p, w)))
+        .collect();
+    all.sort_by_key(|(_, w)| std::cmp::Reverse(w.age_s));
+    all
+}
+
+fn flow_id(project: &str, w: &crate::flow::Waiting) -> String {
+    format!("{project}#{}", w.pr)
+}
+
 /// One row per PR waiting for a review, oldest first; the pane summarises each project.
 fn flow(app: &App) -> View<'_> {
     let age = |s: i64| match s {
         s if s < 3600 => format!("{}m", s / 60),
         s => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
     };
-    let mut waits: Vec<_> = (app.flow.iter())
-        .flat_map(|(p, f)| f.waiting.iter().map(move |w| (p, w)))
-        .collect();
-    waits.sort_by_key(|(_, w)| std::cmp::Reverse(w.age_s));
+    let waits = flow_rows(app);
     let rows = waits
         .iter()
         .map(|(p, w)| {
@@ -1840,26 +2056,19 @@ fn flow(app: &App) -> View<'_> {
         .flow
         .iter()
         .map(|(p, f)| {
-            let lead = if f.lead_min.n == 0 {
-                "none merged".to_string()
-            } else {
-                format!(
-                    "p50 {}m p90 {}m n={} fix rounds {}",
-                    f.lead_min.p50, f.lead_min.p90, f.lead_min.n, f.fix_rounds
-                )
+            let time = |min: u64| match min {
+                min if min < 120 => format!("{min} min"),
+                min => format!("{} h", (min + 30) / 60),
             };
-            let split = [
-                ("released", &f.lead_released_min),
-                ("kept", &f.lead_kept_min),
-            ]
-            .iter()
-            .filter(|(_, d)| d.n > 0)
-            .map(|(n, d)| format!(" · author {n} p50 {}m n={}", d.p50, d.n))
-            .collect::<String>();
-            Line::raw(format!(
-                "{p}: READY→merged 7d {lead}{split} · idle seat-hours today {:.1}",
-                f.idle_seat_s as f64 / 3600.0
-            ))
+            let said = match &f.lead_min {
+                d if d.n == 0 => "nothing merged in 7 days".into(),
+                d => format!(
+                    "From ready to merged: half within {}, nine of ten within {}",
+                    time(d.p50),
+                    time(d.p90)
+                ),
+            };
+            Line::raw(format!("{p}: {said}"))
         })
         .collect();
     (
