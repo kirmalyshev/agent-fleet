@@ -382,12 +382,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         eprintln!("agent-fleet: fleet.toml has no [classes], so --role changes nothing");
     }
     // What the program runs again by itself needs none.
+    let mut unreasoned = None;
     if reason.is_none() && queued.is_none() {
         if estimate.is_some() {
             bail!("--estimate is a judgement: say why with --reason \"<why>\"");
         }
         if !cfg.classes.is_empty() && profile.is_some() {
-            bail!("--profile goes past the role's class: say why with --reason \"<why>\"");
+            let on = crate::writers::WRITERS_ON;
+            let agents = on && crate::cli::onboard::an_agents(ctx).await?;
+            unreasoned = Some(profile_without_reason(on, agents)?);
         }
     }
     let profile = profile
@@ -411,7 +414,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         level: *level,
         role: *role,
         estimate: *estimate,
-        reason: reason.as_deref(),
+        reason: reason.as_deref().or(unreasoned),
         reviews: reviews.is_some(),
     };
     let decided = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name());
@@ -739,10 +742,18 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     )
     .task(&task);
     let agent_id = agent.clone();
+    // At every spawn, so that no later change of a level or of a project's lead moves a count.
+    let by_level = crate::fleet_config::Role::of(d.level, reviews.is_some());
+    let (recorded_class, recorded_estimate, recorded_role) = spawn::recorded(
+        d.class,
+        *estimate,
+        Some(role.unwrap_or(by_level)),
+        crate::writers::WRITERS_ON,
+    );
     let req = SpawnRequested {
-        class: None,
-        estimate: None,
-        role: None,
+        class: recorded_class,
+        estimate: recorded_estimate,
+        role: recorded_role,
         name,
         agent,
         host: d.host.clone(),
@@ -1110,6 +1121,47 @@ fn sends_to_the_operator(text: &str) -> bool {
             .iter()
             .any(|no| before.ends_with(no))
     })
+}
+
+/// `--profile` without `--reason` where there are classes: a reason is asked of an agent of the
+/// fleet only (#2823). Anybody else goes through, and `why` says so. With the release's switch
+/// off (`on`) everybody is refused, as before.
+fn profile_without_reason(on: bool, an_agent: bool) -> Result<&'static str> {
+    if !on || an_agent {
+        bail!("--profile goes past the role's class: say why with --reason \"<why>\"");
+    }
+    Ok("profile named without a reason, not by an agent of the fleet")
+}
+
+#[cfg(test)]
+mod unreasoned_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_agent_of_the_fleet_owes_a_reason_for_a_profile() {
+        // Switch off: a person is refused as an agent is, in the words there were.
+        for an_agent in [true, false] {
+            let refused = profile_without_reason(false, an_agent).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                "--profile goes past the role's class: say why with --reason \"<why>\""
+            );
+        }
+        assert!(profile_without_reason(true, true).is_err());
+        let why = profile_without_reason(true, false).unwrap();
+        assert!(why.ends_with("not by an agent of the fleet"), "{why}");
+        // The pages' own examples are a person's: none of them names a reason or an estimate.
+        let start = include_str!("../../docs/START.md");
+        let spawns: Vec<&str> = (start.lines())
+            .filter(|l| l.contains("agent-fleet spawn OWNER/NAME") && l.contains("--profile"))
+            .collect();
+        assert_eq!(spawns.len(), 3, "{spawns:?}");
+        assert!(
+            spawns
+                .iter()
+                .all(|l| !l.contains("--reason") && !l.contains("--estimate"))
+        );
+    }
 }
 
 /// A spawn that is queued and not refused: its machine is full, or its class is.

@@ -166,21 +166,48 @@ impl State {
         Some(moved(order, &all, id, before, by.person).map(|order| Move { goal, order }))
     }
 
-    /// Why the hub refuses a `goal.ordered` or a `task.ordered`; the fold leaves the order as it
+    /// Why the hub refuses a `goal.ordered`, a `task.ordered` or a `project.ordered`; the fold leaves the order as it
     /// is for the same ones.
     pub(crate) fn refuses_order(&self, e: &Event) -> Option<String> {
         let Body::Known(k) = &e.body else {
             return None;
         };
+        if let Known::ProjectOrdered(d) = k {
+            return self.project_move(&e.actor, d).err();
+        }
         self.order_move(&e.actor, e.task.as_deref(), k)?.err()
     }
 
-    /// The order of the projects. The state has no list of them, so what can be placed is what
-    /// is placed and the two named here.
-    pub(super) fn order_project(&mut self, e: &Event, d: &crate::event::ProjectOrdered) {
-        let by = self.goal_by(&e.actor, None);
+    /// The projects in the order they stand: the placed ones, then the rest of `page`.
+    pub(crate) fn projects_standing(&self, page: &[String]) -> Vec<String> {
+        let all: Vec<&str> = page.iter().map(String::as_str).collect();
+        let standing = standing(&self.project_order, &all);
+        standing.into_iter().map(str::to_string).collect()
+    }
+
+    /// The projects to put last of the placed, one after the other, so that they stand as
+    /// `wanted`. Every one is placed then, but for one at the very end: the queue gives all
+    /// that nobody placed the same place (`priority::places`), and the page's own order of them
+    /// moves with the work. `wanted` names what [`State::projects_standing`] does, each once.
+    pub(crate) fn project_moves<'a>(&self, wanted: &'a [String]) -> &'a [String] {
+        let placed = |x: &String| self.project_order.iter().any(|p| p.id == *x);
+        let kept = (self.project_order.iter().zip(wanted))
+            .take_while(|(p, w)| p.id == **w)
+            .count();
+        let end = wanted.len() - usize::from(wanted.last().is_some_and(|w| !placed(w)));
+        wanted.get(kept..end).unwrap_or_default()
+    }
+
+    /// The order of the projects with `d` done. The state has no list of them, so what can be
+    /// placed is what is placed and the two named here.
+    pub(crate) fn project_move(
+        &self,
+        actor: &Actor,
+        d: &crate::event::ProjectOrdered,
+    ) -> Result<Vec<Place>, String> {
+        let by = self.goal_by(actor, None);
         if !(by.person || by.root) {
-            return;
+            return Err("only the coordinator sets the order of projects".into());
         }
         let mut all: Vec<&str> = self.project_order.iter().map(|p| p.id.as_str()).collect();
         for named in [d.before.as_deref(), Some(d.project.as_str())]
@@ -191,13 +218,17 @@ impl State {
                 all.push(named);
             }
         }
-        if let Ok(order) = moved(
+        moved(
             &self.project_order,
             &all,
             &d.project,
             d.before.as_deref(),
             by.person,
-        ) {
+        )
+    }
+
+    pub(super) fn order_project(&mut self, e: &Event, d: &crate::event::ProjectOrdered) {
+        if let Ok(order) = self.project_move(&e.actor, d) {
             self.project_order = order;
         }
     }

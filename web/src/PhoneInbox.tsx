@@ -229,6 +229,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
         ))}
       {board.given?.chats?.answered.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={retakeAsk} />)}
       <Agents board={board} token={token} skew={skew} />
+      {onGoals.suggested}
       {board.given && <SentTasks given={board.given} hasHosts={hasHosts(board)} skew={skew} under={onGoals.under} />}
     </VStack>
   );

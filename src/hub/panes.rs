@@ -141,7 +141,7 @@ fn session_and_name(agent: &str) -> Option<(&str, &str)> {
 
 /// Whether agents of `host` run on the hub's own computer: under the hub's name, or under the
 /// one a host running here gives (#2500).
-fn is_here(local: &Local, host: &str) -> bool {
+pub(super) fn is_here(local: &Local, host: &str) -> bool {
     host == local.host
         || (local.data.as_deref())
             .and_then(crate::fleet_config::host_here)

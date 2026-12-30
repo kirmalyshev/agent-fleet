@@ -2721,7 +2721,8 @@ impl State {
             | Known::AskAnswered(_)
             | Known::AskWithdrawn(_)
             | Known::AnswerHeld(_)
-            | Known::AnswerUndone(_) => self.fold_asks(e, k),
+            | Known::AnswerUndone(_)
+            | Known::DecisionClaimed(_) => self.fold_asks(e, k),
             Known::MsgSent(d) => {
                 if e.actor.kind == ActorKind::Hub
                     && d.kind == STILL_WAITING
@@ -2733,6 +2734,12 @@ impl State {
                 if e.actor.kind == ActorKind::Host {
                     self.note_cards(d);
                     self.note_asks_told(&d.reference);
+                }
+                if e.actor.kind == ActorKind::Human
+                    && d.kind == "DECIDE"
+                    && let Some(re) = &e.re
+                {
+                    self.note_claim_told(re, &d.to);
                 }
                 if d.kind == "HANDOFF?"
                     && let Some((target, _)) = self.spawn_entry_of(&d.reference)
@@ -3252,8 +3259,7 @@ impl State {
             | Known::AnswerMarked(_)
             | Known::DecisionNoted(_)
             | Known::DecisionStruck(_)
-            | Known::DecisionRestored(_)
-            | Known::DecisionClaimed(_) => {}
+            | Known::DecisionRestored(_) => {}
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
             // holds is never stolen. Only its host clears it (the leader is gone or its

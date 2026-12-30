@@ -23,10 +23,10 @@ use steps::steps;
 const BUDGET: Duration = Duration::from_secs(3);
 
 /// What the refused agent reads.
-fn reason(root: bool) -> String {
+fn reason(root: bool, answers: &crate::decide::Answers) -> String {
     format!(
         "{REASON} A step that is not the operator's gets no card. {}",
-        crate::decide::whose_it_is(root)
+        crate::decide::whose_it_is(root, answers)
     )
 }
 
@@ -38,6 +38,7 @@ pub async fn hook(
     hub: Option<&str>,
     token_file: Option<&Path>,
     host: &str,
+    machine: Option<&Path>,
     input: &str,
     var: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
@@ -51,7 +52,8 @@ pub async fn hook(
         return None;
     }
     let transcript = v["transcript_path"].as_str()?;
-    tokio::time::timeout(BUDGET, async {
+    let began = tokio::time::Instant::now();
+    let (client, state, agent) = tokio::time::timeout(BUDGET, async {
         let (agent, program) = super::who_with(host, var, Some(&paths.dir)).await?;
         // Where its `Stop` cannot be refused, the host tells it the same (`idle::tell_whose`).
         if !crate::program::Program::of(&program).is_some_and(|p| p.stop_check) {
@@ -62,12 +64,32 @@ pub async fn hook(
         let client = crate::client::Client::new(&url, token, paths.spool());
         let state = client.state().await.ok()?;
         let turn = turn(&std::fs::read_to_string(transcript).ok()?)?;
-        uncarded(&state, &agent, message, &steps, &turn).then(|| {
-            json!({ "decision": "block", "reason": reason(state.is_root(&agent)) }).to_string()
-        })
+        uncarded(&state, &agent, message, &steps, &turn).then_some((client, state, agent))
     })
     .await
-    .ok()?
+    .ok()??;
+    // From here the turn is refused; only whose the step may be is still looked up.
+    let repos = machine.map(crate::fleet_config::registered);
+    let repos = repos.and_then(Result::ok).unwrap_or_default();
+    let at = crate::broadcast::checkout_of(&state, &agent, &repos);
+    let left = BUDGET.saturating_sub(began.elapsed());
+    let on = crate::writers::WRITERS_ON;
+    let reason = reason_within(left, &client, machine, at, state.is_root(&agent), on).await;
+    Some(json!({ "decision": "block", "reason": reason }).to_string())
+}
+
+/// [`reason`], with who decides what as far as it is known within `left`.
+async fn reason_within(
+    left: Duration,
+    client: &crate::client::Client,
+    machine: Option<&Path>,
+    at: Option<(&str, &Path)>,
+    root: bool,
+    on: bool,
+) -> String {
+    let asked = crate::decide::asked(client, machine, at, on);
+    let answers = tokio::time::timeout(left, asked).await;
+    reason(root, &answers.unwrap_or_default())
 }
 
 /// The turn a `Stop` ends, as the session's transcript has it.

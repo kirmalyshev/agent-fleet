@@ -989,7 +989,8 @@ mod server_tests {
         };
         let file = |mode: &str| {
             format!(
-                "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[merge]\nmode = \"{mode}\"\n"
+                "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[merge]\nmode = \"{mode}\"\n\
+                 [decide]\nuser_sees = \"lead\"\n"
             )
         };
         git(&["init", "-q"]);

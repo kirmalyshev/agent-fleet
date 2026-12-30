@@ -8,23 +8,31 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {Token} from '@astryxdesign/core/Token';
 import {ChevronDown, ChevronRight, ChevronUp} from 'lucide-react';
 import {GOAL_PATHS, type GoalProject, type Reached} from '../goals.ts';
-import {ago, goalAddress, noGoalAddress, plural, short} from '../goalsView.ts';
+import {ago, goalAddress, noGoalAddress, proposalsAddress, plural, short} from '../goalsView.ts';
 import {isSettled, useAsked} from '../useAsked.ts';
 import {Dim, Words} from './goalParts.tsx';
 
-export function ProjectFoot({project, token, now}: {project: GoalProject; token: string; now: number}) {
+export function ProjectFoot({project, token, now, isNew}: {project: GoalProject; token: string; now: number; /** The hub offers what is new: proposals show. */ isNew?: boolean}) {
   const [isOpen, setOpen] = useState(false);
   const path = GOAL_PATHS.reached(project.name);
   const reached = useAsked<Reached>(path, token, 3000, isOpen);
   const {open, working} = project.noGoal;
   const dropped = project.dropped ?? 0;
   const ended = project.reached + dropped;
-  if (!ended && !open) return null;
+  const waiting = (isNew && project.proposals) || 0;
+  if (!ended && !open && !waiting) return null;
   const counted = [project.reached && `${plural(project.reached, 'goal')} reached`, dropped && `${plural(dropped, 'goal')} dropped`].filter(Boolean).join(', ');
   return (
     <>
       <Divider />
       <List hasDividers density="balanced">
+        {waiting > 0 && (
+          <ListItem
+            href={proposalsAddress(project.name)}
+            label={<Dim>{`${plural(waiting, 'proposal')} ${waiting === 1 ? 'waits' : 'wait'} for a decision`}</Dim>}
+            endContent={<Icon icon={ChevronRight} />}
+          />
+        )}
         {open > 0 && (
           <ListItem
             href={noGoalAddress(project.name)}

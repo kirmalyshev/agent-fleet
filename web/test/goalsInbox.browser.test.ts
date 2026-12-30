@@ -48,12 +48,12 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       // Nothing else in it: the line alone keeps the prompt away, as a new goal does.
       board = {...board, inbox: []};
       board.goals!.counts.proposed = 3;
-      await tab.getByRole('link', {name: '3 proposed goals wait for your yes'}).waitFor();
+      await tab.getByRole('link', {name: '3 new goals wait for your yes'}).waitFor();
       await tab.getByRole('button', {name: /Start new/}).waitFor();
       assert.equal(await tab.getByText('Nothing waits for you', {exact: false}).count(), 0);
       await fits(tab);
       board.goals!.counts.proposed = 1;
-      await tab.getByRole('link', {name: '1 proposed goal waits for your yes'}).click();
+      await tab.getByRole('link', {name: '1 new goal waits for your yes'}).click();
       await tab.getByRole('heading', {name: 'Goals'}).first().waitFor();
     }));
 }
@@ -72,7 +72,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
         for (const words of ['New goal', 'Written by orders-lead.', 'Reached when:', 'What blocks work comes first.']) await tab.getByText(words).first().waitFor();
         for (const press of ['Reword', 'Not a goal']) await tab.getByRole('button', {name: press}).first().waitFor();
       }
-      assert.equal(await tab.getByText('proposed goal waits for your yes', {exact: false}).count(), 0);
+      assert.equal(await tab.getByText('new goal waits for your yes', {exact: false}).count(), 0);
       await fits(tab);
     }));
 }

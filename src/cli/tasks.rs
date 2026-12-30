@@ -2,6 +2,7 @@
 //! `migrate` (#785), and `repo rm`, which disconnects a repository and cancels its open tasks
 //! unless another live host still serves it.
 
+use crate::cli::writes;
 use crate::client::Refused;
 use crate::state::decisions::search::{self, Sought};
 use crate::*;
@@ -564,6 +565,16 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         unreachable!()
     };
     match cmd {
+        TaskCmd::Link {
+            task,
+            url,
+            title,
+            source,
+            remove,
+        } => {
+            let link = writes::NewLink::of(url, title.as_deref(), *source, *remove);
+            return writes::task_link(ctx, &ctx.task_id(task), link).await;
+        }
         TaskCmd::Add {
             task,
             title,
@@ -1014,15 +1025,25 @@ where
                 crate::state::YES
             );
         }
-        Some(AskCmd::Answer { ask, text }) => {
+        Some(AskCmd::Answer {
+            ask,
+            text,
+            rule: own_rule,
+            why: own_why,
+        }) => {
+            // Both are taken before `answer` too, where they are `ask`'s own.
+            let (rule, why) = writes::answered_by(
+                [rule.as_deref(), own_rule.as_deref()],
+                [why.as_deref(), own_why.as_deref()],
+            )?;
             let id = ctx.ask_id(ask).await?;
             let me = ctx.me().await?;
             if me.kind != ActorKind::Agent {
                 bail!("a person answers on the board");
             }
             let body = Known::AskAnswered(AskAnswered {
-                rule: None,
-                why: None,
+                rule,
+                why,
                 avoidable: None,
                 answer: text.trim().into(),
                 approve: false,
@@ -1143,13 +1164,12 @@ where
             if addressee.is_none() && (rule.is_none() || why.is_none()) {
                 bail!("{}", without_rule(std::env::args().skip(1)));
             }
-            let leads = rule.as_deref().and_then(crate::decide::leads_row);
-            if let Some(row) = leads.filter(|_| addressee.is_none()) {
-                bail!(
-                    "nothing was raised: \"{}\" is the {}'s to decide, not the operator's. Decide it, or ask the coordinator: agent-fleet tell coordinator ASK <ref> \"<question>\"",
-                    row.decision,
-                    row.who.words().to_lowercase()
-                );
+            if let Some(rule) = rule.as_deref().filter(|_| addressee.is_none()) {
+                let on = crate::writers::WRITERS_ON;
+                let answers = answers_for(ctx, state.as_ref().ok(), on).await;
+                if let Some(row) = answers.leads_row(rule) {
+                    bail!("{}", crate::decide::refusal(row));
+                }
             }
             let length = question.chars().count();
             if length > hub::MAX_ASK_QUESTION {
@@ -1334,6 +1354,25 @@ fn with_fact(context: Option<&str>, fact: Option<&str>) -> Option<String> {
         (None, Some(fact)) => Some(format!("New fact: {fact}")),
         (Some(context), Some(fact)) => Some(format!("New fact: {fact}\n{context}")),
     }
+}
+
+/// Who decides what for the asker's repository. Nothing that is missing stops an ask: with no
+/// hub, token or name every row is as it stands or as this computer's file keeps it. `on`: as
+/// [`crate::decide::said`] has it; off, nothing is read.
+async fn answers_for(ctx: &Ctx, state: Option<&State>, on: bool) -> crate::decide::Answers {
+    let Some(client) = on.then(|| ctx.client().ok()).flatten() else {
+        return Default::default();
+    };
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    let repos = machine.as_deref().map(crate::fleet_config::registered);
+    let repos = repos.and_then(Result::ok).unwrap_or_default();
+    let me = match state {
+        Some(_) => ctx.me().await.ok().map(|m| m.id),
+        None => None,
+    };
+    let at = state.zip(me.as_deref());
+    let at = at.and_then(|(s, me)| crate::broadcast::checkout_of(s, me, &repos));
+    crate::decide::asked(&client, machine.as_deref(), at, on).await
 }
 
 /// Shows what was asked and answered before on `task` and in like words, and with `card`, for a

@@ -3545,6 +3545,10 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
     for (agent, detail) in crate::standing::findings(s, now) {
         out.push(finding("lead", agent, detail));
     }
+    for (agent, lost) in crate::lead_advice::gone_leads(s, now) {
+        let detail = crate::lead_advice::left_by(&agent, &lost);
+        out.push(finding("lead", agent, detail));
+    }
     for w in s.watches.values().filter(|w| !w.ok) {
         out.push(finding(
             "watch",

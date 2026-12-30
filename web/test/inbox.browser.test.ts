@@ -6,6 +6,7 @@ import {chromium, type Browser, type BrowserContext, type Page} from 'playwright
 import {TABS} from '../src/address.ts';
 import {freeze, pass, polled, soon} from './clock.ts';
 import {arrived, fakeHub} from './fakeHub.ts';
+import {unfold} from './harness.ts';
 
 let browser: Browser;
 before(async () => {
@@ -487,6 +488,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
         await card(page, 'second').evaluate(c => c.scrollIntoView());
         await page.waitForTimeout(100);
         const was = await at();
+        await unfold(page);
         await page.getByRole('link', {name: /^Kanban/}).click();
         await page.getByRole('heading', {level: 1, name: 'Kanban'}).waitFor();
         await page.goBack();
@@ -929,7 +931,7 @@ for (const width of [1200, 390]) {
         const scope = width < 600 ? page.locator('body') : card(page, 'first');
         await scope.getByRole('link', {name: 'A customer can pay on one page'}).waitFor({timeout: 10_000});
         assert.equal(await scope.getByRole('link', {name: 'A customer can pay on one page'}).getAttribute('href'), '#goals/goal:pay');
-        assert.equal(await scope.getByRole('link', {name: 'product choice'}).getAttribute('href'), '#goals/rules/storefront');
+        assert.equal(await scope.getByRole('link', {name: 'product choice'}).getAttribute('href'), '#rules/storefront');
         assert.equal(await page.getByRole('link', {name: 'Open pane'}).count(), 0);
       },
       {width},
