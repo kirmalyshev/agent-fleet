@@ -220,6 +220,36 @@ impl State {
             .max_by_key(|sp| sp.since)
     }
 
+    /// #2882: the pull requests the records say `agent` reviewed, and those reviewed at `sha`:
+    /// by a host's spawn of a reviewer, a posted review, or a naming. Which repository to ask
+    /// about a commit, never a proof of it.
+    pub(crate) fn reviewed_prs(&self, agent: Option<&str>, sha: &str) -> Vec<(String, u64)> {
+        use crate::pr_lifecycle::{PrLifecycle, same_sha};
+        let theirs = |id: &str| agent == Some(id);
+        let mut out = std::collections::BTreeSet::new();
+        for sp in self.spawns.values().filter(|sp| crate::state::made(sp)) {
+            if let Some((_, slug, pr, at)) = crate::state::made_parts(&sp.request.why)
+                && (theirs(&sp.request.agent) || same_sha(&at, sha))
+            {
+                out.insert((slug.to_ascii_lowercase(), pr));
+            }
+        }
+        for (key, pr) in &self.prs {
+            let (posts, named) = match pr {
+                PrLifecycle::Open(o) => (&o.recorded_reviews, o.named_reviewer.as_ref()),
+                PrLifecycle::Ended(e) => (&e.recorded_reviews, None),
+            };
+            if (posts.iter().any(|p| theirs(&p.by) || same_sha(&p.sha, sha))
+                || named.is_some_and(|n| theirs(&n.reviewer)))
+                && let Some((slug, n)) = key.rsplit_once('#')
+                && let Ok(n) = n.parse()
+            {
+                out.insert((slug.to_string(), n));
+            }
+        }
+        out.into_iter().collect()
+    }
+
     /// Whether the fold takes this observation: not a late older one, nor a move GitHub never
     /// makes.
     pub fn takes_pr_state(&self, d: &crate::event::PrState, at: DateTime<Utc>) -> bool {

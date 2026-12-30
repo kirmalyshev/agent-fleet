@@ -797,7 +797,7 @@ pub(super) mod tests {
             } else {
                 Phrase::Unpushed
             };
-            assert_eq!(rep.kept[0].2, why.text(), "{rep:?}");
+            assert_eq!(rep.kept[0].2.reason(), why.text(), "{rep:?}");
             assert!(
                 rep.kept[0].2.class() == super::super::Class::Work,
                 "{rep:?}"
