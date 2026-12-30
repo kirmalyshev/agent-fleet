@@ -23,4 +23,4 @@ transcripts 1 only asks (signal 0)
 treelock 1 only the record of a tree whose folder is gone from disk, with no `--force`: it takes no tree
 tui 2 a person's key on one tree; `dev clean` asks before it comes here
 update 1 only asks (signal 0)
-worktree 2 `idle_tree` asks, read again right before both
+worktree 2 `idle_tree` asks, read again right before both; `reap_by` with a person's yes asks for it again right before (leftovers::old)

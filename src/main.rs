@@ -72,6 +72,7 @@ mod lockowner;
 mod mask;
 mod merge;
 mod mux;
+mod old_trees;
 mod orphanpr;
 #[cfg(test)]
 mod page_source;
@@ -1848,6 +1849,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 false => Ok(Vec::new()),
             };
             f.extend(doctor::ownerless_findings(&state, &host, &others));
+            f.extend(leftovers::old::findings(&state, &host, &ctx.paths.dir));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
             // the finding says "fleet bug" and offers no kill (#449).

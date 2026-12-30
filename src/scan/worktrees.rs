@@ -393,6 +393,13 @@ pub fn made_at(tree: &str) -> Option<SystemTime> {
     })
 }
 
+/// When git wrote `tree`'s `commondir`, to the file system's precision: another worktree made at
+/// the same path has another. The reflog tells whole seconds, and a birth may be moved.
+pub(crate) fn written_at(tree: &str) -> Option<SystemTime> {
+    let file = worktree_gitdir(tree)?.join("commondir");
+    std::fs::metadata(file).ok()?.modified().ok()
+}
+
 /// The earliest time anything says `tree` was made: its birth, the `commondir` git writes once
 /// and the first entry of its HEAD reflog. A tree put back from a backup is born anew, and the
 /// other two tell.

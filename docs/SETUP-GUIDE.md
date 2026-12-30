@@ -132,7 +132,8 @@ All the rules: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.m
 For you, not to read out: answer their questions about it from these rules.
 
 - What was on the computer before the fleet stays until the person says yes: worktrees, by when they
-  were made, and running programs, by when they started. The rules below are for what comes later. A
+  were made, and running programs, by when they started. After 3 days one card asks, once, about the
+  old worktrees nobody used; programs are left alone. The rules below are for what comes later. A
   fleet from before there was this rule does not know what was there before it: there the 3 days hold
   for every worktree, and `agent-fleet doctor` says "no record of when the fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after

@@ -686,9 +686,34 @@ the fleet neither removes the one nor stops the other by itself.
 - Build output and caches go as before, also in an old worktree: they can be made again.
 
 No agent is asked about such a worktree, and none can remove it with the fleet's commands, also when
-an agent took it over. It stands on the card of worktrees nobody claimed, and "give up" there is your
-yes. You remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
+an agent took it over. You are asked about them on one card, once, 3 days after the fleet began here at
+the earliest:
+
+- It names every old worktree that nobody has used for 3 days, with all its commits pushed, no
+  uncommitted work, no program in it and no lock on it. The board shows the first three by name; "and N more" opens
+  every path.
+- **Delete** is for the worktrees of that card and no other. The host looks at each again right before
+  it goes. One used or changed since the card, or that you locked with `git worktree lock`, stays, and the coordinator and `agent-fleet doctor` say which and
+  why. An edited `.env` counts; a file edited in place inside an ignored folder is not seen. The files git
+  ignores, such as `.env`, go with the folder; the branch stays.
+- **A project with a cleanup script of its own** (`retire` in `fleet.toml`, `.agent-fleet/retire.sh` or
+  `.agent-fleet/hook`): that script removes the worktree and may remove more, such as the branch. The card
+  names the project. When the script is another one by the time you answer, the worktree stays.
+- **Keep**, or no answer: nothing goes, and you are not asked again.
+- **An answer in your own words deletes nothing**, also "Delete" typed by hand: only the option itself
+  does. The coordinator gets your words with the paths, and tells you so. The card
+  stays in the Inbox for 30 days, where you can change the answer to the option.
+- While the host is cut off from the hub it deletes nothing, and goes on when it is back.
+- A changed answer counts: Keep stops a removal that is under way, and what still stands stays.
+- One that was not ready that day, say with a commit not pushed, is on no card, ever. It stays, and
+  `doctor` says how many there are.
+
+![The card about the old worktrees, opened: every path, Keep and Delete](images/old-worktrees-card.png)
+
+You remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
 deletes the files it ignores, such as `.env`. `agent-fleet dev clean` leaves old ones and names them.
+The card and your answer are in `old-trees.json` in the host's data folder. When that file cannot be
+read nothing goes and nobody asks again; `doctor` names it.
 
 **A fleet from before this rule** (its `doctor` line reads "no record of when the fleet started
 here") does not know what was there before it. There nothing is protected by its age: the 3 days hold
@@ -927,8 +952,8 @@ inside the tree keep it as before. Nothing removes a bundle; `doctor` says their
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
-give up each. One from [before the fleet](#what-was-there-before-the-fleet) goes to the card at
-once. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
+give up each. One from [before the fleet](#what-was-there-before-the-fleet) is not on it: it has a
+card of its own. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody, and neither is a tree you
 locked with `git worktree lock`: the lock is the answer "keep". `doctor` says "locked" of it.
 
@@ -959,7 +984,8 @@ roots; each reports the count and bytes freed.
 `setup` says this in short before it starts anything. All of it:
 
 - What was on the computer before the fleet stays until the person says yes: worktrees, by when they
-  were made, and running programs, by when they started. The rules below are for what comes later. A
+  were made, and running programs, by when they started. After 3 days one card asks, once, about the
+  old worktrees nobody used; programs are left alone. The rules below are for what comes later. A
   fleet from before there was this rule does not know what was there before it: there the 3 days hold
   for every worktree, and `agent-fleet doctor` says "no record of when the fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
@@ -2905,6 +2931,8 @@ any profile, and then needs `--reason` too.
    it, except a hold (#1377): a `CHANGES` by a lead of the task or by the root, which only its
    writer or the root lifts. The author and the reviewer are told of a hold, and `merge` names
    each open `CHANGES`.
+   A review or a `CHANGES` that comes after the merge does not undo it, but is not lost: it is
+   kept with the PR, and the author's lead and whoever merged it are told of the findings.
    A lead or the root that sent the `READY` tell on its own PR, one no worker announced, is its
    author: neither it nor the agent that replaces it can approve it (#1265). A lead that passes
    its worker's `READY` on still can. Before the worker told it, `tell` refuses the lead's `READY`

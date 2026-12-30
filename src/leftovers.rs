@@ -4,6 +4,7 @@
 //! to the root coordinator.
 
 mod card;
+pub(crate) mod old;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,8 @@ const ANSWER_IN: Duration = Duration::minutes(30);
 /// The least time between two cards nobody answered: a tree that joins waits for it, and a card
 /// somebody else withdrew does not come straight back.
 const CARD_EVERY: Duration = Duration::hours(1);
-/// How long a tree the operator gave up may still stand before it is on a card again.
+/// How long a tree the operator gave up may still stand before it is on a card again, and how
+/// long that lets one from before the fleet go.
 const GIVEN_UP_FOR: Duration = Duration::days(1);
 /// A tree younger than this may still get its mark from the hook that saw it made.
 const SETTLE: Wait = Wait::from_secs(15 * 60);
@@ -106,6 +108,9 @@ pub struct Tree {
     pub lead: Option<String>,
     /// Somebody is using it: it goes on no card.
     pub busy: bool,
+    /// It is from before the fleet and has a card of its own (`old`). It keeps its place here, so
+    /// an answer to a card that still lists it counts.
+    pub old: bool,
     /// A person or a running program locked it: nobody is asked while that lock is on (#2965).
     pub locked: bool,
     /// Settled: nobody is asked, and it leaves the card. Running: nothing is asked anew.
@@ -208,7 +213,7 @@ pub fn plan(
                 Some(other.then(lead).flatten().unwrap_or(carded))
             }
             Some(Stage::Lead { at, .. }) if due(at) => Some(carded),
-            Some(Stage::GivenUp { at }) if now - *at >= GIVEN_UP_FOR => Some(carded),
+            Some(Stage::GivenUp { at }) if !t.old && now - *at >= GIVEN_UP_FOR => Some(carded),
             _ => None,
         };
         let Some((stage, ask)) = next else {
@@ -238,7 +243,7 @@ pub fn plan(
             matches!(s, Stage::Card { .. })
                 && trees
                     .iter()
-                    .any(|t| t.path == **p && !t.busy && !t.locked && lists(t))
+                    .any(|t| t.path == **p && !t.busy && !t.old && !t.locked && lists(t))
         })
         .map(|(p, _)| p.clone())
         .take(LISTED)
@@ -320,7 +325,9 @@ fn may_on_record(
     {
         return Err(format!("{tree} has an owner now, or is not in the scan"));
     }
-    let persons_yes = matches!(stage, Some(Stage::GivenUp { .. }));
+    // On a tree from before the fleet, which no card lists again, the give up stands for a day.
+    let persons_yes =
+        matches!(stage, Some(Stage::GivenUp { at }) if Utc::now() - *at < GIVEN_UP_FOR);
     match crate::retire::needs_yes(s, host, &tree) {
         Some(why) if !persons_yes => Err(why),
         _ => Ok(persons_yes),
@@ -640,7 +647,7 @@ pub(crate) async fn settles(
     for &(path, head) in trees {
         let who = crate::scan::marked_agent(path).or_else(|| maker_of(s, path));
         let reviewed = s.reviewed_prs(who.as_deref(), head);
-        let look = !reviewed.is_empty() && crate::retire::needs_yes(s, host, path).is_none();
+        let look = !reviewed.is_empty() && crate::retire::old_here(s, host, path).is_none();
         asked.push(look);
         if !look {
             continue;
@@ -800,7 +807,7 @@ fn maker_of(s: &State, path: &str) -> Option<String> {
 
 /// The likely maker of the tree at `path` on `host` in the checkout `repo` while it is up, and who to ask
 /// next: the maker's own lead, else the repository's domain lead, else whoever its tells
-/// escalate to. Nobody for one that goes only on a person's yes: it is on the card at once.
+/// escalate to. Nobody for one from before the fleet: only the person is asked, on a card of its own.
 fn who(
     s: &State,
     host: &str,
@@ -808,7 +815,7 @@ fn who(
     repo: &str,
     now: DateTime<Utc>,
 ) -> (Option<String>, Option<String>) {
-    if crate::retire::needs_yes(s, host, path).is_some() {
+    if crate::retire::old_here(s, host, path).is_some() {
         return (None, None);
     }
     let maker = maker_of(s, path);
@@ -946,6 +953,15 @@ fn asked_about<'a>(s: &'a State, host: &str) -> Vec<&'a Worktree> {
         .collect()
 }
 
+/// The record at `file`; empty while there is none.
+fn read_ledger(file: &Path) -> Result<Ledger, String> {
+    let text = match std::fs::read_to_string(file) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Ledger::default()),
+        read => read.map_err(|err| format!("{}: {err}", file.display()))?,
+    };
+    serde_json::from_str(&text).map_err(|err| format!("{}: {err}", file.display()))
+}
+
 /// Only the disk says a kept tree is gone for good.
 fn forget_gone(ledger: &mut Ledger) {
     ledger
@@ -1002,14 +1018,10 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     let now = Utc::now();
     let name = host.cfg.host.as_str();
     let file = host.cfg.data_dir.join("ownerless.json");
-    let before: Ledger = match std::fs::read_to_string(&file) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(ledger) => ledger,
-            // Unread, it would ask everyone again.
-            Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ledger::default(),
-        Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
+    let before = match read_ledger(&file) {
+        Ok(ledger) => ledger,
+        // Unread, it would ask everyone again.
+        Err(err) => return eprintln!("agent-fleet host: {err}"),
     };
     let mut ledger = before.clone();
     forget_gone(&mut ledger);
@@ -1036,6 +1048,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 maker,
                 lead,
                 busy: busy(s, w, now),
+                old: crate::retire::old_here(s, name, &w.state.path).is_some(),
                 locked: kept_by_lock(s, &others, &w.state.path),
                 look: Look::Unsettled,
             }
@@ -1124,6 +1137,7 @@ mod tests {
             maker: maker.map(Into::into),
             lead: lead.map(Into::into),
             busy: false,
+            old: false,
             locked: false,
             look: Look::Unsettled,
         }
@@ -2120,10 +2134,12 @@ mod tests {
             assert!(!goes(to_lead(), LEAD).await && !goes(to_lead(), ROOT).await);
             assert!(!goes(card(), ROOT).await);
             assert!(goes(Stage::GivenUp { at: now }, ROOT).await);
+            let at = now - GIVEN_UP_FOR;
+            assert!(!goes(Stage::GivenUp { at }, ROOT).await);
             // A path is one place on one host: only this host's own spawn made the tree here.
             let needs = |from| {
                 let (_d, tree, s, _) = asked(Some(from));
-                crate::retire::needs_yes(&s, "h", &tree).is_some()
+                crate::retire::old_here(&s, "h", &tree).is_some()
             };
             assert!(needs("other") && !needs("h"));
             assert_eq!(asked(Some("other")).3, None);
@@ -2134,6 +2150,49 @@ mod tests {
         let _line = fleet_was_first();
         assert_eq!(asked(None).3.as_deref(), Some(LEAD));
         assert!(goes(to_lead(), LEAD).await && goes(card(), ROOT).await);
+    }
+
+    /// #2968: the trees from before the fleet leave a card that was open when the host was
+    /// updated, and a number still means the tree the person saw under it.
+    #[test]
+    fn an_old_tree_leaves_the_card_and_an_answer_to_the_card_that_listed_it_counts() {
+        let now = Utc::now();
+        let old = |path: &str| Tree {
+            old: true,
+            ..tree(path, None, None)
+        };
+        let trees = [old("/w/a"), tree("/w/b", None, None), old("/w/c")];
+        let all = ["/w/a", "/w/b", "/w/c"];
+        let ledger = |raised| Ledger {
+            trees: all
+                .map(|p| (p.to_string(), Stage::Card { asked: true }))
+                .into(),
+            raised: Some(raised),
+            applied: None,
+        };
+        let open = card("c1", &all, None);
+        let (steps, after) = plan(&trees, ledger(now), Some(&open), now);
+        assert_eq!(steps, [], "within the hour the open card stands");
+        let given = card("c1", &all, Some("give up 2; keep 3"));
+        let (_, after) = plan(&trees, after, Some(&given), now);
+        assert_eq!(after.trees["/w/a"], Stage::Card { asked: true });
+        assert_eq!(after.trees["/w/b"], Stage::GivenUp { at: now });
+        assert_eq!(after.trees["/w/c"], Stage::Kept);
+
+        let past = now - CARD_EVERY * 2;
+        let (steps, _) = plan(&trees, ledger(past), Some(&open), now);
+        let next = Step::Raise(vec!["/w/b".into()]);
+        assert_eq!(steps, [Step::Withdraw("c1".into()), next]);
+        let (steps, _) = plan(&[old("/w/a")], ledger(past), Some(&open), now);
+        assert_eq!(steps, [Step::Withdraw("c1".into())]);
+        // One the person gave up on the old card may still go.
+        let given = card("c1", &all, Some("give up 1"));
+        let (_, after) = plan(&trees, ledger(past), Some(&given), now);
+        assert_eq!(after.trees["/w/a"], Stage::GivenUp { at: now });
+        // It stays so, for `doctor`: it comes back on no card.
+        let (steps, after) = plan(&trees[..1], after, None, now + GIVEN_UP_FOR * 2);
+        assert_eq!(steps, []);
+        assert_eq!(after.trees["/w/a"], Stage::GivenUp { at: now });
     }
 
     #[test]
