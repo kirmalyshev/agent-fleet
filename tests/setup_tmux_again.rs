@@ -283,28 +283,36 @@ fn a_coordinator_that_leaves_the_queue_late_has_time_to_start() {
         return;
     };
     home.env.push(("AGENT_FLEET_TEST_QUEUE_S", "3"));
-    home.env.push(("AGENT_FLEET_TEST_ROLE_WAIT_S", "45"));
-    // The wait for the start itself is long: only the first one has to be too short for it.
-    home.env.push(("AGENT_FLEET_TEST_LEFT_QUEUE_WAIT_S", "300"));
-    std::fs::write(home.at("h/start-s"), "50").unwrap();
+    // Two lengths, so that the line says which of the waits it gives; neither is to run out.
+    home.env.push(("AGENT_FLEET_TEST_ROLE_WAIT_S", "290"));
+    home.env.push(("AGENT_FLEET_TEST_LEFT_QUEUE_WAIT_S", "310"));
+    let held = home.at("h/start-held");
+    std::fs::write(&held, "").unwrap();
     home.limit_load("0.000001");
-    let out = std::thread::scope(|scope| {
-        let setup = scope.spawn(|| home.setup(&[]));
-        soon("queued", || {
-            let state = home.agent_fleet(&["state", "--json"]).1;
-            let state = serde_json::from_str::<serde_json::Value>(&state).ok()?;
-            state["queued"].as_object()?.keys().next().map(drop)
-        });
-        // The start alone, 50 s, is longer than the whole first wait of 45 s, and the turn comes
-        // well inside that (a pass every 3 s, on a host that looks every 5 s).
-        home.limit_load("100000.0");
-        setup.join().unwrap()
-    });
-    let said = String::from_utf8_lossy(&out.stdout);
+    let (at, port) = (home.at("said"), home.port.to_string());
+    let mut setup = home
+        .command(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["setup", "--program", "claude", "--port", &port])
+        .args(["--agreed", "work-without-asking"])
+        .stdout(std::fs::File::create(&at).unwrap())
+        .spawn()
+        .unwrap();
+    home.watch.process(setup.id());
+    let said = || std::fs::read_to_string(&at).unwrap();
+    let shows = |line: &str| soon(line, || said().contains(line).then_some(()));
+    shows("waiting up to 290 s in case it can start");
+    home.limit_load("100000.0");
+    // The start is held until then, so it is this line that ends the first wait, not the clock.
+    shows("the coordinator left the queue: ");
+    std::fs::remove_file(&held).unwrap();
+    let ended = setup.wait().unwrap();
+    let said = said();
     assert!(
-        out.status.success() && said.contains("the coordinator left the queue"),
+        ended.success() && said.contains("the coordinator is up"),
         "{said}"
     );
+    let own = said.lines().find(|l| l.contains("left the queue: "));
+    assert!(own.unwrap().contains("310 s"), "{said}");
 }
 
 /// The port `port` bound and not listening: taken between the choice and the hub's start.

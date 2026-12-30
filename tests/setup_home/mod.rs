@@ -14,8 +14,8 @@ case "$*" in
   --version) echo "1.0.0 (stand-in)"; exit 0 ;;
 esac
 box() { printf '%s\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; }
-# A test makes the start slow: no prompt box until then.
-[ -f "$HOME/start-s" ] && sleep "$(cat "$HOME/start-s")"
+# A test holds the start: no prompt box while that file is there.
+while [ -f "$HOME/start-held" ]; do sleep 0.2; done
 box
 while IFS= read -r line; do
   # The bash of a Mac (3.2) refuses a fraction: it would take a long prompt line by line.
