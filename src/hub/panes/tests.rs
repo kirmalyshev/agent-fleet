@@ -1690,7 +1690,7 @@ async fn held_until(rig: &Rig, socket: &mut Socket, back: impl FnOnce(&mut Mux))
     rig.away(false);
 }
 
-/// Every held key up to 5 is named as not sent, the first of them with `reason`.
+/// Every held key up to 5 is named as not sent, with `reason`.
 async fn none_is_typed(rig: &Rig, socket: &mut Socket, reason: &str, of: &str) {
     let mut named = Vec::new();
     while named.last() != Some(&5) {
@@ -1700,16 +1700,16 @@ async fn none_is_typed(rig: &Rig, socket: &mut Socket, reason: &str, of: &str) {
             (&json!("refused"), &json!("not_sent")),
             "{of}: {no}"
         );
-        if named.is_empty() {
-            assert_eq!(no["reason"], reason, "{of}");
-        }
+        // The page shows the last one.
+        assert_eq!(no["reason"], reason, "{of}");
         named.extend(no["from"].as_u64().unwrap()..=no["n"].as_u64().unwrap());
     }
     assert_eq!(named, [1, 2, 3, 4, 5], "{of}");
     assert_eq!(rig.typed(), "", "{of}");
 }
 
-const ASKED: &str = "the agent waits at a prompt";
+const ASKED: &str = "the pane did not answer for a moment and the agent asks something now: \
+                     look, then type it again";
 
 /// #2879: one of each shape that `dialog_open` knows; its own tests hold the variants.
 #[tokio::test]
@@ -1808,10 +1808,7 @@ async fn a_key_that_waited_for_a_moment_is_not_typed_into_a_question_that_came_u
     tokio::time::sleep(Duration::from_millis(20)).await;
     rig.mux.lock().unwrap().screen = "Sure?\n❯ 1. Yes".into();
     rig.away(false);
-    for (n, reason) in [
-        (1, ASKED),
-        (2, "what was typed before it did not go through"),
-    ] {
+    for (n, reason) in [(1, ASKED), (2, ASKED)] {
         assert_eq!(
             said(&mut socket).await,
             json!({"type": "refused", "reason": reason, "from": n, "n": n, "fate": "not_sent"})

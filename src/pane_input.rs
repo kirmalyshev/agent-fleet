@@ -301,6 +301,10 @@ enum Call<'a> {
 
 /// Of what waited behind a call that was given up.
 const BEHIND: &str = "what was typed before it did not go through";
+/// Of what was held and is not typed into a question: its writer did nothing wrong. Said of all
+/// that waited behind it too, as a page shows the last refusal.
+const ASKS_NOW: &str = "the pane did not answer for a moment and the agent asks something now: \
+                        look, then type it again";
 
 /// How long one call has, from its first try, to go out: under `view`'s `FAILING`, so what was not
 /// typed is named on the view it was typed into, and under [`LATE_MS`]. And the pause between two
@@ -420,7 +424,7 @@ async fn no_question(gate: &impl Gate, target: &View, until: Instant) -> Result<
     };
     let asks = asks.inspect_err(|fault| gate.failures().note(Step::Check, fault))?;
     if asks || gate.blocked() {
-        return Err(AT_PROMPT.into());
+        return Err(ASKS_NOW.into());
     }
     Ok(())
 }
@@ -583,6 +587,7 @@ pub(crate) async fn type_in<M: From<String> + Send>(
     // How much had come in when a call was given up: none of it is typed after a gap that its
     // writer had not seen, and none has tries of its own.
     let mut behind = 0_usize;
+    let mut why_behind = BEHIND;
     // How much had come in when a held call was typed: held as well.
     let mut waiting = 0_usize;
     let mut how = None;
@@ -641,7 +646,7 @@ pub(crate) async fn type_in<M: From<String> + Send>(
         }
         let is_typed = input.is_typed();
         let took = match is_behind && is_typed {
-            true => Took::failed(Fault::from(BEHIND)),
+            true => Took::failed(Fault::from(why_behind)),
             false => typist.take(input, beat, &held).await,
         };
         let queued = inputs.len() + usize::from(next_up.is_some());
@@ -651,6 +656,10 @@ pub(crate) async fn type_in<M: From<String> + Send>(
             let gave_up = matches!(took, Took::Failed { gave_up: true, .. });
             if gave_up || is_refused && held.wait().is_some() {
                 (behind, waiting) = (queued, 0);
+                why_behind = match &took {
+                    Took::Failed { fault, .. } if fault.why == ASKS_NOW => ASKS_NOW,
+                    _ => BEHIND,
+                };
             } else if let Some(wait) = held.now() {
                 (waiting, how) = (queued, Some(wait));
             }
