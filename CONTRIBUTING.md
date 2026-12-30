@@ -253,6 +253,7 @@ installers goes there.
 | `src/writers.rs` | `WRITERS_ON`, the one switch over what would write something new of #2823 (links, rules, a merge mode): off until every hub and host reads it. The board learns it from the hub. |
 | `src/adopt.rs` | `adopt`: re-register a live herdr pane as a named agent (pure plan check; the host's tick that registers it). |
 | `src/idle.rs` | `[idle]`: rings a lead about an idle, held or hand-started agent; retires a finished one. The host's `idle`, `still_waiting` and `tell_unblocked` passes. |
+| `src/work_ended.rs` | What ends the work of an agent for the cleanup and its lead's `retire`: a task, its own merged PR, or a task that is another's now |
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. The host's `slow` pass. |
 | `src/ci_time.rs` | #2012: the coordinator tick reads how long each all-green head's checks took into its `pr.state`, with the required names kept a day in `ci-required.json`, and owes the CI lead the tell when they got slower. |
 | `src/chores.rs` | `[chores]`: nudges for a stuck agent, the spawn queue, the sweep command. |
@@ -350,6 +351,7 @@ installers goes there.
 | `src/limits.rs` | The limits on agents' memory and tasks (#2216), switched off by default: the `[limits]` settings, the line that moves each command into a scope of its own, the slices' limits and the merge gate's. |
 | `src/limits/outside.rs` | A hub, host or multiplexer server started by a limited agent's command leaves that command's scope (#2216). |
 | `src/merge/labels.rs` | `[merge] label_checks` (#1563): the check runs a PR's labels ask for at the head that merges, read at admission and again before the merge. |
+| `src/merge/line.rs` | The line of the merges that wait for a repository's gate lock, in the order they were asked for (#2979). |
 | `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
 | `src/merge/stack.rs` | `merge --batch` (#2006): which PRs go in, their stack, the gate on it, each PR landed only as covered, and the host ending a batch whose runner died. |

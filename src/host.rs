@@ -298,6 +298,8 @@ pub(crate) struct Host {
     /// Lists a repository's open PRs for a rule's retire (#1444): `worktree::open_heads`; a
     /// test's says none.
     pub(crate) open_heads: Mutex<OpenHeads>,
+    /// Lists the merged PRs of a branch (#2797): `retire::merged_prs`; a test's says none.
+    pub(crate) merged_prs: Mutex<Arc<crate::retire::MergedPrs>>,
     /// Per task.ended candidate: when its PRs were last looked up, and whether one kept it.
     pub(crate) pr_looked: Mutex<BTreeMap<String, (DateTime<Utc>, bool)>>,
     /// The lookup a pass left running (#2830): a later pass takes its answer.
@@ -791,6 +793,11 @@ impl Host {
             } else {
                 crate::worktree::open_heads
             })),
+            merged_prs: Mutex::new(if cfg!(test) {
+                Arc::new(|_: &str, _: &str| Ok(Vec::new()))
+            } else {
+                Arc::new(crate::retire::merged_prs)
+            }),
             pr_looked: Default::default(),
             pr_asking: Default::default(),
             handoffs_tried: Default::default(),

@@ -158,7 +158,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
-| | `merge.waiting` | why (`kind`: `self_update` {target}, `gate` {pr}, `other` {text}; a new reason is `other` until every reader has its own kind) — what holds the asked merge back. The host says it once the wait is 10 s long, then only when the kind or its subject changes. Kept on the request while its gate has not started (`merge.started`, or `job.started`, with `re` = the request) and it has no result; after either it changes nothing. The waiting `merge` and `ps` print it. Read by every reader | re = the request | host |
+| | `merge.waiting` | why (`kind`: `self_update` {target}, `gate` {pr, place?, since?}, `other` {text}; a new reason is `other` until every reader has its own kind) — what holds the asked merge back. The host says it once the wait is 10 s long, then only when the kind or its subject changes. Kept on the request while its gate has not started (`merge.started`, or `job.started`, with `re` = the request) and it has no result; after either it changes nothing. The waiting `merge` and `ps` print it. Read by every reader | re = the request | host |
 | | `merge.started` | — the gate of the asked merge started, so it waits no more. The host writes it when it sees the gate start, and no `job.started` is written for one; a gate that ends within a second may have none, and its result clears the wait. Read by every reader | re = the request | host |
 | | `merge.result` | ok, text | re = the request | host |
 | | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; it ends the PR lifecycle attempt that existed when it was written. One with no `commit` is of a PR found closed: its end is a close, not a merge, and `flow` counts no lead time for it (#1223). A merged PR always has one, also when it was merged at another head (`sha` is then that head) or the server names no merge commit (the head) (#2714). The terminal value keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot and spooled READY, review or verdict events of the ended attempt fold to no change. A merge is for good: a READY after it changes nothing | | agent, host |
@@ -1347,6 +1347,11 @@ set like a hand-over's, so a retry or second writer is the same event.
 A tell that is dead, or in a digest the host wrote and does not fold yet, stays out of the next
 digest and holds back no other. A digest not folded 60 s after it was written never folds (the hub
 refused that event before, which is final): its tells then ring as themselves (#2972).
+A digest dated later than the host's clock starts no window. Whatever keeps the digest away, a tell
+is held at most `digest_sec` and one pass (10 s), counted on the host's own clock from when that host
+first held it, a restart of the host starting the count again: then the oldest one rings as itself,
+is in no later digest of that host, and the host's log says why no digest came. Its `read` brings
+the others too, so the next one rings only after one more window without a digest.
 A letter whose id is made from its tells (a dead letter, a dropped quiet tell, the digest of stale
 reports, an `UNREAD`) and that the host does not fold is written again once an hour, not at every pass.
 A member's `msg.read` written while the tell still waited for the window can land after the
@@ -1854,6 +1859,32 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   (the TUI does not), and then takes the replica, so that what it sends is spooled and what it
   checks is checked.
 
+## The line for the gate
+
+The merges of one repository that wait for its gate on one machine go in the order they were asked
+for (#2979, `src/merge/line.rs`). Beside the lock `agent-fleet-merge.lock` in the git common dir
+stands a folder `agent-fleet-merge.line` with one file per waiter, named by its time. Only the first
+live one tries the lock.
+
+- **The time.** A `merge.requested` counts by its event's `ts`, the asking host's clock; a merge run
+  on the gate's host by when it began, that host's clock. A time in the future is cut to now, once
+  per request: the cut value goes to the gate's process in `spec.json` (`asked`), where a restarted
+  host finds it. An asker whose clock is behind gains as much as it is behind. Equal times go by the
+  request's id.
+- **Who is in it.** Only a merge that tries for the lock. One that waits for its host's self-update,
+  for checks or for a place in the heavy queue is not, and comes back with its old time. A merge's
+  rebuild has that merge's place; a batch has the time it began, for all its rounds.
+- **Who has gone.** A waiter holds an flock on its own file, so a killed one is seen at once, and the
+  next that looks removes its file. One that ends in any other way removes it itself.
+- **One that lives and never tries**, as a stopped process: once the lock was free for 10 s the
+  second goes, after 20 s the third, and so on. The log says who was passed over; it keeps its place.
+- **No line.** A merge of a program from before the line polls the lock and may take it out of turn. A
+  line that cannot be read or written is no line: that merge polls too. A wait ends after 60 min, as
+  before.
+
+`place` (1 is the next) and `since` of a `merge.waiting` are read by every reader; no host writes them
+yet.
+
 ## The one order
 
 One order drives the heavy queue, the spawn queue, the members of a batch merge and the offers
@@ -2170,7 +2201,7 @@ how many worktrees may hold any of a set of resources at once.
 | `kept` | a `proc.kept` still holding (an `until` keep to its deadline, an `until`-less one while its owner is up or only briefly down), with the pid, its `why`, the owner — and the writer when it was the owner's lead or the lead naming an owner for an unowned pid — and `until` when set; or a `proc.service` ownership, shown `service <unit>`; either carries no kill hint |
 | `hog` | a process group no agent pane or held lock owned stayed at or over 50% CPU for three scans and at least 15 minutes, with its parent chain; while every member is a proved orphan and no member is named by a `proc.kept` record — one lapsed only by its owner being down never licences a stop — it carries the kill command, and once the host stopped one it stays visible for an hour |
 | `breach` | more worktrees hold a rule's resources than its `max`, while the rule lasts |
-| `undelivered` | tells to an up recipient pending 10 min (a `coordinator` tell counts for its holder); one per recipient, with the count, the oldest, and what the recipient is doing |
+| `undelivered` | tells to an up recipient pending 10 min (a `coordinator` tell counts for its holder); one per recipient, with the count, the oldest, and what the recipient is doing; also, from the command `doctor` alone and named by the host of the coordinator, two or more relayed tells never rung and past two digest windows (#2975) |
 | `queued` | a process waiting 10 min for a resource (`heavy` aside), with who holds it |
 | `held` | a run held 5 min by host load or memory (#246): a waiting seat in a watched lock whose scope line starts `held ` (the runner writes e.g. `held load 97.0 > 60`), so `ps` RESOURCE shows it. The host also tells the root coordinator once per seat (`INFO`, `ref` `held:<host>:<lock>:<pid>:<since>`), naming the busiest worktrees per agent with CPU%; the seat leaves `queued` |
 | `waiting` | a `heavy` ticket 30 min in the machine's queue, with its scope and its place |
@@ -4010,7 +4041,8 @@ the host's own retires and `setup` retiring the agent of its own test need no ca
 **With no card, a lead asks for the cleanup now.** A `retire <agent>` with no `--decide`, no
 `--replace-lead` and no card, run by an agent above `<agent>` in its chain, goes through when
 `<agent>` lacks nothing the `task.ended` cleanup asks: it is up, idle or done for 5 min, started by
-the fleet, has a task that ended, and nothing of `idle::ended_keeps` holds it. The command names
+the fleet, has a task that ended (or what stands for one, below), and nothing of
+`idle::ended_keeps` holds it. The command names
 what is missing. A refused lead is told to clear it and run it again, or to leave it to the
 cleanup, and a peer to ask the agent's lead; only the root coordinator is told of the card. When
 the hub took the write and holds no retire of it (the agent worked meanwhile, or one is open), the
@@ -4019,6 +4051,30 @@ as its own rule's ask (new work, open PRs, the tree, commits on no remote), and 
 the host also asks its settings (`auto_retire`, `exempt`, a program read from a file) and the pane
 (an empty input box, no list of sessions, no background shell). A host older than this rule skips
 those last two. A refusal there does not stop the cleanup's own ask later.
+
+**With no task that ended** (#2797) an agent's work has ended too, for a lead's `retire` with no
+card and for the cleanup by itself, in two cases (`src/work_ended.rs`):
+
+- *Its own merged pull request.* It has no task, and a pull request of its spawn's repository,
+  named by its `READY` or on its spawn's branch, merged after the spawn at the very head its tree
+  has. Before the close the host asks GitHub for that number, branch and head, and reads the tree's
+  head again. A close without a merge, a commit after it, and an answer that cannot be read keep
+  the agent, and the refusal says so. Not for a reviewer, a borrowed or in-place tree, an adopted
+  agent or one that leads.
+- *A task it gave back.* Every task it held in this life and does not any more is held or was
+  finished by another agent. While one is nobody's it stays, whoever released it, with one
+  exception: a lead above it, or the coordinator, took the task (`task.unassigned` by that agent);
+  then a lead's `retire` goes through, and the cleanup by itself waits. This is judged again right
+  before the close, while the agent is up: for one whose pane a restarted host closed already, the
+  proofs of the tree decide.
+
+By itself the cleanup also leaves such an agent when a lead above it, or the coordinator, sent it a
+`GO`, `FIX`, `ASK` or `REVIEW` after that, read or not: its next work may come by a tell alone.
+The state keeps both facts per agent (`given_back`, `lead_work`) until its life ends, and a given
+back task until the agent has it again.
+
+An unread `INFO` of its own direct lead, or of the one that lead followed, holds no `retire` that
+this lead asks for. Any other unread message does, and the cleanup by itself waits for each.
 
 **An agent long at its program's prompt** (#2891) cannot read, answer or finish anything, so the
 cleanup and a lead's `retire` with no card take it when it has no open task, its tree is clean and
@@ -5413,8 +5469,8 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    the reason. `git worktree lock` keeps one, and `AGENT_FLEET_KEEP_GATE_TREES` set in the
    merging host's environment keeps all. Either way a PR's own branch never judges itself. One
    gate runs at a time per repository on a machine (a lock in its git common dir, taken before the
-   checkout is read); a
-   gate must leave the checkout where it found it. `<base tree>/<gate> <head sha>` runs there with
+   checkout is read), and those that wait take it in the order they were asked for ([the line for
+   the gate](#the-line-for-the-gate)); a gate must leave the checkout where it found it. `<base tree>/<gate> <head sha>` runs there with
    `AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>`, `AGENT_FLEET_MERGE_BASE=<sha of the fetched origin/<base>>` (#1084) and, when given, `AGENT_FLEET_ALLOW_PIN_REWIND`, in its
    own process group; exit 0 passes, 60 min kills the group. Its exit status is the verdict: output a process it left still holds is read for 5 s more, then that process is named, and the group is killed only when one of them is still in it (#1487; the rebuild script the same). Without a gate: `gh pr checks
    --required`, waited on while they run (9 min); each must `pass` or be `skipping` and at least

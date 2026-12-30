@@ -1891,6 +1891,12 @@ running, or the command fails. A `--dry-run` or a failed tick does not count.
 Without the tick, red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is not
 refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
+Relayed tells to the coordinator go out as one digest per window (`[tells] digest_sec`, 300 seconds
+unless set). When two or more have waited over two windows and were not rung, `doctor` shows an
+`undelivered` finding with their number, since when, and the host that owes the digest. Only on the
+coordinator's host does it know that host's window: elsewhere it takes the default and says so, so a
+host with a longer window may be named there too early.
+
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
 role to a fresh session in the same herdr pane under the same name. A coordinator that sits in a
 chat in T3 Code is not rotated: for a fresh chat, in a terminal, `agent-fleet coordinator move

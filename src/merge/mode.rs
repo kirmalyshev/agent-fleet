@@ -297,6 +297,7 @@ mod tests {
             checkout,
             tick: std::time::Duration::ZERO,
             gh_limit: std::time::Duration::from_secs(5),
+            place: super::super::Place::now(),
         }
     }
 
@@ -1013,6 +1014,7 @@ mod server_tests {
             checkout: &checkout,
             tick: std::time::Duration::ZERO,
             gh_limit: std::time::Duration::from_secs(5),
+            place: super::super::Place::now(),
         };
         let held = async |mode: &str, head: &str, paths: &[&str]| {
             let mut cfg = super::super::of_base(&file(mode), &machine).unwrap();
@@ -1090,6 +1092,7 @@ mod server_tests {
             checkout: &checkout,
             tick: std::time::Duration::ZERO,
             gh_limit: std::time::Duration::from_secs(5),
+            place: super::super::Place::now(),
         };
         let held = async |mode: &str, state: &State| {
             let file = format!("[merge]\nmode = \"{mode}\"\n");
