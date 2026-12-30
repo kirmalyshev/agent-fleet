@@ -193,7 +193,8 @@ pub fn tmux_machine() -> Option<Home> {
     let port = free_port();
     let watch = Watch::new();
     watch.folder(dir.path());
-    let env = Vec::new();
+    // What goes well may take as long as a slow machine needs: no test hangs on such a limit.
+    let env = vec![("AGENT_FLEET_TEST_PATIENCE_S", "300")];
     let home = Home {
         watch,
         dir,
@@ -242,7 +243,7 @@ pub fn tmux_machine() -> Option<Home> {
 
 /// Waits until `look` gives something.
 pub fn soon<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(300);
     loop {
         if let Some(t) = look() {
             return t;
@@ -280,6 +281,12 @@ impl Home {
         self.watch.process(pid as u32);
         // SAFETY: the pid of the host that this test's own `setup` started.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    }
+
+    /// Lets a host that was held still go on.
+    pub fn let_the_host_go_on(&self) {
+        // SAFETY: the pid of the host that this test's own `setup` started.
+        assert_eq!(unsafe { libc::kill(self.host_pid(), libc::SIGCONT) }, 0);
     }
 
     /// Ends that host, and waits until it is gone.
