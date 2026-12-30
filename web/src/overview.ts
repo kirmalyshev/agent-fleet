@@ -74,7 +74,7 @@ function work(p: Period, changes: number): Box {
 function decisions({product, unnamed}: NonNullable<Period['decisions']>): Box {
   return {
     name: 'Your decisions', big: n(product), unit: 'about the product', small: 'what to build and how it looks',
-    how: unnamed ? {title: `At least ${n(product)}`, facts: [[`${of(unnamed, 'more answer of yours does', 'more answers of yours do')} not say what ${unnamed === 1 ? 'it is' : 'they are'} about.`, '']]} : undefined,
+    how: unnamed ? {title: `At least ${n(product)}`, facts: [[`We cannot tell what ${of(unnamed, 'more answer of yours is', 'more answers of yours are')} about.`, '']]} : undefined,
   };
 }
 

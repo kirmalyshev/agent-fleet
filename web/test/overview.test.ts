@@ -57,6 +57,6 @@ test('a kind a newer hub counts is said as other things, and the rows add up', (
 test('rows the hub left out are counted, and answers of no listed rule are said', () => {
   const field = {...fieldOf(), left_out: {changes: 1}};
   assert.match(overviewOf(didOf(), field, null)!.boxes[2].small, /, 300 changes merged$/);
-  assert.deepEqual(boxes({decisions: {product: 4, unnamed: 1}})[0].how, {title: 'At least 4', facts: [['1 more answer of yours does not say what it is about.', '']]});
+  assert.deepEqual(boxes({decisions: {product: 4, unnamed: 1}})[0].how, {title: 'At least 4', facts: [['We cannot tell what 1 more answer of yours is about.', '']]});
   assert.equal(boxes({decisions: {product: 4, unnamed: 0}})[0].how, undefined);
 });

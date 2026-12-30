@@ -9,7 +9,7 @@ import type {HTMLAttributes} from 'react';
 import type {Box, Overview} from '../overview.ts';
 import {BARE, TipBox, useTip, type Point} from './chart.tsx';
 
-function BoxCard({box, narrow, point}: {box: Box; narrow: boolean; point: Point}) {
+function BoxCard({box, narrow, tight, point}: {box: Box; narrow: boolean; tight: boolean; point: Point}) {
   const tip = box.how && point(box.how.title, box.how.facts);
   // The pointer over any part of the box shows how it is counted; a key or a finger takes the sign.
   const over = tip && ({onPointerMove: tip.onPointerMove, onPointerLeave: tip.onPointerLeave} as Pick<HTMLAttributes<HTMLDivElement>, 'onPointerMove' | 'onPointerLeave'>);
@@ -20,11 +20,11 @@ function BoxCard({box, narrow, point}: {box: Box; narrow: boolean; point: Point}
         <VStack gap={1}>
           <div style={{paddingInlineEnd: tip ? 24 : 0}}><Text color="secondary">{box.name}</Text></div>
           <div style={{display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', columnGap: 6}}>
-            {box.about && <Text type={narrow ? 'body' : 'large'} weight="bold">{box.about}</Text>}
-            <span style={{fontSize: narrow ? 40 : 56, fontWeight: 700, lineHeight: 1.05, letterSpacing: '-.03em', fontVariantNumeric: 'tabular-nums'}}>{box.big}</span>
-            <Text type={narrow ? 'body' : 'large'} weight="bold">{box.unit}</Text>
+            {box.about && <Text type={tight ? 'body' : 'large'} weight="bold">{box.about}</Text>}
+            <span style={{fontSize: narrow ? 40 : tight ? 48 : 56, fontWeight: 700, lineHeight: 1.05, letterSpacing: '-.03em', fontVariantNumeric: 'tabular-nums'}}>{box.big}</span>
+            <Text type={tight ? 'body' : 'large'} weight="bold">{box.unit}</Text>
           </div>
-          {box.small && <Text type={narrow ? 'supporting' : 'body'} color="secondary">{box.small}</Text>}
+          {box.small && <Text type={tight ? 'supporting' : 'body'} color="secondary">{box.small}</Text>}
         </VStack>
       </Card>
       {tip && (
@@ -40,13 +40,15 @@ function BoxCard({box, narrow, point}: {box: Box; narrow: boolean; point: Point}
 export function OverviewBoxes({overview: {boxes, row}}: {overview: Overview}) {
   const {tip, point} = useTip();
   const narrow = useMediaQuery('(max-width: 640px)');
+  // Three boxes beside the menu: smaller words keep each on its line.
+  const tight = useMediaQuery('(max-width: 1360px)');
   if (!boxes.length && !row.length) return <Text color="secondary">Nothing yet. The first finished task will stand here.</Text>;
   const columns = Math.max(1, Math.min(boxes.length, narrow ? 2 : 3));
   return (
     <VStack gap={3}>
       {boxes.length > 0 && (
         <div style={{display: 'grid', gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gridAutoRows: '1fr', gap: narrow ? 8 : 12}}>
-          {boxes.map(box => <BoxCard key={box.name} box={box} narrow={narrow} point={point} />)}
+          {boxes.map(box => <BoxCard key={box.name} box={box} narrow={narrow} tight={tight} point={point} />)}
         </div>
       )}
       {row.length > 0 && (
