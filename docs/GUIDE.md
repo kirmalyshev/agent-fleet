@@ -1162,8 +1162,8 @@ from Homebrew's `flock` formula), and end it to release.
 
 ### Before you go back to an older version
 
-An older program does not know what a newer one let you write. Before you go back to 0.1.10 or
-older:
+An older program does not know what a newer one let you write. `agent-fleet prepare-downgrade`
+says for every key which versions refuse it. Before you go back to 0.1.10 or older:
 
 - Run `agent-fleet rules --undo --all` if you ever ran `rules --take`
   ([your own rules](#your-own-rules-and-the-programs)).
@@ -1175,6 +1175,9 @@ older:
   mode` (also under `[merge.repos]`), `[review] also`, `readers` and `one_more_for`, `[tells]
   quiet_to_leads`, `[coordinator] force_lead_handover`, `[classes]`, `[roles]`, `[decide]`.
   0.1.10 refuses a file that has any of them.
+
+0.1.11 and 0.1.12 know all of these. They refuse `[widen]` and `[profiles.<name>.widen]`, as every
+older version does: take those out before you go back to 0.1.12 or older.
 
 If one stays in the machine's file, no agent starts: `spawn` refuses, and its error names the
 setting. With `[merge] mode` no merge goes through either. With `[tells] quiet_to_leads` or

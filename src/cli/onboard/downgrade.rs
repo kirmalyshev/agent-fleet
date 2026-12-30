@@ -11,22 +11,47 @@ use toml::{Table, Value};
 use super::Ctx;
 use crate::fleet_config::MergeMode;
 
-/// The newest release that reads none of the keys.
-const OLDER: &str = "0.1.10";
+/// The newest release without what #2823 added: it reads none of those keys, knows no
+/// `--estimate`, and takes nothing from the machine's file for a repository that has its own.
+const BEFORE: &str = "0.1.10";
 
-/// Whether the key at `path` is one an older release refuses the file for.
-fn refused(path: &[String]) -> bool {
-    let p: Vec<&str> = path.iter().map(String::as_str).collect();
-    matches!(
-        p.as_slice(),
-        ["classes" | "roles" | "decide" | "widen", ..]
-            | ["profiles", _, "widen", ..]
-            | ["merge", "mode", ..]
-            | ["merge", "repos", _, "mode", ..]
-            | ["review", "also" | "readers" | "one_more_for", ..]
-            | ["tells", "quiet_to_leads", ..]
-            | ["coordinator", "force_lead_handover", ..]
-    )
+/// Every key an older release refuses the file for, each with the newest release that does, as
+/// the releases' own tags have it. A `*` is any name; a key covers what stands under it.
+const REFUSED: [(&str, &str); 12] = [
+    ("classes", BEFORE),
+    ("roles", BEFORE),
+    ("decide", BEFORE),
+    ("widen", "0.1.12"),
+    ("profiles.*.widen", "0.1.12"),
+    ("merge.mode", BEFORE),
+    ("merge.repos.*.mode", BEFORE),
+    ("review.also", BEFORE),
+    ("review.readers", BEFORE),
+    ("review.one_more_for", BEFORE),
+    ("tells.quiet_to_leads", BEFORE),
+    ("coordinator.force_lead_handover", BEFORE),
+];
+
+/// The newest release that refuses a file for the key at `path`; `None` where every one reads it.
+fn refused(path: &[String]) -> Option<&'static str> {
+    let fits = |key: &str| {
+        let parts: Vec<&str> = key.split('.').collect();
+        parts.len() <= path.len() && parts.iter().zip(path).all(|(k, p)| *k == "*" || k == p)
+    };
+    REFUSED
+        .iter()
+        .find(|(key, _)| fits(key))
+        .map(|(_, up_to)| *up_to)
+}
+
+/// The later of two releases, by their numbers.
+fn later(a: &'static str, b: &'static str) -> &'static str {
+    let numbers = |v: &str| {
+        v.split('.')
+            .map(|n| n.parse().unwrap_or(0))
+            .collect::<Vec<u64>>()
+    };
+    if numbers(b) > numbers(a) { b } else { a }
 }
 
 /// The paths of the values `t` holds; an empty table is one.
@@ -65,7 +90,7 @@ fn header(line: &str) -> Vec<String> {
 fn without(t: &mut Table, at: &mut Vec<String>) {
     t.retain(|k, v| {
         at.push(k.to_string());
-        let keep = !refused(at) && {
+        let keep = refused(at).is_none() && {
             if let Value::Table(sub) = v {
                 without(sub, at);
                 !sub.is_empty()
@@ -83,6 +108,8 @@ fn without(t: &mut Table, at: &mut Vec<String>) {
 struct Gone {
     line: usize,
     shown: String,
+    /// The newest release that refuses it.
+    up_to: &'static str,
 }
 
 /// `src` without what an older release refuses, and what went. Fails where that cannot be done
@@ -103,11 +130,12 @@ fn taken_out(src: &str) -> Result<(String, Vec<Gone>)> {
         }
         if line.starts_with('[') {
             table = header(line);
-            block = refused(&table).then(|| {
+            block = refused(&table).map(|up_to| {
                 keep[i] = false;
                 gone.push(Gone {
                     line: i + 1,
                     shown: format!("[{}]", table.join(".")),
+                    up_to,
                 });
                 gone.len() - 1
             });
@@ -125,15 +153,21 @@ fn taken_out(src: &str) -> Result<(String, Vec<Gone>)> {
         };
         let mut paths = Vec::new();
         leaves(&entry, &mut table.clone(), &mut paths);
-        let of = paths.iter().filter(|p| refused(p)).count();
-        if of == paths.len() && of > 0 {
+        let of: Vec<&str> = paths.iter().filter_map(|p| refused(p)).collect();
+        if of.len() == paths.len()
+            && let Some(up_to) = of.into_iter().reduce(later)
+        {
             keep[i..end].fill(false);
             if block.is_none() {
                 let shown = match table.is_empty() {
                     true => line.to_string(),
                     false => format!("[{}] {line}", table.join(".")),
                 };
-                gone.push(Gone { line: i + 1, shown });
+                gone.push(Gone {
+                    line: i + 1,
+                    shown,
+                    up_to,
+                });
             }
         }
         i = end;
@@ -153,7 +187,7 @@ fn taken_out(src: &str) -> Result<(String, Vec<Gone>)> {
     let after: Table = out.parse().context("what is left is not TOML")?;
     let mut left = Vec::new();
     leaves(&after, &mut Vec::new(), &mut left);
-    if left.iter().any(|p| refused(p)) || said(&out)? != said(src)? {
+    if left.iter().any(|p| refused(p).is_some()) || said(&out)? != said(src)? {
         bail!("cannot take the keys out line by line; edit the file by hand");
     }
     Ok((out, gone))
@@ -201,7 +235,7 @@ struct Found {
 #[derive(Debug, PartialEq)]
 enum Theirs {
     Refused {
-        keys: Vec<String>,
+        keys: Vec<(&'static str, String)>,
         /// No `brief`, and more than an addition: refused for that alone.
         no_brief: bool,
         /// What a file that is more than an addition lacks of its own `profiles` and `rules`:
@@ -211,10 +245,11 @@ enum Theirs {
     Unreadable,
 }
 
-/// The key at `path` as a person finds it; `[classes]`, `[roles]` and `[decide]` go whole.
+/// The key at `path` as a person finds it; `[classes]`, `[roles]`, `[decide]` and `[widen]` go
+/// whole.
 fn named(path: &[String]) -> String {
     match path {
-        [whole, ..] if ["classes", "roles", "decide"].contains(&whole.as_str()) => {
+        [whole, ..] if ["classes", "roles", "decide", "widen"].contains(&whole.as_str()) => {
             format!("[{whole}]")
         }
         [table @ .., key] if !table.is_empty() => format!("[{}] {key}", table.join(".")),
@@ -229,9 +264,8 @@ fn theirs(text: &str) -> Option<Theirs> {
     };
     let mut paths = Vec::new();
     leaves(&t, &mut Vec::new(), &mut paths);
-    let mut keys: Vec<String> = (paths.iter())
-        .filter(|p| refused(p))
-        .map(|p| named(p))
+    let mut keys: Vec<(&str, String)> = (paths.iter())
+        .filter_map(|p| Some((refused(p)?, named(p))))
         .collect();
     keys.dedup();
     let whole = !crate::fleet_config::is_addition(text);
@@ -271,11 +305,25 @@ fn repo_files(checkout: &Path) -> Vec<(String, Theirs)> {
 }
 
 const FIRST: &str = "This command does not install the older version. Do all of this before \
-                     0.1.10 (or older) starts: with any of these keys no agent starts there, and \
-                     with some of them its host does not start either, and its hub runs without \
-                     your fleet.toml, on defaults, and says nothing.";
+                     it starts: with a key it refuses no agent starts there, and with some of \
+                     them its host does not start either, and its hub runs without your \
+                     fleet.toml, on defaults, and says nothing.";
 
 const COSTS: &str = "These settings stop counting as soon as they are out, on this version too.";
+
+/// The releases named, each once, the newest first.
+fn releases<'a>(all: impl Iterator<Item = &'static str>) -> Vec<&'static str> {
+    let mut all: Vec<&str> = all.collect();
+    all.sort_by_key(|v| {
+        std::cmp::Reverse(
+            v.split('.')
+                .map(|n| n.parse().unwrap_or(0))
+                .collect::<Vec<u64>>(),
+        )
+    });
+    all.dedup();
+    all
+}
 
 /// The report: every step that applies, in the order to take them, each command naming the
 /// fleet `instance`.
@@ -299,13 +347,19 @@ fn report(f: &Found, applied: bool, instance: &str) -> String {
         let mut s = String::from("Run: agent-fleet prepare-downgrade --apply\n");
         for choice in &f.choices {
             s += &format!(
-                "   Your merge choice, \"{choice}\", goes too: {OLDER} does not know it. There a \
+                "   Your merge choice, \"{choice}\", goes too: {BEFORE} does not know it. There a \
                  lead's yes and the checks are enough to merge.\n"
             );
         }
-        s += &format!("   {}: {OLDER} and older refuse:\n", f.file.display());
-        for g in &f.gone {
-            s += &format!("     line {}  {}\n", g.line, g.shown);
+        let releases = releases(f.gone.iter().map(|g| g.up_to));
+        for up_to in &releases {
+            s += &format!("   {}: {up_to} and older refuse:\n", f.file.display());
+            for g in f.gone.iter().filter(|g| g.up_to == *up_to) {
+                s += &format!("     line {}  {}\n", g.line, g.shown);
+            }
+        }
+        if releases.len() > 1 {
+            s += "   `--apply` takes all of them out, whichever version you go back to.\n";
         }
         s += &format!("   {COSTS}");
         steps.push(s);
@@ -316,16 +370,16 @@ fn report(f: &Found, applied: bool, instance: &str) -> String {
             true => "Still to do",
             false => "Before this machine goes back",
         };
-        out += &format!("{head} to {OLDER} or older, in this order:\n");
+        // The newest release anything here is for: rules.md is of no one release.
+        let newest = f.gone.iter().map(|g| g.up_to).fold(BEFORE, later);
+        out += &format!("{head} to {newest} or older, in this order:\n");
         for (n, s) in steps.iter().enumerate() {
             out += &format!("{}. {s}\n", n + 1);
         }
     }
     if !f.repos.is_empty() {
-        out += &format!(
-            "Files of a repository, which this command does not change; mend these in the \
-             repository, as {OLDER} and older refuse them:\n"
-        );
+        out += "Files of a repository, which this command does not change; mend these in the \
+                repository:\n";
     }
     for (file, what) in &f.repos {
         match what {
@@ -337,15 +391,22 @@ fn report(f: &Found, applied: bool, instance: &str) -> String {
                 no_brief,
                 lacks,
             } => {
-                if !keys.is_empty() {
-                    out += &format!("  {file}: take out {}\n", keys.join(", "));
+                for up_to in releases(keys.iter().map(|(up_to, _)| *up_to)) {
+                    let of: Vec<&str> = (keys.iter())
+                        .filter(|(mine, _)| *mine == up_to)
+                        .map(|(_, key)| key.as_str())
+                        .collect();
+                    out += &format!(
+                        "  {file}: {up_to} and older refuse {}: take them out\n",
+                        of.join(", ")
+                    );
                 }
                 if *no_brief {
-                    out += &format!("  {file}: no `brief`, so {OLDER} refuses it\n");
+                    out += &format!("  {file}: no `brief`, so {BEFORE} refuses it\n");
                 }
                 if let Some(what) = lacks {
                     out += &format!(
-                        "  {file}: no {what} of its own, so {OLDER} has nothing to start an \
+                        "  {file}: no {what} of its own, so {BEFORE} has nothing to start an \
                          agent with there\n"
                     );
                 }
@@ -356,15 +417,15 @@ fn report(f: &Found, applied: bool, instance: &str) -> String {
         && !f.rules
     {
         out += &format!(
-            "{} is your own and names --estimate, which {OLDER} refuses: take that passage out, \
+            "{} is your own and names --estimate, which {BEFORE} refuses: take that passage out, \
              and keep the rest.\n",
             file.display()
         );
     }
     let needed = !out.is_empty();
-    // 0.1.10 reads the seat file and the services record as this version writes them.
+    // [`BEFORE`] reads the seat file and the services record as this version writes them.
     if f.chat || f.services {
-        out += &format!("Only if you go back further than {OLDER}:\n");
+        out += &format!("Only if you go back further than {BEFORE}:\n");
         if f.chat {
             out += "  Run: agent-fleet coordinator move --to herdr\n     an older version does \
                     not see the chat and may start a second coordinator\n";
@@ -375,7 +436,10 @@ fn report(f: &Found, applied: bool, instance: &str) -> String {
         }
     }
     if !needed {
-        out = format!("{}: nothing {OLDER} refuses.\n{out}", f.file.display());
+        out = format!(
+            "{}: nothing an older version refuses.\n{out}",
+            f.file.display()
+        );
     }
     if !out.starts_with(&f.file.display().to_string()) {
         out = format!("{FIRST}\n{out}");
@@ -386,9 +450,9 @@ fn report(f: &Found, applied: bool, instance: &str) -> String {
     {
         let file = file.display();
         out += &format!(
-            "After {OLDER} is installed:\n  {file} tells the coordinator to say --estimate, \
-             which {OLDER} refuses. Run: mv '{file}' '{file}.newer'\n  Run: agent-fleet init\n     \
-             it writes {OLDER}'s own text and keeps the other files\n"
+            "After {BEFORE} is installed:\n  {file} tells the coordinator to say --estimate, \
+             which {BEFORE} refuses. Run: mv '{file}' '{file}.newer'\n  Run: agent-fleet init\n     \
+             it writes {BEFORE}'s own text and keeps the other files\n"
         );
     }
     if (needed || f.chat || f.services || f.coordinator.is_some()) && !applied {
@@ -568,8 +632,8 @@ kind = "claude"
             .collect()
     }
 
-    /// Every key of these tables is one [`OLDER`] reads, listed here, or one [`refused`] takes
-    /// out. A new key goes into `refused`, not into these lists.
+    /// Every key of these tables is one [`BEFORE`] reads, listed here, or one [`REFUSED`] names
+    /// with its release. A new key goes into `REFUSED`, not into these lists.
     #[test]
     fn every_key_an_older_release_refuses_is_known() {
         use crate::fleet_config as c;
@@ -609,8 +673,8 @@ kind = "claude"
                     .map(String::from)
                     .collect();
                 assert!(
-                    read.split_whitespace().any(|k| k == key) || refused(&path),
-                    "{OLDER} refuses `{}`: add it to `refused`",
+                    read.split_whitespace().any(|k| k == key) || refused(&path).is_some(),
+                    "`{}` is new: add it to `REFUSED` with the newest release that refuses it",
                     path.join(".")
                 );
             }
@@ -660,6 +724,38 @@ kind = "claude"
     }
 
     #[test]
+    fn going_back_to_0_1_12_is_about_widen_and_not_about_classes() {
+        let text = "[classes]\nstrong = [\"o\"]\n\n[widen]\nlimit = \"off\"\n\n\
+                    [profiles.p]\nkind = \"claude\"\nwiden = { limit = \"off\" }\n";
+        let (_, gone) = taken_out(text).unwrap();
+        let of = |up_to| {
+            let mine = gone.iter().filter(|g| g.up_to == up_to);
+            mine.map(|g| g.shown.as_str()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of("0.1.12"),
+            ["[widen]", "[profiles.p] widen = { limit = \"off\" }"]
+        );
+        assert_eq!(of(BEFORE), ["[classes]"]);
+        let found = Found {
+            file: "/c/fleet.toml".into(),
+            gone,
+            repos: vec![("/r/fleet.toml".into(), theirs(text).unwrap())],
+            ..Found::default()
+        };
+        let said = report(&found, false, "default");
+        let at = |what: &str| said.find(what).unwrap_or_else(|| panic!("{what}: {said}"));
+        assert!(at("goes back to 0.1.12 or older") < at("/c/fleet.toml: 0.1.12 and older refuse:"));
+        assert!(at("[widen]") < at("/c/fleet.toml: 0.1.10 and older refuse:"));
+        assert!(at("/c/fleet.toml: 0.1.10 and older refuse:") < at("[classes]"));
+        at("takes all of them out");
+        at(
+            "/r/fleet.toml: 0.1.12 and older refuse [profiles.p.widen] limit, [widen]: take them out\n",
+        );
+        at("/r/fleet.toml: 0.1.10 and older refuse [classes]: take them out\n");
+    }
+
+    #[test]
     fn the_steps_stand_in_order_and_nothing_says_so() {
         let file = PathBuf::from("/c/fleet.toml");
         let none = Found {
@@ -668,7 +764,7 @@ kind = "claude"
         };
         assert_eq!(
             report(&none, false, "default"),
-            "/c/fleet.toml: nothing 0.1.10 refuses.\n"
+            "/c/fleet.toml: nothing an older version refuses.\n"
         );
         let all = Found {
             file,
@@ -699,7 +795,7 @@ kind = "claude"
         at(COSTS);
         assert!(at("further than 0.1.10") < at("After 0.1.10 is installed"));
         assert!(at("mv '/c/coordinator.md'") < at("Run: agent-fleet init"));
-        at("/r/fleet.toml: take out [merge] mode\n");
+        at("/r/fleet.toml: 0.1.10 and older refuse [merge] mode: take them out\n");
         at("/s/fleet.toml: cannot be read");
         at("/t/fleet.toml: no `brief`, so 0.1.10 refuses it\n");
         at("/t/fleet.toml: no profiles and rules of its own");
@@ -778,7 +874,7 @@ kind = "claude"
         );
         let said = report(&found(false, true), false, "default");
         assert!(said.contains("is your own and names --estimate"), "{said}");
-        assert!(!said.contains("nothing 0.1.10 refuses"), "{said}");
+        assert!(!said.contains("nothing an older version refuses"), "{said}");
         assert!(
             !said.contains("is installed") && !said.contains("mv '"),
             "{said}"

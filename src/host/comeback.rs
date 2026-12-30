@@ -905,7 +905,6 @@ mod tests {
         Envelope::new(actor, "p", body).task("task:r/1")
     }
 
-    /// `/clear` and a crash before the new session is proved: the record's is the old one.
     #[test]
     fn the_return_still_holds_what_it_has_not_brought_back_or_given_up() {
         let dir = tempfile::tempdir().unwrap();
@@ -935,6 +934,7 @@ mod tests {
         assert_eq!(held, ["held", "starting", "unlisted", "wanted"]);
     }
 
+    /// `/clear` and a crash before the new session is proved: the record's is the old one.
     #[tokio::test]
     async fn a_session_seen_after_the_proved_one_is_noticed() {
         let dir = tempfile::tempdir().unwrap();
