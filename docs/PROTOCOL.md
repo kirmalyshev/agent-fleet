@@ -3928,7 +3928,10 @@ another agent's tree or not. TERM, then KILL after `--grace` seconds. Each refus
 `agent-fleet hook bash` is a PreToolUse hook for Claude Code (tool `Bash`) and Devin CLI (tool
 `exec`, which also reads hooks from `.claude/settings.json`) that refuses (exit 2) a shell command
 running a raw `kill`, `pkill` or `killall`, also behind `sudo`, `xargs`, `timeout`, `sh -c`,
-`eval`, `find -exec`, `env -S` (`--split-string`) or `ssh <host>`. `kill -0` and `kill -l` pass. It also refuses a herdr
+`eval`, `find -exec`, `env -S` (`--split-string`) or `ssh <host>`. `kill -0` and `kill -l` pass.
+The command line that `agent-fleet run`, `hook statusline` or `host-launch` is given to run is
+judged as if it stood alone, by every refusal of `hook bash` and through one reader
+(`behind_own` in `src/kill/hook.rs`); the words of a `tell`, an `ask` or another command stay text. It also refuses a herdr
 write (`herdr pane send-text|send-keys|run`, `herdr agent prompt|send-keys`) whose target pane
 another agent holds, as herdr answers `agent.get` (every write in the line, all lookups within a
 second; `--session <name>` asks that session's socket: `<root>/herdr.sock` for `default`,
