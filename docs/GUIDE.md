@@ -699,6 +699,8 @@ the earliest:
 - One that was not ready that day, say with a commit not pushed, is on no card, ever. It stays, and
   `doctor` says how many there are.
 
+![The card about the old worktrees, opened: every path, Keep and Delete](images/old-worktrees-card.png)
+
 You remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
 deletes the files it ignores, such as `.env`. `agent-fleet dev clean` leaves old ones and names them.
 The card and your answer are in `old-trees.json` in the host's data folder. When that file cannot be
