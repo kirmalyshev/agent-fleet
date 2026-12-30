@@ -135,6 +135,7 @@ installers goes there.
 | `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised, the broadcast loop window (`LOOP_WINDOW`). |
 | `src/state/merge_card.rs` | Which card asks the operator's yes to a merge, to which pull requests and heads, and which answer is that yes (#2898): one rule for the merge, the hub and `ask`. |
 | `src/state/chase.rs` | The tables of a tell that waits for an answer: how far it got (`TellPhase`) and how far the reminding got (`Chase`), used by the next two. |
+| `src/state/closing.rs` | The reducer's closing words of a lead (#3004): the `DONE`, `MERGED` and `INFO` that hold no finished agent once read, and the tell before them that still does. |
 | `src/state/owed.rs` | The reducer's questions between agents (#2967): what answers one, which reminders are due, and what `tell` says of the open ones. |
 | `src/state/peers.rs` | The reducer's tells across hubs (#2570): who asked whom, and which records are dropped. |
 | `src/state/prompts.rs` | The reducer's clock of an agent at its program's prompts (#2891): since its first question, over the gaps in which nothing got done, and the messages no ring brings again. |
