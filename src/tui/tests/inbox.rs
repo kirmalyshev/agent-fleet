@@ -443,18 +443,12 @@ async fn a_lost_reply_is_not_called_a_refusal() {
         message: String::new(),
     };
     for (e, want) in [
-        (get(at.clone()).await, "Not confirmed as sent"),
+        (get(at).await, "Not confirmed as sent"),
         (
             broken.into(),
             "Not confirmed as sent: the hub said 502 Bad Gateway. You may send it",
         ),
-        (
-            {
-                drop(deaf);
-                get(at).await
-            },
-            "Not sent: the fleet cannot be reached.\n",
-        ),
+        (away().await, "Not sent: the fleet cannot be reached.\n"),
     ] {
         keys(&mut app, &hub, "⏎1y").await;
         *hub[0].refuses.lock().unwrap() = Some(e);
@@ -474,11 +468,8 @@ async fn a_lost_reply_is_not_called_a_refusal() {
 
 /// What a client says when nothing listens where the hub was.
 pub(super) async fn away() -> anyhow::Error {
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let at = format!("http://{}", gone.local_addr().unwrap());
-    drop(gone);
     reqwest::Client::new()
-        .get(at)
+        .get("http://127.0.0.1:1")
         .send()
         .await
         .unwrap_err()
@@ -518,6 +509,38 @@ pub(super) fn answer_plan(hub: &[Hub; 1], answer: &str) {
     let body = Known::AskAnswered(serde_json::from_value::<AskAnswered>(body).unwrap());
     let plan = id_of(&s, PLAN);
     s.apply(&Envelope::new(by, "shop", body).re(&plan).into_event());
+}
+
+#[tokio::test]
+async fn esc_after_an_answer_lands_on_the_next_open_question() {
+    let (mut app, hub) = started().await;
+    let id = |app: &App, question: &str| id_of(&app.state, question);
+    // Without an answer, Esc comes back to the same row.
+    keys(&mut app, &hub, "⏎1n⎋").await;
+    assert_eq!(app.chosen(), Some(id(&app, PLAN)));
+    keys(&mut app, &hub, "⏎1y").await;
+    send(&mut app, &hub).await;
+    keys(&mut app, &hub, "⎋").await;
+    assert_eq!(app.chosen(), Some(id(&app, BUTTON)), "not read again yet");
+    // Read again before Esc, and so out of the open ones.
+    let (mut app, hub) = started().await;
+    keys(&mut app, &hub, "⏎1y").await;
+    send(&mut app, &hub).await;
+    answer_plan(&hub, "Yearly first");
+    refresh(&mut app, &hub).await;
+    keys(&mut app, &hub, "⎋").await;
+    assert_eq!(app.chosen(), Some(id(&app, BUTTON)));
+    // The last one: there is no other to go to.
+    let raised = Known::AskRaised(ask(PLAN, &["Yearly first"]));
+    let hub = Hub::new(State::fold(&[event("prices-lead", 5, raised, None)]));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    keys(&mut app, &hub, "⏎1y").await;
+    send(&mut app, &hub).await;
+    answer_plan(&hub, "Yearly first");
+    refresh(&mut app, &hub).await;
+    keys(&mut app, &hub, "⎋").await;
+    assert_eq!(app.chosen(), Some(id(&app, PLAN)));
 }
 
 #[tokio::test]

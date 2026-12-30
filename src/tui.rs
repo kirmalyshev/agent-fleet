@@ -856,7 +856,6 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
     true
 }
 
-/// From a finding to the agent or worktree it is about.
 /// The row a finding is about, on the first tab that has one.
 fn about(app: &App, f: &Finding) -> Option<(Tab, String)> {
     let subject = f.subject.split(" + ").next().unwrap_or_default();
@@ -878,6 +877,7 @@ fn to_kill(f: &Finding, host: &str) -> Result<Vec<u32>, String> {
     }
 }
 
+/// From a finding to the agent or worktree it is about.
 fn jump(app: &mut App) {
     let Some(f) = app.found.get(app.at()) else {
         return;

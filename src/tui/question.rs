@@ -150,13 +150,16 @@ fn place(s: &State, id: &str) -> (Vec<InboxItem>, Option<usize>) {
     (all, at)
 }
 
-/// The next open question after this one; from the last one, the first.
+/// The next open question after `id`; from the last one, the first.
+fn after(s: &State, id: &str) -> Option<InboxItem> {
+    let (mut all, at) = place(s, id);
+    all.rotate_left(at.map_or(0, |at| at + 1));
+    all.into_iter().find(|i| i.id != id)
+}
+
 fn next(app: &mut App) {
     let Some(o) = &app.open else { return };
-    let (mut all, at) = place(&app.state, &o.item.id);
-    all.rotate_left(at.map_or(0, |at| at + 1));
-    let id = o.item.id.clone();
-    match all.into_iter().find(|i| i.id != id) {
+    match after(&app.state, &o.item.id) {
         Some(item) => {
             close(app);
             open(app, item);
@@ -221,8 +224,14 @@ fn read(app: &mut App, code: KeyCode) {
     let Some(o) = &mut app.open else { return };
     let can = is_open(&o.item) && matches!(o.step, Step::Reading);
     match code {
+        // An answered one is done with: the list goes on with the next that is open.
         KeyCode::Esc => {
+            let done = matches!(o.step, Step::Sent(_));
+            let next = after(&app.state, &o.item.id).filter(|_| done);
             close(app);
+            if let Some(next) = next {
+                app.choose(Tab::Inbox, &next.id);
+            }
         }
         KeyCode::Down | KeyCode::Char('j') => o.scroll = (o.scroll + 1).min(o.last.get()),
         KeyCode::Up | KeyCode::Char('k') => o.scroll = o.scroll.saturating_sub(1),
