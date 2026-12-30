@@ -1786,6 +1786,7 @@ async fn orphan_apply(
                         text,
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     })))
                     .await;
                 }
@@ -2247,6 +2248,7 @@ fn settled_tells<'a>(
         let to = vec![crate::event::COORDINATOR.into()];
         for to in untold(events, to, "INFO", &key, ask.since, Some(id)) {
             let m = MsgSent {
+                answer_by: None,
                 to,
                 kind: "INFO".into(),
                 reference: key.clone(),
@@ -2332,6 +2334,7 @@ pub fn seat_tells(
                     text: format!("seat: {}", x.text()),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 });
             }
         }
@@ -2392,6 +2395,7 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
                 text: text.clone(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
         }
     }
@@ -2427,6 +2431,7 @@ async fn tell(
             reference: key.into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         })))
         .await;
     }
@@ -5142,6 +5147,7 @@ mod tests {
                 text: String::new(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();
@@ -5402,6 +5408,7 @@ mod tests {
                     text: String::new(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event();

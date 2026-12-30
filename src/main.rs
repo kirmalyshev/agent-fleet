@@ -2328,6 +2328,7 @@ async fn tell_root(ctx: &Ctx, s: &state::State, key: &str, text: &str) -> String
             text: format!("{key} has no live agent: {text}"),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
         ctx.write(Envelope::new(
             ctx.me().await?,

@@ -2762,6 +2762,7 @@ mod tests {
                 text: "idle for 20m".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         s.apply(&push1);
@@ -2787,6 +2788,7 @@ mod tests {
                 text: "dup".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         s.apply(&push_dup);
@@ -2840,6 +2842,7 @@ mod tests {
                 text: "esc".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(matches!(s.stalls.get(a), Some(Ladder::Pushed { .. })));
@@ -2856,6 +2859,7 @@ mod tests {
                 text: "esc to l2".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         s.apply(&esc1);
@@ -2917,6 +2921,7 @@ mod tests {
                 text: "esc to root".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         s.apply(&esc2);
@@ -2933,6 +2938,7 @@ mod tests {
                     text: "dup".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ));
         }
@@ -3011,6 +3017,7 @@ mod tests {
                 text: "late".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(matches!(s.stalls.get(a), Some(Ladder::Classified { .. })));
@@ -3025,6 +3032,7 @@ mod tests {
                 text: "stale same-session push".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(matches!(s.stalls.get(a), Some(Ladder::Classified { .. })));
@@ -3083,6 +3091,7 @@ mod tests {
                 text: "idle".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         s.apply(&push_dig);
@@ -3097,6 +3106,7 @@ mod tests {
                 text: "batched".into(),
                 closes: vec![push_dig.id.clone()],
                 group: None,
+                answer_by: None,
             }),
         );
         s.apply(&digest);
@@ -3209,6 +3219,7 @@ mod tests {
                 text: "idle".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(matches!(s.stalls.get(a1), Some(Ladder::Pushed { .. })));
@@ -3226,6 +3237,7 @@ mod tests {
                 text: "legacy".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(matches!(s.stalls.get(a2), Some(Ladder::Classified { .. })));
@@ -3293,6 +3305,7 @@ mod tests {
                 text: "hung".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         s.apply(&host_ev(
@@ -3336,6 +3349,7 @@ mod tests {
                 text: "status?".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();
@@ -3377,6 +3391,7 @@ mod tests {
                 text: "deaf".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         // Ring flips codex Done -> Working -> Done.
@@ -3491,6 +3506,7 @@ mod tests {
                 text: "agent already up".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(matches!(
@@ -3509,6 +3525,7 @@ mod tests {
                 text: "a is out of quota".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         s.apply(&q1);
@@ -3522,6 +3539,7 @@ mod tests {
                 text: "dup".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         s.apply(&q2);
@@ -3541,6 +3559,7 @@ mod tests {
                 text: "a never reached working".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(matches!(
@@ -3557,6 +3576,7 @@ mod tests {
                 text: "a never reached working".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(matches!(
@@ -3608,6 +3628,7 @@ mod tests {
                 text: "late".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(matches!(
@@ -3649,6 +3670,7 @@ mod tests {
                 text: "late".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(matches!(
@@ -3964,6 +3986,7 @@ mod tests {
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             s.apply(&ev(min, body));
         };

@@ -43,6 +43,7 @@ mod files;
 mod fonts;
 mod goals;
 mod link;
+mod owed;
 mod panes;
 mod peers;
 mod phones;
@@ -1233,6 +1234,7 @@ impl Hub {
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         e.ts = now;
@@ -1648,6 +1650,7 @@ impl Hub {
                     text,
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
         };
@@ -2125,6 +2128,7 @@ impl Hub {
                         ),
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     }),
                 );
                 checked(e)
@@ -2291,13 +2295,15 @@ async fn look_at_own_host_forever(hub: Shared) {
     }
 }
 
-/// How often the hub looks for due tasks.
+/// How often the hub looks for due tasks and for questions nobody answered.
 const DUE_POLL: Duration = Duration::from_secs(60);
 
 async fn ring_due_forever(hub: Shared) {
     loop {
         tokio::time::sleep(DUE_POLL).await;
-        hub.lock().unwrap().ring_due(chrono::Utc::now());
+        let (mut hub, now) = (hub.lock().unwrap(), chrono::Utc::now());
+        hub.ring_due(now);
+        hub.remind_owed(now);
     }
 }
 
@@ -2318,6 +2324,7 @@ impl Hub {
                 text: ring.text,
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let mut e = event::Envelope::new(actor, ring.project, tell).task(ring.task);
             e.ts = now;
@@ -2398,6 +2405,7 @@ fn answer_tell(to: &str, reference: &str, kind: &str, text: String) -> Known {
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     })
 }
 
@@ -4231,7 +4239,19 @@ async fn get_did(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response 
 }
 
 async fn read_did(hub: Shared) -> anyhow::Result<crate::did::Report> {
-    read_tally(hub, |tally, _| tally.report(chrono::Utc::now())).await
+    read_tally(hub, |tally, hub| {
+        // Only what it needs is taken under the lock; the counting is done without it.
+        let held = {
+            let hub = hub.lock().unwrap();
+            crate::did::kinds::Held::of(&hub.state, hub.book.get())
+        };
+        let now = chrono::Utc::now();
+        crate::did::Report {
+            kinds: Some(tally.kinds(&held, now)),
+            ..tally.report(now)
+        }
+    })
+    .await
 }
 
 /// `GET /did/field?days=<n>`: the rows the Stats page draws (#2573), off the same tally as
@@ -5112,6 +5132,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             serde_json::to_value(Envelope::new(actor, "p", body)).unwrap()
         };
@@ -5332,6 +5353,7 @@ mod tests {
                 text: "make it so".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             Envelope::new(from, "p", body).into_event()
         };
@@ -5375,6 +5397,7 @@ mod tests {
                 text: "the operator, on goal:c: accepted it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             Envelope::new(board_operator(), "p", body).into_event()
         };
@@ -5494,6 +5517,7 @@ mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         serde_json::to_value(e).unwrap()
@@ -5538,6 +5562,7 @@ mod tests {
                     text: "a idle".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .re(re)
@@ -5613,6 +5638,7 @@ mod tests {
                     text: "hi".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
         };
@@ -5989,6 +6015,7 @@ mod tests {
                     text: "t".into(),
                     closes: vec![],
                     group: None,
+                    answer_by: None,
                 }),
                 None,
             )
@@ -8672,6 +8699,7 @@ console.log("ok");
                 text: "press it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent("agent:h/s/a"), "p", body);
             let got = h.submit(&serde_json::to_value(e).unwrap());
@@ -10187,6 +10215,7 @@ console.log("ok");
                 text: "fix it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         {
@@ -10269,6 +10298,7 @@ console.log("ok");
                 text: "theirs".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let task = Envelope::new(agent(&chat), "p", task);
             h.submit(&serde_json::to_value(task).unwrap()).unwrap();
@@ -10364,6 +10394,7 @@ console.log("ok");
                 text: "work".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent(from), "p", body);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -10544,6 +10575,7 @@ console.log("ok");
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent(from), "p", body);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -10596,6 +10628,7 @@ console.log("ok");
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent(from), "p", body);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -10820,6 +10853,7 @@ console.log("ok");
                     text: text.into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             );
             h.submit(&serde_json::to_value(e).unwrap())
@@ -10865,6 +10899,7 @@ console.log("ok");
                 text: "do it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         h.submit(&serde_json::to_value(go).unwrap()).unwrap();
@@ -10905,6 +10940,7 @@ console.log("ok");
                 text: "Already there.".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         h.submit(&serde_json::to_value(done).unwrap()).unwrap();
@@ -11006,6 +11042,7 @@ console.log("ok");
                     text: "t".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             );
             let post = reqwest::Client::new()
