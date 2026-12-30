@@ -64,27 +64,39 @@ pub fn is_known(data: &Path, config: Option<&Path>) -> bool {
 
 /// The instance a herdr session's panes use when none is named: the one named after the session,
 /// where that fleet is known (`is_known`), with a hub yet or not (#3016). Any other session stays
-/// on the default. `config` is the folder above the config folders of all instances.
-pub fn session_instance(base: &Path, config: Option<&Path>, session: &str) -> Option<String> {
+/// on the default, and so does one the default fleet's own `fleet.toml` names (`default_session`)
+/// while the other fleet has no hub file: its agents are the default fleet's, and a setup of the
+/// other one that was never finished must not stop them. `config` is the folder above the config
+/// folders of all instances.
+pub fn session_instance(
+    base: &Path,
+    config: Option<&Path>,
+    session: &str,
+    default_session: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let of = |above: &Path| instance_dir(above, session);
     (valid_instance_name(session)
         && session != DEFAULT_INSTANCE
-        && is_known(
-            &instance_dir(base, session),
-            config.map(|c| instance_dir(c, session)).as_deref(),
-        ))
+        && is_known(&of(base), config.map(of).as_deref())
+        && (is_known(&of(base), None) || default_session().as_deref() != Some(session)))
     .then(|| session.to_string())
 }
 
 /// The fleets known under these two folders, the default one first.
 pub fn known_instances(base: &Path, config: Option<&Path>) -> Vec<String> {
+    let known = |name: &str| {
+        let of = |above: &Path| instance_dir(above, name);
+        is_known(&of(base), config.map(of).as_deref())
+    };
     let named: std::collections::BTreeSet<String> = [Some(base), config]
         .into_iter()
         .flatten()
         .filter_map(|dir| std::fs::read_dir(dir.join("instances")).ok())
         .flat_map(|dir| dir.flatten())
-        .filter_map(|e| session_instance(base, config, e.file_name().to_str()?))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| valid_instance_name(name) && name != DEFAULT_INSTANCE && known(name))
         .collect();
-    is_known(base, config)
+    known(DEFAULT_INSTANCE)
         .then(|| DEFAULT_INSTANCE.to_string())
         .into_iter()
         .chain(named)
@@ -108,7 +120,8 @@ pub fn no_hub(name: &str, known: Result<(), Vec<String>>) -> String {
             };
             format!(
                 "no fleet `{name}` is known on this computer{others}. To make a new one of that \
-                 name: `agent-fleet --instance {name} setup`"
+                 name: `agent-fleet --instance {name} setup`; if its hub is on another machine, \
+                 give the address with --hub"
             )
         }
     }
@@ -2067,7 +2080,7 @@ mod tests {
     fn a_session_picks_the_instance_named_after_it_where_that_fleet_is_known() {
         let dir = tempfile::tempdir().unwrap();
         let (base, config) = (&dir.path().join("data"), &dir.path().join("config"));
-        let of = |session: &str| session_instance(base, Some(config), session);
+        let of = |session: &str| session_instance(base, Some(config), session, || None);
         assert_eq!(of("web"), None, "no instance dir");
         // As a command with a mistyped name leaves it.
         std::fs::create_dir_all(base.join("instances/web")).unwrap();
@@ -2079,13 +2092,20 @@ mod tests {
         assert_eq!(of("new"), None, "a config dir alone");
         std::fs::write(config.join("instances/new/fleet.toml"), "").unwrap();
         assert_eq!(of("new").as_deref(), Some("new"));
-        assert_eq!(session_instance(base, None, "new"), None);
+        assert_eq!(session_instance(base, None, "new", || None), None);
         assert_eq!(of("other"), None);
         std::fs::create_dir_all(base.join("instances/default")).unwrap();
         std::fs::write(base.join("instances/default/hub"), "x").unwrap();
         assert_eq!(of(DEFAULT_INSTANCE), None);
         assert_eq!(of("../instances/web"), None);
         assert_eq!(of(""), None);
+
+        // The default fleet's own session: another fleet takes it only with a hub file.
+        let ours = |session: &str| {
+            session_instance(base, Some(config), session, || Some(session.to_string()))
+        };
+        assert_eq!(ours("new"), None);
+        assert_eq!(ours("web").as_deref(), Some("web"));
 
         assert_eq!(known_instances(base, Some(config)), ["new", "web"]);
         std::fs::write(config.join("fleet.toml"), "").unwrap();

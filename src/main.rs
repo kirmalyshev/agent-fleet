@@ -288,8 +288,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     if matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
         && let Some(session) = agent_id::session_here(|k| std::env::var(k).ok())
         && let Ok(base) = Paths::base()
-        && let Some(name) =
-            client::session_instance(&base, tmpdir::config_base().as_deref(), &session)
+        && let config = tmpdir::config_base()
+        && let Some(name) = client::session_instance(&base, config.as_deref(), &session, || {
+            setup::named_session(config.as_deref()?)
+        })
     {
         cli.instance = name;
     }

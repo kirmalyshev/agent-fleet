@@ -536,7 +536,8 @@ impl Ctx {
     /// The local replica, without what the hub has refused since the host last ran.
     fn replica(&self) -> Result<Store> {
         let replica = Store::open(&self.paths.replica())?;
-        self.client()?.apply_verdicts(&replica)?;
+        // They are in a file beside the spool: no hub is asked.
+        Client::new("", String::new(), self.paths.spool()).apply_verdicts(&replica)?;
         Ok(replica)
     }
 
@@ -809,13 +810,25 @@ pub(crate) async fn other_instances(own: Option<String>) -> Result<Vec<(String, 
         if own.as_ref() == Some(&dir) || not_an_instance(std::path::Path::new(&dir)) {
             continue;
         }
-        let mut cli = Cli::try_parse_from(["agent-fleet", "tui"])?;
-        let paths = Paths { dir: dir.into() };
-        (cli.instance, cli.hub, cli.token_file) = (name.clone(), None, Some(paths.token()));
-        let ctx = Ctx { cli, paths };
-        out.push((name, ctx.snapshot_state().await.map(|(s, _)| s)));
+        let state = state_of_another(&name, dir.into()).await;
+        out.push((name, state));
     }
     Ok(out)
+}
+
+/// The state of another fleet of this machine. One with no hub's address is as one whose hub is
+/// not reached: its replica is read where it has one. With none it is an error, never an empty
+/// fleet, and that keeps every tree.
+async fn state_of_another(name: &str, dir: std::path::PathBuf) -> Result<State> {
+    let mut cli = Cli::try_parse_from(["agent-fleet", "tui"])?;
+    let paths = Paths { dir };
+    (cli.instance, cli.hub, cli.token_file) = (name.into(), None, Some(paths.token()));
+    let ctx = Ctx { cli, paths };
+    let read = match ctx.hubs() {
+        Err(no_hub) if ctx.paths.replica().exists() => ctx.replica_state(&no_hub),
+        _ => ctx.snapshot_state().await,
+    };
+    read.map(|(state, _)| state)
 }
 
 #[cfg(test)]
@@ -846,6 +859,33 @@ mod tests {
             files.push(read);
             assert!(!not_an_instance(dir(&files).path()), "{read:?}");
         }
+    }
+
+    /// #3016: its agents' trees stay theirs, and it does not keep every other tree for good.
+    #[tokio::test]
+    async fn another_fleet_with_no_hubs_address_is_read_from_its_replica_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || state_of_another("side", dir.path().into());
+        std::fs::write(dir.path().join("token"), "t").unwrap();
+        assert!(read().await.is_err(), "no replica");
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/side/a".into(),
+        };
+        let up = serde_json::json!({ "agent": me.id, "host": "h", "state": "idle" });
+        let up = Known::AgentUp(serde_json::from_value(up).unwrap());
+        let e = Envelope::new(me, "p", up);
+        let e = serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
+        let replica = Store::open(&dir.path().join("replica.db")).unwrap();
+        replica.append(&e).unwrap();
+        assert!(read().await.unwrap().agents.contains_key("agent:h/side/a"));
+        // The fleet's own commands stop all the same.
+        let mut cli = Cli::try_parse_from(["agent-fleet", "tui"]).unwrap();
+        (cli.instance, cli.hub) = ("side".into(), None);
+        let paths = Paths {
+            dir: dir.path().into(),
+        };
+        assert!(Ctx { cli, paths }.snapshot_state().await.is_err());
     }
 
     /// #3060: `--repo` connects as `[repos]` does, for the hosts of the other instances too.

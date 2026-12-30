@@ -33,18 +33,18 @@ enum Yes {
 }
 
 /// Whether the chat's commands would reach another fleet: from the default instance, a command
-/// goes to the instance named after its session, where this computer knows one
-/// (`client::session_instance`). A data folder of that name counts too: a hub may start in it.
+/// goes to the instance named after its session (`client::session_instance`). One with no hub yet
+/// counts here whoever's session it is, and so does a bare data folder: a hub may start in it.
 fn another_fleet_takes(
     instance: &str,
     session: &str,
     base: &std::path::Path,
     config: Option<&std::path::Path>,
 ) -> bool {
+    let of = |above: &std::path::Path| client::instance_dir(above, session);
     instance == client::DEFAULT_INSTANCE
         && session != instance
-        && (client::session_instance(base, config, session).is_some()
-            || client::instance_dir(base, session).is_dir())
+        && (of(base).is_dir() || config.is_some_and(|c| client::is_known(&of(base), Some(&of(c)))))
 }
 
 pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {

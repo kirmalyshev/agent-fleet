@@ -98,6 +98,36 @@ fn a_write_from_a_session_of_a_fleet_with_no_hub_yet_does_not_reach_the_default_
     assert!(!out.status.success());
 }
 
+/// The default fleet runs in a session that has the name of a fleet whose setup was never
+/// finished: it stays where it is until that fleet has a hub file.
+#[test]
+fn the_default_fleets_own_session_stays_with_it_until_the_other_fleet_has_a_hub() {
+    let m = Machine::new();
+    std::fs::write(m.config().join("fleet.toml"), "session = \"web\"\n").unwrap();
+    m.default_hub();
+    let run = |args: &[&str]| {
+        let mut c = m.command();
+        c.env("HERDR_SESSION", "web").args(args).output().unwrap()
+    };
+    let out = run(&["task", "add", "task:p/1", "--title", "the default fleet's"]);
+    assert!(out.status.success(), "{}", said(&out));
+    let state = run(&["state", "--json"]);
+    let state = String::from_utf8(state.stdout).unwrap();
+    assert!(state.contains("the default fleet's"));
+    // The fleet that names another session is not asked: case 2 holds.
+    std::fs::write(m.config().join("fleet.toml"), "session = \"main\"\n").unwrap();
+    let out = run(&["state", "--json"]);
+    assert!(said(&out).contains(NO_HUB), "{}", said(&out));
+    // With a hub file the session is that fleet's, whoever names it.
+    std::fs::write(m.config().join("fleet.toml"), "session = \"web\"\n").unwrap();
+    let web = m.data().join("instances/web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("hub"), "http://127.0.0.1:1\n").unwrap();
+    std::fs::write(web.join("token"), "web's").unwrap();
+    let out = run(&["state", "--json"]);
+    assert!(!out.status.success(), "it still went to the default hub");
+}
+
 /// What a run of the program left behind: every spool under the home, and that is all of them.
 fn spools(m: &Machine) -> Vec<PathBuf> {
     fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
@@ -195,7 +225,8 @@ fn a_mistyped_name_is_told_the_names_that_are_and_not_that_setup_starts_it() {
             .unwrap();
         assert!(!out.status.success());
         let line = "no fleet `wbe` is known on this computer; known: `default`, `web`. To make a \
-                    new one of that name: `agent-fleet --instance wbe setup`";
+                    new one of that name: `agent-fleet --instance wbe setup`; if its hub is on another \
+ machine, give the address with --hub";
         assert!(said(&out).contains(line), "{}", said(&out));
     }
     assert_eq!(default.asked(), 0);
@@ -299,12 +330,13 @@ fn the_hooks_of_a_pane_stay_silent_and_still_judge_a_command() {
         }
     });
     let hook = |which: &str, input: &str| {
+        let sock = &sock;
         use std::io::Write;
         let mut c = m.command();
         c.envs([("HERDR_ENV", "1"), ("HERDR_SESSION", "web")])
             .envs([("HERDR_PANE_ID", "w:1"), ("CLAUDECODE", "1")])
             .env("AGENT_FLEET_PROJECT", "p")
-            .env("HERDR_SOCKET_PATH", &sock)
+            .env("HERDR_SOCKET_PATH", sock)
             .args(["hook", which])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -340,4 +372,11 @@ fn the_hooks_of_a_pane_stay_silent_and_still_judge_a_command() {
     assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 0);
     assert_eq!(default.asked(), 0);
     assert_eq!(spools(&m), [] as [PathBuf; 0]);
+    // In the default fleet's own session they speak, though that fleet's setup was begun.
+    std::fs::write(m.config().join("fleet.toml"), "session = \"web\"\n").unwrap();
+    hook(
+        "signal",
+        r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#,
+    );
+    assert!(m.data().join("spool.jsonl").exists() || default.asked() > 0);
 }

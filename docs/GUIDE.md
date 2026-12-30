@@ -2572,7 +2572,8 @@ its own directory (`instances/<name>` under the data directory), so its own hub,
 spool and replica, and its own `fleet.toml` and connected repos (`instances/<name>` under the
 config directory). Two hubs on one machine need two `--listen` ports. A host serves one instance
 and one herdr session. In a herdr pane, commands default to the instance named after the session
-where this computer has one (its `fleet.toml` or its `hub` file). Until the hub of a named instance
+where this computer has one (its `fleet.toml` or its `hub` file; the file alone counts for the
+session that the default instance's `fleet.toml` names). Until the hub of a named instance
 has started, its commands stop and say so; they never go to the default one. For an instance whose hub is on another machine, a host given
 the address (`--hub`, `AGENT_FLEET_HUB`) writes that file once the hub has answered, unless there
 is one; without a host write it by hand: one line, the hub's URL. When the hub's address changes,
