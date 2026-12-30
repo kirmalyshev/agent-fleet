@@ -33,7 +33,7 @@ esac
 case "$*" in */reader/fleet-settings.json*)
   (for i in $(seq 1 60); do
      agent-fleet tell coordinator DONE o/r "An empty project, made for a test." && break; sleep 2
-   done) >>"$HOME/reader.log" 2>&1 & ;;
+   done; date +%s >"$HOME/answered") >>"$HOME/reader.log" 2>&1 & ;;
 esac
 # The coordinator's part in that test, as setup's note says it: an agent, its answer, one card,
 # and the card's id as the report. Between turns it hears only what is rung into its pane, as the
@@ -55,7 +55,7 @@ plays_the_test() {
         agent-fleet tell reader GO "$task" "read the project" ;;
       esac
     fi
-    case $heard in *"made for a test"*) answered=1 ;; esac
+    case $heard in *"made for a test"*) answered=1; date +%s >"$HOME/heard" ;; esac
     [ -n "$task" ] && [ -n "$answered" ] || continue
     card=$(agent-fleet ask setup-test "Your fleet works. Did it get your project right?" \
       --rule "setup's test" --why "only you know what your project is" \
@@ -265,10 +265,11 @@ if grep -q '"proof"' "$data/setup-record.json"; then
 fi
 show --test
 exits 0
-took=$(($(date +%s) - tested))
-echo "setup-e2e: the last test took $took s"
-# The digest's window is 300 s: a tell of the test that waits for it shows here.
-[ "$took" -lt 240 ] || { echo "setup-e2e: a tell of the test waited for the digest" >&2; exit 1; }
+echo "setup-e2e: the last test took $(($(date +%s) - tested)) s"
+# From the agent's answer until the coordinator was rung with it; the digest's window is 300 s.
+waited=$(($(cat "$t/home/heard") - $(cat "$t/home/answered")))
+echo "setup-e2e: the coordinator heard the answer after $waited s"
+[ "$waited" -lt 120 ] || { echo "setup-e2e: the answer waited for the digest" >&2; exit 1; }
 for line in "The coordinator started an agent for it" "The agent answered" \
   "The answer is in your Inbox" "the test's agent is retired"; do said "$line"; done
 grep -q '"proven"' "$data/setup-record.json"
