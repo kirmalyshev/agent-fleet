@@ -151,7 +151,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the entry `Left` the queue; `dropped` only from its requester, the rest only from its host. `started` is normally the retry's own `spawn.requested` closing it (`re` = the entry); a `spawn.unqueued` `started` closes only an entry with no `spawn.retry` claim; `expired`/`failed` leave the requester a `SPAWN-FAILED` tell (`re` = the entry) that marks the entry `told` when it folds | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`, `idle.task_ended` or `review.recorded`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
-| | `restart.requested` | agent, host, mcp? (MCP servers to add, by exact name; #1271) — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell). Refused before anything closes when the multiplexer would not start the program under the agent's name (herdr and a pane-id name, #2512) | | agent, host |
+| | `restart.requested` | agent, host, mcp? (MCP servers to add, by exact name; #1271), widen? (`from`, `to`: permission levels, #2894; read now, written by nothing yet: a host that reads it refuses the restart and does nothing) — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell). Refused before anything closes when the multiplexer would not start the program under the agent's name (herdr and a pane-id name, #2512) | | agent, host |
 | | `restart.result` | agent, outcome (`restarted`; `refused`: the agent was left as it was; `failed`: it did not come back), text — folds only from the host the request names, once. A restart writes no `agent.down` or `agent.up`, so the agent's session, role, lead, tasks and keeps are untouched | re = the request | host |
 | | `giveup.requested` | host, path — a give-up of a tree with no owner, asked of the host the tree is on (#1830); that host checks the event's actor as for `retire --worktree --give-up` run there, and carries out a request up to 10 min old. Where a machine runs several host agents, one works at a time and a refusal is held 3 min, so that the one that can close the panes answers. `retire --worktree <path> --give-up --host <host>` writes it, as the agent of the pane it runs in, else as that machine's host; `--as` is not read. With `--card <id>` (#2797) the path is a scratch folder of a gone agent and the id goes in `re`: see below | re = the card, when one is given | agent, host |
 | | `giveup.result` | ok (the tree is gone), text — folds only from the host the request names, once | re = the request | host |
@@ -767,7 +767,7 @@ are of the project the goal is in now.
 - **One handoff state per incarnation (#640).** The state is on the replaced agent's own spawn:
   `none`, `requested`, `replaced` (`old_closed`), `failed`, `suggested`; the table is
   `handoff::next`. `replaces` is read as that spawn's request id or the agent id, and `handoff`
-  as who asked (`quota`, `worn`, `manual`; absent reads as `manual`). Writers still send the
+  as who asked (`quota`, `worn`, `manual`, `release`, and `wider`, which is read and written by nothing yet, #2894; absent reads as `manual`). Writers still send the
   agent id and no `handoff`, so an older peer takes the event; the new shape ships later.
   A pre-#640 handoff restored from a state snapshot has no per-incarnation `requested` state
   its result can complete; its proof is absent, so it fails closed with the replaced agent up.
@@ -1235,7 +1235,7 @@ once, never retransmitted. A calm kind (the digest's list below: a report, an `I
 is retransmitted once, in case its first ring was dropped from a queue, then rests unread: more
 rings would only repeat what the recipient most likely saw.
 A tell still unread 10 min after it was sent and 10 min after it was delivered (one never
-delivered goes back 10 min after the later of the send and the recipient's blocked, idle or done state, as `blocked (ring not delivered)` or `idle (ring not delivered)` (#1217): a ring typed and not seen on the screen is not typed again, and the fold cannot tell it from one not yet typed), while its recipient is idle, blocked or done (the letter
+delivered goes back 10 min after the later of the send and the recipient's blocked, idle or done state, as `blocked (ring not delivered)` or `idle (ring not delivered)` (#1217): a ring typed and not seen on the screen is not typed again, and the fold cannot tell it from one not yet typed; where the host has tried no ring since it started, the letter says why instead: `idle (not rung: <why>)`, `blocked (not rung: <why>)`, #2972), while its recipient is idle, blocked or done (the letter
 says `idle` for done), or has been `working` for over 60 min without a turn boundary (likely hung), goes
 back to its sender, if the sender is up and in the fleet tree (a pane outside it is never rung,
 even back). A recipient that is working for less than that is mid-turn and cannot read: no bounce,
@@ -1344,6 +1344,11 @@ A tell that leaves no room for a second in a digest goes direct.
 The digest's `closes` lists every tell it represents; the fold moves those tells to `digested`,
 only the digest is rung, and the coordinator's one `msg.read` of it acks every tell in the batch. Its id is derived from the whole
 set like a hand-over's, so a retry or second writer is the same event.
+A tell that is dead, or in a digest the host wrote and does not fold yet, stays out of the next
+digest and holds back no other. A digest not folded 60 s after it was written never folds (the hub
+refused that event before, which is final): its tells then ring as themselves (#2972).
+A letter whose id is made from its tells (a dead letter, a dropped quiet tell, the digest of stale
+reports, an `UNREAD`) and that the host does not fold is written again once an hour, not at every pass.
 A member's `msg.read` written while the tell still waited for the window can land after the
 digest folds (`digested` reads), so every member can end read without the digest ever read.
 Such a digest stands for nothing — it is spent — and never rings, first time or again, nor
@@ -1833,7 +1838,13 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
 - **Replica.** The host agent pulls `GET /events?after=<cursor>` and then follows the SSE feed
   into its own SQLite copy. Each row of the host's own writes has a standing: `local` (spooled,
   folded), accepted (the hub echoed it) or refused (a verdict on its replay: no longer folded).
-  A local row moves to accepted or refused; both are final. Its own writes go into the replica at once, unless they could not
+  A local row moves to accepted or refused. Accepted is final. A refused row gives way only to
+  the event itself from the hub's log, which goes to the end of the replica and is folded there as
+  the hub has it, whatever the refused one said (#2974); a write of this host never replaces it.
+  Where the hub answers such a write as a duplicate, the host looks for the event in the hub's
+  log, from the first tell it names on; a look with no answer is tried again after 1 min, then
+  at doubled distances up to an hour. A letter that comes back so rings only while a tell it
+  names is unread, its sender up and, for a question, no answer given; it stays readable. Its own writes go into the replica at once, unless they could not
   be written. Copies merge by event id, with no conflicts. If the hub answers `410` (its log was
   replaced), the host re-reads the whole log. Read commands (`ps`, `task ls/show`, `state`,
   `ui`) ask the hub and fall back to the replica only when the hub is unreachable, saying how
@@ -3776,6 +3787,29 @@ hook does not see runs unqueued, unless the script queues it itself.
 The guard passes everything when the binary is absent, and an exit 2 refusal still
 blocks the tool call when it is there.
 
+**A claude widened to no questions** (#2894; nothing marks one yet). Where the hook's environment
+holds `AGENT_FLEET_WIDE` (not empty) and the payload's `permission_mode` is `bypassPermissions`
+or absent, `hook bash` also refuses, each time naming the allowed form (`src/kill/wide.rs`):
+a delete (`rm`, `rmdir`, `unlink`, `shred`, `find` that deletes, `rsync --del…`) outside the
+tree (`CLAUDE_PROJECT_DIR`) and the scratch (`TMPDIR`), or of the tree, its `.git` or the scratch
+whole, links followed and globs matched on the disk; `TMPDIR` counts only when it is not `/`,
+`/tmp`, `/var/tmp` and holds neither the tree nor `HOME`; a delete over `ssh` or through `xargs`;
+`git push` that forces, deletes, mirrors, prunes, takes all branches or reaches the remote's
+default branch (where none is known, as for a URL: `main`, `master` and the default of each remote), and a bare push the config sends
+elsewhere; `git reset` and `clean` in a repository that is not its own; `gh pr merge`,
+`repo archive`, every `delete` of `gh` and a writing `gh api`; a `find` that deletes from above the
+tree's `.git` with no `-name`, `-path`, `-regex`, `-empty` or `-prune`; `git worktree remove` of another tree,
+`git branch -D`, `git stash drop|clear`; a target, destination or repository only the shell can
+say (of variables, `TMPDIR`, `CLAUDE_PROJECT_DIR`, `HOME` and `PWD` are expanded where the line
+does not set them); a line nested more than 4 deep; and a call it cannot read. `cd`, `git -C`,
+`env -C` and `sudo -D` are followed; `env -S` is refused, and after `sudo -i` the folder is not
+known. A clear beginning of a refused long option of git counts as that option. A line with a `#`
+is judged in each of the three readings, each with its own folder and branch. It reads
+`Monitor`'s `command` too. The hook of such an agent is matched on `Bash|exec|Monitor` and is
+`agent-fleet hook bash || exit 2`, so a missing or failing program refuses. Every other agent's
+hook and answers are unchanged. It guards against a slip; docs/GUIDE.md lists what it does not
+see.
+
 ## Every agent runs in herdr
 
 Agents are pane processes: the fleet knows an agent only because herdr hosts it. Two guards
@@ -5051,10 +5085,14 @@ Each key is taken from the first that has it: the machine's section for the repo
 (`[merge.repos."owner/repo"]`), the repository's `.agent-fleet/fleet.toml`, the machine's
 `fleet.toml`, the built-in default (#2823). Before, the repository's file and that section were
 each read whole. One key is: a scalar or `rules`; a key of `[orphan_pr]`, `[idle]`, `[slow]`,
-`[checks]`, `[review]`, `[retire]` or `[merge]`; one entry of `[profiles]` or `[vars]`, whole. A
+`[checks]`, `[review]`, `[widen]`, `[retire]` or `[merge]`; one entry of `[profiles]` or `[vars]`, whole. A
 `brief` or `review_brief` taken from the machine's file is read from the machine's config dir.
 Tables only the machine's file is read for are read as before, and so are `[sweep]`, `[heavy]`
 and `[coordinator]`.
+
+`[widen] limit`, also `[profiles.<name>.widen]`, is `off`, `auto` or `guarded` (#2894): read, and
+acted on by nothing yet. When it is, the narrowest of the machine's, the repository's and the
+profile's counts, which the layering above (the repository's over the machine's) does not give.
 
 A value that would loosen a gate or a protection is not taken, and `doctor` names it
 (`fleet-rules`):
@@ -5851,7 +5889,7 @@ when it has neither; they wrap so that none is cut off. It starts on the `--inst
 under when that one is listed; `[` and `]` switch, and the tabs then show only that instance,
 empty until its own state is read. Every action, answer and `:` command goes to the instance on
 screen (its `--instance`); its prompt and outcome start with the instance's name, its output
-title names it, and the footer lists `[ ] Instance`. A spawn's dry run keeps its spawn behind `y`
+title names it, and the footer lists `[ ] instance`. A spawn's dry run keeps its spawn behind `y`
 only while its instance is on screen. A worktree is not removed while an agent of any instance
 works in it. With one instance listed, `--all` is the single screen. Without `--all`, the screen
 is the single instance's, as above.
@@ -5859,8 +5897,15 @@ is the single instance's, as above.
 `f` focuses an agent's pane only from inside its herdr session: a pane id names a pane of one
 session.
 
-**Asks.** The Asks tab is the board's Inbox: `a` answers and `A` approves an open question
-through `POST /board/answer`, so it needs the shared token, as the board does.
+**Inbox.** The first tab is the board's Inbox. An open question is answered through
+`POST /board/answer`, so it needs the shared token, as the board does. The answer is a step at a
+time (`tui::question::Step`): read, written, asked back, sent on `y`, and only the hub's word ends
+it. While it is on its way no key does anything, and a question answered or withdrawn meanwhile is
+not answered again. A reply that never came reads "Not confirmed as sent", and the same answer sent
+again counts once. `A` opens a field and sends what is typed there with `approve: true`; no option
+and no other words do. Words not sent are kept with the question and with what they were typed for
+(`For`), so no field opens with those of another. `y` sends only while all that is asked back is on
+the screen.
 
 Two actions are local to the machine: removing a worktree no agent works in, and killing the
 processes left in one (only those still running there, so a reused pid is never hit).

@@ -37,6 +37,7 @@ mod failures;
 mod files;
 mod force;
 pub(crate) mod handover;
+mod late;
 pub(crate) mod orphans;
 mod panes;
 pub(crate) use panes::serve as panes_loop;
@@ -275,6 +276,10 @@ pub(crate) struct Host {
     pub(crate) others: OthersReader,
     /// The uploaded files not here yet (`files::Fetch`).
     fetches: Mutex<HashMap<String, files::Fetch>>,
+    /// The events the hub has and this host's log holds as refused, by id.
+    looks: Mutex<BTreeMap<String, late::Look>>,
+    /// The letters that came back late and ring for nothing.
+    late_muted: Mutex<BTreeSet<String>>,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
     /// The restarts this host runs (`restart.rs`).
@@ -723,6 +728,7 @@ impl Host {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
         let restarts = Mutex::new(restart::Runs::load(&cfg.data_dir));
         let ran = Mutex::new(ran::load(&cfg.data_dir));
+        let late_muted = Mutex::new(late::read_muted(&replica));
         Self {
             cfg,
             client,
@@ -766,6 +772,8 @@ impl Host {
                 }
             },
             fetches: Default::default(),
+            looks: Mutex::default(),
+            late_muted,
             wake: Notify::new(),
             restarts,
             force_said: Default::default(),
@@ -1156,6 +1164,7 @@ impl Host {
                 .map(|()| Sent::Accepted { duplicate: false }),
             _ => self.client.write(&e).await,
         };
+        let known = matches!(sent, Ok(Sent::Accepted { duplicate: true }));
         let spooled = match sent {
             Ok(Sent::Spooled(why)) => {
                 bump(&self.n.spooled);
@@ -1217,6 +1226,9 @@ impl Host {
         };
         if let Err(err) = appended {
             eprintln!("agent-fleet host: replica append: {err}");
+        }
+        if known {
+            self.look_for(&e);
         }
         PublishOutcome::Written { spooled }
     }
@@ -1585,7 +1597,7 @@ impl Host {
 
     /// Every `SCAN_EVERY`: each agent's process tree cost, and every worktree of the repositories
     /// agents work in, sent when it changed.
-    async fn scan_loop(self: Arc<Self>) {
+    async fn scan_loop(self: Arc<Self>, _: crate::since::Settled) {
         // agent → (cpu ms so far, when sampled); CPU % needs two samples.
         let mut prev: HashMap<String, (u64, Instant)> = HashMap::new();
         let mut hogwatch = crate::hog::Watch::default();
@@ -3343,15 +3355,25 @@ impl Host {
     }
 
     fn ingest(&self, events: &[Event], cursor: Option<&str>) -> Result<()> {
-        let replica = self.replica.lock().unwrap();
-        for e in events {
-            // Already here: an own write the hub echoes back, so it has it.
-            if !replica.append(e)? {
-                replica.advance(&e.id, Standing::Accepted)?;
+        let mut late = Vec::new();
+        {
+            let replica = self.replica.lock().unwrap();
+            for e in events {
+                // Already here: an own write the hub echoes back, so it has it.
+                if !replica.append(e)?
+                    && !replica.advance(&e.id, Standing::Accepted)?
+                    && replica.is_refused(&e.id)?
+                {
+                    late.push(e);
+                }
             }
         }
+        for e in late {
+            self.take_back(e)?;
+        }
+        // Last: a stop before it reads the page again.
         if let Some(c) = cursor {
-            replica.set_meta("cursor", c)?;
+            self.replica.lock().unwrap().set_meta("cursor", c)?;
         }
         Ok(())
     }
@@ -3612,7 +3634,15 @@ pub(crate) async fn init_path() {
 /// poisoned lock) ends the process, for a supervisor to restart, instead of leaving a host that
 /// looks healthy and no longer syncs or delivers. `above` runs the loops of the modules built on
 /// the host (`host_loops`); it starts with the host's own and ends when one of them stops.
-pub async fn run<F>(cfg: Config, client: Client, above: impl FnOnce(Arc<Host>) -> F) -> Result<()>
+///
+/// `settled`: it is written down since when this machine has a fleet, before this host makes its
+/// copy of the log or looks at a worktree (#2968).
+pub async fn run<F>(
+    cfg: Config,
+    settled: crate::since::Settled,
+    client: Client,
+    above: impl FnOnce(Arc<Host>) -> F,
+) -> Result<()>
 where
     F: Future<Output = Result<()>>,
 {
@@ -3637,9 +3667,10 @@ where
     tokio::select! {
         r = tokio::spawn(host.clone().sync_loop()) => bail!("replica sync stopped: {r:?}"),
         r = tokio::spawn(host.clone().health_loop()) => bail!("health reports stopped: {r:?}"),
+        r = tokio::spawn(host.clone().late_loop()) => bail!("the look for late events stopped: {r:?}"),
         r = tokio::spawn(host.clone().delivery_loop()) => bail!("doorbell delivery stopped: {r:?}"),
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
-        r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
+        r = tokio::spawn(host.clone().scan_loop(settled)) => bail!("scans stopped: {r:?}"),
         r = tokio::spawn(host.clone().ran_loop()) => bail!("the look at who runs stopped: {r:?}"),
         r = tokio::spawn(host.clone().handover_loop()) => bail!("hand-overs stopped: {r:?}"),
         r = tokio::spawn(host.clone().prove_loop()) => bail!("session proofs stopped: {r:?}"),

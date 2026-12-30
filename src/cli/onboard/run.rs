@@ -264,6 +264,11 @@ fn file(data_dir: &Path) -> PathBuf {
     data_dir.join("setup-record.json")
 }
 
+/// Whether `setup` has ever run on this instance.
+pub(super) fn recorded(data_dir: &Path) -> std::io::Result<bool> {
+    file(data_dir).try_exists()
+}
+
 impl Record {
     /// A file that cannot be read is an error: never taken as empty.
     pub(crate) fn load(data_dir: &Path) -> Result<Self> {
@@ -433,6 +438,11 @@ pub(super) fn chat_to_do(data_dir: &Path) -> Result<bool> {
 
 pub(super) fn note_chat_tried(data_dir: &Path) -> Result<()> {
     Record::change(data_dir, |r| r.chat_tried = true)
+}
+
+/// Whether a run before this one is on record. This one is, where the data dir was there.
+pub(super) fn earlier(data_dir: &Path) -> Result<bool> {
+    Ok(Record::load(data_dir)?.run.attempt > 1)
 }
 
 /// Whether what a new fleet is told once, at the end of its first good run, is still to be said.

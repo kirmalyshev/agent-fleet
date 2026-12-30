@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
-use ratatui::crossterm::event::{self, Event as Key, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event as Key, KeyCode, KeyEventKind,
+    KeyModifiers,
+};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -25,6 +29,21 @@ use crate::retire::NotRemoved;
 use crate::state::{State, worktree_key, worktree_of};
 use crate::sweep::Keep;
 use crate::ui::ago;
+
+mod command;
+mod help;
+mod inbox;
+mod question;
+mod rows;
+mod text;
+mod top;
+
+use command::*;
+use help::*;
+use inbox::*;
+use rows::*;
+use text::*;
+use top::*;
 
 /// What the screen needs from the CLI: reads with a note on where they came from, and writes.
 pub trait Fleet {
@@ -67,32 +86,30 @@ pub trait Fleet {
 const REFRESH: Duration = Duration::from_secs(2);
 /// The flow folds the log on the hub: read only while the Flow tab is shown.
 const FLOW_REFRESH: Duration = Duration::from_secs(300);
-const ZEBRA: Color = Color::Indexed(236);
-const DIM: Color = Color::Indexed(244);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Inbox,
     Agents,
     Worktrees,
     Tasks,
     Findings,
     Resources,
-    Asks,
     Hosts,
     Flow,
     Usage,
 }
 
 const TABS: [(Tab, &str); 9] = [
-    (Tab::Agents, "1 Agents"),
-    (Tab::Worktrees, "2 Worktrees"),
-    (Tab::Tasks, "3 Tasks"),
-    (Tab::Findings, "4 Findings"),
-    (Tab::Resources, "5 Resources"),
-    (Tab::Asks, "6 Asks"),
-    (Tab::Hosts, "7 Hosts"),
-    (Tab::Flow, "8 Flow"),
-    (Tab::Usage, "9 Usage"),
+    (Tab::Inbox, "Inbox"),
+    (Tab::Agents, "Agents"),
+    (Tab::Worktrees, "Worktrees"),
+    (Tab::Tasks, "Tasks"),
+    (Tab::Findings, "Findings"),
+    (Tab::Resources, "Resources"),
+    (Tab::Hosts, "Hosts"),
+    (Tab::Flow, "Flow"),
+    (Tab::Usage, "Usage"),
 ];
 
 /// An action waiting for `y`.
@@ -102,11 +119,6 @@ enum Pending {
     Task(String, Box<Known>, &'static str, Option<String>),
     /// A CLI command, run in the background.
     Run(Vec<String>),
-    Answer {
-        ask: String,
-        text: String,
-        approve: bool,
-    },
 }
 
 /// The `x` of one worktree, run between keys: the check before the question, then, after `y`,
@@ -219,7 +231,7 @@ fn stepped(app: &mut App, got: Stepped) {
         app.jobs.remove(i);
     }
     match got {
-        Stepped::Ask(ask, next) if next.at == app.on && matches!(app.mode, Mode::Normal) => {
+        Stepped::Ask(ask, next) if next.at == app.on && app.is_free() => {
             app.note = None;
             app.mode = Mode::Confirm(ask, Pending::Remove(next));
         }
@@ -255,7 +267,6 @@ fn agent_in(app: &App, host: &str, path: &str) -> bool {
 enum Input {
     Tell(String),
     Command,
-    Answer { ask: String, approve: bool },
 }
 
 /// A command's whole output, and for a spawn's dry run the spawn `y` starts.
@@ -286,60 +297,16 @@ struct Done {
     at: usize,
 }
 
-/// One instance in the strip `tui --all` draws under the title.
-struct Summary {
-    name: String,
-    text: String,
-    color: Color,
-    /// `(host, path)` of each worktree its agents work in: no instance removes one another
-    /// instance's agent works in.
-    busy: Vec<(String, String)>,
-}
-
-/// What the strip says of an instance: its counts, read off its hub or its replica, or that it has
-/// no state at all.
-fn summary(name: String, got: &Result<(State, Option<String>)>, now: DateTime<Utc>) -> Summary {
-    let (s, warn) = match got {
-        Ok(v) => v,
-        Err(_) => {
-            return Summary {
-                name,
-                text: "no state".into(),
-                color: Color::Red,
-                busy: Vec::new(),
-            };
-        }
-    };
-    let working = (s.agents.values())
-        .filter(|a| a.state == AgentState::Working)
-        .count();
-    let found = findings(s, now).len();
-    let busy = (s.agents.values())
-        .filter_map(|a| worktree_of(s, a))
-        .map(|(_, w)| (w.state.host.clone(), w.state.path.clone()))
-        .collect();
-    let counts = format!(
-        "{} agents, {working} working, {found} findings",
-        s.agents.len()
-    );
-    match warn {
-        Some(_) => Summary {
-            name,
-            text: format!("replica: {counts}"),
-            color: Color::Yellow,
-            busy,
-        },
-        None => Summary {
-            name,
-            text: counts,
-            color: if found == 0 { Color::Green } else { DIM },
-            busy,
-        },
-    }
-}
-
 struct App {
     tab: Tab,
+    /// The instance on screen was read once; until then nothing is said of what waits.
+    known: bool,
+    /// The question on the whole screen.
+    open: Option<question::Open>,
+    /// Words typed for a question and not sent, by its id.
+    drafts: BTreeMap<String, question::Words>,
+    /// The screen as last drawn, once it was: columns and rows.
+    screen: std::cell::Cell<Option<(u16, u16)>>,
     tables: [TableState; 9],
     state: State,
     found: Vec<Finding>,
@@ -378,20 +345,31 @@ fn state_name<T: serde::Serialize>(v: T) -> String {
         .unwrap_or_default()
 }
 
-fn agent_color(s: AgentState) -> Color {
+fn agent_style(s: AgentState) -> Style {
     match s {
-        AgentState::Working => Color::Green,
-        AgentState::Blocked => Color::Red,
-        AgentState::Unknown => Color::Yellow,
-        AgentState::Idle | AgentState::Done => Color::Reset,
+        AgentState::Working => Style::new().fg(Color::Green),
+        AgentState::Blocked => waits(),
+        AgentState::Unknown => dim(),
+        AgentState::Idle | AgentState::Done => Style::new(),
     }
 }
 
-fn kind_color(kind: &str) -> Color {
-    match kind {
-        "hung" | "orphan" | "duplicate" | "breach" => Color::Red,
-        "heavy" | "unpushed" | "forgotten" | "queued" | "refused" | "quota" => Color::Yellow,
-        _ => DIM,
+/// Red only where nobody but the person can fix it, as on the board.
+fn kind_style(f: &Finding) -> Style {
+    match f.kind {
+        _ if f.only_you() => alarm(),
+        "hung" | "orphan" | "duplicate" | "breach" | "heavy" | "unpushed" | "forgotten"
+        | "queued" | "refused" | "quota" => Style::new().fg(Color::Yellow),
+        _ => dim(),
+    }
+}
+
+/// How long ago in one unit: "2h", where `ago` says "2h10m".
+fn age(now: DateTime<Utc>, ts: DateTime<Utc>) -> String {
+    let s = ago(now, ts);
+    match s.split_once('h') {
+        Some((hours, _)) => format!("{hours}h"),
+        None => s,
     }
 }
 
@@ -407,7 +385,11 @@ impl App {
     fn new() -> App {
         let (tx, rx) = mpsc::channel();
         App {
-            tab: Tab::Agents,
+            tab: Tab::Inbox,
+            known: false,
+            open: None,
+            drafts: BTreeMap::new(),
+            screen: Default::default(),
             tables: Default::default(),
             state: State::default(),
             found: Vec::new(),
@@ -456,6 +438,7 @@ impl App {
         }
         self.on = (self.on + if forward { 1 } else { n - 1 }) % n;
         self.state = State::default();
+        self.known = false;
         self.found.clear();
         self.flow.clear();
         self.warn = None;
@@ -473,20 +456,80 @@ impl App {
         self.tables[self.tab as usize].selected().unwrap_or(0)
     }
 
-    fn rows(&self) -> usize {
-        match self.tab {
-            Tab::Agents => self.state.agents.len(),
-            Tab::Worktrees => self.worktree_keys().len(),
-            Tab::Tasks => self.state.tasks.len(),
-            Tab::Findings => self.found.len(),
-            Tab::Resources => {
-                self.state.resources.len() + self.state.limits.len() + self.state.quotas.len()
-            }
-            Tab::Asks => self.state.inbox().len(),
-            Tab::Hosts => self.state.hosts.len(),
-            Tab::Flow => self.flow.values().map(|f| f.waiting.len()).sum(),
-            Tab::Usage => usage_agents(&self.state).len(),
+    /// The rows of `tab` by what they are about, in the order shown. Every key acts on the one
+    /// chosen, and a refresh keeps the choice on it.
+    fn ids(&self, tab: Tab) -> Vec<String> {
+        let s = &self.state;
+        match tab {
+            Tab::Inbox => s.inbox_ordered().into_iter().map(|i| i.id).collect(),
+            Tab::Agents => (agents_in_order(s).into_iter())
+                .map(|(id, _)| id.clone())
+                .collect(),
+            Tab::Worktrees => self.worktree_keys(),
+            Tab::Tasks => (tasks_in_order(s).into_iter())
+                .map(|(id, _)| id.clone())
+                .collect(),
+            Tab::Findings => (self.found.iter())
+                .map(|f| format!("{} {}", f.kind, f.subject))
+                .collect(),
+            Tab::Resources => (s.resources.keys())
+                .chain(s.limits.keys())
+                .chain(s.quotas.keys())
+                .cloned()
+                .collect(),
+            Tab::Hosts => s.hosts.keys().cloned().collect(),
+            Tab::Flow => (self.flow.iter())
+                .flat_map(|(p, f)| f.waiting.iter().map(move |w| format!("{p}#{}", w.pr)))
+                .collect(),
+            Tab::Usage => (usage_agents(s).into_iter())
+                .map(|(id, _)| id.clone())
+                .collect(),
         }
+    }
+
+    fn rows(&self) -> usize {
+        self.ids(self.tab).len()
+    }
+
+    fn chosen(&self) -> Option<String> {
+        self.ids(self.tab).into_iter().nth(self.at())
+    }
+
+    /// Puts the choice of `tab` on the row about `id`; false: there is none.
+    fn choose(&mut self, tab: Tab, id: &str) -> bool {
+        let at = self.ids(tab).iter().position(|i| i == id);
+        if at.is_some() {
+            self.tables[tab as usize].select(at);
+        }
+        at.is_some()
+    }
+
+    /// After a refresh: each table's choice stays on the row it was on.
+    fn keep(&mut self, chosen: impl IntoIterator<Item = (Tab, Option<String>)>) {
+        for (tab, id) in chosen {
+            // Two findings can be of one kind about one thing: a row that still has its id stays.
+            let at = self.tables[tab as usize].selected();
+            let stays = id.is_some() && at.and_then(|at| self.ids(tab).into_iter().nth(at)) == id;
+            if stays || id.is_some_and(|id| self.choose(tab, &id)) {
+                continue;
+            }
+            let n = self.ids(tab).len();
+            let t = &mut self.tables[tab as usize];
+            t.select(match n {
+                0 => None,
+                n => Some(t.selected().unwrap_or(0).min(n - 1)),
+            });
+        }
+    }
+
+    /// Nothing is open that a question or an output would cover.
+    fn is_free(&self) -> bool {
+        matches!(self.mode, Mode::Normal) && self.open.is_none()
+    }
+
+    fn fresh_note(&self) -> Option<&str> {
+        let (note, at) = self.note.as_ref()?;
+        (at.elapsed() < Duration::from_secs(6)).then_some(note)
     }
 
     /// Worktrees, then orphaned directories (gone, but processes still run there).
@@ -529,7 +572,10 @@ impl App {
 /// the single-instance screen; with several (`tui --all`), `[` and `]` switch between them.
 pub async fn run<F: Fleet>(fleets: &[F], on: usize) -> Result<()> {
     let mut term = ratatui::init();
+    // Else a line end in pasted words is an `Enter`, and a `y` after it sends them.
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let result = main_loop(&mut term, fleets, on).await;
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -541,7 +587,7 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
             .map(|f| Summary {
                 name: f.instance().to_string(),
                 text: "reading".into(),
-                color: DIM,
+                style: Style::new(),
                 busy: Vec::new(),
             })
             .collect(),
@@ -552,6 +598,7 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
     let mut reading: Vec<_> = fleets.iter().map(|_| None).collect();
     let mut flowing = None;
     let mut removing = None;
+    let mut answering = None;
     let mut flow_at: Option<(usize, Instant)> = None;
     loop {
         if flowing.is_none()
@@ -586,6 +633,18 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
             removing = None;
             stepped(&mut app, got);
         }
+        if answering.is_none()
+            && let Some((ask, a)) = question::sending(&app)
+        {
+            let fleet = &fleets[app.on];
+            answering = Some(Box::pin(async move {
+                fleet.answer(&ask, &a.text, a.approves()).await
+            }));
+        }
+        if let Some(got) = answering.as_mut().and_then(|f| f.now_or_never()) {
+            answering = None;
+            question::answered(&mut app, got);
+        }
         if app.loaded.is_none_or(|t| t.elapsed() >= REFRESH) {
             app.loaded = Some(Instant::now());
             for (r, f) in reading.iter_mut().zip(fleets) {
@@ -605,8 +664,13 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        let Key::Key(k) = event::read()? else {
-            continue;
+        let k = match event::read()? {
+            Key::Key(k) => k,
+            Key::Paste(text) => {
+                question::paste(&mut app, &text);
+                continue;
+            }
+            _ => continue,
         };
         if k.kind != KeyEventKind::Press {
             continue;
@@ -649,26 +713,23 @@ fn loaded(app: &mut App, i: usize, got: Result<(State, Option<String>)>, now: Da
     if i != app.on {
         return;
     }
+    let chosen = TABS.map(|(tab, _)| {
+        let at = app.tables[tab as usize].selected();
+        (tab, at.and_then(|at| app.ids(tab).into_iter().nth(at)))
+    });
     match got {
         Ok((s, warn)) => {
             app.found = findings(&s, now);
+            // What only the person can fix comes first.
+            app.found.sort_by_key(|f| !f.only_you());
             app.state = s;
             app.warn = warn;
+            app.known = true;
         }
         Err(e) => app.warn = Some(format!("{e:#}")),
     }
-    for tab in TABS.map(|(t, _)| t) {
-        let saved = app.tab;
-        app.tab = tab;
-        let n = app.rows();
-        let t = &mut app.tables[tab as usize];
-        t.select(if n == 0 {
-            None
-        } else {
-            Some(t.selected().unwrap_or(0).min(n - 1))
-        });
-        app.tab = saved;
-    }
+    app.keep(chosen);
+    question::refreshed(app);
 }
 
 /// Handles a key in any mode; every action goes to the instance on screen. `false` quits.
@@ -725,6 +786,7 @@ async fn press<F: Fleet>(app: &mut App, fleets: &[F], code: KeyCode) -> bool {
             }
             _ => app.mode = Mode::Input(what, buf),
         },
+        Mode::Normal if app.open.is_some() => question::key(app, code),
         Mode::Normal if app.multi() && matches!(code, KeyCode::Char('[' | ']')) => {
             app.switch(code == KeyCode::Char(']'))
         }
@@ -757,13 +819,6 @@ fn entered(app: &mut App, fleet: &impl Fleet, what: Input, buf: String) {
                 Pending::Run(args.to_vec()),
             );
         }
-        Input::Answer { ask, approve } => {
-            let verb = if approve { "approve" } else { "answer" };
-            app.mode = Mode::Confirm(
-                format!("{verb} {}: {text}?", short(&ask)),
-                Pending::Answer { ask, text, approve },
-            );
-        }
         Input::Command => match words(&text).and_then(plan) {
             Err(e) => app.say(e),
             Ok(Plan::Read(args)) => start(app, fleet, args, None),
@@ -775,214 +830,10 @@ fn entered(app: &mut App, fleet: &impl Fleet, what: Input, buf: String) {
     }
 }
 
-/// How the command line runs a command.
-#[derive(Debug, PartialEq)]
-enum Plan {
-    /// It only reads: run it now.
-    Read(Vec<String>),
-    /// It writes: ask first.
-    Write(Vec<String>),
-    /// A spawn: its dry run first, then the spawn on `y`.
-    DryRun(Vec<String>, Vec<String>),
-}
-
-fn plan(args: Vec<String>) -> Result<Plan, String> {
-    let w = |i: usize| args.get(i).map_or("", String::as_str);
-    let has = |f: &str| args.iter().any(|a| a == f);
-    Ok(match w(0) {
-        "" => return Err("type a command, e.g. task add <task> --title <title>".into()),
-        "hub" | "host" | "tui" | "hook" | "mint-token" | "bench" => {
-            return Err(format!("{} runs outside the screen", w(0)));
-        }
-        "spawn" if !has("--dry-run") => {
-            let mut dry = args.clone();
-            dry.push("--dry-run".into());
-            Plan::DryRun(dry, args)
-        }
-        "ps" | "stats" | "proc" | "instances" | "state" | "ui" | "spawn" | "help" | "api" => {
-            Plan::Read(args)
-        }
-        _ if has("--help") || has("-h") => Plan::Read(args),
-        "doctor" if !has("--apply") => Plan::Read(args),
-        "handoff" if has("--dry-run") => Plan::Read(args),
-        "task" if matches!(w(1), "ls" | "show") => Plan::Read(args),
-        "ask" if w(1) == "ls" => Plan::Read(args),
-        "repo" if w(1) == "ls" => Plan::Read(args),
-        "dev" if w(1) == "ls" => Plan::Read(args),
-        "role" if args.len() == 2 => Plan::Read(args),
-        _ => Plan::Write(args),
-    })
-}
-
-/// Shell-like words: whitespace splits, single or double quotes keep spaces.
-fn words(s: &str) -> Result<Vec<String>, String> {
-    let (mut out, mut cur, mut quote) = (Vec::new(), None::<String>, None);
-    for c in s.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => cur.get_or_insert_default().push(c),
-            None if c == '"' || c == '\'' => {
-                quote = Some(c);
-                cur.get_or_insert_default();
-            }
-            None if c.is_whitespace() => out.extend(cur.take()),
-            None => cur.get_or_insert_default().push(c),
-        }
-    }
-    if quote.is_some() {
-        return Err("a quote is not closed".into());
-    }
-    out.extend(cur);
-    Ok(out)
-}
-
-/// Runs the CLI in the background; `finished` takes the result.
-fn start(app: &mut App, fleet: &impl Fleet, args: Vec<String>, then: Option<Vec<String>>) {
-    let argv = fleet.cli();
-    let tx = app.tx.clone();
-    let (on, at) = (app.multi().then(|| fleet.instance().to_string()), app.on);
-    let label = format!("{}{}", app.label(fleet.instance()), args.join(" "));
-    app.jobs.push(label.clone());
-    app.say(format!("running {label}"));
-    std::thread::spawn(move || {
-        let mut cmd = std::process::Command::new(&argv[0]);
-        crate::seat::hand_on(&mut cmd);
-        let out = cmd
-            .args(&argv[1..])
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .output();
-        let (ok, out) = match out {
-            Ok(o) => (
-                o.status.success(),
-                format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                ),
-            ),
-            Err(e) => (false, format!("could not run {}: {e}", argv[0])),
-        };
-        let _ = tx.send(Done {
-            args,
-            ok,
-            out,
-            then,
-            on,
-            at,
-        });
-    });
-}
-
-/// A background command ended: its last line is the outcome; a failure, a longer output or a
-/// dry run opens the whole output (`o` opens it again).
-fn finished(app: &mut App, d: Done) {
-    let cmd = d.args.join(" ");
-    let (label, flag) = match &d.on {
-        Some(on) => (format!("{on}: "), format!("--instance {on} ")),
-        None => Default::default(),
-    };
-    if let Some(i) = app.jobs.iter().position(|j| *j == format!("{label}{cmd}")) {
-        app.jobs.remove(i);
-    }
-    app.loaded = None;
-    let last = d.out.lines().rev().find(|l| !l.trim().is_empty());
-    let last = last.unwrap_or(if d.ok { "done" } else { "failed" });
-    let verb: Vec<&str> = d.args.iter().take(2).map(String::as_str).collect();
-    app.say(format!("{label}{}: {last}", verb.join(" ")));
-    let out = Output {
-        title: format!(
-            "agent-fleet {flag}{cmd}{}",
-            if d.ok { "" } else { " (failed)" }
-        ),
-        text: d.out.clone(),
-        then: d.then.filter(|_| d.ok && d.at == app.on),
-    };
-    let open = !d.ok || d.out.trim().lines().count() > 1 || out.then.is_some();
-    app.last = Some(out.clone());
-    if open && matches!(app.mode, Mode::Normal) {
-        app.mode = Mode::Output(out, 0);
-    }
-}
-
-/// Completes the last word of the command line from the commands, the agents that are up, tasks,
-/// blockers, levels and the profiles of fleet.toml. Several matches: the common part, and the
-/// matches in the note line.
-fn complete(app: &mut App, buf: &mut String, instance: &str) {
-    let word = buf.rsplit(' ').next().unwrap_or("").to_string();
-    let mut all: Vec<String> = if buf.contains(' ') {
-        let s = &app.state;
-        let profiles: Vec<String> = crate::fleet_config::find(instance)
-            .map(|(c, _)| c.profiles.into_keys().collect())
-            .unwrap_or_default();
-        (s.agents.keys().map(|a| short(a).to_string()))
-            .chain([crate::event::COORDINATOR.to_string()])
-            .chain(s.tasks.keys().cloned())
-            .chain(s.blockers.keys().cloned())
-            .chain(s.limits.values().map(|l| l.name.clone()))
-            .chain(
-                [
-                    "root-coordinator",
-                    "domain-lead",
-                    "implementation-lead",
-                    "implementer",
-                ]
-                .map(str::to_string),
-            )
-            .chain(profiles)
-            .collect()
-    } else {
-        COMMANDS.map(str::to_string).to_vec()
-    };
-    all.retain(|c| c.starts_with(&word));
-    all.sort();
-    all.dedup();
-    let Some(first) = all.first() else {
-        return app.say("no match");
-    };
-    let common = all.iter().fold(first.clone(), |acc, c| {
-        acc.chars()
-            .zip(c.chars())
-            .take_while(|(a, b)| a == b)
-            .map(|(a, _)| a)
-            .collect()
-    });
-    buf.truncate(buf.len() - word.len());
-    buf.push_str(&common);
-    if all.len() == 1 {
-        buf.push(' ');
-    } else {
-        app.say(all.iter().take(12).cloned().collect::<Vec<_>>().join("  "));
-    }
-}
-
-const COMMANDS: [&str; 20] = [
-    "task",
-    "dep",
-    "block",
-    "unblock",
-    "ask",
-    "role",
-    "spawn",
-    "handoff",
-    "tell",
-    "kill",
-    "resource",
-    "self-update",
-    "doctor",
-    "stats",
-    "ui",
-    "ps",
-    "proc",
-    "repo",
-    "init",
-    "instances",
-];
-
 /// Handles a key in the normal mode. `false` quits.
 async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
     match code {
-        KeyCode::Char('q') | KeyCode::Esc => return false,
+        KeyCode::Char('q') => return false,
         KeyCode::Char('?') => app.mode = Mode::Help,
         KeyCode::Down | KeyCode::Char('j') => app.select(1),
         KeyCode::Up | KeyCode::Char('k') => app.select(-1),
@@ -997,10 +848,36 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
         }
         KeyCode::Char(c @ '1'..='9') => app.tab = TABS[(c as u8 - b'1') as usize].0,
         KeyCode::Enter if app.tab == Tab::Findings => jump(app),
+        KeyCode::Enter if app.tab == Tab::Inbox => {
+            if let Some(item) = app.state.inbox_ordered().into_iter().nth(app.at()) {
+                question::open(app, item);
+            }
+        }
         KeyCode::Char(c) => action(app, c, fleet).await,
         _ => {}
     }
     true
+}
+
+/// The row a finding is about, on the first tab that has one.
+fn about(app: &App, f: &Finding) -> Option<(Tab, String)> {
+    let subject = f.subject.split(" + ").next().unwrap_or_default();
+    [Tab::Agents, Tab::Worktrees, Tab::Resources]
+        .into_iter()
+        .find(|tab| app.ids(*tab).iter().any(|id| id == subject))
+        .map(|tab| (tab, subject.to_string()))
+}
+
+/// The processes `K` ends for a finding, on `host`; else why it ends none.
+fn to_kill(f: &Finding, host: &str) -> Result<Vec<u32>, String> {
+    let pids = pids_of(f);
+    if pids.is_empty() || !matches!(f.kind, "hung" | "orphan") {
+        return Err("only a hung or orphaned process finding may be killed here".into());
+    }
+    match f.subject.split_once(':').map_or("", |(h, _)| h) {
+        on if on != host => Err(format!("those run on {on}; kill them there")),
+        _ => Ok(pids),
+    }
 }
 
 /// From a finding to the agent or worktree it is about.
@@ -1008,40 +885,32 @@ fn jump(app: &mut App) {
     let Some(f) = app.found.get(app.at()) else {
         return;
     };
-    let subject = f
-        .subject
-        .split(" + ")
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    if let Some(i) = app.state.agents.keys().position(|a| *a == subject) {
-        app.tab = Tab::Agents;
-        app.tables[Tab::Agents as usize].select(Some(i));
-    } else if let Some(i) = app.worktree_keys().iter().position(|k| *k == subject) {
-        app.tab = Tab::Worktrees;
-        app.tables[Tab::Worktrees as usize].select(Some(i));
-    } else if let Some(i) = (app.state.resources.keys())
-        .chain(app.state.limits.keys())
-        .chain(app.state.quotas.keys())
-        .position(|k| *k == subject)
-    {
-        app.tab = Tab::Resources;
-        app.tables[Tab::Resources as usize].select(Some(i));
+    match about(app, f) {
+        Some((tab, id)) => {
+            app.choose(tab, &id);
+            app.tab = tab;
+        }
+        None => app.say("It is about nothing in these tabs."),
     }
 }
 
 async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     let at = app.at();
     match (app.tab, c) {
+        // Opens the question with the field of its approval.
+        (Tab::Inbox, 'A') => {
+            if let Some(item) = app.state.inbox_ordered().into_iter().nth(at) {
+                question::open(app, item);
+                question::key(app, KeyCode::Char('A'));
+            }
+        }
         (Tab::Agents, 't') => {
-            let agent = app.state.agents.keys().nth(at).cloned();
-            if let Some(agent) = agent {
+            if let Some(agent) = app.chosen() {
                 app.mode = Mode::Input(Input::Tell(agent.clone()), String::new());
             }
         }
         (Tab::Agents, 'R' | 'H') => {
-            let agent = app.state.agents.keys().nth(at).cloned();
-            if let Some(agent) = agent {
+            if let Some(agent) = app.chosen() {
                 let a = short(&agent);
                 command(
                     app,
@@ -1055,7 +924,8 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
         }
         (Tab::Tasks, 'n') => command(app, "task add "),
         (Tab::Tasks, 'a' | 'b' | 'B' | 'p' | 'P') => {
-            let Some((task, t)) = app.state.tasks.iter().nth(at) else {
+            let chosen = app.chosen();
+            let Some((task, t)) = chosen.and_then(|id| app.state.tasks.get_key_value(&id)) else {
                 return;
             };
             let blocker = app
@@ -1083,15 +953,10 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             let Some(f) = app.found.get(at) else {
                 return;
             };
-            let pids = pids_of(f);
-            if pids.is_empty() || !matches!(f.kind, "hung" | "orphan") {
-                return app.say("only a hung or orphaned process finding may be killed here");
+            match to_kill(f, &fleet.host()) {
+                Ok(pids) => app.mode = ask_kill(&pids, ""),
+                Err(why) => app.say(why),
             }
-            let host = f.subject.split_once(':').map_or("", |(h, _)| h);
-            if host != fleet.host() {
-                return app.say(format!("those run on {host}; kill them there"));
-            }
-            app.mode = ask_kill(&pids, "");
         }
         (Tab::Resources, 'L') => command(app, "resource limit "),
         (Tab::Resources, 'U') => {
@@ -1100,36 +965,28 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                 .checked_sub(app.state.resources.len())
                 .and_then(|i| app.state.limits.values().nth(i));
             let Some(l) = rule else {
-                return app.say("pick a rule row");
+                return app.say("Choose a limit first.");
             };
             let args = ["resource", "unlimit", &l.name, "--host", &l.host].map(str::to_string);
             app.mode = Mode::Confirm(
-                format!("remove the rule {} on {}?", l.name, l.host),
+                format!("remove the limit {} on {}?", l.name, l.host),
                 Pending::Run(args.to_vec()),
             );
         }
-        (Tab::Asks, 'a' | 'A') => {
-            let Some(item) = app.state.inbox_ordered().into_iter().nth(at) else {
-                return;
-            };
-            if item.answer.is_some() {
-                return app.say("answered — change it on the board");
-            }
-            let what = Input::Answer {
-                ask: item.id,
-                approve: c == 'A',
-            };
-            app.mode = Mode::Input(what, String::new());
-        }
         (Tab::Agents, 'f') => {
-            let Some((id, a)) = app.state.agents.iter().nth(at) else {
+            let chosen = app.chosen();
+            let Some((id, a)) = chosen
+                .and_then(|id| Some((app.state.agents.get(&id)?, id)))
+                .map(|(a, id)| (id, a))
+            else {
                 return;
             };
-            let msg = focus(fleet, id, &a.host, a.pane.as_deref()).await;
+            let msg = focus(fleet, &id, &a.host, a.pane.as_deref()).await;
             app.say(msg);
         }
         (Tab::Tasks, 'd' | 'x' | 'u') => {
-            let Some((task, t)) = app.state.tasks.iter().nth(at) else {
+            let chosen = app.chosen();
+            let Some((task, t)) = chosen.and_then(|id| app.state.tasks.get_key_value(&id)) else {
                 return;
             };
             let (task, attempt) = (task.clone(), t.attempt().map(str::to_string));
@@ -1234,12 +1091,6 @@ fn ask_kill(pids: &[u32], what: &str) -> Mode {
     )
 }
 
-/// Opens the command line with `line` typed.
-fn command(app: &mut App, line: &str) {
-    app.note = None;
-    app.mode = Mode::Input(Input::Command, line.to_string());
-}
-
 /// The pids a hung or orphan finding says to kill (`… kill 12 34`).
 fn pids_of(f: &Finding) -> Vec<u32> {
     f.detail.rsplit_once("kill ").map_or(vec![], |(_, t)| {
@@ -1254,10 +1105,6 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
             Err(e) => format!("{verb} failed: {e:#}"),
         },
         Pending::Run(_) => unreachable!("runs in the background"),
-        Pending::Answer { ask, text, approve } => match fleet.answer(&ask, &text, approve).await {
-            Ok(id) => format!("answered {}: {id}", short(&ask)),
-            Err(e) => format!("answer failed: {e:#}"),
-        },
         Pending::Remove(_) => unreachable!("runs between keys"),
     }
 }
@@ -1368,106 +1215,110 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
 }
 
 fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
-    let fleet = &fleets[app.on];
-    let alerts: Vec<&Finding> = app
-        .found
-        .iter()
-        .filter(|f| matches!(f.kind, "orphan" | "hung" | "duplicate" | "breach"))
-        .take(3)
+    let on = app.label(fleets[app.on].instance());
+    app.screen.set(Some((f.area().width, f.area().height)));
+    match &app.open {
+        Some(o) => question::draw_open(f, app, o, &on, now),
+        None => draw_tabs(f, app, &on, &fleets[app.on], now),
+    }
+    match &app.mode {
+        Mode::Help => help(f),
+        Mode::Output(out, scroll) => output(f, out, *scroll),
+        _ => {}
+    }
+}
+
+/// The lines under the tabs: what is asked or typed, else what just happened, and the keys.
+fn foot(app: &App, on: &str, host: &str) -> Vec<Line<'static>> {
+    match &app.mode {
+        Mode::Confirm(q, _) => {
+            let mut line = vec![Span::styled(format!("{on}{q}   "), waits())];
+            line.extend(keys_line(&[("y", "yes"), ("any other key:", "no")]).spans);
+            vec![Line::from(line)]
+        }
+        Mode::Input(what, buf) => {
+            let (prompt, keys) = match what {
+                Input::Tell(agent) => (
+                    format!("tell {}: ", short(agent)),
+                    vec![("Enter", "check and send"), ("Esc", "cancel")],
+                ),
+                Input::Command => (
+                    ":".to_string(),
+                    vec![("Tab", "complete"), ("Enter", "run"), ("Esc", "cancel")],
+                ),
+            };
+            let note = app.note.as_ref().filter(|_| matches!(what, Input::Command));
+            let mut lines = vec![Line::from(vec![
+                Span::styled(format!("{on}{prompt}"), Style::new().bold()),
+                Span::raw(buf.clone()),
+                Span::styled("█", dim()),
+            ])];
+            lines.extend(note.map(|(n, _)| Line::raw(n.clone())));
+            lines.push(keys_line(&keys));
+            lines
+        }
+        _ => {
+            let mut lines = Vec::new();
+            if !app.jobs.is_empty() {
+                lines.push(Line::raw(format!("running: {}", app.jobs.join(" · "))));
+            }
+            lines.extend(app.fresh_note().map(|n| Line::raw(n.to_string())));
+            lines.push(footer(app, host));
+            lines
+        }
+    }
+}
+
+fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTime<Utc>) {
+    let area = f.area();
+    let width = area.width as usize;
+    let mut top: Vec<Line> = (headline(app, fleet.instance()).iter())
+        .flat_map(|l| wrap(l, width, 0))
         .collect();
-    let strip = strip(app, f.area().width as usize);
-    let [head, alert, tabs, table, detail, foot] = Layout::vertical([
-        Constraint::Length(1 + strip.len() as u16),
-        Constraint::Length(alerts.len() as u16 + u16::from(app.warn.is_some())),
-        Constraint::Length(2),
-        Constraint::Min(5),
-        Constraint::Length(7),
-        Constraint::Length(2),
-    ])
-    .areas(f.area());
-
-    let s = &app.state;
-    let working = s
-        .agents
-        .values()
-        .filter(|a| a.state == AgentState::Working)
-        .count();
-    let open = s
-        .tasks
-        .values()
-        .filter(|t| !t.state().is_terminal())
-        .count();
-    let summary = Line::from(vec![
-        Span::styled(
-            format!("agent-fleet {}", fleet.instance()),
-            Style::new().bold(),
-        ),
-        Span::raw(format!(
-            " · {} · {} agents, {working} working · {open} open tasks · {} worktrees · ",
-            fleet.hub(),
-            s.agents.len(),
-            s.worktrees.len()
-        )),
-        Span::styled(
-            format!("{} findings", app.found.len()),
-            Style::new().fg(if app.found.is_empty() {
-                Color::Green
-            } else {
-                Color::Yellow
-            }),
-        ),
-        Span::raw(format!(
-            " · {} undelivered · {} unread",
-            s.msgs().len(),
-            s.unread().len()
-        )),
-    ]);
-    let mut top = vec![summary];
-    top.extend(strip);
-    f.render_widget(Paragraph::new(top), head);
-
-    let mut lines: Vec<Line> = Vec::new();
+    top.extend(strip(app, width));
     if let Some(w) = &app.warn {
-        lines.push(Line::styled(w.clone(), Style::new().fg(Color::Yellow)));
+        top.extend(
+            wrap(&Line::styled(w.clone(), waits()), width, 0)
+                .into_iter()
+                .take(2),
+        );
     }
-    for a in &alerts {
-        lines.push(Line::styled(
-            format!("{}: {} · {}", a.kind, home(&a.subject), a.detail),
-            Style::new().fg(Color::Red),
-        ));
-    }
-    f.render_widget(Paragraph::new(lines), alert);
-
-    let tab_line = Line::from(
-        TABS.iter()
-            .flat_map(|(t, name)| {
-                let style = if *t == app.tab {
-                    Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-                } else {
-                    Style::new().fg(DIM)
-                };
-                [Span::styled(format!(" {name} "), style), Span::raw("  ")]
-            })
-            .collect::<Vec<_>>(),
-    );
-    f.render_widget(Paragraph::new(vec![Line::raw(""), tab_line]), tabs);
+    top.extend(tab_lines(app, width));
+    top.push(Line::raw(""));
+    let rule = || Line::styled("─".repeat(width), dim());
+    let mut low = vec![rule()];
+    let under = foot(app, on, &fleet.host());
+    low.extend(under.iter().flat_map(|l| wrap(l, width, 0)));
+    let most = (area.height as usize / 3).max(3);
+    low.truncate(most);
 
     let (header, widths, rows, about) = match app.tab {
-        Tab::Agents => agents(app, now),
+        Tab::Inbox => inbox(app, now, area.width),
+        Tab::Agents => agents(app, now, area.width),
         Tab::Worktrees => worktrees(app, now),
-        Tab::Tasks => tasks(app, now),
-        Tab::Findings => found(app),
-        Tab::Resources => resources(app, now),
-        Tab::Asks => asks(app, now),
+        Tab::Tasks => tasks(app, now, area.width),
+        Tab::Findings => found(app, area.width),
+        Tab::Resources => resources(app, now, area.width),
         Tab::Hosts => hosts(app, now),
         Tab::Flow => flow(app),
         Tab::Usage => usage(app, now),
     };
-    let rows: Vec<Row> = rows
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| if i % 2 == 1 { r.bg(ZEBRA) } else { r })
-        .collect();
+    let left = (area.height).saturating_sub((top.len() + low.len()) as u16);
+    // The Inbox gives the question all that its list does not need, and half at the least.
+    let list = match app.tab {
+        Tab::Inbox => (rows.len().max(1) as u16 + 2).min(left / 2),
+        _ => left - (left / 3).max(7).min(left / 2),
+    };
+    let [head, table, detail, bottom] = Layout::vertical([
+        Constraint::Length(top.len() as u16),
+        Constraint::Length(list),
+        Constraint::Min(0),
+        Constraint::Length(low.len() as u16),
+    ])
+    .areas(area);
+    f.render_widget(Paragraph::new(top), head);
+    f.render_widget(Paragraph::new(low), bottom);
+
     let empty = rows.is_empty();
     // The sessions outside the fleet go right under the agents, apart from the table: no
     // row of theirs can be selected, so no key reaches one.
@@ -1488,127 +1339,30 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
         f.render_widget(Paragraph::new(group), under.intersection(table));
         table.height = own;
     }
-    let t = Table::new(rows, widths)
-        .header(Row::new(header).style(Style::new().fg(DIM)))
-        .row_highlight_style(Style::new().fg(Color::Black).bg(Color::White))
-        .highlight_symbol("› ");
-    let mut ts = app.tables[app.tab as usize].clone();
-    f.render_stateful_widget(t, table.inner(ratatui::layout::Margin::new(0, 0)), &mut ts);
+    let title = match app.tab {
+        Tab::Inbox => Style::new().bold(),
+        _ => dim(),
+    };
+    // The chosen row is the terminal's own two colours, swapped, whatever its cells have.
+    let chosen = Style::new()
+        .fg(Color::Reset)
+        .bg(Color::Reset)
+        .remove_modifier(Modifier::DIM)
+        .reversed()
+        .bold();
     if empty {
-        let none = Rect {
-            y: table.y + 1,
-            height: 1,
-            ..table
-        };
-        f.render_widget(Paragraph::new("  nothing here").fg(DIM), none);
+        f.render_widget(Paragraph::new(nothing(app)), table);
+    } else {
+        let t = Table::new(rows, widths)
+            .header(Row::new(header).style(title))
+            .row_highlight_style(chosen)
+            .highlight_symbol("› ");
+        let mut ts = app.tables[app.tab as usize].clone();
+        f.render_stateful_widget(t, table, &mut ts);
     }
-
-    let rule = "─".repeat(detail.width as usize);
-    let mut text = vec![Line::styled(rule.clone(), Style::new().fg(DIM))];
+    let mut text = vec![rule()];
     text.extend(about);
     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), detail);
-
-    let on = app.label(fleet.instance());
-    let keys = match (&app.mode, app.tab) {
-        (Mode::Confirm(q, _), _) => Line::styled(
-            format!("{on}{q}  y yes · any other key no"),
-            Style::new().fg(Color::Yellow).bold(),
-        ),
-        (Mode::Input(what, buf), _) => {
-            let (prompt, hint) = match what {
-                Input::Tell(agent) => (format!("tell {}: ", short(agent)), "Enter send"),
-                Input::Command => (":".to_string(), "Tab complete · Enter run"),
-                Input::Answer { ask, approve } => (
-                    format!(
-                        "{} {}: ",
-                        if *approve { "approve" } else { "answer" },
-                        short(ask)
-                    ),
-                    "Enter send",
-                ),
-            };
-            let note = app.note.as_ref().filter(|_| matches!(what, Input::Command));
-            Line::from(vec![
-                Span::styled(format!("{on}{prompt}"), Style::new().bold()),
-                Span::raw(buf.clone()),
-                Span::styled("█", Style::new().fg(DIM)),
-                Span::styled(format!("   {hint} · Esc cancel   "), Style::new().fg(DIM)),
-                Span::styled(
-                    note.map(|(n, _)| n.clone()).unwrap_or_default(),
-                    Style::new().fg(Color::Cyan),
-                ),
-            ])
-        }
-        (_, tab) => {
-            let note = app
-                .note
-                .as_ref()
-                .filter(|(_, t)| t.elapsed() < Duration::from_secs(6))
-                .map(|(n, _)| format!("{n}   "))
-                .unwrap_or_default();
-            let jobs = if app.jobs.is_empty() {
-                String::new()
-            } else {
-                format!("running: {}   ", app.jobs.join(" · "))
-            };
-            let own = match tab {
-                Tab::Agents => "t Tell · f Focus · R Role · H Handoff · ",
-                Tab::Worktrees => "x Remove · K Kill · ",
-                Tab::Tasks => {
-                    "n New · a Assign · d Done · u Release · x Cancel · b Block · B Unblock · p/P Dep · "
-                }
-                Tab::Findings => "Enter Go to · K Kill · ",
-                Tab::Resources => "L Limit · U Unlimit · ",
-                Tab::Asks => "a Answer · A Approve · ",
-                Tab::Hosts | Tab::Flow | Tab::Usage => "",
-            };
-            let switch = if app.multi() { "[ ] Instance · " } else { "" };
-            Line::from(vec![
-                Span::styled(jobs, Style::new().fg(Color::Yellow)),
-                Span::styled(note, Style::new().fg(Color::Cyan)),
-                Span::raw(format!(
-                    "{own}: Command · S Spawn · c Coordinator · o Output · {switch}? Help · q Quit"
-                )),
-            ])
-        }
-    };
-    f.render_widget(
-        Paragraph::new(vec![Line::styled(rule, Style::new().fg(DIM)), keys]),
-        foot,
-    );
-
-    match &app.mode {
-        Mode::Help => help(f),
-        Mode::Output(out, scroll) => output(f, out, *scroll),
-        _ => {}
-    }
-}
-
-/// Under `tui --all`, every instance with its counts or why it has none, the one on screen
-/// reversed; as many lines as `width` needs, so none is cut off. Empty for one instance.
-fn strip(app: &App, width: usize) -> Vec<Line<'_>> {
-    if !app.multi() {
-        return Vec::new();
-    }
-    let mut lines = vec![Line::from(Span::styled("[ ] ", Style::new().fg(DIM)))];
-    for (i, sum) in app.instances.iter().enumerate() {
-        let style = if i == app.on {
-            Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else {
-            Style::new().bold()
-        };
-        let entry = [
-            Span::styled(format!(" {} ", sum.name), style),
-            Span::styled(format!(" {}   ", sum.text), Style::new().fg(sum.color)),
-        ];
-        let w: usize = entry.iter().map(Span::width).sum();
-        let last = lines.last_mut().expect("one line at least");
-        if last.width() + w > width && last.width() > 4 {
-            lines.push(Line::from(Span::raw("    ")));
-        }
-        lines.last_mut().expect("one line at least").extend(entry);
-    }
-    lines
 }
 
 type View<'a> = (
@@ -1617,156 +1371,6 @@ type View<'a> = (
     Vec<Row<'a>>,
     Vec<Line<'a>>,
 );
-
-fn agents(app: &App, now: DateTime<Utc>) -> View<'_> {
-    let s = &app.state;
-    let owned = |id: &str| {
-        s.tasks
-            .iter()
-            .find(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
-            .map(|(k, _)| short(k).to_string())
-            .unwrap_or_default()
-    };
-    let rows = s
-        .agents
-        .iter()
-        .map(|(id, a)| {
-            let wt = worktree_of(s, a).map(|(_, w)| w.state.branch.clone().unwrap_or_default());
-            let (cpu, mem) = a
-                .usage
-                .as_ref()
-                .map_or((String::new(), String::new()), |u| {
-                    (
-                        u.cpu_pct.map(|c| format!("{c}%")).unwrap_or_default(),
-                        u.rss_kb.map(mb).unwrap_or_default(),
-                    )
-                });
-            let n = app.findings_for(id).len();
-            let role = s.roles.get(id).map(|r| r.level.short()).unwrap_or_default();
-            let stuck = s
-                .episodes
-                .get(id)
-                .map(|st| format!("·{}", st.cause.kind().name()))
-                .unwrap_or_default();
-            Row::new(vec![
-                Cell::from(short(id).to_string()),
-                Cell::from(a.host.clone()),
-                Cell::from(format!("{}{}", state_name(a.state), stuck)).fg(agent_color(a.state)),
-                Cell::from(ago(now, a.since)),
-                Cell::from(role),
-                Cell::from(cpu),
-                Cell::from(mem),
-                Cell::from(owned(id)),
-                Cell::from(wt.unwrap_or_default()),
-                Cell::from(if n > 0 { format!("{n}") } else { String::new() }).fg(Color::Red),
-            ])
-        })
-        .collect();
-    let about = match s.agents.iter().nth(app.at()) {
-        None => vec![],
-        Some((id, a)) => {
-            let mut l = vec![Line::from(vec![
-                Span::styled(id.clone(), Style::new().bold()),
-                Span::raw(format!(
-                    "  {} for {} · pane {} · {}",
-                    state_name(a.state),
-                    ago(now, a.since),
-                    a.pane.as_deref().unwrap_or("-"),
-                    crate::ui::kind_profile(s, id, a.kind.as_deref())
-                )),
-            ])];
-            if let Some(st) = s.episodes.get(id) {
-                l.push(Line::raw(format!(
-                    "stuck: {} — {}",
-                    st.cause.kind().name(),
-                    st.detail
-                )));
-            }
-            if let Some(sp) = s.spawn_of(id) {
-                l.push(Line::raw(format!("spawn: {}", sp.request.why)));
-            }
-            if let Some(u) = &a.usage {
-                let cost = match (u.procs, u.rss_kb, u.cpu_pct) {
-                    (Some(p), Some(r), Some(c)) => format!("{p} processes, {}, {c}% CPU · ", mb(r)),
-                    _ => String::new(),
-                };
-                l.push(Line::raw(format!(
-                    "{cost}in {} (sampled {} ago)",
-                    u.cwd.as_deref().map(home).unwrap_or_default(),
-                    ago(now, u.ts)
-                )));
-            }
-            l.extend(crate::ui::role_lines(s, id, now).into_iter().map(Line::raw));
-            l.extend(finding_lines(app, id));
-            l
-        }
-    };
-    (
-        vec![
-            "AGENT", "HOST", "STATE", "FOR", "ROLE", "CPU", "MEM", "TASK", "BRANCH", "!",
-        ],
-        vec![
-            Constraint::Length(18),
-            Constraint::Length(12),
-            Constraint::Length(8),
-            Constraint::Length(7),
-            Constraint::Length(9),
-            Constraint::Length(5),
-            Constraint::Length(6),
-            Constraint::Length(14),
-            Constraint::Min(16),
-            Constraint::Length(2),
-        ],
-        rows,
-        about,
-    )
-}
-
-/// The group of sessions outside the fleet (`ui::outside`), in at most `height` lines, the
-/// ones that do not fit counted; empty when there are none, or no room for one row.
-fn outside_group(s: &State, now: DateTime<Utc>, width: u16, height: u16) -> Vec<Line<'static>> {
-    let all = crate::ui::outside(s);
-    let mut lines = vec![
-        Line::raw(""),
-        Line::styled(crate::ui::OUTSIDE_TITLE, Style::new().bold()),
-    ];
-    // The note on one line where it fits, else broken after its first clause.
-    let note = crate::ui::OUTSIDE_NOTE;
-    let parts = match note.split_once("; ") {
-        Some((a, b)) if note.len() > width as usize => vec![format!("{a};"), b.to_string()],
-        _ => vec![note.to_string()],
-    };
-    lines.extend(
-        parts
-            .into_iter()
-            .map(|p| Line::styled(p, Style::new().fg(DIM))),
-    );
-    let room = (height as usize).saturating_sub(lines.len());
-    if all.is_empty() || room == 0 {
-        return Vec::new();
-    }
-    let shown = if all.len() <= room {
-        all.len()
-    } else {
-        room - 1
-    };
-    lines.extend(all.iter().take(shown).map(|u| {
-        Line::raw(format!(
-            "  {:<8} {:<16} {:>7}  {}",
-            u.program,
-            u.host,
-            ago(now, u.running_since()),
-            u.cwd.as_deref().map(home).unwrap_or_else(|| "?".into())
-        ))
-    }));
-    if shown < all.len() {
-        lines.push(Line::styled(
-            format!("  and {} more: agent-fleet ps", all.len() - shown),
-            Style::new().fg(DIM),
-        ));
-    }
-    lines
-}
 
 fn worktrees(app: &App, now: DateTime<Utc>) -> View<'_> {
     let s = &app.state;
@@ -1792,7 +1396,7 @@ fn worktrees(app: &App, now: DateTime<Utc>) -> View<'_> {
                     let n =
                         |v: u32, c: Color| {
                             Cell::from(if v > 0 { v.to_string() } else { "·".into() })
-                                .fg(if v > 0 { c } else { DIM })
+                                .fg(if v > 0 { c } else { Color::Reset })
                         };
                     Row::new(vec![
                         Cell::from(st.branch.clone().unwrap_or_else(|| "(detached)".into())),
@@ -1808,11 +1412,11 @@ fn worktrees(app: &App, now: DateTime<Utc>) -> View<'_> {
                     let p = procs
                         .unwrap_or_else(|| unreachable!("orphan keys come from worktree_procs"));
                     Row::new(vec![
-                        Cell::from("worktree gone").fg(Color::Red),
+                        Cell::from("worktree gone").fg(Color::Yellow),
                         Cell::from(""),
                         Cell::from("—"),
                         Cell::from("—"),
-                        Cell::from(ran).fg(Color::Red),
+                        Cell::from(ran).fg(Color::Yellow),
                         Cell::from("—"),
                         Cell::from(home(&p.path)),
                     ])
@@ -1907,12 +1511,21 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
             );
             Row::new(vec![
                 Cell::from(name.clone()),
-                Cell::from(load).fg(if load_bad { Color::Red } else { Color::Green }),
+                Cell::from(load).fg(if load_bad {
+                    Color::Yellow
+                } else {
+                    Color::Green
+                }),
                 Cell::from(mem),
-                Cell::from(format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total)))
-                    .fg(if disk_bad { Color::Red } else { DIM }),
+                Cell::from(format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total))).fg(
+                    if disk_bad {
+                        Color::Yellow
+                    } else {
+                        Color::Reset
+                    },
+                ),
                 Cell::from(ago(now, h.ts)),
-                Cell::from(if bad { "OVER" } else { "" }).fg(Color::Red),
+                Cell::from(if bad { "OVER" } else { "" }).fg(Color::Yellow),
             ])
         })
         .collect();
@@ -1946,7 +1559,7 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
             if !pressure.is_empty() {
                 l.push(Line::styled(
                     format!("over spawn limits: {}", pressure.join("; ")),
-                    Style::new().fg(Color::Red),
+                    waits(),
                 ));
             }
             if let Some(d) = &h.disk {
@@ -1978,91 +1591,20 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
     )
 }
 
-fn tasks(app: &App, now: DateTime<Utc>) -> View<'_> {
-    let s = &app.state;
-    let rows = s
-        .tasks
-        .iter()
-        .map(|(id, t)| {
-            let color = match t.state() {
-                TaskState::Working => Color::Green,
-                TaskState::InputRequired => Color::Yellow,
-                TaskState::Failed => Color::Red,
-                _ => DIM,
-            };
-            let blockers = s
-                .blockers
-                .values()
-                .filter(|b| b.task.as_deref() == Some(id))
-                .count();
-            Row::new(vec![
-                Cell::from(id.trim_start_matches("task:").to_string()),
-                Cell::from(state_name(t.state())).fg(color),
-                Cell::from(ago(now, t.since)),
-                Cell::from(t.owner_or_finisher().map(short).unwrap_or("-").to_string()),
-                Cell::from(if blockers > 0 {
-                    blockers.to_string()
-                } else {
-                    String::new()
-                })
-                .fg(Color::Red),
-                Cell::from(t.title.clone()),
-            ])
-        })
-        .collect();
-    let about = s.tasks.iter().nth(app.at()).map_or(vec![], |(id, t)| {
-        let mut l = vec![Line::from(vec![
-            Span::styled(id.clone(), Style::new().bold()),
-            Span::raw(format!(
-                "  {} · {}",
-                t.title,
-                t.url.as_deref().unwrap_or("")
-            )),
-        ])];
-        for b in s
-            .blockers
-            .values()
-            .filter(|b| b.task.as_deref() == Some(id))
-        {
-            l.push(Line::styled(
-                format!(
-                    "blocked: {} (owner {})",
-                    b.what,
-                    b.owner.as_deref().unwrap_or("-")
-                ),
-                Style::new().fg(Color::Red),
-            ));
-        }
-        if !t.blocked_by.is_empty() {
-            let on: Vec<&str> = t.blocked_by.iter().map(String::as_str).collect();
-            l.push(Line::raw(format!("waits for {}", on.join(", "))));
-        }
-        l
-    });
-    (
-        vec!["TASK", "STATE", "FOR", "OWNER", "B", "TITLE"],
-        vec![
-            Constraint::Length(28),
-            Constraint::Length(15),
-            Constraint::Length(7),
-            Constraint::Length(16),
-            Constraint::Length(2),
-            Constraint::Min(20),
-        ],
-        rows,
-        about,
-    )
-}
-
-fn found(app: &App) -> View<'_> {
+fn found(app: &App, width: u16) -> View<'_> {
+    // The longest kind on the list, up to the longest that is only the person's to fix.
+    let most = (app.found.iter()).map(|f| f.kind.len()).max().unwrap_or(0);
+    let kind = most.clamp(4, 20);
+    let rest = (width as usize).saturating_sub(kind + 4);
+    let subject = rest * 2 / 5;
     let rows = app
         .found
         .iter()
         .map(|f| {
             Row::new(vec![
-                Cell::from(f.kind).fg(kind_color(f.kind)),
-                Cell::from(home(&f.subject)),
-                Cell::from(f.detail.clone()),
+                Cell::from(cut(f.kind, kind)).style(kind_style(f)),
+                Cell::from(cut(&home(&f.subject), subject)),
+                Cell::from(cut(&f.detail, rest - subject)),
             ])
         })
         .collect();
@@ -2084,7 +1626,7 @@ fn found(app: &App) -> View<'_> {
                     "proc {pid}: {verdict}{}",
                     why.map(|w| format!(": {w}")).unwrap_or_default()
                 ),
-                Style::new().fg(DIM),
+                dim(),
             ));
         }
         l
@@ -2092,22 +1634,24 @@ fn found(app: &App) -> View<'_> {
     (
         vec!["KIND", "SUBJECT", "DETAIL"],
         vec![
-            Constraint::Length(10),
-            Constraint::Percentage(40),
-            Constraint::Min(30),
+            Constraint::Length(kind as u16),
+            Constraint::Length(subject as u16),
+            Constraint::Min(8),
         ],
         rows,
         about,
     )
 }
 
-fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
+fn resources(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
+    // The queue's words need about 24 cells.
+    let holder = (width as usize).saturating_sub(24 + 7 + 24 + 5).max(16);
     let s = &app.state;
     let mut rows: Vec<Row> = s
         .resources
         .iter()
         .map(|(key, r)| {
-            let (holder, age) = r
+            let (by, age) = r
                 .holder
                 .as_ref()
                 .map_or(("free".into(), String::new()), |h| {
@@ -2128,10 +1672,10 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
             };
             Row::new(vec![
                 Cell::from(home(key)),
-                Cell::from(holder),
+                Cell::from(cut(&by, holder)),
                 Cell::from(age),
                 Cell::from(queue).fg(if r.waiting.is_empty() {
-                    DIM
+                    Color::Reset
                 } else {
                     Color::Yellow
                 }),
@@ -2150,12 +1694,11 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
         });
         Row::new(vec![
             Cell::from(home(key)),
-            Cell::from(format!(
-                "rule: at most {} of {}",
-                l.max,
-                l.resources.join(" / ")
+            Cell::from(cut(
+                &format!("limit: at most {} of {}", l.max, l.resources.join(" / ")),
+                holder,
             )),
-            Cell::from(until).fg(DIM),
+            Cell::from(until).style(dim()),
             Cell::from(String::new()),
         ])
     }));
@@ -2174,12 +1717,12 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
                 windows
             })
             .fg(if q.exhausted_at(now) {
-                Color::Red
+                Color::Yellow
             } else {
                 Color::Reset
             }),
             Cell::from(ago(now, q.read_at)),
-            Cell::from(q.plan.clone().unwrap_or_default()).fg(DIM),
+            Cell::from(q.plan.clone().unwrap_or_default()).style(dim()),
         ])
     }));
     let at = app.at();
@@ -2257,129 +1800,7 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
         vec!["RESOURCE", "HOLDER", "FOR", "QUEUE"],
         vec![
             Constraint::Length(24),
-            Constraint::Percentage(45),
-            Constraint::Length(7),
-            Constraint::Min(20),
-        ],
-        rows,
-        about,
-    )
-}
-
-/// A command line of an ask (#1641) stands out under the machine it is for, and shows what a
-/// reader would not see; any other line is as the asker wrote it.
-fn context_line(line: &str) -> Line<'static> {
-    let Some((machine, command)) = crate::state::parse_command_line(line) else {
-        return Line::raw(line.to_string());
-    };
-    let shown: String = command
-        .chars()
-        .map(|c| match crate::state::is_hidden_char(c) {
-            true => format!("⟨U+{:04X}⟩", u32::from(c)),
-            false => c.to_string(),
-        })
-        .collect();
-    let on = machine.map_or("run:".into(), |m| format!("run on {m}:"));
-    Line::from(vec![
-        Span::styled(format!("{on}  "), Style::new().fg(DIM)),
-        Span::styled(shown, Style::new().bold()),
-    ])
-}
-
-/// The board's Inbox in its order (#1239): what blocks work, then oldest; not urgent last.
-fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
-    let inbox = app.state.inbox_ordered();
-    let rows = inbox
-        .iter()
-        .map(|i| {
-            let (state, color) = match &i.answer {
-                None if i.blocks => ("blocks", Color::Red),
-                None if i.ask.not_urgent => ("later", DIM),
-                None => ("open", Color::Yellow),
-                Some(a) if a.acked.is_some() => ("seen", DIM),
-                Some(_) => ("answered", Color::Green),
-            };
-            Row::new(vec![
-                Cell::from(state).fg(color),
-                Cell::from(short(&i.ask.by).to_string()),
-                Cell::from(i.level.short()),
-                Cell::from(ago(now, i.ask.since)),
-                Cell::from(i.ask.question.clone()),
-            ])
-        })
-        .collect();
-    let about = inbox.into_iter().nth(app.at()).map_or(vec![], |i| {
-        let mut l = vec![Line::from(vec![
-            Span::styled(i.ask.question.clone(), Style::new().bold()),
-            Span::raw(format!(
-                "  {} · {}",
-                i.ask.by,
-                i.ask.task.as_deref().unwrap_or("no task")
-            )),
-        ])];
-        if i.blocks {
-            l.push(Line::styled(
-                "blocks work: answer this first",
-                Style::new().fg(Color::Red),
-            ));
-        } else if i.ask.not_urgent {
-            l.push(Line::raw("not urgent").fg(DIM));
-        }
-        // The context keeps the asker's lines and paragraphs.
-        if let Some(c) = &i.ask.context {
-            l.extend(c.lines().map(context_line));
-        }
-        for (n, o) in i.ask.options.iter().enumerate() {
-            let rec = i.ask.recommendation.as_deref().is_some_and(|r| {
-                r == o
-                    || o.split(" — ").next() == Some(r)
-                    || r.trim().parse::<usize>().ok() == Some(n + 1)
-            });
-            let note = if i.ask.note_options.contains(o) {
-                "  (answer with a note)"
-            } else {
-                ""
-            };
-            let line = format!(
-                "  {}. {o}{note}{}",
-                n + 1,
-                if rec { "  ← recommended" } else { "" }
-            );
-            l.push(if rec {
-                Line::styled(line, Style::new().bold())
-            } else {
-                Line::raw(line)
-            });
-        }
-        if let Some(r) = &i.ask.recommendation
-            && !i
-                .ask
-                .options
-                .iter()
-                .any(|o| o == r || o.split(" — ").next() == Some(r.as_str()))
-            // A number marks its option above; one with no such option is shown as written.
-            && !r
-                .trim()
-                .parse::<usize>()
-                .is_ok_and(|n| (1..=i.ask.options.len()).contains(&n))
-        {
-            l.push(Line::raw(format!("recommends: {r}")));
-        }
-        if let Some(a) = &i.answer {
-            let how = if a.approve { "approved" } else { "answered" };
-            l.push(Line::styled(
-                format!("{how} {} ago: {}", ago(now, a.at), a.answer),
-                Style::new().fg(Color::Green),
-            ));
-        }
-        l
-    });
-    (
-        vec!["STATE", "BY", "LEVEL", "FOR", "QUESTION"],
-        vec![
-            Constraint::Length(9),
-            Constraint::Length(16),
-            Constraint::Length(9),
+            Constraint::Length(holder as u16),
             Constraint::Length(7),
             Constraint::Min(20),
         ],
@@ -2476,7 +1897,7 @@ fn usage(app: &App, now: DateTime<Utc>) -> View<'_> {
                 Cell::from(short(id).to_string()),
                 Cell::from(a.host.clone()),
                 Cell::from(u.rss_kb.map(mb).unwrap_or_default()).fg(if heavy {
-                    Color::Red
+                    Color::Yellow
                 } else {
                     Color::Reset
                 }),
@@ -2539,1324 +1960,13 @@ fn finding_lines<'a>(app: &'a App, subject: &str) -> Vec<Line<'a>> {
     app.findings_for(subject)
         .into_iter()
         .map(|f| {
-            Line::styled(
-                format!("{}: {}", f.kind, f.detail),
-                Style::new().fg(kind_color(f.kind)),
-            )
+            Line::from(vec![
+                Span::styled(f.kind, kind_style(f)),
+                Span::raw(format!(": {}", f.detail)),
+            ])
         })
         .collect()
 }
 
-fn help(f: &mut Frame) {
-    let text = vec![
-        Line::styled("agent-fleet tui", Style::new().bold()),
-        Line::raw(""),
-        Line::raw("↑↓ / j k      move            PgUp PgDn   ten rows"),
-        Line::raw("← → / 1-6     tabs            r           refresh now (it refreshes every 2 s)"),
-        Line::raw("[ ]           the previous or next instance (tui --all); actions go to it"),
-        Line::raw(""),
-        Line::raw(
-            "Agents        t tell · f focus its herdr pane · R role · H handoff --to <profile>",
-        ),
-        Line::raw(
-            "Worktrees     x remove one no agent or spawn holds (the repo's retire script, else",
-        ),
-        Line::raw("                git worktree remove) · K kill what a removed one left running"),
-        Line::raw("Tasks         n new (task add) · a assign · d done · u release · x cancel"),
-        Line::raw("              b block · B unblock · p dep add · P dep rm"),
-        Line::raw("Findings      Enter go to its subject · K kill a hung or orphaned process"),
-        Line::raw("Resources     L add a capacity rule · U remove the selected rule"),
-        Line::raw("Asks          the board's Inbox: a answer · A approve"),
-        Line::raw(""),
-        Line::raw(":             any CLI command, run as `agent-fleet <command>` (Tab completes):"),
-        Line::raw(
-            "              task, dep, block, unblock, role, spawn, handoff, tell, kill, resource,",
-        ),
-        Line::raw("              self-update, doctor --apply, stats, ui, proc <pid>, ps …"),
-        Line::raw(
-            "S spawn (its dry run first) · c tell the coordinator · o the last command's output",
-        ),
-        Line::raw(""),
-        Line::raw("Every action asks first. Findings are `agent-fleet doctor`'s."),
-        Line::raw(""),
-        Line::styled("any key closes this", Style::new().fg(DIM)),
-    ];
-    let area = f.area();
-    let w = 92.min(area.width);
-    let h = (text.len() as u16 + 2).min(area.height);
-    let r = Rect {
-        x: area.x + (area.width - w) / 2,
-        y: area.y + (area.height - h) / 2,
-        width: w,
-        height: h,
-    };
-    f.render_widget(ratatui::widgets::Clear, r);
-    f.render_widget(
-        Paragraph::new(text).block(ratatui::widgets::Block::bordered()),
-        r,
-    );
-}
-
-/// A command's whole output over the screen; for a dry run, `y` starts the spawn.
-fn output(f: &mut Frame, out: &Output, scroll: u16) {
-    let area = f.area().inner(ratatui::layout::Margin::new(2, 1));
-    let keys = if out.then.is_some() {
-        " y spawn · ↑↓ scroll · any other key cancels "
-    } else {
-        " ↑↓ scroll · any other key closes "
-    };
-    let block = ratatui::widgets::Block::bordered()
-        .title(Line::styled(
-            format!(" {} ", out.title),
-            Style::new().bold(),
-        ))
-        .title_bottom(Line::styled(keys, Style::new().fg(Color::Yellow)));
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(
-        Paragraph::new(out.text.clone())
-            .block(block)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        area,
-    );
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::state::Agent;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-
-    /// A fleet with a root coordinator that records what it is told.
-    struct Told(std::sync::Mutex<Vec<(String, String)>>);
-
-    impl Fleet for Told {
-        async fn snapshot(&self) -> Result<(State, Option<String>)> {
-            let mut s = State::default();
-            s.roles.insert(
-                "agent:h/s/root".into(),
-                crate::state::Role {
-                    level: crate::event::Level::RootCoordinator,
-                    lead: None,
-                    domain: None,
-                    by: "x".into(),
-                    since: Utc::now(),
-                },
-            );
-            Ok((s, None))
-        }
-        async fn task(&self, _: &str, _: Known, _: Option<String>) -> Result<String> {
-            unreachable!()
-        }
-        async fn tell(&self, a: &str, t: &str) -> Result<String> {
-            self.0.lock().unwrap().push((a.into(), t.into()));
-            Ok(String::new())
-        }
-        async fn answer(&self, ask: &str, t: &str, approve: bool) -> Result<String> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((ask.into(), format!("{t} {approve}")));
-            Ok("e1".into())
-        }
-        fn cli(&self) -> Vec<String> {
-            // Prints the command line it was given, as the CLI's outcome line.
-            ["sh", "-c", "echo \"$@\"", "agent-fleet"]
-                .map(str::to_string)
-                .to_vec()
-        }
-        fn instance(&self) -> &str {
-            "i"
-        }
-        fn hub(&self) -> String {
-            String::new()
-        }
-        fn host(&self) -> String {
-            "h".into()
-        }
-    }
-
-    #[tokio::test]
-    async fn x_refuses_a_tree_with_uncommitted_work_and_removes_a_clean_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        let wt = dir.path().join("wt");
-        let g = |d: &Path, a: &[&str]| {
-            let ok = std::process::Command::new("git")
-                .arg("-C")
-                .arg(d)
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args(a)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "{a:?}");
-        };
-        std::fs::create_dir(&repo).unwrap();
-        g(&repo, &["init", "-q", "-b", "main"]);
-        g(&repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
-        g(
-            &repo,
-            &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()],
-        );
-        std::fs::write(wt.join("work.txt"), "x").unwrap();
-        let (r, w) = (repo.to_str().unwrap(), wt.to_str().unwrap());
-        let e = retire(r, w, None).await.unwrap_err().to_string();
-        assert!(e.starts_with("refused") && wt.exists(), "{e}");
-        std::fs::remove_file(wt.join("work.txt")).unwrap();
-        // A clean, pushed submodule is no reason to keep it, though plain git wants `--force`.
-        let up = dir.path().join("up");
-        std::fs::create_dir(&up).unwrap();
-        g(&up, &["init", "-q", "-b", "main"]);
-        g(&up, &["commit", "-q", "--allow-empty", "-m", "up"]);
-        let allow = "protocol.file.allow=always";
-        let url = up.to_str().unwrap();
-        g(&wt, &["-c", allow, "submodule", "add", "-q", url, "s"]);
-        g(&wt, &["commit", "-q", "-m", "sub"]);
-        std::fs::write(wt.join("s/work.txt"), "x").unwrap();
-        let e = retire(r, w, None).await.unwrap_err().to_string();
-        assert!(e.starts_with("refused") && wt.exists(), "{e}");
-        std::fs::remove_file(wt.join("s/work.txt")).unwrap();
-        retire(r, w, None).await.unwrap();
-        assert!(!wt.exists());
-    }
-
-    /// Runs the removal step under way, as the main loop does between keys.
-    async fn settle<F: Fleet>(app: &mut App, fleets: &[F]) {
-        let r = app.removal.clone().expect("a removal under way");
-        let got = step(&fleets[r.at], r).await;
-        stepped(app, got);
-    }
-
-    #[tokio::test]
-    async fn x_checks_ownership_before_it_asks_and_again_after_the_confirmation() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (repo, wt) = (root.join("repo"), root.join("wt"));
-        let (r, w) = (repo.to_str().unwrap(), wt.to_str().unwrap());
-        let g = |d: &str, a: &[&str]| {
-            let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
-            let args = [&id[..], &["-c", "commit.gpgsign=false"], a].concat();
-            crate::worktree::git(Path::new(d), &args).unwrap_or_else(|| panic!("{a:?}"));
-        };
-        std::fs::create_dir(&repo).unwrap();
-        g(r, &["init", "-q", "-b", "main"]);
-        g(r, &["commit", "-q", "--allow-empty", "-m", "i"]);
-        g(r, &["worktree", "add", "-q", "-b", "w", w]);
-        let tree: crate::state::Worktree = serde_json::from_value(serde_json::json!({
-            "state": {
-                "host": "h", "path": w, "repo": r, "head": "abc",
-                "unpushed": 0, "dirty": 0, "files": [], "last_commit": Utc::now(),
-            },
-            "since": Utc::now(),
-        }))
-        .unwrap();
-        let mut state = State::default();
-        state.worktrees.insert(worktree_key("h", w), tree);
-        let fleets = [Inst::new("alpha", Some(state), None)];
-        let mut app = App {
-            tab: Tab::Worktrees,
-            ..App::new()
-        };
-        refresh(&mut app, &fleets).await;
-        let note = |app: &App| app.note.as_ref().unwrap().0.clone();
-        let mark = crate::scan::worktree_gitdir(w)
-            .unwrap()
-            .join(crate::scan::SPAWN_MARK);
-
-        // A booting spawn: its marker is in the tree, no agent is up, the state has not heard.
-        std::fs::write(&mark, "agent:h/s/new").unwrap();
-        press(&mut app, &fleets, KeyCode::Char('x')).await;
-        settle(&mut app, &fleets).await;
-        assert!(matches!(app.mode, Mode::Normal));
-        assert!(note(&app).contains("marked for new"), "{}", note(&app));
-        std::fs::remove_file(&mark).unwrap();
-
-        // The tree changes while the question is open: a spawn moves in, a file, a commit.
-        type Change<'a> = (&'a dyn Fn(), &'a str);
-        let spawn = || std::fs::write(&mark, "agent:h/s/new").unwrap();
-        let file = || std::fs::write(wt.join("work.txt"), "x").unwrap();
-        let commit = || g(w, &["commit", "-q", "--allow-empty", "-m", "two"]);
-        let changes: [Change; 3] = [
-            (&spawn, "marked for new"),
-            (&file, "1 uncommitted files"),
-            (&commit, "it moved since it was checked"),
-        ];
-        for (change, why) in changes {
-            press(&mut app, &fleets, KeyCode::Char('x')).await;
-            settle(&mut app, &fleets).await;
-            assert!(matches!(app.mode, Mode::Confirm(..)), "{}", note(&app));
-            change();
-            press(&mut app, &fleets, KeyCode::Char('y')).await;
-            // No quitting over a removal under way.
-            assert!(press(&mut app, &fleets, KeyCode::Char('q')).await);
-            settle(&mut app, &fleets).await;
-            assert!(note(&app).contains(why) && wt.exists(), "{}", note(&app));
-            assert!(app.jobs.is_empty() && app.removal.is_none());
-            let _ = std::fs::remove_file(&mark);
-            let _ = std::fs::remove_file(wt.join("work.txt"));
-        }
-
-        // Nothing stands against it: asked, then removed.
-        press(&mut app, &fleets, KeyCode::Char('x')).await;
-        settle(&mut app, &fleets).await;
-        press(&mut app, &fleets, KeyCode::Char('y')).await;
-        settle(&mut app, &fleets).await;
-        assert!(!wt.exists(), "{}", note(&app));
-        assert!(note(&app).starts_with("removed "), "{}", note(&app));
-    }
-
-    #[tokio::test]
-    async fn a_retired_worktree_with_an_open_pr_says_so_and_tells_the_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        for args in [
-            vec!["init", "-q"],
-            vec!["remote", "add", "origin", "https://github.com/o/r"],
-        ] {
-            let ok = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(args)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok);
-        }
-        let gh = dir.path().join("gh");
-        crate::write_script(
-            &gh,
-            "#!/bin/sh\ncase \"$*\" in *\"--head s-1 \"*) echo '[{\"number\":7}]' ;; *) echo '[]' ;; esac\n",
-        );
-        let (gh, repo) = (gh.to_str().unwrap(), repo.to_str().unwrap());
-        let fleet = Told(Default::default());
-        let line = removed_line(&fleet, gh, repo, "/w/s-1", Some("s-1")).await;
-        assert!(line.starts_with("removed "), "{line}");
-        assert!(line.contains("o/r#7 is still open"), "{line}");
-        assert!(line.ends_with("(coordinator told)"), "{line}");
-        let told = fleet.0.lock().unwrap().clone();
-        assert_eq!(told.len(), 1);
-        assert_eq!(told[0].0, "agent:h/s/root");
-        // No open PR (or no branch): the plain line, nobody told.
-        let fleet = Told(Default::default());
-        let line = removed_line(&fleet, gh, repo, "/w/s-2", Some("s-2")).await;
-        assert!(!line.contains("still open") && fleet.0.lock().unwrap().is_empty());
-        assert!(
-            !removed_line(&fleet, gh, repo, "/w/x", None)
-                .await
-                .contains(';')
-        );
-    }
-
-    struct Stub;
-
-    impl Fleet for Stub {
-        async fn snapshot(&self) -> Result<(State, Option<String>)> {
-            unreachable!()
-        }
-        async fn task(&self, _: &str, _: Known, _: Option<String>) -> Result<String> {
-            unreachable!()
-        }
-        async fn tell(&self, _: &str, _: &str) -> Result<String> {
-            unreachable!()
-        }
-        async fn answer(&self, _: &str, _: &str, _: bool) -> Result<String> {
-            unreachable!()
-        }
-        fn cli(&self) -> Vec<String> {
-            unreachable!()
-        }
-        fn instance(&self) -> &str {
-            "demo"
-        }
-        fn hub(&self) -> String {
-            "http://hub".into()
-        }
-        fn host(&self) -> String {
-            "h".into()
-        }
-    }
-
-    #[test]
-    fn the_board_draws_agents_and_their_findings() {
-        let now = Utc::now();
-        let mut state = State::default();
-        state.agents.insert(
-            "agent:h/s/builder".into(),
-            Agent {
-                bg_job: false,
-                life: String::new(),
-                host: "h".into(),
-                kind: Some("claude".into()),
-                pane: Some("w:1".into()),
-                state: AgentState::Idle,
-                since: now - chrono::Duration::hours(3),
-                worked: None,
-                finished: None,
-                session: String::new(),
-                usage: None,
-            },
-        );
-        let app = App {
-            found: findings(&state, now),
-            state,
-            warn: Some("hub unreachable; local replica".into()),
-            ..App::new()
-        };
-        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
-        term.draw(|f| draw(f, &app, std::slice::from_ref(&Stub), now))
-            .unwrap();
-        let screen: String = term
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect();
-        for want in [
-            "agent-fleet demo",
-            "1 findings",
-            "hub unreachable",
-            "builder",
-            "idle",
-            "q Quit",
-        ] {
-            assert!(screen.contains(want), "missing {want:?}");
-        }
-    }
-
-    #[test]
-    fn a_rule_row_puts_expiry_in_for_and_explains_itself() {
-        use crate::event::{Actor, ActorKind, Envelope, Event, ResourceHold, ResourceLimit};
-        let now = Utc::now();
-        let until = now + chrono::Duration::hours(3);
-        let far = now + chrono::Duration::hours(30);
-        let old = now - chrono::Duration::hours(2);
-        let ev = |body| {
-            Envelope::new(
-                Actor {
-                    kind: ActorKind::Host,
-                    id: "host:h".into(),
-                },
-                "p",
-                body,
-            )
-            .into_event()
-        };
-        let hold = |pid: u32, cwd: &str, mins: i64, waiting: bool| {
-            let h = ResourceHold {
-                host: "h".into(),
-                resource: "sim".into(),
-                pid,
-                started: None,
-                cwd: Some(cwd.into()),
-                scope: None,
-                since: now - chrono::Duration::minutes(mins),
-            };
-            if waiting {
-                Known::ResourceWaiting(h)
-            } else {
-                Known::ResourceTaken(h)
-            }
-        };
-        let rule = |name: &str, until| {
-            Known::ResourceLimit(ResourceLimit {
-                host: "h".into(),
-                name: name.into(),
-                resources: vec!["sim".into()],
-                max: 1,
-                until,
-            })
-        };
-        let events: Vec<Event> = [
-            hold(42, "/w/a", 5, false),
-            hold(43, "/w/b", 1, true),
-            rule("native", Some(until)),
-            rule("far", Some(far)),
-            rule("old", Some(old)),
-        ]
-        .into_iter()
-        .map(ev)
-        .collect();
-        let state = State::fold(&events);
-        let mut tables: [TableState; 9] = Default::default();
-        tables[Tab::Resources as usize].select(Some(1));
-        let mut app = App {
-            tab: Tab::Resources,
-            tables,
-            found: findings(&state, now),
-            state,
-            ..App::new()
-        };
-        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
-        let local = |t: DateTime<Utc>| t.with_timezone(&chrono::Local);
-        let today = |t: DateTime<Utc>| local(t).date_naive() == local(now).date_naive();
-        let want_for = |u: DateTime<Utc>| {
-            format!(
-                "→{}",
-                local(u).format(if today(u) { "%H:%M" } else { "%b%d" })
-            )
-        };
-        let rows = |term: &Terminal<TestBackend>| -> Vec<String> {
-            term.backend()
-                .buffer()
-                .content()
-                .chunks(120)
-                .map(|r| r.iter().map(|c| c.symbol()).collect())
-                .collect()
-        };
-        term.draw(|f| draw(f, &app, std::slice::from_ref(&Stub), now))
-            .unwrap();
-        let screen = rows(&term);
-        let find = |name: &str| screen.iter().find(|r| r.contains(name)).unwrap();
-        assert!(
-            find("h:native").contains(&want_for(until)),
-            "FOR has the expiry"
-        );
-        let old_row = find("h:old");
-        assert!(old_row.contains("expired") && !old_row.contains('→'));
-        assert!(find("h:far").contains(&want_for(far)), "FOR has the date");
-        let detail = screen.join("\n");
-        assert!(detail.contains(&format!("until {}", crate::ui::at(now, far))));
-        app.tables[Tab::Resources as usize].select(Some(2));
-        term.draw(|f| draw(f, &app, std::slice::from_ref(&Stub), now))
-            .unwrap();
-        let screen = rows(&term).join("\n");
-        for want in [
-            "at most 1 of sim".to_string(),
-            format!("until {}", crate::ui::at(now, until)),
-            "sim: held by pid 42 in a".to_string(),
-            "1 waiting".to_string(),
-        ] {
-            assert!(screen.contains(&want), "missing {want:?}");
-        }
-        app.tables[Tab::Resources as usize].select(Some(3));
-        term.draw(|f| draw(f, &app, std::slice::from_ref(&Stub), now))
-            .unwrap();
-        let screen = rows(&term).join("\n");
-        assert!(screen.contains(&format!("expired at {}", crate::ui::at(now, old))));
-    }
-
-    /// A fleet: a lead agent up, a task with a blocker and a dependency, a lead's open ask, a
-    /// capacity rule and a hung process on this host.
-    fn fleet_state() -> State {
-        use crate::event::{
-            Actor, ActorKind, AgentRole, AskRaised, BlockerRaised, Dep, Envelope, Level,
-            ProcessHung, ResourceLimit, TaskCreated,
-        };
-        let lead = "agent:h/s/lead";
-        let by = Actor {
-            kind: ActorKind::Agent,
-            id: lead.into(),
-        };
-        let ev = |body, task: Option<&str>| {
-            let e = Envelope::new(by.clone(), "p", body);
-            match task {
-                Some(t) => e.task(t),
-                None => e,
-            }
-            .into_event()
-        };
-        let t = Some("task:p/1");
-        let created = |title: &str| {
-            Known::TaskCreated(TaskCreated {
-                title: title.into(),
-                url: None,
-            })
-        };
-        let mut s = State::fold(&[
-            ev(created("first"), Some("task:p/0")),
-            ev(created("second"), t),
-            ev(
-                Known::DepAdded(Dep {
-                    on: "task:p/0".into(),
-                }),
-                t,
-            ),
-            ev(
-                Known::BlockerRaised(BlockerRaised {
-                    what: "CI".into(),
-                    owner: None,
-                    unblocks_when: None,
-                    wake_at: None,
-                    pid: None,
-                    started: None,
-                }),
-                t,
-            ),
-            ev(
-                Known::AgentRole(AgentRole {
-                    agent: lead.into(),
-                    level: Some(Level::RootCoordinator),
-                    lead: None,
-                    domain: None,
-                }),
-                None,
-            ),
-            ev(
-                Known::AskRaised(AskRaised {
-                    addressee: None,
-                    passes: vec![],
-                    merge_yes: None,
-                    note_options: vec![],
-                    not_urgent: false,
-                    rule: None,
-                    why: None,
-                    lead: None,
-                    reference: None,
-                    question: "ship it?".into(),
-                    options: vec!["yes".into(), "no".into()],
-                    recommendation: Some("yes".into()),
-                    context: None,
-                    cause: None,
-                }),
-                t,
-            ),
-            ev(
-                Known::ResourceLimit(ResourceLimit {
-                    host: "h".into(),
-                    name: "native".into(),
-                    resources: vec!["sim".into()],
-                    max: 1,
-                    until: None,
-                }),
-                None,
-            ),
-        ]);
-        s.agents.insert(
-            lead.into(),
-            Agent {
-                bg_job: false,
-                life: String::new(),
-                host: "h".into(),
-                kind: None,
-                pane: None,
-                state: AgentState::Working,
-                since: Utc::now(),
-                worked: None,
-                finished: None,
-                session: String::new(),
-                usage: None,
-            },
-        );
-        s.hung.insert(
-            "h:30".into(),
-            ProcessHung {
-                host: "h".into(),
-                pid: 30,
-                pids: vec![30, 31],
-                agent: Some(lead.into()),
-                command: Some("sleep 999".into()),
-                started: None,
-                evidence: Some("no output".into()),
-                since: Some(Utc::now()),
-                checked: Some(Utc::now()),
-                notice: None,
-            },
-        );
-        s
-    }
-
-    /// The command line an action left: typed (plus what the operator would add), or waiting
-    /// for `y`.
-    fn line(app: &App, rest: &str) -> Vec<String> {
-        match &app.mode {
-            Mode::Input(Input::Command, buf) => words(&format!("{buf}{rest}")).unwrap(),
-            Mode::Confirm(_, Pending::Run(args)) => args.clone(),
-            _ => panic!("no command"),
-        }
-    }
-
-    #[tokio::test]
-    async fn k_on_a_worktree_asks_kill_for_a_gone_folder_only() {
-        let note = |app: &App| app.note.as_ref().unwrap().0.clone();
-        let fleet = Told(Default::default());
-        let there = tempfile::tempdir().unwrap();
-        let gone = there.path().join("gone");
-        let gone_path = gone.to_str().unwrap().to_string();
-        for (path, want) in [(gone.as_path(), Some("kill 41 42")), (there.path(), None)] {
-            let mut app = App::new();
-            app.state.worktree_procs.insert(
-                "h:w".into(),
-                crate::state::Procs {
-                    procs: crate::event::WorktreeProcs {
-                        host: "h".into(),
-                        path: path.to_str().unwrap().into(),
-                        procs: 2,
-                        rss_kb: 1,
-                        cpu_pct: 0,
-                        names: vec!["node".into()],
-                        pids: vec![41, 42],
-                        orphaned: true,
-                        read_at: None,
-                    },
-                    ts: Utc::now(),
-                },
-            );
-            app.tab = Tab::Worktrees;
-            app.tables[Tab::Worktrees as usize].select(Some(0));
-            action(&mut app, 'K', &fleet).await;
-            match want {
-                Some(want) => {
-                    assert_eq!(line(&app, "").join(" "), want);
-                    let Mode::Confirm(ask, _) = &app.mode else {
-                        panic!("no question")
-                    };
-                    let named = format!("agent-fleet {want} (node, in {})?", home(&gone_path));
-                    assert!(ask.starts_with(&named), "{ask}");
-                }
-                None => {
-                    assert!(matches!(app.mode, Mode::Normal), "{}", note(&app));
-                    assert!(note(&app).contains("still there"), "{}", note(&app));
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn every_action_builds_a_command_the_cli_parses() {
-        let fleet = Told(Default::default());
-        let mut app = App {
-            state: fleet_state(),
-            ..App::new()
-        };
-        app.found = findings(&app.state, Utc::now());
-        let hung = app.found.iter().position(|f| f.subject == "h:30").unwrap();
-        app.tables[Tab::Findings as usize].select(Some(hung));
-        let blocker = app.state.blockers.keys().next().unwrap().clone();
-        let cases = [
-            (
-                Tab::Agents,
-                'R',
-                "implementer --lead coordinator",
-                "role lead implementer --lead coordinator".to_string(),
-            ),
-            (Tab::Agents, 'H', "codex", "handoff lead --to codex".into()),
-            (
-                Tab::Tasks,
-                'n',
-                "task:p/2 --title 'two words'",
-                "task add task:p/2 --title two words".into(),
-            ),
-            (
-                Tab::Tasks,
-                'a',
-                "lead",
-                "task add task:p/0 --to lead".into(),
-            ),
-            (
-                Tab::Tasks,
-                'b',
-                "'waits on CI'",
-                "block task:p/0 waits on CI".into(),
-            ),
-            (Tab::Findings, 'K', "", "kill 30 31".into()),
-            (
-                Tab::Resources,
-                'L',
-                "sims sim --max 2",
-                "resource limit sims sim --max 2".into(),
-            ),
-            (
-                Tab::Resources,
-                'U',
-                "",
-                "resource unlimit native --host h".into(),
-            ),
-            (Tab::Asks, ':', "self-update", "self-update".into()),
-            (Tab::Agents, 'S', "o/r#5", "spawn o/r#5".into()),
-            (
-                Tab::Agents,
-                'c',
-                "hello",
-                "tell coordinator NOTE tui hello".into(),
-            ),
-        ];
-        for (tab, key, rest, want) in cases {
-            app.tab = tab;
-            action(&mut app, key, &fleet).await;
-            let args = line(&app, rest);
-            assert_eq!(args.join(" "), want, "{key}");
-            let argv = std::iter::once("agent-fleet".to_string()).chain(args);
-            assert!(crate::Cli::try_parse_from(argv).is_ok(), "{want}");
-            app.mode = Mode::Normal;
-        }
-        // The second task waits for the first and has the blocker.
-        app.tab = Tab::Tasks;
-        app.tables[Tab::Tasks as usize].select(Some(1));
-        for (key, rest, want) in [
-            ('B', "fixed", format!("unblock {blocker} --note fixed")),
-            ('p', "task:p/9", "dep add task:p/1 task:p/9".into()),
-            ('P', "", "dep rm task:p/1 task:p/0".into()),
-        ] {
-            action(&mut app, key, &fleet).await;
-            let args = line(&app, rest);
-            assert_eq!(args.join(" "), want);
-            let argv = std::iter::once("agent-fleet".to_string()).chain(args);
-            assert!(crate::Cli::try_parse_from(argv).is_ok(), "{want}");
-            app.mode = Mode::Normal;
-        }
-        // tell: typed, then the CLI's own `tell` waits for `y`.
-        app.tab = Tab::Agents;
-        action(&mut app, 't', &fleet).await;
-        let Mode::Input(what, _) = std::mem::replace(&mut app.mode, Mode::Normal) else {
-            panic!("no input")
-        };
-        entered(&mut app, &fleet, what, "look at #3".into());
-        assert_eq!(
-            line(&app, "").join(" "),
-            "tell agent:h/s/lead NOTE tui look at #3"
-        );
-        // An ask: approved through the board's endpoint after `y`.
-        app.tab = Tab::Asks;
-        action(&mut app, 'A', &fleet).await;
-        let Mode::Input(what, _) = std::mem::replace(&mut app.mode, Mode::Normal) else {
-            panic!("no input")
-        };
-        entered(&mut app, &fleet, what, "yes".into());
-        let Mode::Confirm(_, pending) = std::mem::replace(&mut app.mode, Mode::Normal) else {
-            panic!("no confirm")
-        };
-        assert!(act(&fleet, pending).await.starts_with("answered "));
-        let ask = app.state.asks.keys().next().unwrap().clone();
-        assert_eq!(fleet.0.lock().unwrap()[0], (ask, "yes true".to_string()));
-    }
-
-    #[test]
-    fn the_command_line_reads_at_once_asks_before_a_write_and_dry_runs_a_spawn() {
-        let w = |s: &str| words(s).unwrap();
-        assert_eq!(w(r#"block t "a b" 'c d'"#), ["block", "t", "a b", "c d"]);
-        assert!(words("block t \"open").is_err());
-        assert_eq!(plan(w("doctor")), Ok(Plan::Read(w("doctor"))));
-        assert_eq!(
-            plan(w("doctor --apply")),
-            Ok(Plan::Write(w("doctor --apply")))
-        );
-        assert_eq!(plan(w("role lead")), Ok(Plan::Read(w("role lead"))));
-        assert_eq!(
-            plan(w("role lead --clear")),
-            Ok(Plan::Write(w("role lead --clear")))
-        );
-        assert_eq!(
-            plan(w("spawn o/r#5")),
-            Ok(Plan::DryRun(w("spawn o/r#5 --dry-run"), w("spawn o/r#5")))
-        );
-        assert_eq!(plan(w("dev clean")), Ok(Plan::Write(w("dev clean"))));
-        for read in [
-            "help",
-            "api schema",
-            "handoff a --dry-run",
-            "task add --help",
-            "block -h",
-            "dev ls",
-            "ask ls",
-        ] {
-            assert_eq!(plan(w(read)), Ok(Plan::Read(w(read))));
-        }
-        assert!(plan(w("hub")).is_err() && plan(vec![]).is_err());
-    }
-
-    #[test]
-    fn a_command_runs_in_the_background_and_its_last_line_is_the_outcome() {
-        let fleet = Told(Default::default());
-        let mut app = App::new();
-        start(&mut app, &fleet, w2("task ls"), None);
-        assert_eq!(app.jobs, ["task ls"]);
-        let done = app.rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        finished(&mut app, done);
-        assert!(app.jobs.is_empty() && matches!(app.mode, Mode::Normal));
-        assert_eq!(app.note.as_ref().unwrap().0, "task ls: task ls");
-        // A dry run opens its output with the spawn behind `y`; a failure opens its output.
-        start(
-            &mut app,
-            &fleet,
-            w2("spawn o/r#5 --dry-run"),
-            Some(w2("spawn o/r#5")),
-        );
-        let done = app.rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        finished(&mut app, done);
-        assert!(matches!(&app.mode, Mode::Output(o, 0) if o.then == Some(w2("spawn o/r#5"))));
-        app.mode = Mode::Normal;
-        finished(
-            &mut app,
-            Done {
-                args: w2("kill 30"),
-                ok: false,
-                out: "agent-fleet kill: REFUSED not yours\nError: killed nothing\n".into(),
-                then: None,
-                on: None,
-                at: 0,
-            },
-        );
-        assert!(matches!(&app.mode, Mode::Output(o, _) if o.text.contains("REFUSED")));
-    }
-
-    fn w2(s: &str) -> Vec<String> {
-        words(s).unwrap()
-    }
-
-    /// One instance of `tui --all`: its state (none: its hub down with no replica), a warning
-    /// when it is read off a replica, and the task writes it receives.
-    struct Inst {
-        name: &'static str,
-        state: Option<State>,
-        warn: Option<&'static str>,
-        did: std::sync::Mutex<Vec<String>>,
-        /// The attempt each task write carried.
-        attempts: std::sync::Mutex<Vec<Option<String>>>,
-    }
-
-    impl Inst {
-        fn new(name: &'static str, state: Option<State>, warn: Option<&'static str>) -> Inst {
-            Inst {
-                name,
-                state,
-                warn,
-                did: Default::default(),
-                attempts: Default::default(),
-            }
-        }
-    }
-
-    impl Fleet for Inst {
-        async fn snapshot(&self) -> Result<(State, Option<String>)> {
-            match &self.state {
-                Some(s) => Ok((s.clone(), self.warn.map(str::to_string))),
-                None => Err(anyhow::anyhow!("{}: connection refused", self.name)),
-            }
-        }
-        async fn task(&self, task: &str, _: Known, attempt: Option<String>) -> Result<String> {
-            self.did.lock().unwrap().push(task.to_string());
-            self.attempts.lock().unwrap().push(attempt);
-            Ok("e1".into())
-        }
-        async fn tell(&self, _: &str, _: &str) -> Result<String> {
-            unreachable!()
-        }
-        async fn answer(&self, _: &str, _: &str, _: bool) -> Result<String> {
-            unreachable!()
-        }
-        fn cli(&self) -> Vec<String> {
-            // Prints the command line it was given: the instance flag, then the command.
-            [
-                "sh",
-                "-c",
-                "echo \"$@\"",
-                "agent-fleet",
-                "--instance",
-                self.name,
-            ]
-            .map(str::to_string)
-            .to_vec()
-        }
-        fn instance(&self) -> &str {
-            self.name
-        }
-        fn hub(&self) -> String {
-            format!("http://{}", self.name)
-        }
-        fn host(&self) -> String {
-            "h".into()
-        }
-    }
-
-    fn one_agent() -> State {
-        let mut s = State::default();
-        s.agents.insert(
-            "agent:h/s/builder".into(),
-            Agent {
-                bg_job: false,
-                life: String::new(),
-                host: "h".into(),
-                kind: None,
-                pane: None,
-                state: AgentState::Working,
-                since: Utc::now(),
-                worked: None,
-                finished: None,
-                session: String::new(),
-                usage: None,
-            },
-        );
-        s
-    }
-
-    #[test]
-    fn the_usage_tab_lists_sampled_agents_heaviest_first() {
-        let mut state = one_agent();
-        let base = state.agents["agent:h/s/builder"].clone();
-        for (id, kb) in [("small", 1024u64), ("big", 6 * 1024 * 1024)] {
-            let mut a = base.clone();
-            a.usage = Some(crate::state::Usage {
-                rss_kb: Some(kb),
-                cpu_pct: Some(7),
-                procs: Some(3),
-                cwd: None,
-                ts: Utc::now(),
-                behind: None,
-            });
-            state.agents.insert(format!("agent:h/s/{id}"), a);
-        }
-        let order: Vec<_> = usage_agents(&state)
-            .iter()
-            .map(|(i, _)| i.as_str())
-            .collect();
-        assert_eq!(
-            order,
-            ["agent:h/s/big", "agent:h/s/small"],
-            "builder has no sample"
-        );
-        let app = App {
-            tab: Tab::Usage,
-            state,
-            ..App::new()
-        };
-        assert_eq!(app.rows(), 2);
-        let out = screen(&app, &[Inst::new("a", Some(app.state.clone()), None)]);
-        assert!(out.contains("9 Usage") && out.contains("6.0G"), "{out}");
-    }
-
-    fn screen<F: Fleet>(app: &App, fleets: &[F]) -> String {
-        let mut term = Terminal::new(TestBackend::new(160, 30)).unwrap();
-        term.draw(|f| draw(f, app, fleets, Utc::now())).unwrap();
-        let w = term.backend().buffer().area.width as usize;
-        let cells: Vec<&str> = term
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect();
-        cells.chunks(w).map(|l| l.concat() + "\n").collect()
-    }
-
-    #[test]
-    fn the_agents_tab_lists_sessions_outside_the_fleet_under_it_and_counts_them_as_none() {
-        let fleets = [Told(Default::default())];
-        let mut app = App::new();
-        assert!(!screen(&app, &fleets).contains(crate::ui::OUTSIDE_TITLE));
-        for pid in 0..40u32 {
-            app.state.unmanaged.insert(
-                format!("h:{pid}"),
-                crate::state::Unmanaged {
-                    host: "h".into(),
-                    pid,
-                    program: "claude".into(),
-                    cwd: Some(format!("/w/x{pid}")),
-                    since: Utc::now() - chrono::Duration::minutes(i64::from(100 - pid)),
-                    started: None,
-                    ts: None,
-                },
-            );
-        }
-        let out = screen(&app, &fleets);
-        assert!(out.contains(crate::ui::OUTSIDE_TITLE), "{out}");
-        assert!(out.contains(crate::ui::OUTSIDE_NOTE), "{out}");
-        assert!(
-            out.contains("/w/x0") && out.contains("more: agent-fleet ps"),
-            "{out}"
-        );
-        assert!(out.contains("0 agents, 0 working"), "{out}");
-        assert_eq!(app.rows(), 0, "no row of theirs can be selected");
-        app.tab = Tab::Tasks;
-        assert!(!screen(&app, &fleets).contains(crate::ui::OUTSIDE_TITLE));
-    }
-
-    #[tokio::test]
-    async fn all_instances_each_show_their_own_state_and_a_down_hub_breaks_none() {
-        let fleets = [
-            Inst::new("alpha", Some(one_agent()), None),
-            Inst::new("beta", None, None),
-            Inst::new(
-                "gamma",
-                Some(fleet_state()),
-                Some("hub unreachable; local replica"),
-            ),
-        ];
-        let mut app = App::new();
-        refresh(&mut app, &fleets).await;
-        // The one on screen is live; every instance has its line, the down one says so.
-        assert!(app.state.agents.contains_key("agent:h/s/builder") && app.warn.is_none());
-        let text: Vec<(&str, &str)> = (app.instances.iter())
-            .map(|s| (s.name.as_str(), s.text.as_str()))
-            .collect();
-        assert_eq!(text[0], ("alpha", "1 agents, 1 working, 0 findings"));
-        assert_eq!(text[1], ("beta", "no state"));
-        assert!(text[2].1.starts_with("replica: "), "{text:?}");
-        let shown = screen(&app, &fleets);
-        assert!(
-            shown.contains("agent-fleet alpha · http://alpha"),
-            "{shown}"
-        );
-        assert!(shown.contains(" beta  no state"), "{shown}");
-        assert!(shown.contains("[ ] Instance"), "{shown}");
-
-        // To the down one: its error, and none of alpha's rows under its name.
-        assert!(press(&mut app, &fleets, KeyCode::Char(']')).await);
-        refresh(&mut app, &fleets).await;
-        assert_eq!(app.on, 1);
-        assert!(app.state.agents.is_empty());
-        assert_eq!(app.warn.as_deref(), Some("beta: connection refused"));
-        let shown = screen(&app, &fleets);
-        assert!(
-            shown.contains("agent-fleet beta") && !shown.contains("builder"),
-            "{shown}"
-        );
-        assert!(shown.contains("beta: connection refused"), "{shown}");
-
-        // On to the replica one, and `[` back; alpha is still live meanwhile.
-        press(&mut app, &fleets, KeyCode::Char(']')).await;
-        refresh(&mut app, &fleets).await;
-        assert_eq!(app.warn.as_deref(), Some("hub unreachable; local replica"));
-        assert!(app.state.tasks.contains_key("task:p/1"));
-        assert!(!app.found.is_empty());
-        // Back to the down one: none of gamma's rows or findings (and so none of its pids to kill).
-        press(&mut app, &fleets, KeyCode::Char('[')).await;
-        refresh(&mut app, &fleets).await;
-        assert!(app.found.is_empty() && app.state.tasks.is_empty());
-        press(&mut app, &fleets, KeyCode::Char('[')).await;
-        refresh(&mut app, &fleets).await;
-        assert_eq!(app.on, 0);
-        assert!(app.state.agents.contains_key("agent:h/s/builder"));
-
-        // One instance: no strip, and `[`/`]` do nothing, as before `--all`.
-        let one = [Inst::new("alpha", Some(one_agent()), None)];
-        let mut app = App::new();
-        refresh(&mut app, &one).await;
-        press(&mut app, &one, KeyCode::Char(']')).await;
-        assert_eq!(app.on, 0);
-        let shown = screen(&app, &one);
-        assert!(
-            !shown.contains("[ ]") && !shown.contains("no state"),
-            "{shown}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_confirmed_task_action_carries_the_attempt_the_screen_showed() {
-        use crate::event::{Actor, ActorKind, Envelope, TaskAssigned, TaskCreated};
-        let ev = |body, re: Option<&str>| {
-            let by = Actor {
-                kind: ActorKind::Agent,
-                id: match re {
-                    Some(_) => "agent:h/s/x",
-                    None => "agent:h/s/lead",
-                }
-                .into(),
-            };
-            let e = Envelope::new(by, "p", body).task("task:p/0");
-            match re {
-                Some(re) => e.re(re),
-                None => e,
-            }
-            .into_event()
-        };
-        let claim = |agent: &str| {
-            Known::TaskAssigned(TaskAssigned {
-                agent: agent.into(),
-                lead: None,
-                expect: None,
-            })
-        };
-        let created = ev(
-            Known::TaskCreated(TaskCreated {
-                title: "t".into(),
-                url: None,
-            }),
-            None,
-        );
-        let first = ev(claim("agent:h/s/x"), None);
-        let seen = State::fold(&[created.clone(), first.clone()]);
-        let a1 = seen.tasks["task:p/0"].attempt().unwrap().to_string();
-        let fleets = [Inst::new("alpha", Some(seen.clone()), None)];
-        let mut app = App::new();
-        refresh(&mut app, &fleets).await;
-        app.tab = Tab::Tasks;
-        press(&mut app, &fleets, KeyCode::Char('x')).await;
-
-        // X releases and Y claims while the operator reads the prompt; the screen refreshes.
-        // (Here only X's release names an attempt, so `re` picks X as the actor.)
-        let released = ev(
-            Known::TaskUnassigned(TaskUnassigned { reason: None }),
-            Some(&a1),
-        );
-        let second = ev(claim("agent:h/s/y"), None);
-        app.state = State::fold(&[created, first, released, second]);
-        assert_ne!(app.state.tasks["task:p/0"].attempt(), Some(a1.as_str()));
-        press(&mut app, &fleets, KeyCode::Char('y')).await;
-
-        assert_eq!(*fleets[0].attempts.lock().unwrap(), [Some(a1)]);
-    }
-
-    #[tokio::test]
-    async fn an_action_goes_to_the_instance_on_screen() {
-        let fleets = [
-            Inst::new("alpha", Some(fleet_state()), None),
-            Inst::new("beta", Some(fleet_state()), None),
-        ];
-        let mut app = App::new();
-        refresh(&mut app, &fleets).await;
-        press(&mut app, &fleets, KeyCode::Char(']')).await;
-        refresh(&mut app, &fleets).await;
-
-        // A key action: `d` on the first task, `y`. The prompt names the instance.
-        app.tab = Tab::Tasks;
-        press(&mut app, &fleets, KeyCode::Char('d')).await;
-        assert!(screen(&app, &fleets).contains("beta: mark done task:p/0?"));
-        press(&mut app, &fleets, KeyCode::Char('y')).await;
-        assert!(fleets[0].did.lock().unwrap().is_empty());
-        assert_eq!(*fleets[1].did.lock().unwrap(), ["task:p/0"]);
-        assert!(
-            app.note
-                .as_ref()
-                .unwrap()
-                .0
-                .starts_with("beta: mark done: ")
-        );
-
-        // A typed command runs the CLI with beta's own flags.
-        press(&mut app, &fleets, KeyCode::Char(':')).await;
-        for c in "task done 1".chars() {
-            press(&mut app, &fleets, KeyCode::Char(c)).await;
-        }
-        press(&mut app, &fleets, KeyCode::Enter).await;
-        assert!(screen(&app, &fleets).contains("beta: run agent-fleet task done 1?"));
-        press(&mut app, &fleets, KeyCode::Char('y')).await;
-        assert_eq!(app.jobs, ["beta: task done 1"]);
-        let done = app.rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        finished(&mut app, done);
-        assert!(app.jobs.is_empty());
-        let title = &app.last.as_ref().unwrap().title;
-        assert_eq!(title, "agent-fleet --instance beta task done 1");
-        assert_eq!(
-            app.note.as_ref().unwrap().0,
-            "beta: task done: --instance beta task done 1"
-        );
-
-        // A spawn's dry run on beta that ends after a switch to alpha: its spawn is not behind `y`
-        // there, neither when it ends nor through `o`.
-        press(&mut app, &fleets, KeyCode::Char(':')).await;
-        for c in "spawn o/r#5".chars() {
-            press(&mut app, &fleets, KeyCode::Char(c)).await;
-        }
-        press(&mut app, &fleets, KeyCode::Enter).await;
-        assert_eq!(app.jobs, ["beta: spawn o/r#5 --dry-run"]);
-        press(&mut app, &fleets, KeyCode::Char('[')).await;
-        let done = app.rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        finished(&mut app, done);
-        assert!(app.last.as_ref().unwrap().then.is_none());
-        press(&mut app, &fleets, KeyCode::Char('o')).await;
-        press(&mut app, &fleets, KeyCode::Char('y')).await;
-        assert!(app.jobs.is_empty());
-        // One that ran before the switch loses its spawn on the switch.
-        app.last = Some(Output {
-            title: String::new(),
-            text: String::new(),
-            then: Some(w2("spawn o/r#5")),
-        });
-        press(&mut app, &fleets, KeyCode::Char(']')).await;
-        assert!(app.last.as_ref().unwrap().then.is_none());
-    }
-
-    #[tokio::test]
-    async fn no_instance_removes_a_worktree_another_instances_agent_works_in() {
-        let wt: crate::state::Worktree = serde_json::from_value(serde_json::json!({
-            "state": {
-                "host": "h", "path": "/w/x", "repo": "/w/repo", "head": "abc",
-                "unpushed": 0, "dirty": 0, "files": [], "last_commit": Utc::now(),
-            },
-            "since": Utc::now(),
-        }))
-        .unwrap();
-        let mut alpha = State::default();
-        alpha
-            .worktrees
-            .insert(worktree_key("h", "/w/x"), wt.clone());
-        let mut beta = one_agent();
-        beta.worktrees.insert(worktree_key("h", "/w/x"), wt);
-        beta.agents.values_mut().for_each(|a| {
-            a.usage = Some(crate::state::Usage {
-                rss_kb: None,
-                cpu_pct: None,
-                procs: None,
-                cwd: Some("/w/x/src".into()),
-                ts: Utc::now(),
-                behind: None,
-            })
-        });
-        let fleets = [
-            Inst::new("alpha", Some(alpha), None),
-            Inst::new("beta", Some(beta), None),
-        ];
-        let mut app = App {
-            tab: Tab::Worktrees,
-            ..App::new()
-        };
-        refresh(&mut app, &fleets).await;
-        press(&mut app, &fleets, KeyCode::Char('x')).await;
-        assert!(matches!(app.mode, Mode::Normal));
-        assert_eq!(app.note.as_ref().unwrap().0, "an agent works there");
-    }
-
-    #[tokio::test]
-    async fn the_strip_wraps_so_every_instance_is_named() {
-        let names = [
-            "instance-one",
-            "instance-two",
-            "instance-three",
-            "instance-four",
-            "five",
-        ];
-        let fleets = names.map(|n| Inst::new(n, Some(one_agent()), None));
-        let mut app = App::new();
-        refresh(&mut app, &fleets).await;
-        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
-        term.draw(|f| draw(f, &app, &fleets, Utc::now())).unwrap();
-        let shown: String = (term.backend().buffer().content().iter())
-            .map(|c| c.symbol())
-            .collect();
-        for n in names {
-            assert!(shown.contains(&format!(" {n}  1 agents")), "{n}: {shown}");
-        }
-        assert!(strip(&app, 120).len() > 1);
-    }
-
-    #[test]
-    fn the_asks_tab_shows_the_inbox_and_a_finding_its_processes() {
-        let mut app = App {
-            tab: Tab::Asks,
-            state: fleet_state(),
-            ..App::new()
-        };
-        app.found = findings(&app.state, Utc::now());
-        let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
-        let screen = |term: &Terminal<TestBackend>| -> String {
-            term.backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|c| c.symbol())
-                .collect()
-        };
-        term.draw(|f| draw(f, &app, std::slice::from_ref(&Stub), Utc::now()))
-            .unwrap();
-        for want in [
-            "6 Asks",
-            "open",
-            "ship it?",
-            // #1239: the recommended option is marked on it, not repeated below.
-            "1. yes  ← recommended",
-            "A Approve",
-        ] {
-            assert!(screen(&term).contains(want), "missing {want:?}");
-        }
-        app.tab = Tab::Findings;
-        let hung = app.found.iter().position(|f| f.subject == "h:30").unwrap();
-        app.tables[Tab::Findings as usize].select(Some(hung));
-        term.draw(|f| draw(f, &app, std::slice::from_ref(&Stub), Utc::now()))
-            .unwrap();
-        assert!(screen(&term).contains("proc 31: hung: no output"));
-    }
-}
+mod tests;
