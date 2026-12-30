@@ -2507,11 +2507,13 @@ name. By project, a goal whose lead is gone or missing has **Give to another** o
 the window of the goal's page. The row then names the new lead, or says when the coordinator was asked for one.
 
 A goal's page starts with one sentence and one action. A wait of yours is said in its own words,
-with **Open PR**, else **Open pane**, else the lead's name and computer. A question of yours has
-**Choose**; a gone lead has **Give to a lead**. With nothing of that it says "Nothing waits for you."
-and the lead's last `goal said`. Under it, **Where it stands** draws each task once on the way to
+and a **Next** line says what to do: look at its pull request (**Open PR**), else tell the lead in
+its pane (**Open pane**) or in its window on a named computer; with no lead, give the goal to a new
+one. A question of yours has **Choose**; a gone lead has **Give to a lead**. With nothing of that it
+says "Nothing waits for you." and the lead's last `goal said`. Under it, **Where it stands** draws each task once on the way to
 reached: done, what waits for you, is in work or is held, and not started. The arrows mean only that
-way; they are no order among the tasks. Then come the decisions, who answers, links and what waits
+way; they are no order among the tasks. With a wait of yours and nothing in work, the middle reads
+"The goal is on hold". Then come the decisions, who answers, links and what waits
 for others. What the agents wrote to each other is folded at the foot (**Answer it yourself** steps
 in). **Add a link** is under **Change**. For a repository connected on the hub's machine there is
 **Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]
