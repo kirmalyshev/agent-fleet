@@ -34,6 +34,8 @@ struct Mux {
     scrolled: (u64, bool),
     /// How many calls of a method are acted on and get no answer.
     lost: BTreeMap<&'static str, u32>,
+    /// This call is acted on, and herdr hangs from there.
+    hangs: Option<&'static str>,
     /// The pane is gone.
     closed: bool,
     /// herdr's id of the pane's terminal.
@@ -135,6 +137,9 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
                     }
                 }
             };
+            if mux.lock().unwrap().hangs == Some(method.as_str()) {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+            }
             let is_lost = match mux.lock().unwrap().lost.get_mut(method.as_str()) {
                 Some(left @ 1..) => {
                     *left -= 1;
@@ -244,6 +249,7 @@ esac
         calls: Vec::new(),
         scrolled: (0, false),
         lost: BTreeMap::new(),
+        hangs: None,
         closed: false,
         terminal: "t1",
     }));
@@ -1632,4 +1638,27 @@ async fn nothing_is_typed_into_another_terminal_under_the_panes_name() {
     say(&mut socket, json!({"type": "text", "text": "b", "n": 2})).await;
     typed_up_to(&mut socket, 2).await;
     assert_eq!(rig.typed(), "b");
+}
+
+/// #2879: herdr took a key and never answers. It may have arrived; what waited behind it is not
+/// typed, as its writer had not seen the gap.
+#[tokio::test]
+async fn a_write_that_hangs_is_given_up_in_time_with_all_that_waits_behind_it() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    rig.mux.lock().unwrap().hangs = Some("pane.send_text");
+    let started = Instant::now();
+    say(&mut socket, json!({"type": "text", "text": "a", "n": 1})).await;
+    until("the key is there", || rig.typed() == "a").await;
+    say(&mut socket, json!({"type": "text", "text": "\r", "n": 2})).await;
+    for (n, fate) in [(1, "may_have_arrived"), (2, "not_sent")] {
+        let no = said(&mut socket).await;
+        assert_eq!((&no["n"], &no["fate"]), (&json!(n), &json!(fate)), "{no}");
+    }
+    let took = started.elapsed();
+    assert!(
+        took >= TRIES_OF_A_WRITE && took < 2 * TRIES_OF_A_WRITE,
+        "{took:?}"
+    );
+    assert_eq!(rig.typed(), "a");
 }

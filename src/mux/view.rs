@@ -161,6 +161,12 @@ impl Fault {
         }
     }
 
+    /// Of a write that went out and had no answer in its time.
+    pub(crate) fn unanswered() -> Fault {
+        let why = "it was not confirmed in time: look before you type it again";
+        Fault::new(Proof::Unsure, why).broke(Broke::NoAnswer)
+    }
+
     /// Of a check by `who`: `no` when it said that the pane or its agent is not there.
     pub(super) fn of_check(e: &anyhow::Error, who: &str, no: &str) -> Fault {
         let gone = ["pane_not_found", "agent_not_found", "session_not_found"];

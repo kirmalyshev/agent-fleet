@@ -131,15 +131,20 @@ pub(crate) enum Took {
     Quiet,
     /// This is said back, under the input's number.
     Answer(String),
-    /// Not known to be written. `gave_up`: it was tried again until its time was over.
+    /// Not known to be written. `gave_up`: its time was over.
     Failed { fault: Fault, gave_up: bool },
 }
 
 impl Took {
     fn failed(fault: Fault) -> Took {
-        let gave_up = fault.proof == Proof::Unsent;
+        let gave_up = is_given_up(&fault);
         Took::Failed { fault, gave_up }
     }
+}
+
+/// Whether a call's time was over: tried again until then, or never answered.
+fn is_given_up(fault: &Fault) -> bool {
+    fault.proof == Proof::Unsent || fault.broke == Some(Broke::NoAnswer)
 }
 
 pub(crate) trait Typist: Sync {
@@ -252,9 +257,13 @@ enum Call<'a> {
 /// Of what waited behind a call that was given up.
 const BEHIND: &str = "what was typed before it did not go through";
 
-/// How long one call has, from its first try, to go out, and the pause between two tries.
-const TRIES: Duration = Duration::from_secs(1);
+/// How long one call has, from its first try, to go out: under `view`'s `FAILING`, so what was not
+/// typed is named on the view it was typed into, and under [`LATE_MS`]. And the pause between two
+/// tries.
+const TRIES: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 4_000 });
 const PAUSE: Duration = Duration::from_millis(50);
+/// What a write that went out late in `TRIES` still has for its answer.
+const ANSWER: Duration = Duration::from_millis(500);
 
 /// Asks the gate and makes the call, again within `TRIES` while it is certain that nothing of it
 /// was sent (#2879). The caller waits meanwhile, so nothing typed later goes past it.
@@ -272,8 +281,9 @@ async fn put(gate: &impl Gate, target: &View, call: Call<'_>) -> Result<(), Faul
     }
 }
 
-/// One try. The check has what is left of the time; the write keeps its own limit, as one cut
-/// short may have arrived.
+/// One try. The check has what is left of the time. So has the write, and `ANSWER` at least: one
+/// that is not answered by then may have arrived, and a multiplexer that hangs does not hold the
+/// pane for longer (#2879).
 async fn once(
     gate: &impl Gate,
     target: &View,
@@ -295,14 +305,24 @@ async fn once(
         }
         return Err(fault);
     }
-    let written = match call {
-        Call::Text(text) => target.text(text).await,
-        Call::Paste(text) => target.paste(text).await,
-        Call::Key(key) => target.key(key).await,
-        Call::Enter { anyway } if !anyway && gate.blocked() => {
-            Err("the agent waits at a prompt".into())
+    let write = async {
+        match call {
+            Call::Text(text) => target.text(text).await,
+            Call::Paste(text) => target.paste(text).await,
+            Call::Key(key) => target.key(key).await,
+            Call::Enter { anyway } if !anyway && gate.blocked() => {
+                Err("the agent waits at a prompt".into())
+            }
+            Call::Enter { .. } => target.text("\r").await,
         }
-        Call::Enter { .. } => target.text("\r").await,
+    };
+    // Each write to Orca starts a program of its own, which may be slow and arrive all the same.
+    let written = if target.only_reads() {
+        write.await
+    } else {
+        let end = until.max(Instant::now() + ANSWER);
+        (tokio::time::timeout_at(end.into(), write).await)
+            .unwrap_or_else(|_| Err(Fault::unanswered()))
     };
     if let Err(fault) = &written {
         gate.failures().note(Step::Write, fault);
@@ -401,7 +421,7 @@ async fn compose(
             );
             Took::Failed {
                 fault: Fault::new(Proof::Unsure, why),
-                gave_up: fault.proof == Proof::Unsent,
+                gave_up: is_given_up(&fault),
             }
         }
     }
