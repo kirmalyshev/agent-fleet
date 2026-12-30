@@ -21,10 +21,13 @@ function split(name: string | undefined, large: number, small: number): Split {
   };
 }
 
-export function fieldOf(): Field {
+/** The 30 days the page asks for at most. */
+export const MONTH = Array.from({length: 30}, (_, i) => new Date(Date.parse(TODAY) - (29 - i) * 86_400_000).toISOString().slice(0, 10));
+
+export function fieldOf(days = DAYS): Field {
   const changes: Field['changes'] = [];
-  DAYS.forEach((day, d) => {
-    for (let i = 0; i < PER_DAY[d]; i++) {
+  days.forEach((day, d) => {
+    for (let i = 0; i < PER_DAY[d % 7]; i++) {
       const pr = 100 + changes.length;
       changes.push({
         repo: REPOS[(i + d) % 3], pr, at: at(day, i), team: i % 11 === 10 ? undefined : TEAMS[i % 5 % 3], sent_back: i % 6 === 0,
@@ -43,7 +46,7 @@ export function fieldOf(): Field {
   });
   const output = byTeam.reduce((n, s) => n + s.output, 0);
   return {
-    from: DAYS[0], to: TODAY, since: {changes: '2026-03-01', questions: '2026-03-01', tokens: '2026-03-01'},
+    from: days[0], to: TODAY, since: {changes: '2026-03-01', questions: '2026-03-01', tokens: '2026-03-01'},
     changes, questions,
     firsts: Array.from({length: 24}, (_, i) => ({task: `task:recipes-app/${i + 1}`, title: `Offline recipes, part ${i + 1}`, url: `https://github.com/ladle/recipes-app/issues/${i + 1}`, team: TEAMS[i % 3], minutes: 20 + i * i * 6})),
     tokens: {
@@ -62,11 +65,20 @@ export function diskOf(): Told {
   return {since: `${DAYS[0]}T09:00:00Z`, cleanups: cuts.length, measured: {since: `${DAYS[0]}T09:00:00Z`, total, cleanups: cuts.length, per_cleanup: total / cuts.length, days: 7, per_day: total / 7, cuts}};
 }
 
-export const didOf = (): Did => ({kinds: {goals_open: 2, periods: [{
+const week = {
   days: 7, tasks: 84, without_card: 76, settled: {all: 21, apart: 13}, sent_back: {all: 52, apart: 6}, hung: {all: 9, apart: 4},
-  handed: 11, closed: 38, folders: 35, goals_reached: 1, decisions: {product: 12, unnamed: 7},
+  handed: 11, closed: 38, folders: 35, goals_reached: 1, decisions: {product: 12, unnamed: 7}, tokens: 17_100_000, merged: 299, asked: 34,
   saved: {lines: [{what: 'task', n: 76, each: 2}, {what: 'question', n: 13, each: 2}, {what: 'sent_back', n: 6, each: 2}, {what: 'hung', n: 4, each: 1}], minutes: 194},
-}]}});
+};
+export const didOf = (): Did => ({since: {merges: '2026-03-01'}, kinds: {
+  goals_open: 2,
+  since: {log: '2026-01-04', tasks: '2026-01-05', cards: '2026-02-25', settled: '2026-03-02', sent_back: '2026-01-05', hung: '2026-01-05', handed: '2026-01-05', closed: '2026-01-05', folders: '2026-03-03', decisions: '2026-01-05', tokens: '2026-01-05'},
+  periods: [
+    week,
+    {...week, days: 30, tasks: 310, without_card: 290, merged: 1240, asked: 150, tokens: 70_000_000},
+    {...week, days: undefined, tasks: 702, without_card: 650, merged: 2810, asked: 390, tokens: 151_000_000},
+  ],
+}});
 
 const TITLES = ['Scale the servings of a recipe', 'Offline recipes', 'Print a recipe on one page', 'The grocery list by aisle', 'Import a recipe from a photo'];
 const LONG = 'The two importers read the same file twice, and the second one wins. Three ways to mend it, cheapest first: keep the first, compare the dates, or ask the cook which of the two to keep, once for each recipe.';
@@ -78,6 +90,9 @@ const ROWS: Record<List, NameRow[]> = {
   tasks: many(84, i => ({id: `task:recipes-app/${i + 1}`, text: `${TITLES[i % 5]}, part ${i + 1}`, url: `https://github.com/ladle/recipes-app/issues/${i + 1}`, ...(i % 10 === 9 ? {asked_you: true} : {})})),
   reports: many(5, i => ({id: `task:recipes-app/look-${i}`, text: `${TITLES[i]}: a look at how others do it`, said: LONG})),
   folders: many(35, i => ({id: `recipes-${i + 1}`, ...(i % 4 === 3 ? {} : {bytes: (1 + (i % 5)) * 7e8})})),
+  changes: fieldOf().changes.map(c => ({id: `${c.repo}#${c.pr}`, at: c.at, project: c.repo.slice(6), text: c.title})).reverse(),
+  sent_back: fieldOf().changes.filter(c => c.sent_back).map(c => ({id: `${c.repo}#${c.pr}`, at: c.at, project: c.repo.slice(6), text: c.title})).reverse(),
+  tokens: fieldOf().firsts.map((f, i) => ({id: `task:${f.task}`, at: `${TODAY}T00:00:00Z`, project: 'pantry', text: i ? f.title : LONG, tokens: 2_400_000 - 40_000 * i, price: i === 1 ? undefined : '$12.40'})),
   settled: many(21, i => ({id: `s-${i}`, text: i ? 'Which of the two importers stays?' : LONG, said: i % 2 ? 'The newer one.' : LONG, by: 'importer', answered_by: 'app-lead'})),
 };
 function many(n: number, row: (i: number) => Partial<NameRow> & {id: string}): NameRow[] {
