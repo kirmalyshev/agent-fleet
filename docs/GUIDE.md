@@ -929,7 +929,8 @@ The host asks the agent its name points to to claim it (`agent-fleet worktree cl
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
 give up each. One from [before the fleet](#what-was-there-before-the-fleet) goes to the card at
 once. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
-`scripts/merge-gate.sh` beside a checkout are asked about by nobody.
+`scripts/merge-gate.sh` beside a checkout are asked about by nobody, and neither is a tree you
+locked with `git worktree lock`: the lock is the answer "keep". `doctor` says "locked" of it.
 
 A tree a killed gate left, with tracked files deleted and its build output showing as untracked,
 can be given up like a clean one ([what that takes](PROTOCOL.md)). A gate script's temporary
@@ -969,6 +970,8 @@ roots; each reports the count and bytes freed.
 - The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
   as a patch first; the files git ignores are not. With commits that are not pushed it stays. So do
   not keep your own work there.
+- The fleet's own copies of a git index, `agent-fleet-index-*` in the temporary folder, which a host
+  that was stopped in the middle of a look left there: when a host starts, those over an hour old.
 - Programs left running in the background, such as a preview server whose terminal was closed, in a
   worktree that no agent uses: one in herdr's worktree folder, also one you made there, or one the
   fleet made for an agent that has ended. They can be stopped after 10 minutes, in an ended agent's
