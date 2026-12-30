@@ -1560,6 +1560,12 @@ show each tell twice.
   `git checkout <ref>` and its switching forms, `git switch`, `gh pr checkout`,
   `git reset <ref>` or `git rebase` (use a worktree or `gh pr diff`; restores and recoveries
   pass, and so does a target the hook cannot resolve — see `docs/PROTOCOL.md`).
+- Antigravity gets `hook bash` from the fleet: a spawn writes `.agents/hooks.json` into the
+  agent's worktree and keeps it out of git. It asks about `run_command` and the keys sent to a
+  running command, and whatever keeps it from answering is a refusal. A repository with a
+  `.agents/hooks.json` of its own is never overwritten: the spawn of an `agy` there is refused
+  and says so. An agent in place, in a checkout of its own, gets no such file. Two holes: agy lets
+  a call pass when its hook takes over 30 s, and the agent can edit the file.
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.
   The same `hooks` block works in Devin's user config, `~/.config/devin/config.json`, for every

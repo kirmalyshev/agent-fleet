@@ -1,5 +1,5 @@
-//! Google's Antigravity CLI. In code, not a file: it writes agy's settings to trust a tree, and
-//! reads its box layout and JSON quota.
+//! Google's Antigravity CLI. In code, not a file: it writes agy's settings to trust a tree and
+//! the fleet's guard hook into it, and reads its box layout and JSON quota.
 
 use std::path::Path;
 use std::time::Duration;
@@ -149,7 +149,94 @@ fn args(at: &At<'_>) -> Result<Vec<String>> {
     let home = at.home.context("agy trust: no home directory")?;
     let settings = home.join(".gemini/antigravity-cli/settings.json");
     trust(&settings, [at.tree, &at.real]).context("trusting the worktree for agy")?;
+    guard(Path::new(at.tree)).context("the fleet's guard for agy")?;
     Ok(Vec::new())
+}
+
+/// The hooks agy reads in a workspace, kept out of git by the repository's `info/exclude`.
+const HOOK_FILE: &str = ".agents/hooks.json";
+const HOOK_NAME: &str = "agent-fleet-guard";
+/// What the hook's command line answers itself when the guard did not run or did not end well:
+/// agy lets a call pass when its hook fails.
+const NOT_RUN: &str =
+    r#"{"decision":"deny","reason":"agent-fleet guard: the guard did not run, so nothing passes"}"#;
+
+fn hook_body(program: &Path) -> String {
+    let program = crate::cmdline::sh_quote(&program.to_string_lossy());
+    let deny = crate::cmdline::sh_quote(NOT_RUN);
+    let command = format!("{program} hook bash --agy || printf '%s\\n' {deny}");
+    // Every tool: the one that sends keys to a running command is not `run_command`.
+    let body = json!({HOOK_NAME: {"PreToolUse": [{"matcher": "*", "hooks": [
+        {"type": "command", "command": command, "timeout": 30}]}]}});
+    format!("{body:#}\n")
+}
+
+/// Writes the fleet's guard hook into the agent's `tree`. An `Err` keeps agy from starting: it
+/// has no other guard. A person's own checkout (an agent in place) gets no file of the fleet's,
+/// so it runs unguarded there, as before.
+fn guard(tree: &Path) -> Result<()> {
+    let git = tree.join(".git");
+    if git.is_dir() {
+        eprintln!(
+            "agent-fleet host: agy works in {}, a checkout of its own: no guard hook is written",
+            tree.display()
+        );
+        return Ok(());
+    }
+    let mut path = tree.to_path_buf();
+    for part in Path::new(HOOK_FILE) {
+        path.push(part);
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!(
+                "{} is a symlink: the fleet writes nothing through it",
+                path.display()
+            );
+        }
+    }
+    let owns = |why: &str| {
+        anyhow::anyhow!(
+            "{} {why}: the fleet's guard for agy goes in that file, which it never overwrites, \
+             so agy is not started here",
+            path.display()
+        )
+    };
+    // A linked worktree's `.git` is a file.
+    let linked = git.is_file();
+    let ask = |args: &[&str]| crate::git::command(tree, args).output().context("run git");
+    if linked
+        && ask(&["ls-files", "--error-unmatch", HOOK_FILE])?
+            .status
+            .success()
+    {
+        return Err(owns("is the repository's own"));
+    }
+    let ours = |old: &str| {
+        serde_json::from_str::<Value>(old)
+            .ok()
+            .and_then(|v| {
+                v.as_object()
+                    .map(|o| o.len() == 1 && o.contains_key(HOOK_NAME))
+            })
+            .unwrap_or(false)
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(old) if !ours(&old) => return Err(owns("is there already and is not the fleet's")),
+        _ => {}
+    }
+    let program = crate::tree_hook::guard_program()?;
+    crate::tree_hook::out_of_reach(&program, tree, &Default::default())?;
+    // Ignored before it is written: a failed write leaves no untracked file.
+    if linked {
+        let out = ask(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        if !out.status.success() {
+            bail!("git finds no repository at {}", tree.display());
+        }
+        let common = String::from_utf8(out.stdout).context("read the git folder's path")?;
+        let exclude = Path::new(common.trim()).join("info/exclude");
+        crate::tree_hook::exclude_hook(&exclude, HOOK_FILE)
+            .with_context(|| format!("add {HOOK_FILE} to {}", exclude.display()))?;
+    }
+    crate::tree_hook::place(&path, &hook_body(&program), ours)
 }
 
 /// agy asks "Do you trust this folder?" in every folder its settings do not list (#628), and the
@@ -505,5 +592,96 @@ mod tests {
             tsv(&format!("Gemini Models\tShort Limit\t0%\t{far}\n")),
             "agy quota report has an unknown bucket: gemini Short Limit",
         );
+    }
+
+    /// A repository and a linked worktree of it, as a spawn makes one.
+    fn worktree() -> (tempfile::TempDir, std::path::PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let tree = d.path().join("tree");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+        (d, tree)
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let mut all = vec!["-c", "user.name=t", "-c", "user.email=t@t"];
+        all.extend(args);
+        let out = crate::git::command(dir, &all).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn a_spawns_tree_gets_the_guard_hook_and_stays_clean() {
+        let (_d, tree) = worktree();
+        guard(&tree).unwrap();
+        // A second agent in the same tree.
+        guard(&tree).unwrap();
+        let said = std::fs::read_to_string(tree.join(HOOK_FILE)).unwrap();
+        let v: Value = serde_json::from_str(&said).unwrap();
+        let entry = &v[HOOK_NAME]["PreToolUse"][0];
+        assert_eq!(entry["matcher"], "*");
+        let command = entry["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.contains(" hook bash --agy || "), "{command}");
+        assert_eq!(git(&tree, &["status", "--porcelain"]), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_that_cannot_run_is_answered_with_a_deny() {
+        for program in ["/nonexistent/agent-fleet", "false"] {
+            let v: Value = serde_json::from_str(&hook_body(Path::new(program))).unwrap();
+            let command = v[HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let out = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{program}: {out:?}");
+            let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(said["decision"], "deny", "{program}");
+        }
+    }
+
+    #[test]
+    fn a_hooks_file_of_someone_else_is_never_overwritten() {
+        let (_d, tree) = worktree();
+        let file = tree.join(HOOK_FILE);
+        std::fs::create_dir(tree.join(".agents")).unwrap();
+        std::fs::write(&file, r#"{"lint":{}}"#).unwrap();
+        for tracked in [false, true] {
+            if tracked {
+                git(&tree, &["add", "-f", HOOK_FILE]);
+            }
+            let e = format!("{:#}", guard(&tree).unwrap_err());
+            assert!(e.contains("never overwrites"), "{e}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"lint":{}}"#);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_cannot_be_written_keeps_agy_from_starting() {
+        let (d, tree) = worktree();
+        std::fs::write(tree.join(".agents"), "a file").unwrap();
+        assert!(guard(&tree).is_err());
+        std::fs::remove_file(tree.join(".agents")).unwrap();
+        std::os::unix::fs::symlink(d.path(), tree.join(".agents")).unwrap();
+        let e = guard(&tree).unwrap_err().to_string();
+        assert!(e.contains("symlink"), "{e}");
+    }
+
+    #[test]
+    fn a_persons_own_checkout_gets_no_hook() {
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init", "-q"]);
+        guard(d.path()).unwrap();
+        assert!(!d.path().join(".agents").exists());
     }
 }

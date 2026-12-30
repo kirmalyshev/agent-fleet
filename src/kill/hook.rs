@@ -405,6 +405,9 @@ const GROK_HARMLESS: &[&str] = &[
     "exit_plan_mode",
 ];
 
+pub(crate) const AGY_UNKNOWN_CALL: &str = "agent-fleet: the fleet's guard cannot read this \
+tool call, so it is refused.";
+
 pub(crate) const GROK_PROTECTED: &str = "agent-fleet: this could change what guards this agent: \
 a file tool may not write under a `.grok` folder, to Claude's `settings*.json` or over a whole \
 folder, and a shell line may not name `.grok` or those settings.";
@@ -457,6 +460,54 @@ pub(crate) fn from_grok(stdin: &str, grok_home: Option<&Path>) -> Result<String,
         "cwd": v["cwd"],
     })
     .to_string())
+}
+
+/// Antigravity's tools that run a shell line or send keys to a running one, and the argument
+/// that holds them.
+const AGY_SHELL: [(&str, &str); 2] = [
+    ("run_command", "CommandLine"),
+    ("send_command_input", "Input"),
+];
+
+/// Antigravity's `PreToolUse` payload (`toolCall`) in the shape the guards read. `Ok(None)`: a
+/// tool the guards do not look at. `Err` is the refusal: a call this cannot read, one with no
+/// line in it, or a tool that sounds like a shell and is not known.
+pub(crate) fn from_agy(stdin: &str) -> Result<Option<String>, &'static str> {
+    let v: serde_json::Value = serde_json::from_str(stdin).map_err(|_| AGY_UNKNOWN_CALL)?;
+    let tool = v["toolCall"]["name"].as_str().ok_or(AGY_UNKNOWN_CALL)?;
+    let Some((_, key)) = AGY_SHELL.iter().find(|(name, _)| *name == tool) else {
+        let low = tool.to_ascii_lowercase();
+        let shell = ["command", "terminal", "shell", "exec"]
+            .iter()
+            .any(|w| low.contains(w));
+        // `command_status` reads what a command printed.
+        return if shell && low != "command_status" {
+            Err(AGY_UNKNOWN_CALL)
+        } else {
+            Ok(None)
+        };
+    };
+    let args = &v["toolCall"]["args"];
+    let command = args[*key].as_str().ok_or(AGY_UNKNOWN_CALL)?;
+    // Keys may be a bare Enter; a command line may not be empty.
+    if command.trim().is_empty() && tool == "run_command" {
+        return Err(AGY_UNKNOWN_CALL);
+    }
+    let cwd = args["Cwd"].as_str().or_else(|| v["cwd"].as_str());
+    Ok(Some(
+        serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+            "cwd": cwd,
+        })
+        .to_string(),
+    ))
+}
+
+/// A refusal as Antigravity reads one: JSON on stdout and exit 0. A hook of its that exits with
+/// anything else is logged, and the call passes.
+pub(crate) fn agy_deny(why: &str) -> String {
+    serde_json::json!({ "decision": "deny", "reason": why }).to_string()
 }
 
 /// Whether writing `target` could change what guards a Grok agent. Both the path as written and
@@ -1738,6 +1789,45 @@ mod tests {
             ("image_gen", json!({})),
         ] {
             assert_eq!(call(tool, input), Err(GROK_UNKNOWN_CALL), "{tool}");
+        }
+    }
+
+    #[test]
+    fn agys_call_is_read_and_one_that_cannot_be_is_refused() {
+        let call = |tool: &str, args: serde_json::Value| {
+            from_agy(&json!({"toolCall": {"name": tool, "args": args}, "cwd": "/w"}).to_string())
+        };
+        for (tool, args) in [
+            ("run_command", json!({"CommandLine": "kill 1"})),
+            ("send_command_input", json!({"Input": "kill 1\n"})),
+        ] {
+            let read = call(tool, args).unwrap().unwrap();
+            assert!(hook(&read).is_some(), "{tool}: {read}");
+        }
+        // Keys that are a bare Enter.
+        assert!(
+            call("send_command_input", json!({"Input": "\n"}))
+                .unwrap()
+                .is_some()
+        );
+        for tool in ["view_file", "command_status"] {
+            assert_eq!(call(tool, json!({})), Ok(None), "{tool}");
+        }
+        for (tool, args) in [
+            ("run_command", json!({})),
+            ("run_command", json!({"CommandLine": " "})),
+            ("run_command", json!({"CommandLine": 1})),
+            ("send_command_input", json!({})),
+            ("exec_shell", json!({"CommandLine": "ls"})),
+        ] {
+            assert_eq!(
+                call(tool, args.clone()),
+                Err(AGY_UNKNOWN_CALL),
+                "{tool} {args}"
+            );
+        }
+        for broken in ["", "{", "{}", r#"{"toolCall":{}}"#] {
+            assert_eq!(from_agy(broken), Err(AGY_UNKNOWN_CALL), "{broken}");
         }
     }
 }

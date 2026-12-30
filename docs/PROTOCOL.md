@@ -3786,6 +3786,20 @@ folder in `GROK_HOME` for each run (`sandbox-blocked[-dir].<pid>`, the pid of th
 wraps Grok, in the host's pid namespace); the host removes those of
 ended processes when it removes an agent's scratch and before a grok spawn.
 
+Antigravity's guard is `.agents/hooks.json` in the agent's tree (matcher `*`, kept out of git by
+`info/exclude`), written by a spawn before agy starts; agy does not start where it cannot be
+written, where the path goes through a symlink, or where the repository has that file of its own.
+It runs `<agent-fleet's full path> hook bash --agy`, and prints a refusal itself when that does
+not end with 0, since agy passes a call whose hook fails. With `--agy` the call is
+`toolCall.name` and `toolCall.args`: `run_command` (`CommandLine`) and `send_command_input`
+(`Input`) pass to the guards every agent has; a call that cannot be read, one without that
+argument, and an unknown tool whose name holds `command`, `terminal`, `shell` or `exec`
+(`command_status` excepted) are refused; every other tool passes. A refusal is
+`{"decision":"deny","reason":…}` on stdout with exit 0. A call that passes prints nothing: agy
+reads a missing `decision` as `allow`, which would approve what it would ask about. In a checkout
+of its own (an agent in place) no file is written. A hook over 30 s passes, and nothing keeps the
+agent from editing the file.
+
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
 the directory's size in MB, and `no agent up` when that agent is not up; an empty one gets none.
