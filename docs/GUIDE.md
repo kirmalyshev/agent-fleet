@@ -2415,8 +2415,9 @@ nothing from the finding itself. You add what you may share and send it yourself
 for an agent that waits for you: stopped at a prompt in its terminal, or with a question for you
 that has no card. A question between agents has no such line.
 Under each question a small line says why you are asked (`agent-fleet ask --rule <name>
---why <sentence>`); the rule links to the project's Rules where the hub's machine has the
-repository. While words or files stand unsent in the field, **Not sent yet** says so beside
+--why <sentence>`, the name from a fixed list: another raises no card, and `ask` prints the list
+with the command to run again; `other` is for what none of them fits); the rule links to the
+project's Rules where the hub's machine has the repository. While words or files stand unsent in the field, **Not sent yet** says so beside
 **Send my words**. Where the question is not yours to decide, **Send it back: <name> decides**
 (an implementer's lead as it runs now, else the asker; with that one gone, the next one up)
 answers it with "Decide this yourself" (words you typed go with it), closes the card and has
