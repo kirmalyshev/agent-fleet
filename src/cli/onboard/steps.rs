@@ -1303,7 +1303,7 @@ impl Pause {
 
 /// Says what the fleet cleans up. Only a question from here on is a chance to stop.
 fn say_cleans() {
-    println!("{}\n", chat::CLEANS);
+    println!("{}\n", chat::cleans());
     ASKED.store(false, Relaxed);
 }
 
