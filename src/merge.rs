@@ -29,8 +29,10 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod gate_trees;
 mod labels;
+mod line;
 mod mode;
 mod readers;
+pub use line::Place;
 pub(crate) use mode::no_card_here;
 pub(crate) use mode::nothing_could_prove;
 mod old_runs;
@@ -307,6 +309,8 @@ pub struct Ask<'a> {
     /// How long one `gh` of the merge may run (`crate::forge::LIMIT`; a test uses less). One that
     /// gives no answer refuses the merge.
     pub gh_limit: Duration,
+    /// Its place in the line for the gate's lock, the same for its rebuild and each new try.
+    pub place: Place,
 }
 
 impl Ask<'_> {
@@ -1443,10 +1447,16 @@ pub(crate) enum GateStep {
     Starts,
 }
 
-/// `GATE_LOCK`, with `on` told each second whose gate holds it while another's does. Its holder
+/// `GATE_LOCK` in the turn of `place`, with `on` told each second whose gate holds it while another's does. Its holder
 /// writes `<pr> <pid>` into the file and takes it out when it lets go.
-async fn gate_lock(lock: &Path, pr: u64, on: &(dyn Fn(GateStep) + Sync)) -> Result<Holding> {
-    let locked = crate::lock::lock_file(lock, GATE_MAX, "another merge gate");
+async fn gate_lock(
+    lock: &Path,
+    pr: u64,
+    place: &Place,
+    say: &(dyn Fn(String) + Sync),
+    on: &(dyn Fn(GateStep) + Sync),
+) -> Result<Holding> {
+    let locked = line::take(lock, pr, place, GATE_MAX, say);
     tokio::pin!(locked);
     let mut every = tokio::time::interval(Duration::from_secs(1));
     let held = loop {
@@ -1485,7 +1495,7 @@ fn holder(lock: &Path) -> crate::event::MergeWait {
     let pr = words.next().and_then(|w| w.parse().ok());
     let pid = words.next().and_then(|w| w.parse().ok());
     match (pr, pid.and_then(crate::scan::started_of)) {
-        (Some(pr), Some(_)) => crate::event::MergeWait::Gate { pr },
+        (Some(pr), Some(_)) => crate::event::MergeWait::gate(pr),
         _ => crate::event::MergeWait::Other {
             text: "another merge gate runs first".into(),
         },
@@ -1520,7 +1530,7 @@ async fn run_gate(
     .await
     .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
     let lock = PathBuf::from(&common).join(GATE_LOCK);
-    let _held = gate_lock(&lock, a.pr, on).await?;
+    let _held = gate_lock(&lock, a.pr, &a.place, say, on).await?;
     let note = PathBuf::from(&common).join(GATE_NOTE);
     if let Some((group, other)) = ownerless(&note) {
         bail!(
@@ -1657,6 +1667,8 @@ pub(crate) async fn gate_job(
         checkout: &checkout,
         tick: Duration::from_secs(1),
         gh_limit: crate::forge::LIMIT,
+        // None from a host of an older binary.
+        place: Place::asked(s.asked.unwrap_or_else(Utc::now), &s.request),
     };
     // Not `println!`: a job goes on when its log cannot be written (#2272).
     let say = |l| {
@@ -1698,6 +1710,7 @@ impl Detach<'_> {
             gate: gate.to_string(),
             head: head.to_string(),
             allow_pin_rewind: a.allow_pin_rewind.map(str::to_string),
+            asked: Some(a.place.at()),
             survives,
         };
         // A kept result was proved against the base of then (#2852): a host that stopped before
@@ -2654,20 +2667,22 @@ mod tests {
     /// #1607: a gate behind another names it, and only while the holder that noted it lives.
     #[tokio::test]
     async fn a_gate_behind_another_names_whose_it_is() {
-        use super::{GateStep, gate_lock, holder};
+        use super::{GateStep, Place, gate_lock, holder};
         use crate::event::MergeWait;
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join("gate.lock");
-        let first = gate_lock(&lock, 6, &|_| {}).await.unwrap();
+        let first = gate_lock(&lock, 6, &Place::now(), &|_| {}, &|_| {})
+            .await
+            .unwrap();
         let told = std::sync::Mutex::new(Vec::new());
         let on = |step| told.lock().unwrap().push(step);
         let wait = Duration::from_millis(500);
         assert!(
-            tokio::time::timeout(wait, gate_lock(&lock, 8, &on))
+            tokio::time::timeout(wait, gate_lock(&lock, 8, &Place::now(), &|_| {}, &on))
                 .await
                 .is_err()
         );
-        let six = GateStep::Waits(MergeWait::Gate { pr: 6 });
+        let six = GateStep::Waits(MergeWait::gate(6));
         assert_eq!(told.lock().unwrap().first(), Some(&six));
         drop(first);
         assert_eq!(
@@ -2676,7 +2691,11 @@ mod tests {
             "let go, unnamed"
         );
         told.lock().unwrap().clear();
-        drop(gate_lock(&lock, 8, &on).await.unwrap());
+        drop(
+            gate_lock(&lock, 8, &Place::now(), &|_| {}, &on)
+                .await
+                .unwrap(),
+        );
         assert!(told.lock().unwrap().is_empty(), "a free lock is no wait");
         // A note left by a gate that died, over a holder that writes none.
         std::fs::write(&lock, "6 4294967294").unwrap();
@@ -2692,10 +2711,7 @@ mod tests {
             "run": {"state": "requested", "why": {"kind": "gate", "pr": 6}}}))
         .unwrap();
         let mut said = None;
-        assert_eq!(
-            news(&mut said, Some(&merge)),
-            Some(MergeWait::Gate { pr: 6 })
-        );
+        assert_eq!(news(&mut said, Some(&merge)), Some(MergeWait::gate(6)));
         assert_eq!(news(&mut said, Some(&merge)), None);
         merge.run = crate::state::MergeRun::Requested {
             why: Some(MergeWait::SelfUpdate {
@@ -2919,6 +2935,7 @@ esac
                 checkout: &co,
                 tick: Duration::ZERO,
                 gh_limit,
+                place: Place::now(),
             };
             let r = run(&a, &|l| said.lock().unwrap().push(l)).await;
             (r, said.into_inner().unwrap())
@@ -3399,6 +3416,7 @@ esac
             checkout: &checkout,
             tick: Duration::ZERO,
             gh_limit: crate::forge::LIMIT,
+            place: Place::now(),
         };
         let on = |_| {};
         let detach = Detach {
@@ -3415,6 +3433,7 @@ esac
             gate: "gate.sh".into(),
             head: head.clone(),
             allow_pin_rewind: None,
+            asked: None,
             survives: false,
         };
         let dir = crate::job::dir(&data, &spec);

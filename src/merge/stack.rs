@@ -175,6 +175,9 @@ pub(crate) struct Setup<'a> {
     pub checkout: &'a (dyn Fn() -> Result<PathBuf> + Sync),
     pub hub_now: &'a HubNow,
     pub tick: std::time::Duration,
+    /// When the batch began: its place in the line for the gate through all its rounds, as a
+    /// merge let in between would void what the stack proved.
+    pub place: super::Place,
 }
 
 impl Setup<'_> {
@@ -193,6 +196,7 @@ impl Setup<'_> {
             checkout: self.checkout,
             tick: self.tick,
             gh_limit: crate::forge::LIMIT,
+            place: self.place.clone(),
         }
     }
 }
@@ -1462,6 +1466,7 @@ esac
                 checkout: &co,
                 hub_now: &hub_now,
                 tick: std::time::Duration::ZERO,
+                place: crate::merge::Place::now(),
             };
             let said = std::sync::Mutex::new(Vec::new());
             let say = |l| said.lock().unwrap().push(l);

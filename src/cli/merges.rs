@@ -587,6 +587,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
         checkout: &co,
         hub_now: &hub_now,
         tick: std::time::Duration::from_secs(1),
+        place: merge::Place::now(),
     };
     let say = |l: String| eprintln!("{l}");
     let state = brake_state(ctx).await?;
@@ -779,6 +780,7 @@ async fn merge_one(
         checkout: &co,
         tick: tick(),
         gh_limit: crate::forge::LIMIT,
+        place: merge::Place::now(),
     };
     let merged = loop {
         let out = merge::run(&ask, &|l| eprintln!("{l}")).await;

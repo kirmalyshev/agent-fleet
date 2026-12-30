@@ -158,7 +158,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
-| | `merge.waiting` | why (`kind`: `self_update` {target}, `gate` {pr}, `other` {text}; a new reason is `other` until every reader has its own kind) — what holds the asked merge back. The host says it once the wait is 10 s long, then only when the kind or its subject changes. Kept on the request while its gate has not started (`merge.started`, or `job.started`, with `re` = the request) and it has no result; after either it changes nothing. The waiting `merge` and `ps` print it. Read by every reader | re = the request | host |
+| | `merge.waiting` | why (`kind`: `self_update` {target}, `gate` {pr, place?, since?}, `other` {text}; a new reason is `other` until every reader has its own kind) — what holds the asked merge back. The host says it once the wait is 10 s long, then only when the kind or its subject changes. Kept on the request while its gate has not started (`merge.started`, or `job.started`, with `re` = the request) and it has no result; after either it changes nothing. The waiting `merge` and `ps` print it. Read by every reader | re = the request | host |
 | | `merge.started` | — the gate of the asked merge started, so it waits no more. The host writes it when it sees the gate start, and no `job.started` is written for one; a gate that ends within a second may have none, and its result clears the wait. Read by every reader | re = the request | host |
 | | `merge.result` | ok, text | re = the request | host |
 | | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; it ends the PR lifecycle attempt that existed when it was written. One with no `commit` is of a PR found closed: its end is a close, not a merge, and `flow` counts no lead time for it (#1223). A merged PR always has one, also when it was merged at another head (`sha` is then that head) or the server names no merge commit (the head) (#2714). The terminal value keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot and spooled READY, review or verdict events of the ended attempt fold to no change. A merge is for good: a READY after it changes nothing | | agent, host |
@@ -1858,6 +1858,32 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   fold the replica for it (#1374). Every other command asks twice more, after 5 s and 15 s
   (the TUI does not), and then takes the replica, so that what it sends is spooled and what it
   checks is checked.
+
+## The line for the gate
+
+The merges of one repository that wait for its gate on one machine go in the order they were asked
+for (#2979, `src/merge/line.rs`). Beside the lock `agent-fleet-merge.lock` in the git common dir
+stands a folder `agent-fleet-merge.line` with one file per waiter, named by its time. Only the first
+live one tries the lock.
+
+- **The time.** A `merge.requested` counts by its event's `ts`, the asking host's clock; a merge run
+  on the gate's host by when it began, that host's clock. A time in the future is cut to now, once
+  per request: the cut value goes to the gate's process in `spec.json` (`asked`), where a restarted
+  host finds it. An asker whose clock is behind gains as much as it is behind. Equal times go by the
+  request's id.
+- **Who is in it.** Only a merge that tries for the lock. One that waits for its host's self-update,
+  for checks or for a place in the heavy queue is not, and comes back with its old time. A merge's
+  rebuild has that merge's place; a batch has the time it began, for all its rounds.
+- **Who has gone.** A waiter holds an flock on its own file, so a killed one is seen at once, and the
+  next that looks removes its file. One that ends in any other way removes it itself.
+- **One that lives and never tries**, as a stopped process: once the lock was free for 10 s the
+  second goes, after 20 s the third, and so on. The log says who was passed over; it keeps its place.
+- **No line.** A merge of a program from before the line polls the lock and may take it out of turn. A
+  line that cannot be read or written is no line: that merge polls too. A wait ends after 60 min, as
+  before.
+
+`place` (1 is the next) and `since` of a `merge.waiting` are read by every reader; no host writes them
+yet.
 
 ## The one order
 
@@ -5398,8 +5424,8 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    the reason. `git worktree lock` keeps one, and `AGENT_FLEET_KEEP_GATE_TREES` set in the
    merging host's environment keeps all. Either way a PR's own branch never judges itself. One
    gate runs at a time per repository on a machine (a lock in its git common dir, taken before the
-   checkout is read); a
-   gate must leave the checkout where it found it. `<base tree>/<gate> <head sha>` runs there with
+   checkout is read), and those that wait take it in the order they were asked for ([the line for
+   the gate](#the-line-for-the-gate)); a gate must leave the checkout where it found it. `<base tree>/<gate> <head sha>` runs there with
    `AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>`, `AGENT_FLEET_MERGE_BASE=<sha of the fetched origin/<base>>` (#1084) and, when given, `AGENT_FLEET_ALLOW_PIN_REWIND`, in its
    own process group; exit 0 passes, 60 min kills the group. Its exit status is the verdict: output a process it left still holds is read for 5 s more, then that process is named, and the group is killed only when one of them is still in it (#1487; the rebuild script the same). Without a gate: `gh pr checks
    --required`, waited on while they run (9 min); each must `pass` or be `skipping` and at least
