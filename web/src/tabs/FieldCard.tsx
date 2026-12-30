@@ -7,7 +7,7 @@ import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
-import {Text} from '@astryxdesign/core/Text';
+import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useLayoutEffect, useRef, useState, type KeyboardEvent} from 'react';
 import {colorsOf, daysOf, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
@@ -15,8 +15,6 @@ import {dayName, type Told} from '../freed.ts';
 import {count} from '../tokens.ts';
 import {BARE, RAIL, Swatch, TipBox, useTip, type Point} from './chart.tsx';
 
-const GREEN = 'light-dark(var(--color-data-shamrock-4), var(--color-data-shamrock-3))';
-const TEAL = 'light-dark(var(--color-data-teal-5), var(--color-data-teal-3))';
 /** The height the columns of the days come nearest to, and the least width of a day's label. */
 const HIGH = 320;
 const LABEL = 40;
@@ -202,22 +200,16 @@ export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
   const splits = by === 'team' ? tokens.teams : tokens.projects;
   const splitOf = (group: Group) => (group.key === undefined ? undefined : splits.find(s => s.name === group.key));
   const since = view === 'disk' ? measured : field.since[view === 'work' ? 'changes' : view];
-  const meant: Record<View, string> = {
-    work: 'changes went into your software',
-    questions: 'questions were put to you',
-    tokens: 'tokens written',
-    disk: 'of its own leftovers cleared from the disk',
-  };
   const period = since && since > field.from ? `since ${dayName(since, false)}` : `in the last ${week.length} days`;
-  const big = view === 'tokens' ? count(tokens.total.output) : show(view, total(items));
   const about = VIEWS.find(v => v.view === view)!;
   const tiles = tilesOf(field);
   const cut = Object.entries(field.left_out ?? {}).map(([list, n]) => `${n} ${list}`);
 
   return (
     <VStack gap={3}>
-      <Card padding={narrow ? 4 : 6} style={{background: 'radial-gradient(120% 90% at 0 0, var(--color-background-green), var(--color-background-card) 70%)'}}>
+      <Card padding={narrow ? 4 : 6}>
         <VStack gap={4}>
+          <Heading level={3} accessibilityLevel={2}>Day by day</Heading>
           <HStack gap={2} wrap="wrap">
             <SegmentedControl label="What is counted" layout={narrow ? 'fill' : 'hug'} size={narrow ? 'sm' : 'md'} value={view} onChange={value => { setView(value as View); reset(); }}>
               {views.map(v => <SegmentedControlItem key={v.view} value={v.view} label={(narrow && v.short) || v.label} />)}
@@ -228,10 +220,6 @@ export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
                 <SegmentedControlItem value="project" label="By project" />
               </SegmentedControl>
             )}
-          </HStack>
-          <HStack gap={3} vAlign="end" wrap="wrap">
-            <span style={{fontSize: 'clamp(56px, 9vw, 96px)', fontWeight: 700, lineHeight: 1, letterSpacing: '-.03em', fontVariantNumeric: 'tabular-nums', backgroundImage: `linear-gradient(90deg, ${GREEN}, ${TEAL})`, backgroundClip: 'text', color: 'transparent'}}>{big}</span>
-            <Text type="large">{`${meant[view]} ${period}`}</Text>
           </HStack>
           {view === 'tokens' && tokens.total.price && <Text>{`List price: ${tokens.total.price}`}</Text>}
           <Days key={view} view={view} days={days} today={field.to} frame={{groups, narrow, point, dim, pick}} />
@@ -252,7 +240,7 @@ export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
             })}
           </HStack>
           <Text color="secondary">
-            {[about.one, view === 'tokens' ? 'Tokens are the pieces of text an AI reads and writes.' : '', by === 'team' ? 'A team is named after the agent that leads it.' : '',
+            {[since && since > field.from ? `Counted since ${dayName(since, false)}.` : '', about.one, view === 'tokens' ? 'Tokens are the pieces of text an AI reads and writes.' : '', by === 'team' ? 'A team is named after the agent that leads it.' : '',
               !groups.length ? '' : narrow ? 'Tap one for its name.' : view === 'work' ? 'Point at one for its name, press it to open.' : view === 'questions' ? 'Point at one for its text.' : '',
               cut.length ? `Too many to draw them all: ${cut.join(', ')} left out, the oldest or shortest.` : ''].filter(Boolean).join(' ')}
           </Text>

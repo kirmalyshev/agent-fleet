@@ -957,8 +957,12 @@ git apply <the file>.patch
 
 ### What the fleet did
 
-The Stats tab of the board draws the last 7 days (UTC), a square each, day by day, in one of four
-views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
+The Stats tab of the board covers the last 7 days (UTC). It begins with up to six boxes: the time
+saved (an estimate, see below), the questions agents settled without you, the disk space freed, the
+tasks finished, your decisions on the product, and the goals. The numbers are those of `stats
+--did`; what has not happened has no box. The sign in a box's corner says how it is counted.
+
+Below, each thing is a square, day by day, in one of four views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
 space cleared (a square is 1 GB, by project only). The first three split by team or by project; a
 team is named after the agent that leads it, and what the log does not say is "not recorded". A
 change is named by its title, else by the task its author held, else by its number. A question's
@@ -966,7 +970,7 @@ text is there only while the Inbox lists it. Under the squares, three tiles open
 changes sent back before the merge, each task's time to its first change, and the share of tokens
 from a cheaper model. The page stores none of the rows in the browser.
 
-<img width="828" alt="The board's Stats tab in the dark theme, with invented figures: 299 changes of the last 7 days as a square each, day by day, coloured by team, and under them three tiles about attention, time and tokens" src="images/stats.png">
+<img width="828" alt="The board's Stats tab in the dark theme, with invented figures of 7 days: six boxes (time saved, attention saved, space freed, work done, your decisions, goals), and under them the changes as a square each, day by day, coloured by team" src="images/stats.png">
 
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and

@@ -49,10 +49,11 @@ The same board works on a phone.
 
 <img width="260" alt="The Inbox on a phone" src="docs/images/board-inbox-phone.png">
 
-The Stats tab shows what the fleet did in the last 7 days, a square each: changes, questions to you, tokens
+The Stats tab begins with what use the fleet was in the last 7 days: time, attention and space saved, work done,
+your decisions, goals. Below, a square each: changes, questions to you, tokens
 and disk space cleared, by team or by project ([what it counts](docs/GUIDE.md#what-the-fleet-did)).
 
-<img width="828" alt="The board's Stats tab in the dark theme, with invented figures: 299 changes of the last 7 days as a square each, day by day, coloured by team, and under them three tiles about attention, time and tokens" src="docs/images/stats.png">
+<img width="828" alt="The board's Stats tab in the dark theme, with invented figures of 7 days: six boxes (time saved, attention saved, space freed, work done, your decisions, goals), and under them the changes as a square each, day by day, coloured by team" src="docs/images/stats.png">
 
 The terminal version is `agent-fleet tui`
 ([guide](docs/GUIDE.md#watch-and-steer-the-fleet-agent-fleet-tui)).
