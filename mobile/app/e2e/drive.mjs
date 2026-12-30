@@ -45,7 +45,12 @@ const look = async (script, what, timeout, interval) => {
 };
 const until = (script, what, timeout = 60000) => look(script, what, timeout, 500);
 const onScreen = (id, timeout) => until(`return location.hostname !== '127.0.0.1' && document.getElementById('${id}')?.hidden === false`, `never on #${id}`, timeout);
-const onBoard = (what = 'the board never came', timeout) => until(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox')`, what, timeout);
+// Whether a board was reached in this run: after a failed step, the app is waited for on its board.
+let boarded = false;
+const onBoard = async (what = 'the board never came', timeout) => {
+  await until(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox')`, what, timeout);
+  boarded = true;
+};
 const said = text => until(`return ['said', 'wait-why'].some(id => document.getElementById(id)?.textContent.includes(${JSON.stringify(text)}))`, `never said: ${text}`);
 const click = selector => page(`document.querySelector(${JSON.stringify(selector)}).click()`);
 // The whole screen, the app's own views too, for a person to look at.
@@ -113,8 +118,12 @@ async function step(name, run) {
   console.log(JSON.stringify(results.at(-1)));
   writeFileSync(`${out}/results.json`, JSON.stringify(results, null, 2));
   await driver.saveScreenshot(`${out}/${name}.png`).catch(() => {});
-  // The next step begins clean, not on what this one left up.
-  if (!results.at(-1).ok) await restart().catch(() => {});
+  // The next step begins clean, not on what this one left up. A web view is not the board: where a
+  // board was reached, the app is waited for on it, so the next step does not stand on its own page.
+  if (!results.at(-1).ok) {
+    await restart().catch(() => {});
+    if (boarded) await onBoard('no board after the restart', 60000).catch(() => {});
+  }
 }
 
 await inWeb();
@@ -217,10 +226,37 @@ await step('01c-the-name-is-the-apps-own-strip-above-the-page', async () => {
     assert.ok(await is(true, top + high), `before typing: ${dumped || (await seen())}`);
     console.log(dumped);
     // While one types: no strip, and the page where the strip was.
-    const [field] = await driver.$$(isIos ? '-ios class chain:**/XCUIElementTypeTextView' : 'android.widget.EditText');
+    const composer = async () => (await driver.$$(isIos ? '-ios class chain:**/XCUIElementTypeTextView' : 'android.widget.EditText'))[0];
+    const keyboard = ms => driver.waitUntil(() => driver.isKeyboardShown(), {timeout: ms}).then(() => true, () => false);
+    // Whether the page's field has the focus, read in the page; the app's own context again after.
+    const hasFocus = async () => {
+      await inWeb();
+      try {
+        return await page(`return document.activeElement?.tagName === 'TEXTAREA'`);
+      } finally {
+        await driver.switchContext('NATIVE_APP');
+      }
+    };
+    const field = await composer();
     assert.ok(field, `no field: ${said}`);
     await field.click();
-    await driver.waitUntil(() => driver.isKeyboardShown(), {timeout: 20000, timeoutMsg: 'no keyboard'});
+    let shown = await keyboard(8000);
+    if (!shown) {
+      // A tap the page did not take leaves the field without the focus: the field is tapped once more.
+      // With the focus, the keyboard is only late, and the wait goes on.
+      const focus = await hasFocus();
+      if (focus) shown = await keyboard(20000);
+      else {
+        await (await composer()).click();
+        shown = await keyboard(20000);
+      }
+      if (!shown) {
+        const now = await hasFocus();
+        assert.fail(focus
+          ? `no keyboard, and the field has the focus (${now}): a finding about the app, not the test`
+          : `no keyboard after a second tap; the field had no focus after the first, and has it now: ${now}`);
+      }
+    }
     await driver.waitUntil(() => is(false, top), {timeout: 10000}).catch(async () => assert.fail(`the strip stayed with the keyboard up: ${dumped || (await seen())}`));
     await driver.saveScreenshot(`${out}/01c-keyboard-up.png`);
     await inWeb();
@@ -234,7 +270,11 @@ await step('01c-the-name-is-the-apps-own-strip-above-the-page', async () => {
 });
 await step('02-the-hubs-page-may-call-nothing', async () => {
   for (const command of ['hubs', 'open', 'forget', 'start_over', 'plugin:barcode-scanner|scan', 'plugin:event|listen']) {
-    const got = await awaited(`return await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, {id: 'x'}).then(() => 'allowed', e => 'refused: ' + e);`);
+    // Only the hub's own page is asked: the app's page while it connects may call, so it proves nothing.
+    // The page is checked again in the same script that calls, so no navigation falls between.
+    const here = await page('return location.hostname');
+    assert.equal(here, '127.0.0.1', `${command}: not on the hub's page: ${here}`);
+    const got = await awaited(`if (location.hostname !== '127.0.0.1') return "not on the hub's page: " + location.hostname; return await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, {id: 'x'}).then(() => 'allowed', e => 'refused: ' + e);`);
     assert.match(String(got), /^refused/, `${command}: ${got}`);
   }
 });
