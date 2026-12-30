@@ -8300,7 +8300,19 @@ console.log("ok");
         assert_eq!(told(&h, &ask).len(), 1);
         let [_, delete] = options(1);
         h.answer(&ask, &delete, false, Some("Delete")).unwrap();
-        assert!(told(&h, &ask)[1].2.contains("The host removes"));
+        assert!(told(&h, &ask)[1].2.contains("those still to be looked at"));
+        // Keep, and then own words: some may have gone by the Delete before.
+        let [keep, _] = options(1);
+        h.answer(&ask, &keep, false, Some(&delete)).unwrap();
+        h.answer(&ask, "stop it", false, Some(&keep)).unwrap();
+        for (_, _, text) in &told(&h, &ask)[2..] {
+            assert!(
+                text.contains("what an earlier Delete removed is gone")
+                    && !text.contains("NOTHING WAS DELETED"),
+                "{text}"
+            );
+        }
+        assert_eq!(told(&h, &ask).len(), 4);
     }
 
     /// #1758: a held answer to a host's escalation can be taken back, and is sent otherwise.

@@ -1,9 +1,9 @@
 //! The one card about the worktrees from before the fleet (#2968), and what the person said to it:
 //! `old-trees.json` in the host's data folder, one state for the whole card, a state machine
 //! (docs/STATE-MACHINES.md). It is written before the card is sent and before a tree goes.
-//! `leftovers::old` is the host's pass that raises the card and removes; `yes` answers for
-//! every other place that asks whether a person let a tree go. A file nobody can read is never
-//! "no file": no card is raised by it, nothing is a yes and nothing goes.
+//! `leftovers::old` is the host's pass that raises the card, and it alone removes on it: an
+//! agent's `retire` never gets this yes. A file nobody can read is never "no file": no card is
+//! raised by it, nothing is a yes and nothing goes.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -53,12 +53,15 @@ pub(crate) struct Raised {
 }
 
 impl Raised {
-    pub(crate) fn new(trees: usize) -> Self {
+    pub(crate) fn new(id: String, trees: usize) -> Self {
         let [_, delete] = options(trees);
-        Self {
-            id: crate::event::new_id(),
-            delete,
-        }
+        Self { id, delete }
+    }
+
+    /// When the card was made, as its id tells; an id that tells none counts as long ago, and
+    /// every tree as used since.
+    pub(crate) fn at(&self) -> DateTime<Utc> {
+        State::ulid_ts(&self.id)
     }
 }
 
@@ -276,17 +279,6 @@ impl Tree {
     }
 }
 
-/// Whether a person's "Delete" on this host's card lets the tree at `path` go: it is still to be
-/// looked at, it is the tree they saw, and the answer stands now.
-pub(crate) fn yes(s: &State, host: &str, data_dir: &Path, path: &str) -> bool {
-    let Ok(Some(Card::Deleting { card, left, .. })) = read(data_dir) else {
-        return false;
-    };
-    let real = crate::scan::real(path);
-    left.iter().any(|t| t.real == real && t.another().is_none())
-        && said(s, host, &card) == Said::Delete
-}
-
 /// The room for the worktrees' paths in the coordinator's tell.
 const TOLD: usize = 16 * 1024;
 
@@ -301,13 +293,26 @@ pub(crate) fn order(ask: &Ask, prior: Option<&str>, answer: &str) -> Option<Stri
         return None;
     };
     if answer == delete {
-        let text = "The host removes these worktrees itself, each after a new check: nobody else \
-                    does anything. It tells you which stayed.";
+        let text = match prior {
+            None => {
+                "The host removes these worktrees itself, each after a new check: nobody else \
+                 does anything. It tells you which stayed."
+            }
+            Some(_) => {
+                "The host itself removes those still to be looked at, each after a new check: \
+                 nobody else does anything. If an earlier Delete was carried out to the end, \
+                 nothing more goes."
+            }
+        };
         return Some(text.into());
     }
-    let done = match prior == Some(delete) {
-        true => "The removal stops: what still stands stays, what had gone before is gone.",
-        false => "NOTHING WAS DELETED.",
+    // Which answers there were before `prior`, and what went, is not known here.
+    let done = match prior {
+        None => "NOTHING WAS DELETED.",
+        Some(_) => {
+            "This answer deletes nothing: what still stands stays, what an earlier Delete removed \
+             is gone."
+        }
     };
     if answer == keep {
         return Some(format!("{done} Nobody does anything."));
@@ -625,7 +630,6 @@ pub(crate) mod tests {
         for broken in ["", "{", r#"{"state":"of a later version"}"#] {
             std::fs::write(file(d.path()), broken).unwrap();
             assert!(read(d.path()).unwrap_err().contains(FILE), "{broken}");
-            assert!(!yes(&State::default(), "h", d.path(), "/a"));
         }
         std::fs::remove_file(file(d.path())).unwrap();
         std::fs::create_dir(file(d.path())).unwrap();
@@ -672,14 +676,17 @@ pub(crate) mod tests {
                 assert!(text.contains(want), "{want}: {text}");
             }
         }
-        // Words over a Delete: some may have gone.
-        for words in [KEEP, "stop"] {
-            let text = order(ask, Some(&delete), words).unwrap();
+        // Delete, Keep, own words: some may have gone, whatever the answer just before was.
+        for (prior, words) in [(&*delete, KEEP), (KEEP, "stop"), ("stop", KEEP)] {
+            let text = order(ask, Some(prior), words).unwrap();
             assert!(
-                text.starts_with("The removal stops") && !text.contains("NOTHING"),
+                text.starts_with("This answer deletes nothing: ") && !text.contains("NOTHING"),
                 "{text}"
             );
+            assert!(text.contains("what an earlier Delete removed is gone"));
         }
+        let again = order(ask, Some(KEEP), &delete).unwrap();
+        assert!(again.contains("those still to be looked at"), "{again}");
         let other = Ask {
             cause: Some("ownerless@h".into()),
             ..ask.clone()

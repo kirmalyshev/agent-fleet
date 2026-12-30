@@ -2283,15 +2283,17 @@ in its data directory (states and table: `Card` in `src/old_trees.rs`), written 
 with each tree's path, where that led, its time of making and tip; what was not sent goes again under the same event id.
 Only the Delete option word for word, as that card had it, answered by a person and no longer held,
 removes; the hub cannot tell a press from the same line typed. For any other words the coordinator's
-`ANSWER` tell says that nothing was deleted, names the paths and the two ways left (the hub writes it
+`ANSWER` tell says that nothing was deleted (after an earlier answer: that this one deletes nothing, and
+what an earlier Delete removed is gone), names the paths and the two ways left (the hub writes it
 with the answer), and the board shows the card for as long as the hub has it, to change the answer. The state keeps
 this card for 30 days after its answer is read, not one: its host may be off for days. The host does it
 itself, tree by tree: it reads the answer again before each and right before the removal, and proves the
-tree again. One with another tip or time of making, used since, or whose path is a link by then, stays. So does one with any lock but the fleet's own
+tree again. While it does not follow the hub it has no answer: nothing goes and the state stays. One with
+another tip or time of making, used or changed later than the card's id was made, or whose path is a link by then, stays. So does one with any lock but the fleet's own
 of an agent that is up in no instance here (`lockowner::owner_of`); for a program that is gone the reason
-names `git worktree unlock`. Such a lock also keeps a tree off the card. While it stands in the file as
-to be removed, `retire` takes the yes too. A changed answer counts until every tree was looked at; a
-withdrawn card, or an answer the state no longer holds, ends it. When something stayed the root
+names `git worktree unlock`. Such a lock also keeps a tree off the card. The host alone removes
+on this card: an agent's `retire` is refused as without it. A changed answer counts until every tree was looked at; a
+withdrawn card, or an answer the state no longer holds, ends it. When something stayed, or a removal ended that way, the root
 coordinator gets an `OWNERLESS` tell, `ref` the card. A file that cannot be read is no yes and raises no
 card. An older host does not read the file: it puts these trees on its own card again and removes none.
 

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration as Wait, Instant};
 
 use chrono::{DateTime, Utc};
@@ -43,7 +44,8 @@ struct Eyes<'a> {
     now: DateTime<Utc>,
     probe: crate::sweep::Prober,
     pr_head: crate::sweep::PrHead,
-    /// The fleet as it is now; `None`: it cannot be read, and nothing goes.
+    /// The fleet as it is now; `None`: it cannot be read, or the hub is away and the person may
+    /// have said something else since. Nothing goes then.
     state: &'a (dyn Fn() -> Option<State> + Send + Sync),
     own: &'a (dyn Fn() -> Owned<'a> + Send + Sync),
 }
@@ -109,6 +111,11 @@ async fn look(eyes: &Eyes<'_>) -> Result<Vec<Tree>, String> {
     Ok(trees)
 }
 
+fn still_idle(path: &str, now: DateTime<Utc>) -> bool {
+    let idle = chrono::Duration::from_std(crate::worktree::IDLE).expect("3 days");
+    crate::worktree::last_used(path).is_some_and(|used| now - used >= idle)
+}
+
 fn name(path: &str) -> &str {
     let name = Path::new(path).file_name().and_then(|n| n.to_str());
     name.unwrap_or(path)
@@ -154,6 +161,9 @@ pub(crate) fn card(host: &str, trees: &[Tree]) -> AskRaised {
     }
 }
 
+/// Also what the fleet's own removal of build output in a tree does to its times.
+const USED: &str = "it was used or changed since the card";
+
 /// Judges one tree the person said "Delete" to and removes it. `None`: the answer changed
 /// meanwhile, or cannot be read, and nothing is decided about the tree.
 async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
@@ -175,16 +185,23 @@ async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
         return stays(why.into());
     }
     let own = (eyes.own)().await?;
+    let changed = AtomicBool::new(false);
     let yes = |tip: &str| {
         if eyes.said(card) != Some(Said::Delete) {
+            changed.store(true, Ordering::Relaxed);
             return Err(crate::sweep::Keep::plain("the answer changed"));
         }
         if let Some(why) = t.another() {
             return Err(crate::sweep::Keep::plain(why));
         }
-        match tip == t.tip {
-            true => Ok(()),
-            false => Err(crate::sweep::Keep::plain("its last commit is another one")),
+        if tip != t.tip {
+            return Err(crate::sweep::Keep::plain("its last commit is another one"));
+        }
+        // The answer may come long after the card. The id tells milliseconds.
+        let at = card.at().timestamp_millis();
+        match crate::worktree::last_used(&t.path) {
+            Some(used) if used.timestamp_millis() < at => Ok(()),
+            _ => Err(crate::sweep::Keep::plain(USED)),
         }
     };
     let (host, now, probe, pr_head) = (eyes.host, eyes.now, eyes.probe, eyes.pr_head);
@@ -211,8 +228,8 @@ async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
             );
             return Some(Move::Went(t.path.clone()));
         }
-        Err(_) if eyes.said(card) != Some(Said::Delete) => return None,
-        Err(Idle::Waits { .. }) => "it was used since the card".into(),
+        Err(_) if changed.into_inner() || eyes.said(card) != Some(Said::Delete) => return None,
+        Err(Idle::Waits { .. }) => USED.into(),
         Err(Idle::Owned(why)) => why,
         Err(Idle::Keep(why) | Idle::RanPast(why)) => {
             let why = why.to_string();
@@ -228,16 +245,17 @@ async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
 }
 
 /// Follows the person's answer on `card` as far as it goes now, and saves each step before the
-/// next. The state is asked again before each tree.
-async fn follow(eyes: &Eyes<'_>, mut card: Card) -> Result<Card, String> {
+/// next. The state is asked again before each tree. With what the coordinator hears of it.
+async fn follow(eyes: &Eyes<'_>, mut card: Card) -> Result<(Card, Option<String>), String> {
+    let mut text = None;
     loop {
         // In doubt since when there is a fleet nothing from before it goes.
         if crate::since::here().began().is_none() {
-            return Ok(card);
+            return Ok((card, text));
         }
         let id = card.card().clone();
         let Some(said) = eyes.said(&id) else {
-            return Ok(card);
+            return Ok((card, text));
         };
         let step = match (&card, said) {
             (Card::Deleting { left, .. }, Said::Delete) => match left.first() {
@@ -252,9 +270,10 @@ async fn follow(eyes: &Eyes<'_>, mut card: Card) -> Result<Card, String> {
             (_, Said::Nothing | Said::NoCard) => None,
         };
         let Some(after) = step.and_then(|m| old_trees::next(&card, &m)) else {
-            return Ok(card);
+            return Ok((card, text));
         };
         old_trees::write(eyes.dir, &after)?;
+        text = told(eyes.host, &card, &after).or(text);
         card = after;
     }
 }
@@ -356,22 +375,44 @@ pub(crate) fn findings(s: &State, host: &str, dir: &Path) -> Vec<crate::doctor::
     out
 }
 
-/// What the coordinator hears once the "Delete" is carried out and something stayed.
+/// What the coordinator hears once the "Delete" is carried out and something stayed, or once it
+/// ends before that: the person believes that the folders are gone.
 fn told(host: &str, before: &Card, after: &Card) -> Option<String> {
-    let Card::Done { judged, .. } = after else {
-        return None;
-    };
-    if matches!(before, Card::Done { .. }) || judged.stayed.is_empty() {
-        return None;
-    }
-    let mut text = format!(
-        "The operator said Delete to the worktrees from before the fleet on {host}. {} went; \
-         these stay, and no card asks about them again. Tell the operator which and why; no \
-         agent removes one:",
-        judged.gone.len()
+    let said = format!(
+        "The operator said Delete to the worktrees from before the fleet on {host}. {} went",
+        after.judged()?.gone.len()
     );
-    for s in &judged.stayed {
-        let line = format!("\n- {}: {}", s.path, s.why);
+    let stayed = |j: &old_trees::Judged| -> Vec<String> {
+        let line = |s: &Stayed| format!("{}: {}", s.path, s.why);
+        j.stayed.iter().map(line).collect()
+    };
+    let (mut text, lines) = match (before, after) {
+        (Card::Done { .. }, _) => return None,
+        (_, Card::Done { judged, .. }) if !judged.stayed.is_empty() => (
+            format!(
+                "{said}; these stay, and no card asks about them again. Tell the operator which \
+                 and why; no agent removes one:"
+            ),
+            stayed(judged),
+        ),
+        (Card::Deleting { left, .. }, Card::Withdrawn { judged, .. }) => {
+            let gone = |p: &String| format!("{p}: gone");
+            let mut lines: Vec<String> = judged.gone.iter().map(gone).collect();
+            lines.extend(stayed(judged));
+            lines.extend(left.iter().map(|t| format!("{}: stays", t.path)));
+            (
+                format!(
+                    "{said}, then the removal ended: the card was taken back, or its answer is \
+                     on no record any more. The rest stays, and no card asks about it again. Tell \
+                     the operator so; no agent removes one:"
+                ),
+                lines,
+            )
+        }
+        _ => return None,
+    };
+    for line in lines {
+        let line = format!("\n- {line}");
         if text.len() + line.len() > ROOM {
             text += "\n- and more: `agent-fleet doctor` on that computer names them";
             break;
@@ -411,7 +452,12 @@ async fn pass(host: &Host, may_look: bool) -> Result<(), String> {
         return Ok(());
     };
     let before = old_trees::read(dir)?;
-    let state = || host.view().ok().map(|v| v.state.clone());
+    // Asked at every read: with the hub away, or its log read anew, the replica may lack the
+    // person's last word.
+    let state = || {
+        let view = host.following_hub().then(|| host.view().ok())??;
+        Some(view.state.clone())
+    };
     let none = Default::default();
     let own = || Box::pin(host.ownership(&none)) as Owned;
     let eyes = Eyes {
@@ -428,12 +474,16 @@ async fn pass(host: &Host, may_look: bool) -> Result<(), String> {
         if !may_look {
             return Ok(());
         }
-        let trees = look(&eyes).await?;
+        let mut trees = look(&eyes).await?;
+        // The card's time. What is used from here on is found by it at the "Delete"; one used
+        // while the others were looked at is not on the card.
+        let id = crate::event::new_id();
+        trees.retain(|t| still_idle(&t.path, eyes.now));
         if trees.is_empty() {
             return Ok(());
         }
         let asked = Card::Asked {
-            card: Raised::new(trees.len()),
+            card: Raised::new(id, trees.len()),
             trees,
             sent: false,
         };
@@ -448,8 +498,8 @@ async fn pass(host: &Host, may_look: bool) -> Result<(), String> {
     let Some(_busy) = host.busy_guard("the worktrees from before the fleet") else {
         return Ok(());
     };
-    let after = follow(&eyes, before.clone()).await?;
-    if let Some(text) = told(&host.cfg.host, &before, &after) {
+    let (after, text) = follow(&eyes, before).await?;
+    if let Some(text) = text {
         let tell = Known::MsgSent(MsgSent {
             to: crate::event::COORDINATOR.into(),
             kind: "OWNERLESS".into(),
@@ -468,6 +518,7 @@ async fn pass(host: &Host, may_look: bool) -> Result<(), String> {
 pub fn serve(host: &Arc<Host>, seen: &mut Seen) {
     if seen.running.as_ref().is_some_and(|t| !t.is_finished())
         || seen.at.is_some_and(|at| at.elapsed() < PASS_EVERY)
+        || !host.following_hub()
     {
         return;
     }
@@ -519,11 +570,17 @@ mod tests {
         assert!(done.status.success(), "git {args:?}");
     }
 
+    const HOUR: chrono::Duration = chrono::Duration::hours(1);
+
     /// A checkout with the pushed linked trees `names`, and a state that knows them.
     struct World {
         _d: tempfile::TempDir,
         root: PathBuf,
         state: Mutex<State>,
+        /// The card's id: it was made an hour after the trees.
+        card: String,
+        /// How many days from now it is.
+        days: i64,
     }
 
     impl World {
@@ -554,6 +611,8 @@ mod tests {
                 _d: d,
                 root,
                 state: Mutex::new(s),
+                card: ulid::Ulid::from_datetime((Utc::now() + HOUR).into()).to_string(),
+                days: 4,
             }
         }
 
@@ -566,10 +625,10 @@ mod tests {
         }
 
         fn say(&self, words: &str) {
-            answer(&mut self.state.lock().unwrap(), "c", words);
+            answer(&mut self.state.lock().unwrap(), &self.card, words);
         }
 
-        /// Runs `f` with eyes that look 4 days from now and read the state through `see`.
+        /// Runs `f` with eyes that look `days` from now and read the state through `see`.
         async fn with<T>(
             &self,
             see: &(dyn Fn(&State) -> Option<State> + Send + Sync),
@@ -593,7 +652,7 @@ mod tests {
                 host: "h",
                 dir: &self.root,
                 machine: None,
-                now: Utc::now() + chrono::Duration::days(4),
+                now: Utc::now() + chrono::Duration::days(self.days),
                 probe: nobody,
                 pr_head: no_pr,
                 state: &state,
@@ -609,7 +668,7 @@ mod tests {
 
         async fn follow(&self, card: &Card) -> Card {
             self.with(&|s| Some(s.clone()), async |e| {
-                follow(e, card.clone()).await.unwrap()
+                follow(e, card.clone()).await.unwrap().0
             })
             .await
         }
@@ -617,12 +676,9 @@ mod tests {
         /// The card about every tree, raised and on the board.
         async fn asked(&self) -> Card {
             let trees = self.look().await.unwrap();
-            raise(&mut self.state.lock().unwrap(), "h", "c", &trees);
+            raise(&mut self.state.lock().unwrap(), "h", &self.card, &trees);
             Card::Asked {
-                card: Raised {
-                    id: "c".into(),
-                    ..Raised::new(trees.len())
-                },
+                card: Raised::new(self.card.clone(), trees.len()),
                 trees,
                 sent: true,
             }
@@ -759,19 +815,14 @@ mod tests {
         assert_eq!(w.follow(&asked).await, asked, "no answer, nothing goes");
         let needs = |name: &str| {
             let s = w.state.lock().unwrap();
-            crate::retire::needs_yes(&s, "h", &w.root, &w.path(name)).is_some()
+            crate::retire::needs_yes(&s, "h", &w.path(name)).is_some()
         };
         assert!(needs("a"));
         w.say(&delete(4));
-        // The yes is the card's for its own trees, on this host, until it is carried out.
+        // The host alone carries it out: an agent's `retire` is refused as before.
         let deleting = old_trees::next(&asked, &Move::Delete).unwrap();
         old_trees::write(&w.root, &deleting).unwrap();
-        assert!(!needs("a") && needs("d"));
-        let other = |host| {
-            let s = w.state.lock().unwrap();
-            old_trees::yes(&s, host, &w.root, &w.path("a"))
-        };
-        assert!(other("h") && !other("other"));
+        assert!(needs("a") && needs("d"));
 
         let done = w.follow(&asked).await;
         assert_eq!(w.stands(&["a", "b", "c", "d"]), [false, true, false, true]);
@@ -841,7 +892,7 @@ mod tests {
         for (name, want) in [
             ("dirty", "uncommitted"),
             ("unpushed", "unpushed"),
-            ("used", "used since the card"),
+            ("used", "used or changed since the card"),
             ("prog", "4000000"),
             ("link", "a link to another place"),
             ("anew", "another worktree"),
@@ -850,6 +901,28 @@ mod tests {
         }
         let text = told("h", &asked, &done).unwrap();
         assert!(text.contains("a link to another place"), "{text}");
+    }
+
+    /// The answer may come weeks after the card: what was used on its first day stays, though it
+    /// has been idle for longer than 3 days again.
+    #[tokio::test]
+    async fn a_tree_used_an_hour_after_the_card_stays_though_the_answer_comes_10_days_later() {
+        let _line = since::fleet_comes_later();
+        let mut w = World::new(&["env", "fine"]);
+        let asked = w.asked().await;
+        w.days = 10;
+        // A file git ignores: neither the tip nor the status tells of it.
+        std::fs::write(w.root.join("co/.git/info/exclude"), ".env\n").unwrap();
+        std::fs::write(w.root.join("env/.env"), "x").unwrap();
+        let used = std::fs::File::open(w.root.join("env")).unwrap();
+        used.set_modified((asked.card().at() + HOUR).into())
+            .unwrap();
+        w.say(&delete(2));
+        let done = w.follow(&asked).await;
+        let judged = done.judged().unwrap();
+        assert_eq!(judged.gone, [w.path("fine")]);
+        assert_eq!(judged.stayed[0].why, USED);
+        assert_eq!(w.stands(&["env", "fine"]), [true, false]);
     }
 
     /// Only the fleet's own lock, of an agent that is not up, says nothing against a tree: with
@@ -919,12 +992,12 @@ mod tests {
         let see = |s: &State| {
             let mut s = s.clone();
             if !Path::new(&gone).exists() {
-                answer(&mut s, "c", "Keep — you are not asked again");
+                answer(&mut s, &w.card, "Keep — you are not asked again");
             }
             Some(s)
         };
         let kept = w
-            .with(&see, async |e| follow(e, asked.clone()).await.unwrap())
+            .with(&see, async |e| follow(e, asked.clone()).await.unwrap().0)
             .await;
         assert!(matches!(kept, Card::Kept { .. }), "{kept:?}");
         assert_eq!(w.stands(&["a", "b", "c"]), [false, true, true]);
@@ -951,12 +1024,12 @@ mod tests {
                     if later.is_empty() {
                         return None;
                     }
-                    answer(&mut s, "c", later);
+                    answer(&mut s, &w.card, later);
                 }
                 Some(s)
             };
             let got = w
-                .with(&see, async |e| follow(e, asked.clone()).await.unwrap())
+                .with(&see, async |e| follow(e, asked.clone()).await.unwrap().0)
                 .await;
             assert!(matches!(got, Card::Deleting { .. }), "{got:?}");
             assert_eq!(w.stands(&["a"]), [true]);
@@ -985,6 +1058,13 @@ mod tests {
         w.state.lock().unwrap().asks.clear();
         let over = w.follow(&deleting).await;
         assert!(matches!(over, Card::Withdrawn { .. }), "{over:?}");
+        let text = told("h", &deleting, &over).unwrap();
+        assert!(
+            text.contains("0 went") && text.contains(&format!("{}: stays", w.path("a"))),
+            "{text}"
+        );
+        // One nobody said Delete to is taken back without a word.
+        assert_eq!(told("h", &asked, &over), None);
         assert_eq!(w.stands(&["a"]), [true]);
     }
 
@@ -1018,13 +1098,7 @@ mod tests {
         );
     }
 
-    /// The file is there before the card is sent, and what was not sent goes out again under the
-    /// same id; a file nobody can read sends nothing.
-    #[tokio::test]
-    async fn the_card_is_sent_once_under_the_id_in_the_file() {
-        let _line = since::fleet_comes_later();
-        let d = tempfile::tempdir().unwrap();
-        let dir = d.path();
+    fn host(dir: &Path, store: crate::store::Store) -> Host {
         let cfg = crate::host::Config {
             host: "h".into(),
             session: "s".into(),
@@ -1044,8 +1118,81 @@ mod tests {
         };
         let spool = dir.join("spool.jsonl");
         let client = crate::client::Client::new("http://127.0.0.1:1", "t".into(), spool);
-        let store = crate::store::Store::open(&dir.join("replica.db")).unwrap();
-        let host = Host::new(cfg, client, store);
+        Host::new(cfg, client, store)
+    }
+
+    fn store(dir: &Path) -> crate::store::Store {
+        crate::store::Store::open(&dir.join("replica.db")).unwrap()
+    }
+
+    /// With the hub away, or its log read anew, the replica may lack the person's last word:
+    /// nothing goes and nothing ends until the host follows the hub again.
+    #[tokio::test]
+    async fn nothing_goes_while_the_host_does_not_follow_the_hub() {
+        let _line = since::fleet_comes_later();
+        for answered in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path().canonicalize().unwrap();
+            // Gone already, so that no proof is asked: only the record of it is left to do.
+            let tree = Tree {
+                path: dir.join("a").display().to_string(),
+                real: dir.join("a").display().to_string(),
+                repo: "/co".into(),
+                made: Utc::now(),
+                tip: "a".into(),
+            };
+            let raised = Raised::new(crate::event::new_id(), 1);
+            let store = store(&dir);
+            if answered {
+                let by = |kind, id: &str| crate::event::Actor {
+                    kind,
+                    id: id.into(),
+                };
+                use crate::event::{ActorKind, AskAnswered, Envelope};
+                let ask = Known::AskRaised(card("h", std::slice::from_ref(&tree)));
+                let mut ask = Envelope::new(by(ActorKind::Host, "host:h"), "p", ask);
+                ask.id = raised.id.clone();
+                let yes = Known::AskAnswered(AskAnswered {
+                    answer: raised.delete.clone(),
+                    approve: false,
+                    approves: None,
+                    msg: "m".into(),
+                    avoidable: None,
+                    rule: None,
+                    why: None,
+                });
+                let yes = Envelope::new(by(ActorKind::Human, "human:op"), "p", yes).re(&raised.id);
+                store.append(&ask.into_event()).unwrap();
+                store.append(&yes.into_event()).unwrap();
+            }
+            let host = host(&dir, store);
+            let deleting = Card::Deleting {
+                card: raised,
+                left: vec![tree],
+                judged: Default::default(),
+            };
+            old_trees::write(&dir, &deleting).unwrap();
+            host.pretend_hub(false);
+            pass(&host, true).await.unwrap();
+            assert_eq!(old_trees::read(&dir), Ok(Some(deleting)));
+            host.pretend_hub(true);
+            pass(&host, true).await.unwrap();
+            let after = old_trees::read(&dir).unwrap().unwrap();
+            match answered {
+                true => assert!(matches!(after, Card::Done { .. }), "{after:?}"),
+                false => assert!(matches!(after, Card::Withdrawn { .. }), "{after:?}"),
+            }
+        }
+    }
+
+    /// The file is there before the card is sent, and what was not sent goes out again under the
+    /// same id; a file nobody can read sends nothing.
+    #[tokio::test]
+    async fn the_card_is_sent_once_under_the_id_in_the_file() {
+        let _line = since::fleet_comes_later();
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let host = host(dir, store(dir));
         let cards = || {
             let view = host.view().unwrap();
             view.state.asks.keys().cloned().collect::<Vec<_>>()
@@ -1063,7 +1210,7 @@ mod tests {
             made: Utc::now(),
             tip: "a".into(),
         }];
-        let raised = Raised::new(1);
+        let raised = Raised::new(crate::event::new_id(), 1);
         let id = raised.id.clone();
         let asked = Card::Asked {
             card: raised,

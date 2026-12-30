@@ -5078,19 +5078,12 @@ pub(crate) fn made_here(s: &crate::state::Spawn, host: &str, real: &str) -> bool
 
 /// Why the worktree at `wt` on `host` goes only on a person's yes, whatever agent asks (#2968): it is from
 /// before the fleet, and no spawn's answer names it as the fleet's.
-pub(crate) fn needs_yes(
-    state: &crate::state::State,
-    host: &str,
-    data_dir: &Path,
-    wt: &str,
-) -> Option<String> {
+pub(crate) fn needs_yes(state: &crate::state::State, host: &str, wt: &str) -> Option<String> {
     let why = old_here(state, host, wt)?;
-    if crate::old_trees::yes(state, host, data_dir, wt) {
-        return None;
-    }
     Some(format!(
-        "{wt} is {}: it goes only on a person's yes, \"Delete\" on the one card about such \
-         worktrees or their own `git worktree remove`",
+        "{wt} is {}: no agent removes it. It goes only on a person's yes: \"Delete\" on the one \
+         card about such worktrees, which the host carries out itself, or their own `git worktree \
+         remove`",
         why.reason()
     ))
 }
@@ -6040,7 +6033,7 @@ async fn try_path_asking(
         }
     }
     if !h.persons_yes
-        && let Some(why) = needs_yes(h.state, h.host, h.data_dir, &wt)
+        && let Some(why) = needs_yes(h.state, h.host, &wt)
     {
         left!(Some(&repo), "{why}; nothing removed");
     }

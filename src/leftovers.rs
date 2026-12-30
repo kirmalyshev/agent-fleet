@@ -328,7 +328,7 @@ fn may_on_record(
     // On a tree from before the fleet, which no card lists again, the give up stands for a day.
     let persons_yes =
         matches!(stage, Some(Stage::GivenUp { at }) if Utc::now() - *at < GIVEN_UP_FOR);
-    match crate::retire::needs_yes(s, host, data_dir, &tree) {
+    match crate::retire::needs_yes(s, host, &tree) {
         Some(why) if !persons_yes => Err(why),
         _ => Ok(persons_yes),
     }

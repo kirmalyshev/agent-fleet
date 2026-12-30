@@ -693,12 +693,13 @@ the earliest:
   uncommitted work, no program in it and no lock on it. The board shows the first three by name; "and N more" opens
   every path.
 - **Delete** is for the worktrees of that card and no other. The host looks at each again right before
-  it goes. One that changed since, or that you locked with `git worktree lock`, stays, and the coordinator and `agent-fleet doctor` say which and
+  it goes. One used or changed since the card, or that you locked with `git worktree lock`, stays, and the coordinator and `agent-fleet doctor` say which and
   why. The branch stays; the files git ignores, such as `.env`, go with the folder.
 - **Keep**, or no answer: nothing goes, and you are not asked again.
 - **An answer in your own words deletes nothing**, also "Delete" typed by hand: only the option itself
-  does. The coordinator gets your words with the paths, and tells you that nothing was deleted. The card
+  does. The coordinator gets your words with the paths, and tells you so. The card
   stays in the Inbox for 30 days, where you can change the answer to the option.
+- While the host is cut off from the hub it deletes nothing, and goes on when it is back.
 - A changed answer counts: Keep stops a removal that is under way, and what still stands stays.
 - One that was not ready that day, say with a commit not pushed, is on no card, ever. It stays, and
   `doctor` says how many there are.

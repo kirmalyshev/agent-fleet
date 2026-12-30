@@ -802,7 +802,7 @@ fn unowned(
 /// written in the last HEAD reflog entry (commit, reset, merge, rebase, stash). Never the index,
 /// which a `git status` rewrites, nor the reflog's mtime, which `git gc` renews; a fetch writes
 /// none of these. `None` when one cannot be read.
-fn last_used(path: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn last_used(path: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let gitdir = crate::scan::worktree_gitdir(path)?;
     let mtime = |p: PathBuf| std::fs::metadata(p).ok()?.modified().ok();
     let files = [
