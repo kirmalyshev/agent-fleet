@@ -13400,6 +13400,33 @@
           ],
           "type": "object"
         },
+        "PromptSaid": {
+          "description": "What an up agent was given to do since it last rested, as far as the log says.",
+          "properties": {
+            "began": {
+              "description": "When its turn began: where work followed a rest, not where it followed a prompt.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "heard": {
+              "default": false,
+              "description": "It said it was given a prompt: the next one is not its spawn's brief.",
+              "type": "boolean"
+            },
+            "person": {
+              "description": "The last prompt a person gave it. A doorbell takes it away never.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "Prompted": {
           "oneOf": [
             {
@@ -13450,6 +13477,14 @@
             }
           ],
           "properties": {
+            "begun": {
+              "description": "When the turn that ended at the first question began. `None`: not known, which the\ncleanup by itself reads as a person's.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "first": {
               "description": "The messages unread at the first question.",
               "items": {
@@ -13468,6 +13503,11 @@
               },
               "description": "How many prompts met each unread message, by its id.",
               "type": "object"
+            },
+            "person": {
+              "default": false,
+              "description": "A prompt a person gave began that turn.",
+              "type": "boolean"
             },
             "since": {
               "description": "The first question.",
@@ -17673,6 +17713,13 @@
             "$ref": "#/$defs/Place"
           },
           "type": "array"
+        },
+        "prompt_said": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PromptSaid"
+          },
+          "description": "The last prompt each up agent's program said it was given (#2891).",
+          "type": "object"
         },
         "prompts": {
           "additionalProperties": {

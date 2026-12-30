@@ -2659,7 +2659,8 @@ any profile, and then needs `--reason` too.
    ([PROTOCOL](PROTOCOL.md#who-says-yes-to-a-merge)).
 6. **Retire.** Closing an agent's task lets the cleanup close its pane and remove its worktree.
    An agent that has stood at its program's permission prompt for 10 minutes, with no open task
-   and nothing that is not pushed, goes too: nothing it was sent can reach it there.
+   and nothing that is not pushed, goes too: nothing it was sent can reach it there. Where you
+   began that turn yourself, only its lead closes it.
    By hand it is `agent-fleet retire`, a person's command; an agent runs it only with the person's
    yes. Uncommitted work is shown to the lead and kept: an agent can stash or keep it, only a
    person deletes it.

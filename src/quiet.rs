@@ -122,20 +122,38 @@ pub(crate) fn fleet_typed(targets: &[&str], at: DateTime<Utc>) -> bool {
 
 /// Per agent at a prompt, what the host saw of a person at its window (#2891). Host memory
 /// only: a restarted host watches anew, and counts the time from there.
-#[derive(Debug, Default)]
-pub(crate) struct Keys(BTreeMap<String, Watched>);
+#[derive(Debug)]
+pub(crate) struct Keys {
+    seen: BTreeMap<String, Watched>,
+    /// Since when this host knows what it typed itself.
+    up: DateTime<Utc>,
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self {
+            seen: BTreeMap::new(),
+            up: Utc::now(),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Watched {
     first: DateTime<Utc>,
     from: DateTime<Utc>,
     person: Option<DateTime<Utc>>,
+    /// A key that was not the fleet's, or one that cannot be told, since the turn that ended at
+    /// the first question began.
+    began: bool,
 }
 
 impl Keys {
     /// Since when `id`, whose first question was at `first`, is proven to have been left alone,
     /// once its terminal is seen last read at `input` at `now`. `by_fleet`: that read was of the
-    /// fleet's own typing. A time that cannot be read is a person's, now.
+    /// fleet's own typing. A time that cannot be read is a person's, now. And whether a person
+    /// began the turn that began at `begun`: not known, as of a turn from before this host, is
+    /// a person.
     pub(crate) fn alone_since(
         &mut self,
         id: &str,
@@ -143,13 +161,16 @@ impl Keys {
         input: Option<DateTime<Utc>>,
         by_fleet: bool,
         now: DateTime<Utc>,
-    ) -> DateTime<Utc> {
+        begun: Option<DateTime<Utc>>,
+    ) -> (DateTime<Utc>, bool) {
         let new = || Watched {
             first,
             from: now,
             person: None,
+            began: false,
         };
-        let w = self.0.entry(id.to_string()).or_insert_with(new);
+        let up = self.up;
+        let w = self.seen.entry(id.to_string()).or_insert_with(new);
         if w.first != first {
             *w = new();
         }
@@ -163,7 +184,10 @@ impl Keys {
         } else {
             first
         };
-        w.person.map_or(watched, |at| at.max(watched))
+        w.began |= begun.is_none_or(|begun| {
+            begun < up || input.is_none_or(|at| !by_fleet && at >= begun - crate::state::TURN_SLACK)
+        });
+        (w.person.map_or(watched, |at| at.max(watched)), w.began)
     }
 }
 
@@ -182,14 +206,35 @@ mod keys_tests {
         assert!(fleet_typed(&["keys-test"], at(5)));
         assert!(!fleet_typed(&["keys-test"], at(7)));
         assert!(!fleet_typed(&["other"], at(5)));
-        let mut keys = Keys::default();
-        let mut seen = |input, by_fleet, now| keys.alone_since("a", first, input, by_fleet, now);
+        let mut keys = Keys {
+            seen: BTreeMap::new(),
+            up: at(-60),
+        };
+        let mut seen = |input, by_fleet, now| {
+            let begun = Some(at(-1));
+            keys.alone_since("a", first, input, by_fleet, now, begun).0
+        };
         assert_eq!(seen(Some(first), false, at(0)), first);
         assert_eq!(seen(Some(at(5)), true, at(5)), first, "the host's ring");
         assert_eq!(seen(Some(at(8)), false, at(9)), at(8), "a person's key");
         assert_eq!(seen(None, false, at(12)), at(12), "unreadable");
         // A host that began to watch late, as after a restart, counts from there.
-        let late = Keys::default().alone_since("a", first, Some(first), false, at(20));
-        assert_eq!(late, at(20));
+        let began = |up, input, by_fleet| {
+            let mut keys = Keys {
+                seen: BTreeMap::new(),
+                up,
+            };
+            keys.alone_since("a", first, input, by_fleet, at(20), Some(at(-1)))
+        };
+        assert_eq!(began(at(-60), Some(first), false).0, at(20));
+        // Who began the turn: a person's key does, the fleet's does not, and a turn from
+        // before this host is not known.
+        assert!(began(at(-60), Some(at(-1)), false).1);
+        assert!(!began(at(-60), Some(at(-1)), true).1);
+        assert!(!began(at(-60), Some(at(-9)), false).1, "an older key");
+        assert!(
+            began(first, Some(at(-9)), false).1,
+            "a host that came later"
+        );
     }
 }

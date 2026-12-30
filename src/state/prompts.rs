@@ -20,6 +20,27 @@ use crate::state::State;
 /// asks for and the denial take seconds, and a turn that wrote something takes longer.
 pub(crate) const PROMPT_GAP_WORK: Duration = Duration::minutes(2);
 
+/// How far before a turn a person's prompt or key may stand and still have begun it: the hook,
+/// the multiplexer's `working` and the terminal's time do not land in one instant.
+pub(crate) const TURN_SLACK: Duration = Duration::seconds(30);
+
+/// How soon after it came up the first prompt of a spawned agent is its brief.
+const BRIEF_WITHIN: Duration = Duration::minutes(5);
+
+/// What an up agent was given to do since it last rested, as far as the log says.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PromptSaid {
+    /// When its turn began: where work followed a rest, not where it followed a prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub began: Option<DateTime<Utc>>,
+    /// The last prompt a person gave it. A doorbell takes it away never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<DateTime<Utc>>,
+    /// It said it was given a prompt: the next one is not its spawn's brief.
+    #[serde(default)]
+    pub heard: bool,
+}
+
 /// How often a ring for one message may end at a prompt before it is not rung again.
 pub(crate) const PROMPT_RINGS: u32 = 2;
 
@@ -40,6 +61,13 @@ pub struct Prompted {
     /// The first question.
     pub since: DateTime<Utc>,
     pub life: String,
+    /// When the turn that ended at the first question began. `None`: not known, which the
+    /// cleanup by itself reads as a person's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub begun: Option<DateTime<Utc>>,
+    /// A prompt a person gave began that turn.
+    #[serde(default)]
+    pub person: bool,
     #[serde(flatten)]
     pub phase: PromptPhase,
     /// The messages unread at the first question.
@@ -84,6 +112,7 @@ fn next(
     life: &str,
     unread: &[String],
     progress: bool,
+    (begun, said): (DateTime<Utc>, Option<PromptSaid>),
 ) -> Option<Prompted> {
     use PromptPhase::{Blocked, Rest, Working};
     let was = was.filter(|p| p.life == life);
@@ -96,6 +125,10 @@ fn next(
     let fresh = || Prompted {
         since: ts,
         life: life.to_string(),
+        begun: Some(begun),
+        person: said
+            .and_then(|s| s.person)
+            .is_some_and(|at| at >= begun - TURN_SLACK),
         phase: Blocked,
         first: unread.to_vec(),
         met: unread.iter().map(|id| (id.clone(), 1)).collect(),
@@ -201,7 +234,7 @@ impl State {
     }
 
     /// Moves `agent`'s clock after an event that told its state.
-    pub(super) fn prompt_move(&mut self, agent: &str, ts: DateTime<Utc>) {
+    pub(super) fn prompt_move(&mut self, agent: &str, ts: DateTime<Utc>, begun: DateTime<Utc>) {
         let Some(a) = self.agents.get(agent) else {
             return;
         };
@@ -227,9 +260,62 @@ impl State {
         let (state, life) = (a.state, a.life.clone());
         let unread = self.unread_ids(agent, ts);
         let was = self.prompts.remove(agent);
-        if let Some(now) = next(was, state, ts, &life, &unread, progress) {
+        let turn = (begun, self.prompt_said.get(agent).copied());
+        if let Some(now) = next(was, state, ts, &life, &unread, progress, turn) {
             self.prompts.insert(agent.to_string(), now);
         }
+    }
+
+    /// Notes a `prompt` signal of `agent`. One with no doorbell is a person's, and ends the
+    /// clock, but for the brief of its spawn, which is the fleet's word.
+    pub(super) fn prompt_signal(&mut self, agent: &str, doorbell: bool, at: DateTime<Utc>) {
+        let Some(a) = self.agents.get(agent) else {
+            return;
+        };
+        let brief = !self.prompt_said.get(agent).is_some_and(|s| s.heard)
+            && at - State::ulid_ts(&a.life) < BRIEF_WITHIN
+            && self
+                .spawn_of(agent)
+                .is_some_and(|s| !s.request.brief.trim().is_empty());
+        let person = !doorbell && !brief;
+        if person {
+            self.prompts.remove(agent);
+        }
+        let said = self.prompt_said.entry(agent.to_string()).or_default();
+        said.heard = true;
+        if person {
+            said.person = Some(at);
+        }
+    }
+
+    /// Where the turn of `agent` began, seen after `was` (its state and since when) at `ts`.
+    pub(super) fn turn_begun(
+        &mut self,
+        agent: &str,
+        was: Option<(AgentState, DateTime<Utc>)>,
+        ts: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        use AgentState::{Blocked, Done, Idle, Unknown, Working};
+        let now = self.agents.get(agent).map(|a| a.state);
+        match was {
+            Some((Idle | Done, _)) if now == Some(Working) => {
+                self.prompt_said.entry(agent.to_string()).or_default().began = Some(ts);
+                ts
+            }
+            Some((Working | Blocked | Unknown, since)) => {
+                let began = self.prompt_said.get(agent).and_then(|s| s.began);
+                began.unwrap_or(since)
+            }
+            _ => ts,
+        }
+    }
+
+    /// Whether, for all the log knows, a person began the turn that ended at the first question
+    /// of `id`. No record of it is not knowing.
+    pub(crate) fn person_began(&self, id: &str) -> bool {
+        self.prompts
+            .get(id)
+            .is_none_or(|p| p.person || p.begun.is_none())
     }
 
     /// Ends the clock of each agent of `host` that works in the tree at `path`: by the cwd its

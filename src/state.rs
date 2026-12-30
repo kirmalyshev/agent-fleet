@@ -195,6 +195,9 @@ pub struct State {
     /// The permission prompts of each agent's life (#2894).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub permission_asks: BTreeMap<String, PermissionAsks>,
+    /// The last prompt each up agent's program said it was given (#2891).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompt_said: BTreeMap<String, PromptSaid>,
     /// Tells handed back to their sender as `UNREAD` (`escalations`), kept while they are queued.
     #[serde(default)]
     pub escalated: BTreeSet<String>,
@@ -1706,6 +1709,7 @@ impl State {
         self.idle.remove(agent);
         self.prompts.remove(agent);
         self.permission_asks.remove(agent);
+        self.prompt_said.remove(agent);
         self.reports.remove(agent);
         self.told.remove(agent);
         self.lead_told.remove(agent);
@@ -1821,6 +1825,7 @@ impl State {
             .agents
             .get(agent)
             .is_some_and(|a| a.worked.is_some() || a.state == AgentState::Working);
+        let before = self.agents.get(agent).map(|a| (a.state, a.since));
         let run = Move::Run {
             session,
             state,
@@ -1830,7 +1835,8 @@ impl State {
         if !self.agents.apply(agent, run) {
             return;
         }
-        self.prompt_move(agent, ts);
+        let begun = self.turn_begun(agent, before, ts);
+        self.prompt_move(agent, ts, begun);
         if state == AgentState::Working {
             clear_asks(&mut self.waiting, &mut self.idle, agent);
             self.wake_move(WakeEvent::Turn { agent });
@@ -2060,7 +2066,10 @@ impl State {
                     self.end_life(&d.agent);
                     self.forget_rings(&d.agent);
                 }
-                self.prompt_move(&d.agent, ts);
+                // A new life has no turn behind it.
+                let before = old.as_ref().filter(|_| !new_incarnation);
+                let begun = self.turn_begun(&d.agent, before.map(|a| (a.state, a.since)), ts);
+                self.prompt_move(&d.agent, ts, begun);
                 // A handoff's replacement continues its predecessor's PR only once the
                 // current incarnation's handoff proof names it (#477, #553).
                 if new_incarnation {
@@ -2444,9 +2453,8 @@ impl State {
                 if d.signal == "permission" {
                     self.note_prompt(&d.agent, ts);
                 }
-                // A prompt that is no doorbell was a person's (#2891).
-                if d.signal == "prompt" && d.detail.is_none() {
-                    self.prompts.remove(&d.agent);
+                if d.signal == "prompt" {
+                    self.prompt_signal(&d.agent, d.detail.is_some(), ts);
                 }
                 let proof = match Compaction::of(&d.program) {
                     Compaction::Before => "compacting",
