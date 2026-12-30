@@ -61,6 +61,7 @@ mod jobs;
 mod leads;
 mod load;
 mod mail;
+mod merge_card;
 mod org;
 mod peers;
 pub(crate) mod pr;
@@ -82,6 +83,7 @@ mod windows;
 pub(crate) use asks::*;
 pub(crate) use episodes::*;
 pub(crate) use mail::*;
+pub(crate) use merge_card::*;
 pub(crate) use org::*;
 pub(crate) use peers::*;
 pub(crate) use pr::*;
@@ -3529,20 +3531,7 @@ impl State {
             .retain(|id, u| e.ts - u.since <= UPDATE_KEPT || keep.contains(id));
         self.disk_sweeps
             .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
-        let gone: Vec<String> = (self.asks.iter())
-            .filter(|(_, a)| {
-                let (ask, since) = match a {
-                    AskState::Answered(a) => (&a.ask, a.acked.unwrap_or(a.at)),
-                    AskState::Withdrawn(w) if w.answer.is_some() => (&w.ask, w.at),
-                    AskState::Withdrawn(w) => return e.ts - w.at > ANSWER_KEPT,
-                    _ => return false,
-                };
-                // The age first: this runs on every event.
-                let age = e.ts - since;
-                age > ANSWER_KEPT && (self.answer_kept_for(ask)).is_some_and(|kept| age > kept)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
+        let gone = self.asks_to_forget(e.ts);
         for id in &gone {
             self.asks.remove(id);
         }
