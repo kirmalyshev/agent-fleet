@@ -23,7 +23,8 @@ use crate::event::{
 };
 use crate::presence::{Agents, Move, Went};
 pub use crate::retire_state::Retire;
-pub use gates::GateRun;
+pub use gates::{GateRun, Green, RedAgain};
+pub(crate) use gates::{red_task, red_title};
 #[cfg(test)]
 pub use given::MAX_ANSWER;
 pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
