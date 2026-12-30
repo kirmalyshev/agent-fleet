@@ -51,6 +51,12 @@ agent-fleet doctor --comeback          # if the multiplexer's server ended now, 
 `doctor` also says which profiles could not start an agent now and why, what would start instead,
 whose limits are not known, and when a program's limit windows changed.
 
+One of its first lines says since when this computer has a fleet. That is written down once, in
+`fleet-since.json` in the data folder, for every instance under your account: by `setup`, or by the
+host at its first start. A restart or an update does not change it; `setup --remove` of the last
+instance ends it. A computer whose home folder is shared with another one shares the file too: the
+first of the two to start a fleet sets the time for both. No cleanup reads it yet.
+
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
 an empty quota), agent-fleet reads its screen, names the cause and sends a message to the agent's
 lead, or to the agent you made coordinator. agent-fleet types each message into the recipient's

@@ -26,6 +26,7 @@ use super::merge_mode;
 use super::proof;
 use super::run::{self, Agreed, Journal, Step};
 use super::shift::At;
+use super::still;
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
 use super::{
@@ -47,7 +48,7 @@ use crate::program::start::claude_setup;
 use crate::seat::{At as SeatAt, Read, Seat};
 use crate::state::{Spawn, State};
 use crate::store::Store;
-use crate::{agent_id, forge, kill, lean, orphanpr, queued, rotate, setup, spawn};
+use crate::{agent_id, forge, kill, lean, orphanpr, queued, rotate, setup, since, spawn};
 
 /// What a person gives on the command line in place of an answer.
 #[derive(Default)]
@@ -2623,6 +2624,13 @@ async fn steps(
         wait_for_enter()?;
     }
     let found: Vec<&str> = agents.iter().map(|a| a.kind).collect();
+    // Before a hub or a host: a host that finds no line and cannot write one does not start.
+    if let Err(e) = since::setup_begins(&ctx.paths.dir) {
+        return Err(match e.downcast::<since::Unwritten>() {
+            Ok(e) => Halt::failed(e.why, e.way_out),
+            Err(e) => e,
+        });
+    }
     std::fs::create_dir_all(&ctx.paths.dir)
         .with_context(|| format!("create {}", ctx.paths.dir.display()))?;
     journal.begin()?;
@@ -3074,6 +3082,10 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     let stays = || {
         let brew = crate::cmdline::homebrew().is_some();
         println!("{}", kept(dir, &ctx.paths.dir, brew));
+        if let Some(line) = still::removed(&ctx.cli.instance, &ctx.paths.dir)? {
+            println!("{line}");
+        }
+        Ok(())
     };
     if made.panes.is_empty() && made.server.is_none() {
         take_skill_away(&ctx)?;
@@ -3098,8 +3110,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             remove_services(&ctx)?;
             run::forget_shift(&ctx.paths.dir)?;
         }
-        stays();
-        return Ok(());
+        return stays();
     }
     ctx.cli.hub = Some(hub_url(&ctx, None));
     let kind = match made.mux {
@@ -3307,8 +3318,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     run::forget_shift(&ctx.paths.dir)?;
     board::forget(&ctx.paths.dir);
     take_skill_away(&ctx)?;
-    stays();
-    Ok(())
+    stays()
 }
 
 #[cfg(test)]

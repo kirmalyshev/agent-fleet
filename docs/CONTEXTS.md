@@ -26,6 +26,7 @@ the others ask it and do not write it again. The file list is the
 | Agent programs | what is true of one program; not every answer stands there yet (`tests/program_names.txt` counts the rest) | `Program::of`, `Program::of_process`; a key's provider: `provider::of` |
 | Processes | what may be stopped | `proof.rs` |
 | Forge | whether a repository is on GitHub, and so whether `gh` is asked | `forge::for_proof` before a delete, `forge::to_ask` otherwise; every `gh` command is made by `github::command` (`src/forge/github.rs`) |
+| Since when | since when this machine has a fleet, and whether a thing is older; one file for every instance (#2968). `doctor` alone asks it so far | `Line::older` (`since.rs`) |
 | Disk sweep | what goes and who hears of what stays; a reason to keep is made with its class (`sweep::Class`); only the words of a repository's own `retire` script are classed by their text (`Keep::hook_said`) | `sweep::Keep`, `sweep::select_told` |
 
 ## One word, several meanings

@@ -1838,7 +1838,13 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
 - **Replica.** The host agent pulls `GET /events?after=<cursor>` and then follows the SSE feed
   into its own SQLite copy. Each row of the host's own writes has a standing: `local` (spooled,
   folded), accepted (the hub echoed it) or refused (a verdict on its replay: no longer folded).
-  A local row moves to accepted or refused; both are final. Its own writes go into the replica at once, unless they could not
+  A local row moves to accepted or refused. Accepted is final. A refused row gives way only to
+  the event itself from the hub's log, which goes to the end of the replica and is folded there as
+  the hub has it, whatever the refused one said (#2974); a write of this host never replaces it.
+  Where the hub answers such a write as a duplicate, the host looks for the event in the hub's
+  log, from the first tell it names on; a look with no answer is tried again after 1 min, then
+  at doubled distances up to an hour. A letter that comes back so rings only while a tell it
+  names is unread, its sender up and, for a question, no answer given; it stays readable. Its own writes go into the replica at once, unless they could not
   be written. Copies merge by event id, with no conflicts. If the hub answers `410` (its log was
   replaced), the host re-reads the whole log. Read commands (`ps`, `task ls/show`, `state`,
   `ui`) ask the hub and fall back to the replica only when the hub is unreachable, saying how
