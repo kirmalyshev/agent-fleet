@@ -2448,7 +2448,7 @@ already wrote is still served, on the bound it was judged by. A `DONE` alone doe
 of a job, so its lead is rung `IDLE`; it goes by hand only with the person's yes (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
 `told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
 lead is still rung `IDLE`, and it goes by hand only with the person's yes) — a tell left unanswered for 2 h while the pane sat
-idle and every task ended stops counting, and no longer holds it (#913). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), with no word on closing it. An agent in a pane with no spawn record and no role (started by hand)
+idle and every task ended stops counting, and no longer holds it (#913). A domain-lead or root-coordinator is never auto-retired (but for one long at a prompt that leads nobody, below), nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), with no word on closing it. An agent in a pane with no spawn record and no role (started by hand)
 is **outside the fleet tree** — the tree is the root coordinator plus every agent whose lead
 chain (its role's lead, else its spawn record's) reaches the root: its lead gets one `UNMANAGED`
 ring and `doctor` lists it
@@ -3889,6 +3889,30 @@ as its own rule's ask (new work, open PRs, the tree, commits on no remote), and 
 the host also asks its settings (`auto_retire`, `exempt`, a program read from a file) and the pane
 (an empty input box, no list of sessions, no background shell). A host older than this rule skips
 those last two. A refusal there does not stop the cleanup's own ask later.
+
+**An agent long at its program's prompt** (#2891) cannot read, answer or finish anything, so the
+cleanup and a lead's `retire` with no card take it when it has no open task, its tree is clean and
+everything in it is pushed, and it has stood there for 10 minutes (and 30 s for a step of the
+clock). It needs no task that ended. These then keep it no longer: an unread message, or an
+unanswered word, from its own lead chain (a `host:` message never counts); its level, when no
+agent that is up, starting or due back has it as lead and it is not the root coordinator. An open
+task, unique work, an open PR, another sender's message and an agent the fleet did not start keep
+it as before, and `[idle]` `exempt`, `auto_retire` and a program read from a file still do.
+
+A prompt is `blocked` whose word from the program is a permission prompt or a question to a
+person, or none; a limit, an error or an account's stop is not one, and `unknown` is not.
+The time runs from the first question. It goes on over a gap to the next one, and over the rest
+after a denial, only while a message unread at the first question still is, and there was no new
+task, commit, tell or read of its own and no prompt a person typed, and each turn between met a
+prompt and took under 2 minutes (`PROMPT_GAP_WORK`). Else the next question starts it anew. The
+log holds no tool call: one approved prompt followed by under 2 minutes of work, with the message
+still unread, counts as nothing done. The host also reads the pane's terminal: a key of a person
+since the first question, or a time that cannot be read, starts the 10 minutes there (the fleet's
+own typing does not), and a host that began to watch later counts from then. Right before the pane
+closes it reads the prompt on the screen again; nothing is typed or pressed.
+
+A message whose rings twice ended at such a prompt, with nothing done between, is not rung again:
+it stays unread, and rings again once the agent gets past a prompt. A new message rings.
 
 `agent-fleet retire` of an agent on another host (#1390) prints the `retire.requested` id and
 returns once the hub took the request: the host runs it when it gets there. `retire --result <id>`
