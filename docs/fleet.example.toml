@@ -51,7 +51,8 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                     # leftover folders under its agent-tree roots
 
 # [tells]                        # host-wide doorbell delivery; only this machine file sets it
-# digest_sec = 300               # seconds between root digests; BLOCKED, ASK, STOP, HOLD and humans bypass it
+# digest_sec = 300               # seconds between root digests; BLOCKED, ASK, STOP, HOLD, humans, and
+#                                # a task from a chat with its DONE or READY bypass it
 # quiet_to_leads = true          # a lead is not woken by INFO, FYI, NOTE or ACK: all that wait ring
 #                                # once, 15 minutes after the oldest, or with the next tell that
 #                                # rings. Set it on every host and on the hub's machine (which

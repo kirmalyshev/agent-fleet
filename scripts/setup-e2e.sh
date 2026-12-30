@@ -36,11 +36,15 @@ case "$*" in */reader/fleet-settings.json*)
    done) >>"$HOME/reader.log" 2>&1 & ;;
 esac
 # The coordinator's part in that test, as setup's note says it: an agent, its answer, one card,
-# and the card's id as the report.
+# and the card's id as the report. Between turns it hears only what is rung into its pane, as the
+# real one: a `read` every two seconds hid that the answer waited five minutes to ring (#2951).
 plays_the_test() {
-  task='' answered=''
-  for i in $(seq 1 180); do
+  task='' answered='' rung=''
+  for i in $(seq 1 300); do
     sleep 2
+    now=$(wc -c <"$HOME/coordinator.rings")
+    [ "$now" != "$rung" ] || continue
+    rung=$now
     heard=$(agent-fleet read)
     printf '%s\n' "$heard"
     if [ -z "$task" ]; then
@@ -62,8 +66,11 @@ plays_the_test() {
     return
   done
 }
+rings=/dev/null
 # The coordinator takes its role and starts the one agent; that agent only stays at its prompt.
 case "$*" in *"agent-fleet role me root-coordinator"*)
+  rings=$HOME/coordinator.rings
+  : >>"$rings"
   (for i in $(seq 1 30); do agent-fleet role me root-coordinator && break; sleep 2; done
     [ -e "$HOME/spawned" ] || {
       : >"$HOME/spawned"
@@ -84,9 +91,10 @@ box() { printf '%s\n────────────────────
 stty -echo -icanon
 box ''
 head -c 1 >/dev/null
+echo rung >>"$rings"
 box '✻ Working…'
 # Not `exec`: the multiplexer knows the agent by this process's name.
-cat >/dev/null
+cat >>"$rings"
 sleep 3600
 CLAUDE
 # Stands in for the browser: notes what it was given, and fails while `$t/no-browser` is there.
@@ -257,7 +265,10 @@ if grep -q '"proof"' "$data/setup-record.json"; then
 fi
 show --test
 exits 0
-echo "setup-e2e: the last test took $(($(date +%s) - tested)) s"
+took=$(($(date +%s) - tested))
+echo "setup-e2e: the last test took $took s"
+# The digest's window is 300 s: a tell of the test that waits for it shows here.
+[ "$took" -lt 240 ] || { echo "setup-e2e: a tell of the test waited for the digest" >&2; exit 1; }
 for line in "The coordinator started an agent for it" "The agent answered" \
   "The answer is in your Inbox" "the test's agent is retired"; do said "$line"; done
 grep -q '"proven"' "$data/setup-record.json"
