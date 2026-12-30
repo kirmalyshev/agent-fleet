@@ -10,15 +10,19 @@ import {fakeHub, overflow, widen, unfold} from './harness.ts';
 let board: Board = withGoals();
 let page: unknown = goalPage();
 let rules: unknown;
+/** The panes the hub offers. */
+const SEAT = {agent: agent('checkout-lead'), role: 'domain-lead', domain: 'storefront', host: 'studio', life: '1', state: 'working'};
+let panes: object[] = [SEAT];
 let proposals: unknown;
 const {open} = fakeHub((path, query) => {
   if (path === '/board') return board;
   if (path === '/board/goals/rules') return typeof rules === 'function' ? rules(query!.get('project')) : rules;
   if (path === '/board/goals/proposals') return proposals;
   if (path === '/board/goals/goal') return query?.get('id') === CHECKOUT ? page : undefined;
-  if (path === '/board/panes') return {panes: [{agent: agent('checkout-lead'), role: 'domain-lead', domain: 'storefront', host: 'studio', life: '1', state: 'working'}]};
+  if (path === '/board/panes') return {panes};
 });
 beforeEach(() => {
+  panes = [SEAT];
   board = withGoals();
   page = goalPage();
 });
@@ -72,7 +76,7 @@ for (const options of WIDTHS) {
       await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
       await tab.getByRole('heading', {name: WORDS}).waitFor();
       await tab.waitForFunction(() => document.activeElement?.textContent?.startsWith('A customer can pay'));
-      for (const words of ['Check addresses in Ireland', 'Waits for you: 2 · 3 tasks run.', 'Also waits for you', 'What should the order button say?', 'Has not confirmed your last change yet: “two minutes” is now “a minute”.']) {
+      for (const words of ['Check addresses in Ireland', 'Next: look at PR #221', 'Waits for you: 2 · 3 tasks run. The agent that asked is gone.', 'Also waits for you', '2 in work',  'What should the order button say?', 'Has not confirmed your last change yet: “two minutes” is now “a minute”.']) {
         await tab.getByText(words).first().waitFor();
       }
       // What waits for others is shown, with nothing to press.
@@ -1213,4 +1217,31 @@ test('a late answer of a row’s Save is its row’s, not the open window’s', 
       await second.getByRole('button', {name: 'Cancel'}).click();
     }
   }, /409/);
+});
+
+// What the top tells a person to do with a wait of theirs, and when the page says the whole goal
+// stands still.
+for (const [name, seat, next] of [['with a pane', true, 'Next: tell checkout-lead in its pane'], ['with none', false, 'Next: tell checkout-lead in its window, on the computer studio.']] as const) {
+  test(`a goal that only waits for you, ${name}: it says whom to tell, and that the goal is on hold`, () => {
+    const {counts} = goalPage();
+    page = {...goalPage(), asks: [], waits: 1, forYou: [{id: 'w1', what: 'On hold until the interview.', since: new Date().toISOString()}], counts: {...counts, working: 0}, tasks: goalPage().tasks.filter(t => t.kind !== 'working')};
+    board = {...withGoals(), state: {...withGoals().state, agents: {[agent('checkout-lead')]: {host: 'studio', state: 'idle', since: new Date().toISOString()}}}} as never;
+    panes = seat ? [SEAT] : [];
+    return open('#tab=goals&token=good', COMPUTER, async tab => {
+      await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+      await tab.getByText(next, {exact: true}).waitFor();
+      await tab.getByRole('heading', {name: 'The goal is on hold'}).waitFor();
+    });
+  });
+}
+
+test('one question, said at the top, is not listed under it', () => {
+  page = {...goalPage(), forYou: [], waits: 1};
+  board = {...board, inbox: [{id: 'q1', ask: {by: agent('checkout-lead'), question: 'What should the order button say?', since: new Date().toISOString()} as never}]};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+    await tab.getByRole('link', {name: 'Choose'}).waitFor();
+    assert.equal(await tab.getByText('Also waits for you').count(), 0);
+    assert.equal(await tab.getByRole('heading', {name: 'The goal is on hold'}).count(), 0);
+  });
 });

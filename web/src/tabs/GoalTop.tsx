@@ -16,17 +16,21 @@ import {agentsOf, Dim, Words, type Paneof} from './goalParts.tsx';
 const since = (at: string, now: number) =>
   new Date(at).toDateString() === new Date(now).toDateString() ? new Date(at).toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'}) : day(at);
 
-type Top = {hue: 'orange' | 'red' | 'green' | 'border-emphasized'; head: string; next?: string; action?: {label: string; href: string; isOut?: boolean} | 'give'};
+type Top = {hue: 'orange' | 'red' | 'green' | 'border-emphasized'; head: string; next?: string; action?: {label: string; href: string; isOut?: boolean} | 'give';
+  /** The item it says, which the page does not list again. */ said?: {wait?: string; ask?: string};
+  /** How many wait, where the hub's count is not it; and what the third line says after it. */ waits?: number; also?: string};
 
-function topOf(goal: GoalPage, board: Board, now: number, pane: string | null): Top {
+export function topOf(goal: GoalPage, board: Board, now: number, pane: string | null): Top {
   const {lead, counts, closing, change, said} = goal;
   const wait = goal.forYou[0];
   if (wait) {
-    const gone = wait.agentGone ? ' Its agent is gone.' : '';
-    if (wait.pr) return {hue: 'orange', head: wait.what, next: gone.trim() || undefined, action: {label: `Open PR #${wait.pr.number}`, href: wait.pr.url, isOut: true}};
-    if (pane) return {hue: 'orange', head: wait.what, next: gone.trim() || undefined, action: {label: 'Open pane', href: pane}};
-    const host = lead && (agentsOf(board) as Record<string, {host?: string}>)[lead.agent]?.host;
-    return {hue: 'orange', head: wait.what, next: lead ? [short(lead.agent), lead.gone ? 'is gone' : host && `on the computer ${host}`].filter(Boolean).join(lead.gone ? ' ' : ', ') + gone : gone.trim() || undefined};
+    const top = {hue: 'orange' as const, head: wait.what, said: {wait: wait.id}, also: wait.agentGone ? 'The agent that asked is gone.' : undefined};
+    if (wait.pr) return {...top, next: `Next: look at PR #${wait.pr.number}`, action: {label: `Open PR #${wait.pr.number}`, href: wait.pr.url, isOut: true}};
+    if (!lead || lead.gone) return {...top, next: 'Next: give the goal to a new lead', action: 'give'};
+    const next = `Next: tell ${short(lead.agent)} in its`;
+    if (pane) return {...top, next: `${next} pane`, action: {label: 'Open pane', href: pane}};
+    const host = (agentsOf(board) as Record<string, {host?: string}>)[lead.agent]?.host;
+    return {...top, next: `${next} window${host ? `, on the computer ${host}` : ''}.`};
   }
   const asks = goal.asks.flatMap(a => {
     const item = board.inbox?.find(i => i.id === a.id);
@@ -38,6 +42,7 @@ function topOf(goal: GoalPage, board: Board, now: number, pane: string | null): 
     const choices = asks.length === 1 ? 'One choice of yours' : `${asks.length} choices of yours`;
     return {
       hue: 'orange',
+      said: {ask: id},
       head: `${choices} ${held ? `${asks.length === 1 ? 'holds' : 'hold'} ${plural(held, 'task')}` : asks.length === 1 ? 'waits' : 'wait'}, since ${since(item.ask.since, now)}.`,
       next: item.ask.question,
       action: {label: 'Choose', href: `#inbox/${encodeURIComponent(id)}`},
@@ -46,7 +51,7 @@ function topOf(goal: GoalPage, board: Board, now: number, pane: string | null): 
   // The card under this one holds what is decided on, and its buttons.
   if (closing) return {hue: 'green', head: `${short(closing.by)} says the goal is reached, ${ago(closing.at, now)}. ${counts.done} of ${counts.all} tasks done.`, next: 'Next: your yes or no, below.'};
   if (change) return {hue: 'orange', head: `${short(change.by)} asks to change the goal, ${ago(change.at, now)}.`, next: 'Next: your yes or no, below.'};
-  if (lead?.gone) return {hue: 'red', head: `No lead${lead.goneSince ? ` since ${since(lead.goneSince, now)}` : ''}: ${short(lead.agent)} is gone.`, next: 'Next: give the goal to a new lead', action: 'give'};
+  if (lead?.gone) return {hue: 'red', head: `No lead${lead.goneSince ? ` since ${since(lead.goneSince, now)}` : ''}: ${short(lead.agent)} is gone.`, next: 'Next: give the goal to a new lead', action: 'give', waits: goal.waits + 1};
   if (goal.waits) return {hue: 'orange', head: `Waits for you: ${goal.waits}.`};
   const by = said?.by ?? undefined;
   return {
@@ -60,7 +65,9 @@ export function GoalTop({goal, board, now, paneOf, leads, token}: {goal: GoalPag
   const {isMobile} = useAppShellMobile();
   const [isGive, setGive] = useState(false);
   const pane = goal.lead && !goal.lead.gone ? paneOf(goal.lead.agent) : null;
-  const {hue, head, next, action} = topOf(goal, board, now, pane);
+  const top = topOf(goal, board, now, pane);
+  const {hue, head, next, action, also} = top;
+  const waits = top.waits ?? goal.waits;
   const running = goal.counts.working ? `${plural(goal.counts.working, 'task')} ${goal.counts.working === 1 ? 'runs' : 'run'}.` : 'Nothing runs.';
   const press = action === 'give'
     ? <Button variant="primary" size={isMobile ? 'md' : undefined} label="Give to a lead" onClick={() => setGive(true)} />
@@ -73,7 +80,7 @@ export function GoalTop({goal, board, now, paneOf, leads, token}: {goal: GoalPag
             <VStack gap={1}>
               <Heading level={3} accessibilityLevel={2} wordBreak="break-word">{head}</Heading>
               {next && <Words><Text weight="semibold">{next}</Text></Words>}
-              {goal.waits > 0 && <Dim>{`Waits for you: ${goal.waits} · ${running}`}</Dim>}
+              {waits > 0 && <Dim>{[`Waits for you: ${waits} · ${running}`, also].filter(Boolean).join(' ')}</Dim>}
             </VStack>
           </StackItem>
           {press && (isMobile ? <VStack style={{width: '100%'}}>{press}</VStack> : press)}

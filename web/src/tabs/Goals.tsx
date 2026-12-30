@@ -35,7 +35,7 @@ import {GoalsMap} from './GoalsMap.tsx';
 import {OrderOfProjects} from './ProjectOrder.tsx';
 import {ProposalsPage} from './Proposals.tsx';
 import {BetweenLeads, DecidedByLeads} from './GoalLeads.tsx';
-import {GoalTop} from './GoalTop.tsx';
+import {GoalTop, topOf} from './GoalTop.tsx';
 import {GoalWay} from './GoalWay.tsx';
 import {NewNotes, NotesPage} from './Notes.tsx';
 import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
@@ -418,7 +418,7 @@ function Lists({board, goals, token, filter, onFilter, view, now, skew}: {board:
 
 // ---- One goal ----
 
-function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, isTopped}: {/** The top of the page says the first wait. */ isTopped: boolean; goal: GoalPage; board: Board; token: string; now: number; skew: number; askedAt: number; paneOf: Paneof}) {
+function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, topped}: {/** What the top of the page says already. */ topped?: {wait?: string; ask?: string}; goal: GoalPage; board: Board; token: string; now: number; skew: number; askedAt: number; paneOf: Paneof}) {
   const {isMobile} = useAppShellMobile();
   const size = isMobile ? ('md' as const) : ('sm' as const);
   const asking = <Shape state="asking" label="waits for you" />;
@@ -427,11 +427,11 @@ function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, isTopped}:
   // Every question listed during this visit: the hub drops an answered one from the goal, and its
   // card, with Undo, stays.
   const listed = useRef(new Set<string>());
-  for (const {id} of goal.asks) if (board.inbox?.some(i => i.id === id && !i.answer)) listed.current.add(id);
-  const cards = isMobile ? [] : [...listed.current].filter(id => board.inbox?.some(i => i.id === id));
+  for (const {id} of goal.asks) if (id !== topped?.ask && board.inbox?.some(i => i.id === id && !i.answer)) listed.current.add(id);
+  const cards = isMobile ? [] : [...listed.current].filter(id => board.inbox?.some(i => i.id === id && (id !== topped?.ask || i.answer)));
   for (const {id, holds} of isMobile ? goal.asks : []) {
     const item = board.inbox?.find(i => i.id === id);
-    if (!item || item.answer) continue;
+    if (!item || item.answer || id === topped?.ask) continue;
     rows.push(
       <ListItem
         key={id}
@@ -459,7 +459,7 @@ function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, isTopped}:
       />,
     );
   }
-  for (const {id, what, pr, since, agentGone} of goal.forYou.slice(isTopped ? 1 : 0)) {
+  for (const {id, what, pr, since, agentGone} of goal.forYou.filter(w => w.id !== topped?.wait)) {
     const openPull = pr && <Button size={size} variant="secondary" label={`Open PR #${pr.number}`} href={pr.url} target="_blank" />;
     rows.push(
       <ListItem
@@ -480,7 +480,7 @@ function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, isTopped}:
   const {closing, change} = goal;
   if (!rows.length && !cards.length && !closing && !change) return null;
   return (
-    <Section title={!goal.waits ? 'Answered' : isTopped && goal.forYou.length ? 'Also waits for you' : `Waits for you ${goal.waits}`}>
+    <Section title={!goal.waits ? 'Answered' : topped ? 'Also waits for you' : `Waits for you ${goal.waits}`}>
       {change && <ChangeAsked key={change.proposal} goal={goal} change={change} token={token} now={now} />}
       {closing && <CloseAsked key={closing.proposal} goal={goal} closing={closing} token={token} now={now} />}
       {cards.length > 0 && <Asks ids={cards} board={board} token={token} skew={skew} askedAt={askedAt} paneOf={paneOf} />}
@@ -757,7 +757,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
         </VStack>
       </VStack>
       {isRunning && <GoalTop goal={goal} board={board} now={now} paneOf={paneOf} leads={board.goals!.leads} token={token} />}
-      <WaitsForYou goal={goal} board={board} token={token} now={now} skew={skew} askedAt={askedAt} paneOf={paneOf} isTopped={isRunning} />
+      <WaitsForYou goal={goal} board={board} token={token} now={now} skew={skew} askedAt={askedAt} paneOf={paneOf} topped={isRunning ? topOf(goal, board, now, null).said : undefined} />
       {(goal.phase !== 'proposed' || goal.tasks.length > 0) && <GoalWay goal={goal} board={board} now={now} under={isEnded ? undefined : goal.id} token={token} />}
       <GoalDecisions project={goal.project} decisions={goal.decisions} all={goal.decisionsAll} failed={goal.decisionsFailed} token={token} />
       <div style={{display: 'grid', gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))', gap: 'var(--spacing-6)', alignItems: 'start'}}>

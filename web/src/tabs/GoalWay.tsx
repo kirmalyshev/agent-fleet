@@ -121,6 +121,7 @@ export function GoalWay({goal, board, now, under, token}: {goal: GoalPage; board
   const said = [
     `${counts.done} of ${counts.all} tasks done`,
     of.yours.length ? `${of.yours.length} ${of.yours.length === 1 ? 'waits' : 'wait'} for you` : '',
+    of.working.length ? `${of.working.length} in work` : '',
     of.held.length ? `${of.held.length} held` : '',
     of.todo.length ? `${of.todo.length} not started` : '',
     counts.stillDays ? '' : `moved ${ago(counts.moved, now)}`,
@@ -142,14 +143,19 @@ export function GoalWay({goal, board, now, under, token}: {goal: GoalPage; board
     )));
   }
   const middle = (['yours', 'working', 'held'] as const).filter(kind => of[kind].length);
-  if (middle.length) {
-    const hue = of.yours.length || of.held.length ? 'var(--color-text-orange)' : 'var(--color-text-green)';
-    boxes.push(box('now', middle.map(kind => (
+  // The whole goal stands still: something waits for you and nothing is in work.
+  const isOnHold = (goal.phase === 'open' || goal.phase === 'closing') && goal.forYou.length > 0 && !counts.working && of.done.length < tasks.length;
+  const hasMiddle = middle.length > 0 || isOnHold;
+  if (hasMiddle) {
+    const hue = isOnHold || of.yours.length || of.held.length ? 'var(--color-text-orange)' : 'var(--color-text-green)';
+    const groups = middle.map(kind => (
       <VStack key={kind} gap={2}>
         {head(`${MARKS[kind][1]} ${of[kind].length}`, kind === 'working' ? undefined : HUES[kind])}
         <Tasks of={of[kind]} kind={kind} row={row} />
       </VStack>
-    )), {border: `2px solid ${hue}`, ...(of.yours.length && {background: 'var(--color-background-orange)'})}));
+    ));
+    const title = isOnHold ? <div key="hold">{head('The goal is on hold', 'var(--color-text-orange)')}</div> : null;
+    boxes.push(box('now', [title, ...groups], {border: `2px solid ${hue}`, ...(isOnHold && {background: 'var(--color-background-orange)'})}));
   }
   if (of.todo.length) {
     boxes.push(box('todo', (
@@ -166,7 +172,7 @@ export function GoalWay({goal, board, now, under, token}: {goal: GoalPage; board
     </>
   )));
   const arrow = (i: number) => <span key={`arrow ${i}`} aria-hidden="true" style={{alignSelf: 'center', textAlign: 'center', color: 'var(--color-text-secondary)'}}>{isMobile ? '↓' : '→'}</span>;
-  const columns = boxes.map((_, i) => (middle.length && i === (of.done.length ? 1 : 0) ? 'minmax(0, 1.4fr)' : 'minmax(0, 1fr)')).join(' auto ');
+  const columns = boxes.map((_, i) => (hasMiddle && i === (of.done.length ? 1 : 0) ? 'minmax(0, 1.4fr)' : 'minmax(0, 1fr)')).join(' auto ');
   return (
     <VStack gap={2}>
       <HStack gap={3} vAlign="center" hAlign="between" wrap="wrap">
