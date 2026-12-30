@@ -1024,6 +1024,7 @@ struct PageBehind {
 #[derive(Serialize)]
 struct PageSaid {
     text: String,
+    by: String,
     at: DateTime<Utc>,
 }
 
@@ -1319,6 +1320,7 @@ pub(super) fn page(
         behind,
         said: g.said.as_ref().map(|s| PageSaid {
             text: s.text.clone(),
+            by: s.by.clone(),
             at: s.at,
         }),
         counts,

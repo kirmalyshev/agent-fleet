@@ -2506,9 +2506,15 @@ answer. A project's **Decisions** and, where its Rules screen answers, **Rules**
 name. By project, a goal whose lead is gone or missing has **Give to another** or **Give to a lead**,
 the window of the goal's page. The row then names the new lead, or says when the coordinator was asked for one.
 
-A goal's page shows its way (proposed, your yes, open, closed), the questions its leads answer
-among themselves (**Answer it yourself** steps in), and, for a repository connected on the hub's
-machine, **Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]
+A goal's page starts with one sentence and one action. A wait of yours is said in its own words,
+with **Open PR**, else **Open pane**, else the lead's name and computer. A question of yours has
+**Choose**; a gone lead has **Give to a lead**. With nothing of that it says "Nothing waits for you."
+and the lead's last `goal said`. Under it, **Where it stands** draws each task once on the way to
+reached: done, what waits for you, is in work or is held, and not started. The arrows mean only that
+way; they are no order among the tasks. Then come the decisions, who answers, links and what waits
+for others. What the agents wrote to each other is folded at the foot (**Answer it yourself** steps
+in). **Add a link** is under **Change**. For a repository connected on the hub's machine there is
+**Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]
 mode` is set, who says yes to a merge and where that is set; a yellow box says when the repository
 asks for a softer rule than yours. The page only shows; it changes nothing. Once
 [`[classes]`](#a-model-by-the-size-of-the-work) is set, it also lists the model that the project

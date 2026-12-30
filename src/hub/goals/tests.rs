@@ -121,6 +121,20 @@ fn with_no_goal_the_board_has_the_goals_block_all_the_same() {
 }
 
 #[test]
+fn a_goals_page_says_who_said_the_lead_line() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "Faster", false);
+    let said = Known::GoalSaid(GoalSaid {
+        goal: "goal:a".into(),
+        text: "Half of it is done.".into(),
+    });
+    l.say(LEAD, said, None);
+    let page = l.page("goal:a");
+    assert_eq!(page["said"]["text"], "Half of it is done.");
+    assert_eq!(page["said"]["by"], LEAD);
+}
+
+#[test]
 fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
     let mut l = Log::new();
     l.goal(LEAD, "goal:a", "Faster", false);

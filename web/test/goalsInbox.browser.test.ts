@@ -176,6 +176,7 @@ test('Cancel after Change shows the answer given in a lead’s place again', () 
     const ask = {by: agent('checkout-lead'), question: 'Keep the old address form?'};
     page = {...goalPage(), between: [{...ask, id: 'b1', to: agent('shop-lead'), since: new Date().toISOString()}]};
     board = {...board, inbox: [{id: 'b1', ask: ask as never, answer: {answer: 'Until spring'}}]};
+    await tab.getByText('What the agents wrote to each other', {exact: false}).click();
     await tab.getByText('Until spring').first().waitFor();
     await tab.getByRole('button', {name: 'Change', exact: true}).last().click();
     await tab.getByRole('button', {name: 'Cancel', exact: true}).click();
