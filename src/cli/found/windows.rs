@@ -258,7 +258,7 @@ mod tests {
             eprintln!("no tmux: skipped");
             return;
         }
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_watch::short_dir();
         let socket = d.path().join("s");
         let server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         std::thread::spawn(move || drop(server.accept()));
@@ -280,7 +280,7 @@ mod tests {
             eprintln!("no tmux: skipped");
             return;
         }
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_watch::short_dir();
         let run = |socket: &Path, args: &[&str]| {
             let ok = std::process::Command::new("tmux")
                 .arg("-S")
