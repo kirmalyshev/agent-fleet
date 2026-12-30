@@ -1258,6 +1258,7 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                 host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
                     addressee: None,
                     passes: vec![],
+                    merge_yes: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: Some("only a person can clear it".into()),
@@ -2166,6 +2167,7 @@ mod tests {
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2833,6 +2835,7 @@ mod tests {
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -3590,6 +3593,7 @@ mod tests {
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
