@@ -3,7 +3,8 @@
 //! fleet's records only say which pull requests to ask about (`State::reviewed_prs`); what proves
 //! is the answer of that repository's own remote, asked at that moment. No answer proves nothing.
 
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,66 @@ use crate::state::State;
 
 /// Pull requests by repository.
 pub(crate) type Prs = Vec<(String, u64)>;
+
+/// The questions of one command to other machines: how long they may take together, and who gave no
+/// answer.
+pub(crate) struct Round {
+    until: Option<Instant>,
+    /// Repositories that were asked and gave none: not asked again. `None`: each is, every time.
+    silent: Option<RefCell<BTreeSet<String>>>,
+    cut: Cell<bool>,
+}
+
+impl Round {
+    /// Of a removal: every question is asked, each with its own limit.
+    fn free() -> Self {
+        Self {
+            until: None,
+            silent: None,
+            cut: Cell::new(false),
+        }
+    }
+
+    pub(super) fn until(at: Instant) -> Self {
+        Self {
+            until: Some(at),
+            silent: Some(RefCell::default()),
+            cut: Cell::new(false),
+        }
+    }
+
+    /// How long `slug` may be asked now, at most `most`. `None`: it is not asked.
+    pub(super) fn within(&self, slug: &str, most: Duration) -> Option<Duration> {
+        let slug = slug.to_ascii_lowercase();
+        if (self.silent.as_ref()).is_some_and(|s| s.borrow().contains(&slug)) {
+            return None;
+        }
+        let Some(until) = self.until else {
+            return Some(most);
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.cut.set(true);
+            return None;
+        }
+        Some(left.min(most))
+    }
+
+    /// `slug` was asked and gave no answer.
+    pub(super) fn no_answer(&self, slug: &str) {
+        if let Some(silent) = &self.silent {
+            silent.borrow_mut().insert(slug.to_ascii_lowercase());
+        }
+        if self.until.is_some_and(|at| Instant::now() >= at) {
+            self.cut.set(true);
+        }
+    }
+
+    /// Whether the time ended a question or left one out.
+    pub(super) fn was_cut(&self) -> bool {
+        self.cut.get()
+    }
+}
 
 /// Whether a repository `agent` reviewed in, or in which `sha` was reviewed, holds `sha`:
 /// [`on_forge`] of the pull requests on record. `repo`: the one `tree` is a checkout of.
@@ -22,20 +83,36 @@ pub(crate) fn saved(
     tree: &Path,
     sha: &str,
 ) -> Option<bool> {
-    on_forge(tree, repo, &state.reviewed_prs(agent, sha), sha)
+    saved_in(&Round::free(), state, agent, repo, tree, sha)
+}
+
+/// [`saved`], asked in `round`.
+pub(super) fn saved_in(
+    round: &Round,
+    state: &State,
+    agent: Option<&str>,
+    repo: &str,
+    tree: &Path,
+    sha: &str,
+) -> Option<bool> {
+    on_forge_in(round, tree, repo, &state.reviewed_prs(agent, sha), sha)
 }
 
 /// Whether a remote of `prs` has `sha` now: it is, or is an ancestor of, the head of one of the
 /// pull requests there or of a branch there. `None`: none has, and one did not answer. A head
 /// that was rewritten since is no longer listed, and proves nothing.
 pub(crate) fn on_forge(tree: &Path, repo: &str, prs: &Prs, sha: &str) -> Option<bool> {
+    on_forge_in(&Round::free(), tree, repo, prs, sha)
+}
+
+fn on_forge_in(round: &Round, tree: &Path, repo: &str, prs: &Prs, sha: &str) -> Option<bool> {
     let mut by_repo: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
     for (slug, pr) in prs {
         by_repo.entry(slug).or_default().push(*pr);
     }
     let mut all = Some(false);
     for (slug, prs) in by_repo {
-        match one(tree, repo, slug, &prs, sha) {
+        match one(round, tree, repo, (slug, &prs), sha) {
             Some(true) => return Some(true),
             Some(false) => {}
             None => all = None,
@@ -75,7 +152,13 @@ pub(crate) async fn foreign(state: &State, agent: Option<&str>, repo: &str, tree
     .unwrap_or(false)
 }
 
-fn one(tree: &Path, repo: &str, slug: &str, prs: &[u64], sha: &str) -> Option<bool> {
+fn one(
+    round: &Round,
+    tree: &Path,
+    repo: &str,
+    (slug, prs): (&str, &[u64]),
+    sha: &str,
+) -> Option<bool> {
     // As written: `get-url` would name what an `insteadOf` makes of it.
     let origin = git(tree, &["config", "--get", "remote.origin.url"]).unwrap_or_default();
     let remote = crate::forge::pr_remote(&origin, repo, slug);
@@ -88,7 +171,11 @@ fn one(tree: &Path, repo: &str, slug: &str, prs: &[u64], sha: &str) -> Option<bo
         .collect();
     let mut refs = vec!["refs/heads/*"];
     refs.extend(heads.iter().map(String::as_str));
-    let tips = listed(tree, &remote, &refs)?;
+    let limit = round.within(slug, LS_REMOTE_LIMIT)?;
+    let Some(tips) = listed(tree, &remote, &refs, limit) else {
+        round.no_answer(slug);
+        return None;
+    };
     if tips.iter().any(|(tip, _)| tip == sha) {
         return Some(true);
     }
@@ -97,7 +184,10 @@ fn one(tree: &Path, repo: &str, slug: &str, prs: &[u64], sha: &str) -> Option<bo
     let mut answer = Some(false);
     for (tip, name) in tips.iter().filter(|(_, name)| of_pr(name)) {
         if !has(tip) {
-            fetch(tree, &remote, name);
+            let limit = round.within(slug, LS_REMOTE_LIMIT * 3);
+            if limit.is_some_and(|limit| !fetch(tree, &remote, name, limit)) {
+                round.no_answer(slug);
+            }
             if !has(tip) {
                 answer = None;
             }
@@ -116,8 +206,9 @@ fn one(tree: &Path, repo: &str, slug: &str, prs: &[u64], sha: &str) -> Option<bo
     }
 }
 
-/// Fetches the objects of the remote's `name`, moving no ref. The caller looks for the commit.
-fn fetch(tree: &Path, remote: &str, name: &str) {
+/// Fetches the objects of the remote's `name`, moving no ref. The caller looks for the commit;
+/// false: the remote gave none.
+fn fetch(tree: &Path, remote: &str, name: &str, limit: Duration) -> bool {
     let args = [
         "-c",
         "gc.auto=0",
@@ -135,7 +226,7 @@ fn fetch(tree: &Path, remote: &str, name: &str) {
     ];
     let mut c = crate::git::untrusted(tree, &args);
     super::never_prompt(tree, &mut c);
-    let _ = crate::kill::limited_sync(c, LS_REMOTE_LIMIT * 3);
+    crate::kill::limited_sync(c, limit).is_ok_and(|o| o.status.success())
 }
 
 /// [`on_forge`] with what it proves for, on the runtime's side: `Err` says who did not answer.
@@ -295,6 +386,132 @@ pub(crate) mod tests {
             "agent:h/s/w READY {slug}#7 at {}; profile x has review = \"y\"",
             head.trim()
         )
+    }
+
+    /// A proxy that takes every call and never answers, or hangs up at once: its port, and how
+    /// often it was called.
+    fn silent(hangs: bool) -> (u16, Arc<AtomicUsize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (port, calls) = (
+            l.local_addr().unwrap().port(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let seen = calls.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for call in l.incoming().flatten() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                if hangs {
+                    held.push(call);
+                }
+            }
+        });
+        (port, calls)
+    }
+
+    /// Three rested reviewers in clones of `o/r`, each with a head on no remote that it reviewed in
+    /// the repository of `slugs`, behind the proxy at `port`.
+    fn reviewers(root: &Path, slugs: [&str; 3], port: u16) -> State {
+        let rested = chrono::Utc::now() - chrono::Duration::days(1);
+        let mut s = State::default();
+        for (n, slug) in slugs.iter().enumerate() {
+            let (id, wt) = (format!("agent:h/s/rv{n}"), root.join(n.to_string()));
+            std::fs::create_dir(&wt).unwrap();
+            let git = |args: &[&str]| {
+                let mut c = std::process::Command::new("git");
+                c.args(["-c", "user.email=t@t", "-c", "user.name=t", "-C"]);
+                assert!(
+                    c.arg(&wt).args(args).status().unwrap().success(),
+                    "{args:?}"
+                );
+            };
+            git(&["init", "-q"]);
+            git(&["commit", "-q", "--allow-empty", "-m", slug]);
+            named_o_r(&wt);
+            git(&["config", "http.proxy", &format!("http://127.0.0.1:{port}")]);
+            let head = super::git(&wt, &["rev-parse", "HEAD"]).unwrap();
+            let (head, path) = (head.trim(), wt.to_str().unwrap());
+            let request = serde_json::from_value(serde_json::json!({
+                "name": format!("rv{n}"), "agent": id, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "b", "profile": "y", "brief": "x",
+                "why": format!("agent:h/s/w READY {slug}#7 at {head}; profile x has review = \"y\""),
+            }));
+            let sp = crate::state::Spawn::requested(
+                request.unwrap(),
+                "host:h".into(),
+                "s".into(),
+                rested,
+            );
+            s.spawns.insert(format!("e{n}"), sp);
+            s.agents.insert(
+                id,
+                crate::state::Agent {
+                    bg_job: false,
+                    life: String::new(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: crate::event::AgentState::Idle,
+                    since: rested,
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage: Some(crate::state::Usage {
+                        rss_kb: None,
+                        cpu_pct: None,
+                        procs: None,
+                        cwd: Some(path.into()),
+                        ts: rested,
+                        behind: None,
+                    }),
+                },
+            );
+            let state = serde_json::from_value(serde_json::json!({
+                "host": "h", "path": path, "repo": "/r", "branch": "b", "head": head,
+                "unpushed": 2, "dirty": 0, "files": [], "last_commit": rested, "herdr": true,
+            }));
+            s.worktrees.insert(
+                format!("h:{path}"),
+                crate::state::Worktree {
+                    state: state.unwrap(),
+                    since: rested,
+                    orphaned: None,
+                },
+            );
+        }
+        s
+    }
+
+    /// #3010: `doctor` asks for several agents and has checks of its own to come: a repository that
+    /// gave no answer is not asked again, and all the questions end with their share of its time.
+    #[test]
+    fn doctor_asks_a_silent_repository_once_and_all_of_them_within_its_share() {
+        let count = |slugs, hangs, share| {
+            let root = tempfile::tempdir().unwrap();
+            let (port, calls) = silent(hangs);
+            let mut s = reviewers(root.path(), slugs, port);
+            let mut time = crate::doctor::Budget::new(Duration::from_secs(60));
+            let from = Instant::now();
+            crate::retire::count_saved_within(&mut s, "h", chrono::Utc::now(), &mut time, share);
+            assert!(
+                s.worktrees.values().all(|w| w.state.unpushed == 2),
+                "no proof"
+            );
+            let said = time.finding().map(|f| f.detail);
+            (calls.load(Ordering::SeqCst), from.elapsed(), said)
+        };
+        let (calls, _, said) = count(["other/lib"; 3], false, Duration::from_secs(30));
+        assert_eq!((calls, said), (1, None), "one repository, one question");
+        let (calls, _, said) = count(["a/a", "b/b", "c/c"], false, Duration::from_secs(30));
+        assert_eq!((calls, said), (3, None), "each repository is asked");
+
+        // Each would take its whole limit.
+        let share = Duration::from_secs(1);
+        let (calls, took, said) = count(["a/a", "b/b", "c/c"], true, share);
+        assert_eq!(calls, 1, "the time was over");
+        assert!(took >= share && took < share * 3, "{took:?}");
+        let said = said.unwrap();
+        assert!(said.contains(crate::retire::MERGED_HEADS), "{said}");
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};

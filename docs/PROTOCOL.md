@@ -2566,7 +2566,11 @@ has claimed since it came back (#2215: released before the life it is in now beg
 during this life does not count). That last one ends when the task is claimed, finished or
 cancelled, every rule's retire looks for it again before it runs, and a `retire` by name takes
 the agent all the same. `doctor`'s `stale` recommendation reads the whole list, and
-so does a `seat` finding before it proposes a retire. The `task.ended` rule leaves the tree's
+so does a `seat` finding before it proposes a retire. For an agent of its own machine that has
+rested 15 minutes, `agent-fleet doctor` first asks of commits on no remote what the retire asks
+(#3010): a HEAD that a merged pull request or the repository it reviewed holds is not unpushed, also
+after a squash. All of it takes at most 20 seconds of `doctor`'s time, a repository that gave no
+answer is not asked again in that run, and what had no time is named under `skipped`; no answer leaves the count, and so does the board's `doctor`, which has no tree to ask about. The `task.ended` rule leaves the tree's
 counts to the retire, which reads the tree live. The `review.recorded` rule leaves out those and
 open tasks (the review task closes after the post), and takes any unanswered tell. It asks once
 per idle stretch, and a `retire` by hand that was refused does not stop it; a person's `--decide`
@@ -2671,7 +2675,7 @@ trees from before the fleet. In the hook's place the fleet asks this machine's d
 (`src/retire/containers.rs`), before a pane closes and again before the removal: a container not
 stopped with a bind mount at or below the tree refuses, naming it and its `docker stop`; a stopped
 one, or one whose `com.docker.compose.project.working_dir` is at or below the tree, is named in the
-answer. No docker, or one of another machine: nothing to look for. One that fails, or does not answer
+answer. No docker, or one of another machine (a loopback address is this one): nothing to look for. One that fails, or does not answer
 in the 30 s that all trees of a pass share, refuses for that pass. Nothing found is stopped or
 deleted, and the answer says that a database on a shared server, or a volume, may remain.
 Only the rule's own asks count, so a

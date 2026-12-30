@@ -223,7 +223,7 @@ const LS_REMOTE_LIMIT: std::time::Duration =
 /// Whether `remote` lists `head` under any ref. `None`: it did not answer.
 fn advertises(inner: &Path, remote: &str, head: &str) -> Option<bool> {
     Some(
-        listed(inner, remote, &[])?
+        listed(inner, remote, &[], LS_REMOTE_LIMIT)?
             .iter()
             .any(|(sha, _)| sha == head),
     )
@@ -244,11 +244,16 @@ fn never_prompt(inner: &Path, c: &mut std::process::Command) {
 
 /// What `remote` lists under `refs`, or under any ref when `refs` is empty, as commit and name.
 /// `None`: it did not answer.
-fn listed(inner: &Path, remote: &str, refs: &[&str]) -> Option<Vec<(String, String)>> {
+fn listed(
+    inner: &Path,
+    remote: &str,
+    refs: &[&str],
+    limit: std::time::Duration,
+) -> Option<Vec<(String, String)>> {
     let mut c = crate::git::untrusted(inner, &["ls-remote", "--", remote]);
     c.args(refs);
     never_prompt(inner, &mut c);
-    match crate::kill::limited_sync(c, LS_REMOTE_LIMIT) {
+    match crate::kill::limited_sync(c, limit) {
         Ok(o) if o.status.success() => Some(
             String::from_utf8_lossy(&o.stdout)
                 .lines()
@@ -3813,7 +3818,10 @@ fn leaks_in(
 /// (`gh pr list`), or behind the head of one of its branch's (`worktree::in_merged_pr`); false
 /// when gh cannot answer.
 pub fn merged_head(tree: &Path, repo: &str, sha: &str) -> bool {
-    merged_head_by(tree, repo, sha, crate::worktree::prs)
+    let fetch = |tree: &Path, pr: u64| {
+        crate::worktree::fetch_pr_head(tree, pr, crate::worktree::GIT_LIMIT);
+    };
+    merged_head_by(tree, repo, sha, crate::worktree::prs, &fetch)
 }
 
 /// `merged_head` with the PR list to ask. It is not asked of a tree that is not on GitHub.
@@ -3822,14 +3830,73 @@ fn merged_head_by(
     repo: &str,
     sha: &str,
     ask: impl Fn(&str) -> Result<Vec<crate::worktree::Pr>>,
+    fetch: &dyn Fn(&Path, u64),
 ) -> bool {
     if crate::forge::for_proof(repo, tree) != crate::forge::Forge::GitHub {
         return false;
     }
     ask(repo).is_ok_and(|prs| {
         prs.iter().any(|p| p.state == "MERGED" && p.tip == sha)
-            || crate::worktree::in_merged_pr(tree, &branch_of(tree), sha, &prs) == Ok(true)
+            || crate::worktree::in_merged_pr_by(tree, &branch_of(tree), sha, &prs, fetch)
+                == Ok(true)
     })
+}
+
+/// What `doctor` names as skipped when the questions of [`count_saved_here`] had no time.
+pub const MERGED_HEADS: &str = "whether unpushed commits are merged";
+
+/// How much of `doctor`'s time they may take together: its own checks come after them.
+const SAVED_SHARE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `doctor::count_saved` with what a retire by name asks: a merged pull request, else the
+/// repository it reviewed. The list of merged pull requests is asked for once for each repository,
+/// and one that gave no answer to either question is asked nothing more.
+pub fn count_saved_here(
+    s: &mut crate::state::State,
+    host: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    time: &mut crate::doctor::Budget,
+) {
+    count_saved_within(s, host, now, time, SAVED_SHARE);
+}
+
+fn count_saved_within(
+    s: &mut crate::state::State,
+    host: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    time: &mut crate::doctor::Budget,
+    share: std::time::Duration,
+) {
+    use crate::worktree::{GH_LIST_LIMIT, GIT_LIMIT};
+    let round = reviewed::Round::until(time.share(share));
+    let lists = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    let prs = |repo: &str| -> Result<Vec<crate::worktree::Pr>> {
+        let ask = || {
+            let limit = round.within(repo, GH_LIST_LIMIT)?;
+            let got = crate::worktree::prs_with(&crate::forge::program(), repo, limit).ok();
+            if got.is_none() {
+                round.no_answer(repo);
+            }
+            got
+        };
+        (lists.borrow_mut().entry(repo.to_string()))
+            .or_insert_with(ask)
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("GitHub did not answer"))
+    };
+    crate::doctor::count_saved(s, host, now, &|s, id, repo, tree, sha| {
+        let fetch = |tree: &Path, pr: u64| {
+            let limit = round.within(repo, GIT_LIMIT);
+            if limit.is_some_and(|limit| !crate::worktree::fetch_pr_head(tree, pr, limit)) {
+                round.no_answer(repo);
+            }
+        };
+        merged_head_by(tree, repo, sha, prs, &fetch)
+            || reviewed::saved_in(&round, s, Some(id), repo, tree, sha) == Some(true)
+    });
+    if round.was_cut() {
+        time.left_out(MERGED_HEADS);
+    }
 }
 
 /// The retiring agent's attributed leftovers beyond the tree — its detached jobs (#449):
@@ -14097,7 +14164,7 @@ profile = "p"
             ask("o/r").unwrap().iter().any(|p| p.tip == head),
             "the mirror does say merged"
         );
-        let merged = |t: &Path, sha: &str| merged_head_by(t, "o/r", sha, ask);
+        let merged = |t: &Path, sha: &str| merged_head_by(t, "o/r", sha, ask, &|_, _| {});
         let why = live_work(&f.wt, &merged).unwrap();
         assert!(why.contains(crate::sweep::Phrase::NoRemote.text()), "{why}");
 
