@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::account::{Account, Floor, Floors, Gate, Quota, QuotaProbe, Run, Sessions, ts, ts_str};
 use super::screen::{ProgramScreen, StateReader, USUAL, last_said, plain};
-use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
+use super::start::{At, BeforeBrief, Coordinator, SCRATCH, Setup, Start, TREE, WIDE};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
@@ -221,10 +221,19 @@ struct Wide<'a> {
 }
 
 fn hook_body(program: &Path, tree: &Path, wide: Option<Wide<'_>>) -> String {
-    let _ = (tree, wide.map(|w| w.scratch));
     let program = crate::cmdline::sh_quote(&program.to_string_lossy());
     let deny = crate::cmdline::sh_quote(NOT_RUN);
-    let command = format!("{program} hook bash --agy || printf '%s\\n' {deny}");
+    // In the hook's own line, not in the pane: agy may run its hooks from a server it shares
+    // with other agents, and nothing else the pane starts has the mark.
+    let mut marks = String::new();
+    if let Some(wide) = wide {
+        let quoted = |p: &Path| crate::cmdline::sh_quote(&p.to_string_lossy());
+        marks = format!("{WIDE}=1 {TREE}={} ", quoted(tree));
+        if let Some(scratch) = wide.scratch {
+            marks.push_str(&format!("{SCRATCH}={} ", quoted(scratch)));
+        }
+    }
+    let command = format!("{marks}{program} hook bash --agy || printf '%s\\n' {deny}");
     // Every tool: the one that sends keys to a running command is not `run_command`.
     let body = json!({HOOK_NAME: {"PreToolUse": [{"matcher": "*", "hooks": [
         {"type": "command", "command": command, "timeout": 30}]}]}});

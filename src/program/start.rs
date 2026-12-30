@@ -9,6 +9,14 @@ use anyhow::Result;
 use super::Program;
 use crate::event::Level;
 
+/// The mark of an agent that asks nothing, for its guard (`kill::wide`): the fleet's own start
+/// puts it where only the hook reads it, or where a command the agent runs cannot change it.
+pub(crate) const WIDE: &str = "AGENT_FLEET_WIDE";
+/// The tree and the scratch folder of such an agent, for a program that names neither to its
+/// hook. Read for that program alone.
+pub(crate) const TREE: &str = "AGENT_FLEET_TREE";
+pub(crate) const SCRATCH: &str = "AGENT_FLEET_SCRATCH";
+
 /// How the fleet starts one program.
 pub(crate) struct Start {
     pub setup: Setup,

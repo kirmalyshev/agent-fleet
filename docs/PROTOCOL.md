@@ -3880,6 +3880,11 @@ reads a missing `decision` as `allow`, which would approve what it would ask abo
 of its own (an agent in place) no file is written. The folder the guards judge by is the call's
 top-level `cwd`. A hook over 30 s passes, and nothing keeps the
 agent from editing the file.
+Started at its widest level (`Asking::widest`, in any spelling of the flag), the line begins with
+`AGENT_FLEET_WIDE=1 AGENT_FLEET_TREE=<tree> AGENT_FLEET_SCRATCH=<scratch>`, and the guard refuses
+what it refuses a widened claude. The marks stand in that line and not in the pane, so nothing
+else has them. With `--agy` alone the tree is `AGENT_FLEET_TREE`, `$CLAUDE_PROJECT_DIR` in a line
+is refused as unreadable, and `TMPDIR` counts only where it is `AGENT_FLEET_SCRATCH`.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with

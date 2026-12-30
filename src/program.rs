@@ -44,26 +44,37 @@ impl Asking {
     };
 
     /// Whether `args` start it at its widest level, whatever else they name.
-    pub fn widest(&self, _args: &[String]) -> bool {
-        false
+    pub fn widest(&self, args: &[String]) -> bool {
+        self.levels.last().is_some_and(|l| Self::names(l, args))
+    }
+
+    /// Whether `args` hold `level`, in each spelling a program may take: a flag with one dash or
+    /// two, alone or with a value that is no false.
+    fn names(level: &[&str], args: &[String]) -> bool {
+        const OFF: [&str; 6] = ["false", "False", "FALSE", "f", "F", "0"];
+        match level {
+            [flag] => args.iter().any(|a| {
+                let (name, value) = a.split_once('=').unwrap_or((a, ""));
+                name.starts_with('-')
+                    && name.trim_start_matches('-') == flag.trim_start_matches('-')
+                    && !OFF.contains(&value)
+            }),
+            [flag, value] => {
+                let joined = format!("{flag}={value}");
+                args.windows(2).any(|w| w[0] == *flag && w[1] == *value) || args.contains(&joined)
+            }
+            _ => false,
+        }
     }
 
     /// The level `args` start it at, in the arguments' own words: `none` without any, the flag
     /// and value as written where its value names no level of the list, `unknown` where two are
     /// named.
     pub fn level(&self, args: &[String]) -> String {
-        let has = |level: &[&str]| match level {
-            [one] => args.iter().any(|a| a == one),
-            [flag, value] => {
-                let joined = format!("{flag}={value}");
-                args.windows(2).any(|w| w[0] == *flag && w[1] == *value) || args.contains(&joined)
-            }
-            _ => false,
-        };
         let mut found: Vec<String> = self
             .levels
             .iter()
-            .filter(|l| has(l))
+            .filter(|l| Self::names(l, args))
             .map(|l| l.join(" "))
             .collect();
         for (i, arg) in args.iter().enumerate() {

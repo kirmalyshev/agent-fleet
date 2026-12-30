@@ -1614,6 +1614,12 @@ show each tell twice.
   place, in a checkout of its own, gets no such folder. Holes: agy lets a call pass when its hook
   takes over 30 s; the agent can edit the files; the plugin switched off while agy runs stays off
   unseen; and the version asked is of the host's `agy`, not of one a profile's own PATH finds.
+  An `agy` whose profile starts it with `--dangerously-skip-permissions` is also refused what a
+  widened `claude` is (above), judged by its own worktree and scratch folder. Each start writes the
+  hook of its own level anew, and one that cannot be written keeps `agy` from starting. The same
+  holes hold there, and with no question asked they weigh more: a hook over its 30 s lets the call
+  pass, the agent can edit the plugin, and `agy`'s own tools that write or delete files are not
+  asked about.
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.
   The same `hooks` block works in Devin's user config, `~/.config/devin/config.json`, for every
