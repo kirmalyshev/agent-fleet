@@ -1370,9 +1370,16 @@ test('at 390 px the names and “n more” of the map are high enough, and the f
   page = {...goalOf(), tasks};
   return open('#tab=goals&token=good', PHONE, async tab => {
     await toGoal(tab);
+    // The page puts the focus on its heading once: before that it takes it from a press.
+    await tab.waitForFunction(() => document.activeElement?.textContent?.startsWith('A customer can pay'));
     const map = tab.locator('[data-tasks]');
     const tall = async (name: string) => {
-      for (const press of await map.getByRole('link', {name, exact: true}).all()) assert.ok((await press.boundingBox())!.height >= 43, name);
+      const links = map.getByRole('link', {name, exact: true});
+      // A name is a link once the page knows where it leads, a moment after the goal is drawn.
+      await links.first().waitFor();
+      const presses = await links.all();
+      assert.ok(presses.length, `${name} is there`);
+      for (const press of presses) assert.ok((await press.boundingBox())!.height >= 43, name);
     };
     await tall('checkout-lead');
     await tall('2 more');
