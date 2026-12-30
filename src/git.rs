@@ -197,6 +197,31 @@ async fn fetch_bounded(dir: &Path) {
     let _ = crate::kill::limited(cmd, CATCH_UP_FETCH).await;
 }
 
+/// The kinds of what holds a checkout behind (`held_checkout`): each has its own way out.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Cause {
+    /// A process works in it.
+    Process,
+    /// It is on another branch.
+    Branch,
+    /// It has commits of its own.
+    Commits,
+    /// It has uncommitted or untracked files.
+    Changes,
+    Stash,
+    /// A git operation is stopped in it.
+    Stopped,
+    /// A merge gate runs from it.
+    Gate,
+    /// Something that decides it could not be read.
+    Unreadable,
+    /// The pull itself cannot be done as it is.
+    Pull,
+}
+
 /// What `catch_up` did with a checkout.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CaughtUp {
@@ -206,9 +231,9 @@ pub(crate) enum CaughtUp {
         from: String,
         to: String,
     },
-    /// Behind `head`, and left there for `why`.
+    /// Behind, and left there for `why`.
     Held {
-        head: String,
+        cause: Cause,
         why: String,
     },
 }
@@ -234,7 +259,7 @@ fn of_another_branch(words: &str, main: &str) -> bool {
 pub(crate) async fn catch_up<F, Fut>(dir: &Path, busy: F) -> CaughtUp
 where
     F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Option<String>>,
+    Fut: std::future::Future<Output = Option<(Cause, String)>>,
 {
     // No hook or monitor of the checkout runs: the config is not the fleet's.
     let ask = |args: &'static [&'static str]| async move {
@@ -264,33 +289,33 @@ where
     ) else {
         return CaughtUp::Not;
     };
-    let held = |why: String| CaughtUp::Held {
-        head: head.clone(),
-        why,
-    };
+    let held = |cause: Cause, why: String| CaughtUp::Held { cause, why };
     let on = ask(&["symbolic-ref", "--short", "HEAD"]).await.ok();
     let main = branch.strip_prefix("origin/");
     if on.as_deref() != main {
-        return held("it is not on the default branch".into());
+        return held(Cause::Branch, "it is not on the default branch".into());
     }
     if count(ask(&["rev-list", "--count", "origin/HEAD..HEAD"]).await) != Some(0) {
-        return held("it has commits of its own".into());
+        return held(Cause::Commits, "it has commits of its own".into());
     }
     if ask(&["status", "--porcelain"]).await != Ok(String::new()) {
-        return held("it has uncommitted or untracked changes".into());
+        return held(
+            Cause::Changes,
+            "it has uncommitted or untracked changes".into(),
+        );
     }
     // git has one stash list for all worktrees of a repository, and a fast-forward touches no
     // stash: only one of the default branch, or of no branch it names, holds the pull (#2714).
     // No removal asks this: there every stash is work.
     let Ok(stashes) = ask(&["stash", "list", "--format=%gs"]).await else {
-        return held("its stash list cannot be read".into());
+        return held(Cause::Unreadable, "its stash list cannot be read".into());
     };
     let other = |s: &str| main.is_some_and(|m| of_another_branch(s, m));
     if !stashes.lines().all(other) {
-        return held("it has a stash".into());
+        return held(Cause::Stash, "it has a stash".into());
     }
     let Ok(git_dir) = ask(&["rev-parse", "--absolute-git-dir"]).await else {
-        return held("its git directory cannot be read".into());
+        return held(Cause::Unreadable, "its git directory cannot be read".into());
     };
     const STOPPED: [&str; 6] = [
         "rebase-merge",
@@ -304,12 +329,18 @@ where
         .iter()
         .find(|f| Path::new(&git_dir).join(f).exists())
     {
-        return held(format!("a git operation is stopped in it ({f})"));
+        return held(
+            Cause::Stopped,
+            format!("a git operation is stopped in it ({f})"),
+        );
     }
     // A merge leaves a checked-out submodule at its old commit, which would read as a local
     // change from then on: what it moves to must be there before anything moves.
     let Ok(changes) = ask(&["diff", "--raw", "--no-abbrev", "HEAD", "origin/HEAD"]).await else {
-        return held("what the pull changes cannot be read".into());
+        return held(
+            Cause::Unreadable,
+            "what the pull changes cannot be read".into(),
+        );
     };
     let mut submodules = Vec::new();
     for line in changes.lines() {
@@ -325,36 +356,46 @@ where
             continue;
         }
         if new != "160000" {
-            return held(format!("the pull would remove the submodule {path}"));
+            return held(
+                Cause::Pull,
+                format!("the pull would remove the submodule {path}"),
+            );
         }
         let commit = format!("{sha}^{{commit}}");
         let has = ["cat-file", "-e", commit.as_str()];
         if answer(&at, &has).await.is_err() {
             fetch_bounded(&at).await;
             if answer(&at, &has).await.is_err() {
-                return held(format!(
-                    "the submodule {path} has no commit {sha} to move to"
-                ));
+                return held(
+                    Cause::Pull,
+                    format!("the submodule {path} has no commit {sha} to move to"),
+                );
             }
         }
         // The update is a checkout, which overwrites an ignored file without a word.
         match ignored_in_the_way(&at, sha).await {
             Ok(None) => submodules.push(path.to_string()),
             Ok(Some(file)) => {
-                return held(format!(
-                    "the pull would overwrite {path}/{file}, which git ignores"
-                ));
+                return held(
+                    Cause::Pull,
+                    format!("the pull would overwrite {path}/{file}, which git ignores"),
+                );
             }
-            Err(why) => return held(format!("the submodule {path} cannot be read: {why}")),
+            Err(why) => {
+                return held(
+                    Cause::Unreadable,
+                    format!("the submodule {path} cannot be read: {why}"),
+                );
+            }
         }
     }
     // A gate runs its scripts out of the checkout from programs that may stand elsewhere, which
     // `busy` does not see.
     if gate_running(dir).await {
-        return held("a merge gate runs from it".into());
+        return held(Cause::Gate, "a merge gate runs from it".into());
     }
-    if let Some(why) = busy().await {
-        return held(why);
+    if let Some((cause, why)) = busy().await {
+        return held(cause, why);
     }
     let merge = &[
         "merge",
@@ -364,7 +405,7 @@ where
         "origin/HEAD",
     ];
     if let Err(why) = ask(merge).await {
-        return held(format!("git merge --ff-only refused: {why}"));
+        return held(Cause::Pull, format!("git merge --ff-only refused: {why}"));
     }
     if !submodules.is_empty() {
         let off = ["-c", "core.hooksPath=/dev/null"];
@@ -628,7 +669,7 @@ mod tests {
 mod catch_up_tests {
     use super::*;
 
-    fn free() -> std::future::Ready<Option<String>> {
+    fn free() -> std::future::Ready<Option<(Cause, String)>> {
         std::future::ready(None)
     }
 
@@ -767,15 +808,21 @@ mod catch_up_tests {
     #[tokio::test]
     async fn anything_local_or_running_holds_the_checkout_where_it_is() {
         type Spoil = fn(&Path);
-        let cases: [(Spoil, &str); 10] = [
+        let cases: [(Spoil, &str, Cause); 10] = [
             (
                 |co| drop(git(co, &["switch", "-qc", "side"])),
                 "default branch",
+                Cause::Branch,
             ),
-            (|co| drop(commit(co, "mine")), "commits of its own"),
+            (
+                |co| drop(commit(co, "mine")),
+                "commits of its own",
+                Cause::Commits,
+            ),
             (
                 |co| std::fs::write(co.join("new"), "x").unwrap(),
                 "untracked",
+                Cause::Changes,
             ),
             (
                 |co| {
@@ -783,22 +830,27 @@ mod catch_up_tests {
                     git(co, &["stash", "-q"]);
                 },
                 "a stash",
+                Cause::Stash,
             ),
             (
                 |co| std::fs::write(co.join(".git/BISECT_LOG"), "").unwrap(),
                 "stopped",
+                Cause::Stopped,
             ),
             (
                 |co| std::fs::write(co.join(".agent-fleet/a"), "mine").unwrap(),
                 "uncommitted",
+                Cause::Changes,
             ),
             (
                 |co| std::fs::create_dir(co.join(".git/rebase-merge")).unwrap(),
                 "(rebase-merge)",
+                Cause::Stopped,
             ),
             (
                 |co| std::fs::create_dir(co.join(".git/rebase-apply")).unwrap(),
                 "(rebase-apply)",
+                Cause::Stopped,
             ),
             (
                 |co| {
@@ -806,17 +858,19 @@ mod catch_up_tests {
                     std::fs::write(co.join(".git/MERGE_HEAD"), head + "\n").unwrap();
                 },
                 "(MERGE_HEAD)",
+                Cause::Stopped,
             ),
-            (|_| {}, "process 7"),
+            (|_| {}, "process 7", Cause::Process),
         ];
-        for (spoil, said) in cases {
-            let (_d, co, _old, new) = behind();
+        for (spoil, said, kind) in cases {
+            let (_d, co, _old, _new) = behind();
             spoil(&co);
             let before = git(&co, &["rev-parse", "HEAD"]);
-            let busy = (said == "process 7").then(|| "process 7 works in it".to_string());
+            let busy = (said == "process 7")
+                .then(|| (Cause::Process, "process 7 works in it".to_string()));
             match catch_up(&co, || std::future::ready(busy.clone())).await {
-                CaughtUp::Held { head, why } => {
-                    assert_eq!(head, new);
+                CaughtUp::Held { cause, why } => {
+                    assert_eq!(cause, kind, "{said}");
                     assert!(why.contains(said), "{said}: {why}");
                 }
                 other => panic!("{said}: {other:?}"),

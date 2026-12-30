@@ -3078,13 +3078,18 @@ the host re-reads it each minute.
   `git merge --ff-only`, with no hook of the checkout, only on the default branch, with nothing
   uncommitted, untracked or stashed, no commit ahead, no rebase, merge or bisect stopped, no
   merge gate running from it, and no process whose cwd is in it (unread cwds hold it too), the
-  last two asked right before the merge. No file that git ignores is overwritten, in the checkout
+  last two asked right before the merge. A shell somebody left open does not hold it (#3062): bare,
+  at a terminal, with no child, and all of that both before the fetch and right before the merge,
+  with no CPU time used between. No file that git ignores is overwritten, in the checkout
   or in a submodule: that pull is held. The fetch asks for nothing and gets 60 s, then its
   process group is killed.
   A checked-out submodule whose pin moves is updated with the pull; one whose new commit cannot
   be had, or that the pull would remove, holds the checkout. A pull is logged with both commits. A
-  checkout held behind is told to the repository's lead, else the coordinator, once a head
-  (`checkouts-held.json` in the data dir).
+  checkout held behind is told to the repository's lead, else the coordinator, with who can clear
+  it: once a kind of cause (a process, another branch, its own commits, changes, a stash, a
+  stopped git operation, a gate, something unread, the pull itself), not again while it lasts or when it comes back within 24 hours, whatever is merged
+  meanwhile. Held for more than 24 hours, whatever the causes, it is `doctor`'s `checkout-held`
+  on that machine (`checkouts-held.json` in the data dir; another shape reads as nothing told).
 - Leftover scratch folders (#2288): each sweep lists the folders under the session's scratch
   root whose agent is not up in `leftover-scratch.tsv` (the host's data dir, mode 0600), with
   what keeps each, and changes nothing. `[sweep] remove_leftover_scratch = true` (the machine's
