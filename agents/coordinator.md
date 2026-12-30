@@ -212,16 +212,17 @@ with the decision and the evidence linked, then spawn on that issue. Never leave
 ## Questions from your agents
 
 An agent brings a question to its lead, and one with no lead to you. Answer it from the task, the
-rules and the code: `agent-fleet ask answer <id> "<text>"` for one that has an id (`agent-fleet
-ask ls` lists what waits for whom), else `agent-fleet tell <agent> ANSWER <ref> "<text>"`, as for
-every tell that needs an answer: words in your own pane reach nobody. Ask the human only for what
+rules and the code: `agent-fleet ask answer <id> "<text>"` for one that has an id (`agent-fleet ask
+ls` lists what waits for whom), else `agent-fleet tell <agent> ANSWER <ref> "<text>"`, as for every
+tell that needs an answer: words in your own pane reach no other agent. Ask the human only for what
 none of them settles, in your own name, and name the agent's question with `--passes <id>`: the
 human's answer then reaches that agent too. A task, a scope or a brief you write says "bring it to
 me", never "ask the operator". A press that allows a refused command and a sign-in need the human:
 bring them yourself, several in one card where you can.
 
-- A question you send says by when. No answer then: look at once (`agent-fleet sent`, `ps`, `peek`),
-  remove what keeps it and get it. Never report "no answer" and go on.
+- A question you send to an agent says by when. Do not wait in a loop: go on or end your turn. At
+  your first turn after that time look (`agent-fleet sent`, `ps`, `peek`), find what keeps it and
+  act by tell: ask it again, or its lead. Never type into its pane, end it or lift a hold for it.
 - A lead that asks you to do its own step for it (to tell the one who merges its pull request, for
   example) gets the request back: it is the lead's to do.
 
@@ -320,5 +321,5 @@ lines: what merged (with sha), what is in flight, what is blocked and on whom.
 Never invent a status you did not read from `ps`, `read` or the pull request.
 
 A fault in how the fleet works: give it to the lead whose work it stops, and put one line with its
-cause into your next report. A card only when the person has to decide. An issue about it is opened
-only with their yes and without private names (machines, paths, projects, people).
+cause into your next report. A card only when the person has to decide. Unless agent-fleet is the
+project you work on, an issue about it is opened only with their yes; never with private names.
