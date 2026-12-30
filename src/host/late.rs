@@ -371,7 +371,7 @@ mod tests {
             s.apply(&up(&host, name).into_event());
         }
         let (lead, a) = ("agent:h/s/lead", "agent:h/s/a");
-        let mut tell = |s: &mut State, from: &str, kind: &str| {
+        let tell = |s: &mut State, from: &str, kind: &str| {
             let mut e = sent(from, lead, kind);
             e.ts = old;
             s.apply(&e);
