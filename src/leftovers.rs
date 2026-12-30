@@ -302,7 +302,7 @@ fn may_on_record(
         return Err(format!("{tree} has an owner now, or is not in the scan"));
     }
     let persons_yes = matches!(stage, Some(Stage::GivenUp { .. }));
-    match crate::retire::needs_yes(s, &tree) {
+    match crate::retire::needs_yes(s, host, &tree) {
         Some(why) if !persons_yes => Err(why),
         _ => Ok(persons_yes),
     }
@@ -714,11 +714,17 @@ fn maker_of(s: &State, path: &str) -> Option<String> {
     Some(id)
 }
 
-/// The likely maker of the tree at `path` in the checkout `repo` while it is up, and who to ask
+/// The likely maker of the tree at `path` on `host` in the checkout `repo` while it is up, and who to ask
 /// next: the maker's own lead, else the repository's domain lead, else whoever its tells
 /// escalate to. Nobody for one that goes only on a person's yes: it is on the card at once.
-fn who(s: &State, path: &str, repo: &str, now: DateTime<Utc>) -> (Option<String>, Option<String>) {
-    if crate::retire::needs_yes(s, path).is_some() {
+fn who(
+    s: &State,
+    host: &str,
+    path: &str,
+    repo: &str,
+    now: DateTime<Utc>,
+) -> (Option<String>, Option<String>) {
+    if crate::retire::needs_yes(s, host, path).is_some() {
         return (None, None);
     }
     let maker = maker_of(s, path);
@@ -911,7 +917,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             settled(&w.state.path, known, SystemTime::now())
         })
         .map(|w| {
-            let (maker, lead) = who(s, &w.state.path, &w.state.repo, now);
+            let (maker, lead) = who(s, name, &w.state.path, &w.state.repo, now);
             Tree {
                 path: w.state.path.clone(),
                 maker,
@@ -1219,7 +1225,7 @@ mod tests {
                 s.apply(&event(&format!("e{i}"), 0, ActorKind::Host, body, None));
             }
             assert_eq!(s.coordinator(), Some(ROOT));
-            who(&s, "/w/dv-1", "/src/r", Utc::now()).1
+            who(&s, "h", "/w/dv-1", "/src/r", Utc::now()).1
         };
         assert_eq!(lead_of_maker(OWN).as_deref(), Some(OWN));
         assert_eq!(lead_of_maker(ROOT).as_deref(), Some(DOMAIN));
@@ -1605,8 +1611,9 @@ mod tests {
         const LEAD: &str = "agent:h/s/lead";
         const ROOT: &str = "agent:h/s/root";
         let now = Utc::now();
-        // Whom a pass asks, and whether `by` gets the tree that stands at `stage`.
-        let asked = || {
+        // Whom a pass asks, and whether `by` gets the tree that stands at `stage`; `from`: the
+        // host of a spawn that made a tree at the same path.
+        let asked = |from: Option<&str>| {
             let (d, _, tree, mut s) = nobodys_tree();
             for (i, (agent, level)) in [(LEAD, Level::DomainLead), (ROOT, Level::RootCoordinator)]
                 .into_iter()
@@ -1633,12 +1640,19 @@ mod tests {
                     s.apply(&event(&id, 1, ActorKind::Host, body, None));
                 }
             }
+            for e in from
+                .map(|h| crate::retire::spawned_at(h, &tree))
+                .into_iter()
+                .flatten()
+            {
+                s.apply(&e);
+            }
             let repo = d.path().join("co").display().to_string();
-            let (maker, lead) = who(&s, &tree, &repo, now);
+            let (maker, lead) = who(&s, "h", &tree, &repo, now);
             (d, tree, s, maker.or(lead))
         };
-        let goes = async |stage: Stage, by: &str| {
-            let (d, tree, s, _) = asked();
+        let goes_from = async |from: Option<&str>, stage: Stage, by: &str| {
+            let (d, tree, s, _) = asked(from);
             let root = d.path().canonicalize().unwrap();
             let mut ledger = Ledger::default();
             ledger.trees.insert(tree.clone(), stage);
@@ -1657,9 +1671,12 @@ mod tests {
             };
             let (ok, text) = answer_giveup(&s, &g, &root, None, None, now).await;
             assert_eq!(ok, !Path::new(&tree).exists(), "{text}");
-            assert!(ok || text.contains("person's yes"), "{text}");
+            // A spawn at the path, of whatever host, already keeps the tree off the list.
+            let why = ["person's yes", "has an owner now"][usize::from(from.is_some())];
+            assert!(ok || text.contains(why), "{text}");
             ok
         };
+        let goes = async |stage, by| goes_from(None, stage, by).await;
         let to_lead = || Stage::Lead {
             to: LEAD.into(),
             at: now,
@@ -1667,13 +1684,23 @@ mod tests {
         let card = || Stage::Card { asked: false };
         for line in sparing() {
             let _line = pretend(line);
-            assert_eq!(asked().3, None);
+            assert_eq!(asked(None).3, None);
             assert!(!goes(to_lead(), LEAD).await && !goes(to_lead(), ROOT).await);
             assert!(!goes(card(), ROOT).await);
             assert!(goes(Stage::GivenUp { at: now }, ROOT).await);
+            // A path is one place on one host: only this host's own spawn made the tree here.
+            let needs = |from| {
+                let (_d, tree, s, _) = asked(Some(from));
+                crate::retire::needs_yes(&s, "h", &tree).is_some()
+            };
+            assert!(needs("other") && !needs("h"));
+            assert_eq!(asked(Some("other")).3, None);
+            assert!(!goes_from(Some("other"), card(), ROOT).await);
+            assert!(!goes_from(Some("other"), to_lead(), LEAD).await);
+            assert_eq!(asked(Some("h")).3.as_deref(), Some(LEAD));
         }
         let _line = fleet_was_first();
-        assert_eq!(asked().3.as_deref(), Some(LEAD));
+        assert_eq!(asked(None).3.as_deref(), Some(LEAD));
         assert!(goes(to_lead(), LEAD).await && goes(card(), ROOT).await);
     }
 
@@ -1805,7 +1832,7 @@ mod tests {
             s.apply(&event(&format!("e{i}"), 0, ActorKind::Host, body, None));
         }
         let lead = Some(LEAD.to_string());
-        let ask = |s: &State, dir: &str| who(s, &format!("/w/{dir}"), "/src/r", Utc::now());
+        let ask = |s: &State, dir: &str| who(s, "h", &format!("/w/{dir}"), "/src/r", Utc::now());
         assert_eq!(ask(&s, "shots-dv-1"), (Some(MAKER.into()), lead.clone()));
         assert_eq!(ask(&s, "unnamed"), (None, None));
         let down = Known::AgentDown(AgentDown {
@@ -1861,14 +1888,17 @@ mod tests {
         // `o-r-lead` is that agent's own name, though `o-r` claims it too.
         assert_eq!(maker_of(&s, "/w/o-r-lead").as_deref(), Some(OLD));
         assert_eq!(
-            who(&s, "/w/o-r-lead", "/src/r", Utc::now()),
+            who(&s, "h", "/w/o-r-lead", "/src/r", Utc::now()),
             (None, Some(NEW.into()))
         );
         assert_eq!(
-            who(&s, "/w/unnamed", "/src/r", Utc::now()),
+            who(&s, "h", "/w/unnamed", "/src/r", Utc::now()),
             (None, Some(NEW.into()))
         );
-        assert_eq!(who(&s, "/w/unnamed", "/src/else", Utc::now()), (None, None));
+        assert_eq!(
+            who(&s, "h", "/w/unnamed", "/src/else", Utc::now()),
+            (None, None)
+        );
     }
 
     #[test]

@@ -1206,7 +1206,7 @@ impl Host {
             return;
         }
         // A tree an agent took over may be the person's from before the fleet (#2968).
-        let made = |s: &crate::state::Spawn| s.fleet_made().is_some_and(|w| scan::real(w) == t);
+        let made = |s: &crate::state::Spawn| crate::retire::made_here(s, &self.cfg.host, t);
         if !cx.state.spawns.values().any(made)
             && let Some(why) = crate::sweep::before_fleet(t)
         {
@@ -4500,6 +4500,39 @@ mod tests {
             let before = |w: &String| w.contains("before the fleet");
             assert!(wt.exists() && kept.iter().any(before), "{kept:?}");
         }
+        let kept = dead_pass(&host, &made, true).await;
+        assert!(went(&wt, &kept), "{kept:?}");
+    }
+
+    /// #2968: a path is one place on one host. Another host's spawn at the same path does not make
+    /// a person's tree the fleet's; this host's own does.
+    #[tokio::test]
+    async fn another_hosts_spawn_at_the_same_path_does_not_give_a_persons_tree_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host = dead_host(&root, full_fs).await;
+        let (co, own) = down_agents_tree(&host, &root, "gone", "gone from herdr", 25);
+        // The person's, which `worktree claim` marked for the agent.
+        let wt = root.join("persons");
+        let add = ["worktree", "add", "-q", "--detach", wt.to_str().unwrap()];
+        assert!(crate::worktree::git(&own, &add).is_some());
+        crate::sweep::mark(wt.to_str().unwrap(), "agent:h/s/gone");
+        crate::sweep::made_long_ago(&wt);
+        let made = [(co, wt.clone())];
+        let spawned = |from: &str| {
+            for e in crate::retire::spawned_at(from, wt.to_str().unwrap()) {
+                host.replica.lock().unwrap().append(&e).unwrap();
+            }
+        };
+        spawned("other");
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            let kept = dead_pass(&host, &made, true).await;
+            let before = |w: &String| w.contains("before the fleet");
+            assert!(wt.exists() && kept.iter().any(before), "{kept:?}");
+        }
+        spawned("h");
+        let _line = crate::since::tests::fleet_comes_later();
         let kept = dead_pass(&host, &made, true).await;
         assert!(went(&wt, &kept), "{kept:?}");
     }
