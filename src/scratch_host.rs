@@ -85,9 +85,12 @@ fn tmux_advice(temp: &Path, uid: u32, instance: &str, max: usize) -> String {
     if socket.as_os_str().len() <= max {
         return r#"set TMUX_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/af.XXXXXX")"#.to_string();
     }
+    // The folder in the line itself, written out: the command guard refuses a `kill-server`
+    // whose folder it cannot read there.
     format!(
         "set TMUX_TMPDIR=$(mktemp -d /tmp/af.XXXXXX), which is outside your scratch, so nobody \
-         but you ends that server (tmux -L {} kill-server) and then removes that folder",
+         but you ends that server, with that folder's path written out, not as a variable: \
+         TMUX_TMPDIR=<that folder> tmux -L {} kill-server, and then removes that folder",
         crate::mux::tmux_server_name(instance)
     )
 }
@@ -251,10 +254,9 @@ mod tests {
                 assert_eq!(said.contains("nobody but you"), outside, "{said}");
             }
             let long = tmux_advice(&temp(200), 1000, "default", max);
-            assert!(
-                long.contains("tmux -L agent-fleet-default kill-server"),
-                "{long}"
-            );
+            let ends = "with that folder's path written out, not as a variable: \
+                        TMUX_TMPDIR=<that folder> tmux -L agent-fleet-default kill-server";
+            assert!(long.contains(ends), "{long}");
         }
     }
 

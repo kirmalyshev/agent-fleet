@@ -5595,7 +5595,9 @@ It says so in one line at start, and then:
   `<TMUX_TMPDIR>/tmux-<uid>/agent-fleet-<instance>` (107 bytes on Linux, 103 on a Mac, the path
   resolved). The refusal advises `$(mktemp -d "${TMPDIR:-/tmp}/af.XXXXXX")`, or, where that
   would not fit, `$(mktemp -d /tmp/af.XXXXXX)`; that one is outside an agent's scratch, so only
-  its maker ends its server and removes it. T3Code only with a disposable config dir, Orca never.
+  its maker ends its server, in one line that names the folder written out, not as a variable
+  (`TMUX_TMPDIR=<that folder> tmux -L agent-fleet-<instance> kill-server`), and removes it.
+  T3Code only with a disposable config dir, Orca never.
 - **Repositories.** It connects only checkouts that are disposable too, so spawn, retire,
   merge, review, chores and tree locks reach no other.
 - **Does not run:** the disk sweep (timed, on low disk, or asked: `sweep` is answered
