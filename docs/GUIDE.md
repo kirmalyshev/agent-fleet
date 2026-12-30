@@ -694,7 +694,11 @@ the earliest:
   every path.
 - **Delete** is for the worktrees of that card and no other. The host looks at each again right before
   it goes. One used or changed since the card, or that you locked with `git worktree lock`, stays, and the coordinator and `agent-fleet doctor` say which and
-  why. An edited `.env` counts; a file edited in place inside an ignored folder is not seen. The branch stays; the files git ignores, such as `.env`, go with the folder.
+  why. An edited `.env` counts; a file edited in place inside an ignored folder is not seen. The files git
+  ignores, such as `.env`, go with the folder; the branch stays.
+- **A project with a cleanup script of its own** (`retire` in `fleet.toml`, `.agent-fleet/retire.sh` or
+  `.agent-fleet/hook`): that script removes the worktree and may remove more, such as the branch. The card
+  names the project. When the script is another one by the time you answer, the worktree stays.
 - **Keep**, or no answer: nothing goes, and you are not asked again.
 - **An answer in your own words deletes nothing**, also "Delete" typed by hand: only the option itself
   does. The coordinator gets your words with the paths, and tells you so. The card

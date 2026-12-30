@@ -27,6 +27,33 @@ pub(crate) struct Tree {
     pub repo: String,
     pub made: DateTime<Utc>,
     pub tip: String,
+    /// The project's own cleanup script, which removes the tree in the fleet's place; `None`: it
+    /// has none. The card names the projects that have one, and only this one may run.
+    pub script: Option<Script>,
+}
+
+/// A `retire::caller_script`, and the content of the file it names. What that file calls is not
+/// seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Script {
+    pub run: String,
+    pub sha256: String,
+}
+
+impl Script {
+    /// `run`: what `retire::caller_script` said for the checkout `repo`.
+    pub(crate) fn of(repo: &Path, run: Option<&str>) -> Result<Option<Self>, String> {
+        let Some(run) = run else {
+            return Ok(None);
+        };
+        let file = crate::fleet_config::command_in(repo, run).0;
+        let body = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let sum = ring::digest::digest(&ring::digest::SHA256, &body);
+        Ok(Some(Self {
+            run: run.into(),
+            sha256: sum.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
+        }))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +376,7 @@ pub(crate) mod tests {
             repo: "/co".into(),
             made: DateTime::from_timestamp(1_000_000, 0).unwrap(),
             tip: "a".into(),
+            script: None,
         }
     }
 

@@ -2280,7 +2280,9 @@ proofs of the idle-tree rule let go but its age, less those answered on the card
 line `- <name>: <path>` for each, as many as half an event holds; `options` are
 `Keep — you are not asked again` and `Delete — these <n> only`. The host keeps it in `old-trees.json`
 in its data directory (states and table: `Card` in `src/old_trees.rs`), written before the card is sent,
-with each tree's path, where that led, its time of making and tip; what was not sent goes again under the same event id.
+with each tree's path, where that led, its time of making, tip, and the project's own cleanup script
+(`retire::caller_script`, with a hash of the file it names) when it has one: that one removes the tree,
+may remove more, such as the branch, and the first line of `context` says so by the project's name; what was not sent goes again under the same event id.
 Only the Delete option word for word, as that card had it, answered by a person and no longer held,
 removes; the hub cannot tell a press from the same line typed. For any other words the coordinator's
 `ANSWER` tell says that nothing was deleted (after an earlier answer: that this one deletes nothing, and
@@ -2290,7 +2292,7 @@ this card for 30 days after its answer is read, not one: its host may be off for
 itself, tree by tree: it reads the answer again before each and right before the removal, and proves the
 tree again. While it does not follow the hub it has no answer: nothing goes and the state stays. One with
 another tip or time of making, used or changed later than the card's id was made
-(also a file git ignores, by its own time; an ignored folder counts as one entry), or whose path is a link by then, stays. So does one with any lock but the fleet's own
+(also a file git ignores, by its own time; an ignored folder counts as one entry), whose project's cleanup script is another one, or whose path is a link by then, stays. So does one with any lock but the fleet's own
 of an agent that is up in no instance here (`lockowner::owner_of`); for a program that is gone the reason
 names `git worktree unlock`. Such a lock also keeps a tree off the card. The host alone removes
 on this card: an agent's `retire` is refused as without it. A changed answer counts until every tree was looked at; a

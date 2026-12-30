@@ -262,6 +262,9 @@ test('the card about the worktrees from before the fleet reads as its names and 
     words: 'Their commits are pushed.',
     trees: [{name: 'login (shop)', path: '/w/shop: old/login'}, {name: 'cart', path: '/w/cart'}],
   });
+  // The words of a project's own cleanup script stand on the first line (#2968).
+  const words = "Their commits are pushed. Files git ignores, such as .env, go too. shop's own cleanup script runs too and may remove more, such as the branch.";
+  assert.deepEqual(oldTrees({cause, context: `${words}\n\n- cart: /w/cart`}), {words, trees: [{name: 'cart', path: '/w/cart'}]});
   assert.equal(oldTrees({cause: 'ownerless@studio', context}), null);
   assert.equal(oldTrees({context}), null);
   for (const other of [null, 'Words alone.', `${context}\nand one line more`]) assert.equal(oldTrees({cause, context: other}), null);

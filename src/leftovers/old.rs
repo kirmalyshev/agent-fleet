@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use super::Stage;
 use crate::event::{AskRaised, Known, MsgSent};
 use crate::host::Host;
-use crate::old_trees::{self, Card, Move, Raised, Said, Stayed, Tree};
+use crate::old_trees::{self, Card, Move, Raised, Said, Script, Stayed, Tree};
 use crate::state::State;
 use crate::worktree::{Idle, Ownership};
 
@@ -84,12 +84,19 @@ async fn look(eyes: &Eyes<'_>) -> Result<Vec<Tree>, String> {
     for (path, repo) in here {
         if answered.contains(path)
             || path.contains(char::is_control)
+            || repo.contains(char::is_control)
             || crate::retire::old_here(&state, eyes.host, path).is_none()
         {
             continue;
         }
         let (now, probe, pr_head) = (eyes.now, eyes.probe, eyes.pr_head);
         let at = Path::new(repo);
+        // What would remove it cannot be told: the card could not say it.
+        let Ok(script) = crate::retire::caller_script(at, eyes.machine)
+            .and_then(|run| Script::of(at, run.as_deref()))
+        else {
+            continue;
+        };
         let judged =
             crate::worktree::idle_by(at, path, &own, eyes.host, now, probe, pr_head, true).await;
         // Its line has its name and its path.
@@ -105,6 +112,7 @@ async fn look(eyes: &Eyes<'_>) -> Result<Vec<Tree>, String> {
                 repo: repo.into(),
                 made,
                 tip,
+                script,
             });
         }
     }
@@ -121,6 +129,28 @@ fn name(path: &str) -> &str {
     name.unwrap_or(path)
 }
 
+/// The projects of `trees` whose own cleanup script removes them: it may do more than the card
+/// says of the others.
+fn scripts(trees: &[Tree]) -> Option<String> {
+    let with = trees.iter().filter(|t| t.script.is_some());
+    let names: BTreeSet<&str> = with.map(|t| name(&t.repo)).collect();
+    let names: Vec<&str> = names.into_iter().collect();
+    let all = match names.as_slice() {
+        [] => return None,
+        [one] => {
+            return Some(format!(
+                "{one}'s own cleanup script runs too and may remove more, such as the branch."
+            ));
+        }
+        [a, b] => format!("{a} and {b}"),
+        [a, b, c] => format!("{a}, {b} and {c}"),
+        [a, b, c, more @ ..] => format!("{a}, {b}, {c} and {} more", more.len()),
+    };
+    Some(format!(
+        "The own cleanup scripts of {all} run too and may remove more, such as the branch."
+    ))
+}
+
 /// The card. Its text names every tree with its whole path; the board shows the first three by
 /// their names and opens the paths (`OldTrees` in `web/src/tabs/Inbox.tsx`).
 pub(crate) fn card(host: &str, trees: &[Tree]) -> AskRaised {
@@ -134,7 +164,12 @@ pub(crate) fn card(host: &str, trees: &[Tree]) -> AskRaised {
     };
     let whose = if one { "Its" } else { "Their" };
     let mut context =
-        format!("{whose} commits are pushed. Files git ignores, such as .env, go too.\n");
+        format!("{whose} commits are pushed. Files git ignores, such as .env, go too.");
+    // On the first line: the board takes each further one for a worktree.
+    if let Some(more) = scripts(trees) {
+        context += &format!(" {more}");
+    }
+    context.push('\n');
     for t in trees {
         let twice = trees.iter().filter(|o| name(&o.path) == name(&t.path));
         let project = match twice.count() {
@@ -163,6 +198,8 @@ pub(crate) fn card(host: &str, trees: &[Tree]) -> AskRaised {
 
 /// Also what the fleet's own removal of build output in a tree does to its times.
 const USED: &str = "it was used or changed since the card";
+
+const OTHER_SCRIPT: &str = "the project's cleanup script is another one than on the card";
 
 /// Whether a file git ignores in the tree at `path` changed at `at` (milliseconds) or later, or
 /// why that cannot be told. An `.env` is edited in place, which `last_used` does not see, and is
@@ -217,7 +254,7 @@ async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
     }
     let own = (eyes.own)().await?;
     let changed = AtomicBool::new(false);
-    let yes = |tip: &str| {
+    let yes = |tip: &str, script: Option<&str>| {
         if eyes.said(card) != Some(Said::Delete) {
             changed.store(true, Ordering::Relaxed);
             return Err(crate::sweep::Keep::plain("the answer changed"));
@@ -227,6 +264,10 @@ async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
         }
         if tip != t.tip {
             return Err(crate::sweep::Keep::plain("its last commit is another one"));
+        }
+        // The one that is about to run, not one read anew.
+        if Script::of(Path::new(&t.repo), script).as_ref() != Ok(&t.script) {
+            return Err(crate::sweep::Keep::plain(OTHER_SCRIPT));
         }
         // The answer may come long after the card. The id tells milliseconds.
         let at = card.at().timestamp_millis();
@@ -1007,6 +1048,102 @@ mod tests {
         assert!(ignored_since(&none, i64::MAX).unwrap_err().contains("git"));
     }
 
+    /// A project's own script removes in the fleet's place and may do more: only the one the card
+    /// named runs.
+    #[tokio::test]
+    async fn only_the_projects_script_the_card_named_removes_a_tree() {
+        let _line = since::fleet_comes_later();
+        const HOOK: &str = "#!/bin/sh\necho \"$2\" >> ran\ngit worktree remove \"$2\"\n";
+        let changed = format!("{HOOK}git branch -D a\n");
+        for (before, after, goes) in [
+            (Some(HOOK), Some(HOOK), true),
+            (Some(HOOK), Some(changed.as_str()), false),
+            (None, Some(HOOK), false),
+            (Some(HOOK), None, false),
+        ] {
+            let w = World::new(&["a"]);
+            let co = w.root.join("co");
+            let hook = co.join(".agent-fleet/hook");
+            std::fs::create_dir(co.join(".agent-fleet")).unwrap();
+            let put = |body: Option<&str>| match body {
+                Some(body) => crate::write_script(&hook, body),
+                None => drop(std::fs::remove_file(&hook)),
+            };
+            put(before);
+            let asked = w.asked().await;
+            let Card::Asked { trees, .. } = &asked else {
+                panic!()
+            };
+            assert_eq!(trees[0].script.is_some(), before.is_some());
+            let words = card("h", trees).context.unwrap();
+            let first = words.lines().next().unwrap();
+            assert_eq!(first.contains("co's own cleanup script"), before.is_some());
+            put(after);
+            w.say(&delete(1));
+            let done = w.follow(&asked).await;
+            let judged = done.judged().unwrap();
+            assert_eq!(w.stands(&["a"]), [!goes], "{judged:?}");
+            assert_eq!(co.join("ran").exists(), goes);
+            match goes {
+                true => assert_eq!(judged.gone, [w.path("a")]),
+                false => assert_eq!(judged.stayed[0].why, OTHER_SCRIPT),
+            }
+        }
+        // One the card could not name: the tree is not on it.
+        let w = World::new(&["a"]);
+        std::fs::create_dir(w.root.join("co/.agent-fleet")).unwrap();
+        std::fs::write(w.root.join("co/.agent-fleet/fleet.toml"), "[").unwrap();
+        assert_eq!(w.look().await, Ok(vec![]));
+    }
+
+    #[test]
+    fn the_first_line_of_the_card_names_the_projects_with_a_script_of_their_own() {
+        let first = |with: &[&str], without: &[&str]| {
+            let tree = |repo: &&str, script| Tree {
+                path: format!("/w/{repo}"),
+                real: format!("/w/{repo}"),
+                repo: format!("/co/{repo}"),
+                made: Utc::now(),
+                tip: "a".into(),
+                script,
+            };
+            let script = Script {
+                run: ".agent-fleet/hook retire".into(),
+                sha256: "0".into(),
+            };
+            let mut trees: Vec<Tree> = with.iter().map(|r| tree(r, Some(script.clone()))).collect();
+            trees.extend(without.iter().map(|r| tree(r, None)));
+            let text = card("h", &trees).context.unwrap();
+            // Every line but the first is a worktree, for the board.
+            assert!(text.lines().skip(2).all(|l| l.starts_with("- ")), "{text}");
+            text.lines().next().unwrap().to_string()
+        };
+        let plain = "Their commits are pushed. Files git ignores, such as .env, go too.";
+        assert_eq!(first(&[], &["shop", "blog"]), plain);
+        let more = "run too and may remove more, such as the branch.";
+        for (with, want) in [
+            (
+                &["shop", "shop"][..],
+                "shop's own cleanup script runs too and may remove more, such as the branch."
+                    .to_string(),
+            ),
+            (
+                &["shop", "blog"],
+                format!("The own cleanup scripts of blog and shop {more}"),
+            ),
+            (
+                &["a", "b", "c"],
+                format!("The own cleanup scripts of a, b and c {more}"),
+            ),
+            (
+                &["a", "b", "c", "d", "e"],
+                format!("The own cleanup scripts of a, b, c and 2 more {more}"),
+            ),
+        ] {
+            assert_eq!(first(with, &["api"]), format!("{plain} {want}"));
+        }
+    }
+
     /// Only the fleet's own lock, of an agent that is not up, says nothing against a tree: with
     /// any other it is on no card, and one locked since the card stays with whose lock it is.
     #[tokio::test]
@@ -1158,6 +1295,7 @@ mod tests {
             repo: repo.into(),
             made: Utc::now(),
             tip: "a".into(),
+            script: None,
         };
         let trees = [
             tree("/w/shop/login", "/code/shop"),
@@ -1222,6 +1360,7 @@ mod tests {
                 repo: "/co".into(),
                 made: Utc::now(),
                 tip: "a".into(),
+                script: None,
             };
             let raised = Raised::new(crate::event::new_id(), 1);
             let store = store(&dir);
@@ -1291,6 +1430,7 @@ mod tests {
             repo: "/co".into(),
             made: Utc::now(),
             tip: "a".into(),
+            script: None,
         }];
         let raised = Raised::new(crate::event::new_id(), 1);
         let id = raised.id.clone();

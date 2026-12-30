@@ -1323,9 +1323,9 @@ pub(crate) async fn reap_idle(
     reap_by(repo, path, own, host, now, probe, pr_head, machine, None).await
 }
 
-/// Asked with the tree's tip once every proof holds, right before the removal: does the person's
-/// yes still stand for this tree as it is now?
-pub(crate) type Yes<'a> = &'a (dyn Fn(&str) -> Result<(), Keep> + Sync);
+/// Asked with the tree's tip, and the repository's own script that is about to remove it, once
+/// every proof holds: does the person's yes still stand for this tree as it is now?
+pub(crate) type Yes<'a> = &'a (dyn Fn(&str, Option<&str>) -> Result<(), Keep> + Sync);
 
 /// `reap_idle`; with `yes` also for a tree from before the fleet.
 #[allow(clippy::too_many_arguments)]
@@ -1353,7 +1353,7 @@ pub(crate) async fn reap_by(
         kept => return Err(kept),
     };
     if let Some(yes) = yes {
-        yes(&tip).map_err(Idle::Keep)?;
+        yes(&tip, script.as_deref()).map_err(Idle::Keep)?;
     }
     if let Some(script) = script {
         let note = crate::retire::run_caller_script(repo, path, &script, &held)

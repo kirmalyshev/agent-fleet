@@ -8270,6 +8270,7 @@ console.log("ok");
             repo: "/co".into(),
             made: chrono::Utc::now(),
             tip: "a".into(),
+            script: None,
         };
         let host = Actor {
             kind: ActorKind::Host,
