@@ -1643,6 +1643,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 let here = doctor::rotate_refused_here(refused, &f);
                 f.extend(here);
             }
+            let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            f.extend(doctor::digest_findings(
+                &state,
+                &ctx.host_name(),
+                dir.as_deref(),
+                now,
+            ));
             let listed = state.coordinator().is_some();
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
             f.extend(doctor::free_lead_findings(&lead_watch::offered(
