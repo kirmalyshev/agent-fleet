@@ -1243,7 +1243,7 @@ the tell is retransmitted as usual. The recipient's host writes, once, a `msg.se
 with kind `UNREAD`, `re` = the tell, the tell's ref, and the text `[unread <age>: <recipient> is
 <idle|blocked|working with no turn boundary for <age>> and has not read it] <TYPE> <ref>: <text>`.
 Several such tells from one sender to one recipient go back as ONE letter, `re` = the oldest and
-`closes` = the others, with one line per tell in the text. A letter takes the oldest tells that fit one event; the rest go back on a later pass. The tell stays queued; that one event
+`closes` = the others, with one line per tell in the text; where they were not rung for different reasons, each line has its own. For a tell held for the coordinator's digest the reason names the digest and its window in seconds, also right after a start of the host (#2972). A letter takes the oldest tells that fit one event; the rest go back on a later pass. The tell stays queued; that one event
 only marks every tell it names (state `escalated`, dropped with the tell), and its id is derived
 from the tells' ids and `UNREAD`, so a retry of the same set is the same event, and a letter for tells already handed back is dropped. Status reports, informational tells (`ACK`, `INFO`, `FYI`) and the
 fleet's own `DEADLETTER` and `UNREAD` never go back. A `DONE`, `MERGED`, `READY` or `REPORT`
