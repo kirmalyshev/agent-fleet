@@ -482,7 +482,7 @@ pub(super) fn open_heads_now(
 pub(super) async fn ended_pr(bin: &str, repo: &str, pr: u64) -> Result<Option<super::Ended>> {
     use crate::event::PrPhase;
     let n = pr.to_string();
-    let fields = "state,headRefOid,baseRefName,statusCheckRollup";
+    let fields = "state,headRefOid,baseRefName,statusCheckRollup,title";
     let args = ["pr", "view", &n, "-R", repo, "--json", fields];
     let cmd = tokio::process::Command::from(command(bin, &args)?);
     let out = crate::kill::limited(cmd, Duration::from_secs(15)).await?;
@@ -521,7 +521,7 @@ pub(super) async fn ended_pr(bin: &str, repo: &str, pr: u64) -> Result<Option<su
             review: None,
             mergeable: None,
             ci: None,
-            title: None,
+            title: v["title"].as_str().and_then(crate::event::ForgeTitle::said),
         },
         pr: seen,
     }))

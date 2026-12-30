@@ -329,21 +329,32 @@ Then tell the person:
 5. What you installed and started, and in which herdr workspaces: `fleet hub`, `fleet host` and
    `coordinator`. With services, the hub and the host have no workspace: only `coordinator` is
    there. Settings are in the folder that setup named; `fleet.toml` there
-   says which agents run without asking. Rules of their own for the agents go into `rules.md` there.
-   The fleet's rules come with the program and are renewed with it.
+   says which agents run without asking.
 6. After the computer restarts, the fleet does not come back by itself. Ask your agent to run
    `agent-fleet setup` again. With services, the hub and the host do come back, the coordinator does
    not: the same command brings it.
 7. "Agents already running here? Ask your coordinator: which agents already run on this computer?"
-8. Once, after the first setup: "The fleet can also look through your repository and propose
-   improvements. Nothing starts by itself: when you want it, ask the coordinator. The look changes
-   nothing in your project. It is paid by your own subscription to Claude, Codex or another AI
-   program."
+8. Once, after the first setup: "You can ask the coordinator to look through your repository for
+   improvements. It uses your own AI subscription, nothing starts by itself, and the look changes
+   nothing."
 
 Say what you saw, not only that a command ended well.
 
 If they want the fleet to start by itself, ask, then follow
 [the guide for services](https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#run-the-hub-and-host-as-services).
+
+### If they ask
+
+For you, not to read out. `<settings>` is the folder that setup named.
+
+- Rules of their own for the agents: they go into `<settings>/rules.md`. The fleet's rules come with
+  the program and are renewed with it.
+- Which model the coordinator runs on: `model` under `[coordinator]` in `<settings>/fleet.toml`. Where
+  it is not set, nobody chose one. Then Claude in herdr runs on its own default model. With tmux, or
+  another program, it runs on that program's strongest profile in the same file; the profile's `args`
+  name the model. To change it, set that `model`: it counts from the coordinator's next start.
+- Limits on the agents' memory and processes: `agent-fleet setup --check` says whether there are any
+  and how to switch them on.
 
 ## Offer to watch for questions
 

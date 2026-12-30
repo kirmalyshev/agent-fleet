@@ -540,22 +540,82 @@ fn empty_of<'a>(
     agents.iter().copied().filter(unused).collect()
 }
 
-/// The one line `setup` and `doctor` say when a command of an agent here gets no limit.
-pub(crate) fn off_line(config_dir: Option<&Path>) -> Option<String> {
-    if cfg!(test) {
-        return None;
+/// Why a command of an agent here gets no limit.
+#[derive(Debug, PartialEq)]
+enum NoLimit {
+    /// The file that sets them cannot be read.
+    Unread(String),
+    /// This system cannot set one; `wanted`: they are switched on.
+    Cannot { why: String, wanted: bool },
+    /// The default, and a person's own choice.
+    SwitchedOff,
+}
+
+impl NoLimit {
+    fn of(limits: Result<Limits>, unavailable: impl FnOnce() -> Option<String>) -> Option<Self> {
+        match limits {
+            Err(e) => Some(Self::Unread(format!("{e:#}"))),
+            Ok(l) => unavailable()
+                .map(|why| Self::Cannot {
+                    why,
+                    wanted: !l.off(),
+                })
+                .or_else(|| l.off().then_some(Self::SwitchedOff)),
+        }
     }
-    let why = match read(config_dir, crate::platform::memory().total) {
-        Err(e) => format!("{e:#}"),
-        Ok(l) => match groups::unavailable() {
-            Some(why) => why,
-            None if l.off() => "switched off ([limits] on in fleet.toml)".to_string(),
-            None => return None,
-        },
-    };
-    Some(format!(
-        "agents here have no memory or process limit: {why}"
-    ))
+
+    fn here(config_dir: Option<&Path>) -> Option<Self> {
+        if cfg!(test) {
+            return None;
+        }
+        let limits = read(config_dir, crate::platform::memory().total);
+        Self::of(limits, groups::unavailable)
+    }
+
+    fn line(&self) -> String {
+        let why = match self {
+            Self::Unread(why) | Self::Cannot { why, .. } => why,
+            Self::SwitchedOff => "they are switched off",
+        };
+        format!("agents here have no memory or process limit: {why}")
+    }
+
+    /// Whether what the person's file asks for does not hold, or cannot be known. Else nobody asked
+    /// for a limit, and a run of `setup` has nothing to warn of.
+    fn against_the_file(&self) -> bool {
+        matches!(self, Self::Unread(_) | Self::Cannot { wanted: true, .. })
+    }
+
+    /// [`Self::line`] with what it means and the one step.
+    fn full(&self, config_dir: Option<&Path>) -> String {
+        let file = config_dir.map_or_else(
+            || "fleet.toml".to_string(),
+            |d| d.join("fleet.toml").display().to_string(),
+        );
+        let step = match self {
+            Self::Unread(_) => format!("Mend `[limits]` in {file}"),
+            Self::Cannot { .. } => "If that happens, run fewer agents at once".to_string(),
+            Self::SwitchedOff => {
+                format!("To limit them, set `on = true` under `[limits]` in {file}")
+            }
+        };
+        format!(
+            "{}. One that uses too much can slow or stop this computer. {step}",
+            self.line()
+        )
+    }
+}
+
+/// The one line `setup --check` and `doctor` say when a command of an agent here gets no limit.
+pub(crate) fn off_line(config_dir: Option<&Path>) -> Option<String> {
+    NoLimit::here(config_dir).map(|why| why.full(config_dir))
+}
+
+/// The line of a run of `setup`: only where the person's own setting does not hold.
+pub(crate) fn warning_line(config_dir: Option<&Path>) -> Option<String> {
+    NoLimit::here(config_dir)
+        .filter(NoLimit::against_the_file)
+        .map(|why| why.line())
 }
 
 /// The slice a merge gate runs in, and how the kernel says it ended something there.

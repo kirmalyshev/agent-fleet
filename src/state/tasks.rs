@@ -1544,6 +1544,12 @@ impl State {
                         && (next != current || existed)
                     {
                         let given = self.gives_tasks(&e.actor, &d.agent);
+                        if let Some(back) = self.given_back.get_mut(&d.agent) {
+                            back.remove(id);
+                            if back.is_empty() {
+                                self.given_back.remove(&d.agent);
+                            }
+                        }
                         let t = self.task_mut(id, &e.project, ts);
                         let last = t.last_held().map(str::to_string);
                         t.before = match (last, t.before.take()) {
@@ -1583,6 +1589,16 @@ impl State {
                     if let Some(Ok(next)) = self.checked_task_move(e)
                         && (next != current || existed)
                     {
+                        if let (Known::TaskUnassigned(_), TaskPhase::Owned { owner, .. }) =
+                            (k, &current)
+                            && self.agents.contains_key(owner)
+                        {
+                            let by_lead =
+                                e.actor.kind == ActorKind::Agent && self.above(&e.actor.id, owner);
+                            let back = super::GivenBack { by_lead, at: ts };
+                            let of = self.given_back.entry(owner.clone()).or_default();
+                            of.insert(id.to_string(), back);
+                        }
                         let t = self.task_mut(id, &e.project, ts);
                         let before_state = t.state();
                         // #2576: given back, it still says whom it is taken over from.

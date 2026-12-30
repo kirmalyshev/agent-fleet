@@ -242,6 +242,9 @@ pub(super) const DIGEST_CALM_KINDS: [&str; 14] = [
 pub struct TellDigestPlan {
     pub held: BTreeSet<String>,
     pub digest: Option<(Vec<String>, MsgSent)>,
+    /// While the window is not over: when it began, and the digest it began with (`None`: the
+    /// oldest tell's own time).
+    pub window_from: Option<(DateTime<Utc>, Option<String>)>,
 }
 
 /// The part of `MAX_EVENT_BYTES` a tell digest leaves for what is not its lines: the
@@ -560,6 +563,30 @@ impl State {
         self.mail.get(id).is_some_and(|m| m.msg.kind == TELL_DIGEST) && self.batched(id).is_empty()
     }
 
+    /// Whether a letter about the tell `id` that comes back late still has something to ring for:
+    /// the tell is unread, its sender is up, and a question has no answer yet. A STOP or HOLD
+    /// rings whoever sent it (#2714).
+    pub fn rings_late(&self, id: &str) -> bool {
+        let Some(mail) = self.mail.get(id) else {
+            return false;
+        };
+        let m = &mail.msg;
+        if m.kind == TELL_DIGEST {
+            return self.batched(id).iter().any(|id| self.rings_late(id));
+        }
+        // One in a digest that nobody read is unread too.
+        if mail.ended().is_some() {
+            return false;
+        }
+        if ["STOP", "HOLD"].contains(&m.kind.as_str()) {
+            return true;
+        }
+        let gone = m.from.starts_with("agent:") && !self.agents.contains_key(&m.from);
+        let answered = ["BLOCKED", "QUESTION"].contains(&m.kind.as_str())
+            && !self.waiting.values().any(|w| w.id == id);
+        !gone && !answered
+    }
+
     /// The last ring of the tell `id`, or of the digest standing for it.
     pub fn delivered_at(&self, id: &str) -> Option<DateTime<Utc>> {
         match self.mail.get(id)?.state() {
@@ -832,7 +859,8 @@ impl State {
         quiet: bool,
         untried: &dyn Fn(&str) -> Option<String>,
     ) -> Vec<(String, MsgSent)> {
-        type Group<'a> = (String, Vec<(&'a String, &'a Msg)>);
+        // The recipient's state, and each tell with why it was not rung.
+        type Group<'a> = (String, Vec<(&'a String, &'a Msg, Option<String>)>);
         let mut groups: BTreeMap<(&str, &str), Group> = BTreeMap::new();
         for (id, m, delivered) in self
             .queued()
@@ -871,7 +899,8 @@ impl State {
             // An agent that just turned idle or blocked has had no chance to read yet: give it
             // `UNREAD_ESCALATE` from the delivery (which working<->idle flaps do not reset).
             let grace = delivered.is_some_and(|d| now - d >= UNREAD_ESCALATE);
-            let why = match a.state {
+            let mut unrung = None;
+            let is = match a.state {
                 AgentState::Working if now - a.since >= WORKING_HUNG => {
                     let t = now - a.since;
                     format!(
@@ -894,47 +923,55 @@ impl State {
                         && !m.silent()
                         && now - m.since.max(a.since) >= UNREAD_ESCALATE =>
                 {
-                    let state = match a.state {
-                        AgentState::Blocked => "blocked",
-                        _ => "idle",
-                    };
-                    match untried(id) {
-                        Some(why) => format!("{state} (not rung: {why})"),
-                        None => format!("{state} (ring not delivered)"),
+                    unrung = Some(match untried(id) {
+                        Some(why) => format!(" (not rung: {why})"),
+                        None => " (ring not delivered)".into(),
+                    });
+                    match a.state {
+                        AgentState::Blocked => "blocked".into(),
+                        _ => "idle".into(),
                     }
                 }
                 AgentState::Blocked | AgentState::Idle | AgentState::Done => continue,
             };
             groups
                 .entry((m.from.as_str(), to))
-                .or_insert_with(|| (why, Vec::new()))
+                .or_insert_with(|| (is, Vec::new()))
                 .1
-                .push((id, m));
+                .push((id, m, unrung));
         }
         groups
             .into_iter()
-            .map(|((from, to), (why, mut tells))| {
-                tells.sort_by_key(|(id, m)| (m.since, *id));
-                let line = |(_, m): &(&String, &Msg)| {
+            .map(|((from, to), (is, mut tells))| {
+                tells.sort_by_key(|(id, m, _)| (m.since, *id));
+                // One reason for all is said once; else each tell's line has its own.
+                let same = tells.iter().all(|t| t.2 == tells[0].2);
+                let why = match &tells[0].2 {
+                    Some(unrung) if same => format!("{is}{unrung}"),
+                    _ => is.clone(),
+                };
+                let line = |(_, m, unrung): &(&String, &Msg, Option<String>)| {
                     let age = now - m.since;
                     format!(
-                        "{} {} ({}h{:02}m): {}",
+                        "{} {} ({}h{:02}m){}: {}",
                         m.kind,
                         m.reference,
                         age.num_hours(),
                         age.num_minutes() % 60,
+                        unrung.as_deref().filter(|_| !same).unwrap_or_default(),
                         m.text
                     )
                 };
                 // The oldest that fit one written event; the rest go back on a later pass.
                 let lines: Vec<(&String, String)> = tells.iter().map(|t| (t.0, line(t))).collect();
                 tells.truncate(digest_fit(&lines).max(1));
-                let text = if let [(_, m)] = tells.as_slice() {
+                let text = if let [(_, m, unrung)] = tells.as_slice() {
                     let age = now - m.since;
                     format!(
-                        "[unread {}h{:02}m: {to} is {why} and has not read it] {} {}: {}",
+                        "[unread {}h{:02}m: {to} is {is}{} and has not read it] {} {}: {}",
                         age.num_hours(),
                         age.num_minutes() % 60,
+                        unrung.as_deref().unwrap_or_default(),
                         m.kind,
                         m.reference,
                         m.text
@@ -947,13 +984,13 @@ impl State {
                         lines.join("\n")
                     )
                 };
-                let first = tells[0];
+                let first = &tells[0];
                 let letter = MsgSent {
                     to: from.into(),
                     kind: UNREAD.into(),
                     reference: first.1.reference.clone(),
                     text,
-                    closes: tells[1..].iter().map(|(id, _)| (*id).clone()).collect(),
+                    closes: tells[1..].iter().map(|(id, ..)| (*id).clone()).collect(),
                     group: None,
                 };
                 (first.0.clone(), letter)
@@ -1019,7 +1056,8 @@ impl State {
     /// wait until the previous digest's window ends. The digest lists sender, kind,
     /// ref, text and event id, oldest first, and `closes` every tell it represents. `apart`: a
     /// tell another letter already stands for, or that rings as itself: it is neither held nor
-    /// in the digest, so it stops no other (#2972).
+    /// in the digest, so it stops no other (#2972). A digest dated after `now` (a clock that was
+    /// off) starts no window: it would hold every tell until that date.
     pub fn tell_digest(
         &self,
         host: &str,
@@ -1070,17 +1108,20 @@ impl State {
         batch.sort_by_key(|(id, m)| (m.since, *id));
         let last_digest = self
             .mail
-            .values()
-            .filter(|m| m.msg.kind == TELL_DIGEST && self.recipient(&m.msg.to) == Some(root))
-            .map(|m| m.msg.since)
+            .iter()
+            .filter(|(_, m)| m.msg.kind == TELL_DIGEST && self.recipient(&m.msg.to) == Some(root))
+            .map(|(id, m)| (m.msg.since, Some(id.clone())))
+            .filter(|(since, _)| *since <= now)
             .max();
         // The window runs from the later of the last digest and this batch's oldest tell: a
         // lone tell rings as itself and writes no digest, so after a quiet spell the next one
         // still waits a full window from its own send.
-        let window_start = batch
-            .first()
-            .map(|(_, m)| last_digest.map_or(m.since, |d| d.max(m.since)));
-        if window_start.is_some_and(|since| now - since < window) {
+        let window_from = batch.first().map(|(_, m)| (m.since, None)).max(last_digest);
+        if window_from
+            .as_ref()
+            .is_some_and(|(at, _)| now - *at < window)
+        {
+            plan.window_from = window_from;
             return plan;
         }
         // A digest of one tell is that tell in another envelope (#456): it goes direct.
@@ -2986,6 +3027,26 @@ mod tests {
             s.escalations("h", now, false, &|_| None).is_empty(),
             "all three marked"
         );
+    }
+
+    /// #2972: in one letter each tell has its own reason, not that of the oldest.
+    #[test]
+    fn a_letter_about_a_held_and_a_rung_tell_gives_each_its_own_reason() {
+        let now = Utc::now();
+        let mut s = esc_state("idle", 30, now);
+        for id in ["held", "rung"] {
+            esc_tell(&mut s, id, now);
+        }
+        let msg = s.mail["held"].msg.clone();
+        s.mail.insert("held".into(), crate::tell::Mail::sent(msg));
+        let held = |_: &str| Some("it waits for a digest".to_string());
+        let got = s.escalations("h", now, false, &held);
+        assert_eq!(got.len(), 1);
+        let lines: Vec<&str> = got[0].1.text.lines().collect();
+        assert!(lines[0].contains("is idle and has not read 2"), "{lines:?}");
+        let of = |id: &str| *lines.iter().find(|l| l.contains(id)).unwrap();
+        assert!(of("x#held").contains("(not rung: it waits for a digest)"));
+        assert!(!of("x#rung").contains("digest"), "{lines:?}");
     }
 
     #[test]

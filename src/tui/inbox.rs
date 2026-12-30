@@ -112,8 +112,9 @@ fn recommended(ask: &Ask) -> Option<usize> {
     })
 }
 
-/// Whether `option` asks the person to write something, so it is never sent bare. The marked yes of
-/// a merge card never does: the hub refuses such a card by the same rule.
+/// Whether `option` asks the person to write something, so it is never sent bare: the asker says
+/// so, or its words do (`wants_note`), as on the board. The marked yes of a merge card never does:
+/// the hub refuses such a card by the same rule.
 pub(super) fn needs_words(ask: &Ask, option: &str) -> bool {
     ask.note_options.iter().any(|o| o == option) || crate::state::wants_note(option)
 }

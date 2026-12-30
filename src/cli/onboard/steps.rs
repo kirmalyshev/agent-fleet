@@ -26,6 +26,7 @@ use super::merge_mode;
 use super::proof;
 use super::run::{self, Agreed, Journal, Step};
 use super::shift::At;
+use super::still;
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
 use super::{
@@ -47,7 +48,7 @@ use crate::program::start::claude_setup;
 use crate::seat::{At as SeatAt, Read, Seat};
 use crate::state::{Spawn, State};
 use crate::store::Store;
-use crate::{agent_id, forge, kill, lean, orphanpr, queued, rotate, setup, spawn};
+use crate::{agent_id, forge, kill, lean, orphanpr, queued, rotate, setup, since, spawn};
 
 /// What a person gives on the command line in place of an answer.
 #[derive(Default)]
@@ -1035,8 +1036,9 @@ fn model_of(args: &[String]) -> Option<&str> {
     None
 }
 
-/// What the coordinator runs on, and the line that changes it: it works all day, on a model that
-/// may cost more than the person expects.
+/// What the coordinator runs on, and the line that changes it. Only where `[coordinator] model`
+/// is set: without it nobody chose, and `setup --guide` has what an agent answers when asked. No
+/// profile on that model: the line shows the one it runs on instead.
 fn say_model(dir: &Path, on: &str) {
     say(fyi(format!(
         "the coordinator runs on {on}; to change it, set `model` under `[coordinator]` in \
@@ -2050,9 +2052,11 @@ fn seat_lets_remove(data: &Path) -> Result<()> {
     }
 }
 
+/// Waits until the host reports `slug`, and says so where it has not yet: one that runs reports a
+/// repository connected just now with its next heartbeat.
 async fn served(ctx: &Ctx, slug: &str) {
     let name = ctx.host_name();
-    let seen = until(REPORT_WAIT, async || {
+    let reported = async || {
         let s = state(ctx).await?;
         s.hosts
             .get(&name)?
@@ -2060,10 +2064,17 @@ async fn served(ctx: &Ctx, slug: &str) {
             .iter()
             .any(|r| r == slug)
             .then_some(())
-    })
-    .await;
+    };
+    let mut seen = reported().await;
+    if seen.is_none() {
+        say(pending(format!(
+            "waiting for this computer's host to report {slug}, up to a minute"
+        )));
+        seen = until(REPORT_WAIT, reported).await;
+    }
     match seen {
-        Some(()) => say(good(format!("the host serves {slug}"))),
+        // Nothing for a person to do or to know.
+        Some(()) => {}
         None => say(note(format!("the host does not report {slug} yet"))),
     }
 }
@@ -2197,14 +2208,9 @@ async fn coordinator(
         match how {
             Some(Coordinator::PromptFile) if socket.is_some() => {
                 let pane = panes.start(Role::Coordinator, &folder, &env).await?;
-                let model = fleet_config::coordinator_model(dir)?;
-                say_model(
-                    dir,
-                    &match &model {
-                        Some(m) => format!("the model `{m}`"),
-                        None => format!("{program}'s own default model"),
-                    },
-                );
+                if let Some(model) = fleet_config::coordinator_model(dir)? {
+                    say_model(dir, &format!("the model `{model}`"));
+                }
                 let args = ["coordinator", program, "--pane", &pane];
                 let ran = run_own(ctx, &folder, socket, &args);
                 let exe = Program::of(program).map_or(program, |p| p.process);
@@ -2226,16 +2232,18 @@ async fn coordinator(
                 let wanted = fleet_config::coordinator_model(dir)?;
                 let profile = strongest_profile(&fleet, program, wanted.as_deref())
                     .with_context(|| format!("no profile of {program} in fleet.toml"))?;
-                let model = fleet.profiles.get(&profile).and_then(|p| model_of(&p.args));
-                say_model(
-                    dir,
-                    &match model {
-                        Some(m) => format!("the model `{m}` (profile `{profile}`)"),
-                        None => {
-                            format!("the profile `{profile}`, on {program}'s own default model")
-                        }
-                    },
-                );
+                if wanted.is_some() {
+                    let model = fleet.profiles.get(&profile).and_then(|p| model_of(&p.args));
+                    say_model(
+                        dir,
+                        &match model {
+                            Some(m) => format!("the model `{m}` (profile `{profile}`)"),
+                            None => {
+                                format!("the profile `{profile}`, on {program}'s own default model")
+                            }
+                        },
+                    );
+                }
                 let me = format!("agent:{}/{session}/me", ctx.host_name());
                 let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
                 // Only one that was not there before this start is this start's.
@@ -2466,16 +2474,16 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// Says once in a run that agents here get no memory or process limit, where they get none: among
-/// the marked lines, so each way through a run says it before its sentences.
+/// Says once in a run that the limits the person switched on do not hold. That nobody asked for any,
+/// the default, is left to `setup --check` and `doctor`.
 pub(super) fn say_limits(ctx: &Ctx) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if SAID.swap(true, Relaxed) {
         return;
     }
     let config = fleet_config::machine_dir(&ctx.cli.instance);
-    if let Some(line) = crate::limits::off_line(config.as_deref()) {
-        say(fyi(line));
+    if let Some(line) = crate::limits::warning_line(config.as_deref()) {
+        say(note(line));
     }
 }
 
@@ -2623,6 +2631,13 @@ async fn steps(
         wait_for_enter()?;
     }
     let found: Vec<&str> = agents.iter().map(|a| a.kind).collect();
+    // Before a hub or a host: a host that finds no line and cannot write one does not start.
+    if let Err(e) = since::setup_begins(&ctx.paths.dir) {
+        return Err(match e.downcast::<since::Unwritten>() {
+            Ok(e) => Halt::failed(e.why, e.way_out),
+            Err(e) => e,
+        });
+    }
     std::fs::create_dir_all(&ctx.paths.dir)
         .with_context(|| format!("create {}", ctx.paths.dir.display()))?;
     journal.begin()?;
@@ -2743,13 +2758,15 @@ async fn steps(
         say(line);
     }
     let first_end = run::first_end_due(&ctx.paths.dir)?;
-    if first_end {
-        say(closing::own_rules(dir));
-    }
     if chat::seated(&ctx.paths.dir) {
         println!("{}", chat::SEATED);
     }
     show_board(ctx, &url, person).await?;
+    // Read anew: a move into T3 Code may have changed it since it was seen up.
+    let up = (self::state(ctx).await).is_some_and(|s| s.coordinator().is_some());
+    if let Some(line) = board::talk(up, chat::home(&ctx.paths.dir)) {
+        println!("{line}");
+    }
     println!();
     let signed_out: Vec<&str> = agents
         .iter()
@@ -3074,6 +3091,10 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     let stays = || {
         let brew = crate::cmdline::homebrew().is_some();
         println!("{}", kept(dir, &ctx.paths.dir, brew));
+        if let Some(line) = still::removed(&ctx.cli.instance, &ctx.paths.dir)? {
+            println!("{line}");
+        }
+        Ok(())
     };
     if made.panes.is_empty() && made.server.is_none() {
         take_skill_away(&ctx)?;
@@ -3098,8 +3119,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             remove_services(&ctx)?;
             run::forget_shift(&ctx.paths.dir)?;
         }
-        stays();
-        return Ok(());
+        return stays();
     }
     ctx.cli.hub = Some(hub_url(&ctx, None));
     let kind = match made.mux {
@@ -3307,8 +3327,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     run::forget_shift(&ctx.paths.dir)?;
     board::forget(&ctx.paths.dir);
     take_skill_away(&ctx)?;
-    stays();
-    Ok(())
+    stays()
 }
 
 #[cfg(test)]

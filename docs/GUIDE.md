@@ -51,6 +51,12 @@ agent-fleet doctor --comeback          # if the multiplexer's server ended now, 
 `doctor` also says which profiles could not start an agent now and why, what would start instead,
 whose limits are not known, and when a program's limit windows changed.
 
+One of its first lines says since when this computer has a fleet. That is written down once, in
+`fleet-since.json` in the data folder, for every instance under your account: by `setup`, or by the
+host at its first start. A restart or an update does not change it; `setup --remove` of the last
+instance ends it. A computer whose home folder is shared with another one shares the file too: the
+first of the two to start a fleet sets the time for both. No cleanup reads it yet.
+
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
 an empty quota), agent-fleet reads its screen, names the cause and sends a message to the agent's
 lead, or to the agent you made coordinator. agent-fleet types each message into the recipient's
@@ -1496,10 +1502,11 @@ that the pid is gone.
 
 Whatever goes wrong in the move (no `busctl`, no service manager, a manager that does not answer),
 the command runs, with no limit; after two failures in a row an agent's commands do not try for a
-minute, and the host logs why. With no user service manager (a container), with the older layout
-of control groups (v1 or hybrid), and on macOS, there is no limit, and `setup` and `doctor` say
-so. A manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the
-kernel itself to end it whole (`memory.oom.group`).
+minute, and the host logs why. With no user service manager (a container), with the older layout of
+control groups (v1 or hybrid), and on macOS, there is no limit: `setup --check` and `doctor` say
+so. `setup` itself warns only where `[limits]` is switched on and cannot work, or cannot be read. A
+manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the kernel
+itself to end it whole (`memory.oom.group`).
 
 A command ended for memory shows only `Killed` and exit 137, so `hook unread` tells the agent at
 its next tool call: a limit ended it, run it smaller or in parts. It names the agent's own limit
@@ -1623,6 +1630,31 @@ show each tell twice.
 - An agent that keeps asking for permissions (3 prompts in 15 min, or one waiting 15 min) is
   told to its lead once, and shows in `ps` and `doctor`. Questions it puts to you are not counted.
   Nothing is changed: its level stays as its profile set it.
+- A `claude` the fleet widens to no questions (no fleet does yet) is refused more, with the
+  allowed form named. Refused: deleting outside its own worktree and `$TMPDIR`, or either of them
+  whole, or the worktree's `.git`; a push by force, one that deletes, or one to the default
+  branch; `git reset` or `git clean` in another repository; `gh pr merge`, `gh repo archive`,
+  whatever `gh` deletes and `gh api` that writes; a `find` that would delete the worktree's `.git`
+  with the rest; removing another worktree, `git branch -D`,
+  `git stash drop` and `clear`; `rsync --delete` where any plain word after the first lies outside,
+  since it may be the destination (write an option's value as `--option=value`); and whatever the guard cannot read in such a place. A shell line
+  of `Monitor` is judged too, and a hook that cannot run refuses the call.
+  **What it does not see:** sending and paying (a mail, a message, a paid or foreign service is an
+  ordinary command to it); what a script, a `make`, `npm` or `just` target or a build deletes or
+  pushes; `python -c`, `node -e` and other languages; git and shell aliases, functions, a command
+  name from a variable, text piped to `sh`, a here-document fed to a shell or a `$(…)` inside
+  one; a command behind a runner it does not know (`parallel rm`, `flock`, `su -c`,
+  `coproc`, `ionice`, `busybox`, `docker exec c rm -rf /x`); what another tool deletes in its own place (`docker volume rm`,
+  `kubectl delete`, `aws s3 rm`, `terraform destroy`, `psql -c "drop table x"`); `>` over a file,
+  `Write` and `Edit`, `mv`, `truncate`, `dd`, `git rm`, `git checkout` and `git restore`;
+  `git stash pop` (the stash is shared, so it can take another agent's), `git branch -M` and `-f`,
+  `git update-ref -d`, `git gc --prune`, `git reflog expire`, `rsync --remove-source-files`;
+  other `gh` writes (`secret set`, `workflow run`, `release create`, `repo edit`,
+  `pr close --delete-branch`); another forge client, `curl`, the web or an MCP tool; a `cd` that
+  fails, may not run (`[ -d x ] && cd sub; …`, `cd sub & …`, `cd sub | …`) or happens in a loop, a
+  function or a sourced file: what follows is judged as if it had run once, where it stands. A hook that runs past its time limit passes,
+  and the agent can edit the settings file that names it. It guards against a slip, not against an
+  agent that wants round it. A comment that itself spells a refused command is refused too.
 - An Antigravity profile with `--mode auto` needs a terminal sandbox. Where the host has none,
   the agent runs and asks at each command: its lead is told why, and `doctor` names the host
   until a later start has one. The fleet changes no system setting.
@@ -1636,9 +1668,18 @@ show each tell twice.
   `agent-fleet` off or cannot be read (`agy plugin enable agent-fleet`), or where the
   repository's `.agents/plugins.json` excludes it. Nor is an `agy` older than 1.6.5, the oldest
   seen to load such a plugin, or one whose `--version` cannot be read (`agy update`). An agent in
-  place, in a checkout of its own, gets no such folder. Holes: agy lets a call pass when its hook
-  takes over 30 s; the agent can edit the files; the plugin switched off while agy runs stays off
-  unseen; and the version asked is of the host's `agy`, not of one a profile's own PATH finds.
+  place, in a checkout of its own, gets no such folder; one that is started there with
+  `--dangerously-skip-permissions` runs with no question and no guard, so its lead is told once and
+  `doctor` names it with its host: use a worktree, or a lower level. Holes: agy lets a call pass
+  when its hook takes over 30 s (#2941); the agent can edit the files (#2948); the plugin switched
+  off while agy runs stays off unseen; and the version asked is of the host's `agy`, not of one a
+  profile's own PATH finds.
+  An `agy` whose profile starts it with `--dangerously-skip-permissions` is also refused what a
+  widened `claude` is (above), judged by its own worktree and scratch folder. Each start writes the
+  hook of its own level anew, and one that cannot be written keeps `agy` from starting. The same
+  holes hold there, and with no question asked they weigh more: a hook over its 30 s lets the call
+  pass (#2941), the agent can edit the plugin (#2948), and `agy`'s own tools that write or delete
+  files are not asked about.
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.
   The same `hooks` block works in Devin's user config, `~/.config/devin/config.json`, for every
@@ -1861,6 +1902,12 @@ running, or the command fails. A `--dry-run` or a failed tick does not count.
 Without the tick, red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is not
 refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
+Relayed tells to the coordinator go out as one digest per window (`[tells] digest_sec`, 300 seconds
+unless set). When two or more have waited over two windows and were not rung, `doctor` shows an
+`undelivered` finding with their number, since when, and the host that owes the digest. Only on the
+coordinator's host does it know that host's window: elsewhere it takes the default and says so, so a
+host with a longer window may be named there too early.
+
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
 role to a fresh session in the same herdr pane under the same name. A coordinator that sits in a
 chat in T3 Code is not rotated: for a fresh chat, in a terminal, `agent-fleet coordinator move
@@ -2033,7 +2080,7 @@ others.
 | 1 Inbox | What waits for you, in the board's words: the questions, "Blocks work" first, then the oldest; what a goal asks (reached? new words? a wait on you, a new goal to start); the answered questions, "Approved" for an approval | `Enter` open a question; then `1`–`9` pick, `w` your own words, `A` approve with your words (on a card that marks the yes to a merge, `A` or that option's number: the merges and their commits are asked back, and your own words approve none), `n` the next one, `Esc` back. What a goal asks is answered on the board: `o` |
 | 2 Goals | By project, in the board's order: who leads it, tasks done, when it last moved; below, when it is reached, what waits, what is blocked, the lead's last words | `Enter` its questions, `t` its tasks, `p` its lead's pane, `L` give it to a lead (`goal give`; the leads who are up stand there and `Tab` completes them) |
 | 3 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch; below, what holds the chosen one up | `Enter` or `p` its pane, `m` send a message (`tell`), `R` set or clear its role, `H` hand it off (`handoff --to`) |
-| 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title | `Enter` or `p` its owner's pane, `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `w` / `W` add / remove a task it waits for |
+| 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title; a goal's own list (`t` on Goals) has its failed tasks too | `Enter` or `p` its owner's pane, `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `w` / `W` add / remove a task it waits for |
 | 6 Work: Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
 | 6 Work: Resources | Locks the hosts report, who holds and who waits, limits, quotas | `L` add a limit, `U` remove the selected one |
 | 6 Work: Flow | The pull requests that wait for a reviewer, oldest first, and why; each project's time from ready to merged | |

@@ -264,6 +264,11 @@ fn file(data_dir: &Path) -> PathBuf {
     data_dir.join("setup-record.json")
 }
 
+/// Whether `setup` has ever run on this instance.
+pub(super) fn recorded(data_dir: &Path) -> std::io::Result<bool> {
+    file(data_dir).try_exists()
+}
+
 impl Record {
     /// A file that cannot be read is an error: never taken as empty.
     pub(crate) fn load(data_dir: &Path) -> Result<Self> {

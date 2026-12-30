@@ -587,6 +587,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
         checkout: &co,
         hub_now: &hub_now,
         tick: std::time::Duration::from_secs(1),
+        place: merge::Place::now(),
     };
     let say = |l: String| eprintln!("{l}");
     let state = brake_state(ctx).await?;
@@ -779,6 +780,7 @@ async fn merge_one(
         checkout: &co,
         tick: tick(),
         gh_limit: crate::forge::LIMIT,
+        place: merge::Place::now(),
     };
     let merged = loop {
         let out = merge::run(&ask, &|l| eprintln!("{l}")).await;
@@ -796,6 +798,7 @@ async fn merge_one(
     match merged {
         Ok(m) => {
             println!("{}", merge::merged_line(&repo, pr, &m));
+            let seen = m.seen(&repo, pr);
             if let Some(done) = merge::terminal_done(&repo, pr, m, skip_review) {
                 let body = Known::MergeDone(done);
                 if let Err(e) = async {
@@ -806,6 +809,7 @@ async fn merge_one(
                 {
                     eprintln!("merged, but merge.done was not logged: {e:#}");
                 }
+                write_seen(ctx, seen).await;
             } else {
                 eprintln!("{}", merge::queued_note(&repo, pr, sha));
             }
@@ -823,12 +827,25 @@ async fn merge_one(
                 {
                     eprintln!("merge.done was not logged: {e:#}");
                 }
+                write_seen(ctx, gone.seen(&repo)).await;
             }
             eprintln!("{e:#}");
             std::process::exit(1);
         }
     }
     Ok(())
+}
+
+/// The `pr.state` of a merge, one try: refused, the PR is merged all the same.
+async fn write_seen(ctx: &Ctx, seen: Option<event::PrState>) {
+    let Some(seen) = seen else { return };
+    let write = async {
+        let e = Envelope::new(ctx.me().await?, &ctx.cli.project, Known::PrState(seen));
+        ctx.write(e).await
+    };
+    if let Err(e) = write.await {
+        eprintln!("merged, but its title was not logged: {e:#}");
+    }
 }
 
 /// [`merge::Ask::tick`] of the merge command: 1 s, or the shorter one a test sets, so that it need

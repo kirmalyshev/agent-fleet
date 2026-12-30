@@ -40,6 +40,18 @@ impl Asks {
     }
 }
 
+/// What is said of an agent at its program's widest level in a checkout of its own, where the
+/// fleet writes no guard hook.
+pub(crate) const UNGUARDED: &str = "it runs with no question and no guard, in a person's own \
+checkout, as its profile says. The way out is a worktree, or a lower level in the profile";
+
+/// Whether the host of `id` said that of its present life.
+pub(crate) fn unguarded(s: &State, id: &str) -> bool {
+    let life = s.agents.get(id).map(|a| &a.life);
+    let asks = s.permission_asks.get(id);
+    asks.is_some_and(|p| p.unguarded && life == Some(&p.life))
+}
+
 /// The prompts of `id`'s life within [`WINDOW`], questions left out.
 pub(crate) fn times(s: &State, id: &str, now: DateTime<Utc>) -> usize {
     let life = s.agents.get(id).map(|a| &a.life);
@@ -251,6 +263,51 @@ mod tests {
     }
 
     #[test]
+    fn one_with_no_question_and_no_guard_is_named_while_it_lives() {
+        let (mut s, _) = case();
+        let named = |s: &State| {
+            let found = crate::doctor::findings(s, after(120)).into_iter();
+            found.filter(|f| f.kind == "unguarded").collect::<Vec<_>>()
+        };
+        assert!(named(&s).is_empty());
+        s.apply(&state(60, AgentState::Blocked));
+        s.apply(&signal(66, "permission", None));
+        s.apply(&signal(70, "unguarded", None));
+        // It ends no stop.
+        assert_eq!(s.episodes[A].cause, EpisodeCause::Permission);
+        let found = named(&s);
+        assert_eq!(found.len(), 1);
+        let detail = &found[0].detail;
+        for word in ["on h", "no question", "no guard", "worktree", "lower level"] {
+            assert!(detail.contains(word), "{word}: {detail}");
+        }
+        s.agents.get_mut(A).unwrap().life = "another".into();
+        assert!(named(&s).is_empty());
+    }
+
+    /// The wire rule: an older binary's record and state still read, and say nothing.
+    #[test]
+    fn what_an_older_binary_wrote_names_no_missing_guard() {
+        let (mut s, _) = case();
+        s.apply(&signal(70, "unguarded", None));
+        let mut v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["permission_asks"][A]["unguarded"], true);
+        let asks = v["permission_asks"][A].as_object_mut().unwrap();
+        asks.remove("unguarded");
+        let back: State = serde_json::from_value(v).unwrap();
+        assert!(!unguarded(&back, A));
+
+        let mut v = serde_json::to_value(crate::starts::Record {
+            asks_nothing: true,
+            ..Default::default()
+        })
+        .unwrap();
+        v.as_object_mut().unwrap().remove("asks_nothing").unwrap();
+        let back: crate::starts::Record = serde_json::from_value(v).unwrap();
+        assert!(!back.asks_nothing);
+    }
+
+    #[test]
     fn a_tell_of_it_is_marked() {
         let mut s = asked(3, "Bash");
         let tell = serde_json::json!({ "to": LEAD, "kind": "INFO",
@@ -284,6 +341,36 @@ mod tests {
             let joined = format!("--permission-mode={value}");
             assert_eq!(claude.level(&args(&[&joined])), said);
         }
+    }
+
+    #[test]
+    fn the_widest_level_is_known_in_each_spelling() {
+        let agy = Program::of("agy").unwrap().asking;
+        let args = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let skip = "--dangerously-skip-permissions";
+        for a in [
+            &[skip][..],
+            &["--dangerously-skip-permissions=true"],
+            &["--dangerously-skip-permissions=1"],
+            &["-dangerously-skip-permissions"],
+            &["--mode", "auto", skip],
+            &["--model", "x", skip, "--mode=accept-edits"],
+        ] {
+            assert!(agy.widest(&args(a)), "{a:?}");
+        }
+        for a in [
+            &[][..],
+            &["--mode", "auto"],
+            &["--mode=accept-edits"],
+            &["--dangerously-skip-permissions=false"],
+            &["--dangerously"],
+        ] {
+            assert!(!agy.widest(&args(a)), "{a:?}");
+        }
+        assert_eq!(
+            agy.level(&args(&["--dangerously-skip-permissions=true"])),
+            skip
+        );
     }
 
     /// Each program reads the levels it has, the ones a file answers for too.

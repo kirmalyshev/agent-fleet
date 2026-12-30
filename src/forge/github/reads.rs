@@ -13,7 +13,7 @@ async fn ask(via: Via<'_>, args: &[&str]) -> Result<String> {
 
 pub(in crate::forge) async fn merge_view(via: Via<'_>, repo: &str, pr: u64) -> Result<MergeView> {
     let n = pr.to_string();
-    let fields = "state,headRefOid,baseRefName,mergeable,mergeCommit";
+    let fields = "state,headRefOid,baseRefName,mergeable,mergeCommit,title";
     let out = ask(via, &["pr", "view", &n, "-R", repo, "--json", fields]).await?;
     let v: Value = serde_json::from_str(&out).context("gh pr view: bad JSON")?;
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
@@ -23,6 +23,7 @@ pub(in crate::forge) async fn merge_view(via: Via<'_>, repo: &str, pr: u64) -> R
         base: s("baseRefName"),
         mergeable: s("mergeable"),
         commit: v["mergeCommit"]["oid"].as_str().map(str::to_string),
+        title: crate::event::ForgeTitle::said(&s("title")),
     };
     if view.head.is_empty() || view.base.is_empty() {
         bail!("gh pr view {n} -R {repo}: no head or base branch in {out}");
