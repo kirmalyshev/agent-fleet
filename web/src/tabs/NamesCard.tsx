@@ -75,14 +75,16 @@ function Row({line, token, narrow}: {line: Line; token: string; narrow: boolean}
   );
 }
 
-function KindRows({kind, today, days, token, narrow}: {kind: Kind; today: string; days: number; token: string; narrow: boolean}) {
+function KindRows({kind, today, days, token, narrow}: {kind: Kind; today: string; days?: number; token: string; narrow: boolean}) {
   const [shown, setShown] = useState<'newest' | 'all' | 'marked'>('newest');
   const {ask} = kind;
-  const path = `/did/names?days=${days}&list=${ask}`;
+  const path = `/did/names?${days ? `days=${days}&` : ''}list=${ask}`;
   const rest = useAsked<Names>(path, token, 300_000, !!ask && shown !== 'newest');
   const got = ask && rest?.lists[ask]?.rows.map(row => lineOf(ask, row, today));
   const every = ask ? got : kind.lines;
   const lines = (shown === 'newest' ? null : shown === 'marked' ? every?.filter(line => line.mark) : every) ?? kind.lines.slice(0, NEWEST);
+  // The hub gives the newest of a very long list alone.
+  const cut = shown !== 'newest' && every && every.length < kind.n ? every.length : 0;
   const isWaiting = shown !== 'newest' && !every;
   const toggle = (to: 'all' | 'marked') => setShown(shown === to ? 'newest' : to);
   return (
@@ -99,20 +101,22 @@ function KindRows({kind, today, days, token, narrow}: {kind: Kind; today: string
             {kind.marked && <Press label={shown === 'marked' ? 'Show the newest only' : kind.marked} isOpen={shown === 'marked'} onPress={() => toggle('marked')} narrow={narrow} />}
           </HStack>
         )}
+        {cut > 0 && <Text type="supporting" color="secondary">{`Too many to list them all: these are of the newest ${cut.toLocaleString('en')}.`}</Text>}
         {isWaiting && <Text type="supporting" color="secondary">{isSettled(path, token) ? `The hub says: ${askError(path, token) ?? 'no answer'}. Asking again.` : 'Asking the hub …'}</Text>}
       </VStack>
     </section>
   );
 }
 
-export function NamesCard({kinds, today, days, token}: {kinds: Kind[]; today: string; days: number; token: string}) {
+/** `days`: absent for the whole log. */
+export function NamesCard({kinds, today, days, token}: {kinds: Kind[]; today: string; days?: number; token: string}) {
   const narrow = useMediaQuery('(max-width: 640px)');
   if (!kinds.length) return null;
   return (
     <Card padding={narrow ? 4 : 6}>
       <VStack gap={3}>
         <Heading level={3} accessibilityLevel={2}>What was done, by name</Heading>
-        <div>{kinds.map(kind => <KindRows key={kind.id} kind={kind} today={today} days={days} token={token} narrow={narrow} />)}</div>
+        <div>{kinds.map(kind => <KindRows key={`${kind.id} ${days}`} kind={kind} today={today} days={days} token={token} narrow={narrow} />)}</div>
         <Text type="supporting" color="secondary">Days and times are UTC.</Text>
       </VStack>
     </Card>

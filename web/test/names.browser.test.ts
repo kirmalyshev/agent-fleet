@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {didOf, diskOf, fieldOf, namesOf, sentBackOf, TODAY} from './fieldFixture.ts';
+import {DAYS, didOf, diskOf, fieldOf, MONTH, namesOf, sentBackOf, TODAY} from './fieldFixture.ts';
 import {BOARD} from './fixture.ts';
 import {fakeHub, overflow} from './harness.ts';
 
 const now = Date.parse(`${TODAY}T18:00:00Z`);
-const data = (path: string) => ({'/board': BOARD, '/did': didOf(), '/did/field': fieldOf(), '/disk': diskOf()})[path];
-const hub = fakeHub((path, query) => (path === '/did/names' ? namesOf(query?.get('list')) : path === '/did/sent-back' ? sentBackOf() : data(path)), {now});
+const data = (path: string, days?: string | null) => ({'/board': BOARD, '/did': didOf(), '/did/field': fieldOf(days === '30' ? MONTH : DAYS), '/disk': diskOf()})[path];
+const hub = fakeHub((path, query) => (path === '/did/names' ? namesOf(query?.get('list')) : path === '/did/sent-back' ? sentBackOf() : data(path, query?.get('days'))), {now});
 // A hub from before the lists.
 const older = fakeHub(path => data(path), {now});
 const phone = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
@@ -82,3 +82,25 @@ test('Stats: a hub that cannot give the lists says so in a line, and the rest st
     await tab.locator('[data-square]').first().waitFor();
     assert.equal(await tab.getByRole('link', {name: /show them by name$/}).count(), 0);
   }, /status of 500/));
+
+for (const [name, options] of [['390', phone], ['1440', wide], ['1280', {viewport: {width: 1280, height: 900}}]] as const) {
+  test(`Stats: 30 days and all of them fit, and the squares say what they show, at ${name} px`, () =>
+    hub.open('#tab=stats&token=good', options, async tab => {
+      const asked: string[] = [];
+      tab.on('request', request => asked.push(request.url().replace(/^.*?(?=\/did)/, '')));
+      const work = tab.getByRole('group', {name: 'Work done'});
+      await tab.getByRole('radio', {name: '30 days'}).click();
+      await work.getByText('310').waitFor();
+      await tab.getByText('21 February to 22 March').waitFor();
+      assert.equal(await tab.getByRole('group', {name: /^(today|\d+ (Feb|Mar)): /}).count(), 30);
+      assert.deepEqual(await overflow(tab), []);
+      await tab.getByRole('radio', {name: 'All', exact: true}).click();
+      await work.getByText('702').waitFor();
+      await tab.getByText('Since 5 January').waitFor();
+      await tab.getByText('The squares and what stands under them show the last 30 days.').waitFor();
+      assert.deepEqual(await overflow(tab), []);
+      await tab.getByRole('link', {name: 'All 84 tasks finished'}).click();
+      await tab.getByRole('list', {name: 'Tasks finished'}).getByRole('listitem').nth(83).waitFor();
+      for (const path of ['/did/field?days=30', '/did/names?days=30', '/did/names', '/did/names?list=tasks']) assert.ok(asked.includes(path), `${path} in ${asked}`);
+    }));
+}

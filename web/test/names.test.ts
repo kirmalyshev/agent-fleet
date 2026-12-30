@@ -8,7 +8,7 @@ const week = didOf().kinds!.periods[0];
 const TODAY = '2026-03-22';
 
 test('the lists stand in the agreed order, a part under its whole', () => {
-  const kinds = kindsOf(namesOf(), fieldOf(), week);
+  const kinds = kindsOf(namesOf(), TODAY, week);
   assert.deepEqual(kinds.map(k => `${k.isPart ? '  ' : ''}${k.title}`), [
     'Goals reached', '  2 still open', 'Your decisions', 'Tasks finished', '  5 of them ended with a report, not a change',
     'Changes merged', '  52 of them first sent back by another agent', 'Agents’ folders cleaned up', 'Questions settled by agents, not by you',
@@ -18,18 +18,18 @@ test('the lists stand in the agreed order, a part under its whole', () => {
 
 test('every box and every linked number leads to a list there is', () => {
   const {boxes, row} = overviewOf(didOf(), fieldOf(), diskOf())!;
-  const ids = new Set([...kindsOf(namesOf(), fieldOf(), week).map(k => k.id), 'tokens']);
+  const ids = new Set([...kindsOf(namesOf(), TODAY, week).map(k => k.id), 'tokens']);
   assert.deepEqual([...boxes, ...row].filter(({to}) => to && !ids.has(to)), []);
 });
 
 test('a list with nothing in it is not there, and one of a newer hub is passed over', () => {
   const names = {lists: {made_up: {n: 1, rows: []}}} as unknown as Names;
-  assert.deepEqual(kindsOf(names, {...fieldOf(), changes: []}), []);
+  assert.deepEqual(kindsOf(names, TODAY), []);
 });
 
 test('while no goal is reached the open ones stand there', () => {
   const {goals_open} = namesOf().lists;
-  assert.deepEqual(kindsOf({lists: {goals_open}}, {...fieldOf(), changes: []}).map(k => [k.id, k.title, k.isPart]), [['goals', 'Goals, still open', false]]);
+  assert.deepEqual(kindsOf({lists: {goals_open}}, TODAY).map(k => [k.id, k.title, k.isPart]), [['goals', 'Goals, still open', false]]);
 });
 
 test('a line says only what the hub said', () => {

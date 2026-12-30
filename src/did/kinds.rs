@@ -369,6 +369,10 @@ impl Kinds {
         }
     }
 
+    pub(super) fn is_test_pr(&self, pr: &(String, u64)) -> bool {
+        self.setup.prs.contains(pr)
+    }
+
     /// Whether `setup`'s test is what this task, or this card, is of.
     pub(super) fn is_test_task(&self, task: &str) -> bool {
         self.setup.tasks.contains(task)
@@ -498,6 +502,15 @@ pub struct Period {
     /// minute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<Saved>,
+    /// What the models wrote; absent where nothing is counted, and from a hub from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    /// Changes merged and questions to the person: the rows of `/did/field`, for days it does not
+    /// give. Absent from a hub from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<u64>,
 }
 
 impl Period {
@@ -526,6 +539,9 @@ pub struct KindsSince {
     pub closed: Option<NaiveDate>,
     pub folders: Option<NaiveDate>,
     pub decisions: Option<NaiveDate>,
+    /// The state keeps the last days of them only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<NaiveDate>,
 }
 
 impl KindsSince {
@@ -564,6 +580,8 @@ pub struct Held {
     reached: Vec<DateTime<Utc>>,
     /// The person's decisions that stand: when, and on which card.
     decisions: Option<Vec<(DateTime<Utc>, String)>>,
+    /// What the models wrote, by day.
+    tokens: BTreeMap<NaiveDate, u64>,
 }
 
 /// The person's own answers that the book calls a decision and that stand.
@@ -586,6 +604,11 @@ impl Held {
                 GoalPhase::Proposed | GoalPhase::Dropped { .. } => {}
             }
         }
+        for (day, entries) in &state.tokens.days {
+            let models = entries.iter().flat_map(|e| &e.models);
+            held.tokens
+                .insert(*day, models.filter_map(|m| m.output).sum());
+        }
         held.decisions = book.map(|b| {
             decided(b)
                 .filter_map(|e| Some((e.at, e.ask.clone()?)))
@@ -604,7 +627,7 @@ impl Tally {
             k.about(id, &mut BTreeSet::new(), about.entry(id).or_default());
         }
         let sent_back = || {
-            let of = |(key, _): &(&(String, u64), &super::Pr)| !k.setup.prs.contains(*key);
+            let of = |(key, _): &(&(String, u64), &super::Pr)| !k.is_test_pr(key);
             let back = self.prs.iter().filter(|(_, p)| p.sent_back).filter(of);
             back.map(|(_, p)| p)
         };
@@ -646,6 +669,14 @@ impl Tally {
             for (_, agent) in k.ended.values().filter(|(at, _)| within(at)) {
                 p.hung.add(on_counted(agent.as_deref()));
             }
+            let written = held
+                .tokens
+                .iter()
+                .filter(|(d, _)| from.is_none_or(|f| **d >= f));
+            p.tokens = Some(written.map(|(_, n)| n).sum()).filter(|n| *n > 0);
+            let merged = self.prs.values().filter_map(|p| p.merged);
+            p.merged = Some(merged.filter(|at| within(at)).count() as u64);
+            p.asked = Some(self.cards.iter().filter(|c| within(&c.at)).count() as u64);
             p.decisions = held.decisions.as_ref().map(|all| {
                 let mut d = Decided::default();
                 for (_, ask) in all.iter().filter(|(at, _)| within(at)) {
@@ -684,6 +715,7 @@ impl Tally {
         Report {
             goals_open: held.goals_open,
             since: KindsSince {
+                tokens: held.tokens.keys().next().copied(),
                 tasks: first(&mut k.completed.values().map(day)),
                 cards: k.carded,
                 settled: first(
@@ -1179,6 +1211,26 @@ pub(super) mod tests {
         let tasks: Vec<_> = r.periods.iter().map(|p| (p.days, p.tasks)).collect();
         assert_eq!(tasks, [(Some(7), 0), (Some(30), 1), (None, 1)]);
         assert_eq!(r.since.tasks, "2026-03-01".parse().ok());
+        assert_eq!((r.periods[2].tokens, r.since.tokens), (None, None));
+
+        // What the page shows beside them, for the days it has no rows of.
+        for day in ["2026-03-01", "2026-03-11"] {
+            let used = json!({"host": "h", "agent": W, "day": day,
+                "models": [{"model": "m", "output": 5}, {"model": "n"}]});
+            log.add("host:h", "tokens.used", used);
+        }
+        log.merged(7);
+        log.add(LEAD, "ask.raised", json!({"question": "?", "options": []}));
+        log.day = 11;
+        log.merged(8);
+        let r = log.report();
+        let of = |p: &Period| (p.tokens, p.merged, p.asked);
+        let (few, all) = ((Some(5), Some(1), Some(0)), (Some(10), Some(2), Some(1)));
+        assert_eq!(
+            r.periods.iter().map(of).collect::<Vec<_>>(),
+            [few, all, all]
+        );
+        assert_eq!(r.since.tokens, "2026-03-01".parse().ok());
         let mut now = super::super::Report {
             kinds: Some(r),
             ..Default::default()

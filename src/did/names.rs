@@ -38,18 +38,24 @@ pub enum List {
     /// Tasks that ended with a report and no change. Some are missed, none is made up.
     Reports,
     Folders,
+    /// Changes merged; `id` is `<owner/repo>#<n>`.
+    Changes,
+    /// Those of them a reviewer sent back first.
+    SentBack,
     /// Questions one agent asked and another settled.
     Settled,
 }
 
 impl List {
-    pub const ALL: [List; 7] = [
+    pub const ALL: [List; 9] = [
         Self::GoalsReached,
         Self::GoalsOpen,
         Self::Decisions,
         Self::Tasks,
         Self::Reports,
         Self::Folders,
+        Self::Changes,
+        Self::SentBack,
         Self::Settled,
     ];
 }
@@ -329,6 +335,8 @@ impl Tally {
                 List::Tasks => self.tasks(),
                 List::Reports => self.reports(&held.named),
                 List::Folders => folders(k),
+                List::Changes => self.merged(false),
+                List::SentBack => self.merged(true),
                 List::Settled => settled(k),
             };
             rows.retain(|r| list == List::GoalsOpen || within(r.at));
@@ -406,6 +414,22 @@ impl Tally {
             row.said_in.is_some()
         });
         rows
+    }
+
+    fn merged(&self, only_back: bool) -> Vec<Row> {
+        let own = |(key, p): &(&(String, u64), &super::Pr)| {
+            !only_back || (p.sent_back && !self.kinds.is_test_pr(key))
+        };
+        let row = |((repo, n), p): (&(String, u64), &super::Pr)| {
+            Some(Row {
+                id: format!("{repo}#{n}"),
+                at: p.merged?,
+                project: Some(repo.rsplit('/').next().unwrap_or(repo).to_string()),
+                text: p.title.clone(),
+                ..Row::default()
+            })
+        };
+        self.prs.iter().filter(own).filter_map(row).collect()
     }
 
     /// The ids of the `CHANGES` that sent this change back, in log order.
@@ -761,6 +785,8 @@ mod tests {
             let v = json!({"goal": goal, "outcome": outcome, "why": "w"});
             log.add(ME, "goal.closed", v);
         }
+        log.sent_back(X, 7, 2);
+        log.merged(8);
         let report = log.report();
         let p = &report.periods[0];
         let all = names(&log, Some(7), Some(List::Tasks)).lists;
@@ -771,6 +797,8 @@ mod tests {
             (List::Tasks, p.tasks, 3),
             (List::Settled, p.settled.all, 3),
             (List::Folders, p.folders, 1),
+            (List::SentBack, p.sent_back.all, 1),
+            (List::Changes, p.merged.unwrap(), 2),
             (List::Decisions, p.decisions.unwrap().product, 2),
             (List::GoalsReached, p.goals_reached, 1),
             (List::GoalsOpen, report.goals_open, 2),

@@ -20,6 +20,9 @@ import {BARE, RAIL, Swatch, TipBox, useTip, type Point} from './chart.tsx';
 const HIGH = 320;
 const LABEL = 40;
 const BETWEEN = 14;
+/** From this many days on they stand close, and every fifth has its label. */
+const MANY = 10;
+const CLOSE = 6;
 /** The side of a square on a phone. */
 const SMALL = 11;
 /** The examples a tile shows before it is asked for all of them. */
@@ -38,10 +41,12 @@ function useWidth() {
 
 /** Every day as tall as the others: the rows whose field comes nearest to `HIGH` at this width. */
 function fit(counts: number[], width: number, gap: number) {
+  const isMany = counts.length > MANY;
+  const [least, between] = isMany ? [0, CLOSE] : [LABEL, BETWEEN];
   let best = {rows: 16, side: SMALL, off: Infinity};
   for (let rows = 4; rows <= 60; rows++) {
     const columns = counts.map(n => Math.max(1, Math.ceil(n / rows)));
-    const across = (side: number) => columns.reduce((all, c) => all + Math.max(LABEL, c * (side + gap) - gap), BETWEEN * (counts.length - 1));
+    const across = (side: number) => columns.reduce((all, c) => all + Math.max(least, c * (side + gap) - gap), between * (counts.length - 1));
     let low = 0;
     let high = 40;
     for (let k = 0; k < 30; k++) {
@@ -95,8 +100,9 @@ function Days({view, days, today, frame}: {view: View; days: string[]; today: st
   const gap = narrow ? 2 : 3;
   const {rows, side} = fit(marks.map(m => m.length), width, gap);
   const firstDay = marks.findIndex(m => m.length);
+  const isMany = days.length > MANY;
   return (
-    <div ref={box} onKeyDown={move} style={{display: 'flex', flexDirection: narrow ? 'column' : 'row', alignItems: 'flex-start', gap: narrow ? 10 : BETWEEN, minWidth: 0, overflowX: 'auto'}}>
+    <div ref={box} onKeyDown={move} style={{display: 'flex', flexDirection: narrow ? 'column' : 'row', alignItems: 'flex-start', gap: narrow ? 10 : isMany ? CLOSE : BETWEEN, minWidth: 0, overflowX: 'auto'}}>
       {width > 0 && marks.map((list, i) => {
         const day = days[i];
         const when = day === today ? 'today' : dayName(day, false);
@@ -111,7 +117,13 @@ function Days({view, days, today, frame}: {view: View; days: string[]; today: st
                 : {display: 'grid', gridAutoFlow: 'column', gridTemplateRows: `repeat(${rows}, ${side}px)`, gridAutoColumns: side, gap, width: wide}}>
               {list.map((mark, k) => <Square key={k} mark={mark} side={narrow ? SMALL : side} first={i === firstDay && k === 0} frame={frame} />)}
             </div>
-            {!narrow && (
+            {!narrow && isMany && (
+              // Counted back from today, whose label is always there. It may be wider than its day.
+              <div style={{width: wide, height: 20, whiteSpace: 'nowrap', ...((days.length - 1 - i) % 5 === 0 && i === days.length - 1 ? {display: 'flex', justifyContent: 'flex-end'} : {})}}>
+                {(days.length - 1 - i) % 5 === 0 && <Text type="supporting" color="secondary">{when}</Text>}
+              </div>
+            )}
+            {!narrow && !isMany && (
               <div style={{width: Math.max(LABEL, wide), whiteSpace: 'nowrap'}}>
                 <VStack gap={0}>
                   <Text type="supporting" color="secondary">{wide > 60 || day === today ? when : String(Number(day.slice(8)))}</Text>
@@ -175,7 +187,7 @@ function TileCard({tile, isOpen, toggle}: {tile: Tile; isOpen: boolean; toggle: 
 }
 
 /** `view` is the page's, so that a number above can open its own. */
-export function FieldCard({field, disk, view, setView}: {field: Field; disk: Told | null; view: View; setView: (view: View) => void}) {
+export function FieldCard({field, disk, note, view, setView}: {field: Field; disk: Told | null; /** Said when the page is about more days. */ note?: string; view: View; setView: (view: View) => void}) {
   const [last, setLast] = useState(view);
   const [split, setSplit] = useState<By>('team');
   const [only, setOnly] = useState<number | null>(null);
@@ -215,7 +227,10 @@ export function FieldCard({field, disk, view, setView}: {field: Field; disk: Tol
     <VStack gap={3}>
       <Card padding={narrow ? 4 : 6} id={idOf('tokens')} tabIndex={-1} style={{scrollMarginTop: 72, outline: 'none'}}>
         <VStack gap={4}>
-          <Heading level={3} accessibilityLevel={2}>Day by day</Heading>
+          <HStack gap={3} vAlign="end" wrap="wrap">
+            <Heading level={3} accessibilityLevel={2}>Day by day</Heading>
+            {note && <Text color="secondary">{note}</Text>}
+          </HStack>
           <HStack gap={2} wrap="wrap">
             <SegmentedControl label="What is counted" layout={narrow ? 'fill' : 'hug'} size={narrow ? 'sm' : 'md'} value={view} onChange={value => { setView(value as View); }}>
               {views.map(v => <SegmentedControlItem key={v.view} value={v.view} label={(narrow && v.short) || v.label} />)}
