@@ -101,27 +101,17 @@ pub(crate) async fn sample_agent(
         ..Default::default()
     };
     let d = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name())?;
-    // Another host prepares the worktree by its own fleet.toml.
-    let checkout = crate::fleet_config::machine_dir(&ctx.cli.instance)
-        .filter(|_| d.host == ctx.host_name())
-        .and_then(|m| crate::fleet_config::registered(&m).ok()?.remove(&repo));
-    let ready = match &checkout {
-        Some(at) => {
-            crate::repo_scripts::check(at, Some(&cfg), crate::repo_scripts::Script::Ready).await
-        }
-        None => crate::repo_scripts::Found::Unknown,
-    };
     let whom = format!(
         "{} (profile {}) on {}",
         cfg.profiles[&d.profile].kind, d.profile, d.host
     );
-    println!("{}", sample_says(&repo, &whom, &ready));
+    println!("{}", sample_says(&repo, &whom));
     if !yes {
         use std::io::{IsTerminal, Write};
         if !std::io::stdin().is_terminal() {
             bail!("not a terminal to ask in: pass --yes to start it");
         }
-        print!("Start it? [y/N] ");
+        print!("Set it up? [y/N] ");
         std::io::stdout().flush()?;
         let mut said = String::new();
         std::io::stdin().read_line(&mut said)?;
@@ -141,31 +131,19 @@ pub(crate) async fn sample_agent(
     )?))
 }
 
-/// What `repo sample` says before its yes: the agent is an ordinary one, so what it is asked to
-/// leave alone is only asked, and a spawn runs the repository's own `ready` (#2895).
-fn sample_says(repo: &str, whom: &str, ready: &crate::repo_scripts::Found) -> String {
-    let first = match ready {
-        crate::repo_scripts::Found::Uses(command) => {
-            format!("the fleet first runs this repository's own `{command}`")
-        }
-        _ => "the fleet first runs this repository's own command to prepare one, if it finds one"
-            .to_string(),
-    };
-    format!(
-        "This starts an agent on {repo}: {whom}. It works in a new worktree, where {first}. It is \
-         asked to look first: change nothing, run none of the repository's commands, report and \
-         propose. Then it builds only what you accept, in a draft pull request. It is only asked: \
-         nothing holds it to that."
-    )
+/// What `repo sample` says before its yes, then who it is.
+fn sample_says(repo: &str, whom: &str) -> String {
+    let says = crate::repo_scripts::setup_says(repo);
+    format!("{says}\nThe agent: {whom}.")
 }
 
 /// The brief that goes to the agent: the one in the binary, for `repo`, reporting to `lead`. A
 /// result left on the agent's own screen reaches nobody.
 fn sample_brief(repo: &str, lead: &str) -> String {
     format!(
-        "Repository: {repo}\n\n{}\nSend your report and proposals:\n`agent-fleet tell {lead} ASK {repo} \
-         \"<the owner's yes is needed: report, then numbered proposals>\"`\nWhen you are done, send \
-         the result (the pull request's link, or in one line why there is none):\n`agent-fleet tell {lead} DONE {repo} \"<result>\"`\n",
+        "Repository: {repo}\n\n{}\nWhen the pull request is ready, or if there is none, send your \
+         lead one line:\n`agent-fleet tell {lead} READY {repo}#<number> \"<full head sha>: the \
+         owner's to merge\"`\n`agent-fleet tell {lead} DONE {repo} \"<why there is none>\"`\n",
         crate::repo_scripts::BRIEF
     )
 }
@@ -1368,22 +1346,12 @@ mod sample_tests {
     }
 
     #[test]
-    fn before_the_yes_it_says_what_runs_and_what_is_only_asked() {
-        use crate::repo_scripts::Found;
-        let said = sample_says("o/demo", "claude", &Found::Uses("./dev setup".into()));
-        assert!(said.contains("first runs this repository's own `./dev setup`"));
-        assert!(said.contains("nothing holds it to that"), "{said}");
-        assert!(!said.contains("read-only"), "{said}");
-        let said = sample_says("o/demo", "claude", &Found::Unknown);
-        assert!(said.contains("if it finds one"), "{said}");
-    }
-
-    #[test]
-    fn its_brief_says_whom_to_send_the_result_to() {
+    fn its_brief_is_one_step_and_says_whom_to_send_the_result_to() {
         let brief = sample_brief("o/demo", "agent:h/s/lead");
-        assert!(
-            brief.contains("agent-fleet tell agent:h/s/lead DONE o/demo"),
-            "{brief}"
-        );
+        for said in ["READY o/demo#<number>", "DONE o/demo"] {
+            let tell = format!("agent-fleet tell agent:h/s/lead {said}");
+            assert!(brief.contains(&tell), "{brief}");
+        }
+        assert!(!brief.contains(" ASK "), "nothing waits for a yes: {brief}");
     }
 }

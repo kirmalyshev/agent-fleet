@@ -1511,8 +1511,9 @@ pub(crate) enum RepoCmd {
         /// `owner/repo` [default: every connected one, and the checkout you stand in].
         repo: Option<String>,
     },
-    /// Have one of your agents analyse how a repository cleans up and propose changes to its own
-    /// tools: it is asked to build only what the owner accepts, in a draft pull request. `--print` and `--write` give you their starting points instead.
+    /// Have one of your agents set a repository up for the fleet: it finds how the project is
+    /// prepared, tested and cleaned, and has the fleet use those commands, in one pull request for
+    /// you to look at. `--print` and `--write` give you the starting points instead.
     #[command(group(clap::ArgGroup::new("what").args(["print", "write"])))]
     Sample {
         /// `owner/repo` [default: the checkout you stand in].

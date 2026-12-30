@@ -134,16 +134,19 @@ pub fn about(repo: &str, host: &str) -> String {
 const RAN: &str = "The fleet ran the repository's own cleanup.";
 
 /// The host writes this into the card and the hub compares the answer with it.
-pub const WRITE: &str = "Have an agent analyse the cleanup";
-/// The label a binary from before #2027 wrote; its yes counts still.
-const WROTE: &str = "Have an agent write the cleanup";
+pub const WRITE: &str = "Have an agent set it up";
+/// The labels of older binaries: a yes to a card that is still open counts.
+const WROTE: [&str; 2] = [
+    "Have an agent analyse the cleanup",
+    "Have an agent write the cleanup",
+];
 
 /// What the coordinator is told to do when this card is answered with a yes: it reads the
 /// question and not the card's context, so the command has to be in what it is sent.
 pub fn order(cause: &str, answer: &str) -> Option<String> {
     let (_, about) = cause.strip_prefix("cleanup:")?.split_once(':')?;
     let (repo, _) = about.split_once('@')?;
-    (answer == WRITE || answer == WROTE).then(|| {
+    (answer == WRITE || WROTE.contains(&answer)).then(|| {
         format!(
             "Run `agent-fleet repo sample {repo} --yes`; if it refuses, tell the operator why. \
              Do not start another agent for this."
@@ -183,12 +186,11 @@ pub fn card(reason: Reason, seen: &Seen, host: &str) -> Card {
         context.push(format!("finished tree kept, files unreadable: {tree}"));
     }
     context.push(format!(
-        "On \"{WRITE}\": `agent-fleet repo sample {repo} --yes` starts one of your agents, which \
-         is asked to read and propose first, and to build only what you accept, in a draft pull \
-         request."
+        "{}\nOn \"{WRITE}\": `agent-fleet repo sample {repo} --yes`.",
+        crate::repo_scripts::setup_says(repo)
     ));
     Card {
-        question: format!("{repo} on {host}: {what}. Have an agent analyse it?"),
+        question: format!("{repo} on {host}: {what}. Have an agent set it up?"),
         why: why.into(),
         context: context.join("\n"),
     }
@@ -291,7 +293,9 @@ mod tests {
         let said = order(&cause, WRITE).unwrap();
         assert!(said.starts_with("Run `agent-fleet repo sample o/r --yes`"));
         assert_eq!(order(&cause, "No"), None);
-        assert_eq!(order(&cause, WROTE).unwrap(), said);
+        for old in WROTE {
+            assert_eq!(order(&cause, old).unwrap(), said);
+        }
         assert_eq!(order("sweep:full", WRITE), None);
     }
 }
