@@ -509,6 +509,7 @@ mod tests {
     fn repo() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         git(d.path(), &["init", "-q", "-b", "main"]);
+        git(d.path(), &["config", "maintenance.auto", "false"]);
         commit(d.path());
         d
     }

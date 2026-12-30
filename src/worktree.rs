@@ -1701,6 +1701,7 @@ mod tests {
             assert!(ok.success(), "{args:?}");
         };
         run(&["init", "-q", "-b", "master"]);
+        run(&["config", "maintenance.auto", "false"]);
         run(&[
             "-c",
             "user.name=t",
@@ -2410,6 +2411,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
+            &["config", "maintenance.auto", "false"],
             &["config", "user.name", "t"],
             &["config", "user.email", "t@example.com"],
             &["config", "commit.gpgsign", "false"],

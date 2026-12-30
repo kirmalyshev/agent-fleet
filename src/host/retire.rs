@@ -5262,6 +5262,7 @@ mod tests {
         let clone = root.join("clone2");
         std::fs::create_dir(&clone).unwrap();
         git(&clone, &["init", "-q", "-b", "main"]);
+        git(&clone, &["config", "maintenance.auto", "false"]);
         git(&clone, &["commit", "-q", "--allow-empty", "-m", "i"]);
         let tmp = root.join("tmp");
         std::fs::create_dir(&tmp).unwrap();
@@ -5306,6 +5307,7 @@ mod tests {
         let clone = root.join("clone2");
         std::fs::create_dir(&clone).unwrap();
         git(&clone, &["init", "-q", "-b", "main"]);
+        git(&clone, &["config", "maintenance.auto", "false"]);
         git(&clone, &["commit", "-q", "--allow-empty", "-m", "i"]);
         let tmp = root.join("tmp");
         std::fs::create_dir(&tmp).unwrap();

@@ -1494,6 +1494,7 @@ mod tests {
         };
         std::fs::create_dir(&tree).unwrap();
         git(&["init", "-q"]);
+        git(&["config", "maintenance.auto", "false"]);
         git(&["commit", "-q", "--allow-empty", "-m", "a"]);
         let s = State::default();
         let why = clean_and_pushed(&s, &tree).unwrap_err();
@@ -1524,6 +1525,7 @@ mod tests {
         };
         std::fs::create_dir(&co).unwrap();
         git(&["init", "-q"]);
+        git(&["config", "maintenance.auto", "false"]);
         git(&["commit", "-q", "--allow-empty", "-m", "a"]);
         git(&["update-ref", "refs/remotes/origin/a", "HEAD"]);
         git(&["worktree", "add", "-q", "--detach", &tree]);
@@ -2007,6 +2009,7 @@ mod tests {
             assert!(ran.status.success(), "git {args:?}: {ran:?}");
         };
         git(&["init", "-q"]);
+        git(&["config", "maintenance.auto", "false"]);
         git(&["commit", "-q", "--allow-empty", "-m", "one"]);
         for name in [
             "merge-gate.result",

@@ -75,20 +75,50 @@ impl Drop for Lifted {
 
 /// One `git worktree list --porcelain` entry, the main checkout left out: path and lock reason.
 fn linked(list: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
-    list.split("\n\n").skip(1).filter_map(|block| {
-        let path = block.lines().find_map(|l| l.strip_prefix("worktree "))?;
-        let lock = block
-            .lines()
-            .find_map(|l| (l == "locked").then_some("").or(l.strip_prefix("locked ")));
-        Some((path, lock))
-    })
+    list.split("\n\n").skip(1).filter_map(entry)
+}
+
+fn entry(block: &str) -> Option<(&str, Option<&str>)> {
+    let path = block.lines().find_map(|l| l.strip_prefix("worktree "))?;
+    let lock = block
+        .lines()
+        .find_map(|l| (l == "locked").then_some("").or(l.strip_prefix("locked ")));
+    Some((path, lock))
 }
 
 fn missing(tree: &str) -> bool {
     matches!(Path::new(tree).join(".git").try_exists(), Ok(false))
 }
 
-/// The fleet's lock off a tree that is gone from disk, so `git worktree prune` can drop its
+/// What another `git worktree add` in `repo` has a moment after it began: the folder of its
+/// record, with nothing in it yet (#2997). A prune takes it, and that add fails.
+#[cfg(test)]
+pub(crate) fn unfinished_add(repo: &Path) -> PathBuf {
+    let record = repo.join(".git/worktrees/other-add");
+    std::fs::create_dir_all(&record).unwrap();
+    record
+}
+
+/// Takes away the records of `repo` for trees that are gone from disk: the one at `tree`, and
+/// each on `branch`. Only those, where a `git worktree prune` also takes what another
+/// `git worktree add` has just begun (#2997). A locked one stays, a person's or git's own for an
+/// add under way; a caller lifts the fleet's first (`release_gone`).
+pub fn forget_gone(repo: &Path, tree: Option<&str>, branch: &str) {
+    let list = git(repo, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+    let on = format!("branch refs/heads/{branch}");
+    for block in list.split("\n\n").skip(1) {
+        let Some((path, None)) = entry(block) else {
+            continue;
+        };
+        let named = tree == Some(path) || block.lines().any(|l| l == on);
+        // With no `--force`: git refuses one that was locked meanwhile.
+        if named && matches!(Path::new(path).try_exists(), Ok(false)) {
+            let _ = git(repo, &["worktree", "remove", path]);
+        }
+    }
+}
+
+/// The fleet's lock off a tree that is gone from disk, so `forget_gone` can drop its
 /// entry: for a caller about to reuse the tree's branch or path.
 pub fn release_gone(repo: &Path, tree: &str) {
     let list = git(repo, &["worktree", "list", "--porcelain"]).unwrap_or_default();
@@ -295,6 +325,7 @@ mod tests {
         let co = dir.path().canonicalize().unwrap().join("co");
         std::fs::create_dir(&co).unwrap();
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["commit", "-q", "--allow-empty", "-m", "one"]);
         let wt = co.with_file_name("wt").to_string_lossy().into_owned();
         assert!(sh(&co, &["worktree", "add", "-q", &wt, "-b", "feat"]).0);
@@ -350,6 +381,42 @@ mod tests {
         scan(&up(), &co, &wt, Utc::now());
         drop(lift(Path::new(&wt)));
         assert_eq!(read(Path::new(&wt)).as_deref(), Some("mine"));
+    }
+
+    /// #2997: one record goes by its path and one by its branch. What stays: a tree on disk, a
+    /// gone one of another branch, a locked one, and an add of somebody else under way.
+    #[test]
+    fn only_the_named_records_of_gone_trees_are_taken() {
+        let (_d, co, on_disk) = repo();
+        let tree = |name: &str| {
+            let at = co.with_file_name(name).to_string_lossy().into_owned();
+            let add = ["worktree", "add", "-q", &at, "-b", name];
+            assert!(sh(&co, &add).0, "{name}");
+            at
+        };
+        let [by_path, by_branch, other, locked] = ["path", "branch", "other", "locked"].map(tree);
+        // As git itself holds a tree it is still making.
+        let hold = ["worktree", "lock", "--reason", "initializing", &locked];
+        assert!(sh(&co, &hold).0);
+        for gone in [&by_path, &by_branch, &other, &locked] {
+            std::fs::remove_dir_all(gone).unwrap();
+        }
+        let begun = unfinished_add(&co);
+        let listed = |tree: &str| {
+            let list = git(&co, &["worktree", "list", "--porcelain"]).unwrap();
+            linked(&list).any(|(p, _)| p == tree)
+        };
+        forget_gone(&co, Some(&by_path), "branch");
+        forget_gone(&co, Some(&locked), "locked");
+        forget_gone(&co, Some(&on_disk), "feat");
+        assert!(!listed(&by_path) && !listed(&by_branch), "taken");
+        assert!(listed(&other), "nobody named it");
+        assert!(listed(&locked), "locked");
+        assert!(listed(&on_disk) && Path::new(&on_disk).is_dir(), "on disk");
+        assert!(begun.exists(), "another add");
+        for free in ["path", "branch"] {
+            assert!(sh(&co, &["branch", "-D", free]).0, "{free} is free");
+        }
     }
 
     #[test]

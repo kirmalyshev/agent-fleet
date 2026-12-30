@@ -1375,6 +1375,7 @@ pub(crate) mod tests {
             assert!(out.status.success(), "{out:?}");
         };
         git(&main, &["init", "-q", "-b", "main"]);
+        git(&main, &["config", "maintenance.auto", "false"]);
         git(
             &main,
             &[
@@ -1601,6 +1602,7 @@ pub(crate) mod tests {
             )
         };
         git(&["init", "-q", "-b", "main"]);
+        git(&["config", "maintenance.auto", "false"]);
         git(&[
             "-c",
             "user.name=t",

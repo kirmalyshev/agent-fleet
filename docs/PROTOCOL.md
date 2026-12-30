@@ -3987,8 +3987,9 @@ covers them too (a stash writes one patch per tree and the retire line names it)
 on no remote (unless its HEAD is the head of one of your merged PRs), or a repository inside it
 with uncommitted or unpushed work, stays: a submodule, nested or deinited (its git dir under the
 tree's `modules/`), or any embedded `.git`, each needing a clean status and no commit off a
-remote, reflogs and stash included. Each taken one goes by `git worktree remove --force` and
-`git worktree prune`, run in its own clone. The retire line names what was taken, with the bytes
+remote, reflogs and stash included. Each taken one goes by `git worktree remove --force`,
+run in its own clone. The fleet runs no `git worktree prune`: that also takes the record of a tree
+another git is adding at that moment, and its add fails (#2997). The retire line names what was taken, with the bytes
 freed, and each one left with the reason (a tree in use names its pids; nothing is killed).
 
 A retired agent of a `devin` profile loses its Devin sessions (#1452): every session the
