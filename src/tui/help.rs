@@ -5,16 +5,16 @@ use super::*;
 /// Every tab and every key, no line over 76 letters.
 pub(super) const HELP: &str = "\
 agent-fleet tui
-
-↑ ↓ or j k   move               PgUp PgDn   ten rows
-← → or 1-7   tabs               Tab   next list, in Work and Health
-r   read again now              Esc   back      q   quit, from the tabs
+↑ ↓ or j k   move            PgUp PgDn   ten rows      r   read again now
+← → or 1-7   tabs            Tab   next list, in Work and Health
+g its goal   p its pane   t its task   o on the board: from any row
+Esc   back   q   quit, from the tabs   [ ]   other instance (tui --all)
 
 1 Inbox      Enter opens a question: 1-9 pick, w your own words, n next
-2 Goals      L give it to a lead; who leads it, what is done, if it moves
-3 Agents     t tell, f its pane, R role, H hand over
+2 Goals      Enter its questions, t its tasks, L give it to a lead
+3 Agents     m message, R role, H hand over
 4 Tasks      n new, a assign, d done, u release, x cancel, b block,
-             B unblock, p wait for another task, P no longer
+             B unblock, w wait for another task, W no longer
 6 Work       Worktrees: x remove a free one, K kill what a removed one left
              Resources: L add a limit, U remove the chosen one
              Flow: pull requests that wait for a reviewer
@@ -22,8 +22,8 @@ r   read again now              Esc   back      q   quit, from the tabs
              Machines: load, memory and disk
              Usage: memory and processor time of each agent
 :   any command of agent-fleet; Tab completes it
-S   spawn, tried first      c   tell the coordinator      o   last output
-[ ]   other instance (tui --all)
+S   spawn, tried first      c   tell the coordinator      O   last output
+
 Every action asks first. Any key closes this.";
 
 pub(super) fn help(f: &mut Frame) {

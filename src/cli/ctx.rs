@@ -64,6 +64,19 @@ impl tui::Fleet for Ctx {
         self.client()?.answer(ask, text, approve).await
     }
 
+    fn open_page(&self, address: &str) -> Option<std::sync::mpsc::Receiver<bool>> {
+        // An editor's Remote SSH sets `$BROWSER` to a helper that opens it on the person's side.
+        let helper = std::env::var("BROWSER").is_ok_and(|b| !b.trim().is_empty());
+        if !helper && !super::remote_board::screen_here() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let address = address.to_string();
+        // Some openers end only with the browser.
+        std::thread::spawn(move || tx.send(ui::open_in_browser(&address).is_ok()));
+        Some(rx)
+    }
+
     fn cli(&self) -> Vec<String> {
         // After a self-update the running binary's file is replaced: run the new one.
         let exe = crate::cmdline::this_exe().map_or_else(

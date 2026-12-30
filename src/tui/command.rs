@@ -105,7 +105,7 @@ pub(super) fn start(
 }
 
 /// A background command ended: its last line is the outcome; a failure, a longer output or a
-/// dry run opens the whole output (`o` opens it again).
+/// dry run opens the whole output (`O` opens it again).
 pub(super) fn finished(app: &mut App, d: Done) {
     let cmd = d.args.join(" ");
     let (label, flag) = match &d.on {

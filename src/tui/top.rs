@@ -171,6 +171,16 @@ pub(super) fn tab_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         line.extend(keys_line(&[("Tab", "next")]).spans);
         lines.push(line);
     }
+    // Whose rows these are, on a screen of any height.
+    if let Some(of) = &app.of {
+        let goal = app.goals.rows.iter().find(|g| g.id == *of);
+        let end = keys_line(&[("Esc", "back")]);
+        let text = goal.map_or(of.as_str(), |g| &g.text).replace('\n', " ");
+        let text = cut(&text, width.saturating_sub(end.width() + 9));
+        let mut line = Line::raw(format!(" For: {text}   "));
+        line.extend(end.spans);
+        lines.push(line);
+    }
     lines
 }
 
@@ -179,6 +189,8 @@ pub(super) fn nothing(app: &App) -> &'static str {
     match app.tab {
         _ if !app.known && app.warn.is_some() => "Not known: the fleet cannot be read.",
         _ if !app.known => "Reading …",
+        Tab::Inbox if app.of.is_some() => "No question of this goal waits for you.",
+        Tab::Tasks if app.of.is_some() => "This goal has no open task.",
         Tab::Inbox => NOTHING_WAITS,
         Tab::Goals => "No goal yet. `:goal add` makes one.",
         Tab::Agents => "No agent is up.",
@@ -195,14 +207,40 @@ pub(super) fn nothing(app: &App) -> &'static str {
 
 /// Three to five keys for the chosen row, then the general ones; the rest are in the help.
 pub(super) fn footer(app: &App, host: &str) -> Line<'static> {
+    let (goal, pane) = offers(app);
+    let goal = goal.then_some(("g", "its goal"));
+    let pane = pane.then_some(("p", "its pane"));
     let mut keys: Vec<(&str, &str)> = match app.tab {
         Tab::Inbox => match entries(app).get(app.at()) {
-            Some(Entry::Question(i)) if is_open(i) => vec![("Enter", "open and answer")],
-            Some(Entry::Question(_)) => vec![("Enter", "open")],
-            Some(Entry::Goal(_)) | None => vec![],
+            Some(Entry::Question(i)) => {
+                let enter = if is_open(i) {
+                    "open and answer"
+                } else {
+                    "open"
+                };
+                ([("Enter", enter)].into_iter())
+                    .chain(goal)
+                    .chain(pane)
+                    .collect()
+            }
+            Some(Entry::Goal(_)) => vec![("o", "answer it on the board"), ("g", "the goal")],
+            None => vec![],
         },
-        Tab::Goals => vec![("L", "give to a lead")],
-        Tab::Agents => vec![("t", "tell"), ("f", "its pane"), ("R", "role")],
+        Tab::Goals if app.rows() == 0 => vec![],
+        // Four of its own, so `q` is in the help alone.
+        Tab::Goals => {
+            return keys_line(&[
+                ("Enter", "its questions"),
+                ("t", "its tasks"),
+                ("p", "lead's pane"),
+                ("L", "give to a lead"),
+                ("?", "keys"),
+            ]);
+        }
+        Tab::Agents => ([("m", "message")].into_iter())
+            .chain(pane)
+            .chain(goal)
+            .collect(),
         Tab::Worktrees => vec![("x", "remove"), ("K", "kill what it left")],
         Tab::Tasks => vec![("n", "new"), ("a", "assign"), ("d", "done")],
         Tab::Findings => {
@@ -223,6 +261,9 @@ pub(super) fn footer(app: &App, host: &str) -> Line<'static> {
         },
         Tab::Machines | Tab::Flow | Tab::Usage => vec![],
     };
+    if !app.back.is_empty() {
+        keys.push(("Esc", "back"));
+    }
     if app.multi() {
         keys.push(("[ ]", "instance"));
     }

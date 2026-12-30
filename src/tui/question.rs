@@ -118,8 +118,40 @@ fn close(app: &mut App) -> Option<String> {
     if !o.words.trim().is_empty() && !matches!(o.step, Step::Sent(_)) {
         app.drafts.insert(o.item.id.clone(), o.words);
     }
-    app.choose(Tab::Inbox, &o.item.id);
+    if !app.choose(Tab::Inbox, &o.item.id) {
+        // `n` led out of the one goal the list was of.
+        app.show_all();
+        app.choose(Tab::Inbox, &o.item.id);
+    }
     Some(o.item.id)
+}
+
+/// A question left for its goal, its task or its pane; its words are among the drafts.
+pub(super) struct Left {
+    item: InboxItem,
+    step: Step,
+    scroll: usize,
+}
+
+/// Nothing is typed, asked back or on its way: a letter is a key here, not a word.
+pub(super) fn at_rest(app: &App) -> bool {
+    (app.open.as_ref()).is_none_or(|o| matches!(o.step, Step::Reading | Step::Sent(_)))
+}
+
+pub(super) fn leave(app: &mut App) -> Option<Left> {
+    let o = app.open.as_ref()?;
+    let (item, step, scroll) = (o.item.clone(), o.step.clone(), o.scroll);
+    close(app);
+    Some(Left { item, step, scroll })
+}
+
+/// The question again, at the step it was left at and as the hub has it now.
+pub(super) fn again(app: &mut App, left: Left) {
+    open(app, left.item);
+    if let Some(o) = &mut app.open {
+        (o.step, o.scroll) = (left.step, left.scroll);
+    }
+    refreshed(app);
 }
 
 /// Takes in what the hub says of the open question now.
@@ -369,22 +401,26 @@ fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
         Step::Sending(_) => out.push(Line::raw(format!("Sending to {to} …"))),
         Step::Sent(_) => out.push(Line::styled(format!("Sent to {to}."), Style::new().bold())),
     }
-    let note = app.fresh_note().filter(|_| out.is_empty());
+    let quiet = out.is_empty() || matches!(o.step, Step::Sent(_));
+    let note = app.fresh_note().filter(|_| quiet);
     out.extend(note.map(|n| Line::raw(n.to_string())));
     out
 }
 
-fn keys_of(o: &Open) -> Line<'static> {
-    keys_line(match &o.step {
-        Step::Writing(_) => &[("Enter", "check and send"), ("Esc", "stop writing")],
-        Step::Asking(_) | Step::Sending(_) => &[],
-        _ => &[
-            ("↑ ↓", "scroll"),
-            ("n", "next question"),
-            ("Esc", "back"),
-            ("?", "all keys"),
-        ],
-    })
+fn keys_of(app: &App, o: &Open) -> Line<'static> {
+    let (goal, pane) = offers(app);
+    let mut keys = Vec::new();
+    match &o.step {
+        Step::Writing(_) => keys.extend([("Enter", "check and send"), ("Esc", "stop writing")]),
+        Step::Asking(_) | Step::Sending(_) => {}
+        _ => {
+            keys.extend((o.last.get() > 0).then_some(("↑ ↓", "scroll")));
+            keys.extend(goal.then_some(("g", "its goal")));
+            keys.extend(pane.then_some(("p", "its pane")));
+            keys.extend([("n", "next question"), ("Esc", "back"), ("?", "all keys")]);
+        }
+    }
+    keys_line(&keys)
 }
 
 /// The question over the whole screen.
@@ -402,7 +438,7 @@ pub(super) fn draw_open(f: &mut Frame, app: &App, o: &Open, on: &str, now: DateT
         if !said.is_empty() {
             foot.push(Line::raw(""));
         }
-        foot.push(keys_of(o));
+        foot.push(keys_of(app, o));
     }
     let [head, body, low] = Layout::vertical([
         Constraint::Length(2),

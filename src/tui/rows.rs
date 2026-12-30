@@ -39,12 +39,21 @@ fn stands(s: &State, id: &str, t: &crate::state::Task) -> Option<Stands> {
 }
 
 /// The tasks that have not ended: blocked, in work, not started; by name within each.
-pub(super) fn tasks_in_order(s: &State) -> Vec<(&String, &crate::state::Task)> {
+fn tasks_in_order(s: &State) -> Vec<(&String, &crate::state::Task)> {
     let mut v: Vec<_> = (s.tasks.iter())
         .filter_map(|(id, t)| Some((stands(s, id, t)?, id, t)))
         .collect();
     v.sort_by_key(|(stands, id, _)| (*stands, *id));
     v.into_iter().map(|(_, id, t)| (id, t)).collect()
+}
+
+/// The rows of the Tasks tab: all open ones, or those of the one goal one came from.
+pub(super) fn tasks_shown(app: &App) -> Vec<(&String, &crate::state::Task)> {
+    let mut all = tasks_in_order(&app.state);
+    if let Some(of) = &app.of {
+        all.retain(|(_, t)| app.state.goal_of(t) == Some(of));
+    }
+    all
 }
 
 /// From this width on a table shows its further columns.
@@ -202,7 +211,7 @@ pub(super) fn outside_group(
 
 pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let s = &app.state;
-    let all = tasks_in_order(s);
+    let all = tasks_shown(app);
     // The short name says enough of the project where the room is small.
     let name = if width >= WIDE { 34 } else { 20 };
     let columns = [name as u16, 11, 5, 16];

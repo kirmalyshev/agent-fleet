@@ -12,6 +12,9 @@ pub(super) struct Hub {
     pub(super) state: std::sync::Mutex<State>,
     pub(super) got: std::sync::Mutex<Vec<(String, String, bool)>>,
     pub(super) refuses: std::sync::Mutex<Option<anyhow::Error>>,
+    /// The pages handed to a browser, and whether there is one and it takes them.
+    pub(super) pages: std::sync::Mutex<Vec<String>>,
+    pub(super) browser: std::sync::Mutex<Option<bool>>,
 }
 
 impl Hub {
@@ -20,6 +23,8 @@ impl Hub {
             state: std::sync::Mutex::new(state),
             got: Default::default(),
             refuses: Default::default(),
+            pages: Default::default(),
+            browser: Default::default(),
         }]
     }
 
@@ -51,6 +56,13 @@ impl Fleet for Hub {
             None => Ok("e1".into()),
         }
     }
+    fn open_page(&self, address: &str) -> Option<mpsc::Receiver<bool>> {
+        self.pages.lock().unwrap().push(address.into());
+        let takes = (*self.browser.lock().unwrap())?;
+        let (tx, rx) = mpsc::channel();
+        tx.send(takes).unwrap();
+        Some(rx)
+    }
     fn cli(&self) -> Vec<String> {
         ["sh", "-c", "echo one; echo two", "agent-fleet"]
             .map(str::to_string)
@@ -60,7 +72,7 @@ impl Fleet for Hub {
         "demo"
     }
     fn hub(&self) -> String {
-        String::new()
+        "http://127.0.0.1:7710".into()
     }
     fn host(&self) -> String {
         "studio".into()
@@ -101,8 +113,8 @@ pub(super) fn ask(question: &str, options: &[&str]) -> AskRaised {
 }
 
 const GOAL: &str = "Visitors see what a plan costs in a year";
-const PLAN: &str = "Which plan should the pricing page show first?";
-const BUTTON: &str = "What should the order button say?";
+pub(super) const PLAN: &str = "Which plan should the pricing page show first?";
+pub(super) const BUTTON: &str = "What should the order button say?";
 const MERGE: &str = "Merge the new price table at 1f2e3d4c?";
 
 /// Four open questions; the one about the plan blocks another task and is not the oldest.
@@ -230,7 +242,7 @@ pub(super) fn with_agents(mut s: State) -> State {
     s
 }
 
-fn id_of(s: &State, question: &str) -> String {
+pub(super) fn id_of(s: &State, question: &str) -> String {
     let found = s.asks.iter().find(|(_, a)| a.ask().question == question);
     found.unwrap().0.clone()
 }
@@ -271,7 +283,7 @@ pub(super) fn drawn(app: &App, hub: &[Hub; 1], w: u16, h: u16) -> String {
     lines.map(|l| l.trim_end().to_string() + "\n").collect()
 }
 
-fn step(app: &App) -> &At {
+pub(super) fn step(app: &App) -> &At {
     &app.open.as_ref().expect("a question open").step
 }
 
@@ -917,7 +929,7 @@ async fn agents_and_tasks_begin_with_what_is_blocked_and_a_refresh_keeps_the_cho
     refresh(&mut app, &hub).await;
     assert_eq!(order(&app, Tab::Agents)[0], "prices-lead");
     assert_eq!(app.chosen(), Some(agent("prices-lead")));
-    keys(&mut app, &hub, "t").await;
+    keys(&mut app, &hub, "m").await;
     assert!(matches!(&app.mode, Mode::Input(Input::Tell(a), _) if *a == agent("prices-lead")));
     app.mode = Mode::Normal;
     for (w, wide) in [(80, false), (120, true)] {
@@ -950,7 +962,7 @@ async fn what_is_cut_has_a_mark_and_what_is_not_known_is_left_out() {
         "{shown}"
     );
     assert!(shown.contains("prices-lead  working for 0s\n"), "{shown}");
-    keys(&mut app, &hub, "t").await;
+    keys(&mut app, &hub, "m").await;
     let shown = drawn(&app, &hub, 80, 24);
     assert!(
         shown.contains("Enter check and send   Esc cancel"),
@@ -1100,14 +1112,15 @@ async fn a_limit_is_removed_only_where_one_is_chosen() {
 
 #[tokio::test]
 async fn every_footer_is_whole_and_short_at_80_columns() {
-    let (mut app, _) = started().await;
+    let (mut app, _) = super::goals::with_goals().await;
     for (tab, name) in TABS {
         app.tab = tab;
         let line = footer(&app, "studio");
         assert!(line.width() <= 80, "{name}");
         let text = line.to_string();
+        // Goals has four keys of its own: `q` is in the help alone.
         assert!(
-            text.contains("? all keys") && text.contains("q quit"),
+            text.contains("? ") && (text.contains("q quit") || tab == Tab::Goals),
             "{name}"
         );
         assert!(

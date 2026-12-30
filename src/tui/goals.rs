@@ -66,6 +66,7 @@ enum Wants {
 pub(super) struct GoalAsk {
     /// Of the row: a goal can ask for more than one thing.
     pub(super) id: String,
+    pub(super) goal: String,
     text: String,
     known: Option<String>,
     wants: Wants,
@@ -100,6 +101,7 @@ pub(super) fn goals_of(s: &State, now: DateTime<Utc>) -> Goals {
         let mut ask = |what: &str, by: Option<&str>, since, wants| {
             asks.push(GoalAsk {
                 id: format!("{id} {what}"),
+                goal: id.clone(),
                 text: g.words.text.clone(),
                 known: g.words.known.clone(),
                 wants,
@@ -237,6 +239,11 @@ impl GoalAsk {
                 "A new goal, written by {by}. Nobody works for it until you say yes."
             ))),
         }
+        l.push(Line::raw(""));
+        l.push(Line::from(vec![
+            Span::raw("Answer it on the board: "),
+            Span::styled("o", Style::new().bold()),
+        ]));
         (l.iter()).flat_map(|line| wrap(line, width, 0)).collect()
     }
 }

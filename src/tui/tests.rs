@@ -1,6 +1,7 @@
 use super::*;
 
 mod goals;
+mod going;
 mod inbox;
 use crate::state::Agent;
 use ratatui::Terminal;
@@ -661,8 +662,8 @@ async fn every_action_builds_a_command_the_cli_parses() {
     assert!(app.choose(Tab::Tasks, "task:p/1"));
     for (key, rest, want) in [
         ('B', "fixed", format!("unblock {blocker} --note fixed")),
-        ('p', "task:p/9", "dep add task:p/1 task:p/9".into()),
-        ('P', "", "dep rm task:p/1 task:p/0".into()),
+        ('w', "task:p/9", "dep add task:p/1 task:p/9".into()),
+        ('W', "", "dep rm task:p/1 task:p/0".into()),
     ] {
         action(&mut app, key, &fleet).await;
         let args = line(&app, rest);
@@ -673,7 +674,7 @@ async fn every_action_builds_a_command_the_cli_parses() {
     }
     // tell: typed, then the CLI's own `tell` waits for `y`.
     app.tab = Tab::Agents;
-    action(&mut app, 't', &fleet).await;
+    action(&mut app, 'm', &fleet).await;
     let Mode::Input(what, _) = std::mem::replace(&mut app.mode, Mode::Normal) else {
         panic!("no input")
     };
@@ -1111,7 +1112,7 @@ async fn an_action_goes_to_the_instance_on_screen() {
     let done = app.rx.recv_timeout(Duration::from_secs(10)).unwrap();
     finished(&mut app, done);
     assert!(app.last.as_ref().unwrap().then.is_none());
-    press(&mut app, &fleets, KeyCode::Char('o')).await;
+    press(&mut app, &fleets, KeyCode::Char('O')).await;
     press(&mut app, &fleets, KeyCode::Char('y')).await;
     assert!(app.jobs.is_empty());
     // One that ran before the switch loses its spawn on the switch.
