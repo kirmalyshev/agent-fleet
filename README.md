@@ -49,7 +49,8 @@ The same board works on a phone.
 
 <img width="260" alt="The Inbox on a phone" src="docs/images/board-inbox-phone.png">
 
-The Stats tab begins with what use the fleet was in the last 7 days: time, attention and space saved, work done,
+The Stats tab begins with what use the fleet was in the last 7 days, 30 days or in all: time, attention
+and space saved, work done,
 your decisions, goals. Below, a square each: changes, questions to you, tokens
 and disk space cleared, by team or by project; at the end, all of it by name ([what it counts](docs/GUIDE.md#what-the-fleet-did)).
 

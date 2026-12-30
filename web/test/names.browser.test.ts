@@ -119,3 +119,52 @@ for (const [name, options] of [['390', phone], ['1440', wide]] as const) {
       assert.equal(await list.count(), 0);
     }));
 }
+
+// The first hour of a fleet: nothing done; then one task. `/did/field` holds today alone.
+const NONE = {all: 0, apart: 0};
+const young = (tasks: number) => fakeHub(path => {
+  const day = tasks ? TODAY : null;
+  const period = {tasks, without_card: tasks, settled: NONE, sent_back: NONE, hung: NONE, handed: 0, closed: 0, folders: 0, goals_reached: 0, merged: 0, asked: 0, ...(tasks && {saved: {lines: [{what: 'task', n: 1, each: 2}], minutes: 2}})};
+  return ({
+    '/board': {...BOARD, findings: BOARD.findings.slice(0, 1)},
+    '/did': {kinds: {goals_open: 0, since: {log: TODAY, tasks: day}, periods: [{...period, days: 7}, {...period, days: 30}, period]}},
+    '/did/names': {lists: tasks ? {tasks: {n: 1, rows: [{id: 'task:a/1', at: `${TODAY}T09:00:00Z`, project: 'pantry', text: 'The first one'}]}} : {}},
+    '/did/field': {...fieldOf(), changes: [], questions: [], firsts: [], since: {changes: null, questions: null, tokens: day}, tokens: {total: {output: 0}, cells: [], teams: [], projects: []}},
+    '/disk': {},
+  } as Record<string, unknown>)[path];
+}, {now: Date.parse(`${TODAY}T18:00:00Z`)});
+const before = young(0);
+const first = young(1);
+
+for (const [name, options] of [['390', phone], ['1440', wide]] as const) {
+  test(`Stats: before the first task it says since when it counts and what was found, at ${name} px`, () =>
+    before.open('#tab=stats&token=good', options, async tab => {
+      await tab.getByRole('heading', {name: 'Nothing yet'}).waitFor();
+      await tab.getByText('Counting since 22 March. The first finished task will stand here.').waitFor();
+      assert.equal(await tab.getByRole('heading', {name: 'Day by day'}).count(), 0);
+      assert.deepEqual(await overflow(tab), []);
+      await tab.getByRole('link', {name: 'See it in Findings'}).click();
+      await tab.getByRole('heading', {name: 'Findings', level: 1}).waitFor();
+    }));
+
+  test(`Stats: the first task has two boxes and its name, at ${name} px`, () =>
+    first.open('#tab=stats&token=good', options, async tab => {
+      await tab.getByText('The first one').waitFor();
+      for (const box of ['Time saved', 'Work done']) assert.equal(await tab.getByRole('group', {name: box, exact: true}).count(), 1);
+      for (const box of ['Attention saved', 'Space freed', 'Your decisions', 'Goals']) assert.equal(await tab.getByRole('group', {name: box, exact: true}).count(), 0);
+      assert.equal(await tab.getByRole('heading', {name: 'Day by day'}).count(), 0);
+      assert.deepEqual(await overflow(tab), []);
+    }));
+}
+
+const sevenOnly = fakeHub(path => {
+  const did = didOf();
+  for (const period of did.kinds!.periods) delete period.merged;
+  return ({'/board': BOARD, '/did': did, '/did/field': fieldOf(), '/did/names': namesOf(), '/disk': diskOf()} as Record<string, unknown>)[path];
+}, {now: Date.parse(`${TODAY}T18:00:00Z`)});
+
+test('Stats: a hub that counts seven days alone gets no switch of the days', () =>
+  sevenOnly.open('#tab=stats&token=good', wide, async tab => {
+    await tab.getByRole('group', {name: 'Work done'}).waitFor();
+    assert.equal(await tab.getByRole('radio', {name: '30 days'}).count(), 0);
+  }));

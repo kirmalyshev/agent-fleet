@@ -1000,17 +1000,21 @@ git apply <the file>.patch
 
 ### What the fleet did
 
-The Stats tab of the board covers the last 7 days (UTC). It begins with up to six boxes: the time
+The Stats tab of the board covers the last 7 days (UTC); a switch at its top makes them 30 days or
+all. A number the log holds only for a part of them says since when. It begins with up to six boxes: the time
 saved (an estimate, see below), the questions agents settled without you, the disk space freed, the
 tasks finished, your decisions on the product, and the goals. The numbers are those of `stats
 --did`; what has not happened has no box. The sign in a box's corner says how it is counted.
 A press on a box goes to its list at the end of the page.
+Before the first task the page says since when it counts, and on the first day it has no squares.
 
 Below, each thing is a square, day by day, in one of four views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
 space cleared (a square is 1 GB, by project only). The first three split by team or by project; a
 team is named after the agent that leads it, and what the log does not say is "not recorded". A
 change is named by its title, else by the task its author held, else by its number. A question's
-text is there only while the Inbox lists it. Under the squares, three tiles open their examples: the
+text is there only while the Inbox lists it. The squares and tiles show 30 days at most, and a line
+says so under "All". The view of the tokens also names the tasks that wrote the most, with a list
+price where every token of a task has one. Under the squares, three tiles open their examples: the
 changes sent back before the merge, each task's time to its first change, and the share of tokens
 from a cheaper model.
 
