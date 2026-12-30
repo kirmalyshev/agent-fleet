@@ -1841,8 +1841,8 @@ background session writes under the coordinator's name, and says so at once:
 look with `claude agents`, end it or let it finish, and rotate again.
 
 Where a rotation or a move ends with the old session not proved ended, the fleet notes it, and no
-coordinator is started while it may still run: not by `setup`, by `coordinator claude`, by the
-comeback after a restart or by a spawn of the root. The refusal names what runs and the command
+coordinator is started while it may still run: not by `setup`, by `coordinator claude`, by
+`coordinator move --to t3code`, by the comeback after a restart or by a spawn of the root. The refusal names what runs and the command
 that ends it; once that is done, the next start goes through. A note that stays wrong, such as one
 a newer Claude Code can no longer answer for, is taken off by a person in their own terminal with
 `agent-fleet coordinator forget`; an agent is refused it. `doctor` shows the note while it stands.

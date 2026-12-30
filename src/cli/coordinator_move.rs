@@ -55,6 +55,41 @@ pub(crate) async fn into_chat_for_setup(ctx: &Ctx) -> Result<()> {
     move_into_chat(ctx, Yes::Recorded).await
 }
 
+/// Why the coordinator that sits here is not moved: an earlier one may still run (#2828). For
+/// `setup`, before it writes down that it tried. `None` also where no coordinator is found: the
+/// move itself says that.
+pub(crate) async fn refused_for_setup(ctx: &Ctx) -> Option<String> {
+    let state = ctx.client().ok()?.state().await.ok()?;
+    let root = state.coordinator()?;
+    let agent = state.agents.get(root)?;
+    let (session, pane) = (root.split('/').nth(1)?, agent.pane.as_deref()?);
+    if agent.host != ctx.host_name() {
+        return None;
+    }
+    let mux = || super::peek::mux_of(ctx, session);
+    refused_beside(&ctx.paths.dir, mux, pane).await
+}
+
+/// The list's own refusal, which passes the coordinator in `pane` itself. The host asks the same
+/// once more right before `/exit`.
+async fn refused_beside(
+    data: &Path,
+    mux: impl FnOnce() -> Result<crate::mux::Mux>,
+    pane: &str,
+) -> Option<String> {
+    use crate::ended::unproved;
+    // Nothing stands there at all, as nearly always: no pane is asked.
+    unproved::refusal(data)?;
+    let ours = match mux() {
+        Ok(mux) => crate::ended::capture(&mux, pane).await.ok().flatten(),
+        Err(_) => None,
+    };
+    let why = unproved::refusal_beside(data, ours.as_ref())?;
+    Some(format!(
+        "{why}; the coordinator that sits now was not told to exit and stays where it is"
+    ))
+}
+
 async fn move_into_chat(ctx: &Ctx, yes: Yes) -> Result<()> {
     let data = ctx.paths.dir.clone();
     let config = crate::fleet_config::machine_dir(&ctx.cli.instance).context("no config dir")?;
@@ -99,6 +134,9 @@ async fn move_into_chat(ctx: &Ctx, yes: Yes) -> Result<()> {
         crate::rotate::Rotation::Rotating { .. }
     ) {
         bail!("the coordinator is being rotated: try again when that is done");
+    }
+    if let Some(why) = refused_beside(&data, || super::peek::mux_of(ctx, &session), &pane).await {
+        bail!("{why}");
     }
     let builds = same_build(ctx, &host).await?;
     let t3 = crate::mux::find_t3().context(
@@ -729,6 +767,67 @@ mod tests {
         assert!(state.new_chat_refused(now));
         let later = now + chrono::Duration::minutes(4);
         assert!(!state.new_chat_refused(later), "a host not heard of");
+    }
+
+    /// #2828: said before the yes is asked for, in the words of every other start.
+    #[tokio::test]
+    async fn an_earlier_coordinator_that_may_still_run_refuses_the_command() {
+        use crate::ended::unproved;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let nobody = || panic!("nothing is noted: no pane is asked");
+        assert_eq!(super::refused_beside(data, nobody, "w:1").await, None);
+        // A program that keeps no records cannot be asked: its end stays not known.
+        let held = crate::ended::Held {
+            kind: "nothing".into(),
+            pid: 1,
+            started: chrono::Utc::now(),
+            session: "s".into(),
+            folder: data.into(),
+            folder_set: None,
+            program: data.join("x"),
+            sees_shells: true,
+            marks: Default::default(),
+        };
+        unproved::add(data, &held).unwrap();
+        let noted = std::fs::read(unproved::path(data)).unwrap();
+        let mux = || Ok(crate::mux::Mux::herdr(data.join("none.sock")));
+        let why = super::refused_beside(data, mux, "w:1").await.unwrap();
+        assert!(why.starts_with(&unproved::refusal(data).unwrap()), "{why}");
+        assert!(why.contains(unproved::FORGET), "{why}");
+        assert_eq!(std::fs::read(unproved::path(data)).unwrap(), noted);
+        assert_eq!(crate::seat::read(data), super::Read::Missing);
+    }
+
+    /// #2828: a first turn that begins late is waited for, and the command ends well.
+    #[tokio::test(start_paused = true)]
+    async fn a_chat_that_begins_late_is_waited_for_until_it_is_seated() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let seat = |state: &str, of: &str| {
+            let text = format!(
+                r#"{{"version":1,"attempt":"a","state":"{state}","session":"s",
+                "program":"claude","url":"http://127.0.0.1:1","token_file":"/none",{of}}}"#
+            );
+            std::fs::write(crate::seat::path(data), text).unwrap();
+        };
+        seat("starting", r#""word":"w""#);
+        crate::seat_move::say(data, crate::seat_move::NOT_BEGUN);
+        let began = tokio::time::Instant::now();
+        let seated = async {
+            tokio::time::sleep(Duration::from_secs(20 * 60)).await;
+            seat("seated", r#""thread":"t""#);
+        };
+        let (end, ()) = tokio::join!(super::watch(data, 0, super::To::Chat), seated);
+        end.unwrap();
+        assert!(began.elapsed() >= Duration::from_secs(20 * 60));
+        // One that really stopped ends the wait at once.
+        seat("starting", r#""word":"w""#);
+        crate::seat_move::say(data, crate::state::AWAY_NEW_REFUSED);
+        let began = tokio::time::Instant::now();
+        let end = super::watch(data, 0, super::To::Chat).await.unwrap_err();
+        assert!(end.is::<super::Refused>(), "{end:#}");
+        assert!(began.elapsed() < Duration::from_secs(2));
     }
 
     /// The words a refused first request and a call back end the waiting command with.

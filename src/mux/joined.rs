@@ -141,18 +141,62 @@ pub(crate) enum Away {
     NoCommand,
 }
 
-/// What [`SeatSide::new_chat`] found.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NewChat {
-    /// No new chat is known, or it is at work, or it cannot be read.
+/// What one look at the chat a move has started found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    /// It is at work or has claimed, or it cannot be read.
     Unknown,
+    /// T3 Code has it and has begun no turn of it.
+    NotBegun,
     Asks,
+    /// A turn of it began, and it is at rest with nothing open and no claim.
     Rests,
 }
 
-/// How long the new chat rests before its request counts as refused: with a host's passes, a
-/// person hears of it within a minute.
-const REFUSED_AFTER: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 20 });
+/// The chat a move has started, as the looks tell it until it is seated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NewChat {
+    /// No new chat is known, or it is at work, or it cannot be read.
+    #[default]
+    Unknown,
+    NotBegun {
+        since: Instant,
+    },
+    Asks,
+    Rests {
+        since: Instant,
+    },
+}
+
+impl NewChat {
+    /// The one table: what a look at `now` makes of it. `None`: refused, as a chat that asked or
+    /// stopped has begun, and a look that says otherwise is a late one.
+    fn next(self, look: Look, now: Instant) -> Option<NewChat> {
+        match (self, look) {
+            (NewChat::Asks | NewChat::Rests { .. }, Look::NotBegun) => None,
+            (NewChat::NotBegun { .. }, Look::NotBegun) | (NewChat::Rests { .. }, Look::Rests) => {
+                Some(self)
+            }
+            (_, Look::NotBegun) => Some(NewChat::NotBegun { since: now }),
+            (_, Look::Rests) => Some(NewChat::Rests { since: now }),
+            (_, Look::Asks) => Some(NewChat::Asks),
+            (_, Look::Unknown) => Some(NewChat::Unknown),
+        }
+    }
+}
+
+/// What holds the chat of a move up, once it has for [`HELD_UP_AFTER`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldUp {
+    /// Its first turn has not begun: it is waited for.
+    NotBegun,
+    /// It stopped before it took its place: a person is needed.
+    Stopped,
+}
+
+/// How long the new chat rests before its request counts as refused, or stands before it is said
+/// not to have begun: with a host's passes, a person hears of it within a minute.
+const HELD_UP_AFTER: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 20 });
 
 /// The server took no connection or gave nothing back in time.
 #[derive(Debug)]
@@ -192,10 +236,8 @@ struct SeatSide {
     asked: Mutex<Option<Instant>>,
     /// Since when a queued message has held the tells up.
     queued: Mutex<Option<Instant>>,
-    /// Whether the chat of a move under way asks the person.
-    new_asks: std::sync::atomic::AtomicBool,
-    /// Since when that chat has rested with nothing open and no claim.
-    new_rests: Mutex<Option<Instant>>,
+    /// The chat of the move under way, with the move's attempt.
+    new: Mutex<(String, NewChat)>,
     /// A send was due and there was no `t3` to do it with.
     no_t3: std::sync::atomic::AtomicBool,
     /// The `t3` program a test gives, by its full path.
@@ -247,8 +289,7 @@ impl Joined {
                 busy: Mutex::new(None),
                 asked: Mutex::new(None),
                 queued: Mutex::new(None),
-                new_asks: Default::default(),
-                new_rests: Mutex::new(None),
+                new: Default::default(),
                 no_t3: Default::default(),
                 #[cfg(test)]
                 t3_program: Mutex::new(None),
@@ -430,15 +471,11 @@ impl Joined {
         {
             return Some(why);
         }
-        if self
-            .seat
-            .new_asks
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.seat.new.lock().unwrap().1 == NewChat::Asks {
             // No time to wait out: the move stands still until the person says yes.
             return Some(Away::NewChat);
         }
-        if self.new_refused() {
+        if self.new_held_up() == Some(HeldUp::Stopped) {
             return Some(Away::NewRefused);
         }
         if self.seat.asked.lock().unwrap().is_some_and(long) {
@@ -451,14 +488,19 @@ impl Joined {
         no_t3.then_some(Away::NoCommand)
     }
 
-    /// Whether the chat of a move under way has refused its first request: at rest for long
-    /// enough that no request is on its way.
-    pub(crate) fn new_refused(&self) -> bool {
-        let rests = *self.seat.new_rests.lock().unwrap();
-        rests.is_some_and(|since| since.elapsed() >= REFUSED_AFTER)
-            // The seat now: the last look may be older than the claim or the way back.
-            && matches!(crate::seat::read(&self.seat.data_dir), Read::Seat(s)
-                if matches!(s.at, At::Starting { .. }))
+    /// What holds the chat of a move under way up, for long enough that no turn or request is on
+    /// its way.
+    pub(crate) fn new_held_up(&self) -> Option<HeldUp> {
+        let (attempt, chat) = self.seat.new.lock().unwrap().clone();
+        let (since, held_up) = match chat {
+            NewChat::NotBegun { since } => (since, HeldUp::NotBegun),
+            NewChat::Rests { since } => (since, HeldUp::Stopped),
+            NewChat::Unknown | NewChat::Asks => return None,
+        };
+        // The seat now: the last look may be older than the claim or the way back.
+        let stands = matches!(crate::seat::read(&self.seat.data_dir), Read::Seat(s)
+            if s.attempt == attempt && matches!(s.at, At::Starting { .. }));
+        (stands && since.elapsed() >= HELD_UP_AFTER).then_some(held_up)
     }
 
     /// The program as a line in the chat names it: a chat started by a person has no
@@ -556,16 +598,11 @@ impl SeatSide {
     /// with its state unknown.
     async fn panes(&self) -> Panes {
         let chat = self.chat();
-        let new = match chat {
+        let looked = match chat {
             None => self.new_chat().await,
-            Some(_) => NewChat::Unknown,
+            Some(_) => None,
         };
-        self.new_asks
-            .store(new == NewChat::Asks, std::sync::atomic::Ordering::Relaxed);
-        {
-            let mut rests = self.new_rests.lock().unwrap();
-            *rests = (new == NewChat::Rests).then(|| rests.unwrap_or_else(Instant::now));
-        }
+        self.note_new(looked);
         let Some((place, thread)) = chat else {
             *self.unread.lock().unwrap() = None;
             *self.asked.lock().unwrap() = None;
@@ -622,30 +659,58 @@ impl SeatSide {
         Panes::from([(SEAT_PANE.to_string(), pane)])
     }
 
-    /// What the chat a move has started does, while it is not yet seated and so not listed. The
-    /// first thing it runs is the claim: at rest with nothing open and no claim made, it stopped
-    /// short of it.
-    async fn new_chat(&self) -> NewChat {
+    /// Takes a look at the new chat of an attempt into account; `None`: there is no such chat.
+    /// Another attempt's chat starts from nothing known.
+    fn note_new(&self, looked: Option<(String, Look)>) {
+        let mut new = self.new.lock().unwrap();
+        let Some((attempt, look)) = looked else {
+            *new = Default::default();
+            return;
+        };
+        // A look takes seconds: one of a move that ended meanwhile says nothing of the next.
+        if !matches!(crate::seat::read(&self.data_dir), Read::Seat(s) if s.attempt == attempt) {
+            return;
+        }
+        if new.0 != attempt {
+            *new = (attempt, NewChat::Unknown);
+        }
+        if let Some(next) = new.1.next(look, Instant::now()) {
+            new.1 = next;
+        }
+    }
+
+    /// What the chat a move has started does, while it is not yet seated and so not listed, with
+    /// the move's attempt.
+    async fn new_chat(&self) -> Option<(String, Look)> {
         let starting = self
             .beside
             .then(|| crate::seat::starting(&self.data_dir, &self.session));
-        let Some((place, thread)) = starting.flatten() else {
-            return NewChat::Unknown;
+        let (attempt, place, thread) = starting.flatten()?;
+        let look = self.look_at_new(&place, &thread).await;
+        Some((attempt, look))
+    }
+
+    /// The first thing the new chat runs is the claim: at rest after a turn, with nothing open
+    /// and no claim made, it stopped short of it.
+    async fn look_at_new(&self, place: &Place, thread: &str) -> Look {
+        let Ok(t3) = self.server(place) else {
+            return Look::Unknown;
         };
-        let Ok(t3) = self.server(&place) else {
-            return NewChat::Unknown;
+        let begun = match within_limit(t3.first_turn(thread)).await {
+            Ok(Some(("blocked", _))) => return Look::Asks,
+            Ok(Some((_, begun))) => begun,
+            // Not known: the look below asks again.
+            _ => true,
         };
-        let status = within_limit(t3.thread_status(&thread)).await;
-        if matches!(status, Ok(Some("blocked"))) {
-            return NewChat::Asks;
-        }
         let claimed = match crate::seat::read(&self.data_dir) {
             Read::Seat(s) => crate::seat::claimed(&self.data_dir, &s.attempt).is_some(),
             _ => true,
         };
-        match !claimed && look(&t3, &thread).await == Question::Clear {
-            true => NewChat::Rests,
-            false => NewChat::Unknown,
+        match begun {
+            _ if claimed => Look::Unknown,
+            false => Look::NotBegun,
+            true if look(&t3, thread).await == Question::Clear => Look::Rests,
+            true => Look::Unknown,
         }
     }
 
@@ -841,6 +906,30 @@ mod tests {
         assert!(!say(None));
         assert!(say(Some("a")) && !say(Some("a")) && say(Some("b")));
         assert!(!say(None) && say(Some("b")), "back again is new");
+    }
+
+    #[test]
+    fn a_new_chat_that_began_is_not_taken_back_to_one_that_has_not() {
+        let (then, now) = (Instant::now(), Instant::now() + Duration::from_secs(9));
+        let not_begun = |since| NewChat::NotBegun { since };
+        let rests = |since| NewChat::Rests { since };
+        for (from, look, to) in [
+            (NewChat::Unknown, Look::NotBegun, Some(not_begun(now))),
+            (NewChat::Unknown, Look::Rests, Some(rests(now))),
+            // The time counts from the first look that found it so.
+            (not_begun(then), Look::NotBegun, Some(not_begun(then))),
+            (rests(then), Look::Rests, Some(rests(then))),
+            // It began and stopped between two looks: the stop has its own time.
+            (not_begun(then), Look::Rests, Some(rests(now))),
+            (not_begun(then), Look::Asks, Some(NewChat::Asks)),
+            (not_begun(then), Look::Unknown, Some(NewChat::Unknown)),
+            (rests(then), Look::Asks, Some(NewChat::Asks)),
+            (NewChat::Asks, Look::Rests, Some(rests(now))),
+            (NewChat::Asks, Look::NotBegun, None),
+            (rests(then), Look::NotBegun, None),
+        ] {
+            assert_eq!(from.next(look, now), to, "{from:?} {look:?}");
+        }
     }
 
     /// A server that takes the request and never answers holds up the list only shortly.

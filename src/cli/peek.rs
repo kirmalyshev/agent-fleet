@@ -91,7 +91,7 @@ fn herdr_socket(session: &str) -> Result<PathBuf> {
 }
 
 /// This machine's multiplexer, as its host runs it, for `session`.
-fn mux_of(ctx: &Ctx, session: &str) -> Result<mux::Mux> {
+pub(crate) fn mux_of(ctx: &Ctx, session: &str) -> Result<mux::Mux> {
     use crate::fleet_config::MuxKind;
     let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
     let kind = match &dir {

@@ -270,6 +270,11 @@ pub(super) async fn move_in(ctx: &Ctx) -> Result<bool> {
     if !home(data) || !run::chat_to_do(data)? {
         return Ok(false);
     }
+    // Before it is noted as tried: once the earlier one has ended, the next `setup` moves it.
+    if let Some(why) = crate::cli::coordinator_move::refused_for_setup(ctx).await {
+        println!("\n{}", super::named(&not_moved(&why)));
+        return Ok(true);
+    }
     run::note_chat_tried(data)?;
     println!();
     match crate::cli::coordinator_move::into_chat_for_setup(ctx).await {
@@ -327,6 +332,81 @@ mod tests {
 
     fn command() -> String {
         "agent-fleet setup --program claude --agreed work-without-asking".into()
+    }
+
+    /// #2828: the move is refused before anything is written, and the next `setup` tries it.
+    #[tokio::test]
+    async fn a_setup_whose_earlier_coordinator_may_still_run_changes_nothing() {
+        use crate::event::{Actor, ActorKind, AgentState, AgentUp, Envelope, Known};
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let store = crate::store::Store::open(&data.join("hub.db")).unwrap();
+        let up = Known::AgentUp(AgentUp {
+            agent: "agent:h/no-such-session/coordinator".into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some("w:1".into()),
+        });
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let me = "agent:h/no-such-session/coordinator";
+        let role = Known::AgentRole(crate::event::AgentRole {
+            agent: me.into(),
+            level: Some(crate::event::Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        let agent = Actor {
+            kind: ActorKind::Agent,
+            id: me.into(),
+        };
+        for (by, body) in [(host, up), (agent, role)] {
+            store
+                .append(&Envelope::new(by, "p", body).into_event())
+                .unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(crate::hub::Hub::new(store).unwrap(), "tok".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        std::fs::write(data.join("token"), "tok").unwrap();
+        let token = data.join("token").to_string_lossy().into_owned();
+        let args = ["agent-fleet", "--hub", &hub, "--token-file", &token];
+        let ctx = Ctx {
+            cli: crate::cli::Cli::try_parse_from(args.into_iter().chain([
+                "--host-name",
+                "h",
+                "ps",
+            ]))
+            .unwrap(),
+            paths: crate::client::Paths { dir: data.into() },
+        };
+        let yes = super::super::Agreed::CoordinatorInT3Code.word();
+        run::note_yes(data, &[yes]).unwrap();
+        assert!(run::chat_to_do(data).unwrap());
+        // A program that keeps no records cannot be asked: its end stays not known.
+        let held = crate::ended::Held {
+            kind: "nothing".into(),
+            pid: 1,
+            started: chrono::Utc::now(),
+            session: "s".into(),
+            folder: data.into(),
+            folder_set: None,
+            program: data.join("x"),
+            sees_shells: true,
+            marks: Default::default(),
+        };
+        crate::ended::unproved::add(data, &held).unwrap();
+
+        assert!(move_in(&ctx).await.unwrap(), "it says that it did not move");
+
+        assert!(run::chat_to_do(data).unwrap(), "still to be done");
+        assert_eq!(crate::seat::read(data), Read::Missing);
+        assert_eq!(crate::seat_move::noted(data), None);
+        server.abort();
     }
 
     #[test]
