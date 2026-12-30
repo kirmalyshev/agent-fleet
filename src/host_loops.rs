@@ -65,6 +65,7 @@ async fn requests_loop(host: Arc<Host>) {
     let mut leads_seen = crate::standing::Seen::default();
     let mut queued_seen = crate::queued::Seen::default();
     let mut leftovers_seen = crate::leftovers::Seen::default();
+    let mut old_seen = crate::leftovers::old::Seen::default();
     let mut giveups_taken = crate::leftovers::Taken::new();
     let mut advice_seen = crate::lead_watch::Seen::default();
     let mut orphans_seen = crate::host::orphans::Seen::default();
@@ -126,6 +127,7 @@ async fn requests_loop(host: Arc<Host>) {
         crate::chores::serve(&host, state, &mut chores_seen).await;
         crate::queued::serve(&host, state, &mut queued_seen).await;
         crate::leftovers::serve(&host, state, &mut leftovers_seen).await;
+        crate::leftovers::old::serve(&host, &mut old_seen);
         // Ahead of the offers, which say what it found.
         crate::host::gate_green::serve(&host, state, &mut gates_seen).await;
         crate::lead_watch::serve(&host, state, &mut advice_seen, &gates_seen.found).await;

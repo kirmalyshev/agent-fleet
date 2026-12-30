@@ -10,13 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
+use crate::checkpoint::host::Kept;
 use crate::client::{Client, Refused, Sent};
 use crate::event::HostProgram;
 use crate::event::*;
@@ -129,7 +130,7 @@ impl Config {
 #[derive(Clone, Default)]
 pub(crate) struct View {
     /// The share of the log the loops' dedupe scans read (`dedupe_worthy`'s kinds), in
-    /// arrival order, capped at `VIEW_EVENTS_MAX`. The whole log is in the replica; holding
+    /// arrival order, capped at `EVENTS_MAX`. The whole log is in the replica; holding
     /// all of it here is what grew the host without bound (#228).
     pub(crate) events: Vec<Event>,
     pub(crate) state: State,
@@ -137,30 +138,8 @@ pub(crate) struct View {
     refused: Vec<String>,
 }
 
-/// The most events `View.events` holds. Its scans dedupe over an episode, a report's life or
-/// `orphanpr::RETELL` and this fleet's mail is hundreds of events a day, so the tail still
-/// reaches weeks back — while a hard cap is what bounds the host's RSS (#228).
-const VIEW_EVENTS_MAX: usize = if cfg!(test) { 64 } else { 32_768 };
-
 /// Rows `view` reads and folds at a time (#1245).
 const VIEW_PAGE: usize = if cfg!(test) { 1_000 } else { 10_000 };
-
-/// What the dedupe scans keep from the log (`View.events`): `msg.sent` and `msg.delivered`
-/// (`unsent`, `stuck`'s escalation index), `agent.renamed` (`adopt::serve`), `agent.up` /
-/// `agent.state` sightings of `working` (`reached_working`), `agent.signal` `prompt`
-/// (`Host::took_turn`) and `turn_end` (`stuck::account_resumes`). The rest — health, usage,
-/// other signals — is the bulk of the log and none of the scans'.
-fn dedupe_worthy(e: &Event) -> bool {
-    match &e.body {
-        Body::Known(Known::MsgSent(_) | Known::MsgDelivered(_) | Known::AgentRenamed(_)) => true,
-        Body::Known(Known::AgentState(d)) => d.state == AgentState::Working,
-        Body::Known(Known::AgentUp(u)) => u.state == AgentState::Working,
-        Body::Known(Known::AgentSeen(u)) => u.state == AgentState::Working,
-        // A program's own `prompt` proves a ring started its turn (#349).
-        Body::Known(Known::AgentSignal(d)) => matches!(d.signal.as_str(), "prompt" | "turn_end"),
-        _ => false,
-    }
-}
 
 /// Whether a view that knew the refusals `before` holds nothing of those `now` has beside them
 /// (#3019): none has a row in `replica`, or the hub accepted it. A row marked refused may have
@@ -368,6 +347,8 @@ pub(crate) struct Host {
     /// Events folded into the view so far (#1245): the start's fold watchdog reads it, so a
     /// long fold that moves is never taken for a hang.
     folded: std::sync::atomic::AtomicU64,
+    /// How long this start took, by its parts (#3019).
+    pub(crate) start: crate::host_start::Start,
     versions: Versions,
     /// Failed spawn answers this process owes, keyed by request: the retry state every reject
     /// writer checks before publishing again.
@@ -833,6 +814,7 @@ impl Host {
             #[cfg(test)]
             slow_reread: Mutex::default(),
             folded: Default::default(),
+            start: crate::host_start::Start::default(),
             versions: Default::default(),
             rejects: Mutex::default(),
             noted: Mutex::default(),
@@ -1007,10 +989,17 @@ impl Host {
         self.stream.lock().unwrap().is_some()
     }
 
+    /// A test's hub, there or away.
+    #[cfg(test)]
+    pub(crate) fn pretend_hub(&self, there: bool) {
+        *self.stream.lock().unwrap() = there.then(Instant::now);
+    }
+
     /// The replica as one (events, state) snapshot. The first call folds the whole log; each
     /// later call reads only the rows that arrived since — the loops never scan the table again.
     pub(crate) fn view(&self) -> Result<Arc<View>> {
         let mut cur = self.view.lock().unwrap();
+        self.start.begin(|| self.saved_view(&mut cur));
         // Read before they are marked: one that comes in between is new at the next look.
         let refused: Vec<String> = (self.client.verdicts()?.into_iter())
             .map(|v| v.id)
@@ -1036,6 +1025,10 @@ impl Host {
                             ..(**cur).clone()
                         }
                     } else {
+                        // A view with nothing in it has nothing to fold again.
+                        if cur.state.last.is_some() {
+                            self.start.again("an event in the state was refused since");
+                        }
                         anew()
                     });
                 }
@@ -1057,18 +1050,13 @@ impl Host {
             let n = next.get_or_insert_with(|| (**cur).clone());
             for e in page {
                 n.state.apply(&e);
-                if let (Body::Known(Known::BlockerResolved(_)), Some(re)) = (&e.body, &e.re) {
-                    self.resolved.lock().unwrap().insert(re.clone());
-                }
+                crate::checkpoint::host::note(&e, &mut n.events, |id| {
+                    self.resolved.lock().unwrap().insert(id);
+                });
                 self.folded
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if dedupe_worthy(&e) {
-                    n.events.push(e);
-                }
             }
-            if n.events.len() > VIEW_EVENTS_MAX {
-                n.events.drain(..n.events.len() - VIEW_EVENTS_MAX);
-            }
+            crate::checkpoint::host::trim(&mut n.events);
             if !full {
                 break;
             }
@@ -1080,6 +1068,41 @@ impl Host {
             *cur = Arc::new(n);
         }
         Ok(cur.clone())
+    }
+
+    /// The first look of a start goes on from the state this build saved (#3019), as if this host
+    /// had folded it itself: the look then drops what was refused since. The error says why there
+    /// is none, and the whole log is folded.
+    fn saved_view(&self, cur: &mut Arc<View>) -> Result<()> {
+        let (state, kept) = crate::checkpoint::host::saved(&self.replica.lock().unwrap())?;
+        if state.unknown > 0 {
+            self.versions.hub_is_newer();
+        }
+        self.resolved.lock().unwrap().extend(kept.resolved);
+        *cur = Arc::new(View {
+            events: kept.events,
+            state,
+            refused: kept.refused,
+        });
+        Ok(())
+    }
+
+    /// Saves the state for the next start of this build.
+    fn save_view(&self) -> Result<()> {
+        let view = self.view()?;
+        let kept = Kept {
+            events: view.events.clone(),
+            resolved: self.resolved.lock().unwrap().iter().cloned().collect(),
+            refused: view.refused.clone(),
+        };
+        let (file, seq) = {
+            let replica = self.replica.lock().unwrap();
+            let last = view.state.last.as_deref().context("an empty log")?;
+            let seq = replica.seq_of(last)?.context("the log is another now")?;
+            let file = crate::checkpoint::host::file_of(&replica);
+            (file.context("a log with no file")?, seq)
+        };
+        crate::checkpoint::host::keep(&file, seq, view.state.clone(), kept)
     }
 
     /// Marks what the hub refused in `replica`, and says so once. A CLI on this machine may have
@@ -1654,7 +1677,10 @@ impl Host {
                         eprintln!("agent-fleet host: {line}");
                     }
                     match self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps, &mut vanished).await {
-                        Ok(()) => self.recovered(Counted::Herdr, "scan"),
+                        Ok(()) => {
+                            self.start.first(&self.cfg.data_dir, crate::host_start::First::Trees);
+                            self.recovered(Counted::Herdr, "scan");
+                        }
                         Err(err) => {
                             let what = "The scan of the panes and worktrees failed. It runs again.";
                             self.failed(Counted::Herdr, "scan", what);
@@ -1675,6 +1701,33 @@ impl Host {
         }
     }
 
+    /// Which worktrees are the fleet's to act on by itself, read now (#3060).
+    pub(crate) fn ground(&self, state: &State) -> crate::connected::Ground {
+        #[cfg(not(test))]
+        let list = crate::cli::ctx::connected("default");
+        #[cfg(test)]
+        let Some(list) = crate::connected::tests::pretended() else {
+            return crate::connected::Ground::every();
+        };
+        // And this host's own, a flag with no name for its repository too.
+        let list = list.and_then(|mut all| {
+            all.extend(self.cfg.checkouts_now()?.into_values());
+            all.extend(self.cfg.repos.iter().map(PathBuf::from));
+            Ok(all)
+        });
+        let here = (state.spawns.values()).filter(|s| s.request.host == self.cfg.host);
+        let spawned = here.filter_map(|s| Some(scan::real(s.fleet_made()?)));
+        crate::connected::Ground::new(list, spawned.collect())
+    }
+
+    /// Why no pass takes the tree at `path`, asked right before it would.
+    pub(crate) fn not_ours(&self, path: &str) -> Option<crate::sweep::Keep> {
+        match self.view() {
+            Ok(view) => self.ground(&view.state).keeps(path),
+            Err(e) => Some(crate::sweep::Keep::unproven(format!("no view: {e:#}"))),
+        }
+    }
+
     /// The git lock on every tree an agent here has (`treelock::keep`, #1544).
     async fn lock_trees(
         &self,
@@ -1682,9 +1735,11 @@ impl Host {
         repos: &[String],
         all: &[(String, bool)],
         owners: &HashMap<String, Vec<String>>,
+        ground: &crate::connected::Ground,
     ) {
         let host = self.cfg.host.clone();
-        let trees = locked_trees(view.state.assigned_worktrees(&host), all, owners);
+        let mut trees = locked_trees(view.state.assigned_worktrees(&host), all, owners);
+        trees.retain(|(_, tree)| ground.may_lock(tree));
         let (view, repos) = (view.clone(), repos.to_vec());
         let done = tokio::task::spawn_blocking(move || {
             crate::treelock::keep(&view.state, &host, &repos, &trees, Utc::now())
@@ -1698,8 +1753,10 @@ impl Host {
     async fn watch_trees(&self, told: &mut HashSet<String>) {
         if let Ok(view) = self.view() {
             let host = self.cfg.host.clone();
+            let ground = self.ground(&view.state);
             let done = tokio::task::spawn_blocking(move || {
-                crate::treelock::take_new(&view.state, &host, Utc::now())
+                let may = |tree: &str| ground.may_lock(tree);
+                crate::treelock::take_new(&view.state, &host, &may, Utc::now())
             });
             if let Err(e) = done.await {
                 eprintln!("agent-fleet host: worktree locks: {e}");
@@ -1810,15 +1867,20 @@ impl Host {
         if unanswered.is_empty() {
             *self.scanned_at.lock().unwrap() = Some(scan_began);
         }
-        let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| {
+        let ground = self.ground(state);
+        let ours: Vec<(String, bool)> = (all.iter())
+            .map(|(path, linked)| (path.clone(), *linked && ground.keeps(path).is_none()))
+            .collect();
+        let mut groups = scan::by_worktree(&procs, &agent_pids, &ours, |d| {
             Path::new(d).try_exists().ok()
         });
         let own = self.scan_unmanaged(&procs, state).await;
         let all = self.own_ground(all, &herdr, state, known, mine);
         let mut proved = self.host_proofs(&procs).await;
         let (assigned, up, owners, herdr_root, retired, gone, live, unheld) =
-            self.dead_trees(state, known, mine, &all, &herdr, &unanswered);
-        self.lock_trees(&view, &repo_list, &all, &owners).await;
+            self.dead_trees(state, known, mine, &all, &herdr, &unanswered, &ground);
+        self.lock_trees(&view, &repo_list, &all, &owners, &ground)
+            .await;
         let in_deleted: HashSet<u32> = groups
             .values()
             .filter(|g| g.orphaned)
@@ -1875,7 +1937,10 @@ impl Host {
                 if !linked {
                     continue;
                 }
-                if let Some(a) = scan::marked_agent(path) {
+                // A guessed mark covers a live agent's programs and proves none a gone one's.
+                if let Some(a) = scan::marked_agent(path)
+                    && (up.contains(&a) || ground.keeps(path).is_none())
+                {
                     add(path, &a);
                 }
                 if let Some(root) = &herdr_root
@@ -1925,7 +1990,7 @@ impl Host {
             &assigned,
             &all,
         );
-        self.prove_left_behind(&mut proved, state, &procs, &exclude, &all)
+        self.prove_left_behind(&mut proved, state, &procs, &exclude, &all, &ground)
             .await;
         let now = chrono::Utc::now();
         // Proof descends before the keep cover is applied: a kept process can carry proof
@@ -2468,6 +2533,7 @@ impl Host {
 
     /// `scan_once`, in order: who holds which tree, and the retired, gone, live and unheld trees
     /// the orphan proofs stand on.
+    #[allow(clippy::too_many_arguments)]
     fn dead_trees(
         &self,
         state: &State,
@@ -2476,6 +2542,7 @@ impl Host {
         all: &[(String, bool)],
         herdr: &Option<PathBuf>,
         unanswered: &HashSet<String>,
+        repos: &crate::connected::Ground,
     ) -> DeadTrees {
         // A worktree its agent retired, or that is gone from disk, can no longer stop what it
         // left: a reparented (or leader-dead) process rooted there, idle or ORPHAN_MIN old, is
@@ -2539,15 +2606,17 @@ impl Host {
                 recorded: &recorded,
                 on_disk: &on_disk,
                 unanswered,
-                marked: &crate::scan::fleet_marked,
+                // Of a tree that is gone only its repository can be asked.
+                marked: &|path, repo| {
+                    crate::scan::fleet_marked(path, repo)
+                        && (repos.keeps(path).is_none()
+                            || repo.is_some_and(|r| repos.serves(Path::new(r))))
+                },
             };
             let (retired, gone, live) = dead_worktrees(&ground);
-            (
-                retired,
-                gone,
-                live,
-                unheld_worktrees(&ground, herdr_root.as_deref()),
-            )
+            let mut unheld = unheld_worktrees(&ground, herdr_root.as_deref());
+            unheld.retain(|path| repos.keeps(path).is_none());
+            (retired, gone, live, unheld)
         };
         (
             assigned, up, owners, herdr_root, retired, gone, live, unheld,
@@ -2703,13 +2772,15 @@ impl Host {
         procs: &scan::Procs,
         exclude: &HashSet<u32>,
         all: &[(String, bool)],
+        ground: &crate::connected::Ground,
     ) {
         let spawned: Vec<(String, String)> = all
             .iter()
-            .filter(|(_, linked)| *linked)
+            .filter(|(path, linked)| *linked && ground.keeps(path).is_none())
             .filter_map(|(path, _)| Some((path.clone(), scan::marked_agent(path)?)))
             .collect();
-        let trees = scan::remember_trees(&self.cfg.data_dir, &spawned);
+        let mut trees = scan::remember_trees(&self.cfg.data_dir, &spawned);
+        trees.retain(|(t, _)| !Path::new(t).exists() || ground.keeps(t).is_none());
         let fleet = scan::Fleet::of(state, &self.cfg.host, &self.cfg.session, &trees);
         let now = Utc::now();
         let found = scan::candidates(procs, &fleet, &scan::fleet_env, exclude, now);
@@ -3689,6 +3760,7 @@ where
     );
     let scratch = crate::transcripts::scratch_root();
     eprintln!("agent-fleet host: scratch root {}", scratch.display());
+    crate::checkpoint::host::sweep(&cfg.replica);
     // No temp folder is looked in: a test, or a throwaway host with a scratch root of its own.
     if !crate::sweep::tmp_roots().is_empty() {
         tokio::task::spawn_blocking(|| {
@@ -3706,6 +3778,16 @@ where
         // As the health watchdog: no `bail!`, which waits for the blocking fold (#1246).
         eprintln!("Error: {why}");
         crate::daemon_log::exit(1)
+    }
+    let folded = host.folded.load(Ordering::Relaxed);
+    host.start.folded(&host.cfg.data_dir, folded);
+    // A long fold is saved: the next start of this build, also after a crash, is short.
+    if folded >= VIEW_PAGE as u64 {
+        let h = host.clone();
+        tokio::task::spawn_blocking(move || match h.save_view() {
+            Ok(()) => eprintln!("agent-fleet host: folded {folded} events and saved the state"),
+            Err(e) => eprintln!("agent-fleet host: folded {folded} events; not saved: {e:#}"),
+        });
     }
     tokio::select! {
         r = tokio::spawn(host.clone().sync_loop()) => bail!("replica sync stopped: {r:?}"),
@@ -4005,6 +4087,8 @@ fn programs() -> Vec<HostProgram> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::checkpoint::host::{EVENTS_MAX, dedupe_worthy};
+
     #[test]
     fn a_tree_an_agent_made_itself_is_not_locked_by_its_mark() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6054,6 +6138,53 @@ pub(crate) mod tests {
     }
 
     /// #801: a scan that every repository answered leaves its start time for `host.health`.
+    /// #3060: no program is stopped for the tree it runs in where nobody connected.
+    #[tokio::test]
+    async fn a_tree_of_a_repository_nobody_connected_proves_no_program_left_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("", false)).await;
+        let (co, ours) = repo_tree(&root, "ours");
+        let (_, theirs) = repo_tree(&root, "theirs");
+        let [ours, theirs] = [ours, theirs].map(|t| t.display().to_string());
+        for tree in [&ours, &theirs] {
+            crate::sweep::mark(tree, "agent:h/s/gone");
+        }
+        let all = [(ours.clone(), true), (theirs.clone(), true)];
+        let event = |id: &str, kind: &str, ts: &str, data: Value| {
+            serde_json::from_value::<Event>(json!({
+                "id": id, "v": 1, "project": "p", "type": kind, "data": data,
+                "actor": {"kind": "host", "id": "host:h"}, "ts": ts,
+            }))
+            .unwrap()
+        };
+        // Its agent was up and went days ago.
+        let up = json!({"agent": "agent:h/s/gone", "host": "h", "state": "idle"});
+        let state = State::fold(&[
+            event("e1", "agent.up", "2026-01-01T00:00:00Z", up),
+            event(
+                "e2",
+                "agent.down",
+                "2026-01-01T01:00:00Z",
+                json!({"agent": "agent:h/s/gone"}),
+            ),
+        ]);
+        let prove = |ground: &crate::connected::Ground| {
+            let mine = |_: &&crate::state::Worktree| true;
+            let (herdr, none) = (Some(root.clone()), HashSet::new());
+            let known = &state.worktrees;
+            let (.., retired, _, _, unheld) =
+                host.dead_trees(&state, known, mine, &all, &herdr, &none, ground);
+            (retired, unheld)
+        };
+        let _list = crate::connected::tests::pretend(Ok(vec![co]));
+        let one = vec![ours.clone()];
+        assert_eq!(prove(&host.ground(&state)), (one.clone(), one));
+        let both = vec![ours, theirs];
+        let every = crate::connected::Ground::every();
+        assert_eq!(prove(&every), (both.clone(), both), "as it was");
+    }
+
     #[tokio::test]
     async fn a_scan_records_when_it_began() {
         let dir = tempfile::tempdir().unwrap();
@@ -6287,7 +6418,7 @@ pub(crate) mod tests {
 
     /// A repo `co` with a commit also on `origin/main`, and a linked worktree `wt` at it on
     /// branch `feat`: nothing ahead, nothing uncommitted — a retire's clean candidate.
-    pub(super) fn repo_tree(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+    pub(crate) fn repo_tree(root: &Path, name: &str) -> (PathBuf, PathBuf) {
         let co = root.join(format!("{name}-co"));
         let wt = root.join(format!("{name}-wt"));
         std::fs::create_dir(&co).unwrap();
@@ -6454,6 +6585,81 @@ pub(crate) mod tests {
         assert_eq!(look(&[]), (rows(), vec![]));
     }
 
+    /// #3019: the first look of a start folds only what came after the saved state, and what was
+    /// refused since is out of it.
+    #[tokio::test]
+    async fn a_start_goes_on_from_the_saved_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let replica = dir.path().join("replica.db");
+        let start = || {
+            let cfg = Config {
+                host: "h".into(),
+                session: "s".into(),
+                mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
+                replica: replica.clone(),
+                data_dir: dir.path().to_path_buf(),
+                repos: Vec::new(),
+                checkouts: Default::default(),
+                config_dir: None,
+                locks: Vec::new(),
+                heavy_root: None,
+                lower: false,
+                stall_min: 15,
+                waiting_min: 10,
+                stuck_act: false,
+                scratch: None,
+            };
+            let client = Client::new("http://127.0.0.1:1", "t".into(), spool.clone());
+            Host::new(cfg, client, Store::open(&replica).unwrap())
+        };
+        let tell = |host: &Host| {
+            let e = host.presence(Known::MsgSent(MsgSent {
+                to: "agent:h/s/b".into(),
+                kind: "FYI".into(),
+                reference: "x".into(),
+                text: "hi".into(),
+                closes: Vec::new(),
+                group: None,
+                answer_by: None,
+            }));
+            let e = e.into_event();
+            host.replica.lock().unwrap().append_local(&e).unwrap();
+            e.id
+        };
+        let look = |host: &Host| {
+            let v = host.view().unwrap();
+            let all = host.replica.lock().unwrap().all().unwrap();
+            assert_eq!(v.state, State::fold(&all));
+            let mut kept = Kept::default();
+            all.iter().for_each(|e| kept.apply(e));
+            let from = kept.events.len().saturating_sub(EVENTS_MAX);
+            assert_eq!(v.events, kept.events[from..]);
+            host.folded.load(Ordering::Relaxed)
+        };
+        let old = start();
+        let ids: Vec<String> = (0..100).map(|_| tell(&old)).collect();
+        assert_eq!(look(&old), 100);
+        old.resolved.lock().unwrap().insert("b1".into());
+        old.save_view().unwrap();
+        tell(&old);
+
+        let new = start();
+        assert_eq!(look(&new), 1, "the one after the saved state");
+        assert!(new.resolved.lock().unwrap().contains("b1"));
+
+        // Refused while no host ran: in the saved state, so it is folded anew without it.
+        let verdict = json!({ "id": ids[99], "status": 409, "why": "no" });
+        let file = spool.with_extension("verdicts.jsonl");
+        std::fs::write(file, format!("{verdict}\n")).unwrap();
+        let new = start();
+        assert_eq!(look(&new), 100);
+        assert!(!new.view().unwrap().state.msgs().contains_key(&ids[99]));
+        // A file that cannot be read never stops a start.
+        std::fs::write(replica.with_extension("state.json"), "{").unwrap();
+        assert_eq!(look(&start()), 100);
+    }
+
     /// A spooled write the hub later refuses leaves the host's State, whoever drained the spool,
     /// and stays out after a restart.
     #[tokio::test]
@@ -6593,7 +6799,7 @@ pub(crate) mod tests {
     }
 
     /// `View.events` keeps only the kinds the dedupe scans read, and never more than
-    /// `VIEW_EVENTS_MAX` of them: the replica grows, this does not (#228).
+    /// `EVENTS_MAX` of them: the replica grows, this does not (#228).
     #[tokio::test]
     async fn the_view_keeps_a_bounded_dedupe_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -6628,7 +6834,7 @@ pub(crate) mod tests {
             id: "agent:h/s/a".into(),
         };
         let mut tell_ids = Vec::new();
-        for n in 0..VIEW_EVENTS_MAX + 16 {
+        for n in 0..EVENTS_MAX + 16 {
             let health = Envelope::new(
                 Actor {
                     kind: ActorKind::Host,
@@ -6680,11 +6886,7 @@ pub(crate) mod tests {
             host.replica.lock().unwrap().append(&tell).unwrap();
         }
         let v = host.view().unwrap();
-        assert_eq!(
-            v.events.len(),
-            VIEW_EVENTS_MAX,
-            "capped, however the log grows"
-        );
+        assert_eq!(v.events.len(), EVENTS_MAX, "capped, however the log grows");
         assert!(v.events.iter().all(dedupe_worthy));
         assert_eq!(
             v.events.first().map(|e| &e.id),

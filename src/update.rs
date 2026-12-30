@@ -1328,6 +1328,9 @@ trait Io {
     fn due_for(&self, _target: Option<&str>) {}
     /// Says whether a due update goes before new merge gates (#1468).
     async fn order(&self, event: OrderEvent);
+    /// The new program at `exe` folds the log and saves its state while this host still serves
+    /// (#3019). Whatever goes wrong with it, the update goes on.
+    async fn fold_ahead(&self, exe: &Path);
     /// The new binary is in place: from here to the restart no new merge gate starts.
     async fn installed(&self);
     /// The merge this host runs now: a restart waits for it.
@@ -1354,6 +1357,44 @@ trait Io {
 
 struct HostIo(Arc<Host>);
 
+/// How long the new program may read the log ahead. What it had saved by then still counts.
+pub(crate) const FOLD_AHEAD_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// By the machine's own rule for heavy jobs, or without one by the fleet's floor.
+fn memory_short(m: &heavy::Measure, rule: Option<&heavy::Rule>) -> bool {
+    match rule {
+        Some(rule) => m.under_floor(rule),
+        None => m
+            .memory_free
+            .is_some_and(|f| f < crate::state::Limits::default().min_memory_free),
+    }
+}
+
+/// `exe` with the arguments of this host and `--check`: the same data dir, nothing started.
+fn check_command(
+    exe: &Path,
+    args: impl Iterator<Item = std::ffi::OsString>,
+    lower: bool,
+) -> tokio::process::Command {
+    let mut c = crate::platform::class_command(exe.as_os_str(), lower);
+    c.args(args).arg("--check");
+    c.into()
+}
+
+/// Runs `c` for at most `limit`, then ends its group; the line for the log. An older program does
+/// not know `--check` and says so here.
+async fn folded_ahead(c: tokio::process::Command, limit: Duration) -> String {
+    let begun = std::time::Instant::now();
+    let done = probe(c, limit).await;
+    let took = begun.elapsed().as_secs();
+    match done {
+        Ok(()) => format!("update: the new program read the log ahead in {took} s"),
+        Err(Refusal::Definite(why) | Refusal::Retry(why)) => format!(
+            "update: the new program did not read the log ahead ({took} s), so its start is slow: {why}"
+        ),
+    }
+}
+
 impl Io for HostIo {
     fn says(&self, line: Option<String>) {
         self.0.update_says(line);
@@ -1371,6 +1412,28 @@ impl Io for HostIo {
             return;
         }
         self.0.order(event).await;
+    }
+
+    async fn fold_ahead(&self, exe: &Path) {
+        let rule = self.queue().map(|q| q.rule);
+        let cfg = &self.0.cfg;
+        let short = crate::files::short_of_disk(crate::sweep::real_fs, &cfg.data_dir, 0);
+        let why = if short {
+            Some("the disk is short")
+        } else if memory_short(&heavy::measure(), rule.as_ref()) {
+            Some("memory is short")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.note(format!("update: the log is not read ahead: {why}"));
+            return;
+        }
+        let lower = crate::fleet_config::lowers();
+        let c = check_command(exe, std::env::args_os().skip(1), lower);
+        self.note(folded_ahead(c, FOLD_AHEAD_MAX).await);
+        // What a child that was ended left half written.
+        crate::checkpoint::host::sweep(&cfg.replica);
     }
 
     /// Also where builds go last, whose `order` held nothing while this one waited and built
@@ -2116,6 +2179,9 @@ async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
         takes: Takes::here(UpdateConfig::default()),
         program: None,
     };
+    if let Ok(exe) = &exe {
+        io.fold_ahead(exe).await;
+    }
     let_work_end(
         &io,
         &c,
@@ -2290,6 +2356,11 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         }
         // A spawn cut off by the exit is answered "host restarted" and not run again.
         let for_commit = result.commit().unwrap_or_default().to_string();
+        // Merge gates may start meanwhile: `let_work_end` holds them again and waits for one.
+        if let Ok(exe) = c.exe {
+            io.order(OrderEvent::Clear).await;
+            io.fold_ahead(exe).await;
+        }
         let answer = Some((p.id.as_str(), &result));
         let written = let_work_end(
             io,
@@ -3682,6 +3753,8 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         overloaded: std::cell::RefCell<Option<String>>,
         merging: std::cell::RefCell<Option<String>>,
         gate: std::cell::RefCell<Option<String>>,
+        /// A merge gate that starts while the new program reads the log.
+        gate_in_fold: std::cell::RefCell<Option<String>>,
         outside: std::cell::RefCell<Option<String>>,
         notes: std::cell::RefCell<Vec<String>>,
         results: std::cell::RefCell<Vec<UpdateResult>>,
@@ -3750,6 +3823,13 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
                 OrderEvent::Clear => "clear",
                 OrderEvent::Expire { .. } => "expire",
             });
+        }
+        async fn fold_ahead(&self, _exe: &Path) {
+            assert!(!self.log.borrow().iter().any(|l| l.contains("drain")));
+            self.order.borrow_mut().push("fold");
+            if let Some(gate) = self.gate_in_fold.borrow_mut().take() {
+                *self.gate.borrow_mut() = Some(gate);
+            }
         }
         async fn installed(&self) {
             self.order.borrow_mut().push("installed");
@@ -5055,6 +5135,115 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         *io.merging.borrow_mut() = None;
         tick(&io, &c, &mut seen).await;
         assert_eq!(*io.log.borrow(), ["publish r1 ok=true", "drain", "exit 75"]);
+        // #3019: merge gates may start while the new program reads the log, and none after it.
+        let order = io.order.borrow();
+        assert_eq!(order[order.len() - 3..], ["clear", "fold", "installed"]);
+    }
+
+    /// #3019: the hold over merges and tells (three hours, 15 min) ends when the host asks for the
+    /// update. A gate that starts while the log is read is waited for once, by the restart's own
+    /// bound, and starts no hold anew.
+    #[tokio::test]
+    async fn a_gate_begun_while_the_log_is_read_is_waited_for_once() {
+        for ends in [true, false] {
+            let (_t, origin, clone, exe) = fixture();
+            let first = sh(&clone, &["rev-parse", "HEAD"]);
+            newer(&origin);
+            let exe = Ok(exe);
+            let io = Fake::default();
+            io.passes(0);
+            // Held by a merge until its limit is over.
+            *io.any_merge.borrow_mut() = Some("a merge".into());
+            let long = Duration::from_secs(3600);
+            let c = Ctx {
+                gate_drain_max: if ends {
+                    long
+                } else {
+                    Duration::from_millis(300)
+                },
+                ..ctx(&clone, &exe, Some(&first))
+            };
+            let mut t = Timer::default();
+            timer(&io, &c, &mut t).await;
+            assert_eq!(io.asked.get(), 0);
+            io.passes(180);
+            t.last = None;
+            timer(&io, &c, &mut t).await;
+            assert_eq!(io.asked.get(), 1);
+
+            *io.gate_in_fold.borrow_mut() = Some("a merge gate is running".into());
+            let waits = |n: &String| n.contains("the restart waits because");
+            let mut seen = HostUpdates::default();
+            tokio::join!(tick(&io, &c, &mut seen), async {
+                while !io.notes.borrow().iter().any(waits) {
+                    tokio::time::sleep(POLL).await;
+                }
+                assert!(!io.log.borrow().iter().any(|l| l.starts_with("exit")));
+                if ends {
+                    *io.gate.borrow_mut() = None;
+                }
+            });
+            assert_eq!(io.log.borrow().last().unwrap(), "exit 75", "ends: {ends}");
+            assert_eq!(io.notes.borrow().iter().filter(|n| waits(n)).count(), 1);
+            let order = io.order.borrow();
+            assert_eq!(order[order.len() - 3..], ["clear", "fold", "installed"]);
+            assert_eq!(io.asked.get(), 1);
+        }
+    }
+
+    /// #3019: whatever the new program does with `--check`, there is a line and the update goes on.
+    #[tokio::test]
+    async fn a_program_that_fails_or_hangs_at_reading_ahead_is_ended_and_said() {
+        let t = tempfile::tempdir().unwrap();
+        let (exe, seen) = (t.path().join("new"), t.path().join("seen"));
+        let run = async |body: &str, limit| {
+            crate::write_script(&exe, &format!("#!/bin/sh\n{body}\n"));
+            let args = ["host", "--session", "s"].map(std::ffi::OsString::from);
+            folded_ahead(check_command(&exe, args.into_iter(), false), limit).await
+        };
+        let long = Duration::from_secs(30);
+        let said = run(&format!("echo \"$@\" > '{}'", seen.display()), long).await;
+        assert!(said.contains("read the log ahead in"), "{said}");
+        let args = std::fs::read_to_string(&seen).unwrap();
+        assert_eq!(args.trim(), "host --session s --check");
+
+        let said = run("echo \"unexpected argument '--check'\" >&2; exit 2", long).await;
+        assert!(
+            said.contains("did not read") && said.contains("unexpected argument"),
+            "{said}"
+        );
+
+        let child = t.path().join("child");
+        let hang = format!("sleep 600 & echo $! > '{}'; wait", child.display());
+        let said = run(&hang, Duration::from_secs(1)).await;
+        assert!(said.contains("did not read"), "{said}");
+        let pid = std::fs::read_to_string(&child).unwrap();
+        let pid: u32 = pid.trim().parse().unwrap();
+        let ended = async {
+            while crate::scan::alive(pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(long, ended)
+            .await
+            .expect("its group is ended");
+    }
+
+    #[test]
+    fn the_log_is_not_read_ahead_while_memory_is_short() {
+        let floor = crate::state::Limits::default().min_memory_free;
+        let t = tempfile::tempdir().unwrap();
+        let (q, _) = queue(t.path(), Duration::ZERO);
+        let mut m = (q.measure)();
+        for (free, short) in [(floor - 1, true), (floor, false)] {
+            m.memory_free = Some(free);
+            assert_eq!(memory_short(&m, None), short);
+            let rule = heavy::Rule {
+                min_memory_free: floor,
+                ..q.rule
+            };
+            assert_eq!(memory_short(&m, Some(&rule)), short);
+        }
     }
 
     /// #1468, gates back to back: the update starts after the first gate, not after the last.
@@ -5125,8 +5314,11 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             *fake.outside.borrow_mut() = None;
         });
         assert_eq!(fake.log.borrow().last().unwrap(), "exit 75");
-        assert!(!fake.order.borrow().contains(&"clear"), "held to the exit");
-        assert_eq!(fake.order.borrow().last(), Some(&"installed"));
+        // Let go only while the new program reads the log ahead (#3019), then held to the exit.
+        let order = fake.order.borrow().clone();
+        let (before, last) = order.split_at(order.len() - 3);
+        assert!(!before.contains(&"clear"), "{order:?}");
+        assert_eq!(last, ["clear", "fold", "installed"]);
         // The bound passes: let go. The same once the host is gone.
         tokio::time::pause();
         tokio::time::advance(HOLD_MAX).await;

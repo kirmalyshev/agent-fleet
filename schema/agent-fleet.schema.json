@@ -8601,6 +8601,35 @@
           "type": "object"
         },
         "Asked": {
+          "description": "One agent asked to review a READY's sha.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "said": {
+              "description": "The shas its reviews and verdicts were at, the newest last: which of them answers is the\nreader's question, as a merge of the base moves the head past the READY.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "sha": {
+              "description": "The READY's sha.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sha",
+            "agent",
+            "at"
+          ],
+          "type": "object"
+        },
+        "Asked2": {
           "description": "Table 3: a change somebody asked for. A goal has at most one.",
           "oneOf": [
             {
@@ -10066,7 +10095,7 @@
               "$ref": "#/$defs/Answers"
             },
             "asked": {
-              "$ref": "#/$defs/Asked"
+              "$ref": "#/$defs/Asked2"
             },
             "links": {
               "description": "`goal.linked` (#2823), the first added first.",
@@ -11297,6 +11326,63 @@
               "const": "waived",
               "description": "Skipped on purpose; counts as no failure.",
               "type": "string"
+            }
+          ]
+        },
+        "LatePost": {
+          "description": "A review or a CHANGES that came when the PR was merged already.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "word": {
+              "$ref": "#/$defs/LateWord"
+            }
+          },
+          "required": [
+            "sha",
+            "by",
+            "word",
+            "at"
+          ],
+          "type": "object"
+        },
+        "LateWord": {
+          "oneOf": [
+            {
+              "enum": [
+                "changes"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "review": {
+                  "properties": {
+                    "findings": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "findings"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "review"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -12585,6 +12671,13 @@
         "OpenPr": {
           "description": "The facts of a PR whose merge lifecycle has not ended. These are separate evidence tracks:\na verdict may arrive before its READY folds, and a merge request before either. They are in\none value so `Ended` cannot coexist with any of them.",
           "properties": {
+            "asked": {
+              "description": "Everybody asked to review the newest READY's sha, the host's reviewer and each named one\n(#2830): a review that settles that sha does not say that the others have finished.\nEmptied by a READY at another sha; at most `ASKED_KEPT`, one entry an agent.",
+              "items": {
+                "$ref": "#/$defs/Asked"
+              },
+              "type": "array"
+            },
             "implementer": {
               "description": "The plain worker now accountable for the PR: the first whose READY named it, moved\nacross a handoff to the replacement that inherited the work.",
               "type": [
@@ -13182,6 +13275,33 @@
               "type": "boolean"
             },
             "commit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "late": {
+              "description": "What reviewers said of it too late to hold the merge (#2830): one entry per agent, sha and\nkind, the newest `LATE_KEPT`.",
+              "items": {
+                "$ref": "#/$defs/LatePost"
+              },
+              "type": "array"
+            },
+            "lead": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "merged_by": {
+              "description": "Who asked for the merge; `None` for one made outside the fleet.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ready_by": {
+              "description": "Who sent its last READY, and the lead of that READY: the writer, where a lead wrote the PR.",
               "type": [
                 "string",
                 "null"

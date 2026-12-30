@@ -339,6 +339,14 @@ impl Store {
         })
     }
 
+    /// `open_readonly` of a host's replica, which a host has opened before: a refused row is not
+    /// read.
+    pub fn open_replica_readonly(path: &Path) -> Result<Self> {
+        let mut s = Self::open_readonly(path)?;
+        s.tail_sql = Self::TAIL_SQL;
+        Ok(s)
+    }
+
     /// One consistent copy of the log at `dest` (must not exist): `VACUUM INTO` reads a single
     /// snapshot even while a writer appends in WAL mode.
     pub fn snapshot_into(&self, dest: &Path) -> Result<()> {

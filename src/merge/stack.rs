@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 
 use super::{
     Ask, BATCH_LOCK, Config, HubNow, UpdateFirst, admit, checks, git, merged_line, pr_view,
-    rebuild, run_detaching, run_gate, terminal_done,
+    rebuild, refuses_one, run_detaching, run_gate, terminal_done,
 };
 use crate::agent_id::agent_place;
 use crate::batch::{Batch, MemberState, Next};
@@ -1032,7 +1032,12 @@ impl<H: Hub> Runner<'_, H> {
         let state = self.hub.state().await?;
         let covered = self.stack.get(&pr).context("merging a PR no stack holds")?;
         let a = self.s.ask(pr, &sha, &state);
-        let merged = run_detaching(&a, None, Some(covered), self.say).await?;
+        let merged = match run_detaching(&a, None, Some(covered), self.say).await {
+            // Nothing was issued. The stacks that held it prove nothing now: the table asks for a
+            // check of the others without it.
+            Err(e) if refuses_one(&e) => return self.leave_out(pr, &format!("{e:#}")).await,
+            out => out?,
+        };
         let Some(commit) = merged.commit.clone() else {
             bail!("#{pr}: the merge is only queued: a merge queue allows no batch");
         };
@@ -1227,8 +1232,16 @@ mod tests {
         e.id
     }
 
+    /// What the root writes of a PR at a head.
+    type Late = fn(u64, String) -> Known;
+
+    /// The third: the PR of which the root writes something right after the first green check.
     #[derive(Default)]
-    struct Memory(std::sync::Mutex<(State, Vec<Known>)>, bool);
+    struct Memory(
+        std::sync::Mutex<(State, Vec<Known>)>,
+        bool,
+        Option<(u64, Late)>,
+    );
 
     impl Hub for Memory {
         async fn state(&self) -> Result<State> {
@@ -1240,7 +1253,15 @@ mod tests {
             if self.1 && matches!(body, Known::PrState(_)) {
                 bail!("refused");
             }
-            Ok(apply(&mut hub.0, ME, re, body))
+            let green = matches!(body, Known::MergeBatch(BatchStep::Checked { ok: true, .. }));
+            let id = apply(&mut hub.0, ME, re, body);
+            let checked = hub.0.batches.values().any(|b| b.round == 1);
+            if let Some((pr, late)) = self.2.filter(|_| green && checked) {
+                let mut of = hub.0.batches.values().flat_map(|b| &b.members);
+                let sha = of.find(|m| m.pr == pr).unwrap().sha.clone();
+                apply(&mut hub.0, ROOT, None, late(pr, sha));
+            }
+            Ok(id)
         }
     }
 
@@ -1540,6 +1561,120 @@ esac
         // Main's CI: once to gather, then only right before each merge.
         let calls = std::fs::read_to_string(f.dir.path().join("calls")).unwrap();
         assert_eq!(calls.matches("--event push ").count(), 4, "{calls}");
+    }
+
+    fn changes(pr: u64, sha: String) -> Known {
+        Known::ReviewVerdict(ReviewVerdict {
+            repo: "o/r".into(),
+            pr,
+            sha,
+            verdict: Verdict::Changes,
+            at_head: None,
+        })
+    }
+
+    fn told(to: &str, kind: &str, pr: u64, text: String) -> Known {
+        Known::MsgSent(MsgSent {
+            to: to.into(),
+            kind: kind.into(),
+            reference: format!("o/r#{pr}"),
+            text,
+            closes: Vec::new(),
+            group: None,
+            answer_by: None,
+        })
+    }
+
+    /// The reviewer `RV` is up, and every PR has a READY of its worker.
+    fn asked(f: &Fleet) {
+        let mut h = f.hub.0.lock().unwrap();
+        for n in 1..=3 {
+            let sha = std::fs::read_to_string(f.dir.path().join(format!("head{n}"))).unwrap();
+            let ready = told(ME, "READY", n, format!("green at {}", sha.trim()));
+            apply(&mut h.0, &format!("agent:h/s/dv-{n}"), None, ready);
+        }
+        let up = crate::event::AgentUp {
+            agent: RV.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: crate::event::AgentState::Working,
+            pane: Some("p".into()),
+        };
+        let mut e = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(up),
+        );
+        e.re = None;
+        h.0.apply(&e.into_event());
+    }
+
+    const RV: &str = "agent:h/s/rv";
+
+    /// #2830: a member refused right before its merge is left out, and the others go on. The
+    /// stacks that held it prove nothing any more: what was above it merges under a check
+    /// without it.
+    #[tokio::test]
+    async fn a_member_refused_right_before_its_merge_is_left_out_and_the_others_merge() {
+        let hold: Late = |pr, _| told(ME, "HOLD", pr, format!("not #{pr} yet"));
+        let named: Late = |pr, _| {
+            Known::ReviewerNamed(ReviewerNamed {
+                repo: "o/r".into(),
+                pr,
+                reviewer: RV.into(),
+            })
+        };
+        for (refused, late, why, merges) in [
+            (1, changes as Late, "CHANGES at", [2, 3]),
+            (2, changes, "CHANGES at", [1, 3]),
+            (3, changes, "CHANGES at", [1, 2]),
+            (2, hold, "unread HOLD", [1, 3]),
+            (2, named, "waits for the review of agent:h/s/rv", [1, 3]),
+        ] {
+            let mut f = Fleet::new(&[(1, "a"), (2, "b"), (3, "c")]);
+            asked(&f);
+            f.hub.2 = Some((refused, late));
+            let (ran, said) = f.run().await;
+            let ran = ran.unwrap_or_else(|e| panic!("#{refused}: {e:#}: {said:?}"));
+            let ended = (ran.merged, ran.broke);
+            assert_eq!(ended, (merges.to_vec(), vec![]), "{said:?}");
+            assert_eq!(f.phase(), BatchPhase::Done);
+            let left = format!("#{refused} left out: ");
+            assert!(
+                said.iter().any(|l| l.starts_with(&left) && l.contains(why)),
+                "{said:?}"
+            );
+            // Nothing stood above the last one: what is proven under it stays proven.
+            let gated = std::fs::read_to_string(f.dir.path().join("gated")).unwrap();
+            let stacks: Vec<Vec<&str>> = gated
+                .lines()
+                .map(|l| l.split(' ').map(|m| m.split_once(':').unwrap().0).collect())
+                .collect();
+            let again = match refused {
+                1 => vec![vec!["1", "2", "3"], vec!["2", "3"]],
+                2 => vec![vec!["1", "2", "3"], vec!["3"]],
+                _ => vec![vec!["1", "2", "3"]],
+            };
+            assert_eq!(stacks, again, "{said:?}");
+            assert_eq!(ran.checks as usize, again.len());
+        }
+    }
+
+    /// One that names another pull request too is about more than its own.
+    #[tokio::test]
+    async fn a_stop_of_several_members_stops_the_batch() {
+        let mut f = Fleet::new(&[(1, "a"), (2, "b"), (3, "c")]);
+        f.hub.2 = Some((2, |pr, _| told(ME, "STOP", pr, "neither #2 nor #3".into())));
+        let (ran, said) = f.run().await;
+        let e = format!("{:#}", ran.expect_err("the batch stops"));
+        assert!(
+            e.contains("unread STOP") && e.contains("merged [1]"),
+            "{e}: {said:?}"
+        );
+        assert!(!f.dir.path().join("merged3").exists());
     }
 
     /// #2725: the title of a PR no tick saw is one try. A hub that refuses it costs one line and

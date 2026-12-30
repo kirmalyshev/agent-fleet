@@ -30,6 +30,7 @@ mod cli;
 mod client;
 mod cmdline;
 mod comeback;
+mod connected;
 mod context_snapshot;
 mod daemon_log;
 mod decide;
@@ -53,6 +54,7 @@ mod hidden;
 mod hog;
 mod host;
 mod host_loops;
+mod host_start;
 mod hostseal;
 mod hub;
 mod hub_file;
@@ -71,6 +73,7 @@ mod lockowner;
 mod mask;
 mod merge;
 mod mux;
+mod old_trees;
 mod orphanpr;
 #[cfg(test)]
 mod page_source;
@@ -746,6 +749,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             ..
         } => return cli::coordinator_move::claim(&ctx, word).await,
         Cmd::Hub { listen, db, check } => {
+            checkpoint::note_build();
             if *check {
                 let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
                 println!("ok: {} events", hub::check(&db, &ctx.paths.hub_tokens())?);
@@ -849,7 +853,23 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             stall_min,
             waiting_min,
             stuck_act,
+            check,
         } => {
+            checkpoint::note_build();
+            if *check {
+                // Whoever started it may be gone: it never runs on for good.
+                std::thread::spawn(|| {
+                    std::thread::sleep(update::FOLD_AHEAD_MAX + std::time::Duration::from_secs(60));
+                    std::process::exit(1)
+                });
+                // Read before the log: a refusal that comes later is new to the host's start.
+                let refused = client::verdicts_of(&ctx.paths.spool())?;
+                let refused = refused.into_iter().map(|v| v.id).collect();
+                let events = checkpoint::host::ahead(&ctx.paths.replica(), refused)?;
+                println!("the state of {events} events is saved");
+                return Ok(());
+            }
+            host_start::clock();
             // Before the host hides itself: after that it cannot set its own score (#2216).
             limits::leave("host", &ctx.paths.dir);
             hostseal::adopt();
@@ -1020,7 +1040,21 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             match cmd {
                 dev::Cmd::Ls { repo } | dev::Cmd::Clean { repo, .. } => {
                     let clean = matches!(cmd, dev::Cmd::Clean { .. });
-                    let repos = worktree::repos(registered, &s, &host, here, repo.as_deref())?;
+                    let mut repos =
+                        worktree::repos(registered, &s, &host, here.clone(), repo.as_deref())?;
+                    if clean {
+                        let list = Ok(cli::ctx::connected(&ctx.cli.instance)?);
+                        let ground = connected::Ground::new(list, Default::default());
+                        // A person may clean the one they are in; an agent only stands in it.
+                        let here = here.filter(|_| cli::teardown::person().is_ok());
+                        repos.retain(|(slug, dir)| {
+                            let may = ground.serves(dir) || here.as_ref() == Some(dir);
+                            if !may {
+                                eprintln!("agent-fleet: {slug} is not connected: left as it is");
+                            }
+                            may
+                        });
+                    }
                     let mut out = worktree::run(&ctx, &repos, read.as_ref(), clean).await;
                     if !clean {
                         // In the repository's own line, as `repo ls` says it (#1891).
@@ -1680,6 +1714,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             ));
             let listed = state.coordinator().is_some();
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
+            f.extend(doctor::host_start_finding(&ctx.host_name(), &ctx.paths.dir));
             f.extend(doctor::free_lead_findings(&lead_watch::offered(
                 &state,
                 crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
@@ -1843,6 +1878,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 false => Ok(Vec::new()),
             };
             f.extend(doctor::ownerless_findings(&state, &host, &others));
+            f.extend(leftovers::old::findings(&state, &host, &ctx.paths.dir));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
             // the finding says "fleet bug" and offers no kill (#449).

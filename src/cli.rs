@@ -215,6 +215,10 @@ pub(crate) enum Cmd {
         /// host only classifies, records `agent.stuck`, and tells the lead.
         #[arg(long)]
         stuck_act: bool,
+        /// Start nothing: read this host's log and save the state beside it, so that the next
+        /// start of this very program is short. An update runs it while the old host still serves.
+        #[arg(long)]
+        check: bool,
     },
     /// Linux, run as root once per host: keep the host's token where its agents cannot read
     /// it (#547). Needs `--token-file` (the host's own minted `host:<name>` token) and `--hub`
@@ -1066,7 +1070,8 @@ pub(crate) enum Cmd {
     /// Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` READY at the
     /// head sha (a READY at an ancestor sha carries across clean merges of the base) written by
     /// the PR's reviewer, a lead or a root — never by the PR's own implementer — its head is
-    /// still `sha`, a due independent reviewer has written `review.posted` (unless
+    /// still `sha`, a due independent reviewer has written `review.posted` and everybody else asked
+    /// to review that sha has answered or had 30 minutes, which the merge waits for (unless
     /// `--skip-review <reason>` overrides), no submodule pin moves backwards, and the
     /// repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required
     /// checks pass (a required check cancelled before any step of its job ran is re-run once per

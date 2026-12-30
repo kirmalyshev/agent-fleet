@@ -10,6 +10,7 @@ import {AspectRatio} from '@astryxdesign/core/AspectRatio';
 import {Card} from '@astryxdesign/core/Card';
 import {Code} from '@astryxdesign/core/CodeBlock';
 import {ClickableCard} from '@astryxdesign/core/ClickableCard';
+import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
@@ -32,7 +33,7 @@ import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask, SentTasks} from '../GiveTask.tsx';
 import {
-  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, asPressed, isSentBack, refLabel, SENT_BACK, SENT_BACK_FOR, settling, shortText, shortUrl, urlsIn, webUrl, whyYou,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, oldTrees, optParts, paragraphs, pickNext, recommendedIndex, asPressed, isSentBack, refLabel, SENT_BACK, SENT_BACK_FOR, settling, shortText, shortUrl, urlsIn, webUrl, whyYou,
   type Ask, type Item,
 } from '../inbox.ts';
 import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept, retakeAsk} from '../inboxStore.ts';
@@ -155,11 +156,36 @@ function Paragraphs({of}: {of: string[][]}) {
   );
 }
 
+/** How many of the old worktrees the card names before "and N more". */
+const NAMED = 3;
+
+/** The worktrees from before the fleet: the first few by name, and all of them by their paths. */
+function OldTrees({words, trees}: NonNullable<ReturnType<typeof oldTrees>>) {
+  const more = trees.length - NAMED;
+  const [isOpen, setOpen] = useState(false);
+  return (
+    <VStack gap={2}>
+      <Paragraphs of={[[words], trees.slice(0, NAMED).map(tree => `- ${tree.name}`)]} />
+      {more > 0 && (
+        <Collapsible chevronPosition="start" isOpen={isOpen} onOpenChange={setOpen} trigger={<Text>{isOpen ? `all ${trees.length}` : `and ${more} more`}</Text>}>
+          <VStack gap={0}>
+            {trees.map(tree => (
+              <Text key={tree.path} type="code" display="block" wordBreak="break-word">{tree.path}</Text>
+            ))}
+          </VStack>
+        </Collapsible>
+      )}
+    </VStack>
+  );
+}
+
 /**
  * A card's context, each command to copy under the line that introduced it; the question's, which
  * keeps its words, above them all.
  */
-export function Context({text, question, hasKey}: {text?: string | null; question: string; hasKey?: boolean}) {
+export function Context({text, question, cause, hasKey}: {text?: string | null; question: string; cause?: string | null; hasKey?: boolean}) {
+  const old = oldTrees({cause, context: text});
+  if (old) return <OldTrees {...old} />;
   const own = formatted(text ?? '');
   const asked = formatted(question, true).commands.filter(a => !own.commands.some(c => c.command === a.command));
   const parts = [{words: '', commands: asked}, ...own.parts].map(part => ({facts: paragraphs(part.words), commands: part.commands})).filter(part => part.facts.length || part.commands.length);
@@ -652,7 +678,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
           {late && <Text wordBreak="break-word">{late}</Text>}
           {isPhone && mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
           {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
-          <Context text={ask.context} question={ask.question} hasKey />
+          <Context text={ask.context} question={ask.question} cause={ask.cause} hasKey />
           {shots.length > 0 && (
             <VStack gap={3}>
               {shots.map(name => (

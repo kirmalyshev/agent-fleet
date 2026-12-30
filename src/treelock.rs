@@ -231,7 +231,7 @@ fn locked_at(repo: &Path, tree: &str) -> Option<SystemTime> {
 /// Locks the tree of each agent of `host` whose assigned directory is a linked tree's root and
 /// has no lock yet: a new agent's, before the next scan. It reads one file a tree, and runs git
 /// only to lock.
-pub fn take_new(s: &State, host: &str, now: DateTime<Utc>) {
+pub fn take_new(s: &State, host: &str, may: &dyn Fn(&str) -> bool, now: DateTime<Utc>) {
     for (agent, tree) in s.assigned_worktrees(host) {
         let Some(tree) = tree else { continue };
         let path = Path::new(&tree);
@@ -241,6 +241,7 @@ pub fn take_new(s: &State, host: &str, now: DateTime<Utc>) {
                 .retiring
                 .contains_key(&crate::state::worktree_key(host, &tree))
             && holds(s, &agent, now)
+            && may(&tree)
         {
             lock(path, &tree, &reason(&agent));
         }
@@ -395,7 +396,13 @@ mod tests {
         let (_d, _co, wt) = repo();
         let mut s = up();
         s.first_cwd.insert(ME.into(), wt.clone());
-        take_new(&s, "h", Utc::now());
+        take_new(&s, "h", &|_| false, Utc::now());
+        assert_eq!(
+            read(Path::new(&wt)),
+            None,
+            "of a repository nobody connected"
+        );
+        take_new(&s, "h", &|_| true, Utc::now());
         assert_eq!(read(Path::new(&wt)), Some(reason(ME)));
     }
 

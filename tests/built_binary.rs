@@ -1133,6 +1133,8 @@ impl ReviewHub {
             sock.spawn(
                 Self::bin(h, &addr)
                     .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+                    // The hub reads a verdict's PR head itself: a test that gives one puts it here.
+                    .env("AGENT_FLEET_GH", h.join("gh"))
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null()),
                 &watch,
@@ -1350,6 +1352,64 @@ fn a_waited_reviews_spawn_names_its_reviewer_over_nobody_at_once_and_over_anothe
     assert_eq!(fleet.named(), "agent:h/s/o-one", "the earlier naming stays");
 }
 
+/// #2830: after the merge `review-posted` and `verdict CHANGES` are recorded and say so with exit
+/// code 0, the CHANGES also on the PR; no other answer asks for a retry that cannot land.
+#[test]
+fn a_review_after_the_merge_is_recorded_and_says_who_hears_it() {
+    const SHA: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    let fleet = ReviewHub::start(&[]);
+    let said = fleet.home.path().join("gh.log");
+    let gh = fleet.home.path().join("gh");
+    write_script(
+        &gh,
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*headRefOid*) echo {SHA} ;;\n*) echo \"$@\" >> '{}' ;;\nesac\n",
+            said.display()
+        ),
+    );
+    let run = |me: &str, args: &[&str]| {
+        let out = fleet
+            .cli()
+            .env("AGENT_FLEET_GH", &gh)
+            .args(["--as", me])
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), err)
+    };
+    let ready = serde_json::json!({ "to": "agent:h/s/lead", "kind": "READY", "ref": "o/r#7",
+        "text": format!("done {SHA}") });
+    fleet.post(1, "agent:h/s/dv", "msg.sent", ready, None);
+    let (ok, err) = run("agent:h/s/dv", &["verdict", "o/r#7", "READY", SHA]);
+    assert!(
+        !ok && !err.contains("again") && !err.contains("retry"),
+        "{err}"
+    );
+    let done = serde_json::json!({ "repo": "o/r", "pr": 7, "sha": SHA, "commit": "m" });
+    fleet.post(2, "agent:h/s/lead", "merge.done", done, None);
+
+    let rv = "agent:h/s/rv";
+    let (ok, err) = run(rv, &["review-posted", "o/r#7", SHA, "2"]);
+    assert!(ok, "{err}");
+    assert!(err.contains("o/r#7 was merged at"), "{err}");
+    assert!(err.contains("tells agent:h/s/lead"), "{err}");
+    assert!(!said.exists(), "a post writes no comment itself");
+    let (ok, err) = run(rv, &["verdict", "o/r#7", "CHANGES", SHA]);
+    assert!(ok, "{err}");
+    assert!(err.contains("recorded; o/r#7 was merged at"), "{err}");
+    let comment = std::fs::read_to_string(&said).unwrap();
+    assert!(comment.contains("CHANGES"), "{comment}");
+    let (ok, err) = run("agent:h/s/lead", &["verdict", "o/r#7", "READY", SHA]);
+    assert!(!ok, "{err}");
+    assert!(
+        err.contains("was merged at") && !err.contains("again"),
+        "{err}"
+    );
+    let late = &fleet.state()["prs"]["o/r#7"];
+    assert!(late.to_string().contains("\"late\":[{"), "{late}");
+}
+
 /// #1268, #565: with `[review] max_waiting` PRs waiting for a review an ordinary spawn is queued,
 /// and the `--reviews` spawn that drains them is not.
 #[test]
@@ -1449,6 +1509,58 @@ fn a_queued_spawn_goes_to_the_second_host_its_rule_lists() {
             (&"left".into(), &"started".into())
         );
     }
+}
+
+/// #2830: the retry of a queued `--reviews` spawn starts nobody where somebody reads the READY or
+/// has answered it, with room or without; one that a lead types still goes on.
+#[test]
+fn a_queued_reviews_spawn_is_not_needed_once_somebody_has_the_review() {
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    let (lead, rv) = ("agent:h/s/lead", "agent:h/s/rv");
+    let full = r#"{"host":"h","disk_free":2000000000,"disk_total":1000000000000,"agents":0}"#;
+    let fleet = ReviewHub::start(&[("host.health", full)]);
+    let ready = serde_json::json!({ "to": lead, "kind": "READY", "ref": "o/r#7",
+        "text": format!("done {SHA}") });
+    fleet.post(1, "agent:h/s/dv", "msg.sent", ready, None);
+    let typed = ["--reviews", "o/r#7", "--profile", "opus"];
+    let out = fleet.spawn(lead, &typed);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let state = fleet.state();
+    let (id, entry) = state["queued"].as_object().unwrap().iter().next().unwrap();
+    let kept: Vec<&str> = (entry["request"]["args"].as_array().unwrap().iter())
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let end = ["--no-queue", "--no-wait", "--queued", id.as_str()];
+    // What the host's queue runs (`queued::retry_args`).
+    let retry = || {
+        let args = [&["--as", lead][..], &kept, &end].concat();
+        let out = fleet.cli().args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let last = err.lines().last().unwrap_or_default().to_string();
+        (out.status.code(), last)
+    };
+    let (code, err) = retry();
+    assert_eq!(code, Some(75), "nobody was asked: it waits for room: {err}");
+
+    let named = serde_json::json!({ "repo": "o/r", "pr": 7, "reviewer": rv });
+    fleet.post(2, lead, "review.named", named, None);
+    let up = serde_json::json!({ "agent": rv, "host": "h", "state": "working" });
+    fleet.post(3, "host:h", "agent.up", up, None);
+    let reads = format!("not started: {rv} already reviews o/r#7 at 01234567");
+    assert_eq!(retry(), (Some(80), reads));
+    let out = fleet.spawn(lead, &[&typed[..], &["--no-queue"]].concat());
+    assert_eq!(out.status.code(), Some(75), "a lead's own second reviewer");
+
+    let posted = serde_json::json!({ "repo": "o/r", "pr": 7, "sha": SHA, "findings": 0 });
+    fleet.post(4, rv, "review.posted", posted, None);
+    let read = format!("not started: o/r#7 is already reviewed at 01234567 by {rv}");
+    assert_eq!(retry(), (Some(80), read));
+    let state = fleet.state();
+    assert!(
+        state["spawns"].as_object().is_none_or(|s| s.is_empty()),
+        "{state}"
+    );
 }
 
 /// #1830: `--give-up --host` asks as the pane's own agent whatever `--as` says, since who asks is
