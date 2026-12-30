@@ -55,6 +55,10 @@ fn named<'a>(panes: &'a Panes, handle: &str, name: &str) -> Result<&'a super::Pa
 }
 
 impl View {
+    pub(crate) fn is_same(&self, other: &View) -> bool {
+        self.handle == other.handle
+    }
+
     /// The terminal `handle`, when `panes` has it titled with the agent's `name`.
     pub(crate) fn find(bin: &str, panes: &Panes, handle: &str, name: &str) -> Result<View, String> {
         named(panes, handle, name)?;

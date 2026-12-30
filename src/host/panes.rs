@@ -357,10 +357,10 @@ impl Gate for Pane {
         self.target.occupied(Some(&self.name)).await
     }
 
-    fn blocked(&self) -> bool {
-        self.offer.host.view().is_ok_and(|v| {
-            (v.state.agents.get(&self.agent)).is_some_and(|a| a.state == AgentState::Blocked)
-        })
+    fn asks_since(&self) -> Option<u64> {
+        let view = self.offer.host.view().ok()?;
+        let agent = view.state.agents.get(&self.agent)?;
+        (agent.state == AgentState::Blocked).then(|| agent.since.timestamp_millis().max(0) as u64)
     }
 
     /// A file's path is the hub's machine's: none is here.

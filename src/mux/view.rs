@@ -332,6 +332,17 @@ impl View {
         orca::View::find(bin, panes, handle, name).map(View::Orca)
     }
 
+    /// Whether `other` is this very terminal, as both were last seen: what is remembered of one is
+    /// not said of another under the same name (#2879).
+    pub(crate) fn is_same(&self, other: &View) -> bool {
+        match (self, other) {
+            (View::Herdr(a), View::Herdr(b)) => a.is_same(b),
+            (View::Tmux(a), View::Tmux(b)) => a.is_same(b),
+            (View::Orca(a), View::Orca(b)) => a.is_same(b),
+            _ => false,
+        }
+    }
+
     /// Whether the multiplexer only reads this pane's screen: no history, and no held size.
     pub(crate) fn only_reads(&self) -> bool {
         matches!(self, View::Orca(_))

@@ -358,6 +358,7 @@ impl Rig {
 async fn hello(socket: &mut Socket) {
     assert_eq!(next(socket).await, json!({"type": "answers"}));
     assert_eq!(next(socket).await, json!({"type": "composes"}));
+    assert_eq!(next(socket).await, json!({"type": "remembers"}));
     // Every agent of the rig is Claude, which takes Ctrl+J for a new line (#2093).
     assert_eq!(next(socket).await, json!({"type": "newline", "text": "\n"}));
 }
@@ -1826,4 +1827,162 @@ async fn a_key_that_waited_for_a_moment_is_not_typed_into_a_question_that_came_u
     say(&mut socket, json!({"type": "text", "text": "1", "n": 3})).await;
     typed_up_to(&mut socket, 3).await;
     assert_eq!(rig.typed(), "1");
+}
+
+/// A page that gives its name, as pull request 4 of #2879 will have it.
+struct Named {
+    socket: Socket,
+    beat: u64,
+}
+
+impl Named {
+    /// On a new socket; and whether the hub knew the name.
+    async fn on(rig: &Rig, agent: &str, name: &str, sent: u64, ended: u64) -> (Named, bool) {
+        let mut socket = rig.open(agent, Some("shared"), None).await.unwrap();
+        let beat = hubs_beat(&mut socket).await;
+        let hello = json!({"type": "name", "name": name, "sent": sent, "ended": ended});
+        say(&mut socket, hello).await;
+        loop {
+            let v = next(&mut socket).await;
+            assert!(!v.is_null(), "the hub closed it");
+            if v["type"] == "named" {
+                assert_eq!(v["on"], true);
+                return (Named { socket, beat }, v["known"] == true);
+            }
+        }
+    }
+
+    async fn types(&mut self, n: u64, text: &str, kept: bool) {
+        let after = crate::pane_input::wall_ms().saturating_sub(self.beat);
+        let mut input = json!({"type": "text", "text": text, "n": n});
+        input["beat"] = self.beat.into();
+        input["after"] = after.into();
+        input["kept"] = kept.into();
+        say(&mut self.socket, input).await;
+    }
+
+    /// The next end that is said, as `typed 3` or `2-3 not_sent`.
+    async fn end(&mut self) -> String {
+        loop {
+            let v = said(&mut self.socket).await;
+            match v["type"].as_str() {
+                Some("typed") => return format!("typed {}", v["n"]),
+                Some("refused") => {
+                    return format!("{}-{} {}", v["from"], v["n"], v["fate"].as_str().unwrap());
+                }
+                Some(_) => {}
+                None => return "closed".into(),
+            }
+        }
+    }
+}
+
+/// #2879: the answer was lost with the socket, and the page sends it again on the next one.
+#[tokio::test]
+async fn what_a_named_page_sends_again_on_a_new_socket_is_typed_once() {
+    let rig = rig().await;
+    let (mut page, known) = Named::on(&rig, LEAD, "p", 0, 0).await;
+    assert!(!known);
+    page.types(1, "a", false).await;
+    until("typed", || rig.typed() == "a").await;
+    drop(page);
+    let (mut page, known) = Named::on(&rig, LEAD, "p", 1, 0).await;
+    assert!(known);
+    page.types(1, "a", true).await;
+    page.types(2, "b", true).await;
+    while page.end().await != "typed 2" {}
+    assert_eq!(rig.typed(), "ab");
+}
+
+/// It has the numbers of nobody else: another agent, another life, another terminal.
+#[tokio::test]
+async fn a_name_is_known_only_where_it_was_given() {
+    let rig = rig().await;
+    let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+    page.types(1, "a", false).await;
+    assert_eq!(page.end().await, "typed 1");
+    assert!(!Named::on(&rig, COORD, "p", 0, 0).await.1, "another agent");
+    assert!(Named::on(&rig, LEAD, "p", 1, 1).await.1);
+    rig.mux.lock().unwrap().terminal = "t2";
+    assert!(
+        !Named::on(&rig, LEAD, "p", 1, 1).await.1,
+        "another terminal"
+    );
+    let down = crate::event::AgentDown {
+        agent: LEAD.into(),
+        reason: None,
+        session: None,
+    };
+    post(&rig.hub, "host:h", ActorKind::Host, Known::AgentDown(down));
+    up(&rig.hub, LEAD, "h", "w1:p2");
+    assert!(!Named::on(&rig, LEAD, "p", 1, 1).await.1, "another life");
+}
+
+/// As after a hub that was killed: what has no answer may have arrived, and nothing is typed
+/// until the page says that it knows.
+#[tokio::test]
+async fn an_unknown_name_with_something_unanswered_types_nothing_until_it_is_heard() {
+    let rig = rig().await;
+    let (mut page, known) = Named::on(&rig, LEAD, "p", 5, 3).await;
+    assert!(!known);
+    page.types(6, "x", true).await;
+    while page.end().await != "6-6 not_sent" {}
+    say(&mut page.socket, json!({"type": "heard", "n": 6})).await;
+    page.types(7, "y", false).await;
+    while page.end().await != "typed 7" {}
+    assert_eq!(rig.typed(), "y");
+}
+
+/// A name of one page does not stop the other ways to use its socket.
+#[tokio::test]
+async fn a_named_page_still_reads_the_history_and_a_page_without_a_name_types() {
+    let rig = rig().await;
+    let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+    say(&mut page.socket, json!({"type": "history"})).await;
+    while next(&mut page.socket).await["type"] != "history" {}
+    let mut plain = rig.pane(LEAD).await;
+    say(&mut plain, json!({"type": "text", "text": "a", "n": 1})).await;
+    assert_eq!(said(&mut plain).await, json!({"type": "typed", "n": 1}));
+}
+
+/// The whole road: the socket is cut again and again, herdr goes away in between, and the page
+/// sends again what it has no answer for.
+#[tokio::test]
+async fn six_hundred_inputs_arrive_once_and_in_order_through_cuts_of_socket_and_herdr() {
+    let rig = rig().await;
+    let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+    let (mut want, mut ended) = (String::new(), 0_u64);
+    let mut open: Vec<(u64, String)> = Vec::new();
+    for n in 1..=600_u64 {
+        match n % 100 {
+            30 => rig.away(true),
+            40 => rig.away(false),
+            _ => {}
+        }
+        let text = match n % 7 {
+            0 => "\r".to_string(),
+            _ => format!("{n},"),
+        };
+        want += &text;
+        page.types(n, &text, false).await;
+        open.push((n, text));
+        // Also while herdr is away, and right after it is back.
+        if n % 35 == 0 {
+            let (next, known) = Named::on(&rig, LEAD, "p", n, ended).await;
+            assert!(known);
+            page = next;
+            for (n, text) in &open {
+                page.types(*n, text, true).await;
+            }
+        }
+        if n % 20 == 0 && !(30..40).contains(&(n % 100)) {
+            while ended < n {
+                let said = page.end().await;
+                let up_to = said.strip_prefix("typed ").expect(&said);
+                ended = ended.max(up_to.parse().unwrap());
+            }
+            open.retain(|(n, _)| *n > ended);
+        }
+    }
+    assert_eq!(rig.typed(), want);
 }

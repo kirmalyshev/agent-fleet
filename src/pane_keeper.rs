@@ -5,12 +5,15 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::mux::view::{Broke, Fault, Proof};
-use crate::pane_input::{BEHIND, Fate, Input, confirmed, printable, refused_keys};
-use crate::pane_writer::{Event, LineEvent, Page, Span, Told, Writer};
+use crate::mux::view::{Broke, Fault, Proof, View};
+use crate::pane_input::{
+    self, AT_PROMPT, BEHIND, Fate, Gate, Input, Sent, confirmed, printable, refused_keys, wall_ms,
+};
+use crate::pane_writer::{Event, Line, LineEvent, Page, Span, Told, Writer};
 
 /// One typed input of a page that has a name.
 pub(crate) struct Numbered {
@@ -45,6 +48,182 @@ pub(crate) enum Word {
     Last {
         done: oneshot::Sender<()>,
     },
+}
+
+/// What a page with a name says beside its inputs.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Says {
+    /// `sent`: the newest number it has sent; `ended`: up to where each has its end.
+    Name { name: String, sent: u64, ended: u64 },
+    /// It knows the end of everything up to `n`, and has sent nothing newer.
+    Heard { n: u64 },
+}
+
+/// The longest a name may be.
+const NAME: usize = 64;
+/// The names that are kept, and how long one is that nobody comes back to.
+const NAMES: usize = 256;
+const FORGET: Duration = Duration::from_secs(600);
+/// The most that waits for one page. With more its socket ends, and it sends the rest again.
+const WAITING: usize = 1024;
+
+/// What a name belongs to. Any other finds it not known: nobody gets another's results.
+pub(crate) struct Owner<O> {
+    pub(crate) name: String,
+    /// Who opened the socket.
+    pub(crate) opener: O,
+    pub(crate) agent: String,
+    pub(crate) life: String,
+    pub(crate) target: View,
+}
+
+struct Kept<O> {
+    owner: Owner<O>,
+    words: mpsc::Sender<Word>,
+    line: watch::Receiver<Line>,
+}
+
+/// The pages that gave their name.
+pub(crate) struct Names<O> {
+    kept: Vec<Kept<O>>,
+    /// The number of the last socket.
+    lines: u64,
+}
+
+impl<O> Default for Names<O> {
+    fn default() -> Self {
+        Names {
+            kept: Vec::new(),
+            lines: 0,
+        }
+    }
+}
+
+/// One socket of a page that gave its name.
+pub(crate) struct Joined {
+    pub(crate) line: u64,
+    pub(crate) words: mpsc::Sender<Word>,
+    /// Whether the name was known.
+    pub(crate) known: bool,
+    /// What the page is told. Ends when a newer socket of the page took over, or this one brought
+    /// more than waits for one.
+    pub(crate) said: mpsc::UnboundedReceiver<String>,
+}
+
+impl<O: PartialEq> Names<O> {
+    /// `None`: the page types without a name, as every name is taken by an open page.
+    pub(crate) fn join(
+        &mut self,
+        owner: Owner<O>,
+        (sent, ended): (u64, u64),
+        hand: impl Hand + Send + 'static,
+    ) -> Option<Joined> {
+        if owner.name.is_empty() || owner.name.len() > NAME {
+            return None;
+        }
+        self.kept.retain(|k| !k.words.is_closed());
+        self.lines += 1;
+        let line = self.lines;
+        let (out, said) = mpsc::unbounded_channel();
+        let is_it = |k: &Kept<O>| {
+            let of = &k.owner;
+            of.name == owner.name && of.opener == owner.opener && of.agent == owner.agent
+        };
+        if let Some(at) = self.kept.iter().position(is_it) {
+            let of = &self.kept[at];
+            if of.owner.life == owner.life && of.owner.target.is_same(&owner.target) {
+                let words = of.words.clone();
+                words.try_send(Word::Opened { line, out }).ok()?;
+                let known = true;
+                return Some(Joined {
+                    line,
+                    words,
+                    known,
+                    said,
+                });
+            }
+            let why = "the agent was replaced".to_string();
+            let _ = self.kept.remove(at).words.try_send(Word::Stop { why });
+        }
+        if self.kept.len() >= NAMES {
+            let away = |k: &Kept<O>| match *k.line.borrow() {
+                Line::Away { since, .. } => Some(since),
+                Line::Open { .. } | Line::Forgotten => None,
+            };
+            let of = self.kept.iter().enumerate();
+            let (_, oldest) = of.filter_map(|(i, k)| Some((away(k)?, i))).min()?;
+            self.kept.remove(oldest);
+        }
+        let (words, heard) = mpsc::channel(WAITING);
+        let page = Page::new(line, sent, ended);
+        let (now, seen) = watch::channel(page.line());
+        tokio::spawn(keep(hand, Times::REAL, page, (line, out), heard, now));
+        self.kept.push(Kept {
+            owner,
+            words: words.clone(),
+            line: seen,
+        });
+        Some(Joined {
+            line,
+            words,
+            known: false,
+            said,
+        })
+    }
+}
+
+impl Joined {
+    /// `Err`: the socket ends, and the page sends it again.
+    pub(crate) async fn input(&self, sent: Sent) -> Result<(), ()> {
+        let line = self.line;
+        // One with no number has no answer that names it, so none is left out in silence.
+        let n = sent.n.ok_or(())?;
+        let input = Numbered {
+            n,
+            // With no beat it is of no known age: too old.
+            pressed: sent
+                .beat
+                .map_or(0, |b| b.saturating_add(sent.after.unwrap_or(0))),
+            kept: sent.kept,
+            input: sent.input,
+        };
+        self.say(Word::Input { line, input }).await
+    }
+
+    pub(crate) async fn say(&self, word: Word) -> Result<(), ()> {
+        self.words.send(word).await.map_err(|_| ())
+    }
+}
+
+/// The hand of a real pane.
+pub(crate) struct Real<G> {
+    pub(crate) gate: G,
+    pub(crate) target: View,
+}
+
+impl<G: Gate> Hand for Real<G> {
+    async fn once(
+        &self,
+        input: &Input,
+        part: usize,
+        until: Instant,
+        free: Option<Duration>,
+    ) -> Result<(), Fault> {
+        pane_input::one_try(&self.gate, &self.target, input, part, until, free).await
+    }
+
+    fn new_call(&self) -> bool {
+        self.target.new_call()
+    }
+
+    fn asks_since(&self) -> Option<u64> {
+        self.gate.asks_since()
+    }
+
+    fn now(&self) -> u64 {
+        wall_ms()
+    }
 }
 
 /// What the keeper asks of the pane.
@@ -116,6 +295,8 @@ struct Keeper<'a, H> {
     times: Times,
     page: Page,
     out: Option<(u64, mpsc::UnboundedSender<String>)>,
+    /// The page's line, for whoever keeps the names.
+    seen: watch::Sender<Line>,
     queue: VecDeque<Queued>,
     /// The ends of the one gap that the page has not heard of.
     gap: Vec<End>,
@@ -138,16 +319,17 @@ pub(crate) async fn keep(
     hand: impl Hand,
     times: Times,
     page: Page,
-    line: u64,
-    out: mpsc::UnboundedSender<String>,
+    out: (u64, mpsc::UnboundedSender<String>),
     mut words: mpsc::Receiver<Word>,
+    seen: watch::Sender<Line>,
 ) {
     let clocks = (Instant::now(), hand.now());
     let mut keeper = Keeper {
         hand: &hand,
         times,
         page,
-        out: Some((line, out)),
+        out: Some(out),
+        seen,
         queue: VecDeque::new(),
         gap: Vec::new(),
         way: None,
@@ -168,7 +350,12 @@ pub(crate) async fn keep(
                 Some(word) => keeper.hear(word),
                 None => return,
             },
-            _ = tick.tick() => keeper.look_at_clocks(),
+            _ = tick.tick() => {
+                keeper.look_at_clocks();
+                if keeper.is_forgotten() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -204,6 +391,11 @@ impl<H: Hand> Keeper<'_, H> {
     }
 
     fn hear(&mut self, word: Word) {
+        self.heard(word);
+        let _ = self.seen.send_replace(self.page.line());
+    }
+
+    fn heard(&mut self, word: Word) {
         match word {
             Word::Opened { line, out } => {
                 let Ok(told) = self.page.line_step(LineEvent::Opened { line }) else {
@@ -223,6 +415,7 @@ impl<H: Hand> Keeper<'_, H> {
                     self.say(confirmed(settled));
                 }
             }
+            Word::Input { line, .. } if self.queue.len() >= WAITING => self.closed(line),
             Word::Input { line, input } if self.is_newest(line) => {
                 let way = self.hand.now().saturating_sub(input.pressed);
                 if !input.kept {
@@ -233,18 +426,30 @@ impl<H: Hand> Keeper<'_, H> {
             Word::Heard { line, n } if self.is_newest(line) => {
                 self.queue.push_back(Queued::Heard(n));
             }
-            Word::Closed { line } => {
-                let at = self.hand.now();
-                if let Ok(told) = self.page.line_step(LineEvent::Closed { line, at }) {
-                    if let Some((span, told)) = told {
-                        self.told(span, told, GONE);
-                    }
-                    self.drop_line();
-                }
-            }
+            Word::Closed { line } => self.closed(line),
             Word::Stop { why } => self.step(Event::Stop { why: why.clone() }, &why),
             Word::Last { done } => self.last = Some(done),
             Word::Input { .. } | Word::Heard { .. } => {}
+        }
+    }
+
+    /// Nobody came back to the name for long enough. No call is under way here.
+    fn is_forgotten(&mut self) -> bool {
+        let Line::Away { since, .. } = self.page.line() else {
+            return false;
+        };
+        let away = self.hand.now().saturating_sub(since);
+        away > FORGET.as_millis() as u64
+            && self.page.line_step(LineEvent::Old { busy: false }).is_ok()
+    }
+
+    fn closed(&mut self, line: u64) {
+        let at = self.hand.now();
+        if let Ok(told) = self.page.line_step(LineEvent::Closed { line, at }) {
+            if let Some((span, told)) = told {
+                self.told(span, told, GONE);
+            }
+            self.drop_line();
         }
     }
 
@@ -343,6 +548,10 @@ impl End {
         let mut said = refused_keys(&self.why, self.fate);
         said["from"] = span.first.into();
         said["n"] = span.last.into();
+        if self.why == AT_PROMPT {
+            // The page offers to send its message anyway.
+            said["blocked"] = true.into();
+        }
         said.to_string()
     }
 }
@@ -682,7 +891,9 @@ mod tests {
         }));
         let (words, heard) = mpsc::channel(2_000);
         let (out, said) = mpsc::unbounded_channel();
-        tokio::spawn(keep(pane, times, Page::new(1, 0, 0), 1, out, heard));
+        let page = Page::new(1, 0, 0);
+        let (seen, _) = watch::channel(page.line());
+        tokio::spawn(keep(pane, times, page, (1, out), heard, seen));
         Rig {
             pane,
             words,

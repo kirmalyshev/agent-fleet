@@ -116,6 +116,8 @@ pub struct Hub {
     local: panes::Local,
     /// The other machines that offer their panes (#2500).
     remote: panes::Remote,
+    /// The pages that type into this machine's panes and gave their name (#2879).
+    pane_names: panes::PageNames,
     /// The hub's `pane-tokens` file, read at each connection.
     pane_tokens: Option<PathBuf>,
     /// The fleet instance this hub serves: its tmux server holds the panes it may show.
@@ -429,6 +431,7 @@ impl Hub {
             tally_reads: 0,
             local: panes::Local::default(),
             remote: Default::default(),
+            pane_names: Default::default(),
             pane_tokens: None,
             instance: None,
             quiet_tells: false,
