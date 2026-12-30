@@ -72,7 +72,7 @@ const week = {
 };
 export const didOf = (): Did => ({kinds: {
   goals_open: 2,
-  since: {tasks: '2026-01-05', cards: '2026-02-25', settled: '2026-03-02', sent_back: '2026-01-05', hung: '2026-01-05', handed: '2026-01-05', closed: '2026-01-05', folders: '2026-01-05', decisions: '2026-01-05', tokens: '2026-01-05'},
+  since: {log: '2026-01-04', tasks: '2026-01-05', cards: '2026-02-25', settled: '2026-03-02', sent_back: '2026-01-05', hung: '2026-01-05', handed: '2026-01-05', closed: '2026-01-05', folders: '2026-01-05', decisions: '2026-01-05', tokens: '2026-01-05'},
   periods: [
     week,
     {...week, days: 30, tasks: 310, without_card: 290, merged: 1240, asked: 150, tokens: 70_000_000},
@@ -92,6 +92,7 @@ const ROWS: Record<List, NameRow[]> = {
   folders: many(35, i => ({id: `recipes-${i + 1}`, ...(i % 4 === 3 ? {} : {bytes: (1 + (i % 5)) * 7e8})})),
   changes: fieldOf().changes.map(c => ({id: `${c.repo}#${c.pr}`, at: c.at, project: c.repo.slice(6), text: c.title})).reverse(),
   sent_back: fieldOf().changes.filter(c => c.sent_back).map(c => ({id: `${c.repo}#${c.pr}`, at: c.at, project: c.repo.slice(6), text: c.title})).reverse(),
+  tokens: fieldOf().firsts.map((f, i) => ({id: `task:${f.task}`, at: `${TODAY}T00:00:00Z`, project: 'pantry', text: i ? f.title : LONG, tokens: 2_400_000 - 40_000 * i, price: i === 1 ? undefined : '$12.40'})),
   settled: many(21, i => ({id: `s-${i}`, text: i ? 'Which of the two importers stays?' : LONG, said: i % 2 ? 'The newer one.' : LONG, by: 'importer', answered_by: 'app-lead'})),
 };
 function many(n: number, row: (i: number) => Partial<NameRow> & {id: string}): NameRow[] {

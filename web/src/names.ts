@@ -3,12 +3,13 @@
 import {dayName, size} from './freed.ts';
 import {goalAddress} from './goalsView.ts';
 import {webUrl} from './inbox.ts';
+import {count} from './tokens.ts';
 import type {Period} from './overview.ts';
 
-export type List = 'goals_reached' | 'goals_open' | 'decisions' | 'tasks' | 'reports' | 'folders' | 'changes' | 'sent_back' | 'settled';
+export type List = 'goals_reached' | 'goals_open' | 'decisions' | 'tasks' | 'reports' | 'folders' | 'changes' | 'sent_back' | 'settled' | 'tokens';
 export type NameRow = {
   id: string; at: string; project?: string; text?: string; said?: string; by?: string;
-  answered_by?: string; url?: string; bytes?: number; asked_you?: boolean;
+  answered_by?: string; url?: string; bytes?: number; tokens?: number; price?: string; asked_you?: boolean;
 };
 export type Names = {from?: string; lists: Partial<Record<List, {n: number; rows: NameRow[]}>>};
 /** `GET /did/sent-back`. */
@@ -21,6 +22,8 @@ export type Kind = {
   id: string; title: string; isPart?: boolean; n: number; lines: Line[]; all: string; ask?: List;
   /** A second way in: only the lines with a mark. */
   marked?: string;
+  /** Its order, where that is not by time. */
+  first?: 'largest';
 };
 
 /** The rows of a list before the rest is asked for. */
@@ -43,6 +46,7 @@ export function lineOf(list: List, row: NameRow, today: string): Line {
     case 'decisions': return {key, name: row.text ?? 'A question whose text is no longer kept', about: joined(at, row.project), said: row.said && `Your answer: ${row.said}`};
     case 'tasks': return {key, name, href, mark: row.asked_you ? 'asked you' : undefined, about: joined(at, row.project)};
     case 'reports': return {key, name, href, about: joined(at, row.project), said: row.said && `Report: ${row.said}`};
+    case 'tokens': return {key, name, href, about: joined(`${count(row.tokens ?? 0)}${row.price ? `, ${row.price}` : ''}`, row.project)};
     case 'folders': return {key, name: row.id, about: joined(at, row.project, row.bytes !== undefined && size(row.bytes))};
     case 'changes': case 'sent_back': {
       const [repo, pr] = row.id.split('#');
@@ -56,6 +60,16 @@ export function lineOf(list: List, row: NameRow, today: string): Line {
       about: joined(at, `${row.by ?? 'an agent'} asked, ${row.answered_by ?? 'another'} answered`), said: row.said && `Answer: ${row.said}`,
     };
   }
+}
+
+/** The tasks most tokens were written for, for the view of the tokens. */
+export function mostOf(names: Names | null, today: string): Kind | null {
+  const of = names?.lists.tokens;
+  if (!of) return null;
+  return {
+    id: 'most', title: 'The tasks that wrote the most tokens', n: of.n, lines: of.rows.map(row => lineOf('tokens', row, today)),
+    all: `All ${n(of.n)} tasks`, ask: of.n > of.rows.length ? 'tokens' : undefined, first: 'largest',
+  };
 }
 
 /** The lists in their order. `period`: of the same days, for how many tasks asked the person. */

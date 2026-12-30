@@ -528,6 +528,9 @@ impl Period {
 /// The first day the log holds each kind; absent where it has none.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KindsSince {
+    /// Of anything at all. Absent from a hub from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<NaiveDate>,
     pub tasks: Option<NaiveDate>,
     /// The first card that named its task: before it, no task can be said to have had one.
     pub cards: Option<NaiveDate>,
@@ -716,6 +719,7 @@ impl Tally {
         Report {
             goals_open: held.goals_open,
             since: KindsSince {
+                log: k.first,
                 tokens: held.tokens.keys().next().copied(),
                 tasks: first(&mut k.completed.values().map(day)),
                 cards: k.carded,

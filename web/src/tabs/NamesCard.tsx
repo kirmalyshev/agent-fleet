@@ -75,7 +75,7 @@ function Row({line, token, narrow}: {line: Line; token: string; narrow: boolean}
   );
 }
 
-function KindRows({kind, today, days, token, narrow}: {kind: Kind; today: string; days?: number; token: string; narrow: boolean}) {
+export function KindRows({kind, today, days, token, narrow}: {kind: Kind; today: string; days?: number; token: string; narrow: boolean}) {
   const [shown, setShown] = useState<'newest' | 'all' | 'marked'>('newest');
   const {ask} = kind;
   const path = `/did/names?${days ? `days=${days}&` : ''}list=${ask}`;
@@ -86,6 +86,8 @@ function KindRows({kind, today, days, token, narrow}: {kind: Kind; today: string
   // The hub gives the newest of a very long list alone.
   const cut = shown !== 'newest' && every && every.length < kind.n ? every.length : 0;
   const isWaiting = shown !== 'newest' && !every;
+  const first = kind.first ?? 'newest';
+  const fewer = `Show the ${first} only`;
   const toggle = (to: 'all' | 'marked') => setShown(shown === to ? 'newest' : to);
   return (
     <section id={idOf(kind.id)} tabIndex={-1} aria-label={kind.title}
@@ -97,11 +99,11 @@ function KindRows({kind, today, days, token, narrow}: {kind: Kind; today: string
         </ul>
         {kind.n > NEWEST && (
           <HStack gap={5} wrap="wrap">
-            <Press label={shown === 'all' ? 'Show the newest only' : kind.all} isOpen={shown === 'all'} onPress={() => toggle('all')} narrow={narrow} />
-            {kind.marked && <Press label={shown === 'marked' ? 'Show the newest only' : kind.marked} isOpen={shown === 'marked'} onPress={() => toggle('marked')} narrow={narrow} />}
+            <Press label={shown === 'all' ? fewer : kind.all} isOpen={shown === 'all'} onPress={() => toggle('all')} narrow={narrow} />
+            {kind.marked && <Press label={shown === 'marked' ? fewer : kind.marked} isOpen={shown === 'marked'} onPress={() => toggle('marked')} narrow={narrow} />}
           </HStack>
         )}
-        {cut > 0 && <Text type="supporting" color="secondary">{`Too many to list them all: these are of the newest ${cut.toLocaleString('en')}.`}</Text>}
+        {cut > 0 && <Text type="supporting" color="secondary">{`Too many to list them all: these are of the ${first} ${cut.toLocaleString('en')}.`}</Text>}
         {isWaiting && <Text type="supporting" color="secondary">{isSettled(path, token) ? `The hub says: ${askError(path, token) ?? 'no answer'}. Asking again.` : 'Asking the hub …'}</Text>}
       </VStack>
     </section>

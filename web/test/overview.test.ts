@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {daysSaid, fromOf, overviewOf, type Did, type Period} from '../src/overview.ts';
+import {daysSaid, fromOf, hasDays, overviewOf, type Did, type Period} from '../src/overview.ts';
 import {didOf, diskOf, fieldOf, MONTH} from './fieldFixture.ts';
 
 const nothing: Period = {days: 7, tasks: 0, without_card: 0, settled: {all: 0, apart: 0}, sent_back: {all: 0, apart: 0}, hung: {all: 0, apart: 0}, handed: 0, closed: 0, folders: 0, goals_reached: 0};
@@ -94,4 +94,10 @@ test('a longer span says the first day of what the log holds shorter, and no num
   assert.equal(said('30').freed, 'GB since 16 March');
   assert.deepEqual(said('all').row.slice(0, 2), ['151M tokens written', '38 agents closed']);
   assert.equal(fromOf(didOf(), fieldOf(MONTH), 'all'), '2026-01-05');
+});
+
+test('the squares wait for a second day', () => {
+  const field = fieldOf();
+  assert.equal(hasDays(field), true);
+  assert.equal(hasDays({...field, since: {changes: field.to, questions: null, tokens: field.to}}), false);
 });

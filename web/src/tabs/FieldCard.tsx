@@ -9,7 +9,7 @@ import {Link} from '@astryxdesign/core/Link';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
-import {useLayoutEffect, useRef, useState, type KeyboardEvent} from 'react';
+import {useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
 import {colorsOf, daysOf, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
 import {dayName, type Told} from '../freed.ts';
 import {count} from '../tokens.ts';
@@ -187,7 +187,7 @@ function TileCard({tile, isOpen, toggle}: {tile: Tile; isOpen: boolean; toggle: 
 }
 
 /** `view` is the page's, so that a number above can open its own. */
-export function FieldCard({field, disk, note, view, setView}: {field: Field; disk: Told | null; /** Said when the page is about more days. */ note?: string; view: View; setView: (view: View) => void}) {
+export function FieldCard({field, disk, note, most, view, setView}: {field: Field; /** Under the view of the tokens. */ most?: ReactNode; disk: Told | null; /** Said when the page is about more days. */ note?: string; view: View; setView: (view: View) => void}) {
   const [last, setLast] = useState(view);
   const [split, setSplit] = useState<By>('team');
   const [only, setOnly] = useState<number | null>(null);
@@ -266,6 +266,7 @@ export function FieldCard({field, disk, note, view, setView}: {field: Field; dis
               cut.length ? `Too many to draw them all: ${cut.join(', ')} left out, the oldest or shortest.` : ''].filter(Boolean).join(' ')}
           </Text>
           {view === 'tokens' && tokens.total.price && <Text type="supporting" color="secondary">A list price is not a bill: a subscription does not pay by token. “At least”: some of it has no price.</Text>}
+          {view === 'tokens' && most}
         </VStack>
         <VisuallyHidden as="div">
           <table>

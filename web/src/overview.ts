@@ -22,7 +22,7 @@ export type Period = {
   tokens?: number; merged?: number; asked?: number;
 };
 /** The first day the log holds each kind. */
-type Since = Partial<Record<'tasks' | 'cards' | 'settled' | 'sent_back' | 'hung' | 'handed' | 'closed' | 'folders' | 'decisions' | 'tokens', string | null>>;
+type Since = Partial<Record<'tasks' | 'cards' | 'settled' | 'sent_back' | 'hung' | 'handed' | 'closed' | 'folders' | 'decisions' | 'tokens' | 'log', string | null>>;
 /** What the page's switch chooses. */
 export type Span = '7' | '30' | 'all';
 export const daysIn = (span: Span) => (span === 'all' ? undefined : Number(span));
@@ -35,7 +35,7 @@ export type Box = {name: string; about?: string; big: string; unit: string; smal
 
 const n = (value: number) => value.toLocaleString('en');
 const of = (value: number, one: string, many: string) => `${n(value)} ${value === 1 ? one : many}`;
-const longDay = (day: string) => new Date(`${day}T00:00:00Z`).toLocaleDateString('en-GB', {day: 'numeric', month: 'long', timeZone: 'UTC'});
+export const longDay = (day: string) => new Date(`${day}T00:00:00Z`).toLocaleDateString('en-GB', {day: 'numeric', month: 'long', timeZone: 'UTC'});
 
 /** The days counted, both ends in: "24 to 30 December", "28 December to 3 January". */
 export const daysSaid = (from: string, to: string) =>
@@ -96,8 +96,11 @@ export type Overview = {boxes: Box[]; row: Small[]};
 /** The first day a span counts from; of the whole log, the first day anything is held. */
 export function fromOf(did: Did, field: Field, span: Span): string {
   if (span !== 'all') return field.from;
-  return Object.values(did.kinds?.since ?? {}).filter(day => !!day).sort()[0] ?? field.from;
+  return Object.entries(did.kinds?.since ?? {}).flatMap(([kind, day]) => (day && kind !== 'log' ? [day] : [])).sort()[0] ?? field.from;
 }
+
+/** Whether the squares have two days to show: before that there is nothing to compare. */
+export const hasDays = (field: Field) => Object.values(field.since).some(day => !!day && day < field.to);
 
 export const periodOf = (did: Did | null, span: Span) => did?.kinds?.periods.find(period => period.days === daysIn(span));
 

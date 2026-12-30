@@ -4318,7 +4318,7 @@ async fn get_names(
         // The lists are sorted, and their words read, without the lock.
         let held = {
             let hub = hub.lock().unwrap();
-            Held::of(&hub.state, hub.book.get())
+            Held::of(&hub.state, hub.book.get(), &hub.prices)
         };
         let mut names = tally.names(held, chrono::Utc::now(), q.days, q.list);
         names.titles(&hub.lock().unwrap().state);

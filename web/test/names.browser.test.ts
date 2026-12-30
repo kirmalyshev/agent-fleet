@@ -104,3 +104,18 @@ for (const [name, options] of [['390', phone], ['1440', wide], ['1280', {viewpor
       for (const path of ['/did/field?days=30', '/did/names?days=30', '/did/names', '/did/names?list=tasks']) assert.ok(asked.includes(path), `${path} in ${asked}`);
     }));
 }
+
+for (const [name, options] of [['390', phone], ['1440', wide]] as const) {
+  test(`Stats: the view of the tokens names the tasks that wrote most, all of them on a press, at ${name} px`, () =>
+    hub.open('#tab=stats&token=good', options, async tab => {
+      await tab.getByRole('link', {name: '17M tokens written'}).click();
+      const list = tab.getByRole('list', {name: 'The tasks that wrote the most tokens'});
+      assert.equal(await list.getByRole('listitem').count(), 3);
+      await list.getByText('2.4M, $12.40 · pantry').waitFor();
+      await tab.getByRole('link', {name: /^All \d+ tasks$/}).click();
+      await list.getByRole('listitem').nth(23).waitFor();
+      assert.deepEqual(await overflow(tab), []);
+      await tab.getByRole('radio', {name: /^Work/}).click();
+      assert.equal(await list.count(), 0);
+    }));
+}

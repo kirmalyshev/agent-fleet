@@ -5,11 +5,13 @@ import {Card} from '@astryxdesign/core/Card';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
-import {Text} from '@astryxdesign/core/Text';
+import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {Info} from 'lucide-react';
 import type {HTMLAttributes} from 'react';
-import type {Box, Overview} from '../overview.ts';
+import type {Finding} from '../board.ts';
+import {findingsSummary} from '../findings.ts';
+import {longDay, type Box, type Overview} from '../overview.ts';
 import {TipBox, useTip, type Point} from './chart.tsx';
 
 /** `go`: what a press on it opens; absent where its list is not on the page. */
@@ -42,12 +44,24 @@ function BoxCard({box, narrow, tight, point, go}: {box: Box; narrow: boolean; ti
 }
 
 /** `places`: what is on the page to lead to; `go` leads there. */
-export function OverviewBoxes({overview: {boxes, row}, places, go}: {overview: Overview; places: Set<string>; go: (to: string) => void}) {
+export function OverviewBoxes({overview: {boxes, row}, since, findings, places, go}: {overview: Overview; /** The first day of the log. */ since?: string | null; findings: Finding[]; places: Set<string>; go: (to: string) => void}) {
   const {tip, point} = useTip();
   const narrow = useMediaQuery('(max-width: 640px)');
   // Three boxes beside the menu: smaller words keep each on its line.
   const tight = useMediaQuery('(max-width: 1360px)');
-  if (!boxes.length && !row.length) return <Text color="secondary">Nothing yet. The first finished task will stand here.</Text>;
+  if (!boxes.length && !row.length) {
+    return (
+      <VStack gap={3}>
+        <Card padding={narrow ? 4 : 6}>
+          <VStack gap={1}>
+            <Heading level={3} accessibilityLevel={2}>Nothing yet</Heading>
+            <Text color="secondary">{`${since ? `Counting since ${longDay(since)}. ` : ''}The first finished task will stand here.`}</Text>
+          </VStack>
+        </Card>
+        {findings.length > 0 && <Text>{findingsSummary(findings)} <Link href="#findings">See it in Findings</Link></Text>}
+      </VStack>
+    );
+  }
   const columns = Math.max(1, Math.min(boxes.length, narrow ? 2 : 3));
   return (
     <VStack gap={3}>

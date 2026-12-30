@@ -2,15 +2,16 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {Text} from '@astryxdesign/core/Text';
 import {VStack} from '@astryxdesign/core/Layout';
+import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {useState} from 'react';
 import type {Field, View} from '../field.ts';
 import type {Told} from '../freed.ts';
-import {kindsOf, type Names} from '../names.ts';
-import {daysIn, daysSaid, fromOf, overviewOf, periodOf, type Did, type Span} from '../overview.ts';
+import {kindsOf, mostOf, type Names} from '../names.ts';
+import {daysIn, daysSaid, fromOf, hasDays, overviewOf, periodOf, type Did, type Span} from '../overview.ts';
 import {Page} from '../Page.tsx';
 import {askError, askStatus, isSettled, useAsked} from '../useAsked.ts';
 import {FieldCard} from './FieldCard.tsx';
-import {goTo, NamesCard} from './NamesCard.tsx';
+import {goTo, KindRows, NamesCard} from './NamesCard.tsx';
 import {OverviewBoxes} from './Overview.tsx';
 import type {TabProps} from './tab.ts';
 
@@ -19,7 +20,7 @@ const SQUARES = 30;
 
 /** What use the fleet was, and what it did (#2573, #2725). Its rows carry titles and question texts, so they are never stored
  * in the browser; `/disk`'s numbers are. */
-export function StatsTab({title, token}: TabProps) {
+export function StatsTab({title, board, token}: TabProps) {
   const [span, setSpan] = useState<Span>('7');
   const days = daysIn(span);
   const FIELD = span === '7' ? '/did/field' : `/did/field?days=${SQUARES}`;
@@ -34,7 +35,11 @@ export function StatsTab({title, token}: TabProps) {
   const overview = did && field && overviewOf(did, field, disk, span);
   // A hub from before the lists has no card of them, and its boxes lead nowhere.
   const kinds = field && names ? kindsOf(names, field.to, periodOf(did, span)) : [];
-  const places = new Set([...kinds.map(kind => kind.id), 'tokens']);
+  const most = field && mostOf(names, field.to);
+  const narrow = useMediaQuery('(max-width: 640px)');
+  // On the first day the boxes say it all. A hub with no boxes always has its squares.
+  const isDrawn = !!field && (!overview || hasDays(field));
+  const places = new Set([...kinds.map(kind => kind.id), ...(isDrawn ? ['tokens'] : [])]);
   const go = (to: string) => {
     if (to === 'tokens') setView('tokens');
     goTo(to);
@@ -52,7 +57,7 @@ export function StatsTab({title, token}: TabProps) {
   return (
     <Page title={title} summary={field ? said(field) : undefined} aside={hasSpans && <Spans span={span} setSpan={setSpan} />}>
       <VStack gap={4}>
-        {isReady ? <>{overview && <OverviewBoxes overview={overview} places={places} go={go} />}{failed && <Text color="secondary">{`What use the fleet was cannot be said now. The hub says: ${askError('/did', token) ?? 'no answer'}. Asking again.`}</Text>}<FieldCard field={field} disk={disk} note={span === 'all' ? `The squares and what stands under them show the last ${SQUARES} days.` : undefined} view={view} setView={setView} /><NamesCard kinds={kinds} today={field.to} days={days} token={token} />{noNames && <Text color="secondary">{`What was done by name cannot be shown now. The hub says: ${askError(NAMES, token) ?? 'no answer'}. Asking again.`}</Text>}</>
+        {isReady ? <>{overview && <OverviewBoxes overview={overview} since={did.kinds?.since?.log} findings={board.findings} places={places} go={go} />}{failed && <Text color="secondary">{`What use the fleet was cannot be said now. The hub says: ${askError('/did', token) ?? 'no answer'}. Asking again.`}</Text>}{isDrawn && <FieldCard field={field} disk={disk} most={most && <KindRows key={`most ${days}`} kind={most} today={field.to} days={days} token={token} narrow={narrow} />} note={span === 'all' ? `The squares and what stands under them show the last ${SQUARES} days.` : undefined} view={view} setView={setView} />}<NamesCard kinds={kinds} today={field.to} days={days} token={token} />{noNames && <Text color="secondary">{`What was done by name cannot be shown now. The hub says: ${askError(NAMES, token) ?? 'no answer'}. Asking again.`}</Text>}</>
           : !field && isSettled(FIELD, token) ? <Text color="secondary">{refused}</Text>
             : <Skeleton height={600} width="100%" />}
       </VStack>
