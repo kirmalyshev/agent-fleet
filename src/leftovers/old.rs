@@ -365,6 +365,7 @@ fn given_up(s: &State, host: &str, ledger: &super::Ledger) -> Vec<(String, Strin
         let day = at.format("%Y-%m-%d %H:%M UTC");
         let next = match Utc::now() - *at < super::GIVEN_UP_FOR {
             true => format!("`agent-fleet retire --worktree {path} --give-up` takes it for a day"),
+            // lint-allow(proof): words for the person, no call
             false => "no agent removed it within a day, and none does now: `git worktree remove` \
                       it yourself"
                 .into(),
