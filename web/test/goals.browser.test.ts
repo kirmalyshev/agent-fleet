@@ -388,6 +388,7 @@ for (const options of WIDTHS) {
       await send.click();
       await tab.getByText('Not saved: say it shorter and press Send').waitFor();
       assert.equal(await field.inputValue(), ' Two, please ');
+      await field.fill('Three, please');
       await tab.getByRole('button', {name: 'Try again'}).click();
       await tab.clock.runFor(4000);
       await tab.getByText('Told shop-lead and storefront-lead. The old decision holds until the lead changes it. Change the rule', {exact: false}).waitFor();
@@ -399,7 +400,7 @@ for (const options of WIDTHS) {
       await tab.clock.runFor(4000);
       await tab.getByText('You left it as it is. Told the coordinator just now.', {exact: false}).waitFor();
       const sent = {do: 'claim', ask: 'd1', words: 'Two, please'};
-      assert.deepEqual(posted.map(({do: what, ask, words}) => ({do: what, ask, ...(words && {words})})), [sent, sent, {do: 'claim', ask: 'd2'}]);
+      assert.deepEqual(posted.map(({do: what, ask, words}) => ({do: what, ask, ...(words && {words})})), [sent, {...sent, words: 'Three, please'}, {do: 'claim', ask: 'd2'}]);
       await fits(tab);
     }, /409/);
   });
@@ -457,7 +458,8 @@ for (const options of WIDTHS) {
       ]);
       // A stricter mode that holds already, moved: Save takes it again.
       await tab.getByRole('radio', {name: /^Ask me every time/}).click();
-      assert.equal(await save.isDisabled(), true);
+      // A pull request waits for another: the choice that holds asks the hub how to take it back.
+      assert.equal(await save.isDisabled(), false);
       const posted: unknown[] = [];
       await tab.route('**/board/goals/rules/save', route => (posted.push(route.request().postDataJSON()), route.fulfill({json: {}})));
       await says(pr(8, 'ask', {is: 'moved', holds: true}), {number: 9, url: 'https://example.com/9', value: 'lead', is: 'open'}, ['Pull request #8(opens in new tab) changed after your yes. It waits for your yes again: press Save again.']);
@@ -1103,3 +1105,105 @@ test('at 390 px the list is as before: in words, with no button', () =>
     assert.equal(await tab.getByRole('button', {name: /^Give to/}).count(), 0);
     await fits(tab);
   }));
+
+const SEEN = [{decision: 'What a user sees', key: 'user_sees', who: 'You', source: 'Default'}, {decision: 'Shared test server', key: 'test_server', who: 'Goal lead', source: 'Default'}];
+
+test('a project that stops being readable says why in its row, and its old answer goes', () => {
+  const names = board.goals!.projects.map(p => p.name);
+  rules = (project: string) => ({project, mode: {word: 'never', from: 'yours'}, rows: SEEN, models: [], writes: true});
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.evaluate(() => void (location.hash = 'rules'));
+    await tab.getByText('People, not the fleet').nth(names.length - 1).waitFor();
+    await tab.route('**/board/goals/rules?project=*', route => route.fulfill({status: 409, json: {error: 'fleet.toml: expected a table'}}));
+    await tab.clock.runFor(21_000);
+    await tab.getByText('Cannot be read: fleet.toml: expected a table').nth(names.length - 1).waitFor();
+    assert.equal(await tab.getByText('People, not the fleet').count(), 0);
+    await tab.getByRole('main').getByRole('link', {name: 'storefront', exact: true}).click();
+    await tab.getByText('fleet.toml: expected a table. Asking again.', {exact: true}).waitFor();
+  }, /409/);
+});
+
+test('“Try again” under the merge mode sends the choice on the screen', () => {
+  rules = {project: 'storefront', mode: {word: 'ask', from: 'yours'}, rows: SEEN, writes: true};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    const posted: unknown[] = [];
+    await tab.route('**/board/goals/rules/save', route => (posted.push(route.request().postDataJSON()), route.fulfill({status: 409, json: {error: 'no'}})));
+    await tab.evaluate(() => void (location.hash = 'rules/storefront'));
+    await tab.getByRole('radio', {name: /^Leads decide/}).click();
+    await tab.getByRole('button', {name: 'Save', exact: true}).click();
+    await tab.getByText('Not saved: no').waitFor();
+    await tab.getByRole('radio', {name: /^The fleet does not merge/}).click();
+    await tab.getByRole('button', {name: 'Try again'}).click();
+    await tab.getByText('Not saved: no').waitFor();
+    assert.deepEqual(posted.map(p => (p as {mode: string}).mode), ['leads', 'never']);
+    // Back at what holds there is nothing to send again.
+    await tab.getByRole('radio', {name: /^Ask me every time/}).click();
+    assert.equal(await tab.getByRole('button', {name: 'Try again'}).count(), 0);
+  }, /409/);
+});
+
+test('a waiting Save says so with its link, and the choice that holds asks the hub', () => {
+  const waits = {number: 8, url: 'https://example.com/8', value: 'leads', is: 'open'};
+  const rows = [{...SEEN[0]!, waits: {number: 9, url: 'https://example.com/9', value: 'lead', is: 'open'}}];
+  rules = {project: 'storefront', mode: {word: 'ask', from: 'yours'}, waits, rows, writes: true};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    const posted: unknown[] = [];
+    await tab.route('**/board/goals/rules/save', route => (posted.push(route.request().postDataJSON()), route.fulfill({status: 409, json: {error: 'close it there'}})));
+    await tab.evaluate(() => void (location.hash = 'rules/storefront'));
+    await tab.getByText('Pull request #8(opens in new tab) waits for “Leads decide”. Closing it there takes it back.').waitFor();
+    await tab.getByRole('button', {name: 'Save', exact: true}).click();
+    await tab.getByText('Not saved: close it there').waitFor();
+    await tab.getByRole('button', {name: 'Change', exact: true}).click();
+    const window = tab.getByRole('dialog', {name: 'What a user sees'});
+    await window.getByText('Pull request #9(opens in new tab) waits for “Goal lead”. Closing it there takes it back.').waitFor();
+    await window.getByRole('button', {name: 'Save'}).click();
+    await window.getByText('Not saved: close it there').waitFor();
+    assert.deepEqual(posted, [{project: 'storefront', mode: 'ask'}, {project: 'storefront', key: 'user_sees', who: 'you'}]);
+  }, /409/);
+});
+
+test('after its pull request is closed “Save” is on again without a reload', () => {
+  const held = {project: 'storefront', mode: {word: 'ask', from: 'yours'}, rows: SEEN, writes: true};
+  const pr = (is: string) => ({...held, waits: {number: 8, url: 'https://example.com/8', value: 'leads', is}});
+  rules = held;
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.route('**/board/goals/rules/save', route => ((rules = pr('open')), route.fulfill({json: {}})));
+    await tab.evaluate(() => void (location.hash = 'rules/storefront'));
+    await tab.getByRole('radio', {name: /^Leads decide/}).click();
+    const save = tab.getByRole('button', {name: 'Save', exact: true});
+    await save.click();
+    await tab.clock.runFor(4000);
+    await tab.getByText('waits for “Leads decide”', {exact: false}).waitFor();
+    assert.equal(await save.isDisabled(), true);
+    rules = pr('closed');
+    await tab.clock.runFor(21_000);
+    await tab.getByText('was closed', {exact: false}).waitFor();
+    assert.equal(await save.isDisabled(), false);
+  });
+});
+
+test('a late answer of a row’s Save is its row’s, not the open window’s', () => {
+  rules = {project: 'storefront', rows: SEEN, writes: true};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    const waiting: ((status: number) => Promise<void>)[] = [];
+    await tab.route('**/board/goals/rules/save', route => void waiting.push(status => route.fulfill({status, json: status === 200 ? {} : {error: 'late no'}})));
+    await tab.evaluate(() => void (location.hash = 'rules/storefront'));
+    const changes = tab.getByRole('button', {name: 'Change', exact: true});
+    for (const status of [409, 200]) {
+      await changes.first().click();
+      const first = tab.getByRole('dialog', {name: 'What a user sees'});
+      await first.getByRole('radio', {name: /^Goal lead/}).check();
+      await first.getByRole('button', {name: 'Save'}).click();
+      await first.getByRole('button', {name: 'Cancel'}).click();
+      await changes.nth(1).click();
+      const second = tab.getByRole('dialog', {name: 'Shared test server'});
+      await second.waitFor();
+      await waiting.shift()!(status);
+      if (status === 409) await tab.getByText('Not saved: late no').waitFor();
+      await tab.clock.runFor(1000);
+      assert.equal(await second.count(), 1);
+      assert.equal(await second.getByText('Not saved: late no').count(), 0);
+      await second.getByRole('button', {name: 'Cancel'}).click();
+    }
+  }, /409/);
+});
