@@ -313,6 +313,19 @@ impl Home {
         said
     }
 
+    /// The file that says since when this home has a fleet.
+    pub fn since_file(&self) -> PathBuf {
+        let data = match Path::new("/System/Library").exists() {
+            true => "h/Library/Application Support/agent-fleet",
+            false => "h/.local/share/agent-fleet",
+        };
+        self.at(data).join("fleet-since.json")
+    }
+
+    pub fn since(&self) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(self.since_file()).unwrap()).unwrap()
+    }
+
     /// The sessions of the fleet's tmux server, or `None` with no server.
     pub fn sessions(&self) -> Option<String> {
         let out = self
