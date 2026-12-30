@@ -28,6 +28,7 @@ Look also for how people here start, stop, test, lint and build.
 
 - Change files only in your own worktree. To try something, make a clone of your branch in a new
   temporary folder, and worktrees of that clone. Name them after yourself. Delete them at the end.
+  If deleting them is refused, leave them and say in your report where they are.
 - **Read a command to its end before you run it**: also what it calls, and which names, hosts and
   folders it uses.
 - Run it only if everything it changes is inside your worktree or clone, or was made by you in
