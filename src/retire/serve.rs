@@ -930,6 +930,7 @@ pub(crate) async fn run_retire<'a>(
     let plan = super::Plan {
         checkout,
         script: Some(retire),
+        unhooked: None,
         base,
         patches: &patches,
         decide_cmd: &cmd,
@@ -968,6 +969,16 @@ pub(crate) async fn retire_in(
         return Err(crate::fleet_config::no_checkout(repo));
     };
     let (cfg, _) = crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    // #2882: this repository's hook has no say over another's tree. A closed pane asked for no
+    // retire: the sweep of dead trees takes it.
+    if !by_place
+        && cfg.retire_script().is_some()
+        && let Ok(view) = host.view()
+        && super::reviewed::foreign(&view.state, Some(agent), repo, Path::new(worktree)).await
+    {
+        eprintln!("agent-fleet host: {worktree} is of a repository it reviewed: left to the sweep");
+        return Ok(());
+    }
     // `by_place`: whether a script found by its place (#1897) runs too. It does where the fleet
     // removes the tree anyway (a failed spawn), and not on a closed pane, which asked for no
     // retire.

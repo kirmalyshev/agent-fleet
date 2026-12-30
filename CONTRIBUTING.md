@@ -351,6 +351,7 @@ installers goes there.
 | `src/retire/bare.rs` | The bare panes a retire closes: each listed with its proof, which is asked again right before its close (#2864). |
 | `src/retire/kept.rs` | What only a tree's reflog holds, written to a bundle before the retire takes the tree (#1891), and what a noted bundle still holds. |
 | `src/retire/reviewed.rs` | #2882: whether the repository of a reviewed pull request holds a tree's commit, asked of its remote at that moment: one proof for retire, sweep, give-up and their questions. |
+| `src/retire/containers.rs` | #2882: the containers of a tree whose clone's retire hook does not run: a running one with a folder of it mounted keeps the tree, any other is named; none is touched. One limit for a pass (`Looks`). |
 | `src/retire/serve.rs` | The host's side: each `retire.requested` run and answered once, with its durable journal, and `trees.requested` asked of and answered by the other hosts. |
 | `src/retire_state.rs` | One `retire.requested` and its one outcome: the states, the two moves (an answer; `began`, a newer life), which outcomes mean retired. |
 | `src/room.rs` | `room`: how many more agents each host has room for, a pure judgement over the folded state and the agents' recorded memory (section 1 of the room design). |

@@ -1849,9 +1849,18 @@ pub async fn docker_prune(rep: &mut Report, floor: u64) {
 
 /// `docker` with `args`, 5 min at most; `None` when it is not installed.
 async fn docker_run(docker: &str, args: &[&str]) -> Option<Result<std::process::Output, String>> {
+    docker_within(docker, args, DOCKER_LIMIT).await
+}
+
+/// `docker_run`, `limit` at most.
+pub(crate) async fn docker_within(
+    docker: &str,
+    args: &[&str],
+    limit: Duration,
+) -> Option<Result<std::process::Output, String>> {
     let mut c = tokio::process::Command::new(docker);
     c.args(args);
-    match crate::kill::limited(c, DOCKER_LIMIT).await {
+    match crate::kill::limited(c, limit).await {
         Ok(o) => Some(Ok(o)),
         Err(e)
             if e.downcast_ref::<std::io::Error>()
