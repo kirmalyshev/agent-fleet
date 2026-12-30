@@ -7387,6 +7387,10 @@ mod tests {
             recorded_reviews: vec![post],
             closed: false,
             at: chrono::Utc::now(),
+            ready_by: None,
+            lead: None,
+            merged_by: None,
+            late: Vec::new(),
         };
         let pr = crate::pr_lifecycle::PrLifecycle::Ended(ended);
         s.prs.insert("o/r#1".into(), pr);
@@ -9623,6 +9627,10 @@ profile = "p"
             recorded_reviews: vec![post],
             closed: false,
             at,
+            ready_by: None,
+            lead: None,
+            merged_by: None,
+            late: Vec::new(),
         };
         s.prs.insert(format!("{of}#7"), PrLifecycle::Ended(ended));
     }
@@ -11872,6 +11880,10 @@ profile = "p"
                     recorded_reviews: Vec::new(),
                     closed: false,
                     at: now,
+                    ready_by: None,
+                    lead: None,
+                    merged_by: None,
+                    late: Vec::new(),
                 }),
             );
             assert_eq!(
@@ -11954,6 +11966,10 @@ profile = "p"
                 recorded_reviews: Vec::new(),
                 closed: false,
                 at: now,
+                ready_by: None,
+                lead: None,
+                merged_by: None,
+                late: Vec::new(),
             })
         };
         let wt = crate::scan::real(f.wt());

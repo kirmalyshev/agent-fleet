@@ -947,10 +947,10 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         }
     }
     // #454: no `gh` needed; the host tells the implementer a veto or a gate refusal itself.
-    rings.extend(tick::changes_rings(
-        &state,
-        &tick::spooled_tells(&ctx.paths.spool()),
-    ));
+    let spooled = tick::spooled_tells(&ctx.paths.spool());
+    rings.extend(tick::changes_rings(&state, &spooled));
+    // #2830: no `gh` either for what a reviewer said too late to hold the merge.
+    rings.extend(tick::ended_rings(&state, &spooled, chrono::Utc::now()));
     // Same gate as the pr.state writes: on the replica each tick would ring again.
     if *dry_run || replica.is_some() {
         rings.clear();
