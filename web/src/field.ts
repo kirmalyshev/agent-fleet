@@ -155,8 +155,10 @@ function cheaperOf(splits: Split[], rates: Record<string, number>): {share: (s: 
   const output = splits.reduce((n, s) => n + s.output, 0);
   return {share: s => (s.output ? cheap(s.models) / s.output : 0), all: output ? splits.reduce((n, s) => n + cheap(s.models), 0) / output : 0};
 }
-const inTen = (share: number) => `${Math.round(10 * share)} in 10`;
-const percent = (share: number) => `${Math.round(100 * share)}%`;
+/** Never "100%" while something is left. */
+const percent = (share: number) => (share >= 0.995 && share < 1 ? 'over 99%' : `${Math.round(100 * share)}%`);
+/** Above nine in ten it is a percentage: "10 in 10" would say that nothing is left. */
+const inTen = (share: number): [big: string, of: string] => (share > 0.9 ? [percent(share), 'of the tokens'] : [`${Math.round(10 * share)} in 10`, 'tokens']);
 
 /** What the three tiles say. One whose examples cannot be shown is left out. */
 export function tilesOf(field: Field): Tile[] {
@@ -168,8 +170,8 @@ export function tilesOf(field: Field): Tile[] {
     for (const b of back) if (b.change.team) teams.set(b.change.team, (teams.get(b.change.team) ?? 0) + 1);
     const [most] = [...teams].sort((a, b) => b[1] - a[1]);
     tiles.push({
-      title: 'Your attention', big: back.length.toLocaleString('en'),
-      said: `${back.length === 1 ? 'change was' : 'changes were'} sent back by a second agent and corrected before ${back.length === 1 ? 'it' : 'they'} went into your software.`,
+      title: 'Sent back', big: back.length.toLocaleString('en'),
+      said: `${back.length === 1 ? 'change was' : 'changes were'} sent back by a second agent and corrected before ${back.length === 1 ? 'it was' : 'they were'} merged.`,
       better: most && `${most[0]} had the most sent back: ${most[1]} of its ${field.changes.filter(c => c.team === most[0]).length} changes.`,
       examples: back.map(b => ({name: b.item.title, note: b.change.team ?? 'team not recorded', url: b.item.url})),
     });
@@ -180,7 +182,7 @@ export function tilesOf(field: Field): Tile[] {
     const slow = sorted.filter(f => f.minutes >= 1440).length;
     tiles.push({
       title: 'Time', big: duration(sorted[Math.floor(sorted.length / 2)].minutes),
-      said: 'Half of the tasks had their first change in your software within this time of being written down.',
+      said: 'Half of the tasks had their first change merged within this time of being written down.',
       better: slow ? `${slow} ${slow === 1 ? 'task' : 'tasks'} took a day or more; the longest, ${duration(sorted[0].minutes)}.` : undefined,
       examples: sorted.map(f => ({name: f.title, note: duration(f.minutes), url: webUrl(f.url) ? f.url : undefined})),
     });
@@ -189,9 +191,10 @@ export function tilesOf(field: Field): Tile[] {
   const cheaper = rates && cheaperOf(teams, rates);
   if (cheaper) {
     const least = teams.filter(t => t.name !== undefined).sort((a, b) => b.output * (1 - cheaper.share(b)) - a.output * (1 - cheaper.share(a)))[0];
+    const [big, of] = inTen(cheaper.all);
     tiles.push({
-      title: 'Tokens', big: inTen(cheaper.all),
-      said: 'tokens were written by a cheaper model than the dearest one used.',
+      title: 'Tokens', big,
+      said: `${of} were written by a cheaper model than the dearest one used.`,
       better: least && `${least.name} wrote the most with the dearest model: ${count(Math.round(least.output * (1 - cheaper.share(least))))} tokens.`,
       examples: teams.map(t => ({name: t.name ?? 'team not recorded', note: `${percent(cheaper.share(t))} from a cheaper model, of ${count(t.output)}`})),
     });

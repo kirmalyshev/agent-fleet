@@ -505,8 +505,7 @@ pub struct Period {
     /// What the models wrote; absent where nothing is counted, and from a hub from before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
-    /// Changes merged and questions to the person: the rows of `/did/field`, for days it does not
-    /// give. Absent from a hub from before.
+    /// Changes merged and questions to the person, `setup`'s own test left out. Absent from a hub from before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -674,9 +673,11 @@ impl Tally {
                 .iter()
                 .filter(|(d, _)| from.is_none_or(|f| **d >= f));
             p.tokens = Some(written.map(|(_, n)| n).sum()).filter(|n| *n > 0);
-            let merged = self.prs.values().filter_map(|p| p.merged);
-            p.merged = Some(merged.filter(|at| within(at)).count() as u64);
-            p.asked = Some(self.cards.iter().filter(|c| within(&c.at)).count() as u64);
+            let own = self.prs.iter().filter(|(key, _)| !k.is_test_pr(key));
+            let merged = own.filter_map(|(_, p)| p.merged).filter(|at| within(at));
+            p.merged = Some(merged.count() as u64);
+            let cards = self.cards.iter().filter(|c| !k.is_test_card(&c.id));
+            p.asked = Some(cards.filter(|c| within(&c.at)).count() as u64);
             p.decisions = held.decisions.as_ref().map(|all| {
                 let mut d = Decided::default();
                 for (_, ask) in all.iter().filter(|(at, _)| within(at)) {
@@ -1135,6 +1136,8 @@ pub(super) mod tests {
         let nothing = Period {
             days: Some(7),
             decisions: Some(Decided::default()),
+            merged: Some(0),
+            asked: Some(0),
             ..Period::default()
         };
         assert_eq!(log.week(), nothing);

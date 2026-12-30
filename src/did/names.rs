@@ -418,7 +418,7 @@ impl Tally {
 
     fn merged(&self, only_back: bool) -> Vec<Row> {
         let own = |(key, p): &(&(String, u64), &super::Pr)| {
-            !only_back || (p.sent_back && !self.kinds.is_test_pr(key))
+            (!only_back || p.sent_back) && !self.kinds.is_test_pr(key)
         };
         let row = |((repo, n), p): (&(String, u64), &super::Pr)| {
             Some(Row {
