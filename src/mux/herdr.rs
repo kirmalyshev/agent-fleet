@@ -49,6 +49,19 @@ impl std::fmt::Display for NotTaken {
 
 impl std::error::Error for NotTaken {}
 
+/// Beside [`NotTaken`], of a request of which not one byte was sent: the one failure after which
+/// it may be sent again. A refusal has none, and neither has a connection that broke later.
+#[derive(Debug)]
+pub(crate) struct NotReached;
+
+impl std::fmt::Display for NotReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nothing was sent")
+    }
+}
+
+impl std::error::Error for NotReached {}
+
 impl NotTaken {
     /// The refusal's own code, never one quoted in its message. Shapes: herdr's
     /// `herdr <method>: {"code":..,"message":..}`; `orca|tmux|t3code <what>: <code>: ..`; bare `<code>: ..`.
@@ -94,14 +107,16 @@ fn connect_and_write(sock: &Path, req: &[u8]) -> std::io::Result<(UnixStream, us
     let fd = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
     // macOS makes no socket close-on-exec and non-blocking in one call.
     rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
-    let mut stream = std::os::unix::net::UnixStream::from(fd);
+    let stream = std::os::unix::net::UnixStream::from(fd);
     stream.set_nonblocking(true)?;
     rustix::net::connect(&stream, &SocketAddrUnix::new(sock)?)?;
-    let sent = match std::io::Write::write(&mut stream, req) {
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+    // Before the write: an error of this function says that nothing was sent (`NotReached`).
+    let stream = UnixStream::from_std(stream)?;
+    let sent = match rustix::io::write(&stream, req) {
+        Err(rustix::io::Errno::AGAIN) => 0,
         written => written?,
     };
-    Ok((UnixStream::from_std(stream)?, sent))
+    Ok((stream, sent))
 }
 
 async fn send_within(
@@ -112,8 +127,10 @@ async fn send_within(
 ) -> Result<(Value, Sub)> {
     let req = json!({ "id": "fleet", "method": method, "params": params });
     let req = format!("{req}\n").into_bytes();
-    let (stream, sent) = connect_and_write(sock, &req)
-        .map_err(|e| NotTaken(format!("connect herdr at {}: {e}", sock.display())))?;
+    let (stream, sent) = connect_and_write(sock, &req).map_err(|e| {
+        let why = format!("connect herdr at {}: {e}", sock.display());
+        anyhow::Error::new(NotReached).context(NotTaken(why))
+    })?;
     let (rd, mut wr) = stream.into_split();
     wr.write_all(&req[sent..]).await?;
     let mut lines = BufReader::new(rd).lines();
