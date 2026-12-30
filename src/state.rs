@@ -1842,8 +1842,7 @@ impl State {
         if !self.agents.apply(agent, run) {
             return;
         }
-        let begun = self.turn_begun(agent, before, ts);
-        self.prompt_move(agent, ts, begun);
+        self.prompt_state(agent, before, ts);
         if state == AgentState::Working {
             clear_asks(&mut self.waiting, &mut self.idle, agent);
             self.wake_move(WakeEvent::Turn { agent });
@@ -2074,9 +2073,10 @@ impl State {
                     self.forget_rings(&d.agent);
                 }
                 // A new life has no turn behind it.
-                let before = old.as_ref().filter(|_| !new_incarnation);
-                let begun = self.turn_begun(&d.agent, before.map(|a| (a.state, a.since)), ts);
-                self.prompt_move(&d.agent, ts, begun);
+                match old.as_ref().filter(|_| !new_incarnation) {
+                    Some(a) => self.prompt_re_up(&d.agent, (a.state, a.since), ts),
+                    None => self.prompt_state(&d.agent, None, ts),
+                }
                 // A handoff's replacement continues its predecessor's PR only once the
                 // current incarnation's handoff proof names it (#477, #553).
                 if new_incarnation {
