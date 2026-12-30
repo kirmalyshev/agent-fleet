@@ -92,13 +92,25 @@ async fn the_row_and_the_words_below_fit_both_sizes() {
     for (w, h) in SIZES {
         let shown = drawn(&app, &hub, w, h);
         for want in [
-            "WHAT A USER SEES DEPLOY    TEST SERVER",
-            "You, for what a user sees You              You       Goal lead",
             "What a repository says itself is not read",
             "Who says yes to a merge: Ask me about what a user sees. Set in: Your settings",
             "Reviewer Opus, from the repository",
             "Enter all its rules",
         ] {
+            assert!(shown.contains(want), "{want:?} at {w}:\n{shown}");
+        }
+        // Two cells between the columns where there is room.
+        let columns = match w >= 120 {
+            false => [
+                "WHAT A USER SEES DEPLOY    TEST SERVER",
+                "You, for what a user sees You              You       Goal lead",
+            ],
+            true => [
+                "WHAT A USER SEES  DEPLOY     TEST SERVER  PROJECT LEAD",
+                "You, for what a user sees  You               You        Goal lead    checkout-lead",
+            ],
+        };
+        for want in columns {
             assert!(shown.contains(want), "{want:?} at {w}:\n{shown}");
         }
         assert_eq!(shown.contains("PROJECT LEAD"), w >= 120, "{shown}");

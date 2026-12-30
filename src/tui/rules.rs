@@ -421,6 +421,9 @@ pub(super) fn open_rules(app: &mut App) {
     );
 }
 
+/// The room for a project's lead.
+const LEAD: u16 = 26;
+
 /// One project a row, and the chosen one below.
 pub(super) fn rules(app: &App, width: u16) -> View<'_> {
     let wide = width >= WIDE;
@@ -431,12 +434,15 @@ pub(super) fn rules(app: &App, width: u16) -> View<'_> {
         "DEPLOY",
         "TEST SERVER",
     ];
-    let mut columns: Vec<u16> = vec![25, 16, 9, 11];
+    // The table leaves one cell between two columns; where there is room each keeps one more free.
+    let free = usize::from(wide);
+    let mut columns: Vec<u16> = [25, 16, 9, 11].map(|c| c + free as u16).to_vec();
     if wide {
         heads.push("PROJECT LEAD");
-        columns.push(28);
+        columns.push(LEAD);
     }
-    let room = left_of(width, &columns);
+    let column = left_of(width, &columns);
+    let room = column.saturating_sub(free);
     let all = projects_listed(app);
     let rows = (all.iter())
         .map(|p| {
@@ -452,11 +458,13 @@ pub(super) fn rules(app: &App, width: u16) -> View<'_> {
                         r.who("test_server"),
                     ];
                     let who = who.iter().zip(&columns);
-                    cells.extend(
-                        who.map(|(w, room)| Cell::from(cut(w, *room as usize)).style(who_style(w))),
-                    );
+                    cells.extend(who.map(|(w, room)| {
+                        Cell::from(cut(w, *room as usize - free)).style(who_style(w))
+                    }));
                     if wide {
-                        cells.push(Cell::from(cut(&r.led_by(), 28)).style(r.lead_style()));
+                        cells.push(
+                            Cell::from(cut(&r.led_by(), LEAD as usize)).style(r.lead_style()),
+                        );
                     }
                 }
             }
@@ -482,7 +490,9 @@ pub(super) fn rules(app: &App, width: u16) -> View<'_> {
         l
     });
     let columns = columns.into_iter().map(Constraint::Length);
-    let columns = [Constraint::Length(room as u16)].into_iter().chain(columns);
+    let columns = [Constraint::Length(column as u16)]
+        .into_iter()
+        .chain(columns);
     (heads, columns.collect(), rows, about)
 }
 
