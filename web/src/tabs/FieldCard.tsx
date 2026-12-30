@@ -9,8 +9,8 @@ import {Link} from '@astryxdesign/core/Link';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
-import {useLayoutEffect, useRef, useState, type KeyboardEvent} from 'react';
-import {colorsOf, daysOf, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
+import {useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {colorsOf, daysOf, heldDays, partSaid, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
 import {dayName, type Told} from '../freed.ts';
 import {count} from '../tokens.ts';
 import {idOf} from './NamesCard.tsx';
@@ -20,6 +20,9 @@ import {BARE, RAIL, Swatch, TipBox, useTip, type Point} from './chart.tsx';
 const HIGH = 320;
 const LABEL = 40;
 const BETWEEN = 14;
+/** From this many days on they stand close, and every fifth has its label. */
+const MANY = 10;
+const CLOSE = 6;
 /** The side of a square on a phone. */
 const SMALL = 11;
 /** The examples a tile shows before it is asked for all of them. */
@@ -38,10 +41,12 @@ function useWidth() {
 
 /** Every day as tall as the others: the rows whose field comes nearest to `HIGH` at this width. */
 function fit(counts: number[], width: number, gap: number) {
+  const isMany = counts.length > MANY;
+  const [least, between] = isMany ? [0, CLOSE] : [LABEL, BETWEEN];
   let best = {rows: 16, side: SMALL, off: Infinity};
   for (let rows = 4; rows <= 60; rows++) {
     const columns = counts.map(n => Math.max(1, Math.ceil(n / rows)));
-    const across = (side: number) => columns.reduce((all, c) => all + Math.max(LABEL, c * (side + gap) - gap), BETWEEN * (counts.length - 1));
+    const across = (side: number) => columns.reduce((all, c) => all + Math.max(least, c * (side + gap) - gap), between * (counts.length - 1));
     let low = 0;
     let high = 40;
     for (let k = 0; k < 30; k++) {
@@ -95,8 +100,9 @@ function Days({view, days, today, frame}: {view: View; days: string[]; today: st
   const gap = narrow ? 2 : 3;
   const {rows, side} = fit(marks.map(m => m.length), width, gap);
   const firstDay = marks.findIndex(m => m.length);
+  const isMany = days.length > MANY;
   return (
-    <div ref={box} onKeyDown={move} style={{display: 'flex', flexDirection: narrow ? 'column' : 'row', alignItems: 'flex-start', gap: narrow ? 10 : BETWEEN, minWidth: 0, overflowX: 'auto'}}>
+    <div ref={box} onKeyDown={move} style={{display: 'flex', flexDirection: narrow ? 'column' : 'row', alignItems: 'flex-start', gap: narrow ? 10 : isMany ? CLOSE : BETWEEN, minWidth: 0, overflowX: 'auto'}}>
       {width > 0 && marks.map((list, i) => {
         const day = days[i];
         const when = day === today ? 'today' : dayName(day, false);
@@ -111,7 +117,13 @@ function Days({view, days, today, frame}: {view: View; days: string[]; today: st
                 : {display: 'grid', gridAutoFlow: 'column', gridTemplateRows: `repeat(${rows}, ${side}px)`, gridAutoColumns: side, gap, width: wide}}>
               {list.map((mark, k) => <Square key={k} mark={mark} side={narrow ? SMALL : side} first={i === firstDay && k === 0} frame={frame} />)}
             </div>
-            {!narrow && (
+            {!narrow && isMany && (
+              // Counted back from today, whose label is always there. It may be wider than its day.
+              <div style={{width: wide, height: 20, whiteSpace: 'nowrap', display: 'flex', justifyContent: i === days.length - 1 ? 'flex-end' : 'flex-start'}}>
+                {(days.length - 1 - i) % 5 === 0 && <Text type="supporting" color="secondary">{when}</Text>}
+              </div>
+            )}
+            {!narrow && !isMany && (
               <div style={{width: Math.max(LABEL, wide), whiteSpace: 'nowrap'}}>
                 <VStack gap={0}>
                   <Text type="supporting" color="secondary">{wide > 60 || day === today ? when : String(Number(day.slice(8)))}</Text>
@@ -175,7 +187,7 @@ function TileCard({tile, isOpen, toggle}: {tile: Tile; isOpen: boolean; toggle: 
 }
 
 /** `view` is the page's, so that a number above can open its own. */
-export function FieldCard({field, disk, view, setView}: {field: Field; disk: Told | null; view: View; setView: (view: View) => void}) {
+export function FieldCard({field, disk, isPart, most, view, setView}: {field: Field; /** Under the view of the tokens. */ most?: ReactNode; disk: Told | null; /** The page is about more days than are drawn here. */ isPart?: boolean; view: View; setView: (view: View) => void}) {
   const [last, setLast] = useState(view);
   const [split, setSplit] = useState<By>('team');
   const [only, setOnly] = useState<number | null>(null);
@@ -198,15 +210,13 @@ export function FieldCard({field, disk, view, setView}: {field: Field; disk: Tol
     reset();
   }
 
-  const week = daysOf(field.from, field.to);
-  // A day before the disk was measured is not a day nothing was cleared.
   const measured = disk?.measured?.since?.slice(0, 10);
-  const days = view === 'disk' && measured ? week.filter(day => day >= measured) : week;
+  const since = view === 'disk' ? measured : field.since[view === 'work' ? 'changes' : view];
+  const days = heldDays(field, since);
   const {tokens} = field;
   const splits = by === 'team' ? tokens.teams : tokens.projects;
   const splitOf = (group: Group) => (group.key === undefined ? undefined : splits.find(s => s.name === group.key));
-  const since = view === 'disk' ? measured : field.since[view === 'work' ? 'changes' : view];
-  const period = since && since > field.from ? `since ${dayName(since, false)}` : `in the last ${week.length} days`;
+  const period = since && since > field.from ? `since ${dayName(since, false)}` : `in the last ${days.length} days`;
   const about = VIEWS.find(v => v.view === view)!;
   const tiles = tilesOf(field);
   const cut = Object.entries(field.left_out ?? {}).map(([list, n]) => `${n} ${list}`);
@@ -215,7 +225,10 @@ export function FieldCard({field, disk, view, setView}: {field: Field; disk: Tol
     <VStack gap={3}>
       <Card padding={narrow ? 4 : 6} id={idOf('tokens')} tabIndex={-1} style={{scrollMarginTop: 72, outline: 'none'}}>
         <VStack gap={4}>
-          <Heading level={3} accessibilityLevel={2}>Day by day</Heading>
+          <HStack gap={3} vAlign="end" wrap="wrap">
+            <Heading level={3} accessibilityLevel={2}>Day by day</Heading>
+            {isPart && <Text color="secondary">{partSaid(tiles.length, daysOf(field.from, field.to).length)}</Text>}
+          </HStack>
           <HStack gap={2} wrap="wrap">
             <SegmentedControl label="What is counted" layout={narrow ? 'fill' : 'hug'} size={narrow ? 'sm' : 'md'} value={view} onChange={value => { setView(value as View); }}>
               {views.map(v => <SegmentedControlItem key={v.view} value={v.view} label={(narrow && v.short) || v.label} />)}
@@ -251,6 +264,7 @@ export function FieldCard({field, disk, view, setView}: {field: Field; disk: Tol
               cut.length ? `Too many to draw them all: ${cut.join(', ')} left out, the oldest or shortest.` : ''].filter(Boolean).join(' ')}
           </Text>
           {view === 'tokens' && tokens.total.price && <Text type="supporting" color="secondary">A list price is not a bill: a subscription does not pay by token. “At least”: some of it has no price.</Text>}
+          {view === 'tokens' && most}
         </VStack>
         <VisuallyHidden as="div">
           <table>

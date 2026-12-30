@@ -84,6 +84,23 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       {isRealClock: true},
     ));
 
+  test('the worktrees from before the fleet: three by name, and "and N more" opens every path (#2968)', () =>
+    open(async (page, hub) => {
+      const names = ['login', 'cart', 'search', 'invoices', 'emails'];
+      hub.change(items => {
+        items[0].ask.cause = 'ownerless@studio/before-fleet';
+        items[0].ask.context = `Their commits are pushed.\n\n${names.map(n => `- ${n}: /code/worktrees/${n}`).join('\n')}`;
+      });
+      const shown = card(page, 'first');
+      const more = shown.getByRole('button', {name: 'and 2 more'});
+      await soon(page, more.waitFor());
+      assert.equal(await shown.getByText('search', {exact: true}).count(), 1);
+      assert.equal(await shown.getByText('/code/worktrees/', {exact: false}).filter({visible: true}).count(), 0);
+      await more.click();
+      await soon(page, shown.getByRole('button', {name: 'all 5'}).waitFor());
+      for (const n of names) await soon(page, shown.getByText(`/code/worktrees/${n}`, {exact: true}).waitFor());
+    }));
+
   test('line 1: only decisions, each once, with no finding and no warning', () =>
     open(async page => {
       for (const id of ['first', 'second', 'third']) assert.equal(await card(page, id).count(), 1);

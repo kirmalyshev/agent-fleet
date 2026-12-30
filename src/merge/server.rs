@@ -440,7 +440,7 @@ pub(super) async fn run(
     let mut proven = Default::default();
     let approved_sha = approved(a, a.hub, &base, &head, &mut proven, say).await?;
     mode::hold(a, &cfg.merge, a.hub, &base, &head, &mut proven, say).await?;
-    review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
+    review_gate(a, &approved_sha, &head, a.hub, &cfg.review, say).await?;
     pins(a, &co, &tip, &merge, say).await?;
     let builds = server.builds(&built).await?;
     judge(&required, &builds, &built).map_err(|e| anyhow!("#{n}: {e}"))?;
@@ -480,7 +480,9 @@ pub(super) async fn run(
         say,
     )
     .await?;
-    review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
+    review_gate(a, &approved_sha, &head, fresh.as_ref(), &cfg.review, say)
+        .await
+        .map_err(super::after_gate)?;
     let builds = server.builds(&built).await?;
     judge(&required, &builds, &built).map_err(|e| anyhow!("#{n}: {e}"))?;
     server_agrees(a, server).await?;

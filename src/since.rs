@@ -99,6 +99,14 @@ impl Line {
         self.older(started.map(|s| s - START_SLACK))
     }
 
+    /// The start of a fleet that runs here and knows when it began.
+    pub(crate) fn began(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Line::Since { time } => Some(*time),
+            _ => None,
+        }
+    }
+
     fn time(&self) -> Option<DateTime<Utc>> {
         match self {
             Line::SetUp { time } | Line::Since { time } | Line::TakenAway { time } => Some(*time),

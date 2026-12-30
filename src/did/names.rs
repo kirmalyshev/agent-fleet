@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Days, Duration, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::Tally;
@@ -14,6 +14,7 @@ use super::field::ROWS_MOST;
 use super::kinds::{Kinds, Tell, decided};
 use crate::agent_id::short;
 use crate::event::{Body, Event, Known};
+use crate::prices::{Cost, Table};
 use crate::state::decisions::Book;
 use crate::state::{GoalPhase, State};
 
@@ -38,19 +39,28 @@ pub enum List {
     /// Tasks that ended with a report and no change. Some are missed, none is made up.
     Reports,
     Folders,
+    /// Changes merged; `id` is `<owner/repo>#<n>`.
+    Changes,
+    /// Those of them a reviewer sent back first.
+    SentBack,
     /// Questions one agent asked and another settled.
     Settled,
+    /// The tasks tokens were written for, the most first.
+    Tokens,
 }
 
 impl List {
-    pub const ALL: [List; 7] = [
+    pub const ALL: [List; 10] = [
         Self::GoalsReached,
         Self::GoalsOpen,
         Self::Decisions,
         Self::Tasks,
         Self::Reports,
         Self::Folders,
+        Self::Changes,
+        Self::SentBack,
         Self::Settled,
+        Self::Tokens,
     ];
 }
 
@@ -67,7 +77,7 @@ pub struct Names {
 pub struct Rows {
     /// How many there are; `rows` may hold fewer.
     pub n: u64,
-    /// The newest first.
+    /// The newest first; of `tokens` the largest.
     pub rows: Vec<Row>,
 }
 
@@ -76,7 +86,7 @@ pub struct Rows {
 pub struct Row {
     /// Its task, goal or question; for a folder its name.
     pub id: String,
-    /// When it ended; of an open goal, when it was made.
+    /// When it ended; of an open goal, when it was made; of `tokens` the last day of them.
     pub at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -95,6 +105,12 @@ pub struct Row {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// What the models wrote for the task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    /// Their list price, only where every one of them has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<String>,
     /// A task with a card for the person.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub asked_you: bool,
@@ -119,11 +135,22 @@ pub struct Held {
     decisions: Vec<Row>,
     /// The pull requests each task's title and link name.
     named: BTreeMap<String, Vec<Pull>>,
+    /// What was written for each task, by day.
+    tokens: Vec<(NaiveDate, String, u64, Cost)>,
 }
 
 impl Held {
-    pub fn of(state: &State, book: Option<&Book>) -> Self {
+    pub fn of(state: &State, book: Option<&Book>, prices: &Table) -> Self {
         let mut held = Self::default();
+        for (day, entries) in &state.tokens.days {
+            for e in entries {
+                let Some(task) = &e.task else { continue };
+                let mut cost = Cost::default();
+                e.models.iter().for_each(|m| cost.add(m, prices));
+                let output = e.models.iter().filter_map(|m| m.output).sum();
+                held.tokens.push((*day, task.clone(), output, cost));
+            }
+        }
         for (task, t) in &state.tasks {
             let mut pulls = pulls_in(&t.title);
             pulls.extend(t.url.as_deref().map(pulls_in).unwrap_or_default());
@@ -166,7 +193,7 @@ impl Held {
 impl Names {
     /// The titles of the tasks shown.
     pub fn titles(&mut self, state: &State) {
-        for list in [List::Tasks, List::Reports] {
+        for list in [List::Tasks, List::Reports, List::Tokens] {
             for row in self
                 .lists
                 .get_mut(&list)
@@ -197,6 +224,29 @@ impl Names {
         }
         Ok(())
     }
+}
+
+/// The tasks something was written for since `from`.
+fn written(tokens: &[(NaiveDate, String, u64, Cost)], from: Option<NaiveDate>) -> Vec<Row> {
+    let mut tasks: BTreeMap<&str, (NaiveDate, u64, Cost)> = BTreeMap::new();
+    for (day, task, output, cost) in tokens {
+        if from.is_none_or(|from| *day >= from) {
+            let sum = tasks.entry(task).or_default();
+            sum.0 = sum.0.max(*day);
+            sum.1 = sum.1.saturating_add(*output);
+            sum.2.merge(cost);
+        }
+    }
+    let row = |(task, (day, output, cost)): (&str, (NaiveDate, u64, Cost))| Row {
+        id: task.to_string(),
+        at: day.and_time(NaiveTime::MIN).and_utc(),
+        project: project_of(task),
+        tokens: Some(output),
+        price: cost.is_whole().then(|| cost.words(false)),
+        ..Row::default()
+    };
+    let some = tasks.into_iter().filter(|(_, (_, output, _))| *output > 0);
+    some.map(row).collect()
 }
 
 /// The project in a task's id.
@@ -329,13 +379,19 @@ impl Tally {
                 List::Tasks => self.tasks(),
                 List::Reports => self.reports(&held.named),
                 List::Folders => folders(k),
+                List::Changes => self.merged(false),
+                List::SentBack => self.merged(true),
                 List::Settled => settled(k),
+                List::Tokens => written(&held.tokens, from),
             };
             rows.retain(|r| list == List::GoalsOpen || within(r.at));
             if rows.is_empty() {
                 continue;
             }
-            rows.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)));
+            rows.sort_by(|a, b| {
+                let key = |r: &Row| (r.tokens, r.at);
+                key(b).cmp(&key(a)).then_with(|| a.id.cmp(&b.id))
+            });
             let n = rows.len() as u64;
             rows.truncate(if only.is_some() { ROWS_MOST } else { NEWEST });
             names.lists.insert(list, Rows { n, rows });
@@ -406,6 +462,22 @@ impl Tally {
             row.said_in.is_some()
         });
         rows
+    }
+
+    fn merged(&self, only_back: bool) -> Vec<Row> {
+        let own = |(key, p): &(&(String, u64), &super::Pr)| {
+            (!only_back || p.sent_back) && !self.kinds.is_test_pr(key)
+        };
+        let row = |((repo, n), p): (&(String, u64), &super::Pr)| {
+            Some(Row {
+                id: format!("{repo}#{n}"),
+                at: p.merged?,
+                project: Some(repo.rsplit('/').next().unwrap_or(repo).to_string()),
+                text: p.title.clone(),
+                ..Row::default()
+            })
+        };
+        self.prs.iter().filter(own).filter_map(row).collect()
     }
 
     /// The ids of the `CHANGES` that sent this change back, in log order.
@@ -496,11 +568,48 @@ mod tests {
         log.events.iter().for_each(|e| tally.add(e));
         let (state, book) = Book::fold(&log.events);
         let now = "2026-03-12T12:00:00Z".parse().unwrap();
-        let mut names = tally.names(Held::of(&state, Some(&book)), now, days, only);
+        let mut names = tally.names(
+            Held::of(&state, Some(&book), &Table::load(None).unwrap()),
+            now,
+            days,
+            only,
+        );
         names.titles(&state);
         let event = |id: &str| Ok(log.events.iter().find(|e| e.id == id).cloned());
         names.fill(event).unwrap();
         names
+    }
+
+    /// Titles of the tasks and all they wrote, the largest first; a price only of a whole one.
+    #[test]
+    fn the_tasks_tokens_were_written_for_stand_by_how_many() {
+        let mut log = Log::new();
+        let mut used = |day: &str, task: Option<&str>, output: u64, billing: bool| {
+            let mut model = json!({"model": "claude-opus-5", "input": 0, "cache_write": 0,
+                "cache_read": 0, "output": output});
+            if billing {
+                model["billing"] = json!({});
+            }
+            let v = json!({"host": "h", "agent": W, "day": day, "models": [model]});
+            let task: Vec<_> = task.map(|t| ("task", t)).into_iter().collect();
+            log.with("host:h", "tokens.used", v, &task);
+        };
+        used("2026-03-01", Some("task:r/1"), 900, true);
+        used("2026-03-11", Some("task:r/1"), 100, true);
+        used("2026-03-12", Some("task:r/2"), 400, false);
+        used("2026-03-12", Some("task:r/3"), 0, true);
+        used("2026-03-12", None, 5000, true);
+        let of = |days| {
+            let list = names(&log, days, None).lists.remove(&List::Tokens).unwrap();
+            let row = |r: &Row| (r.id.clone(), r.tokens.unwrap(), r.price.is_some());
+            (list.n, list.rows.iter().map(row).collect::<Vec<_>>())
+        };
+        let (one, two) = ("task:r/1".to_string(), "task:r/2".to_string());
+        assert_eq!(
+            of(Some(7)),
+            (2, vec![(two.clone(), 400, false), (one.clone(), 100, true)])
+        );
+        assert_eq!(of(None), (2, vec![(one, 1000, true), (two, 400, false)]));
     }
 
     fn spawned(log: &mut Log, agent: &str) {
@@ -761,6 +870,8 @@ mod tests {
             let v = json!({"goal": goal, "outcome": outcome, "why": "w"});
             log.add(ME, "goal.closed", v);
         }
+        log.sent_back(X, 7, 2);
+        log.merged(8);
         let report = log.report();
         let p = &report.periods[0];
         let all = names(&log, Some(7), Some(List::Tasks)).lists;
@@ -771,6 +882,8 @@ mod tests {
             (List::Tasks, p.tasks, 3),
             (List::Settled, p.settled.all, 3),
             (List::Folders, p.folders, 1),
+            (List::SentBack, p.sent_back.all, 1),
+            (List::Changes, p.merged.unwrap(), 2),
             (List::Decisions, p.decisions.unwrap().product, 2),
             (List::GoalsReached, p.goals_reached, 1),
             (List::GoalsOpen, report.goals_open, 2),

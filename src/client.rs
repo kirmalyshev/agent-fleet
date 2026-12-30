@@ -690,6 +690,19 @@ pub struct Verdict {
     pub why: String,
 }
 
+/// `Client::verdicts` of the spool at `spool`, for a program that never asks the hub.
+pub(crate) fn verdicts_of(spool: &Path) -> Result<Vec<Verdict>> {
+    let path = spool.with_extension("verdicts.jsonl");
+    match std::fs::read(&path) {
+        Ok(t) => Ok(t
+            .split(|&b| b == b'\n')
+            .filter_map(|l| serde_json::from_slice(l).ok())
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
 /// What a hub's address gave ([`Client::hub_says`]).
 pub(crate) enum HubSays {
     State(Box<State>),
@@ -1236,15 +1249,7 @@ impl Client {
     /// Every refusal recorded so far. A line torn by a full disk or a kill is skipped: its event
     /// was still spooled, so a later replay recorded it again on a fresh line.
     pub fn verdicts(&self) -> Result<Vec<Verdict>> {
-        let path = self.spool.with_extension("verdicts.jsonl");
-        match std::fs::read(&path) {
-            Ok(t) => Ok(t
-                .split(|&b| b == b'\n')
-                .filter_map(|l| serde_json::from_slice(l).ok())
-                .collect()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-        }
+        verdicts_of(&self.spool)
     }
 
     /// Marks every refused event in `replica`, whichever process replayed it. Returns the ones

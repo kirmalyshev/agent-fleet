@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {colorsOf, groupsOf, itemsOf, marksOf, shapeOf, show, tilesOf, total} from '../src/field.ts';
+import {colorsOf, groupsOf, itemsOf, marksOf, shapeOf, show, partSaid, tilesOf, total} from '../src/field.ts';
 import {DAYS, diskOf, fieldOf} from './fieldFixture.ts';
 
 test('a change is named by its own title, else its task’s, else its number', () => {
@@ -38,7 +38,7 @@ test('a token square is 100,000, a disk square 1 GB', () => {
 
 test('a tile is there only with examples to open', () => {
   const field = fieldOf();
-  assert.deepEqual(tilesOf(field).map(t => t.title), ['Your attention', 'Time', 'Tokens']);
+  assert.deepEqual(tilesOf(field).map(t => t.title), ['Sent back', 'Time', 'Tokens']);
   assert.deepEqual(tilesOf({...field, changes: [], firsts: [], tokens: {...field.tokens, rates: undefined}}), []);
   const time = tilesOf(field)[1];
   assert.equal(time.examples[0].name, 'Offline recipes, part 24');
@@ -63,4 +63,21 @@ test('an example of a tile is a link only to a web address', () => {
   const field = fieldOf();
   field.firsts = [{task: 'a', title: 'a', url: 'javascript:alert(1)', minutes: 9}, {task: 'b', title: 'b', url: 'https://a.example/1', minutes: 5}];
   assert.deepEqual(tilesOf(field).find(t => t.title === 'Time')!.examples.map(e => e.url), [undefined, 'https://a.example/1']);
+});
+
+test('a share of tokens never says all of them while the dearest model wrote some', () => {
+  const said = (dear: number) => {
+    const field = fieldOf();
+    field.tokens = {...field.tokens, rates: {dear: 75, cheap: 4}, teams: [{name: 'app-lead', output: 1000, models: [{model: 'dear', output: dear}, {model: 'cheap', output: 1000 - dear}]}]};
+    const tile = tilesOf(field).find(t => t.title === 'Tokens')!;
+    return `${tile.big} ${tile.said.split(' were ')[0]}`;
+  };
+  assert.deepEqual([400, 100, 30, 6, 5, 1].map(said), ['6 in 10 tokens', '9 in 10 tokens', '97% of the tokens', '99% of the tokens', 'over 99% of the tokens', 'over 99% of the tokens']);
+});
+
+test('the line on the days drawn names as many boxes as there are', () => {
+  assert.deepEqual([0, 1, 2, 3].map(tiles => partSaid(tiles, 30)), [
+    'The squares show the last 30 days.', 'The squares and the box under them show the last 30 days.',
+    'The squares and the two boxes under them show the last 30 days.', 'The squares and the three boxes under them show the last 30 days.',
+  ]);
 });

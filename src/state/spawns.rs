@@ -450,22 +450,33 @@ pub(crate) enum Coming {
 }
 
 impl State {
+    /// Until when a start of `agent` is waited for, where one is under way (`coming`).
+    pub(super) fn start_ends(&self, agent: &str) -> Option<DateTime<Utc>> {
+        let sp = self.spawn_of(agent)?;
+        match &sp.phase {
+            SpawnPhase::Requested => Some(sp.since + REQUEST_MAX_AGE),
+            SpawnPhase::Running { start } => Some(start.at + START_KEEPS_ROOM),
+            // Answered ok before the host's `agent.up` is in the log.
+            SpawnPhase::Up { answer } => Some(answer.at + UNSEEN),
+            SpawnPhase::Expired { .. } | SpawnPhase::Failed { .. } => None,
+        }
+    }
+
     /// Whether `agent`, which is not up, is still coming (#2830). A host may be slow and answer
     /// after these times: the caller stops waiting for the agent and touches nothing of it.
     pub(crate) fn coming(&self, agent: &str, now: DateTime<Utc>) -> Coming {
         let Some(sp) = self.spawn_of(agent) else {
             return Coming::Gone;
         };
-        let within = |since: DateTime<Utc>, limit, past| match now - since <= limit {
+        let within = |past| match self.start_ends(agent).is_some_and(|end| now <= end) {
             true => Coming::Starting,
             false => past,
         };
         let down = (self.hosts.get(&sp.request.host)).is_some_and(|h| now - h.ts > HOST_DOWN_AFTER);
         let is = match &sp.phase {
-            SpawnPhase::Requested => within(sp.since, REQUEST_MAX_AGE, Coming::Overdue),
-            SpawnPhase::Running { start } => within(start.at, START_KEEPS_ROOM, Coming::Overdue),
-            // Answered ok before the host's `agent.up` is in the log.
-            SpawnPhase::Up { answer } => within(answer.at, UNSEEN, Coming::Gone),
+            SpawnPhase::Requested => within(Coming::Overdue),
+            SpawnPhase::Running { .. } => within(Coming::Overdue),
+            SpawnPhase::Up { .. } => within(Coming::Gone),
             SpawnPhase::Expired { .. } => Coming::Overdue,
             SpawnPhase::Failed { .. } => Coming::Failed,
         };

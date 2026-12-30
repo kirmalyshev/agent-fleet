@@ -630,7 +630,8 @@ agent-fleet dev prune                     # free the slots of deleted worktrees 
 state does not know is kept until the marker is over 25 h old and no instance on this machine knows
 the agent; an instance that cannot be read keeps it, and is named.
 
-These cover the connected repositories, the checkouts the host reports, and the one you are in.
+`ls` covers the connected repositories, the checkouts the host reports, and the one you are in.
+`clean` covers the connected ones, and the one you are in when a person runs it, not an agent.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A tip on no remote that is behind the head of a merged PR
 of that branch (commits added on GitHub after the last push) is finished too. After a `git fetch` that
@@ -686,9 +687,34 @@ the fleet neither removes the one nor stops the other by itself.
 - Build output and caches go as before, also in an old worktree: they can be made again.
 
 No agent is asked about such a worktree, and none can remove it with the fleet's commands, also when
-an agent took it over. It stands on the card of worktrees nobody claimed, and "give up" there is your
-yes. You remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
+an agent took it over. You are asked about them on one card, once, 3 days after the fleet began here at
+the earliest:
+
+- It names every old worktree that nobody has used for 3 days, with all its commits pushed, no
+  uncommitted work, no program in it and no lock on it. The board shows the first three by name; "and N more" opens
+  every path.
+- **Delete** is for the worktrees of that card and no other. The host looks at each again right before
+  it goes. One used or changed since the card, or that you locked with `git worktree lock`, stays, and the coordinator and `agent-fleet doctor` say which and
+  why. An edited `.env` counts; a file edited in place inside an ignored folder is not seen. The files git
+  ignores, such as `.env`, go with the folder; the branch stays.
+- **A project with a cleanup script of its own** (`retire` in `fleet.toml`, `.agent-fleet/retire.sh` or
+  `.agent-fleet/hook`): that script removes the worktree and may remove more, such as the branch. The card
+  names the project. When the script is another one by the time you answer, the worktree stays.
+- **Keep**, or no answer: nothing goes, and you are not asked again.
+- **An answer in your own words deletes nothing**, also "Delete" typed by hand: only the option itself
+  does. The coordinator gets your words with the paths, and tells you so. The card
+  stays in the Inbox for 30 days, where you can change the answer to the option.
+- While the host is cut off from the hub it deletes nothing, and goes on when it is back.
+- A changed answer counts: Keep stops a removal that is under way, and what still stands stays.
+- One that was not ready that day, say with a commit not pushed, is on no card, ever. It stays, and
+  `doctor` says how many there are.
+
+![The card about the old worktrees, opened: every path, Keep and Delete](images/old-worktrees-card.png)
+
+You remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
 deletes the files it ignores, such as `.env`. `agent-fleet dev clean` leaves old ones and names them.
+The card and your answer are in `old-trees.json` in the host's data folder. When that file cannot be
+read nothing goes and nobody asks again; `doctor` names it.
 
 **A fleet from before this rule** (its `doctor` line reads "no record of when the fleet started
 here") does not know what was there before it. There nothing is protected by its age: the 3 days hold
@@ -701,8 +727,12 @@ cleaned up again.
 
 ### Worktrees nobody owns
 
-A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
-its branch: the disk sweep and `dev clean` share this one rule. The disk sweep takes one without a
+In a connected repository a linked worktree nobody owns goes once it has been idle for 3 days,
+whoever made it and whatever its branch. Connected is what `[repos]` or a `host --repo` flag of any
+instance on this machine names. In every other repository, one you took away with `repo rm` too, the
+host removes only what the fleet or its agent made, by the record of its making, and asks nobody
+about the rest. While the list of connected repositories cannot be read, it removes no worktree at
+all. The disk sweep and `dev clean` share this one rule. The disk sweep takes one without a
 branch in a temporary folder, and any in Claude's scratch folder, after 6 hours already, under the
 same proofs of its work. All of these must hold, and one that fails or cannot be read keeps the tree:
 
@@ -927,8 +957,8 @@ inside the tree keep it as before. Nothing removes a bundle; `doctor` says their
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
-give up each. One from [before the fleet](#what-was-there-before-the-fleet) goes to the card at
-once. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
+give up each. One from [before the fleet](#what-was-there-before-the-fleet) is not on it: it has a
+card of its own. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody, and neither is a tree you
 locked with `git worktree lock`: the lock is the answer "keep". `doctor` says "locked" of it.
 
@@ -959,7 +989,8 @@ roots; each reports the count and bytes freed.
 `setup` says this in short before it starts anything. All of it:
 
 - What was on the computer before the fleet stays until the person says yes: worktrees, by when they
-  were made, and running programs, by when they started. The rules below are for what comes later. A
+  were made, and running programs, by when they started. After 3 days one card asks, once, about the
+  old worktrees nobody used; programs are left alone. The rules below are for what comes later. A
   fleet from before there was this rule does not know what was there before it: there the 3 days hold
   for every worktree, and `agent-fleet doctor` says "no record of when the fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
@@ -1003,17 +1034,21 @@ git apply <the file>.patch
 
 ### What the fleet did
 
-The Stats tab of the board covers the last 7 days (UTC). It begins with up to six boxes: the time
+The Stats tab of the board covers the last 7 days (UTC); a switch at its top makes them 30 days or
+all. A number the log holds only for a part of them says since when. It begins with up to six boxes: the time
 saved (an estimate, see below), the questions agents settled without you, the disk space freed, the
 tasks finished, your decisions on the product, and the goals. The numbers are those of `stats
 --did`; what has not happened has no box. The sign in a box's corner says how it is counted.
 A press on a box goes to its list at the end of the page.
+Before the first task the page says since when it counts, and on the first day it has no squares.
 
 Below, each thing is a square, day by day, in one of four views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
 space cleared (a square is 1 GB, by project only). The first three split by team or by project; a
 team is named after the agent that leads it, and what the log does not say is "not recorded". A
 change is named by its title, else by the task its author held, else by its number. A question's
-text is there only while the Inbox lists it. Under the squares, three tiles open their examples: the
+text is there only while the Inbox lists it. The squares and tiles show 30 days at most, and a line
+says so under "All". The view of the tokens also names the tasks that wrote the most in the days
+chosen, under "All" of all days, with a list price where every token of a task has one. Under the squares, three tiles open their examples: the
 changes sent back before the merge, each task's time to its first change, and the share of tokens
 from a cheaper model.
 
@@ -1178,6 +1213,10 @@ machine's hub and host together.
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
 supervisor starts the new binary.
+Before it exits, the new program reads the host's log beside it (`agent-fleet host --check`, at most
+15 minutes) and saves what it read, so that the restart itself is short. The host works on
+meanwhile. The host's log says how long each start took; `doctor` names a last one of a minute or
+more, and why.
 A macOS host takes only a commit that CI published a build of, so no Mac runs code that no Mac
 has tested: it follows a merge later than a Linux host (CI publishes about one build in five
 merges on a busy day, typically more than an hour after the merge, so wait for that too between the
@@ -2913,7 +2952,8 @@ any profile, and then needs `--reason` too.
    was started as a reviewer and owns no other task makes it no author. Any other reviewer started by hand
    with `agent-fleet spawn` is an ordinary implementer, and its review and verdict do not count
    until it is named. `agent-fleet spawn <owner/repo> --reviews <owner/repo>#<pr>` starts a
-   reviewer and names it in one step. The legacy `reviewer` one, spawned in the PR's repository
+   reviewer and names it in one step. One that waited in the queue starts nobody when somebody
+   else reviews that commit by then, or has reviewed it: its lead reads who. The legacy `reviewer` one, spawned in the PR's repository
    and not named, may give the verdict and nothing more, and only at the commit its task title
    names by at least 8 characters (`--title "review #<pr> at <sha>"`). Its posted review does not
    count: where the worker's profile has `review`, `merge` still waits for that reviewer.
@@ -2928,6 +2968,15 @@ any profile, and then needs `--reason` too.
    it, except a hold (#1377): a `CHANGES` by a lead of the task or by the root, which only its
    writer or the root lifts. The author and the reviewer are told of a hold, and `merge` names
    each open `CHANGES`.
+   `merge` waits, before the gate, for everybody asked to review that commit who is up or
+   starting and has not answered, for 30 minutes at most once that agent is up, and says for whom
+   and until when (#2830). `--skip-review <reason>`, or retiring that reviewer, goes on at once. A
+   batch leaves the PR out instead.
+   A review or a `CHANGES` that comes after the merge does not undo it, but is not lost: it is
+   kept with the PR, and the author's lead and whoever merged it are told of the findings.
+   Whoever sent the last `READY` hears once how the PR ended, merged or closed, at which commit and
+   by which agent or outside the fleet, also in a repository with no CI (#3051); not of a merge it
+   asked for itself.
    A lead or the root that sent the `READY` tell on its own PR, one no worker announced, is its
    author: neither it nor the agent that replaces it can approve it (#1265). A lead that passes
    its worker's `READY` on still can. Before the worker told it, `tell` refuses the lead's `READY`
@@ -3213,7 +3262,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `verdict` | Give a PR's verdict: `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes `review.verdict` — the verdict evidence `merge` reads — and, only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail. The fold counts it from the PR's host-spawned reviewer, a lead or root when a `READY` tell names the PR's author, the reviewer `agent-fleet reviewer` named, or the legacy `reviewer` profile a lead or root spawned for that PR and sha; the author's own is refused, naming its writer (the implementer's or, when no worker announced the PR, that of the lead that did), while a CHANGES is a veto anyone may write. In a herdr pane the writer is the pane's agent; a `--as` that disagrees is refused |
 | `reviewer` | Name the reviewer of a PR: `agent-fleet reviewer <owner/repo>#<pr> <agent>` writes `review.named`. A lead or the root only, never the PR's author or yourself. It holds for every later head of the PR until it ends: that agent's `review-posted` settles the review owed and its verdict counts. A later naming replaces it. Run it only once the hub runs a build that knows the event: an older hub refuses it |
 | `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha, or the one `agent-fleet reviewer` named, counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |
-| `merge` | Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. Each `[merge]` key the base branch's `.agent-fleet/fleet.toml` leaves out, or all of them with no such file, comes from the merging host's machine fleet.toml (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084); `[merge.repos."owner/repo"]` there goes over both for one repository, #1062, except where it would loosen the merge ([per key](PROTOCOL.md#fleettoml-per-key)). `[merge] host` names the host it runs on, asked through the hub. `merge --batch <owner/repo>` stacks the approved PRs, checks the stack once and merges each the check covers; a broken one is found by halving and its implementer told ([protocol](PROTOCOL.md#batches)) |
+| `merge` | Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` and everybody else asked to review that sha has answered or had 30 minutes, which the merge waits for (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. Each `[merge]` key the base branch's `.agent-fleet/fleet.toml` leaves out, or all of them with no such file, comes from the merging host's machine fleet.toml (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084); `[merge.repos."owner/repo"]` there goes over both for one repository, #1062, except where it would loosen the merge ([per key](PROTOCOL.md#fleettoml-per-key)). `[merge] host` names the host it runs on, asked through the hub. `merge --batch <owner/repo>` stacks the approved PRs, checks the stack once and merges each the check covers; a broken one is found by halving and its implementer told ([protocol](PROTOCOL.md#batches)) |
 | `tell` | Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused. One that does not move the PR, because another agent is its implementer, is sent with a note on stderr of what is missing |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start, and never cut its output: what you cut away counts as read |
