@@ -7774,6 +7774,7 @@ console.log("ok");
             crate::state::Host {
                 session: String::new(),
                 with_cleanup: Vec::new(),
+                rotate_refused: Vec::new(),
                 disk_free: 1,
                 disk_total: 2,
                 agents: 1,
@@ -8816,6 +8817,44 @@ console.log("ok");
         )
         .re(ask);
         h.submit(&serde_json::to_value(e).unwrap())
+    }
+
+    /// #2923: a rename the state cannot fold is refused with the reason, never taken and
+    /// without effect; `rename` and `succeed` alike.
+    #[test]
+    fn a_rename_the_state_cannot_fold_is_refused_with_the_reason() {
+        use crate::state::succession_tests::{Fleet, NAME, NEXT, succeed};
+        let refused = |h: &mut Hub, e: Envelope<Known>| {
+            let before = h.state.current(NEXT).to_string();
+            let got = h.submit(&serde_json::to_value(e).unwrap());
+            let Err(Reject::Conflict(why)) = got else {
+                panic!("taken or refused otherwise");
+            };
+            assert!(why.contains("does not read back"), "{why}");
+            assert_eq!(h.state.current(NEXT), before);
+        };
+        let (mut f, _) = Fleet::lead();
+        f.due("w1");
+        let prev = f.s.prev_id(NAME).unwrap();
+        let mut h = hub();
+        h.state = f.s;
+        h.state.follows_renames("h");
+        h.state.hosts.get_mut("h").unwrap().succeeds = true;
+        h.state.make_unreadable();
+        let renamed = Known::AgentRenamed(event::AgentRenamed {
+            agent: "agent:h/s/other".into(),
+            pane: "w1".into(),
+            from: Some(NEXT.into()),
+            rule: "rename".into(),
+            prev: None,
+        });
+        refused(&mut h, Envelope::new(agent(NEXT), "p", renamed));
+        let taken = succeed(NAME, NEXT, &prev, "w1");
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        refused(&mut h, Envelope::new(host, "p", taken));
     }
 
     #[test]

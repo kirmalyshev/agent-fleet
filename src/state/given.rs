@@ -36,6 +36,8 @@ const PASSED_OVER: [&str; 11] = [
 ];
 /// The kind of the tell that answers a board task with words, and starts nothing (#1902).
 pub const ANSWERS: &str = "DONE";
+/// The kinds an agent says with that its work is done (#2951).
+const RESULTS: [&str; 2] = ["DONE", "READY"];
 /// How long such an answer may be, in characters.
 pub const MAX_ANSWER: usize = 300;
 /// How long the report on a task from a chat may be (#2192): what was done, the links, what was
@@ -269,6 +271,24 @@ impl State {
         let named = |w: &GivenWork| w.press.as_deref() == Some(reference);
         let found = self.given_work.get_key_value(reference);
         found.or_else(|| self.given_work.iter().find(|(_, w)| named(w)))
+    }
+
+    /// Whether a tell of `from` is the result a person waits for in their chat (#2951): a `DONE`
+    /// or `READY` of an agent linked to a chat's work that is not reported yet.
+    ///
+    /// The link outlives the work, and work nobody reports stays open, so the link alone would
+    /// let every later result of a long-lived agent through. Without the work's name in the
+    /// tell's `ref` it counts only from an agent started for this work, and until it is given a
+    /// second task. `finished_at` does not end it: an agent ends its task, then tells.
+    pub(super) fn ends_a_chats_wait(&self, from: &str, kind: &str, reference: &str) -> bool {
+        RESULTS.contains(&kind)
+            && self.given_work.iter().any(|(id, work)| {
+                work.chat.is_some()
+                    && work.phase.is_open()
+                    && work.agents.get(from).is_some_and(|l| {
+                        !l.ended && (reference == id || (l.is_new && l.tasks.len() <= 1))
+                    })
+            })
     }
 
     /// Why `e`, a tell to the board, does not answer a task there. None for every other event.
@@ -627,6 +647,75 @@ mod tests {
             "once"
         );
         assert!(s.mail.values().all(|m| m.msg.from != BOARD_ACTOR));
+    }
+
+    /// Whether the root's digest, at its default window, holds this tell once it is folded.
+    fn waits(s: &State, by: &str, kind: &str, reference: &str) -> bool {
+        let mut s = s.clone();
+        let e = tell(by, "coordinator", kind, reference);
+        s.apply(&e);
+        let window = chrono::Duration::seconds(crate::fleet_config::DEFAULT_TELL_DIGEST_SEC as i64);
+        s.tell_digest("h", e.ts, window).held.contains(&e.id)
+    }
+
+    /// A chat's work with `A` started for it, on its first task.
+    fn chat_work_begun() -> (State, String) {
+        let (mut s, task) = chat_given();
+        s.apply(&up(ROOT));
+        spawn(&mut s, ROOT, A);
+        s.apply(&tell(ROOT, A, "GO", &task));
+        assign(&mut s, A, "task:o/r#1");
+        (s, task)
+    }
+
+    fn up(agent: &str) -> Event {
+        let up = json!({"agent": agent, "host": "h", "state": "idle"});
+        ev(agent, Known::AgentUp(serde_json::from_value(up).unwrap())).into_event()
+    }
+
+    /// #2951: the person waits in the chat, so the result is not held for five minutes. `setup`'s
+    /// test is such work, and its agent names the repository, not the task.
+    #[test]
+    fn the_result_of_a_chats_open_work_does_not_wait_for_the_digest() {
+        let (mut s, task) = chat_work_begun();
+        for kind in RESULTS {
+            assert!(!waits(&s, A, kind, "o/r"), "{kind}");
+        }
+        assert!(waits(&s, A, "INFO", &task), "another kind");
+        assert!(waits(&s, B, "DONE", &task), "an agent not linked");
+        // An agent ends its task, then tells.
+        let (id, t) = s.tasks.iter().next().unwrap();
+        let (id, attempt) = (id.clone(), t.attempt().unwrap().to_string());
+        finish(&mut s, A, &id, &attempt, TaskState::Completed);
+        assert!(s.given_work[&task].finished_at.is_some());
+        assert!(!waits(&s, A, "READY", "o/r#7"));
+        s.apply(&report(ROOT, &task, 5));
+        assert!(waits(&s, A, "DONE", &task), "reported");
+    }
+
+    /// #2951: the link stays when the agent goes on with other work, also when nobody reports.
+    #[test]
+    fn a_linked_agents_other_results_wait_for_the_digest() {
+        let (mut s, task) = chat_work_begun();
+        assign(&mut s, A, "task:o/r#2");
+        assert!(waits(&s, A, "DONE", "o/r#2"), "its second task");
+        assert!(!waits(&s, A, "DONE", &task), "it names the work");
+
+        // Running before the work was given.
+        s.apply(&tell(ROOT, LEAD, "GO", &task));
+        assert!(!s.given_work[&task].agents[LEAD].is_new);
+        assert!(waits(&s, LEAD, "READY", "o/r#9"));
+        assert!(!waits(&s, LEAD, "DONE", &task));
+    }
+
+    #[test]
+    fn the_result_of_a_board_task_waits_for_the_digest() {
+        let (mut s, task) = given();
+        s.apply(&up(ROOT));
+        spawn(&mut s, ROOT, A);
+        s.apply(&tell(ROOT, A, "GO", &task));
+        assert!(s.given_work[&task].agents[A].is_new);
+        assert!(waits(&s, A, "DONE", &task));
     }
 
     /// The board's limit and rows are as they were, and chats do not push its tasks out.

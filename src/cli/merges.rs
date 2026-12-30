@@ -652,6 +652,9 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
     else {
         unreachable!()
     };
+    if !*batch {
+        batch_only(target, *max, only, *dry_run)?;
+    }
     if *batch {
         let (repo, None) = spawn::parse_target(target)? else {
             bail!("--batch takes <owner/repo>, not one PR: {target}");
@@ -663,7 +666,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
                 server.pulls_url()
             );
         }
-        return merge_batch(ctx, &repo, only, *max, *dry_run).await;
+        return merge_batch(ctx, &repo, only, max.unwrap_or(4), *dry_run).await;
     }
     let (repo, Some(pr)) = spawn::parse_pr_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
@@ -679,6 +682,38 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         skip_review,
     )
     .await
+}
+
+/// Refuses a merge of one pull request that carries a flag of a batch: it would be read by nobody,
+/// and the pull request merged (#2906). Here, not in clap's attributes, which drop it.
+fn batch_only(target: &str, max: Option<usize>, only: &[u64], dry_run: bool) -> Result<()> {
+    let (repo, pr) = target.split_once('#').unwrap_or((target, "<n>"));
+    let pr = pr.strip_prefix("pr").unwrap_or(pr);
+    let (flag, instead) = if dry_run {
+        (
+            "--dry-run",
+            format!(
+                "To look and merge nothing: agent-fleet merge {repo} --batch --only {pr} --dry-run"
+            ),
+        )
+    } else if max.is_some() {
+        (
+            "--max",
+            format!(
+                "Run it again without --max, or take several: agent-fleet merge {repo} --batch"
+            ),
+        )
+    } else if !only.is_empty() {
+        (
+            "--only",
+            format!(
+                "Run it again without --only, or name them: agent-fleet merge {repo} --batch --only {pr}"
+            ),
+        )
+    } else {
+        return Ok(());
+    };
+    bail!("{flag} goes with --batch only: nothing was started. {instead}");
 }
 
 async fn merge_one(
@@ -837,6 +872,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_flag_of_a_batch_is_refused_by_the_command_itself() {
+        for (max, only, dry_run, flag) in [
+            (None, &[][..], true, "--dry-run"),
+            (Some(4), &[], false, "--max"),
+            (None, &[2], false, "--only"),
+        ] {
+            let said = batch_only("o/r#pr2", max, only, dry_run).unwrap_err();
+            let said = said.to_string();
+            assert!(
+                said.starts_with(&format!("{flag} goes with --batch only")),
+                "{said}"
+            );
+            assert!(said.contains("agent-fleet merge o/r --batch"), "{said}");
+        }
+        assert!(batch_only("o/r#2", None, &[], false).is_ok());
+    }
 
     /// #509: a post kept pending because the reviewer's spawn result has not landed is not a
     /// refusal the reviewer must fix; another agent's post is.

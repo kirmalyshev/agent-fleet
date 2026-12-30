@@ -117,23 +117,6 @@ test("a second device sees the first one's answer", async () => {
   assert.equal(made.get().q.isOthers, true);
 });
 
-test('an answer given elsewhere keeps whether it approves, also in the same words (#2898)', async () => {
-  for (const approve of [true, false]) {
-    const {made} = store({kind: 'other', pending: {answer: 'ok', approve, held: 'h0', until: '2026-01-01T00:00:10Z'}});
-    made.press({...PRESS, answer: 'ok', approve: !approve});
-    await settle();
-    assert.deepEqual([made.get().q.approve, made.get().q.isOthers], [approve, true]);
-  }
-});
-
-test('an approval that failed is not cleared by the same words that approve nothing (#2898)', () => {
-  const {made} = store(HELD, undefined, {q: {...PRESS, approve: true, phase: 'failed', attempt: 1}});
-  made.seen([item({answer: {answer: 'No', approve: false}})], Infinity);
-  assert.equal(phase(made), 'failed');
-  made.seen([item({answer: {answer: 'No', approve: true}})], Infinity);
-  assert.equal(phase(made), undefined);
-});
-
 test('a hub without holding sends at once, and the card waits for the board to show it', async () => {
   const {made} = store({kind: 'sent'});
   made.press({...PRESS, replaces: 'Yes'});

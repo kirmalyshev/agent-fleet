@@ -610,7 +610,7 @@ async fn a_real_left_over_server_is_ended_and_one_with_a_client_attached_stays()
         );
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_watch::short_dir();
     let base = PathBuf::from(crate::scan::real(&dir.path().to_string_lossy()));
     let mut servers = Servers(Vec::new());
     let (_, left) = servers.start(&base, "t-1");
@@ -681,7 +681,7 @@ async fn a_real_server_at_the_root_is_ended_and_one_with_a_held_copy_stays() {
         );
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_watch::short_dir();
     let base = PathBuf::from(crate::scan::real(&dir.path().to_string_lossy()));
     let mut servers = Servers(Vec::new());
     let root = std::path::Path::new("/");

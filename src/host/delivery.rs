@@ -265,11 +265,17 @@ impl Host {
             // ring, except that its old ring on the screen proves nothing. An expired one rests.
             let due = unread
                 .iter()
-                .filter(|(_, u)| {
+                .filter(|(id, u)| {
                     u.rings < u.msg.max_rings()
                         // 0: its present recipient has had none.
                         && (u.rings == 0 || now - u.delivered >= retransmit_after(u.rings))
                         && !u.msg.expired(now)
+                        // Its ring ended at a prompt of its program twice over, with nothing
+                        // done in between: not again until it gets past one (#2891).
+                        && !view
+                            .state
+                            .recipient(&u.msg.to)
+                            .is_some_and(|to| view.state.rung_out(to, id))
                         // A MERGED rung before its merge.done says nothing new since (#456).
                         && !view.state.merge_already_said(u.msg)
                         // Stopped on its account, it cannot read: typing again only fails

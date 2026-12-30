@@ -452,3 +452,148 @@ fn a_port_in_use_is_not_left_where_a_host_still_runs_on_it() {
     }
     assert!(!said.contains("Use another port"), "{said}");
 }
+
+/// What `setup` writes or starts from: the files of the data and settings folders, the panes.
+fn written(home: &setup_home::Home) -> Vec<(String, String)> {
+    let read = |at: &str| {
+        let text = std::fs::read_to_string(home.at(at)).unwrap_or_default();
+        (at.to_string(), text)
+    };
+    let mut all: Vec<_> = ["data/hub", "data/setup.json", "cfg/fleet.toml"]
+        .into_iter()
+        .map(read)
+        .collect();
+    let windows = home
+        .command("tmux")
+        .args(["list-windows", "-a", "-F", "#{window_id} #{window_name}"])
+        .output()
+        .unwrap();
+    all.push((
+        "windows".into(),
+        String::from_utf8_lossy(&windows.stdout).into_owned(),
+    ));
+    all
+}
+
+/// #2780: the hub is gone and the host runs on, on the old port. `setup --port <new>` must not
+/// move the hub away from it: no host would ever ask the new one for anything.
+#[test]
+fn another_port_is_refused_while_the_host_still_talks_to_the_old_one() {
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let old = home.port;
+    let new = std::iter::repeat_with(setup_home::free_port)
+        .find(|p| *p != old)
+        .unwrap();
+    let refused = |home: &setup_home::Home, parts: &[&str]| {
+        let before = written(home);
+        let out = home.setup(&[]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        println!("{said}");
+        assert!(!out.status.success(), "green:\n{said}");
+        for part in ["setup stopped and changed nothing."].iter().chain(parts) {
+            assert!(said.contains(part), "no {part:?} in:\n{said}");
+        }
+        assert_eq!(written(home), before);
+    };
+
+    // The old hub still runs: no second one on its log.
+    home.port = new;
+    refused(
+        &home,
+        &[
+            "It keeps that hub until it is started again.",
+            "That hub runs.",
+            &format!("setup --port {old}"),
+        ],
+    );
+
+    let closed = home
+        .command("tmux")
+        .args(["kill-window", "-t", "fleet:fleet hub"])
+        .status()
+        .unwrap();
+    assert!(closed.success());
+    soon("the old port free", || {
+        std::net::TcpListener::bind(("127.0.0.1", old))
+            .ok()
+            .map(drop)
+    });
+    let moved = format!(
+        "Or move the fleet to port {new}. End the host first: press ctrl-c where it runs (if setup \
+         started it, in the pane `fleet host`). Then run:\n  agent-fleet setup --port {new}"
+    );
+    refused(
+        &home,
+        &[
+            &moved,
+            "Start that hub again:",
+            &format!("uses the hub at http://127.0.0.1:{old}"),
+            &format!("setup --port {old}"),
+        ],
+    );
+
+    // One run of the fault leaves the hub file on the new port: a plain `setup` sees it too.
+    std::fs::write(home.at("data/hub"), format!("http://127.0.0.1:{new}\n")).unwrap();
+    let before = written(&home);
+    let (ok, said) = home.agent_fleet(&["setup", "--program", "claude"]);
+    assert!(!ok && said.contains("Start that hub again:"), "{said}");
+    assert_eq!(written(&home), before);
+
+    // With the second hub of that run up as well, the stop says to end it first.
+    let tmux = |home: &setup_home::Home, args: &[&str]| {
+        assert!(home.command("tmux").args(args).status().unwrap().success());
+    };
+    let line = format!(
+        "'{}' hub --listen 127.0.0.1:{new}",
+        env!("CARGO_BIN_EXE_agent-fleet")
+    );
+    tmux(&home, &["new-window", "-d", "-t", "fleet:", "-n", "second"]);
+    tmux(&home, &["send-keys", "-t", "fleet:second", &line, "Enter"]);
+    soon("the second hub", || {
+        std::net::TcpStream::connect(("127.0.0.1", new))
+            .ok()
+            .map(drop)
+    });
+    home.port = old;
+    let second = format!("Another hub of this fleet runs at http://127.0.0.1:{new}. End it first");
+    refused(&home, &[&second, &format!("setup --port {old}")]);
+    tmux(&home, &["send-keys", "-t", "fleet:second", "C-c"]);
+    soon("the new port free", || {
+        std::net::TcpListener::bind(("127.0.0.1", new))
+            .ok()
+            .map(drop)
+    });
+
+    // What the stop says to run brings the hub back to the host.
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("the coordinator is up"),
+        "{said}"
+    );
+}
+
+/// #2780: a host that was just ended, its report still fresh, is not said to run.
+#[test]
+fn a_host_just_ended_is_not_said_to_run() {
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    home.kill_the_host();
+    home.port = std::iter::repeat_with(setup_home::free_port)
+        .find(|p| *p != home.port)
+        .unwrap();
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success() && said.contains("This run would start a second one beside it."),
+        "{said}"
+    );
+    assert!(!said.contains("runs on this computer"), "{said}");
+}

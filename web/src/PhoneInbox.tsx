@@ -26,7 +26,7 @@ import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
 import {useInboxGoals} from './Late.tsx';
-import {AgentLink, ForGoal, Answered, AskerListed, AskerMark, Blocks, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
+import {AgentLink, ForGoal, Answered, AskerMark, Blocks, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
   useCardGuards, WhyYou} from './tabs/Inbox.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -280,7 +280,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
               <VStack gap={4}>
                 {banner}
                 <HStack gap={2} vAlign="start" hAlign="between" wrap="wrap">
-                  <Heading level={2} accessibilityLevel={1}><span style={{overflowWrap: 'anywhere'}}><PlainWords text={heading} /></span></Heading>
+                  <Heading level={2} accessibilityLevel={1}><PlainWords text={heading} /></Heading>
                   <Blocks item={item} />
                 </HStack>
                 <HStack gap={1.5} vAlign="center" wrap="wrap">
@@ -297,7 +297,6 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                 <ForGoal item={item} />
                 {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
                 <Context text={ask.context} question={ask.question} />
-                <AskerListed item={item} />
                 {shots.map(name => (
                   <Shot key={name} ask={id} name={name} token={token} />
                 ))}

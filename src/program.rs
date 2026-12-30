@@ -24,6 +24,65 @@ mod template;
 pub(crate) use cursor::CURSOR;
 pub(crate) use grok::GROK;
 
+/// What a program answers about its permission prompts.
+#[derive(Clone, Copy)]
+pub struct Asking {
+    /// The arguments of each permission level above its own default, lowest first.
+    pub levels: &'static [&'static [&'static str]],
+    /// It says itself that a prompt waits (a `permission` signal). One that does not is judged
+    /// by its screen.
+    pub signalled: bool,
+    /// The tools whose prompt is a question to a person, not a request for a permission.
+    pub questions: &'static [&'static str],
+}
+
+impl Asking {
+    pub const NONE: Asking = Asking {
+        levels: &[],
+        signalled: false,
+        questions: &[],
+    };
+
+    /// The level `args` start it at, in the arguments' own words: `none` without any, the flag
+    /// and value as written where its value names no level of the list, `unknown` where two are
+    /// named.
+    pub fn level(&self, args: &[String]) -> String {
+        let has = |level: &[&str]| match level {
+            [one] => args.iter().any(|a| a == one),
+            [flag, value] => {
+                let joined = format!("{flag}={value}");
+                args.windows(2).any(|w| w[0] == *flag && w[1] == *value) || args.contains(&joined)
+            }
+            _ => false,
+        };
+        let mut found: Vec<String> = self
+            .levels
+            .iter()
+            .filter(|l| has(l))
+            .map(|l| l.join(" "))
+            .collect();
+        for (i, arg) in args.iter().enumerate() {
+            let (flag, value) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg.as_str(), args.get(i + 1).map(String::as_str)),
+            };
+            let mut known = self.levels.iter().filter(|l| l.len() == 2 && l[0] == flag);
+            if let Some(value) = value
+                && let Some(first) = known.next()
+                && first[1] != value
+                && known.all(|l| l[1] != value)
+            {
+                found.push(format!("{flag} {value}"));
+            }
+        }
+        match found.as_slice() {
+            [] => "none".into(),
+            [one] => one.clone(),
+            _ => "unknown".into(),
+        }
+    }
+}
+
 pub(crate) struct Program {
     /// Its name in fleet.toml, in events, and as herdr calls it.
     pub kind: &'static str,
@@ -68,6 +127,8 @@ pub(crate) struct Program {
     /// The version of the program whose executable is `path`, for an installation that keeps one
     /// per version side by side; `None` when its path does not tell.
     pub version_of: Option<fn(&std::path::Path) -> Option<String>>,
+    /// How it asks for permissions, and how far it can be let go without (#2894).
+    pub asking: Asking,
     /// How a session of it can go on apart from its pane (#2409); `None`: it cannot, and a pane
     /// at its shell is proof that the session ended.
     pub detaching: Option<Detaching>,

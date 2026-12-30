@@ -60,6 +60,11 @@ pub(super) const PROGRAM: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    asking: super::Asking {
+        levels: &[&["--force"]],
+        signalled: false,
+        questions: &[],
+    },
     detaching: None,
     commands: Commands {
         admin: &["status", "whoami", "about", "--list-models"],

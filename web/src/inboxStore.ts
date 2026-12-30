@@ -35,7 +35,7 @@ function writeChanged<T>(key: string, was: Readonly<Record<string, T>>, now: Rea
   write(key, stored);
 }
 
-type Said = {error?: string; held?: string; until?: string; answer?: string; pending?: {answer: string; approve?: boolean; held: string; until: string}};
+type Said = {error?: string; held?: string; until?: string; answer?: string; pending?: {answer: string; held: string; until: string}};
 
 /** `keepalive` lets the request outlive a page that is closed in the same second. */
 async function call(path: string, body: object): Promise<{status: number; said: Said}> {

@@ -2514,7 +2514,7 @@ mod tests {
             i.unwrap().lead.unwrap().agent
         };
         assert_eq!(first_card(&s), l3);
-        s.rename(l3, "agent:h/s/lead");
+        s.rename(l3, "agent:h/s/lead").unwrap();
         assert_eq!(first_card(&s), "agent:h/s/lead");
         // The first id is spawned again: it is its own agent, not a replaced one.
         s.apply(&spawn_req_ev(l1, None));

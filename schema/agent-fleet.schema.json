@@ -269,7 +269,7 @@
               "type": "string"
             },
             "signal": {
-              "description": "What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,\n`question`, `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,\n`turn_end`.",
+              "description": "What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,\n`question`, `asked` (the tool a permission is asked for), `sandbox` (why it has none; no `detail`: it has one), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,\n`turn_end`.",
               "type": "string"
             }
           },
@@ -2271,6 +2271,16 @@
               },
               "type": "array"
             },
+            "rotate_refused": {
+              "description": "The leads on this host that are due to hand themselves over and are not asked, as the\nhandover would be refused (#2791); empty: none. Absent from an older host, and from a\nreport that did not look. Nothing writes it yet.",
+              "items": {
+                "$ref": "#/$defs/RotateRefused"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "scanned_at": {
               "description": "When the host's last worktree scan began, sent after that scan's `worktree.state` and\n`worktree.gone` events (#801): a scanned tree missing from the fold then is gone. Absent\nfrom an older host; no writer sends it yet (wire phase 1).",
               "format": "date-time",
@@ -4265,6 +4275,23 @@
           "required": [
             "agent",
             "session",
+            "why"
+          ],
+          "type": "object"
+        },
+        "RotateRefused": {
+          "additionalProperties": false,
+          "description": "A lead that its host does not ask to hand itself over, and why the handover would be refused.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
             "why"
           ],
           "type": "object"
@@ -10458,6 +10485,13 @@
               },
               "type": "array"
             },
+            "rotate_refused": {
+              "description": "The leads there that are due to hand over and are not asked, as its last `host.health`\nsaid (#2791); a report without it clears it.",
+              "items": {
+                "$ref": "#/$defs/RefusedLead"
+              },
+              "type": "array"
+            },
             "scanned_at": {
               "description": "When its last worktree scan began, as its last `host.health` said (#801).",
               "format": "date-time",
@@ -12144,6 +12178,28 @@
             }
           ]
         },
+        "NoSandbox": {
+          "description": "The last start on a host that asked for a sandbox it did not get (#2890).",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "why": {
+              "description": "The program's own words.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "why",
+            "at"
+          ],
+          "type": "object"
+        },
         "Notice": {
           "description": "One notice sent for a never-started agent.",
           "properties": {
@@ -12580,6 +12636,46 @@
             "approve",
             "by",
             "at"
+          ],
+          "type": "object"
+        },
+        "PermissionAsks": {
+          "description": "The permission prompts of one agent life (#2894): what `asking` counts.",
+          "properties": {
+            "at": {
+              "default": [],
+              "description": "When each prompt began, the newest [`KEPT`].",
+              "items": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "life": {
+              "type": "string"
+            },
+            "questions": {
+              "default": [],
+              "description": "When its program said that a question, not a permission, waits.",
+              "items": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "told": {
+              "default": false,
+              "description": "A tell of this life went out.",
+              "type": "boolean"
+            },
+            "unsandboxed": {
+              "default": false,
+              "description": "It asked for a sandbox it did not get, so it asks at each command (#2890).",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "life"
           ],
           "type": "object"
         },
@@ -13365,6 +13461,148 @@
           ],
           "type": "object"
         },
+        "PromptSaid": {
+          "description": "What an up agent was given to do since it last rested, as far as the log says.",
+          "properties": {
+            "before_up": {
+              "description": "Its turn or prompt, and since when, that a re-up of the same life wrote over with a\nrest (#2924): the next report is judged against it.",
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/AgentState"
+                },
+                {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              ],
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "began": {
+              "description": "When its turn began: where work followed a rest, not where it followed a prompt.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "heard": {
+              "default": false,
+              "description": "It said it was given a prompt: the next one is not its spawn's brief.",
+              "type": "boolean"
+            },
+            "person": {
+              "description": "The last prompt a person gave it. A doorbell takes it away never.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "Prompted": {
+          "oneOf": [
+            {
+              "properties": {
+                "at": {
+                  "const": "blocked",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A turn since the last prompt, or since the rest after it (`prompted` false).",
+              "properties": {
+                "at": {
+                  "const": "working",
+                  "type": "string"
+                },
+                "prompted": {
+                  "type": "boolean"
+                },
+                "working_since": {
+                  "default": "1970-01-01T00:00:00Z",
+                  "description": "Its wire name is one nothing in [`Prompted`] has: flattened there, the two were one\nkey, and no state with this phase read back (#2923). Absent in what that build\nwrote: the clock then starts anew, as it does in doubt.",
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at",
+                "prompted"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "const": "rest",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "type": "object"
+            }
+          ],
+          "properties": {
+            "begun": {
+              "description": "When the turn that ended at the first question began. `None`: not known, which the\ncleanup by itself reads as a person's.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "first": {
+              "description": "The messages unread at the first question.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "life": {
+              "type": "string"
+            },
+            "met": {
+              "additionalProperties": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "description": "How many prompts met each unread message, by its id.",
+              "type": "object"
+            },
+            "person": {
+              "default": false,
+              "description": "A prompt a person gave began that turn.",
+              "type": "boolean"
+            },
+            "since": {
+              "description": "The first question.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "since",
+            "life",
+            "first",
+            "met"
+          ],
+          "type": "object"
+        },
         "ProofState": {
           "description": "The state, with each state's data on that state. `Orphan` is killable proof;\n`ReportOnly` is the same scan visibility for a stray in a live tree and never permits a\nkill. `Kept` and `Service` are live claims that win over a scan proof of the same process.",
           "oneOf": [
@@ -13778,6 +14016,22 @@
             "name",
             "reason",
             "ts"
+          ],
+          "type": "object"
+        },
+        "RefusedLead": {
+          "description": "A lead that is not asked to hand over, and why. The state's own type, as `KnownProgram` is.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "why"
           ],
           "type": "object"
         },
@@ -17063,6 +17317,14 @@
           "description": "Asks answered on the board; kept for 24 h after the ack.",
           "type": "object"
         },
+        "asked": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": "The part of `told` that asks for an answer (`TellKind::asks`): what still waits for one\nonce its lead asks to retire it (#2891).",
+          "type": "object"
+        },
         "asks": {
           "additionalProperties": {
             "$ref": "#/$defs/Ask"
@@ -17490,6 +17752,13 @@
           "description": "Each up agent's never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold\n-> Reported`, or terminal `Started`), keyed by full agent id and guarded by its `agent.up`\nsession. `crate::stall::next_never_started` is its only transition table (#659).",
           "type": "object"
         },
+        "no_sandbox": {
+          "additionalProperties": {
+            "$ref": "#/$defs/NoSandbox"
+          },
+          "description": "Per host, the last start that asked for a sandbox it did not get (#2890).",
+          "type": "object"
+        },
         "numbers_apart": {
           "description": "The repositories, in lower case, whose issues and pull requests are numbered apart\n([`State::numbers_apart`]).",
           "items": {
@@ -17519,6 +17788,13 @@
           "description": "Asks with an answer pressed and not sent yet (#1269).",
           "type": "object"
         },
+        "permission_asks": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PermissionAsks"
+          },
+          "description": "The permission prompts of each agent's life (#2894).",
+          "type": "object"
+        },
         "pr_states": {
           "additionalProperties": {
             "$ref": "#/$defs/PrObserved"
@@ -17540,6 +17816,20 @@
             "$ref": "#/$defs/Place"
           },
           "type": "array"
+        },
+        "prompt_said": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PromptSaid"
+          },
+          "description": "The last prompt each up agent's program said it was given (#2891).",
+          "type": "object"
+        },
+        "prompts": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Prompted"
+          },
+          "description": "The clock of each agent that met a prompt of its program (#2891).",
+          "type": "object"
         },
         "proofs": {
           "additionalProperties": {

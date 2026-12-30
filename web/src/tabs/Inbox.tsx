@@ -32,8 +32,8 @@ import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask, SentTasks} from '../GiveTask.tsx';
 import {
-  APPROVE_MERGE, approvesNothing, mergeName, NOT_YET, wordsWith, currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, asPressed, isSentBack, refLabel, SENT_BACK, SENT_BACK_FOR, settling, shortText, shortUrl, urlsIn, webUrl, whyYou,
-  type Ask, type Item, type Merge,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, asPressed, isSentBack, refLabel, SENT_BACK, SENT_BACK_FOR, settling, shortText, shortUrl, urlsIn, webUrl, whyYou,
+  type Ask, type Item,
 } from '../inbox.ts';
 import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept, retakeAsk} from '../inboxStore.ts';
 import {codeParts} from '../findings.ts';
@@ -78,9 +78,6 @@ export type Actions = {
   choose: (item: Item, option: string) => void;
   send: (item: Item) => void;
   sendNote: (item: Item) => void;
-  /** The one press that approves (#2898): a merge, on a card the hub marks. */
-  approve: (item: Item) => void;
-  notYet: (item: Item) => void;
   sendBack: (item: Item) => void;
   retry: (item: Item) => void;
 };
@@ -370,52 +367,6 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
   );
 }
 
-/** The options of a card that asks for a merge, as text under its context (#2898): no word of an
- *  option says that it is a yes. */
-export function AskerListed({item: {merge, ask}}: {item: Item}) {
-  const options = ask.options ?? [];
-  if (!merge || !options.length) return null;
-  const recommended = recommendedIndex(options, ask.recommendation);
-  return (
-    <VStack gap={0.5}>
-      <Text type="supporting" color="secondary" display="block">The asker listed:</Text>
-      {options.map((option, i) => (
-        <Line key={i} text={`- ${option}${i === recommended ? ' (recommended)' : ''}`} />
-      ))}
-    </VStack>
-  );
-}
-
-/** The two answers of a card that asks for a merge (#2898), in place of its options. */
-export function MergeChoice({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
-  const {isMobile} = useAppShellMobile();
-  const {merge} = item;
-  if (!merge) return null;
-  const size = isMobile ? 'lg' : 'md';
-  const isDisabled = isUploading(kept.files);
-  return (
-    <VStack gap={3}>
-      <HStack gap={3} vAlign="center" wrap="wrap">
-        <Button label={APPROVE_MERGE} variant="primary" size={size} isDisabled={isDisabled} onClick={() => actions.approve(item)} />
-        <span title={merge.head}>
-          <Text wordBreak="break-word">{mergeName(merge)}</Text>
-        </span>
-      </HStack>
-      <HStack>
-        <Button label={`${NOT_YET}…`} variant="secondary" size={size} isDisabled={isDisabled} onClick={() => actions.notYet(item)} />
-      </HStack>
-    </VStack>
-  );
-}
-
-/** What the person said to a merge, once it is said. */
-export function mergeAnswered(merge: Merge, {answer, approve}: {answer: string; approve?: boolean}) {
-  const quoted = (words: string) => `“${words}”${/[.?!…]$/.test(words) ? '' : '.'}`;
-  if (!approve) return `The merge is not approved. You answered: ${quoted(plain(answer))}`;
-  const words = plain(wordsWith(answer));
-  return `You approved the merge of ${mergeName(merge)}.${words && ` With your words: ${quoted(words)}`}`;
-}
-
 /** ⌘+Enter on a Mac, Ctrl+Enter elsewhere: sends what is typed. Enter alone stays a new line. */
 const isSend = (event: KeyboardEvent) =>
   event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && !event.repeat && !event.nativeEvent.isComposing;
@@ -442,7 +393,7 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
         text={{'aria-label': 'What should change?', rows: 3, onChange: event => setCard(item.id, {draft: event.target.value})}}
       />
       <HStack gap={3} wrap="wrap" vAlign="center">
-        <Button label={item.merge ? 'Back' : 'Back to the options'} variant="ghost" onClick={() => setCard(item.id, {note: undefined})} />
+        <Button label="Back to the options" variant="ghost" onClick={() => setCard(item.id, {note: undefined})} />
         <NotSent item={item} kept={kept} />
       </HStack>
       <SendBack item={item} kept={kept} actions={actions} />
@@ -452,16 +403,13 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
 
 /** The words over the options. */
 export const PressOne = ({item, kept}: {item: Item; kept: Kept}) =>
-  item.merge ? null : approvesNothing(item) ? (
-    <Text type="supporting" color="secondary" display="block">This card does not name one pull request and its one full head, so an answer here approves no merge.</Text>
-  ) :
   (item.ask.options?.length ?? 0) > 0 && !!kept.draft && <Text type="supporting" color="secondary" display="block">Your words below go with your choice:</Text>;
 
 /** One's own words under the options, and the press that sends them. */
 export function Reply({item, kept, actions, text}: {item: Item; kept: Kept; actions: Actions; text?: ComponentProps<'textarea'>}) {
   const {isMobile} = useAppShellMobile();
   const {draft = '', files = []} = kept;
-  const label = item.merge ? 'Your words, sent with either answer' : (item.ask.options?.length ?? 0) > 0 ? 'Or answer in your own words' : 'Your answer';
+  const label = (item.ask.options?.length ?? 0) > 0 ? 'Or answer in your own words' : 'Your answer';
   // With a phone's keyboard up the field and its press are kept in sight together (#1659).
   return (
     <VStack gap={2} onKeyDown={sendFromField(() => actions.send(item))} data-keep-seen="">
@@ -469,12 +417,10 @@ export function Reply({item, kept, actions, text}: {item: Item; kept: Kept; acti
       <Text type="supporting" color="secondary" display="block" aria-hidden="true">{label}</Text>
       <Composer field={item.id} hasNoSend onSend={() => actions.send(item)} text={{'aria-label': label, rows: 2, ...text, onChange: event => setCard(item.id, {draft: event.target.value})}} />
       {/* A phone's long answer scrolls in the footer: the press stays at its foot. */}
-      {item.merge ? (
-        !!composed(draft, files) && <Text type="supporting" color="secondary" display="block">An approval counts at once: the merge does not wait for your words.</Text>
-      ) : <HStack gap={3} vAlign="center" wrap="wrap" style={isMobile ? {position: 'sticky', bottom: 0, zIndex: 1, background: 'var(--color-background-surface)'} : undefined}>
+      <HStack gap={3} vAlign="center" wrap="wrap" style={isMobile ? {position: 'sticky', bottom: 0, zIndex: 1, background: 'var(--color-background-surface)'} : undefined}>
         <Button label="Send my words" variant="secondary" size={isMobile ? 'lg' : 'md'} isDisabled={!composed(draft, files) || isUploading(files)} onClick={() => actions.send(item)} />
         <NotSent item={item} kept={kept} />
-      </HStack>}
+      </HStack>
       <SendBack item={item} kept={kept} actions={actions} />
     </VStack>
   );
@@ -556,13 +502,13 @@ export function OnTheWay({item, mine, skew, answer, heading}: {
 }) {
   const {held, until} = answer;
   const isWithdrawing = mine?.phase === 'withdrawing';
-  const chose = mine?.isOthers ? (answer.approve ? 'Approved first elsewhere:' : 'Answered first elsewhere:') : answer.approve ? 'You approved' : 'You chose';
+  const chose = mine?.isOthers ? 'Answered first elsewhere:' : answer.approve ? 'You approved' : 'You chose';
   const status =
     isSentBack(answer) && !isWithdrawing && !mine?.isOthers && !mine?.error ? <>{sentBackSays(item)}{until && <TimeLeft until={until} skew={skew} />}</>
     : mine?.phase === 'saving' ? `Saving “${plain(asPressed(answer))}”…`
     : mine?.phase === 'sent' ? `Sent “${plain(asPressed(answer))}”`
     : isWithdrawing ? `Taking back “${plain(asPressed(answer))}”…`
-    : <>{item.merge && !mine?.isOthers ? mergeAnswered(item.merge, answer) : <>{chose} “{plain(asPressed(answer))}”.</>}{until && <TimeLeft until={until} skew={skew} />}{mine?.error && ` Undo did not reach the hub: ${mine.error}`}</>;
+    : <>{chose} “{plain(asPressed(answer))}”.{until && <TimeLeft until={until} skew={skew} />}{mine?.error && ` Undo did not reach the hub: ${mine.error}`}</>;
   return (
     <Folded
       item={item}
@@ -613,7 +559,7 @@ export function Answered({item, mine, heading, onChange}: {item: Item; mine?: An
       heading={heading}
       dot="success"
       // A question between agents: the one it waited on hears it too.
-      status={`${lateLine(mine) ?? (isSentBack(answer) ? (answer.answer.startsWith(SENT_BACK_FOR) ? `${answer.answer}.` : sentBackSays(item)) : item.merge ? mergeAnswered(item.merge, answer) : `${ask.addressee ? 'You answered' : answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`)} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}${ask.addressee && short(ask.addressee) !== holder ? ` ${short(ask.addressee)} was told.` : ''}`}
+      status={`${lateLine(mine) ?? (isSentBack(answer) ? (answer.answer.startsWith(SENT_BACK_FOR) ? `${answer.answer}.` : sentBackSays(item)) : `${ask.addressee ? 'You answered' : answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`)} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}${ask.addressee && short(ask.addressee) !== holder ? ` ${short(ask.addressee)} was told.` : ''}`}
       action={<Button label="Change" size="sm" variant="ghost" onClick={onChange} />}
     />
   );
@@ -652,7 +598,7 @@ export const cardKeys = (item: Item, kept: Kept, actions: Actions, pane?: string
       if (!event.repeat) copy.click();
       return;
     }
-    const option = kept.note === undefined && !item.merge ? ask.options?.[Number(event.key) - 1] : undefined;
+    const option = kept.note === undefined ? ask.options?.[Number(event.key) - 1] : undefined;
     if (option === undefined || settling(Date.now(), movedAt, event.repeat)) return;
     event.preventDefault();
     actions.choose(item, option);
@@ -707,7 +653,6 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
           {isPhone && mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
           {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
           <Context text={ask.context} question={ask.question} hasKey />
-          <AskerListed item={item} />
           {shots.length > 0 && (
             <VStack gap={3}>
               {shots.map(name => (
@@ -726,7 +671,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
           ) : kept.note === undefined ? (
             <VStack gap={2}>
               <PressOne item={item} kept={kept} />
-              {item.merge ? <MergeChoice item={item} kept={kept} actions={actions} /> : <Options item={item} current={answer?.answer} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />}
+              <Options item={item} current={answer?.answer} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />
               <Reply item={item} kept={kept} actions={actions} />
             </VStack>
           ) : (
@@ -811,28 +756,21 @@ export function useActions(onPressed?: (ask: string) => void): Actions {
   const said = (item: Item) => draftOf(item.id);
   // A press with a file still on its way sends nothing.
   const ready = (item: Item) => !isUploading(cardOf(item.id).files);
-  const pick = (item: Item, option: string, isNoted: boolean) => {
-    if (!unsettled() || !ready(item)) return;
-    const note = said(item);
-    // An option that needs a note and has none opens the field instead of sending (#1239).
-    if (isNoted && !note) {
-      const host = document.activeElement?.closest('[data-card], .astryx-card');
-      setCard(item.id, {note: option});
-      requestAnimationFrame(() => (cardElement(item.id) ?? host)?.querySelector('textarea')?.focus({preventScroll: true}));
-      return;
-    }
-    press(item, note ? `${option} — ${note}` : option, false);
-  };
   return {
-    choose: (item, option) => pick(item, option, needsNote(option, item.ask)),
-    approve(item) {
-      if (!item.merge || !unsettled() || !ready(item)) return;
-      press(item, said(item) ? `${APPROVE_MERGE} — ${said(item)}` : APPROVE_MERGE, true);
+    choose(item, option) {
+      if (!unsettled() || !ready(item)) return;
+      const note = said(item);
+      // An option that needs a note and has none opens the field instead of sending (#1239).
+      if (needsNote(option, item.ask) && !note) {
+        const host = document.activeElement?.closest('[data-card], .astryx-card');
+        setCard(item.id, {note: option});
+        requestAnimationFrame(() => (cardElement(item.id) ?? host)?.querySelector('textarea')?.focus({preventScroll: true}));
+        return;
+      }
+      press(item, note ? `${option} — ${note}` : option, false);
     },
-    notYet: item => pick(item, NOT_YET, true),
     send(item) {
-      // Words alone say neither yes nor no to a merge: its two buttons send them.
-      if (!item.merge && unsettled() && ready(item) && said(item)) press(item, said(item), false);
+      if (unsettled() && ready(item) && said(item)) press(item, said(item), false);
     },
     sendNote(item) {
       const {note} = cardOf(item.id);

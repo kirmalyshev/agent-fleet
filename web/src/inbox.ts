@@ -28,19 +28,7 @@ export type Gone = {to?: string | null; finished?: boolean};
 /** `holder`: who has the answer now, the asker or the lead or root it was handed on to (#1350). */
 /** `send_back`: the hub offers to send it back, to who then decides (#2881); `goal` and `rules`
  *  (the project with a Rules screen) are its links. An older hub sends none of the three. */
-export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null; merge?: Merge | null; send_back?: string | null; goal?: {id: string; text: string} | null; rules?: string | null};
-/** The merge an approval of the card is a yes to, by the hub's own rule (#2898). */
-export type Merge = {repo: string; pr: number; head: string};
-
-/** What "Approve this merge" and "Not yet…" answer. */
-export const APPROVE_MERGE = 'Approve this merge';
-export const NOT_YET = 'Not yet';
-/** `owner/repo#n at 0123456`: what is approved, in short. */
-export const mergeName = ({repo, pr, head}: Merge) => `${repo}#${pr} at ${head.slice(0, 7)}`;
-/** A card of the rule of merges that the hub does not mark: an answer to it approves no merge. */
-export const approvesNothing = ({merge, ask}: Item) => !merge && !ask.addressee && ask.rule?.trim().toLowerCase() === 'merge approval';
-/** The words that went with "Approve this merge"; another answer is all words. */
-export const wordsWith = (answer: string) => (answer === APPROVE_MERGE ? '' : answer.startsWith(`${APPROVE_MERGE} — `) ? answer.slice(APPROVE_MERGE.length + 3) : answer);
+export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null; send_back?: string | null; goal?: {id: string; text: string} | null; rules?: string | null};
 
 /** Why the operator is asked (#1741): the rule and the sentence, or `null` with neither. */
 export function whyYou({rule, why}: Ask): {rule?: string; why?: string} | null {

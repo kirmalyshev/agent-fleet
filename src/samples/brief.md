@@ -4,16 +4,17 @@ needs from it. Its owner decides what changes: bring nothing into their reposito
 Two steps, never in one go. First look for an open pull request about the fleet's cleanup: if
 there is one, report it and stop.
 
-**Step 1: analyse, read-only. No branch, no file in the repository, no pull request.** Report:
+**Step 1: analyse by reading. Run none of the repository's commands. No branch, no file in the
+repository, no pull request.** Report:
 
 - What exists: how a worktree is made, started, stopped, cleaned and listed here, with the file
   and the command for each (`dev`, Makefile, package scripts, compose files, CI,
   `.agent-fleet/`, a fleet.toml).
 - What is particular here: shared databases, containers, ports, volumes, generated files,
   caches, secrets, submodules, processes that outlive a run, rules in README, AGENTS.md and CI.
-- What you tried: the existing commands, run on a throwaway worktree with throwaway data, and
-  what they left behind.
-- What is missing, measured in seconds or GB. "Nothing is missing" is a good result.
+- What you did not run: every command you found by reading says "found, not tried".
+- What is missing, and what that costs as far as reading shows it. "Nothing is missing" is a good
+  result.
 
 **Step 2: propose, then wait.** Number the proposals. For each: the existing file or command it
 improves, the repository's own pattern it follows, about how many lines, what it gains and what

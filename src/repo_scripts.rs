@@ -33,8 +33,7 @@ impl Script {
             Self::Ready => crate::spawn::REPO_READY,
             Self::Retire => crate::retire::REPO_RETIRE,
             Self::Clean => crate::sweep::REPO_CLEAN_SH,
-            // Nothing runs it yet (#1891).
-            Self::Left => ".agent-fleet/left.sh",
+            Self::Left => crate::sweep::REPO_LEFT_SH,
         }
     }
 
@@ -47,52 +46,92 @@ impl Script {
         }
     }
 
+    /// What it is for, in a person's words.
+    fn job(self) -> &'static str {
+        match self {
+            Self::Ready => "prepare a new worktree",
+            Self::Retire => "clean up after a worktree",
+            Self::Clean => "clean leftovers",
+            Self::Left => "list what is left",
+        }
+    }
+
+    /// What the fleet does with no command for it.
     fn without(self) -> &'static str {
         match self {
-            Self::Ready => "a new worktree gets nothing prepared (dependencies, env files)",
-            Self::Retire => "only the folder goes; databases, containers and ports stay",
-            Self::Clean => "the repository's own leftovers are never cleaned",
-            Self::Left => "the fleet cannot say what stayed behind",
+            Self::Ready => "A new worktree gets only what git holds: no dependencies, no env files",
+            Self::Retire => "The fleet deletes the folder; a database or containers, if any, stay",
+            Self::Clean => "What the repository's own programs leave behind, if anything, stays",
+            Self::Left => "The fleet cannot say what stayed behind",
         }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Found {
-    Works,
+    /// The command the fleet runs: a key of `fleet.toml`, else the script's path.
+    Uses(String),
     Unusable(String),
     Sample,
-    Missing,
-    /// A key of `fleet.toml` is used instead.
-    Replaced(&'static str),
+    /// The repository's `./dev clean`, seen (`dev_cleans`) and not used by the fleet.
+    DevClean,
+    /// The fleet has no command for it. Whether the repository has one is not known.
+    Unknown,
 }
 
 /// What the fleet would make of `script` in `checkout`. `cfg`: the fleet.toml that applies
 /// there, the checkout's or the machine's; None: there is none.
 pub async fn check(checkout: &Path, cfg: Option<&FleetConfig>, script: Script) -> Found {
     let rel = script.path();
-    match script {
-        Script::Ready if cfg.is_some_and(|c| c.ready.is_some()) => {
-            return Found::Replaced("ready");
+    let key = match script {
+        Script::Ready => cfg.and_then(|c| c.ready.as_deref()),
+        Script::Retire => cfg.and_then(FleetConfig::retire_script),
+        Script::Clean | Script::Left => None,
+    };
+    if let Some(command) = key {
+        return runnable(
+            &crate::fleet_config::command_in(checkout, command).0,
+            command,
+        );
+    }
+    let committed = match script {
+        Script::Clean => crate::sweep::repo_clean(checkout).await,
+        Script::Left => crate::sweep::repo_left(checkout).await,
+        Script::Ready | Script::Retire => Ok(None),
+    };
+    match committed {
+        Ok(Some(argv)) if argv != [rel] => {
+            return runnable(&checkout.join(&argv[0]), &argv.join(" "));
         }
-        Script::Retire if cfg.and_then(FleetConfig::retire_script).is_some() => {
-            return Found::Replaced("retire");
+        Err(why) => {
+            let why = why.to_string();
+            return Found::Unusable(why.strip_prefix("skipped: ").unwrap_or(&why).to_string());
         }
-        Script::Clean => match crate::sweep::repo_clean(checkout).await {
-            Ok(Some(argv)) if argv != [rel] => return Found::Replaced("[sweep] clean"),
-            Err(why) => return Found::Unusable(why.to_string()),
-            Ok(_) => {}
-        },
-        _ => {}
+        Ok(_) => {}
     }
     match crate::git::repo_script(checkout, rel) {
         Err(why) => Found::Unusable(why),
-        Ok(true) => match missing_program(&checkout.join(rel), std::env::var_os("PATH")) {
-            Some(p) => Found::Unusable(format!("it starts with {p}, which is not on this PATH")),
-            None => Found::Works,
-        },
+        Ok(true) => runnable(&checkout.join(rel), rel),
         Ok(false) if checkout.join(rel).exists() => Found::Sample,
-        Ok(false) => Found::Missing,
+        Ok(false) => Found::Unknown,
+    }
+}
+
+/// `command`, whose program is `file`, as far as looking at the file tells.
+fn runnable(file: &Path, command: &str) -> Found {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(file).map(|m| (m.is_file(), m.permissions().mode()));
+    let at = file.display();
+    match mode {
+        Ok((true, mode)) if mode & 0o111 != 0 => {}
+        Ok((true, _)) => return Found::Unusable(format!("`{command}`: {at} is not executable")),
+        _ => return Found::Unusable(format!("`{command}`: there is no file {at}")),
+    }
+    match missing_program(file, std::env::var_os("PATH")) {
+        Some(p) => Found::Unusable(format!(
+            "`{command}` starts with {p}, which is not on this PATH"
+        )),
+        None => Found::Uses(command.to_string()),
     }
 }
 
@@ -112,15 +151,11 @@ fn missing_program(script: &Path, path: Option<std::ffi::OsString>) -> Option<St
     (!found).then(|| program.to_string())
 }
 
-/// Where a repository's own scripts are explained.
-pub const SCRIPTS_GUIDE: &str =
-    "https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#a-repositorys-own-scripts";
-
 /// The word for a script that is there and cannot be used.
 pub const BROKEN: &str = "scripts: broken";
 
 /// What `repo ls` and `dev ls` say of a repository with neither `retire` nor `clean` (#1891).
-pub const NO_CLEANUP: &str = "no cleanup of its own: only the folder goes \
+pub const NO_CLEANUP: &str = "no cleanup the fleet uses: only the folder goes \
      (https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#a-repositorys-own-scripts)";
 
 /// One word for a repository, for `repo ls`.
@@ -128,7 +163,7 @@ pub fn word(found: &[(Script, Found)]) -> &'static str {
     let there = |s| {
         found
             .iter()
-            .any(|(k, f)| *k == s && matches!(f, Found::Works | Found::Replaced(_)))
+            .any(|(k, f)| *k == s && matches!(f, Found::Uses(_)))
     };
     if found.iter().any(|(_, f)| matches!(f, Found::Unusable(_))) {
         BROKEN
@@ -156,28 +191,60 @@ pub async fn check_all(checkout: &Path, machine: Option<&Path>) -> Vec<(Script, 
             Some(Ok((c, _))) => check(checkout, Some(c), s).await,
             _ => check(checkout, None, s).await,
         };
+        let is_open = matches!(f, Found::Sample | Found::Unknown);
+        let f = match s {
+            Script::Clean if is_open && dev_cleans(checkout) => Found::DevClean,
+            _ => f,
+        };
         found.push((s, f));
     }
     found
 }
 
-/// The lines of `repo check` for one repository.
-pub fn report(found: &[(Script, Found)]) -> String {
+/// `why` in one line: a TOML error draws the place in the file (`1 | …`), which its first line names.
+fn one_line(why: &str) -> String {
+    let drawn = |l: &&str| {
+        l.split_once('|')
+            .is_some_and(|(n, _)| n.trim().chars().all(|c| c.is_ascii_digit()))
+    };
+    let said: Vec<&str> = why.lines().filter(|l| !drawn(l)).map(str::trim).collect();
+    said.join(": ")
+}
+
+/// The lines of `repo check` for `repo`. They claim no more than is known (#2895): the fleet
+/// sees its own scripts and keys, not a Makefile that does the same job.
+pub fn report(repo: &str, found: &[(Script, Found)]) -> String {
     let mut out = String::new();
     for (s, f) in found {
         let says = match f {
-            Found::Works => "works".to_string(),
-            Found::Unusable(why) => format!("not usable: {why}"),
-            Found::Sample => format!("still the sample, not used: {}", s.without()),
-            Found::Missing => format!("not there: {}", s.without()),
-            Found::Replaced(key) => format!("replaced by `{key}` in fleet.toml"),
+            Found::Uses(command) => format!("uses {command}"),
+            Found::Unusable(why) => format!("! cannot be used: {}", one_line(why)),
+            Found::Sample => "still the unedited sample, not used".to_string(),
+            Found::DevClean => {
+                "not used by the fleet: `./dev clean` seems to be there, not tried".to_string()
+            }
+            Found::Unknown => format!("not known. {}", s.without()),
         };
-        out += &format!("  {:<24} {says}\n", s.path());
+        out += &format!("  {:<29} {says}\n", s.job());
+    }
+    let is_open = |f: &Found| matches!(f, Found::Sample | Found::Unknown);
+    if found.iter().any(|(_, f)| is_open(f)) {
+        let which = match found.iter().all(|(_, f)| is_open(f)) {
+            true => "these",
+            false => "the rest",
+        };
+        out += &format!("The fleet does not know whether {repo} has commands for {which}. ");
+    }
+    if found
+        .iter()
+        .any(|(_, f)| is_open(f) || *f == Found::DevClean)
+    {
+        out += &format!("One of your agents can look: agent-fleet repo sample {repo}\n");
     }
     out
 }
 
-/// A script longer than this, beside a `dev` that cleans, likely repeats that tool (#2027).
+/// A script longer than this, beside a `dev` that cleans, may repeat that tool (#2027).
 const LONG_SCRIPT_LINES: usize = 30;
 
 /// Whether the text of a script has a `clean` subcommand, as far as its lines tell: a case arm,
@@ -254,8 +321,8 @@ pub fn long_scripts(checkout: &Path) -> String {
     long.iter()
         .map(|(name, lines)| {
             format!(
-                "  warning: .agent-fleet/{name} is {lines} lines and likely repeats `./dev clean`: \
-                 call `./dev`, and add what it lacks there\n"
+                "  warning: .agent-fleet/{name} is {lines} lines, and this repository has a `./dev`: \
+                 where the script repeats it, call `./dev` instead, and add there what it lacks\n"
             )
         })
         .collect()
@@ -451,7 +518,7 @@ mod tests {
         let d = repo();
         let at = |s| check(d.path(), None, s);
         for s in Script::ALL {
-            assert_eq!(at(s).await, Found::Missing, "{s:?}");
+            assert_eq!(at(s).await, Found::Unknown, "{s:?}");
         }
         assert_eq!(write(d.path()).unwrap().len(), 4);
         for s in Script::ALL {
@@ -464,7 +531,10 @@ mod tests {
         let script = d.path().join(Script::Retire.path());
         std::fs::write(&script, "#!/bin/sh\n").unwrap();
         commit(d.path());
-        assert_eq!(at(Script::Retire).await, Found::Works);
+        assert_eq!(
+            at(Script::Retire).await,
+            Found::Uses(Script::Retire.path().into())
+        );
         std::fs::write(&script, "#!/usr/bin/env agent-fleet-no-such\n").unwrap();
         let Found::Unusable(why) = at(Script::Retire).await else {
             panic!("an edit is not usable")
@@ -478,7 +548,10 @@ mod tests {
         let toml = "brief = \"b.md\"\nretire = \"x.sh\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n";
         let cfg = FleetConfig::parse(toml).unwrap();
         let got = check(d.path(), Some(&cfg), Script::Retire).await;
-        assert_eq!(got, Found::Replaced("retire"));
+        assert!(matches!(got, Found::Unusable(_)), "no such file: {got:?}");
+        crate::write_script(&d.path().join("x.sh"), "#!/bin/sh\n");
+        let got = check(d.path(), Some(&cfg), Script::Retire).await;
+        assert_eq!(got, Found::Uses("x.sh".into()));
     }
 
     #[test]
@@ -553,8 +626,10 @@ mod tests {
         let machine = tempfile::tempdir().unwrap();
         std::fs::write(machine.path().join("fleet.toml"), "no toml [").unwrap();
         let found = check_all(d.path(), Some(machine.path())).await;
-        let said = report(&found);
+        let said = report("o/r", &found);
         assert!(said.contains("fleet.toml cannot be read"), "{said}");
+        assert_eq!(said.lines().count(), 5, "one line for each job: {said}");
+        assert!(!said.contains(" | "), "the drawing of the place: {said}");
         assert_eq!(word(&found), "scripts: broken");
     }
 

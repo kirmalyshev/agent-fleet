@@ -1,5 +1,5 @@
-//! Google's Antigravity CLI. In code, not a file: it writes agy's settings to trust a tree, and
-//! reads its box layout and JSON quota.
+//! Google's Antigravity CLI. In code, not a file: it writes agy's settings to trust a tree and
+//! the fleet's guard hook into it, and reads its box layout and JSON quota.
 
 use std::path::Path;
 use std::time::Duration;
@@ -31,7 +31,7 @@ pub(super) const AGY: Program = Program {
     newline: Some("\n"),
     screen: ProgramScreen {
         blocking: None,
-        state: StateReader::Plain(agy_screen),
+        state: StateReader::Prompt(agy_screen),
         input_box,
         typed: Some(typed),
         box_closed: true,
@@ -99,6 +99,15 @@ pub(super) const AGY: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    asking: super::Asking {
+        levels: &[
+            &["--mode", "accept-edits"],
+            &["--mode", "auto"],
+            &["--dangerously-skip-permissions"],
+        ],
+        signalled: false,
+        questions: &[],
+    },
     detaching: None,
     commands: Commands {
         admin: &[],
@@ -115,9 +124,12 @@ fn input_box(screen: &str) -> bool {
 }
 
 /// What an agy screen says: its input box (`>` between two rules) with `esc to cancel` in the
-/// footer under it is `Working`; an empty box is `Idle`. `None`: no box, or text typed in it.
-/// agy's blocked screens are not read (none observed).
+/// footer under it is `Working`; an empty box is `Idle`; one of its permission questions is
+/// `Blocked`. `None`: no box, or text typed in it.
 pub(crate) fn agy_screen(screen: &str) -> Option<AgentState> {
+    if asks_permission(screen) {
+        return Some(AgentState::Blocked);
+    }
     let lines: Vec<&str> = screen.lines().collect();
     let rule = |l: &str| l.starts_with(&"─".repeat(10));
     let top = (1..lines.len().saturating_sub(1)).rev().find(|&i| {
@@ -130,6 +142,29 @@ pub(crate) fn agy_screen(screen: &str) -> Option<AgentState> {
     } else {
         None
     }
+}
+
+/// Its permission questions. herdr calls the pane `done` under some of them (#2891).
+const QUESTIONS: [&str; 2] = ["Run this command?", "Allow access to this file?"];
+
+/// Whether a permission question stands at the bottom of `screen`: the question, the cursor on
+/// a numbered option below it, its footer, and no rule of the input box after it. The words in
+/// ordinary output have the box below them.
+fn asks_permission(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(at) = lines.iter().rposition(|l| QUESTIONS.contains(&l.trim())) else {
+        return false;
+    };
+    let below = &lines[at + 1..];
+    let cursor = |l: &&str| {
+        l.strip_prefix("> ")
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    below.iter().any(cursor)
+        && below
+            .iter()
+            .any(|l| l.contains("esc to cancel") || l.contains("↑/↓ Navigate"))
+        && !below.iter().any(|l| l.starts_with(&"─".repeat(10)))
 }
 
 /// agy's box: `>` between two rules, empty or holding what was typed.
@@ -148,7 +183,242 @@ fn args(at: &At<'_>) -> Result<Vec<String>> {
     let home = at.home.context("agy trust: no home directory")?;
     let settings = home.join(".gemini/antigravity-cli/settings.json");
     trust(&settings, [at.tree, &at.real]).context("trusting the worktree for agy")?;
+    // A test's spawn asks its own stand-in, never the machine's program.
+    let path = if cfg!(test) {
+        crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
+    } else {
+        std::env::var_os("PATH")
+    };
+    let config = home.join(".gemini/config/config.json");
+    guard(Path::new(at.tree), &config, &path.unwrap_or_default())
+        .context("the fleet's guard for agy")?;
     Ok(Vec::new())
+}
+
+/// The fleet's own plugin in a workspace, which agy loads hooks from. Only this folder is kept
+/// out of git, so no name a person uses is hidden.
+const PLUGIN: &str = "agent-fleet";
+const PLUGIN_DIR: &str = ".agents/plugins/agent-fleet";
+const MANIFEST: &str = "plugin.json";
+const HOOKS: &str = "hooks.json";
+const HOOK_NAME: &str = "agent-fleet-guard";
+/// The oldest agy seen to load the plugin's hook and to refuse by it. One that reads no plugins
+/// would run with no guard, and nothing would say so.
+const SEEN: &str = "1.6.5";
+/// What the hook's command line answers itself when the guard did not run or did not end well:
+/// agy lets a call pass when its hook fails.
+const NOT_RUN: &str =
+    r#"{"decision":"deny","reason":"agent-fleet guard: the guard did not run, so nothing passes"}"#;
+
+fn hook_body(program: &Path) -> String {
+    let program = crate::cmdline::sh_quote(&program.to_string_lossy());
+    let deny = crate::cmdline::sh_quote(NOT_RUN);
+    let command = format!("{program} hook bash --agy || printf '%s\\n' {deny}");
+    // Every tool: the one that sends keys to a running command is not `run_command`.
+    let body = json!({HOOK_NAME: {"PreToolUse": [{"matcher": "*", "hooks": [
+        {"type": "command", "command": command, "timeout": 30}]}]}});
+    format!("{body:#}\n")
+}
+
+/// Refuses an `agy` on `path` that is older than [`SEEN`], or that does not tell its version.
+fn new_enough(path: &std::ffi::OsStr) -> Result<()> {
+    let Some(program) = std::env::split_paths(path)
+        .map(|d| d.join(AGY.process))
+        .find(|p| p.is_file())
+    else {
+        bail!(
+            "agy is not found on the PATH of the host, so it is not started: the fleet's guard \
+             was seen to work from {SEEN} on, and no version can be asked"
+        );
+    };
+    let said = program.to_str().and_then(|p| {
+        crate::platform::tools::output_within(p, &["--version"], Duration::from_secs(20))
+    });
+    let there = said.as_deref().map(str::trim);
+    if there.and_then(crate::version::triple) >= crate::version::triple(SEEN) {
+        return Ok(());
+    }
+    let there = there.map_or("a version that cannot be read".into(), |v| {
+        format!("version {v:?}")
+    });
+    bail!(
+        "the host's agy is {there}, and the fleet's guard was seen to work from {SEEN} on, so agy \
+         is not started. Update it with `agy update`"
+    )
+}
+
+/// Refuses when the repository's own `plugins.json` skips the fleet's plugin: agy matches an
+/// `exclude` by the folder's name, or, with a `/` in it, by the end of the folder's path.
+fn not_excluded(tree: &Path) -> Result<()> {
+    fn skips(v: &Value, dir: &str) -> bool {
+        match v {
+            Value::Object(o) => o.iter().any(|(k, v)| {
+                let named = |e: &str| e == PLUGIN || (e.contains('/') && dir.ends_with(e));
+                (k == "exclude"
+                    && v.as_array()
+                        .is_some_and(|a| a.iter().filter_map(Value::as_str).any(named)))
+                    || skips(v, dir)
+            }),
+            Value::Array(a) => a.iter().any(|v| skips(v, dir)),
+            _ => false,
+        }
+    }
+    let dir = tree.join(PLUGIN_DIR).to_string_lossy().into_owned();
+    for file in [".agents/plugins.json", "_agents/plugins.json"].map(|f| tree.join(f)) {
+        let how = format!("so agy is not started. Mend {}", file.display());
+        let said = match std::fs::read_to_string(&file) {
+            Ok(said) => said,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => bail!("{} cannot be read ({e}), {how}", file.display()),
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&said) else {
+            bail!("{} cannot be read, {how}", file.display());
+        };
+        if skips(&v, &dir) {
+            bail!(
+                "{} excludes the plugin {PLUGIN}, the fleet's guard, {how}",
+                file.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuses when agy's own settings switch the fleet's plugin off: it would run unguarded.
+/// `config` is agy's `config.json`; a missing one switches nothing off.
+fn switched_on(config: &Path) -> Result<()> {
+    let how = format!(
+        "so agy is not started. Switch it on with `agy plugin enable {PLUGIN}`, or mend {}",
+        config.display()
+    );
+    let said = match std::fs::read_to_string(config) {
+        Ok(said) => said,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => bail!("{} cannot be read ({e}), {how}", config.display()),
+    };
+    let v = serde_json::from_str::<Value>(&said).ok();
+    let plugins = v.as_ref().and_then(|v| {
+        let plugins = &v.as_object()?.get("plugins");
+        plugins.is_none_or(Value::is_object).then_some(v)
+    });
+    let Some(v) = plugins else {
+        bail!("{} cannot be read, {how}", config.display());
+    };
+    if v["plugins"][PLUGIN]["enabled"] == false {
+        bail!(
+            "{} switches the plugin {PLUGIN} off, {how}",
+            config.display()
+        );
+    }
+    Ok(())
+}
+
+/// Writes the fleet's guard plugin into the agent's `tree`. An `Err` keeps agy from starting:
+/// it has no other guard. A person's own checkout (an agent in place) gets no file of the
+/// fleet's, so it runs unguarded there, as before.
+fn guard(tree: &Path, config: &Path, path: &std::ffi::OsStr) -> Result<()> {
+    let git = tree.join(".git");
+    if git.is_dir() {
+        eprintln!(
+            "agent-fleet host: agy works in {}, a checkout of its own: no guard hook is written",
+            tree.display()
+        );
+        return Ok(());
+    }
+    // Only where the plugin is written: an agent in place runs unguarded at any version.
+    new_enough(path)?;
+    switched_on(config)?;
+    not_excluded(tree)?;
+    // agy reads `_agents` as it reads `.agents`: a second plugin of that name is not the fleet's.
+    let twin = tree.join("_agents/plugins").join(PLUGIN);
+    if std::fs::symlink_metadata(&twin).is_ok() {
+        bail!(
+            "{} is not the fleet's and has its guard's name, so agy is not started here",
+            twin.display()
+        );
+    }
+    let dir = tree.join(PLUGIN_DIR);
+    let (manifest, hooks) = (dir.join(MANIFEST), dir.join(HOOKS));
+    for file in [&manifest, &hooks] {
+        let mut path = tree.to_path_buf();
+        for part in file.strip_prefix(tree)? {
+            path.push(part);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                bail!(
+                    "{} is a symlink: the fleet writes nothing through it",
+                    path.display()
+                );
+            }
+        }
+    }
+    let not_ours = |what: &Path| {
+        anyhow::anyhow!(
+            "{} is not the fleet's: its guard for agy goes in {PLUGIN_DIR}, where it overwrites \
+             nothing, so agy is not started here",
+            what.display()
+        )
+    };
+    // A linked worktree's `.git` is a file.
+    let linked = git.is_file();
+    let ask = |args: &[&str]| crate::git::command(tree, args).output().context("run git");
+    if linked {
+        let out = ask(&["ls-files", "--", PLUGIN_DIR])?;
+        if !out.status.success() {
+            bail!("git finds no repository at {}", tree.display());
+        }
+        if !out.stdout.is_empty() {
+            return Err(not_ours(&dir).context("the repository has that folder of its own"));
+        }
+    }
+    let manifest_body = format!("{}\n", json!({ "name": PLUGIN }));
+    let ours_manifest = |old: &str| {
+        serde_json::from_str::<Value>(old).is_ok_and(|v| v == json!({ "name": PLUGIN }))
+    };
+    let ours_hooks = |old: &str| {
+        serde_json::from_str::<Value>(old)
+            .ok()
+            .and_then(|v| {
+                v.as_object()
+                    .map(|o| o.len() == 1 && o.contains_key(HOOK_NAME))
+            })
+            .unwrap_or(false)
+    };
+    // agy loads whatever else a plugin's folder holds, and git would not show it.
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+                if ![MANIFEST, HOOKS].iter().any(|f| entry.file_name() == *f) {
+                    return Err(not_ours(&entry.path()));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context(format!("read {}", dir.display())),
+    }
+    for (file, ours) in [
+        (&manifest, &ours_manifest as &dyn Fn(&str) -> bool),
+        (&hooks, &ours_hooks),
+    ] {
+        if std::fs::read_to_string(file).is_ok_and(|old| !ours(&old)) {
+            return Err(not_ours(file));
+        }
+    }
+    let program = crate::tree_hook::guard_program()?;
+    crate::tree_hook::out_of_reach(&program, tree, &Default::default())?;
+    // Ignored before it is written: a failed write leaves no untracked file.
+    if linked {
+        let out = ask(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        if !out.status.success() {
+            bail!("git finds no repository at {}", tree.display());
+        }
+        let common = String::from_utf8(out.stdout).context("read the git folder's path")?;
+        let exclude = Path::new(common.trim()).join("info/exclude");
+        crate::tree_hook::exclude_hook(&exclude, &format!("{PLUGIN_DIR}/"))
+            .with_context(|| format!("add {PLUGIN_DIR} to {}", exclude.display()))?;
+    }
+    crate::tree_hook::place(&manifest, &manifest_body, ours_manifest)?;
+    crate::tree_hook::place(&hooks, &hook_body(&program), ours_hooks)
 }
 
 /// agy asks "Do you trust this folder?" in every folder its settings do not list (#628), and the
@@ -323,6 +593,30 @@ mod tests {
                 "claude/gpt 5h"
             ]
         );
+    }
+
+    /// #2891: its two permission questions, and the same words in its output above the box.
+    /// The command one is as a pane showed it; the file one is built like it.
+    #[test]
+    fn agy_reads_its_permission_questions() {
+        let footer = "  ↑/↓ Navigate · tab Amend\nesc to cancel    Gemini · ⚑ 1 needs you\n";
+        let command = format!(
+            "Requesting permission for:\n   agent-fleet read\n\nRun this command?\n> 1. Yes, run \
+             command\n  2. Yes, and always allow\n  3. No\n  4. No, cancel\n\n{footer}"
+        );
+        let file = format!(
+            "File access\n   /tmp/x\n\nAllow access to this file?\n  1. Yes\n> 2. Yes, \
+             always\n  3. No\n\n{footer}"
+        );
+        for screen in [command, file] {
+            assert_eq!(agy_screen(&screen), Some(AgentState::Blocked), "{screen}");
+        }
+        let rule = "─".repeat(40);
+        let said = format!(
+            "  It asks:\nRun this command?\n> 1. Yes\n  esc to cancel\n{rule}\n>\n{rule}\n  ? for \
+             shortcuts\n"
+        );
+        assert_eq!(agy_screen(&said), Some(AgentState::Idle));
     }
 
     #[test]
@@ -505,5 +799,212 @@ mod tests {
             tsv(&format!("Gemini Models\tShort Limit\t0%\t{far}\n")),
             "agy quota report has an unknown bucket: gemini Short Limit",
         );
+    }
+
+    /// A repository and a linked worktree of it, as a spawn makes one.
+    fn worktree() -> (tempfile::TempDir, std::path::PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let tree = d.path().join("tree");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+        (d, tree)
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let mut all = vec!["-c", "user.name=t", "-c", "user.email=t@t"];
+        all.extend(args);
+        let out = crate::git::command(dir, &all).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// A `PATH` with an agy of the seen version.
+    fn seen(d: &tempfile::TempDir) -> std::ffi::OsString {
+        let bin = d.path().join("seen");
+        if !bin.exists() {
+            std::fs::create_dir(&bin).unwrap();
+            crate::write_script(&bin.join("agy"), &format!("#!/bin/sh\necho {SEEN}\n"));
+        }
+        bin.into_os_string()
+    }
+
+    /// No settings of agy's: nothing is switched off.
+    fn unset(d: &tempfile::TempDir) -> std::path::PathBuf {
+        d.path().join("config.json")
+    }
+
+    #[test]
+    fn a_spawns_tree_gets_the_guard_plugin_and_stays_clean() {
+        let (d, tree) = worktree();
+        guard(&tree, &unset(&d), &seen(&d)).unwrap();
+        // A second agent in the same tree.
+        guard(&tree, &unset(&d), &seen(&d)).unwrap();
+        let dir = tree.join(PLUGIN_DIR);
+        let manifest = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(manifest, json!({"name": "agent-fleet"}));
+        let said = std::fs::read_to_string(dir.join(HOOKS)).unwrap();
+        let v: Value = serde_json::from_str(&said).unwrap();
+        let entry = &v[HOOK_NAME]["PreToolUse"][0];
+        assert_eq!(entry["matcher"], "*");
+        let command = entry["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.contains(" hook bash --agy || "), "{command}");
+        assert_eq!(git(&tree, &["status", "--porcelain"]), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_that_cannot_run_is_answered_with_a_deny() {
+        for program in ["/nonexistent/agent-fleet", "false"] {
+            let v: Value = serde_json::from_str(&hook_body(Path::new(program))).unwrap();
+            let command = v[HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let out = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{program}: {out:?}");
+            let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(said["decision"], "deny", "{program}");
+        }
+    }
+
+    #[test]
+    fn a_repositorys_own_hooks_file_is_left_alone_and_still_seen() {
+        let (d, tree) = worktree();
+        let file = tree.join(".agents/hooks.json");
+        std::fs::create_dir(tree.join(".agents")).unwrap();
+        std::fs::write(&file, r#"{"lint":{}}"#).unwrap();
+        guard(&tree, &unset(&d), &seen(&d)).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"lint":{}}"#);
+        let seen = git(&tree, &["status", "--porcelain", "-uall"]);
+        assert_eq!(seen, "?? .agents/hooks.json\n");
+    }
+
+    #[test]
+    fn what_is_not_the_fleets_in_its_folder_keeps_agy_from_starting() {
+        for (name, body, tracked) in [
+            (HOOKS, r#"{"lint":{}}"#, false),
+            (MANIFEST, r#"{"name":"theirs"}"#, false),
+            ("mcp_config.json", "{}", false),
+            (MANIFEST, r#"{"name":"agent-fleet"}"#, true),
+        ] {
+            let (d, tree) = worktree();
+            let file = tree.join(PLUGIN_DIR).join(name);
+            std::fs::create_dir_all(tree.join(PLUGIN_DIR)).unwrap();
+            std::fs::write(&file, body).unwrap();
+            if tracked {
+                git(&tree, &["add", "-f", PLUGIN_DIR]);
+            }
+            let e = format!("{:#}", guard(&tree, &unset(&d), &seen(&d)).unwrap_err());
+            assert!(e.contains("is not the fleet's"), "{name}: {e}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), body);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agy_older_than_the_seen_one_is_not_started() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().as_os_str();
+        let says = |script: &str| {
+            crate::write_script(&d.path().join("agy"), &format!("#!/bin/sh\n{script}\n"));
+            new_enough(path)
+        };
+        for new in ["1.6.5", "1.6.6", "1.10.0", "2.0.0"] {
+            says(&format!("echo {new}")).unwrap();
+        }
+        for old in ["echo 1.6.4", "echo 1.5.9", "echo nightly", "exit 1"] {
+            let e = says(old).unwrap_err().to_string();
+            assert!(
+                e.contains("1.6.5") && e.contains("agy update"),
+                "{old}: {e}"
+            );
+        }
+        assert!(
+            says("echo 1.6.4")
+                .unwrap_err()
+                .to_string()
+                .contains("\"1.6.4\"")
+        );
+        std::fs::remove_file(d.path().join("agy")).unwrap();
+        let e = new_enough(path).unwrap_err().to_string();
+        assert!(e.contains("not found on the PATH of the host"), "{e}");
+        assert!(!e.contains("agy update"), "{e}");
+        // An agent in place gets no plugin, so no version is asked of it.
+        let own = tempfile::tempdir().unwrap();
+        std::fs::create_dir(own.path().join(".git")).unwrap();
+        guard(own.path(), &own.path().join("config.json"), path).unwrap();
+    }
+
+    #[test]
+    fn a_repository_that_excludes_the_plugin_keeps_agy_from_starting() {
+        let (d, tree) = worktree();
+        std::fs::create_dir(tree.join(".agents")).unwrap();
+        let file = tree.join(".agents/plugins.json");
+        for body in [
+            r#"{"exclude":["agent-fleet"]}"#,
+            r#"{"entries":[{"path":"p","exclude":["plugins/agent-fleet"]}]}"#,
+            "not json",
+        ] {
+            std::fs::write(&file, body).unwrap();
+            assert!(guard(&tree, &unset(&d), &seen(&d)).is_err(), "{body}");
+        }
+        std::fs::write(&file, r#"{"entries":[{"path":"p","exclude":["other"]}]}"#).unwrap();
+        guard(&tree, &unset(&d), &seen(&d)).unwrap();
+        std::fs::create_dir_all(tree.join("_agents/plugins/agent-fleet")).unwrap();
+        assert!(guard(&tree, &unset(&d), &seen(&d)).is_err());
+    }
+
+    #[test]
+    fn a_plugin_switched_off_keeps_agy_from_starting() {
+        let (d, tree) = worktree();
+        let config = unset(&d);
+        for body in [
+            r#"{"plugins":{"agent-fleet":{"enabled":false}}}"#,
+            r#"{"plugins":[]}"#,
+            "not json",
+        ] {
+            std::fs::write(&config, body).unwrap();
+            let e = format!("{:#}", guard(&tree, &config, &seen(&d)).unwrap_err());
+            assert!(e.contains("agy plugin enable agent-fleet"), "{body}: {e}");
+        }
+        for body in [
+            "{}",
+            r#"{"plugins":{"agent-fleet":{"enabled":true},"other":{"enabled":false}}}"#,
+        ] {
+            std::fs::write(&config, body).unwrap();
+            guard(&tree, &config, &seen(&d)).unwrap();
+        }
+        // There, and no file to read.
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        assert!(guard(&tree, &config, &seen(&d)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_cannot_be_written_keeps_agy_from_starting() {
+        let (d, tree) = worktree();
+        std::fs::write(tree.join(".agents"), "a file").unwrap();
+        assert!(guard(&tree, &unset(&d), &seen(&d)).is_err());
+        std::fs::remove_file(tree.join(".agents")).unwrap();
+        std::os::unix::fs::symlink(d.path(), tree.join(".agents")).unwrap();
+        let e = guard(&tree, &unset(&d), &seen(&d)).unwrap_err().to_string();
+        assert!(e.contains("symlink"), "{e}");
+    }
+
+    #[test]
+    fn a_persons_own_checkout_gets_no_hook() {
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init", "-q"]);
+        guard(d.path(), &unset(&d), &seen(&d)).unwrap();
+        assert!(!d.path().join(".agents").exists());
     }
 }

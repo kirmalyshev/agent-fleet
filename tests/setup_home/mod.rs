@@ -166,7 +166,7 @@ pub fn git(dir: &Path, args: &[&str]) {
 /// A port for the hub that the system gives to nobody by itself (it hands out 32768 and up): one
 /// it gave and took back could be another test's, or an outgoing connection's, before the hub
 /// listens there. Random, so two tests rarely try the same.
-fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     std::iter::repeat_with(|| {
         let mut b = [0; 2];
         getrandom::fill(&mut b).unwrap();

@@ -14,7 +14,7 @@ export type Reply =
   /** A hub without holding sends at once. */
   | {kind: 'sent'}
   /** Another device's answer is pending: the first wins. */
-  | {kind: 'other'; pending: Omit<Pending, 'approve'> & {approve?: boolean}};
+  | {kind: 'other'; pending: Omit<Pending, 'approve'>};
 /** What the hub said to an Undo. */
 export type Undone = {kind: 'undone'} | {kind: 'late'; answer?: string};
 
@@ -115,7 +115,7 @@ export function answerStore({post, undo, keep, kept = {}, now = Date.now}: Deps)
           if (born !== generation) return;
           if (reply.kind === 'sent') make(press.ask, 'sent', {}, attempt);
           else if (reply.kind === 'held') make(press.ask, 'held', {held: reply.held, until: reply.until}, attempt);
-          else make(press.ask, 'held', {...reply.pending, avoidable: reply.pending.avoidable ?? undefined, approve: !!reply.pending.approve, isOthers: reply.pending.answer !== press.answer || !!reply.pending.approve !== press.approve}, attempt);
+          else make(press.ask, 'held', {...reply.pending, avoidable: reply.pending.avoidable ?? undefined, approve: false, isOthers: reply.pending.answer !== press.answer}, attempt);
         },
         (error: unknown) => {
           if (born === generation) make(press.ask, 'fail', {error: said(error), final: error instanceof Refusal}, attempt);
@@ -155,7 +155,7 @@ export function answerStore({post, undo, keep, kept = {}, now = Date.now}: Deps)
         const isShown = mine.held !== undefined && pending?.held === mine.held;
         const isSeen =
           mine.phase === 'failed'
-            ? [pending, answer].some(a => a?.answer === mine.answer && !!a.approve === mine.approve)
+            ? pending?.answer === mine.answer || answer?.answer === mine.answer
             : mine.phase === 'saved'
               ? mine.error === undefined ? isShown || isNewer : !isShown && isNewer
               : (mine.phase === 'sent' || mine.phase === 'withdrawn') && isNewer;
