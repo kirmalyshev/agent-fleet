@@ -2271,6 +2271,9 @@ context with its links, the options (a list above the field, one row each with i
 with the detail under the label, the recommended one marked at the row's end), and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
+On a card that asks for merges the asker can mark which option is your yes; pressing that option, with
+no note, approves the merges the card names, each at the commit it had then. A note with it is no
+yes yet: the asker does what you wrote and asks again. No command sets the mark yet (#2898).
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker. "For: <goal>" under it is the goal of the question's
 task, a link to its page. A mark beside the name is that agent's state, the same

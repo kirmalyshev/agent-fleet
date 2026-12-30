@@ -11,6 +11,8 @@ mod common;
 mod setup_home;
 
 use setup_home::{git, soon, tmux_machine};
+use std::io::{BufRead, BufReader};
+use std::process::Stdio;
 
 #[test]
 fn another_session_than_fleet_toml_names_is_refused_before_anything_starts() {
@@ -395,6 +397,9 @@ fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
         "{said}"
     );
     assert!(said.contains("✓ connected o/r ("), "{said}");
+    // The host started with it, and so has reported it.
+    let waits = "host to report";
+    assert!(!said.contains(waits), "{said}");
 
     // A second repository is named as the first was, though no line says that the host serves it.
     let two = home.at("two");
@@ -405,10 +410,33 @@ fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
         &["remote", "add", "origin", "https://github.com/o/two.git"],
     );
     let two = two.to_string_lossy().into_owned();
-    // A host that runs reports a new repository only with its next heartbeat; one that starts, at once.
+    let connect = ["setup", "--repo", "o/two", "--checkout", &two];
+    // A host that runs reports a new repository only with its next heartbeat, and the run says that
+    // it waits. The wait is up to a minute: this run is ended at the line.
+    let mut run = home
+        .command(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(connect)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    home.watch.process(run.id());
+    let mut said = String::new();
+    for line in BufReader::new(run.stdout.take().unwrap()).lines() {
+        said += &(line.unwrap() + "\n");
+        if said.contains(waits) {
+            break;
+        }
+    }
+    run.kill().unwrap();
+    run.wait().unwrap();
+    let line = "  … waiting for this computer's host to report o/two, up to a minute\n";
+    assert!(said.ends_with(line), "{said}");
+    assert!(said.contains("✓ connected o/two ("), "{said}");
+
+    // One that starts reports what it has at once: nothing to wait for.
     home.kill_the_host();
-    let (ok, said) = home.agent_fleet(&["setup", "--repo", "o/two", "--checkout", &two]);
-    assert!(ok && said.contains("✓ connected o/two ("), "{said}");
+    let (ok, said) = home.agent_fleet(&connect);
+    assert!(ok && !said.contains(waits), "{said}");
     let talk = "Talk to the coordinator there, in the tab Panes.";
     assert!(said.contains(talk), "{said}");
 

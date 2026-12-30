@@ -3521,6 +3521,7 @@ mod tests {
             Known::AskRaised(AskRaised {
                 addressee: to.map(Into::into),
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
