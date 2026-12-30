@@ -85,7 +85,7 @@ export function GoalsMap({goals, filter, onFilter}: {goals: GoalsBoard; filter: 
                       {p.name}
                       {p.lead && <Unseen>{`, led by ${short(p.lead.agent)}`}</Unseen>}
                     </button>
-                    <Link href={rulesAddress(p.name)} type="supporting" hasUnderline style={isMobile ? TALL : undefined}>Rules</Link>
+                    {p.rules && <Link href={rulesAddress(p.name)} type="supporting" hasUnderline style={isMobile ? TALL : undefined}>Rules</Link>}
                   </span>
                   {!p.lead && <Text type="supporting" color="secondary">Nobody leads it</Text>}
                 </div>

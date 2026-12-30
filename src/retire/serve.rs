@@ -209,9 +209,15 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     let waiting = up.is_some_and(|a| {
         if ended_rule {
             // `Working` is judged below, as new work.
-            crate::idle::ended_keeps(state, agent, a, chrono::Utc::now())
-                .iter()
-                .any(|k| *k != crate::recommend::Keep::Working)
+            crate::idle::ended_keeps(
+                state,
+                agent,
+                a,
+                chrono::Utc::now(),
+                r.by.starts_with("agent:"),
+            )
+            .iter()
+            .any(|k| *k != crate::recommend::Keep::Working)
         } else {
             crate::idle::waiting_work(state, agent, a)
         }
@@ -221,6 +227,11 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
             || a.worked
                 .is_some_and(|t| t > r.since - crate::idle::RETIRE_AFTER)
     }) || waiting;
+    if ended_rule
+        && let Some(why) = crate::idle::moved_since(state, agent, r.since, chrono::Utc::now())
+    {
+        return Some(format!("{agent}: {why}"));
+    }
     if idle_rule && new_work {
         return Some(format!("{agent} has new work since it was idle"));
     }
@@ -257,6 +268,10 @@ pub(crate) async fn unproven_here(
     let Some(pane) = up.pane.as_deref() else {
         return Some(format!("{agent}: its pane is not known"));
     };
+    // At a prompt there is no input box to judge; `before_close` reads the prompt itself.
+    if up.state == crate::event::AgentState::Blocked {
+        return None;
+    }
     super::pane_quiet(&host.cfg.mux, up, pane)
         .await
         .err()
@@ -301,10 +316,33 @@ async fn before_close(host: &crate::host::Host, id: &str) -> Option<String> {
     }
     // The lookup can take 115 s with one remote, 20 s more per further one, and `gh` may
     // queue: what arrived meanwhile is read after it.
-    match host.view() {
-        Ok(v) => void(&v.state, id),
-        Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
+    let v = match host.view() {
+        Ok(v) => v,
+        Err(e) => return Some(format!("the fleet state cannot be read: {e:#}")),
+    };
+    match void(&v.state, id) {
+        None => prompt_gone(host, &v.state, id).await,
+        why => why,
     }
+}
+
+/// For the `task.ended` rule's retire of an agent at its prompts (#2891): why the pane must
+/// stay after all. Read right before the close: the prompt still on the screen, or the clock
+/// still standing over its rest, and no key of a person since the first question.
+async fn prompt_gone(
+    host: &crate::host::Host,
+    state: &crate::state::State,
+    id: &str,
+) -> Option<String> {
+    let r = &state.retire(id)?.request;
+    if r.rule.as_deref() != Some(crate::state::TASK_ENDED_RULE) {
+        return None;
+    }
+    let agent = &r.agent;
+    let by_lead = state.retire(id)?.by.starts_with("agent:");
+    crate::idle::not_at_prompt(host, state, agent, by_lead)
+        .await
+        .map(|why| format!("{agent}: {why}"))
 }
 
 /// `State::scratch_names` in the view as it is now, for the hold (#1627). A spawn this host
@@ -734,7 +772,15 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 };
                 // The processes that name the scratchpads end with the close.
                 let pads = pads_left(host, &sp.request.agent).await;
+                let prompted = crate::idle::at_prompt(state, &sp.request.agent, chrono::Utc::now())
+                    .filter(|_| req.request.rule.is_some());
                 let mut done = run_here(&here).await;
+                if let Some(p) = prompted.filter(|_| done.outcome == RetireOutcome::Retired) {
+                    done.text.push_str(&format!(
+                        "; it was at its program's prompt since its first question at {} UTC",
+                        p.first.format("%H:%M")
+                    ));
+                }
                 // Only a retire that happened: a decision to keep leaves the pane as it is.
                 if done.outcome == RetireOutcome::Retired
                     && let Some(left) = left_behind(host, state, sp, pads).await
@@ -864,6 +910,7 @@ pub(crate) async fn run_retire<'a>(
         unproven,
         merged: &super::none_merged,
         reviewer,
+        own: false,
         transcripts,
         devin,
         protect,
@@ -1472,6 +1519,7 @@ mod tests {
         };
         let mut s = up_in(id, "/");
         s.agents.get_mut(id).unwrap().life = "up-1".into();
+        s.agents.get_mut(id).unwrap().since = now;
         assert!(stale(&s, &asked(Some("up-1"))).is_none());
         s.agents.get_mut(id).unwrap().worked = Some(now + chrono::Duration::seconds(1));
         assert_eq!(
@@ -2319,6 +2367,7 @@ mod tests {
                 crate::state::Host {
                     session: String::new(),
                     with_cleanup: Vec::new(),
+                    rotate_refused: Vec::new(),
                     disk_free: 0,
                     disk_total: 0,
                     agents: 0,

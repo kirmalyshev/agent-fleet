@@ -402,8 +402,20 @@ fn by_agent_may(
              agent-fleet ask retire {agent} '<why>', then agent-fleet retire {agent} --card <id>."
         )
     } else if above {
-        "Clear that and run it again, or leave it to the cleanup; unsure: ask the coordinator."
-            .into()
+        match crate::idle::at_prompt(state, agent, now) {
+            Some(p) if crate::idle::only_waits(state, agent, now) => format!(
+                "Run it again in {} min, or leave it to the cleanup.",
+                (p.left.num_seconds() + 59) / 60
+            ),
+            // Nothing is read or answered at a prompt: only what is done from outside clears.
+            Some(_) => "Its open task, its tree, the agents it leads and another sender's \
+                        message are dealt with from outside its window; else ask the \
+                        coordinator."
+                .into(),
+            None => "Clear that and run it again, or leave it to the cleanup; unsure: ask the \
+                     coordinator."
+                .into(),
+        }
     } else {
         "Ask its lead.".into()
     };
@@ -560,7 +572,8 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     // the work; its pane close needs no --replace-lead (#699).
     let standing = retire::standing_lead(&state, &target_agent);
     let body = Known::RetireRequested(req);
-    if standing && replace_lead.is_none() {
+    // A lead that leads nobody goes like any other once long at a prompt (#2891).
+    if standing && replace_lead.is_none() && stretch.is_none() {
         // The answer is the standing-lead refusal, and the host's `retire.result`
         // is the logged refusal: don't hold the operator on a host that may be
         // down. Best-effort — the refusal stands whether the write lands or not.

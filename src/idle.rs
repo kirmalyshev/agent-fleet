@@ -142,6 +142,88 @@ fn exempt(c: &Config, id: &str, tree: Option<&str>) -> bool {
         .any(|e| e == short(id) || Some(e.as_str()) == base)
 }
 
+const PROMPT_SHORT: &str = "it has not stood at a prompt for 10 minutes";
+
+/// How long an agent stands at its program's prompt before its lead, or the cleanup, may
+/// close it (#2891): 10 minutes, and a margin so that a small step of the clock does not make
+/// it less.
+pub(crate) const PROMPT_STAND: Duration = Duration::seconds(10 * 60 + 30);
+
+/// A prompt the state can tell: since the first question, and how long is still to go.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AtPrompt {
+    pub first: DateTime<Utc>,
+    pub left: Duration,
+}
+
+/// Whether `id` stands at its own program's prompt, or rests after one in the same clock
+/// (`State::at_prompts_since`). A permission prompt and a question the program puts to a person
+/// count; a limit, an error or an account's stop is no prompt.
+pub(crate) fn at_prompt(s: &State, id: &str, now: DateTime<Utc>) -> Option<AtPrompt> {
+    use crate::event::StuckCause;
+    let a = s.agents.get(id)?;
+    let first = s.at_prompts_since(id, now)?;
+    let prompt = match crate::stuck::signal_cause(s, id, a, now).map(|c| c.kind) {
+        Some(StuckCause::Permission | StuckCause::Question) => true,
+        Some(_) => false,
+        // With no word of its program, an account that ran out before it stopped.
+        None => !a.kind.as_deref().is_some_and(|k| {
+            let quota = s.quotas.get(&format!("{}:{k}", a.host));
+            quota.is_some_and(|q| q.stopped_by_outage(a.since, now))
+        }),
+    };
+    (prompt && !s.stopped_on_account(id)).then(|| AtPrompt {
+        first,
+        left: (PROMPT_STAND - (now - first)).max(Duration::zero()),
+    })
+}
+
+/// Whether `id` has stood at a prompt long enough.
+pub(crate) fn stood(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+    at_prompt(s, id, now).is_some_and(|p| p.left.is_zero())
+}
+
+/// Whether the level of `id` is no reason to keep it (#2891): no open task, no agent it leads
+/// and not the coordinator. Who may act on that: a lead above that asks, and the cleanup by
+/// itself only at a prompt, since a lead that waits for its next work rests just the same.
+pub(crate) fn lead_may_go(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+    let root = s
+        .roles
+        .get(id)
+        .is_some_and(|r| r.level == Level::RootCoordinator);
+    let tasked = s
+        .tasks
+        .values()
+        .any(|t| t.owner() == Some(id) && !t.state().is_terminal());
+    !root && !tasked && s.leads_nobody(id, now)
+}
+
+/// Why the `task.ended` rule's ask of `id`, written at `asked`, must not run for the state
+/// the agent is in now.
+pub(crate) fn moved_since(
+    s: &State,
+    id: &str,
+    asked: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<&'static str> {
+    let a = s.agents.get(id)?;
+    let tasked =
+        s.superseded(id).is_some() || s.tasks.values().any(|t| t.owner_or_finisher() == Some(id));
+    match a.state {
+        AgentState::Blocked if !stood(s, id, now) => {
+            Some("it has not stood at a prompt long enough")
+        }
+        AgentState::Unknown => Some("its screen is not read"),
+        // With no task that ended, or once at a prompt, only that prompt let it go.
+        AgentState::Idle | AgentState::Done
+            if a.since > asked && (!tasked || s.prompts.contains_key(id)) && !stood(s, id, now) =>
+        {
+            Some("it is at no prompt any more")
+        }
+        _ => None,
+    }
+}
+
 /// What `cleanup_missing` says of an agent whose rest is too short.
 pub(crate) const NOT_RESTED: &str = "it has not rested for 5 minutes";
 
@@ -153,22 +235,125 @@ pub(crate) fn cleanup_missing(s: &State, id: &str, now: DateTime<Utc>) -> Vec<St
         return vec!["it is not up".into()];
     };
     let mut out = Vec::new();
+    let prompt = at_prompt(s, id, now);
+    // What still stands once the time at the prompt is up: its own entry says the time.
+    let then = now + prompt.map_or_else(Duration::zero, |p| p.left);
     match a.state {
+        _ if prompt.is_some_and(|p| p.left.is_zero()) => {}
+        _ if prompt.is_some() => {
+            let p = prompt.expect("checked");
+            out.push(format!(
+                "{PROMPT_SHORT} since its first question at {} UTC: {} min to go",
+                p.first.format("%H:%M"),
+                (p.left.num_seconds() + 59) / 60,
+            ));
+        }
         AgentState::Idle | AgentState::Done if now - a.since < QUIET_BEFORE_RETIRE => {
             out.push(NOT_RESTED.into());
         }
         // `ended_keeps` says that it works.
         AgentState::Idle | AgentState::Done | AgentState::Working => {}
-        _ => out.push("a prompt waits in it, or its screen is not read".into()),
+        AgentState::Blocked => out.push("it is stopped, and at no prompt of its program".into()),
+        AgentState::Unknown => out.push("its screen is not read".into()),
     }
     if !crate::state::find_spawn(s, id).is_some_and(|sp| !sp.adopted) {
         out.push("the fleet did not start it".into());
     }
-    if s.superseded(id).is_none() && !s.tasks.values().any(|t| t.owner_or_finisher() == Some(id)) {
+    if prompt.is_none()
+        && s.superseded(id).is_none()
+        && !s.tasks.values().any(|t| t.owner_or_finisher() == Some(id))
+    {
         out.push("it has no task that ended".into());
     }
-    out.extend(ended_keeps(s, id, a, now).iter().map(ToString::to_string));
+    out.extend(
+        ended_keeps(s, id, a, then, true)
+            .iter()
+            .map(ToString::to_string),
+    );
     out
+}
+
+/// Whether the time at its prompt is all that `id` lacks.
+pub(crate) fn only_waits(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+    matches!(cleanup_missing(s, id, now).as_slice(), [one] if one.starts_with(PROMPT_SHORT))
+}
+
+/// Looks at the terminal of each agent of this host at a prompt, so that a person's keys
+/// are seen before a ring types over their time (#2891).
+pub(crate) async fn watch_keys(host: &Host, s: &State) {
+    let now = Utc::now();
+    for (id, a) in s.agents.iter().filter(|(_, a)| a.host == host.cfg.host) {
+        if let Some(p) = at_prompt(s, id, now) {
+            alone_since(host, s, id, a.pane.as_deref(), p.first).await;
+        }
+    }
+}
+
+/// `Keys::alone_since` of `agent` in `pane`, read now.
+async fn alone_since(
+    host: &Host,
+    s: &State,
+    agent: &str,
+    pane: Option<&str>,
+    first: DateTime<Utc>,
+) -> (DateTime<Utc>, bool) {
+    let shell = match pane {
+        Some(pane) => crate::retire::shell_of(&host.cfg.mux, pane).await,
+        None => None,
+    };
+    let input = shell
+        .and_then(crate::platform::terminal_input)
+        .map(DateTime::<Utc>::from);
+    let name = crate::agent_id::short(agent);
+    let targets = [name, pane.unwrap_or(name)];
+    let by_fleet = input.is_some_and(|at| crate::quiet::fleet_typed(&targets, at));
+    let now = Utc::now();
+    let mut keys = host.keys.lock().unwrap();
+    let begun = s.prompts.get(agent).and_then(|p| p.begun);
+    keys.alone_since(agent, first, input, by_fleet, now, begun)
+}
+
+/// Why the `task.ended` rule's close of `agent` must not go on for what only this host can
+/// see of its prompts (#2891). `None` also for an agent at rest that is at none.
+pub(crate) async fn not_at_prompt(
+    host: &Host,
+    s: &State,
+    agent: &str,
+    by_lead: bool,
+) -> Option<String> {
+    let now = Utc::now();
+    let a = s.agents.get(agent)?;
+    let Some(p) = at_prompt(s, agent, now) else {
+        return (a.state == AgentState::Blocked).then(|| "it is at no prompt".to_string());
+    };
+    let (alone, began) = alone_since(host, s, agent, a.pane.as_deref(), p.first).await;
+    if !by_lead && (began || s.person_began(agent)) {
+        return Some(
+            "a person began the turn that ended at its prompt, or that cannot be told: only \
+             a lead above retires it"
+                .into(),
+        );
+    }
+    if now - alone < PROMPT_STAND {
+        return Some(format!(
+            "a person typed in its window, or that cannot be told, at or before {} UTC",
+            alone.format("%H:%M")
+        ));
+    }
+    if a.state != AgentState::Blocked {
+        return None;
+    }
+    let shown = match a.pane.as_deref() {
+        Some(pane) => crate::stuck::screen_of(host, pane).await,
+        None => None,
+    };
+    let Some(screen) = shown else {
+        return Some("its screen cannot be read".into());
+    };
+    let kind = a.kind.as_deref().unwrap_or_default();
+    let stands =
+        crate::stuck::prompt_open(kind, &screen) && !crate::stuck::at_limit(s, agent, &screen, now);
+    (!stands).then(|| "no prompt of its program is on its screen".to_string())
 }
 
 /// Why this host's settings keep its cleanup from `id`.
@@ -214,11 +399,13 @@ fn tasks_ended(s: &State, id: &str) -> bool {
 /// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, which
 /// are the tick's and may be old. The host's retire reads the tree live, and refuses a rule's
 /// ask over uncommitted files or commits on no remote (`retire`, `unpushed`).
+/// `by_lead`: a lead above asks for the retire, not the cleanup by itself.
 pub(crate) fn ended_keeps(
     s: &State,
     id: &str,
     a: &crate::state::Agent,
     now: DateTime<Utc>,
+    by_lead: bool,
 ) -> Vec<crate::recommend::Keep> {
     use crate::recommend::Keep;
     let mut keeps = crate::recommend::keeps(s, id, a, now);
@@ -226,6 +413,37 @@ pub(crate) fn ended_keeps(
     // A replaced agent's PR is its successor's, which works on in the same tree (#2698).
     if s.superseded(id).is_some() {
         keeps.retain(|k| !matches!(k, Keep::OpenPr(_)));
+    }
+    // #2891: what a lead above asks for waits for no answer to a tell that asked for none,
+    // and for no level that leads nobody.
+    if by_lead {
+        let since = s.reports.get(id).map_or(a.since, |r| r.since);
+        let asked = s.asked.get(id).is_some_and(|t| *t > since);
+        let may = lead_may_go(s, id, now);
+        keeps.retain(|k| match k {
+            Keep::UnansweredTell => asked,
+            Keep::Lead => !may,
+            _ => true,
+        });
+    }
+    // #2891: at a prompt it reads nothing and answers nothing, so what only waits for that,
+    // from the fleet or from its own leads, keeps it no longer; nor does a level that leads
+    // nobody.
+    // By itself the cleanup leaves what a person may still be talking with.
+    if stood(s, id, now) && (by_lead || !s.person_began(id)) {
+        let chain = s.chain(id);
+        let own = |from: &str| from.starts_with("host:") || chain.contains(&s.current(from));
+        let level = s.roles.get(id).map(|r| r.level);
+        let leads = level == Some(Level::RootCoordinator) || !s.leads_nobody(id, now);
+        keeps.retain(|k| match k {
+            Keep::Unread => !s.unread_for(id, now).iter().all(|(_, m)| own(&m.from)),
+            Keep::UnansweredTell => s.told.get(id) != s.lead_told.get(id),
+            Keep::Lead => false,
+            _ => true,
+        });
+        if leads {
+            keeps.push(Keep::Lead);
+        }
     }
     // A background job or a kept process may never end: once every task of the agent has
     // ended and it has idled `HELD_CAP`, neither counts.
@@ -361,8 +579,11 @@ pub fn due(
         // last report (the agent's last `msg.sent`), else when it came up.
         // A handoff moves its tasks away, so a replaced agent may have none left (#2698).
         let replaced = s.superseded(id).is_some();
-        let finished =
-            (replaced || !mine.is_empty()) && mine.iter().all(|t| t.state().is_terminal());
+        // At a prompt long enough (#2891) it needs no task to have ended, only none open. Where
+        // the words of a file say the state, they close nothing.
+        let at_prompt = stood(s, id, now) && !unproven(a.kind.as_deref()) && !s.person_began(id);
+        let finished = (at_prompt || replaced || !mine.is_empty())
+            && mine.iter().all(|t| t.state().is_terminal());
         // #903: with `auto_retire` on, a task that ended is the retire ask, the way a
         // recorded review is for its reviewer above (#712) — once per idle stretch. Here it is
         // only a candidate: the host asks once the pane sat quiet (`Quiet`, #1390). The host's
@@ -372,20 +593,19 @@ pub fn due(
         // past STALE_TELL; the lead still gets the after-the-fact INFO).
         if finished
             && !review_due
-            && !is_lead
-            && !leads_live
+            // At a prompt, `ended_keeps` judges its level.
+            && (at_prompt || !is_lead && !leads_live && pane_idle)
             // Somebody started an adopted agent by hand: only a retire by name closes it (#1382).
             && sp.is_some_and(|sp| !sp.adopted)
-            && pane_idle
             && c.auto_retire
-            && ended_keeps(s, id, a, now).is_empty()
+            && ended_keeps(s, id, a, now, false).is_empty()
         {
             let asks: Vec<_> = s.retires_of(id).collect();
             // #913: only this rule's own asks count — a manual `retire` refused in the same
             // stretch is not the rule having asked.
             let asked = asks.iter().any(|r| {
                 r.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE)
-                    && r.since >= since
+                    && r.since >= if at_prompt { since.max(a.since) } else { since }
                     // A lead's ask that the host refused does not stop the rule's own (#2674).
                     && r.by.starts_with("host:")
             });
@@ -855,6 +1075,20 @@ pub(crate) async fn idle(host: &Host, state: &State) {
         // A person's input keeps a pane (#905, #1390): text in its box holds either rule, and
         // the task.ended rule also wants a box it can read and a screen that stopped changing.
         if !matches!(act, crate::idle::Act::Ring { .. }) {
+            // At a prompt there is no input box and no quiet to wait for: the time there is
+            // the log's, and what only this host sees is asked in one place (#2891).
+            if act == crate::idle::Act::RetireEnded
+                && at_prompt(state, &agent, Utc::now()).is_some()
+            {
+                if let Some(why) = not_at_prompt(host, state, &agent, false).await {
+                    eprintln!("agent-fleet host: idle: {agent} is not retired: {why}");
+                    continue;
+                }
+                candidates.push(agent.clone());
+                coming.push(agent.clone());
+                ripe.push((agent, stretch));
+                continue;
+            }
             let screen = ansi_screen(host, state, &agent).await;
             let typed = screen
                 .as_deref()
@@ -2091,19 +2325,17 @@ mod tests {
                 .all(|(_, a)| *a != Act::RetireEnded),
             "a MERGED report alone is no finish"
         );
-        // Blocked or Unknown: the pane is not the idle one a rule may close.
-        for st in [AgentState::Blocked, AgentState::Unknown] {
-            let mut s = state();
-            spawned(&mut s, "agent:h/s/a");
-            merged(&mut s);
-            s.agents.get_mut("agent:h/s/a").unwrap().state = st;
-            assert!(
-                acts(&s, 30, opted_in())
-                    .iter()
-                    .all(|(_, a)| *a != Act::RetireEnded),
-                "{st:?}: no retire over a waiting or unread pane"
-            );
-        }
+        // Unknown: the pane is not the idle one a rule may close. A prompt has its own rule.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Unknown;
+        assert!(
+            acts(&s, 30, opted_in())
+                .iter()
+                .all(|(_, a)| *a != Act::RetireEnded),
+            "no retire over an unread pane"
+        );
         // `auto_retire = false` asks nothing; the default asks.
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
@@ -4234,8 +4466,8 @@ mod tests {
             ("working", |s| {
                 s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Working
             }),
-            ("a prompt waits", |s| {
-                s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Blocked
+            ("screen is not read", |s| {
+                s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Unknown
             }),
             ("did not start it", |s| {
                 s.spawns.get_mut("sp").unwrap().adopted = true
@@ -4892,5 +5124,195 @@ mod tests {
         let to: Vec<&str> = told.iter().map(|(_, m)| m.to.as_str()).collect();
         assert_eq!(to, ["agent:h/s/codex"]);
         assert_eq!(told[0].0, whose_unsaid(&s, "agent:h/s/")[0].0);
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    use crate::event::{AgentState, Level};
+    use crate::state::prompts_tests::{A, LEAD, case, state, t0, told};
+
+    fn after(secs: i64) -> DateTime<Utc> {
+        t0() + Duration::seconds(secs)
+    }
+
+    /// The issue's agent, started by the fleet, its task removed.
+    fn blocked() -> State {
+        let (mut s, _) = case();
+        let req = serde_json::json!({ "name": "a", "agent": A, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "a", "profile": "p", "brief": "", "why": "t" });
+        let req: crate::event::SpawnRequested = serde_json::from_value(req).unwrap();
+        let spawn = crate::state::Spawn::requested(req, LEAD.into(), "p".into(), t0());
+        s.spawns.insert("sp".into(), spawn);
+        s
+    }
+
+    fn missing(s: &State, secs: i64) -> String {
+        cleanup_missing(s, A, after(secs)).join("; ")
+    }
+
+    fn taken(s: &State, secs: i64) -> bool {
+        let cfg = |_: &str| Config::default();
+        due(s, "h", after(secs), &cfg, &|_| false)
+            .iter()
+            .any(|(id, a)| id == A && *a == Act::RetireEnded)
+    }
+
+    /// #2891: the lead's retire goes and the cleanup takes it.
+    #[test]
+    fn a_lead_at_a_prompt_for_ten_minutes_goes_whatever_waits_for_it() {
+        let s = blocked();
+        assert_eq!(missing(&s, 60 + 700), "");
+        assert!(taken(&s, 60 + 700));
+    }
+
+    /// #2891, the second case: at rest at no prompt, finished, leads nobody, its lead's word
+    /// unanswered. Its lead's retire goes; the cleanup leaves it, as it may wait for work.
+    #[test]
+    fn a_resting_lead_goes_only_when_a_lead_above_asks() {
+        let resting = || {
+            let mut s = blocked();
+            s.prompts.clear();
+            s.mail.clear();
+            s.agents.get_mut(A).unwrap().state = AgentState::Done;
+            let done = crate::event::TaskState::Completed;
+            let task = crate::state::task_for_test("p", "t", done, Some(A.into()), t0());
+            s.tasks.insert("task:p/t".into(), task);
+            s
+        };
+        let s = resting();
+        assert_eq!(missing(&s, 800), "");
+        assert!(!taken(&s, 800), "not by the cleanup");
+        let mut asked = resting();
+        asked.apply(&told(70, LEAD, "ASK"));
+        asked.mail.clear();
+        assert!(missing(&asked, 800).contains("has not answered"));
+        let mut leads = resting();
+        let led = "agent:h/s/led";
+        leads
+            .agents
+            .insert(led.into(), crate::spawn::tests::live_agent());
+        leads.apply(&crate::state::prompts_tests::role(
+            led,
+            Level::Implementer,
+            Some(A),
+        ));
+        assert!(missing(&leads, 800).contains("it is a lead"));
+    }
+
+    /// #2891: who began the turn that ended at the first question. A person's: they may still
+    /// be talking with it, so only a lead above who asks takes it.
+    #[test]
+    fn the_cleanup_leaves_the_turn_a_person_began_to_its_lead() {
+        // Its first turn runs from second 30 to its question at 60; the doorbell of a ring
+        // carries an id, a person's prompt none.
+        let talk = |brief: &str, events: &[(i64, Result<Option<&str>, AgentState>)]| {
+            let mut s = blocked();
+            s.spawns.get_mut("sp").unwrap().request.brief = brief.into();
+            s.prompts.clear();
+            s.apply(&state(61, AgentState::Done));
+            s.apply(&state(100, AgentState::Working));
+            for (secs, event) in events {
+                match event {
+                    Err(to) => s.apply(&state(*secs, *to)),
+                    Ok(doorbell) => {
+                        let signal = serde_json::json!({ "agent": A, "program": "claude",
+                            "signal": "prompt", "detail": doorbell });
+                        let signal = serde_json::from_value(signal).unwrap();
+                        let signal = crate::event::Known::AgentSignal(signal);
+                        s.apply(&crate::state::prompts_tests::at(*secs, "host:h", signal));
+                    }
+                }
+            }
+            s
+        };
+        use AgentState::{Blocked, Done, Working};
+        let (person, ring): (Result<_, AgentState>, _) = (Ok(None), Ok(Some("01X")));
+        let asked = talk("", &[(105, person), (130, Err(Blocked))]);
+        assert!(!taken(&asked, 900), "a person's prompt");
+        assert_eq!(missing(&asked, 900), "", "its lead's ask");
+        let ring_in_it = [(105, person), (110, ring), (130, Err(Blocked))];
+        assert!(
+            !taken(&talk("", &ring_in_it), 900),
+            "a ring in the same turn"
+        );
+        let answered = [
+            (105, person),
+            (130, Err(Blocked)),
+            (140, Err(Working)),
+            (440, ring),
+            (450, Err(Blocked)),
+        ];
+        assert!(!taken(&talk("", &answered), 1200), "five minutes on");
+        let ended = [
+            (105, person),
+            (130, Err(Done)),
+            (300, Err(Working)),
+            (301, ring),
+            (330, Err(Blocked)),
+        ];
+        assert!(taken(&talk("", &ended), 1100), "that turn ended");
+        assert!(taken(
+            &talk("do the task", &[(105, person), (130, Err(Blocked))]),
+            900
+        ));
+        let mut unknown = blocked();
+        unknown.prompts.get_mut(A).unwrap().begun = None;
+        assert!(!taken(&unknown, 800), "not known");
+        assert_eq!(missing(&unknown, 800), "");
+    }
+
+    #[test]
+    fn what_still_keeps_an_agent_at_a_prompt() {
+        type Change = fn(&mut State);
+        let none: Change = |_| {};
+        let cases: [(&str, i64, Change); 8] = [
+            ("1 min to go", 60 + 9 * 60 + 40, none),
+            ("open task", 800, |s| {
+                let working = crate::event::TaskState::Working;
+                let task = crate::state::task_for_test("p", "u", working, Some(A.into()), t0());
+                s.tasks.insert("task:p/u".into(), task);
+            }),
+            ("is unread", 800, |s| {
+                s.apply(&told(70, "agent:h/s/other", "INFO"))
+            }),
+            ("it is a lead", 800, |s| {
+                let led = "agent:h/s/led";
+                s.agents
+                    .insert(led.into(), crate::spawn::tests::live_agent());
+                s.apply(&crate::state::prompts_tests::role(
+                    led,
+                    Level::Implementer,
+                    Some(A),
+                ));
+            }),
+            ("it is a lead", 800, |s| {
+                s.roles.get_mut(A).unwrap().level = Level::RootCoordinator;
+            }),
+            ("screen is not read", 800, |s| {
+                s.apply(&state(70, AgentState::Unknown));
+            }),
+            ("at no prompt", 800, |s| {
+                let q = serde_json::json!({ "host": "h", "kind": "claude", "windows": [],
+                    "exhausted": true, "read_at": "2026-12-29T23:00:00Z" });
+                let q = serde_json::from_value(q).unwrap();
+                s.apply(&crate::state::prompts_tests::at(
+                    20,
+                    "host:h",
+                    crate::event::Known::AgentQuota(q),
+                ));
+            }),
+            ("did not start it", 800, |s| {
+                s.spawns.get_mut("sp").unwrap().adopted = true;
+            }),
+        ];
+        for (want, secs, change) in cases {
+            let mut s = blocked();
+            change(&mut s);
+            let got = missing(&s, secs);
+            assert!(got.contains(want), "{want}: {got}");
+            assert!(!taken(&s, secs), "{want}");
+        }
     }
 }

@@ -35,7 +35,7 @@ export function Asks({ids, board, token, skew, askedAt, paneOf}: {ids: string[];
   useCardGuards();
   return ids.map(id => {
     const item = board.inbox!.find(i => i.id === id)!;
-    return <AskCard key={id} item={item} board={board} token={token} skew={skew} kept={kept.cards[id] ?? {}} mine={mine[id]} isMarked={false} actions={actions} pane={paneOf(item.lead?.agent ?? item.ask.by)} />;
+    return <AskCard key={id} item={item} board={board} token={token} skew={skew} kept={kept.cards[id] ?? {}} mine={mine[id]} isMarked={false} actions={actions} paneOf={paneOf} />;
   });
 }
 

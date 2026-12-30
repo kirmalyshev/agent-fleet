@@ -26,7 +26,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       await tab.getByText(/Goals that wait for you \d/).waitFor();
       await tab.getByText('New goals, written by a lead 1').waitFor();
       await fits(tab);
-      await tab.getByRole('button', {name: 'Accept', exact: true}).click();
+      await tab.getByRole('button', {name: 'Yes, start', exact: true}).click();
       await until(tab, () => sent.length === 1);
       assert.equal(sent[0].do, 'accept');
       assert.equal(sent[0].goal, 'goal:sold-out');
@@ -50,7 +50,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       board.goals!.counts.proposed = 3;
       await tab.getByRole('link', {name: '3 new goals wait for your yes'}).waitFor();
       await tab.getByRole('button', {name: /Start new/}).waitFor();
-      assert.equal(await tab.getByText('Nothing is waiting for you', {exact: false}).count(), 0);
+      assert.equal(await tab.getByText('Nothing waits for you', {exact: false}).count(), 0);
       await fits(tab);
       board.goals!.counts.proposed = 1;
       await tab.getByRole('link', {name: '1 new goal waits for your yes'}).click();
@@ -69,7 +69,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
         await tab.getByText('Written by orders-lead · 0 min').waitFor();
       } else {
         await tab.getByRole('button', {name: 'Yes, start'}).waitFor();
-        for (const words of ['New goal', 'Written by orders-lead.', 'Reached when:', '1 goal waits for you. What blocks work comes first.']) await tab.getByText(words).first().waitFor();
+        for (const words of ['New goal', 'Written by orders-lead.', 'Reached when:', 'What blocks work comes first.']) await tab.getByText(words).first().waitFor();
         for (const press of ['Reword', 'Not a goal']) await tab.getByRole('button', {name: press}).first().waitFor();
       }
       assert.equal(await tab.getByText('new goal waits for your yes', {exact: false}).count(), 0);
@@ -162,7 +162,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       board.goals = {...board.goals!, waiting: [], fresh: [], noted: [], inbox: 0, decisionsFailed: UNREAD};
       await tab.getByText(UNREAD).waitFor();
       await tab.getByRole('button', {name: /Start new/}).waitFor();
-      assert.equal(await tab.getByText('Nothing is waiting for you', {exact: false}).count(), 0);
+      assert.equal(await tab.getByText('Nothing waits for you', {exact: false}).count(), 0);
       assert.equal(await tab.getByText('No questions for you', {exact: false}).count(), 0);
       await fits(tab);
     }));
@@ -172,7 +172,7 @@ test('the Inbox counts no question where only a goal waits', () =>
   at('inbox', COMPUTER, async tab => {
     board = {...board, inbox: []};
     board.goals!.waiting = [{kind: 'close', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead')}];
-    await tab.getByText('2 goals and 1 thing on goals wait for you.', {exact: false}).waitFor();
+    await tab.getByText('What blocks work comes first.').waitFor();
     // With only goals in it, the Inbox has no prompt field: Start new is how something is started.
     await tab.getByRole('button', {name: /Start new/}).click();
     await tab.getByRole('dialog').waitFor();
@@ -181,7 +181,7 @@ test('the Inbox counts no question where only a goal waits', () =>
 for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
   test(`a project’s decisions: struck out, taken back, and a comment made a decision, on ${name}`, () =>
     at('goals', size, async (tab, sent) => {
-      await tab.getByRole('link', {name: 'Decisions: 2 open, 13 made'}).click();
+      await tab.getByRole('link', {name: 'Decisions 13'}).click();
       await tab.getByRole('heading', {name: 'Decisions', exact: true}).waitFor();
       await tab.getByText('2 open, 13 made, 1 struck out. All goals of storefront.').waitFor();
       await tab.getByText('Is this goal reached?').waitFor();
@@ -213,14 +213,14 @@ test('while the hub reads its book, no number is drawn and the page says the hub
   at('goals', COMPUTER, async tab => {
     for (const p of board.goals!.projects) delete p.decisions.made;
     await tab.route('**/board/goals/decisions*', route => route.fulfill({status: 503, json: {error: 'reading the log'}}));
-    await tab.getByRole('link', {name: 'Decisions: 2 open', exact: true}).click();
+    await tab.getByRole('link', {name: 'Decisions', exact: true}).first().click();
     await tab.getByText('The hub says: reading the log. Asking again.').first().waitFor();
   }, /503/));
 
 test('the leads’ answers the hub refuses are said in its words, not waited for without end', () =>
   at('goals', COMPUTER, async tab => {
     await tab.route('**/board/goals/decisions*', route => (route.request().url().includes('who=leads') ? route.fulfill({status: 503, json: {error: 'reading the log'}}) : route.fallback()));
-    await tab.getByRole('link', {name: 'Decisions: 2 open, 13 made'}).click();
+    await tab.getByRole('link', {name: 'Decisions 13'}).click();
     await tab.getByRole('button', {name: 'Show them'}).last().click();
     await tab.getByText('The hub says: reading the log. Asking again.').first().waitFor();
   }, /503/));
@@ -234,6 +234,7 @@ test('new notes are one quiet line of the Inbox, with nothing to press there', (
     board.goals = {...board.goals!, noted: [note('n1', 'keep it'), note('n2', 'drop it')], notedAll: 5};
     await tab.getByText('Your leads noted 2 new things you said.').waitFor();
     assert.equal(await tab.getByRole('button', {name: 'That is wrong'}).count(), 0);
+    await tab.route('**/board/goals/notes', route => route.fulfill({json: {notes: [note('n1', 'keep it'), note('n2', 'drop it')]}}));
     await tab.getByRole('link', {name: 'Check them in Goals'}).click();
     await tab.getByRole('heading', {name: 'What you told your leads'}).waitFor();
   }));

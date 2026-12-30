@@ -9,6 +9,8 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   // Agents
   stale: ["the agent's lead", "Idle, done or blocked this long; the detail says what to do with it: give it work or retire it."],
   stalled: ["the agent's lead", "Its host read why it stopped and told its lead (see the detail); the lead answers or reassigns it."],
+  sandbox: ["the coordinator", "A program on this machine asked for its sandbox and did not get it, so its agents ask at each command (the detail has why). The fleet changes no system setting; the next start that gets one clears this."],
+  asking: ["the agent's lead", "It keeps asking for permissions; its host told its lead once, who looks in its pane. Nothing is changed or restarted."],
   held: ["the agent's lead", "It waits on something outside the fleet; its lead follows it up and asks you only if a person is needed."],
   heavy: ["the agent's lead", "Over the memory or CPU limit; reported, nothing is stopped."],
   context: ["the agent's lead", "Past the context limit; the detail has the handoff, or it rotates."],
@@ -95,7 +97,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   "forge-broken": ["you", "The server of a repository's `[forge]` entry cannot be asked, or its token's file is open to others; the detail has what fixes it.", true],
   unproven: ["you", "Grok Build on this machine is of a major version the fleet's guard was not proven on; the detail has the proof script.", true],
   tick: ["you", "No scheduler completes `coordinator tick` on the coordinator's host, so red or conflicting PRs wake nobody; the detail has the scheduler line.", true],
-  bug: ["you", "agent-fleet caught a bug in itself: please file an issue with this line.", true],
+  bug: ["you", "agent-fleet caught a bug in itself.", true],
 };
 
 export type Plain = {who: string | null; next: string; you: boolean};
@@ -156,31 +158,56 @@ export function waitsFor({agents, roles = {}}: Board['state'], by?: string): str
   return shortId(up(role?.lead) ? role!.lead! : root || 'the coordinator');
 }
 
-export type Alert = {wait: true; who: string; by?: string; since?: string; text: string} | ({wait: false} & Finding);
+/** Who is waited for: a bar above a tab (#1239). */
+export type Wait = {who: string; by?: string; since?: string; text: string};
 
 /**
- * The bars above a tab (#1239). The Inbox holds only what the operator decides: no bars there.
- * Elsewhere: what waits for a person (an agent stopped on a question; an ask with no Inbox card,
- * since a card already asks it) first, then up to three findings of the kinds that break work.
- * The Findings tab shows every one of those itself, so it gets none of them as bars.
+ * The bars above a tab: what waits for the person (#2881). An agent stopped on a prompt in its
+ * terminal, and an ask with no Inbox card that is not between agents; one that is has its card
+ * once the agent it waits on is silent. The Inbox holds only what the operator decides: none there.
  */
-export function boardAlerts({state: s, findings, inbox}: Board, tab: string): Alert[] {
+export function boardWaits({state: s, inbox}: Board, tab: string): Wait[] {
   if (tab === 'inbox') return [];
   const carded = new Set((inbox ?? []).map(item => item.id));
-  const waits: Alert[] = [
+  return [
     ...Object.entries(s.episodes ?? {})
       .filter(([id, stop]) => stop.program?.cause === 'question' && s.agents[id])
-      .map(([id, stop]) => ({wait: true as const, who: id, since: stop.program!.since, text: stop.program!.detail ?? ''})),
+      .map(([id, stop]) => ({who: id, since: stop.program!.since, text: stop.program!.detail ?? ''})),
     ...Object.entries(s.asks ?? {})
-      .filter(([id]) => !carded.has(id))
-      .map(([id, ask]) => ({wait: true as const, who: ask.by || id, by: ask.by, since: ask.since, text: codeParts(headingOf(id, ask, s.tasks)).join('')})),
-  ];
-  const found =
-    tab === 'findings'
-      ? []
-      : findings
-          .filter(finding => findingPlain(finding.kind).you)
-          .slice(0, 3)
-          .map(finding => ({wait: false as const, ...finding}));
-  return [...waits.reverse(), ...found];
+      .filter(([id, ask]) => !carded.has(id) && !ask.addressee && waitsFor(s, ask.by) === 'you')
+      .map(([id, ask]) => ({who: ask.by || id, by: ask.by, since: ask.since, text: codeParts(headingOf(id, ask, s.tasks)).join('')})),
+  ].reverse();
+}
+
+/** A finding's own address on the Findings tab. */
+export const findingKey = ({kind, subject}: {kind: string; subject: string}) => `${kind} ${subject}`;
+
+/**
+ * The one line on the findings only the person can handle (#2881), in the Inbox and above the
+ * other tabs: what was found, what that asks of them, and where "Open" goes. The Findings tab
+ * shows each itself.
+ */
+export function fleetAlarm(findings: Finding[], tab: string): {found: string; then: string; to: string} | null {
+  if (tab === 'findings') return null;
+  const you = findings.filter(finding => findingPlain(finding.kind).you);
+  if (!you.length) return null;
+  if (you.length > 1) return {found: `${you.length} things only you can fix`, then: '', to: '#findings'};
+  const to = `#findings/${encodeURIComponent(findingKey(you[0]!))}`;
+  if (you[0]!.kind === 'bug') return {found: 'agent-fleet found a bug in itself.', then: 'Only you can report it.', to};
+  const {who, next} = findingPlain(you[0]!.kind);
+  const first = next.split(/(?<=\.) |; /)[0]!.replaceAll('`', '').replace(/\.?$/, '.');
+  return {found: 'One finding needs you:', then: who ? first : `${you[0]!.kind}.`, to};
+}
+
+/**
+ * The page where the person reports a bug the fleet caught. Opening it sends its address to
+ * GitHub before they have read a word, and the finding's detail can hold a process's command
+ * line: so only our own fixed words go, and the detail is read to pick between them.
+ */
+export function reportAddress(detail: string): string {
+  const which = detail.startsWith('fleet bug: marked to live agent')
+    ? 'a process marked to a live agent was proved an orphan'
+    : 'a bug agent-fleet caught in itself';
+  const body = `agent-fleet reports: ${which}.\n\nAdd what you may share: the finding stands on your board under Findings.`;
+  return `https://github.com/kirmalyshev/agent-fleet/issues/new?${new URLSearchParams({title: which[0]!.toUpperCase() + which.slice(1), body})}`;
 }

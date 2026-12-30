@@ -131,6 +131,60 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
     });
 }
 
+/// Removes a rig's folder, which a stand-in may still be starting in: under another name no
+/// script finds it, as each writes by the whole old path (#2306).
+fn remove_rig_folder(dir: &Path) {
+    let mut gone = dir.as_os_str().to_owned();
+    gone.push(".gone");
+    let gone = std::path::PathBuf::from(gone);
+    // lint-allow(proof): only the temp folder the rig made, renamed just before, in a test
+    let removed = std::fs::rename(dir, &gone).and_then(|()| std::fs::remove_dir_all(&gone));
+    if let Err(e) = removed
+        && !std::thread::panicking()
+    {
+        let left: Vec<_> = [dir, &gone]
+            .into_iter()
+            .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+            .map(|f| f.path())
+            .collect();
+        panic!("cannot remove {}: {e}; left: {left:?}", dir.display());
+    }
+}
+
+/// `TempDir` says nothing when it cannot remove its folder.
+impl Drop for Rig {
+    fn drop(&mut self) {
+        remove_rig_folder(self.dir.path());
+    }
+}
+
+/// A script that outlives its test makes `args` anew while the folder is removed. The files
+/// make the removal long enough for that to happen.
+#[test]
+fn a_rigs_folder_goes_while_a_script_still_writes_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..5000 {
+        std::fs::write(dir.path().join(i.to_string()), "").unwrap();
+    }
+    let writer = std::process::Command::new("sh")
+        .args([
+            "-c",
+            r#"while :; do echo x >>"$1/args"; done 2>/dev/null"#,
+            "sh",
+        ])
+        .arg(dir.path())
+        .spawn()
+        .unwrap();
+    let watch = crate::test_watch::Watch::new();
+    watch.keep(writer);
+    let args = dir.path().join("args");
+    while !args.exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    remove_rig_folder(dir.path());
+    assert!(!dir.path().exists());
+}
+
 async fn rig() -> Rig {
     rig_pinging(Duration::from_secs(600)).await
 }
@@ -1298,7 +1352,7 @@ async fn a_host_of_this_computer_under_another_name_opens_here_while_it_runs() {
     };
     let flags = Default::default();
     let soon = Duration::from_millis(20);
-    crate::fleet_config::hold_flags(&data, &flags, "another", soon).await;
+    crate::fleet_config::hold_flags(&data, &flags, "another", "http://127.0.0.1:1", soon).await;
     assert!(!far().await, "another name than the one said stays far");
 
     // Its own lock: the one above is held for as long as this process runs.
@@ -1307,7 +1361,7 @@ async fn a_host_of_this_computer_under_another_name_opens_here_while_it_runs() {
     let lock = crate::fleet_config::note_flags(&data, &flags)
         .await
         .unwrap();
-    crate::fleet_config::note_here(&data, "elsewhere").unwrap();
+    crate::fleet_config::note_here(&data, "elsewhere", "http://127.0.0.1:1").unwrap();
     let mut socket = rig.open(FAR, Some("shared"), None).await.unwrap();
     hello(&mut socket).await;
     say(&mut socket, json!({"type": "text", "text": "hi", "n": 1})).await;

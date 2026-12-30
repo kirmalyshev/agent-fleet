@@ -13,7 +13,7 @@ const GAP = 8;
 /** A goal's line under its text: what waits, or a tag. `asks`: it is a new goal that asks. */
 export function says(r: GoalRow): {wait?: string; asks?: boolean; still?: number; nobody?: boolean} {
   const w = r.waits;
-  const wait = !w ? undefined : w.ask === 'accept' ? 'Accept it?' : w.ask === 'close' ? 'Close it?' : w.ask === 'change' ? 'Change it?' : `${w.n} wait${w.n === 1 ? 's' : ''} for you`;
+  const wait = !w ? undefined : w.ask === 'accept' ? 'Start it?' : w.ask === 'close' ? 'Close it?' : w.ask === 'change' ? 'Change it?' : `${w.n} wait${w.n === 1 ? 's' : ''} for you`;
   return {wait, asks: w?.ask === 'accept', still: r.stillDays || undefined, nobody: !r.lead};
 }
 

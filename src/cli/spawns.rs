@@ -101,11 +101,21 @@ pub(crate) async fn sample_agent(
         ..Default::default()
     };
     let d = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name())?;
-    println!(
-        "Starting an agent on {repo}: {} (profile {}) on {}. It analyses read-only, reports and \
-         proposes; it builds only what the owner accepts, in a draft pull request.",
+    // Another host prepares the worktree by its own fleet.toml.
+    let checkout = crate::fleet_config::machine_dir(&ctx.cli.instance)
+        .filter(|_| d.host == ctx.host_name())
+        .and_then(|m| crate::fleet_config::registered(&m).ok()?.remove(&repo));
+    let ready = match &checkout {
+        Some(at) => {
+            crate::repo_scripts::check(at, Some(&cfg), crate::repo_scripts::Script::Ready).await
+        }
+        None => crate::repo_scripts::Found::Unknown,
+    };
+    let whom = format!(
+        "{} (profile {}) on {}",
         cfg.profiles[&d.profile].kind, d.profile, d.host
     );
+    println!("{}", sample_says(&repo, &whom, &ready));
     if !yes {
         use std::io::{IsTerminal, Write};
         if !std::io::stdin().is_terminal() {
@@ -129,6 +139,24 @@ pub(crate) async fn sample_agent(
     Ok(Some(sample_spawn(
         &repo, &name, &brief, &d.profile, &d.host,
     )?))
+}
+
+/// What `repo sample` says before its yes: the agent is an ordinary one, so what it is asked to
+/// leave alone is only asked, and a spawn runs the repository's own `ready` (#2895).
+fn sample_says(repo: &str, whom: &str, ready: &crate::repo_scripts::Found) -> String {
+    let first = match ready {
+        crate::repo_scripts::Found::Uses(command) => {
+            format!("the fleet first runs this repository's own `{command}`")
+        }
+        _ => "the fleet first runs this repository's own command to prepare one, if it finds one"
+            .to_string(),
+    };
+    format!(
+        "This starts an agent on {repo}: {whom}. It works in a new worktree, where {first}. It is \
+         asked to look first: change nothing, run none of the repository's commands, report and \
+         propose. Then it builds only what you accept, in a draft pull request. It is only asked: \
+         nothing holds it to that."
+    )
 }
 
 /// The brief that goes to the agent: the one in the binary, for `repo`, reporting to `lead`. A
@@ -919,11 +947,16 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
         set,
         worktree,
         fresh,
+        dry_run,
     } = &ctx.cli.cmd
     else {
         unreachable!()
     };
-    let state = ctx.state().await?;
+    // A handoff is refused without the hub, and folding the replica may write to it.
+    let state = match dry_run {
+        true => ctx.state_waiting().await?,
+        false => ctx.state().await?,
+    };
     let Some((_, sp)) =
         state::find_spawn_entry(&state, agent).map(|(id, sp)| (id.clone(), sp.clone()))
     else {
@@ -1013,15 +1046,68 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
     for w in &warnings {
         eprintln!("warning: {w}");
     }
-    let id = ctx
-        .write(Envelope::new(
-            ctx.me().await?,
-            &sp.project,
-            Known::SpawnRequested(Box::new(req)),
-        ))
-        .await?;
+    // Everything above only reads; the dry run ends where the writing begins.
+    let dry = dry_run.then(|| handoff_dry_run(&sp.request, &req, &cfg.profiles[&to]));
+    let request = Envelope::new(
+        ctx.me().await?,
+        &sp.project,
+        Known::SpawnRequested(Box::new(req)),
+    );
+    if let Some(said) = dry {
+        ctx.client()?.check(&request)?;
+        print!("{said}");
+        return Ok(());
+    }
+    let id = ctx.write(request).await?;
     spawn::wait_result(&ctx.client()?, &id).await?;
     Ok(())
+}
+
+/// What `handoff --dry-run` prints of the request `req` that would replace `old`.
+fn handoff_dry_run(
+    old: &SpawnRequested,
+    req: &SpawnRequested,
+    prof: &crate::fleet_config::Profile,
+) -> String {
+    let model = crate::starts::model_of(&prof.args)
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "not known: the profile's args have no --model".into());
+    let name = match req.takes_name {
+        Some(true) => format!(
+            "{}, then {} once it is up",
+            req.name,
+            agent_id::short(&old.agent)
+        ),
+        _ => req.name.clone(),
+    };
+    let place = match &req.worktree {
+        Some(tree) => format!("{tree} on {}", req.branch),
+        None => format!("a new worktree on {}", req.branch),
+    };
+    let level = req.level.map_or(String::new(), |l| l.to_string());
+    format!(
+        "dry run: nothing was asked for, nothing was written
+handoff   {}
+profile   {} (kind {})
+model     {model}
+host      {}
+session   {}
+name      {name}
+place     {place}
+level     {level}
+lead      {}
+not known: the host's limits. The host checks them, and the tree on its disk once more, when it takes the request, and may still refuse
+--- brief ---
+{}
+",
+        old.agent,
+        req.profile,
+        prof.kind,
+        req.host,
+        req.session,
+        req.lead.as_deref().unwrap_or("nobody"),
+        req.brief.trim_end(),
+    )
 }
 
 /// Whether `text` tells its reader to ask the operator, rather than not to.
@@ -1321,6 +1407,17 @@ mod sample_tests {
         assert_eq!(brief, Some("/b.md".into()));
         assert_eq!(host.as_deref(), Some("h"));
         assert!(no_queue);
+    }
+
+    #[test]
+    fn before_the_yes_it_says_what_runs_and_what_is_only_asked() {
+        use crate::repo_scripts::Found;
+        let said = sample_says("o/demo", "claude", &Found::Uses("./dev setup".into()));
+        assert!(said.contains("first runs this repository's own `./dev setup`"));
+        assert!(said.contains("nothing holds it to that"), "{said}");
+        assert!(!said.contains("read-only"), "{said}");
+        let said = sample_says("o/demo", "claude", &Found::Unknown);
+        assert!(said.contains("if it finds one"), "{said}");
     }
 
     #[test]

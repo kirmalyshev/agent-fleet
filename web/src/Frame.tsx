@@ -45,6 +45,7 @@ import {keyFor} from './keys.ts';
 import {age, inboxCount, type Board} from './board.ts';
 import {kanbanCards, type Fleet} from './kanban.ts';
 import {hasGoals} from './goals.ts';
+import {findingPlain} from './findings.ts';
 import {useTaskTruth} from './GiveTask.tsx';
 import {HasStart, StartButton, StartNew} from './StartNew.tsx';
 import {folded} from './answers.ts';
@@ -110,7 +111,7 @@ function looksOf(board: Board): Partial<Record<Tab, boolean>> {
     goals: !!goals && goals.counts.still + goals.counts.nobody > 0,
     agents: blocked.some(card => card.agent !== undefined),
     kanban: blocked.length > 0,
-    findings: findings.length > 0,
+    findings: findings.some(f => findingPlain(f.kind).you),
   };
 }
 
@@ -478,7 +479,7 @@ export function Frame({
           live.data && (
             <>
               {live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
-              <Alerts board={live.data} tab={tab} />
+              <Alerts board={live.data} tab={tab} token={token} />
             </>
           )
         }>

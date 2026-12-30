@@ -727,6 +727,16 @@ enum Post {
     Transient(String),
 }
 
+/// The hub's `/state`. A hub that has not the mend of #2923 writes `since` twice for an agent
+/// past a prompt, which no derived reader takes: read through a map, where the later one stands.
+fn read_state(body: &[u8]) -> serde_json::Result<State> {
+    serde_json::from_slice(body).or_else(|e| {
+        serde_json::from_slice::<Value>(body)
+            .and_then(serde_json::from_value)
+            .map_err(|_| e)
+    })
+}
+
 impl Client {
     /// `base` is the hub's URL, or a comma-separated list of them (`Hubs`).
     pub fn new(base: &str, token: String, spool: PathBuf) -> Self {
@@ -1106,7 +1116,7 @@ impl Client {
     }
 
     /// The hub's own write rules, applied locally.
-    fn check(&self, e: &Envelope<Known>) -> Result<Value> {
+    pub(crate) fn check(&self, e: &Envelope<Known>) -> Result<Value> {
         let raw = serde_json::to_value(e)?;
         if let Err(r) = crate::event::parse_strict(&raw) {
             bail!("invalid event, not sent: {r:?}");
@@ -1553,14 +1563,14 @@ impl Client {
             .get(CONTENT_ENCODING)
             .is_some_and(|e| e == "gzip");
         let body = res.bytes().await?;
-        let mut state: State = if gzip {
+        let mut state = if gzip {
             let mut plain = Vec::new();
             flate2::read::GzDecoder::new(&body[..])
                 .read_to_end(&mut plain)
                 .context("unpack the hub's state")?;
-            serde_json::from_slice(&plain)?
+            read_state(&plain)?
         } else {
-            serde_json::from_slice(&body)?
+            read_state(&body)?
         };
         state.read_starts();
         Ok(state)
@@ -1764,6 +1774,31 @@ fn take_frames(buf: &mut Vec<u8>) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    /// #2923: the `/state` of a hub without the mend holds `since` twice for an agent past a
+    /// prompt. It is read, and any other fault is still the error.
+    #[test]
+    fn a_state_with_two_since_keys_is_read() {
+        use crate::state::{PromptPhase, State, prompts_tests};
+        let (mut s, _) = prompts_tests::case();
+        let working = prompts_tests::state(70, crate::event::AgentState::Working);
+        s.apply(&working);
+        let id = prompts_tests::A;
+        let phase = s.prompts[id].phase;
+        assert!(matches!(phase, PromptPhase::Working { .. }), "{phase:?}");
+        let old = serde_json::to_string(&s)
+            .unwrap()
+            .replace("\"working_since\":", "\"since\":");
+        assert!(serde_json::from_str::<State>(&old).is_err());
+        let back = super::read_state(old.as_bytes()).unwrap();
+        assert!(matches!(
+            back.prompts[id].phase,
+            PromptPhase::Working { prompted: true, .. }
+        ));
+        assert_eq!(back.agents, s.agents);
+        let bad = super::read_state(b"{\"hosts\":3}").unwrap_err();
+        assert!(bad.to_string().contains("integer `3`"), "{bad}");
+    }
+
     use super::*;
     use crate::event::*;
     use crate::hub::{Hub, router};

@@ -1133,6 +1133,7 @@ profile = "devin"
         let host = |load5, cores, disk_free| crate::state::Host {
             session: String::new(),
             with_cleanup: Vec::new(),
+            rotate_refused: Vec::new(),
             disk_free,
             disk_total: 100_000_000_000,
             agents: 0,

@@ -78,7 +78,10 @@ pub(crate) enum Gate {
 pub(crate) struct Floors {
     /// An older report is none.
     pub stale: chrono::Duration,
-    /// In the order they are checked.
+    /// The names of the windows the floors are of start with this. A report must have one of
+    /// them, and none that no floor knows: that may be a known one, renamed.
+    pub group: &'static str,
+    /// In the order they are checked. One the report does not have is not asked for.
     pub windows: &'static [Floor],
 }
 
@@ -91,10 +94,6 @@ pub(crate) struct Floor {
     pub min_left: f64,
     /// Less is enough when the window resets within this.
     pub near_reset: Option<chrono::Duration>,
-    /// `Some(prefix)`: a report without this window passes this floor, and the others decide.
-    /// Not when it has a window named `prefix…` that no floor knows: that may be this one,
-    /// renamed. `None`: a report without it is refused.
-    pub may_be_absent: Option<&'static str>,
 }
 
 /// Where a profile sends its requests, and the variable that holds the key for it.

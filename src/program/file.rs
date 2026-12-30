@@ -114,6 +114,7 @@ const CAREFUL: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    asking: super::Asking::NONE,
     detaching: None,
     commands: Commands {
         admin: &[],
@@ -135,6 +136,9 @@ struct File {
     offered: Option<Offered>,
     /// What Shift+Enter types for it.
     newline: Option<String>,
+    /// The arguments of each permission level above its default, lowest first.
+    #[serde(default)]
+    levels: Vec<Vec<String>>,
     coordinator: Option<Coordinate>,
     #[serde(default)]
     screen: ScreenFile,
@@ -179,6 +183,19 @@ fn words(what: &str, words: &[String]) -> Result<&'static [&'static str]> {
 
 fn phrases(what: &str, sets: &[Vec<String>]) -> Result<Phrases> {
     let sets = sets.iter().map(|s| words(what, s));
+    Ok(Box::leak(sets.collect::<Result<Vec<_>>>()?.into()))
+}
+
+/// Arguments, kept as written: unlike a screen's words, their case matters.
+fn phrases_as_written(sets: &[Vec<String>]) -> Result<Phrases> {
+    let sets = sets.iter().map(|set| {
+        ensure!(
+            !set.is_empty() && set.len() <= 2,
+            "levels: a level is one argument, or a flag and its value"
+        );
+        let set: Vec<&'static str> = set.iter().map(|a| leak(a)).collect();
+        Ok(&*Box::leak(set.into_boxed_slice()))
+    });
     Ok(Box::leak(sets.collect::<Result<Vec<_>>>()?.into()))
 }
 
@@ -290,6 +307,10 @@ fn parse(kind: &str, text: &str, shipped: bool) -> Result<Program> {
         },
         screen,
         newline: file.newline.as_deref().map(leak),
+        asking: super::Asking {
+            levels: phrases_as_written(&file.levels)?,
+            ..super::Asking::NONE
+        },
         ..CAREFUL
     })
 }
@@ -437,6 +458,7 @@ mod tests {
             sign_in,
             skills,
             token_log: _,
+            asking,
         } = parse(kind, text, true).unwrap();
         assert_eq!((k, process), ("omp", "omp"));
         assert!(offered == Offer::Alone && !queues_input && !takes_in);
@@ -445,6 +467,11 @@ mod tests {
         assert!(compaction == Compaction::Before);
         assert!(cache_dir.is_none() && ends_turn_with.is_none() && sign_in.is_none());
         assert!(version_of.is_none() && detaching.is_none() && skills.is_none());
+        assert_eq!(
+            asking.level(&["--approval-mode".into(), "yolo".into()]),
+            "--approval-mode yolo"
+        );
+        assert!(!asking.signalled && asking.questions.is_empty());
 
         let ProgramScreen {
             blocking,

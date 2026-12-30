@@ -9,6 +9,7 @@ mod test_watch;
 
 mod adopt;
 mod agent_id;
+mod asking;
 mod asklog;
 mod assess;
 mod batch;
@@ -136,6 +137,7 @@ mod tokens;
 mod top;
 mod transcripts;
 mod tree;
+mod tree_hook;
 mod treelock;
 mod tui;
 mod typed;
@@ -330,7 +332,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             seat::hooked(&paths.dir, seat::var);
         }
         match cmd {
-            HookCmd::Bash { grok } => {
+            HookCmd::Bash { grok, agy } => {
+                // How this program reads a refusal.
+                let refuse = |why: &str| -> ! {
+                    if *agy {
+                        println!("{}", kill::agy_deny(why));
+                        std::process::exit(0);
+                    }
+                    eprintln!("{why}");
+                    std::process::exit(2);
+                };
                 let mut input = String::new();
                 let read = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
                 if *grok {
@@ -341,34 +352,39 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         .and_then(|_| kill::from_grok(&input, grok_home.as_deref()));
                     match known {
                         Ok(known) => input = known,
-                        Err(why) => {
-                            eprintln!("{why}");
-                            std::process::exit(2);
-                        }
+                        Err(why) => refuse(why),
+                    }
+                } else if *agy {
+                    let known = read
+                        .map_err(|_| kill::AGY_UNKNOWN_CALL)
+                        .and_then(|_| kill::from_agy(&input));
+                    match known {
+                        Ok(Some(known)) => input = known,
+                        // Nothing printed: `allow`, and a JSON with no decision, would approve
+                        // what agy itself would ask about.
+                        Ok(None) => std::process::exit(0),
+                        Err(why) => refuse(why),
                     }
                 } else {
                     read?;
                 }
                 if let Some(msg) = kill::hook(&input) {
-                    eprintln!("{msg}");
-                    std::process::exit(2);
+                    refuse(&msg);
                 }
                 let queue = paths
                     .as_ref()
                     .map(|p| crate::heavy::data_root(&p.dir, &cli.instance));
                 if let Some(msg) = kill::heavy_guard(&input, queue.as_deref()) {
-                    eprintln!("{msg}");
-                    std::process::exit(2);
+                    refuse(&msg);
                 }
                 // A pane in the repository's own checkout — a lead's, by default — shares it
                 // with the deployed binary and every in-place agent: nothing in it moves HEAD.
                 // The pane lookup runs only when a move was found, so plain calls pay nothing.
                 if let Some(msg) = kill::checkout_guard(&input).await {
-                    eprintln!("{msg}");
-                    std::process::exit(2);
+                    refuse(&msg);
                 }
                 if let Some((w, agent, pane)) = kill::herdr_hook(&input).await {
-                    eprintln!("{}", kill::pane_refusal(&w, &agent, &pane));
+                    let why = kill::pane_refusal(&w, &agent, &pane);
                     if let Some(paths) = &paths {
                         let record = kill::pane_refused(host_name(&cli), pane, agent, &w);
                         let body = Known::PaneRefused(record);
@@ -382,7 +398,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         )
                         .await;
                     }
-                    std::process::exit(2);
+                    refuse(&why);
                 }
             }
             HookCmd::Statusline { line, cmd } => {
@@ -538,6 +554,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     if let Cmd::Rules { .. } = &cli.cmd {
         let paths = Paths::resolve(&cli.instance)?;
         return cli::rules::run(&Ctx { cli, paths }).await;
+    }
+    if let Cmd::Handoff { dry_run: true, .. } = &cli.cmd {
+        let paths = Paths::resolve(&cli.instance)?;
+        return cli::spawns::handoff(&Ctx { cli, paths }).await;
     }
     if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
         return machine_config(&cli).await;
@@ -859,6 +879,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     socket_flag,
                     tmux.as_deref(),
                     config_dir.as_deref(),
+                    &ctx.cli.instance,
                 ) {
                     bail!(
                         "a scratch host (its data dir {} is inside {}) does not start: {why}",
@@ -921,7 +942,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             };
             // Held while this host runs; the exec of a self-update lets it go and takes it anew.
             let every = std::time::Duration::from_secs(5);
-            crate::fleet_config::hold_flags(&cfg.data_dir, &cfg.checkouts, &cfg.host, every).await;
+            let hub = ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url());
+            let (dir, flags) = (&cfg.data_dir, &cfg.checkouts);
+            crate::fleet_config::hold_flags(dir, flags, &cfg.host, &hub, every).await;
             // The chat's folder, for a seated coordinator (#2227). Written again at each
             // start when the program's path or the hooks changed.
             if let Err(e) = cmdline::this_exe().and_then(|exe| {
@@ -1612,7 +1635,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 let (host, data) = (ctx.host_name(), &ctx.paths.dir);
                 let refused = rotate::refused_rotations(&state, &host, data, &d, now);
-                f.extend(doctor::rotate_refused_findings(refused));
+                let here = doctor::rotate_refused_here(refused, &f);
+                f.extend(here);
             }
             let listed = state.coordinator().is_some();
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));

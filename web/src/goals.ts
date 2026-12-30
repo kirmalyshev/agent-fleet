@@ -77,6 +77,10 @@ export type GoalRow = {
   id: string;
   project: string;
   text: string;
+  /** Of the words; absent from an older hub. */
+  version?: number;
+  /** When the coordinator was asked for a lead, while it has none. */
+  askedAt?: string;
   mark: GoalMark;
   /** Absent: nobody yet. */
   lead?: Lead;
@@ -85,7 +89,7 @@ export type GoalRow = {
   behind?: {works: number; current: number};
   /** "4 tasks not looked at since version 2". The line shows only where `behind` is not. */
   notLooked?: {tasks: number; since: number};
-  /** `ask`: the cell says "Close it?" or "Change it?" in place of the number, "Accept it?" beside
+  /** `ask`: the cell says "Close it?" or "Change it?" in place of the number, "Start it?" beside
    *  it. A proposed goal adds nothing itself, but an operator's question of one of its tasks
    *  counts as anywhere: `{n: 1, ask: 'accept'}`; with none, `n` is 0.
    *  `accept` is a proposed goal and only that: it draws with a mark and a tag of its own, and
@@ -103,6 +107,8 @@ export type GoalProject = {
   name: string;
   /** Who is named to lead it, above the leads of its goals. */
   lead?: Lead;
+  /** Its Rules screen answers. */
+  rules?: true;
   /** `made` is absent while the hub still reads its decision book: draw no number. */
   decisions: {open: number; made?: number};
   noGoal: {open: number; working: number};

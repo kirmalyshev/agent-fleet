@@ -167,16 +167,20 @@ impl Report {
 }
 
 /// What `--check` and a finished `setup` say of a repository's own scripts.
-fn scripts_line(slug: &str, word: &str) -> Line {
+fn scripts_line(slug: &str, word: &str, has_dev_clean: bool) -> Line {
     let check = format!("(`agent-fleet repo check {slug}`)");
     match word {
         crate::repo_scripts::BROKEN => note(format!("{slug}: {word} {check}")),
-        crate::repo_scripts::NO_CLEANUP => fyi(format!(
-            "{slug}: when an agent is closed, only its folder is deleted. If your project \
-             makes more (a database, containers), a script of yours can clean it up: \
-             {}",
-            crate::repo_scripts::SCRIPTS_GUIDE
-        )),
+        crate::repo_scripts::NO_CLEANUP => {
+            let why = match has_dev_clean {
+                true => "the fleet does not use `./dev clean`, which seems to be there",
+                false => "the fleet knows of no command that cleans it up",
+            };
+            fyi(format!(
+                "{slug}: when an agent is closed, only its folder is deleted. If your project \
+                 makes more (a database, containers), it stays: {why} {check}"
+            ))
+        }
         _ => fyi(format!("{slug}: {word} {check}")),
     }
 }
@@ -457,8 +461,14 @@ fn settings(dir: &Path) -> Vec<Line> {
     }
     let read = fleet_config::mux_kind(dir).and_then(|_| fleet_config::registered(dir).map(drop));
     vec![match read {
+        // A fleet set up by an older program has no rules.md, and a start then takes no rules
+        // of the person's: it is named where it is, and is no fault where it is not.
         Ok(()) => good(format!(
-            "fleet.toml, brief.md and coordinator.md in {}",
+            "{} in {}",
+            match dir.join(crate::roles::RULES).is_file() {
+                true => "fleet.toml, brief.md, coordinator.md and rules.md",
+                false => "fleet.toml, brief.md and coordinator.md",
+            },
             dir.display()
         )),
         Err(e) => fix(format!(
@@ -648,7 +658,8 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
     for (slug, co) in looked.repos.iter().filter(|(_, co)| co.is_dir()) {
         let found = crate::repo_scripts::check_all(co, Some(&dir)).await;
         let word = crate::repo_scripts::word(&found);
-        scripts.push(scripts_line(slug, word));
+        let has_dev_clean = (found.iter()).any(|(_, f)| *f == crate::repo_scripts::Found::DevClean);
+        scripts.push(scripts_line(slug, word, has_dev_clean));
     }
     if !scripts.is_empty() {
         report.0.push(("Repositories", scripts));
@@ -708,10 +719,18 @@ mod tests {
         assert_eq!(shown(note("a")), "  ! a\n");
         assert_eq!(shown(fyi("b")), "  · b\n");
         assert_eq!(shown(pending("c")), "  … c\n");
-        let none = shown(scripts_line("o/r", crate::repo_scripts::NO_CLEANUP));
+        let none = |seen| shown(scripts_line("o/r", crate::repo_scripts::NO_CLEANUP, seen));
+        let (seen, none) = (none(true), none(false));
+        assert!(seen.contains("does not use `./dev clean`"), "{seen}");
+        assert!(!seen.contains("knows of no command"), "{seen}");
         assert!(none.starts_with("  · o/r: when an agent is closed, only its folder is deleted."));
-        assert!(none.ends_with("#a-repositorys-own-scripts\n"), "{none}");
-        assert!(shown(scripts_line("o/r", crate::repo_scripts::BROKEN)).starts_with("  ! o/r"));
+        assert!(
+            none.ends_with("cleans it up (`agent-fleet repo check o/r`)\n"),
+            "{none}"
+        );
+        assert!(
+            shown(scripts_line("o/r", crate::repo_scripts::BROKEN, false)).starts_with("  ! o/r")
+        );
     }
 
     /// #2227: the way into the chat waits for a service move to be at rest.
@@ -722,6 +741,23 @@ mod tests {
         let attempt = run::take_over(dir.path()).unwrap();
         run::enter(dir.path(), attempt, shift::At::Written).unwrap();
         assert!(services_at_rest(dir.path()).is_err());
+    }
+
+    #[test]
+    fn rules_md_is_named_where_it_is_and_no_fault_where_it_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        setup::init(dir.path(), &["claude"]).unwrap();
+        let shown = || settings(dir.path())[0].render(false);
+        let at = dir.path().display();
+        assert_eq!(
+            shown(),
+            format!("  ✓ fleet.toml, brief.md, coordinator.md and rules.md in {at}\n")
+        );
+        std::fs::remove_file(dir.path().join("rules.md")).unwrap();
+        assert_eq!(
+            shown(),
+            format!("  ✓ fleet.toml, brief.md and coordinator.md in {at}\n")
+        );
     }
 
     fn found(kind: &'static str, signed_in: Option<bool>) -> Found {

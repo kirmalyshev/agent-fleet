@@ -1296,6 +1296,11 @@ impl TellKind {
         (Self::HighLoad, "HIGH-LOAD"),
     ];
 
+    /// A kind that asks for an answer: it waits for one until the reader reports.
+    pub fn asks(self) -> bool {
+        matches!(self, Self::Ask | Self::Question | Self::Blocked)
+    }
+
     /// The wire spelling of a named kind; `Other` has none, so naming it fails the build.
     pub const fn wire(self) -> &'static str {
         let mut i = 0;
@@ -1699,6 +1704,19 @@ pub struct HostHealth {
     /// older host: the list reported before stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub programs: Option<Vec<HostProgram>>,
+    /// The leads on this host that are due to hand themselves over and are not asked, as the
+    /// handover would be refused (#2791); empty: none. Absent from an older host, and from a
+    /// report that did not look. Nothing writes it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate_refused: Option<Vec<RotateRefused>>,
+}
+
+/// A lead that its host does not ask to hand itself over, and why the handover would be refused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateRefused {
+    pub agent: String,
+    pub why: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2372,7 +2390,8 @@ pub struct AskAnswered {
     pub approves: Option<String>,
     /// The `msg.sent` that carries the answer to the asker.
     pub msg: String,
-    /// The operator's tick "the asker should have answered this without me" (#1741); absent: not
+    /// The asker should have answered this without the operator (#1741; `true` since #2881 only
+    /// on a card sent back to the lead); absent: not
     /// asked, which is neither yes nor no. Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avoidable: Option<bool>,
@@ -2813,7 +2832,7 @@ pub struct AgentSignal {
     /// The agent program, e.g. `claude`; a plain string, so a new program needs no schema change.
     pub program: String,
     /// What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,
-    /// `question`, `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,
+    /// `question`, `asked` (the tool a permission is asked for), `sandbox` (why it has none; no `detail`: it has one), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,
     /// `turn_end`.
     pub signal: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

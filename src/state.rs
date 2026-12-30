@@ -64,8 +64,11 @@ mod mail;
 mod org;
 mod peers;
 pub(crate) mod pr;
+mod prompts;
 mod proofs;
 mod proposals;
+#[cfg(test)]
+mod reads_back_tests;
 pub(crate) mod repeats;
 mod restarts;
 mod retire;
@@ -82,10 +85,15 @@ pub(crate) use mail::*;
 pub(crate) use org::*;
 pub(crate) use peers::*;
 pub(crate) use pr::*;
+#[cfg(test)]
+pub(crate) use prompts::tests as prompts_tests;
+pub(crate) use prompts::*;
 pub(crate) use proofs::*;
 pub(crate) use proposals::*;
 pub(crate) use retire::*;
 pub(crate) use spawns::*;
+#[cfg(test)]
+pub(crate) use succession::tests as succession_tests;
 pub(crate) use succession::*;
 pub(crate) use tasks::*;
 #[cfg(test)]
@@ -172,6 +180,10 @@ pub struct State {
     /// lead: what answers a question it put to its lead (#2714).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lead_told: BTreeMap<String, DateTime<Utc>>,
+    /// The part of `told` that asks for an answer (`TellKind::asks`): what still waits for one
+    /// once its lead asks to retire it (#2891).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asked: BTreeMap<String, DateTime<Utc>>,
     /// The first `READY` each up agent sent in this incarnation: what it delivered. One
     /// implementer, one PR: the hub assigns an implementer that delivered no other task (#457).
     /// Gone when its life ends.
@@ -181,6 +193,18 @@ pub struct State {
     #[serde(flatten, with = "crate::idle_state::wire")]
     #[schemars(with = "crate::idle_state::Wire")]
     pub idle: BTreeMap<String, Episode>,
+    /// The clock of each agent that met a prompt of its program (#2891).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompts: BTreeMap<String, Prompted>,
+    /// The permission prompts of each agent's life (#2894).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub permission_asks: BTreeMap<String, PermissionAsks>,
+    /// Per host, the last start that asked for a sandbox it did not get (#2890).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub no_sandbox: BTreeMap<String, NoSandbox>,
+    /// The last prompt each up agent's program said it was given (#2891).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompt_said: BTreeMap<String, PromptSaid>,
     /// Tells handed back to their sender as `UNREAD` (`escalations`), kept while they are queued.
     #[serde(default)]
     pub escalated: BTreeSet<String>,
@@ -539,6 +563,10 @@ pub struct Host {
     /// The repositories that have cleanup scripts of their own, as last looked (#1902).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with_cleanup: Vec<String>,
+    /// The leads there that are due to hand over and are not asked, as its last `host.health`
+    /// said (#2791); a report without it clears it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotate_refused: Vec<RefusedLead>,
     /// The herdr session the host runs agents in: the project of its report. It runs no other
     /// session's requests (#1902).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -547,6 +575,13 @@ pub struct Host {
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
+}
+
+/// A lead that is not asked to hand over, and why. The state's own type, as `KnownProgram` is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RefusedLead {
+    pub agent: String,
+    pub why: String,
 }
 
 /// One program of a host. The state's own type, not the event's: an older binary loads a newer
@@ -574,8 +609,8 @@ pub const AWAY_QUESTION: &str =
 /// The words while the chat a move started asks before it has taken the role.
 pub const AWAY_NEW_CHAT: &str = "the new coordinator waits for your yes in T3 Code: open the \
     chat `coordinator` and approve what it asks";
-/// The words where the chat a move started rests with nothing open and no claim: its first
-/// request was refused, or its turn or command failed. The move waits for a person until
+/// The words where the chat a move started began, and rests with nothing open and no claim: its
+/// first request was refused, or its turn or command failed. The move waits for a person until
 /// [`crate::seat_move::CLAIM_LIMIT`].
 pub const AWAY_NEW_REFUSED: &str = "the coordinator has no place yet: the new chat stopped \
     before it took it. Its first request was refused, or something failed: the chat shows which. \
@@ -1690,9 +1725,13 @@ impl State {
         self.wake_move(WakeEvent::Turn { agent });
         self.waiting.remove(agent);
         self.idle.remove(agent);
+        self.prompts.remove(agent);
+        self.permission_asks.remove(agent);
+        self.prompt_said.remove(agent);
         self.reports.remove(agent);
         self.told.remove(agent);
         self.lead_told.remove(agent);
+        self.asked.remove(agent);
         self.delivered.remove(agent);
         self.compactions.remove(agent);
         self.resets.remove(agent);
@@ -1804,6 +1843,7 @@ impl State {
             .agents
             .get(agent)
             .is_some_and(|a| a.worked.is_some() || a.state == AgentState::Working);
+        let before = self.agents.get(agent).map(|a| (a.state, a.since));
         let run = Move::Run {
             session,
             state,
@@ -1813,6 +1853,7 @@ impl State {
         if !self.agents.apply(agent, run) {
             return;
         }
+        self.prompt_state(agent, before, ts);
         if state == AgentState::Working {
             clear_asks(&mut self.waiting, &mut self.idle, agent);
             self.wake_move(WakeEvent::Turn { agent });
@@ -2042,6 +2083,11 @@ impl State {
                     self.end_life(&d.agent);
                     self.forget_rings(&d.agent);
                 }
+                // A new life has no turn behind it.
+                match old.as_ref().filter(|_| !new_incarnation) {
+                    Some(a) => self.prompt_re_up(&d.agent, (a.state, a.since), ts),
+                    None => self.prompt_state(&d.agent, None, ts),
+                }
                 // A handoff's replacement continues its predecessor's PR only once the
                 // current incarnation's handoff proof names it (#477, #553).
                 if new_incarnation {
@@ -2179,6 +2225,12 @@ impl State {
                 let key = worktree_key(&d.host, &d.path);
                 self.gone_trees.remove(&key);
                 let orphaned = self.worktrees.get(&key).and_then(|w| w.orphaned);
+                // A commit got somewhere (#2891).
+                if let Some(old) = self.worktrees.get(&key)
+                    && old.state.head != d.head
+                {
+                    self.prompt_tree_moved(&d.host, &d.path);
+                }
                 self.worktrees.insert(
                     key,
                     Worktree {
@@ -2352,6 +2404,7 @@ impl State {
             Known::AgentRenamed(_) | Known::AgentRole(_) => self.fold_org(e, k),
             Known::AgentCleared(d) => {
                 // A `/clear` keeps the life but starts a new program session.
+                self.prompts.remove(&d.agent);
                 self.drop_context(&d.agent, ts);
                 self.forget_rings(&d.agent);
                 self.note_reset(&d.agent, ts);
@@ -2409,7 +2462,22 @@ impl State {
             Known::AgentSignal(d)
                 if d.signal == "compacting" && Compaction::of(&d.program) == Compaction::After => {}
             Known::AgentSignal(d) if d.signal == "context_reset" => self.note_reset(&d.agent, ts),
+            // Before the prompt it names: no word of a stop, so it ends none.
+            Known::AgentSignal(d) if d.signal == "asked" => {
+                let tool = d.detail.as_deref().unwrap_or_default();
+                self.note_asked(&d.agent, &d.program, tool, ts);
+            }
+            // No word of a stop either (#2890).
+            Known::AgentSignal(d) if d.signal == "sandbox" => {
+                self.note_sandbox(&d.agent, d.detail.as_deref(), ts);
+            }
             Known::AgentSignal(d) => {
+                if d.signal == "permission" {
+                    self.note_prompt(&d.agent, ts);
+                }
+                if d.signal == "prompt" {
+                    self.prompt_signal(&d.agent, d.detail.is_some(), ts);
+                }
                 let proof = match Compaction::of(&d.program) {
                     Compaction::Before => "compacting",
                     Compaction::After => "compacted",
@@ -2563,6 +2631,12 @@ impl State {
                             .clone()
                             .or_else(|| before.map(|h| h.with_cleanup.clone()))
                             .unwrap_or_default(),
+                        rotate_refused: (d.rotate_refused.iter().flatten())
+                            .map(|r| RefusedLead {
+                                agent: r.agent.clone(),
+                                why: r.why.clone(),
+                            })
+                            .collect(),
                         programs: match &d.programs {
                             Some(listed) => listed
                                 .iter()
@@ -2592,7 +2666,8 @@ impl State {
                     }
                     if let Some(to) = d.to.as_deref().filter(|to| to != id) {
                         self.forget_record_by_id(id);
-                        self.rename(id, to);
+                        // Refused above when the state does not read back.
+                        let _ = self.rename(id, to);
                     }
                 }
             }
@@ -2624,6 +2699,7 @@ impl State {
                 }
                 if e.actor.kind == ActorKind::Host {
                     self.note_cards(d);
+                    self.note_asks_told(&d.reference);
                 }
                 if e.actor.kind == ActorKind::Human
                     && d.kind == "DECIDE"
@@ -2656,6 +2732,9 @@ impl State {
                         || self.chain(&to).contains(&e.actor.id.as_str())
                     {
                         self.lead_told.insert(to.clone(), ts);
+                    }
+                    if crate::event::TellKind::parse(&d.kind).asks() {
+                        self.asked.insert(to.clone(), ts);
                     }
                     self.told.insert(to, ts);
                 }
@@ -2953,6 +3032,8 @@ impl State {
             }
             // Only the recipient's own read counts: the agent `to` names, or holds as a role.
             Known::MsgRead(_) => {
+                // A read got somewhere (#2891).
+                self.prompts.remove(&e.actor.id);
                 if let Some(re) = &e.re {
                     self.peer_receipt(re, &e.actor, ts, true, true);
                 }
@@ -7096,6 +7177,7 @@ mod tests {
                     heavy: None,
                     homebrew: None,
                     with_cleanup: None,
+                    rotate_refused: None,
                     stats: uptime_s.map(|u| HostStats {
                         uptime_s: u,
                         ..HostStats::default()
@@ -7268,6 +7350,41 @@ mod tests {
         assert_eq!(report(short(t2, t2)), had(t2, &[]), "nothing to keep");
     }
 
+    /// #2791: each report says it anew, so neither an empty list nor a host rolled back to a
+    /// build without the field leaves an old one standing.
+    #[test]
+    fn host_health_names_the_leads_whose_handover_is_refused_and_the_next_report_clears_them() {
+        let old = serde_json::json!({"host": "h", "disk_free": 1, "disk_total": 2, "agents": 0});
+        let with = |list: serde_json::Value| {
+            let mut new = old.clone();
+            new["rotate_refused"] = list;
+            new
+        };
+        let refused = serde_json::json!([{"agent": "agent:h/s/lead", "why": "no profile"}]);
+        let mut s = State::default();
+        for (body, said) in [
+            (old.clone(), 0),
+            (with(refused.clone()), 1),
+            (with(serde_json::json!([])), 0),
+            (with(refused.clone()), 1),
+            (old.clone(), 0),
+        ] {
+            let health: HostHealth = serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&health).unwrap(), body);
+            s.apply(&by("host:h", Known::HostHealth(Box::new(health))).into_event());
+            let host = &s.hosts["h"];
+            assert_eq!(host.rotate_refused.len(), said, "{body}");
+            // An older snapshot has no such key, and a newer one may say more of a lead.
+            let mut kept = serde_json::to_value(host).unwrap();
+            assert_eq!(kept.get("rotate_refused").is_some(), said > 0);
+            if said > 0 {
+                assert_eq!(kept["rotate_refused"], refused);
+                kept["rotate_refused"][0]["later"] = 1.into();
+            }
+            assert_eq!(&serde_json::from_value::<Host>(kept).unwrap(), host);
+        }
+    }
+
     #[test]
     fn host_health_says_a_homebrew_install_and_an_older_report_does_not() {
         // The shape every host writes now: no `homebrew`.
@@ -7312,6 +7429,7 @@ mod tests {
                     heavy: None,
                     homebrew: None,
                     with_cleanup: None,
+                    rotate_refused: None,
                     stats: None,
                     programs: None,
                 })),
@@ -7620,6 +7738,7 @@ mod tests {
                     heavy: None,
                     homebrew: None,
                     with_cleanup: None,
+                    rotate_refused: None,
                     stats: None,
                     programs: None,
                 })),
@@ -7678,6 +7797,7 @@ mod tests {
                     heavy: None,
                     homebrew: None,
                     with_cleanup: None,
+                    rotate_refused: None,
                     stats: None,
                     programs: None,
                 })),
@@ -7741,6 +7861,7 @@ mod tests {
                 heavy: None,
                 homebrew: None,
                 with_cleanup: None,
+                rotate_refused: None,
                 stats: None,
                 programs: None,
             })),
@@ -7750,6 +7871,7 @@ mod tests {
         let host = |commit: &str| Host {
             session: String::new(),
             with_cleanup: Vec::new(),
+            rotate_refused: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -7852,6 +7974,7 @@ mod tests {
                 heavy: None,
                 homebrew: None,
                 with_cleanup: None,
+                rotate_refused: None,
                 stats: None,
                 programs: None,
             })),
@@ -7934,6 +8057,7 @@ mod tests {
             heavy: None,
             homebrew: None,
             with_cleanup: None,
+            rotate_refused: None,
             programs: None,
         }));
         let mut s = State::default();

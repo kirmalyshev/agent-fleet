@@ -288,6 +288,8 @@ pub(crate) struct Host {
     parked: Mutex<std::collections::BTreeSet<String>>,
     /// What each pane up for the task.ended retire showed, and since when (#1390).
     pub(crate) quiet: Mutex<crate::quiet::Quiet>,
+    /// What was seen of a person at the window of each agent at a prompt (#2891).
+    pub(crate) keys: Mutex<crate::quiet::Keys>,
     /// Lists a repository's open PRs for a rule's retire (#1444): `worktree::open_heads`; a
     /// test's says none.
     pub(crate) open_heads: Mutex<OpenHeads>,
@@ -775,6 +777,7 @@ impl Host {
             briefed: Default::default(),
             typing_file_said: Default::default(),
             quiet: Default::default(),
+            keys: Default::default(),
             open_heads: Mutex::new(Arc::new(if cfg!(test) {
                 |_: &str| Ok(Vec::new())
             } else {
@@ -1389,6 +1392,7 @@ impl Host {
                 heavy: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: None,
+                rotate_refused: None,
                 programs: Some(programs()),
             }))))
             .await;
@@ -1557,6 +1561,8 @@ impl Host {
                 heavy: heavy_queue(self.cfg.heavy_root.clone()).await,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
+                // Read first, written once every hub and host reads it (#2791).
+                rotate_refused: None,
                 programs: Some(programs()),
             })));
             let accepted = matches!(
@@ -3414,6 +3420,30 @@ impl Host {
         }
     }
 
+    /// A program whose own prompt outranks herdr's status (`screen::prompt_reader`): `blocked`
+    /// while the prompt stands, and what the screen shows once it is gone.
+    async fn prompt_screens(&self, s: &State) {
+        let panes: Vec<_> = self
+            .panes
+            .read()
+            .agents()
+            .filter_map(|(p, l)| {
+                let kind = s.agents.get(&l.agent)?.kind.as_deref()?;
+                let read = crate::program::screen::prompt_reader(kind)?;
+                Some((p.clone(), l.epoch, l.state, read))
+            })
+            .collect();
+        for (pane, epoch, was, read) in panes {
+            let shown = crate::stuck::screen_of(self, &pane).await;
+            let Some(state) = shown.and_then(|t| read(&t)) else {
+                continue;
+            };
+            if state != was && (state == AgentState::Blocked || was == AgentState::Blocked) {
+                self.observe_from(&pane, epoch, Some(was), state).await;
+            }
+        }
+    }
+
     /// herdr's status for some programs does not follow their screen: a Devin pane stays
     /// `working` (or turns `done`) after a rate-limit notice (#310), a Codex pane turns `done` at
     /// its usage-limit notice (#335). Each pass reads every pane whose program has a screen
@@ -3422,6 +3452,7 @@ impl Host {
     /// or `quota`, naming the reset, once per episode), `idle` at the box, `working` while it
     /// works. A pane with a dialog open is left to herdr.
     pub(crate) async fn program_screens(&self, s: &State) {
+        self.prompt_screens(s).await;
         let now = chrono::Utc::now();
         let tz = *chrono::Local::now().offset();
         let panes: Vec<(String, String, u64, AgentState, String)> = self
@@ -5315,6 +5346,29 @@ pub(crate) mod tests {
         assert!(!state().episodes.contains_key("agent:h/s/a"));
     }
 
+    /// #2891: herdr calls an agy at its file question `done`. The question on its screen
+    /// blocks it, and herdr's next `done` does not end that.
+    #[tokio::test]
+    async fn an_agy_herdr_calls_done_at_its_question_is_blocked_and_stays_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let asks = "Allow access to this file?\n> 1. Yes\n  2. No\nesc to cancel\n";
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "done", "OK", 0, "agy", (asks, false)).await;
+        let state = || host.view().unwrap().state.agents["agent:h/s/a"].clone();
+        assert!(until(|| state().state == AgentState::Done).await);
+        host.program_screens(&host.view().unwrap().state).await;
+        assert_eq!(state().state, AgentState::Blocked);
+        let since = state().since;
+        for status in ["idle", "done"] {
+            fake.set(status).await;
+        }
+        let info = json!({ "name": "a", "agent": "agy", "agent_status": "done", "pane_id": "w:1" });
+        host.agent_up("w:1", &info).await;
+        host.program_screens(&host.view().unwrap().state).await;
+        let now = state();
+        assert_eq!((now.state, now.since), (AgentState::Blocked, since));
+    }
+
     #[tokio::test]
     async fn a_devin_herdr_calls_working_is_blocked_at_a_rate_limit_then_rung_at_its_prompt() {
         // #310: herdr keeps a Devin pane `working` after a rate-limit notice. The screen decides.
@@ -6283,6 +6337,7 @@ pub(crate) mod tests {
                     heavy: None,
                     homebrew: None,
                     with_cleanup: None,
+                    rotate_refused: None,
                     programs: None,
                 })),
             )

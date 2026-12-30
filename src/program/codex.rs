@@ -72,6 +72,14 @@ pub(super) const CODEX: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    asking: super::Asking {
+        levels: &[
+            &["--approve-for-me"],
+            &["--dangerously-bypass-approvals-and-sandbox"],
+        ],
+        signalled: false,
+        questions: &[],
+    },
     detaching: None,
     commands: Commands {
         admin: &[],

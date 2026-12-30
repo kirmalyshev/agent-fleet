@@ -92,7 +92,8 @@ async fn grant(
     next: Next,
 ) -> Response {
     if !peer.still_paired() {
-        return error(StatusCode::UNAUTHORIZED, "this device was removed");
+        let no = error(StatusCode::UNAUTHORIZED, "this device was removed");
+        return crate::hub::unread::refuse(req, no).await;
     }
     req.extensions_mut().insert(operator);
     next.run(req).await

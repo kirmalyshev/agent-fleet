@@ -92,7 +92,7 @@ test('C is Start new with the focus in its field; where the page is the prompt, 
     await page.keyboard.press('c');
     await window.waitFor();
     hub.change(() => []);
-    await page.getByText('No questions for you right now.').waitFor();
+    await page.getByText('Nothing waits for you.').waitFor();
     assert.equal(await window.count(), 1);
     await page.keyboard.press('Escape');
     await window.waitFor({state: 'detached'});

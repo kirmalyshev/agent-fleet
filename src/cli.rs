@@ -418,7 +418,7 @@ pub(crate) enum Cmd {
         /// Move the hub and the host of a fleet with services back into panes. No agent is ended.
         #[arg(long, conflicts_with_all = ["check", "remove", "service", "guide", "chat_skill", "test"])]
         no_service: bool,
-        /// Run the last test: one small task through the fleet, on the plan of the agent
+        /// Run the last test: one small task through the fleet, on your own subscription to the AI
         /// program. Needs `--agreed test-task`, now or in a run before.
         #[arg(long, conflicts_with_all = ["check", "remove"])]
         test: bool,
@@ -875,7 +875,7 @@ pub(crate) enum Cmd {
     },
     /// Hand an agent's issue, branch and existing worktree to a new agent of `--to`
     /// (default: its profile's fallback; a domain lead whose profile has none keeps its own),
-    /// then close the replaced agent's pane and workspace.
+    /// then close the replaced agent's pane and workspace. `--dry-run` only says what it would do.
     Handoff {
         /// The agent: a name or full id with a spawn record.
         agent: String,
@@ -900,6 +900,10 @@ pub(crate) enum Cmd {
         /// while the branch is checked out in a live tree.
         #[arg(long)]
         fresh: bool,
+        /// Print what would be asked for (profile, model, host, worktree and the brief) or why it
+        /// is refused; write nothing and ask for nothing. The host may still refuse the real one.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Close an agent and retire its worktree, locked: real uncommitted changes stop the
     /// retire and are shown to you and the agent's lead until `--decide` says stash (a patch
@@ -937,12 +941,12 @@ pub(crate) enum Cmd {
         /// gave it up. It must be clean and pushed. An idle shell's pane in it is closed; an idle
         /// shell outside every pane is left running. Who runs it is the agent of this pane: --as
         /// is not read, so over ssh only what the operator gave up goes.
-        #[arg(long, requires = "worktree", conflicts_with = "decide")]
+        #[arg(long, requires = "worktree", conflicts_with_all = ["decide", "agent", "result", "replace_lead", "pane_only"])]
         give_up: bool,
         /// With --give-up: the tree is on this other host. Asks that host through the hub, waits
         /// for its answer and prints it; the path is that machine's. It judges the asker by the
         /// same record: the agent of this pane, else this machine's host. --as is not read.
-        #[arg(long, requires = "give_up", value_name = "HOST")]
+        #[arg(long, requires = "give_up", value_name = "HOST", conflicts_with_all = ["decide", "agent", "result", "replace_lead", "pane_only"])]
         host: Option<String>,
         /// What to do with real uncommitted changes: delete, keep, or stash.
         #[arg(long)]
@@ -1074,14 +1078,16 @@ pub(crate) enum Cmd {
         /// of one PR.
         #[arg(long, conflicts_with_all = ["sha", "allow_pin_rewind", "skip_review"])]
         batch: bool,
-        /// The most PRs one batch takes.
-        #[arg(long, default_value_t = 4, requires = "batch")]
-        max: usize,
+        // No `requires = "batch"` on these three: clap drops one whose argument conflicts with one
+        // given, as `--batch` does with the sha (#2906). `cli::merges::batch_only` refuses.
+        /// The most PRs one batch takes [default: 4].
+        #[arg(long)]
+        max: Option<usize>,
         /// The batch's PRs, merged in this order; one that may not is said and left out.
-        #[arg(long, value_delimiter = ',', value_name = "PR", requires = "batch")]
+        #[arg(long, value_delimiter = ',', value_name = "PR")]
         only: Vec<u64>,
         /// Print the batch this run would take, and do nothing.
-        #[arg(long, requires = "batch")]
+        #[arg(long)]
         dry_run: bool,
         /// Let a submodule pin move backwards, with the reason printed.
         #[arg(long, value_name = "REASON")]
@@ -1224,10 +1230,10 @@ pub(crate) enum Cmd {
         #[arg(long, value_name = "HUB_DB", requires_all = ["from", "to"], conflicts_with = "log")]
         wakes: Option<PathBuf>,
         /// Start of the `--wakes` window, RFC 3339 (`2026-12-16T20:37:00Z`).
-        #[arg(long, value_parser = parse_time, requires = "wakes")]
+        #[arg(long, value_parser = parse_time, requires = "wakes", conflicts_with_all = ["log", "flow", "disk", "did", "tokens", "per_pr"])]
         from: Option<chrono::DateTime<chrono::Utc>>,
         /// End of the `--wakes` window, RFC 3339.
-        #[arg(long, value_parser = parse_time, requires = "wakes")]
+        #[arg(long, value_parser = parse_time, requires = "wakes", conflicts_with_all = ["log", "flow", "disk", "did", "tokens", "per_pr"])]
         to: Option<chrono::DateTime<chrono::Utc>>,
         /// The root digest window `--wakes` replays, in seconds (`[tells] digest_sec`).
         #[arg(long, default_value_t = 300, requires = "wakes")]
@@ -1508,10 +1514,10 @@ pub(crate) enum RepoCmd {
         #[arg(long, value_parser = ["gitlab", "onedev", "none"])]
         forge: Option<String>,
         /// The project's address there, `https://<server>/<project path>`.
-        #[arg(long, requires = "forge")]
+        #[arg(long, requires = "forge", conflicts_with = "no_forge")]
         url: Option<String>,
         /// A job a merge wants a green build of; repeatable. With none, nothing is merged there.
-        #[arg(long = "required-job", requires = "forge")]
+        #[arg(long = "required-job", requires = "forge", conflicts_with = "no_forge")]
         required_jobs: Vec<String>,
     },
     /// The connected repositories, their checkouts and a word on their scripts.
@@ -1524,14 +1530,15 @@ pub(crate) enum RepoCmd {
         /// `owner/repo` [default: every connected one].
         repo: Option<String>,
     },
-    /// Which of the scripts the fleet calls (`.agent-fleet/ready.sh`, `retire.sh`, `clean.sh`,
-    /// `left.sh`) a repository has, and why one is not usable. Runs none of them.
+    /// Which command of a repository the fleet uses to prepare a new worktree, clean up after a
+    /// worktree, clean leftovers and list what is left, and why one cannot be used. "Not known":
+    /// the fleet uses none, and the repository may still have one. Runs none of them.
     Check {
         /// `owner/repo` [default: every connected one, and the checkout you stand in].
         repo: Option<String>,
     },
     /// Have one of your agents analyse how a repository cleans up and propose changes to its own
-    /// tools: it builds only what the owner accepts, in a draft pull request. `--print` and `--write` give you their starting points instead.
+    /// tools: it is asked to build only what the owner accepts, in a draft pull request. `--print` and `--write` give you their starting points instead.
     #[command(group(clap::ArgGroup::new("what").args(["print", "write"])))]
     Sample {
         /// `owner/repo` [default: the checkout you stand in].
@@ -2008,8 +2015,12 @@ pub(crate) enum HookCmd {
     Bash {
         /// The call is Grok Build's: one whose tool or command this does not recognise is
         /// refused, not passed.
-        #[arg(long)]
+        #[arg(long, group = "payload")]
         grok: bool,
+        /// The call is Antigravity's: a refusal is JSON on stdout with exit 0, and a call that
+        /// passes prints nothing.
+        #[arg(long, group = "payload")]
+        agy: bool,
     },
     /// Claude Code status-line command: records the `rate_limits` it is fed for the host to
     /// publish as `agent.quota`, then runs an optional wrapped command on the same stdin and
@@ -2395,6 +2406,147 @@ mod tests {
             .filter(|f| *f != "--chat-skill" && !hidden.contains(f))
         {
             assert!(guide.contains(flag.as_str()), "the guide leaves out {flag}");
+        }
+    }
+
+    /// The `requires` that clap drops in some form of its command and that stay so: command,
+    /// flag, what it requires. None promises to change or to reach less: without what it
+    /// requires, the flag is a detail of an action the line does not ask for.
+    const DROPPED_REQUIRES: &[(&str, &str, &str)] = &[
+        ("assess", "kind", "correct"),
+        ("assess", "truth", "score"),
+        ("doctor", "why", "left_out"),
+        ("found", "card", "take"),
+        ("found", "chat", "propose"),
+        ("found", "lead", "take"),
+        ("found", "name", "take"),
+        ("found", "profile", "take"),
+        ("found", "repo", "take"),
+        ("found", "started", "take"),
+        ("rules", "all", "undo"),
+        ("rules", "leave_out", "take"),
+        ("rules", "new", "show"),
+        ("rules", "repo", "show"),
+        ("setup", "again", "test"),
+        ("stats", "digest_sec", "wakes"),
+        ("stats", "parts", "tokens"),
+    ];
+
+    /// The names in quotes in a list of clap's `Debug`, the only way it shows `requires`.
+    fn quoted(list: &str) -> Vec<String> {
+        list.split('"')
+            .skip(1)
+            .step_by(2)
+            .map(String::from)
+            .collect()
+    }
+
+    fn debug_list<'a>(debug: &'a str, field: &str) -> &'a str {
+        let (_, rest) = debug
+            .split_once(&format!(", {field}: ["))
+            .unwrap_or_else(|| panic!("clap's Debug has no {field}: {debug}"));
+        rest.split_once(']').unwrap().0
+    }
+
+    /// clap forgets a `requires` whose argument conflicts with one that is given (#2906), so the
+    /// flag is taken without it and may then be read by nobody. Each such (flag, required).
+    fn dropped_requires(cmd: &clap::Command, path: &str, out: &mut Vec<[String; 3]>) {
+        let args: Vec<&clap::Arg> = cmd.get_arguments().collect();
+        // (id, members, conflicts, more than one member at once)
+        let groups: Vec<(String, Vec<String>, Vec<String>, bool)> = cmd
+            .get_groups()
+            .map(|g| {
+                let debug = format!("{g:?}");
+                assert!(
+                    debug_list(&debug, "requires").is_empty(),
+                    "walk it: {debug}"
+                );
+                (
+                    g.get_id().to_string(),
+                    g.get_args().map(|a| a.to_string()).collect(),
+                    quoted(debug_list(&debug, "conflicts")),
+                    debug.contains("multiple: true"),
+                )
+            })
+            .collect();
+        let groups_of = |id: &str| {
+            let of = groups.iter().filter(|g| g.1.iter().any(|m| m == id));
+            of.collect::<Vec<_>>()
+        };
+        let declared = |id: &str| -> Vec<String> {
+            let Some(arg) = args.iter().find(|a| a.get_id() == id) else {
+                return Vec::new();
+            };
+            let debug = format!("{arg:?}");
+            let mut all = quoted(debug_list(&debug, "conflicts"));
+            all.extend(quoted(debug_list(&debug, "overrides")));
+            for (_, members, conflicts, multiple) in groups_of(id) {
+                all.extend(conflicts.clone());
+                if !multiple {
+                    all.extend(members.iter().filter(|m| *m != id).cloned());
+                }
+            }
+            all
+        };
+        let names = |id: &str, other: &str| {
+            let said = declared(id);
+            said.iter().any(|s| s == other) || groups_of(other).iter().any(|g| said.contains(&g.0))
+        };
+        let conflict = |a: &str, b: &str| names(a, b) || names(b, a);
+        for flag in &args {
+            let id = flag.get_id().as_str();
+            let debug = format!("{flag:?}");
+            let requires = debug_list(&debug, "requires").split("), ");
+            for needed in requires.filter_map(|one| quoted(one).pop()) {
+                let dropped = args.iter().map(|a| a.get_id().as_str()).any(|given| {
+                    given != id
+                        && given != needed
+                        && conflict(&needed, given)
+                        && !conflict(id, given)
+                });
+                if dropped {
+                    out.push([path.trim().to_string(), id.to_string(), needed]);
+                }
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            dropped_requires(sub, &format!("{path} {}", sub.get_name()), out);
+        }
+    }
+
+    #[test]
+    fn no_new_requires_is_one_that_clap_drops() {
+        let mut cli = Cli::command();
+        cli.build();
+        let mut found = Vec::new();
+        dropped_requires(&cli, "", &mut found);
+        found.sort();
+        let kept: Vec<[String; 3]> = DROPPED_REQUIRES
+            .iter()
+            .map(|(c, f, r)| [*c, *f, *r].map(String::from))
+            .collect();
+        assert_eq!(
+            found, kept,
+            "a flag here is taken without what it requires: give it `conflicts_with` of what \
+             conflicts with that, or list it in DROPPED_REQUIRES if it promises nothing"
+        );
+    }
+
+    /// The pairs the walk cannot see go unmended: each form that was taken is refused.
+    #[test]
+    fn a_flag_that_narrows_is_not_taken_without_what_it_requires() {
+        for line in [
+            "retire --worktree /w --host h --decide keep",
+            "retire nm --host h",
+            "retire nm --give-up",
+            "retire nm --pane-only --give-up",
+            "stats --log --from 2026-01-01T00:00:00Z",
+            "stats --tokens --to 2026-01-01T00:00:00Z",
+            "repo add /co --no-forge --url u",
+            "repo add /co --no-forge --required-job j",
+        ] {
+            let words = std::iter::once("agent-fleet").chain(line.split(' '));
+            assert!(Cli::try_parse_from(words).is_err(), "{line}");
         }
     }
 

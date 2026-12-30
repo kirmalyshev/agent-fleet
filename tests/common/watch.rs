@@ -99,6 +99,16 @@ EOF
 echo done >&4
 "#;
 
+/// A folder of a test's own whose path leaves room for a socket. A socket path may have 107
+/// bytes (103 on a Mac), and `TMPDIR` grows with the name of the agent that tests (#2793).
+#[allow(dead_code)]
+pub fn short_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("af-")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
 #[allow(dead_code)]
 impl Watch {
     /// A group of its own: what stops the test's whole group leaves the watcher to work.
