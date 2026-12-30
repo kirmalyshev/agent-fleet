@@ -2466,8 +2466,8 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// Says once in a run that agents here can get no memory or process limit. That limits are only
-/// switched off, as they are by default, is left to `setup --check` and `doctor`.
+/// Says once in a run that the limits the person switched on do not hold. That nobody asked for any,
+/// the default, is left to `setup --check` and `doctor`.
 pub(super) fn say_limits(ctx: &Ctx) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if SAID.swap(true, Relaxed) {

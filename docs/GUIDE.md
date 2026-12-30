@@ -1504,9 +1504,9 @@ Whatever goes wrong in the move (no `busctl`, no service manager, a manager that
 the command runs, with no limit; after two failures in a row an agent's commands do not try for a
 minute, and the host logs why. With no user service manager (a container), with the older layout of
 control groups (v1 or hybrid), and on macOS, there is no limit: `setup --check` and `doctor` say
-so, and `setup` too. That they are switched off, only the first two say. A manager older than
-systemd 253 takes no `OOMPolicy` on a scope: the command then asks the kernel itself to end it
-whole (`memory.oom.group`).
+so. `setup` itself warns only where `[limits]` is switched on and cannot work, or cannot be read. A
+manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the kernel
+itself to end it whole (`memory.oom.group`).
 
 A command ended for memory shows only `Killed` and exit 137, so `hook unread` tells the agent at
 its next tool call: a limit ended it, run it smaller or in parts. It names the agent's own limit

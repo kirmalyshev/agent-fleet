@@ -417,7 +417,7 @@ opens 4
 run herdr pane wait-output "$theirs_pane" --match "$talk" --timeout 30000 >/dev/null
 # Over ssh, with no browser to open, a person gets the ways to the board, and the same line.
 run herdr pane run "$theirs_pane" "clear; env -u BROWSER SSH_CONNECTION='198.51.100.4 5000 203.0.113.7 22' \
-agent-fleet --instance lane setup" >/dev/null
+agent-fleet --instance lane setup --program claude" >/dev/null
 run herdr pane wait-output "$theirs_pane" --match "ssh -" --timeout 60000 >/dev/null
 # The line below the ways, not the last run's. The pane holds the token: nothing of it is shown.
 below() {

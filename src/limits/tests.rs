@@ -453,22 +453,29 @@ mod line {
     }
 }
 
-/// `setup` is silent only where they are switched off; `setup --check` and `doctor` say each reason
-/// with what it means and what to do.
+/// `setup` warns only where the person's own setting does not hold; `setup --check` and `doctor` say
+/// every reason, with what it means and what to do.
 #[test]
 fn a_reason_for_no_limit_is_said_with_its_step() {
     let on = || of("[limits]\non = true\n", TOTAL);
     let off = || of("", TOTAL);
     let cannot = || Some("this system cannot".to_string());
+    let warns = |why: &Option<NoLimit>| why.as_ref().is_some_and(NoLimit::against_the_file);
+
     assert_eq!(NoLimit::of(on(), || None), None);
-    assert_eq!(NoLimit::of(off(), || None), Some(NoLimit::SwitchedOff));
-    for limits in [on(), off()] {
-        let why = NoLimit::of(limits, cannot).unwrap();
-        assert_eq!(why, NoLimit::Cannot("this system cannot".into()));
+    let switched_off = NoLimit::of(off(), || None);
+    assert_eq!(switched_off, Some(NoLimit::SwitchedOff));
+    assert!(!warns(&switched_off));
+    // As on a Mac: said either way, a warning only to who switched them on.
+    for (limits, wanted) in [(on(), true), (off(), false)] {
+        let why = NoLimit::of(limits, cannot);
+        assert_eq!(warns(&why), wanted);
+        let said = why.unwrap().full(None);
+        assert!(said.contains(": this system cannot. One that"), "{said}");
     }
-    let bad = of("[limits]\non = 3\n", TOTAL);
-    let unread = NoLimit::of(bad, || None).unwrap();
-    assert!(matches!(unread, NoLimit::Unread(_)), "{unread:?}");
+    let unread = NoLimit::of(of("[limits]\non = 3\n", TOTAL), || None);
+    assert!(warns(&unread));
+    let unread = unread.unwrap();
 
     let dir = Some(Path::new("/s"));
     assert_eq!(

@@ -545,8 +545,8 @@ fn empty_of<'a>(
 enum NoLimit {
     /// The file that sets them cannot be read.
     Unread(String),
-    /// This system cannot set one.
-    Cannot(String),
+    /// This system cannot set one; `wanted`: they are switched on.
+    Cannot { why: String, wanted: bool },
     /// The default, and a person's own choice.
     SwitchedOff,
 }
@@ -556,7 +556,10 @@ impl NoLimit {
         match limits {
             Err(e) => Some(Self::Unread(format!("{e:#}"))),
             Ok(l) => unavailable()
-                .map(Self::Cannot)
+                .map(|why| Self::Cannot {
+                    why,
+                    wanted: !l.off(),
+                })
                 .or_else(|| l.off().then_some(Self::SwitchedOff)),
         }
     }
@@ -571,10 +574,16 @@ impl NoLimit {
 
     fn line(&self) -> String {
         let why = match self {
-            Self::Unread(why) | Self::Cannot(why) => why,
+            Self::Unread(why) | Self::Cannot { why, .. } => why,
             Self::SwitchedOff => "they are switched off",
         };
         format!("agents here have no memory or process limit: {why}")
+    }
+
+    /// Whether what the person's file asks for does not hold, or cannot be known. Else nobody asked
+    /// for a limit, and a run of `setup` has nothing to warn of.
+    fn against_the_file(&self) -> bool {
+        matches!(self, Self::Unread(_) | Self::Cannot { wanted: true, .. })
     }
 
     /// [`Self::line`] with what it means and the one step.
@@ -585,7 +594,7 @@ impl NoLimit {
         );
         let step = match self {
             Self::Unread(_) => format!("Mend `[limits]` in {file}"),
-            Self::Cannot(_) => "If that happens, run fewer agents at once".to_string(),
+            Self::Cannot { .. } => "If that happens, run fewer agents at once".to_string(),
             Self::SwitchedOff => {
                 format!("To limit them, set `on = true` under `[limits]` in {file}")
             }
@@ -602,10 +611,10 @@ pub(crate) fn off_line(config_dir: Option<&Path>) -> Option<String> {
     NoLimit::here(config_dir).map(|why| why.full(config_dir))
 }
 
-/// The line of a run of `setup`: every reason but that they are switched off.
+/// The line of a run of `setup`: only where the person's own setting does not hold.
 pub(crate) fn warning_line(config_dir: Option<&Path>) -> Option<String> {
     NoLimit::here(config_dir)
-        .filter(|why| *why != NoLimit::SwitchedOff)
+        .filter(NoLimit::against_the_file)
         .map(|why| why.line())
 }
 
