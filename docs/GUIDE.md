@@ -51,6 +51,12 @@ agent-fleet doctor --comeback          # if the multiplexer's server ended now, 
 `doctor` also says which profiles could not start an agent now and why, what would start instead,
 whose limits are not known, and when a program's limit windows changed.
 
+One of its first lines says since when this computer has a fleet. That is written down once, in
+`fleet-since.json` in the data folder, for every instance under your account: by `setup`, or by the
+host at its first start. A restart or an update does not change it; `setup --remove` of the last
+instance ends it. A computer whose home folder is shared with another one shares the file too: the
+first of the two to start a fleet sets the time for both. No cleanup reads it yet.
+
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
 an empty quota), agent-fleet reads its screen, names the cause and sends a message to the agent's
 lead, or to the agent you made coordinator. agent-fleet types each message into the recipient's
@@ -1623,6 +1629,30 @@ show each tell twice.
 - An agent that keeps asking for permissions (3 prompts in 15 min, or one waiting 15 min) is
   told to its lead once, and shows in `ps` and `doctor`. Questions it puts to you are not counted.
   Nothing is changed: its level stays as its profile set it.
+- A `claude` the fleet widens to no questions (no fleet does yet) is refused more, with the
+  allowed form named. Refused: deleting outside its own worktree and `$TMPDIR`, or either of them
+  whole, or the worktree's `.git`; a push by force, one that deletes, or one to the default
+  branch; `git reset` or `git clean` in another repository; `gh pr merge`, `gh repo archive`,
+  whatever `gh` deletes and `gh api` that writes; a `find` that would delete the worktree's `.git`
+  with the rest; removing another worktree, `git branch -D`,
+  `git stash drop` and `clear`; and whatever the guard cannot read in such a place. A shell line
+  of `Monitor` is judged too, and a hook that cannot run refuses the call.
+  **What it does not see:** sending and paying (a mail, a message, a paid or foreign service is an
+  ordinary command to it); what a script, a `make`, `npm` or `just` target or a build deletes or
+  pushes; `python -c`, `node -e` and other languages; git and shell aliases, functions, a command
+  name from a variable, text piped to `sh`, a here-document fed to a shell or a `$(…)` inside
+  one; a command behind a runner it does not know (`parallel rm`, `flock`, `su -c`,
+  `coproc`, `ionice`, `busybox`, `docker exec c rm -rf /x`); what another tool deletes in its own place (`docker volume rm`,
+  `kubectl delete`, `aws s3 rm`, `terraform destroy`, `psql -c "drop table x"`); `>` over a file,
+  `Write` and `Edit`, `mv`, `truncate`, `dd`, `git rm`, `git checkout` and `git restore`;
+  `git stash pop` (the stash is shared, so it can take another agent's), `git branch -M` and `-f`,
+  `git update-ref -d`, `git gc --prune`, `git reflog expire`, `rsync --remove-source-files`;
+  other `gh` writes (`secret set`, `workflow run`, `release create`, `repo edit`,
+  `pr close --delete-branch`); another forge client, `curl`, the web or an MCP tool; a `cd` that
+  fails, may not run (`[ -d x ] && cd sub; …`, `cd sub & …`, `cd sub | …`) or happens in a loop, a
+  function or a sourced file: what follows is judged as if it had run once, where it stands. A hook that runs past its time limit passes,
+  and the agent can edit the settings file that names it. It guards against a slip, not against an
+  agent that wants round it. A comment that itself spells a refused command is refused too.
 - An Antigravity profile with `--mode auto` needs a terminal sandbox. Where the host has none,
   the agent runs and asks at each command: its lead is told why, and `doctor` names the host
   until a later start has one. The fleet changes no system setting.
@@ -1861,6 +1891,12 @@ running, or the command fails. A `--dry-run` or a failed tick does not count.
 Without the tick, red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is not
 refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
+Relayed tells to the coordinator go out as one digest per window (`[tells] digest_sec`, 300 seconds
+unless set). When two or more have waited over two windows and were not rung, `doctor` shows an
+`undelivered` finding with their number, since when, and the host that owes the digest. Only on the
+coordinator's host does it know that host's window: elsewhere it takes the default and says so, so a
+host with a longer window may be named there too early.
+
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
 role to a fresh session in the same herdr pane under the same name. A coordinator that sits in a
 chat in T3 Code is not rotated: for a fresh chat, in a terminal, `agent-fleet coordinator move
@@ -1996,11 +2032,17 @@ first:** an older version does not see the chat and may start a second coordinat
 
 ## Watch and steer the fleet: `agent-fleet tui`
 
-`agent-fleet tui` shows the whole fleet on one screen and refreshes every 2 s. The top lines
-count agents, tasks, worktrees, findings and undelivered messages; below them, in red, up to
-three hung or orphaned processes, duplicate work or capacity breaches. Pick a tab with `1`–`7` or
-`←`/`→`, move with `↑`/`↓` or `j`/`k`, and read the selected row's details in the bottom panel.
-The footer lists the keys of the current tab; `?` shows them all, `q` quits.
+`agent-fleet tui` opens on what waits for you and refreshes every 2 s. The top line says how many
+questions wait for you and, in red, how many alarms only you can fix; everything else the fleet or
+a lead handles, and it stands under Findings. Pick a tab with `1`–`9` or `←`/`→`, move with `↑`/`↓`
+or `j`/`k`, and read the selected row's details below the list. The footer has the first keys of
+the tab; `?` shows them all, `q` quits. `Esc` goes back and never ends the screen.
+
+To answer a question: `Enter` opens it on the whole screen, `1` to `9` pick an option, `y` sends it.
+Before the `y` nothing goes out, and the line says what goes to whom; any other key sends nothing.
+`w` writes your own words, and an option that asks for words opens the field too. When the hub
+refuses or does not answer, the screen says so and your words stay in the field. `n` goes to the
+next question. There is no Undo here yet: a sent answer is changed on the board.
 
 `agent-fleet tui --all` watches every instance on this machine (`agent-fleet instances`). The
 lines under the title name each one with its agents, working agents and findings, `replica` when
@@ -2009,16 +2051,20 @@ its hub is down and its replica stands in, or `no state`; the one on screen is h
 it: its prompt starts with the instance's name. A hub that is slow or down holds up none of the
 others.
 
-![The Agents tab: state, role, CPU, memory, task and branch of each agent](images/tui-agents.png)
+![The Inbox: the questions that wait, what blocks work first, and the chosen one below](images/tui-inbox.png)
+
+![An open question: the option picked with a number, asked back before it is sent](images/tui-question.png)
 
 | Tab | Shows | Keys |
 |---|---|---|
-| 1 Agents | State, time in it, role, CPU, memory, task, branch | `t` send a message (`tell`), `f` focus its herdr pane, `R` set or clear its role, `H` hand it off (`handoff --to`) |
-| 2 Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
-| 3 Tasks | State, time in it, owner, open blockers, title | `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `p` / `P` add / remove a dependency |
-| 4 Findings | What `doctor` found: hung, orphaned, stuck or blocked work, and what `proc` says of each process | `Enter` go to the agent, worktree or resource, `K` kill a hung or orphaned process (`kill`, with its own checks) |
-| 5 Resources | Locks the hosts report, who holds and who waits, capacity rules, quotas | `L` add a capacity rule, `U` remove the selected one |
-| 6 Asks | The board's Inbox: questions from leads and the coordinator, open first, with their options | `a` answer, `A` approve |
+| 1 Inbox | The board's questions for you, in its order and words: "Blocks work" first, then the oldest, "Not urgent", "Answered", or "Approved" for an approval | `Enter` open; then `1`–`9` pick, `w` your own words, `A` approve with your words, `n` the next one, `Esc` back |
+| 2 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch | `t` send a message (`tell`), `f` focus its herdr pane, `R` set or clear its role, `H` hand it off (`handoff --to`) |
+| 3 Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
+| 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title | `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `p` / `P` add / remove a dependency |
+| 5 Findings | What `doctor` found, what only you can fix first and in red; what `proc` says of each process | `Enter` go to the agent, worktree or resource, `K` kill a hung or orphaned process (`kill`, with its own checks); the last line offers each only where it works |
+| 6 Resources | Locks the hosts report, who holds and who waits, limits, quotas | `L` add a limit, `U` remove the selected one |
+| 7 Hosts | Each machine's load, memory, free disk, and whether it is over a limit | |
+| 8 Flow | The pull requests that wait for a reviewer, oldest first, and why; each project's time from ready to merged | |
 | 9 Usage | What each agent's process tree holds, heaviest first: memory, CPU, processes, sample age; the selected row's host load, memory, swap and disk | |
 | Everywhere | | `:` run any CLI command (Tab completes), `S` spawn, `c` tell the coordinator, `o` the last command's output |
 
@@ -2027,11 +2073,11 @@ CLI, with the same checks and refusals. A command that only reads (`stats`, `doc
 `ui` …) runs at once; every other asks first, and `spawn` shows its dry run first. The keys fill
 the command line from the selected row, for you to finish and run.
 
-![The Asks tab: a lead's open question with its options and recommendation](images/tui-asks.png)
+![The Agents tab: what is blocked first, then who works on what](images/tui-agents.png)
 
 ![The Worktrees tab: unpushed and uncommitted work per worktree](images/tui-worktrees.png)
 
-![The Findings tab: a hung process, its kill command and what proc says of each pid](images/tui-findings.png)
+![The Findings tab: what only you can fix first, then a hung process and its kill command](images/tui-findings.png)
 
 ![The help screen](images/tui-help.png)
 

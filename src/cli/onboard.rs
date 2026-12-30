@@ -30,6 +30,7 @@ mod session;
 mod shift;
 mod skill;
 mod steps;
+mod still;
 
 pub(crate) use steps::follow_moved;
 mod last_words;
@@ -422,6 +423,20 @@ fn listens(url: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok())
+}
+
+/// What `doctor` says of since when this machine has a fleet, and what is wrong with it (#2968).
+pub(crate) fn since_here(
+    ctx: &Ctx,
+    now: chrono::DateTime<Utc>,
+) -> (String, Option<doctor::Finding>) {
+    let file = crate::since::file(&ctx.paths.dir);
+    let line = crate::since::read(&file);
+    let by_hand = still::by_hand(&ctx.cli.instance, &ctx.paths.dir).unwrap_or_default();
+    let subject = file.display().to_string();
+    let wrong = line.wrong(now);
+    let finding = wrong.map(|detail| doctor::finding("since", subject, detail));
+    (format!("{}{by_hand}", line.said()), finding)
 }
 
 fn signed_in(path: &std::ffi::OsStr, kind: &str) -> Option<bool> {

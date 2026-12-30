@@ -98,13 +98,21 @@ fn setup_at_once_after_remove_starts_a_host_and_a_left_empty_server_ends() {
     let Some(home) = tmux_machine() else { return };
     let out = home.setup(&[]);
     assert!(out.status.success(), "{out:?}");
-    home.remove_in_a_terminal();
+    // #2968: a host started, the fleet was taken away, and the next one is a new one.
+    let first = home.since();
+    assert_eq!(first["state"], "since", "{first}");
+    let removed = home.remove_in_a_terminal();
+    assert!(!removed.contains("still counts"), "{removed}");
+    assert_eq!(home.since()["state"], "taken_away");
     let out = home.setup(&[]);
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && said.contains("started the host"),
         "{said}"
     );
+    let second = home.since();
+    assert_eq!(second["state"], "since", "{second}");
+    assert!(second["time"].as_str() > first["time"].as_str());
     assert!(said.contains("the coordinator is up"), "{said}");
     assert!(!said.contains("for its next report"), "{said}");
 
@@ -596,4 +604,26 @@ fn a_host_just_ended_is_not_said_to_run() {
         "{said}"
     );
     assert!(!said.contains("runs on this computer"), "{said}");
+}
+
+/// #2968: a host that finds no line and cannot write one does not start, so `setup` says it first,
+/// with the way out, and starts nothing.
+#[test]
+fn a_full_disk_stops_setup_before_anything_starts() {
+    if !std::path::Path::new("/dev/full").exists() {
+        return;
+    }
+    let Some(home) = tmux_machine() else { return };
+    let tmp = home.since_file().with_extension("json.tmp");
+    std::fs::create_dir_all(tmp.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/dev/full", tmp).unwrap();
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(!out.status.success(), "{said}");
+    for part in ["fleet-since.json", "free some space on that disk"] {
+        assert!(said.contains(part), "no {part:?} in:\n{said}");
+    }
+    assert!(!said.contains("started the"), "{said}");
+    assert_eq!(home.sessions(), None);
+    assert!(!home.at("data/hub.db").exists());
 }
