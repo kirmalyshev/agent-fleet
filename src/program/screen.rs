@@ -455,10 +455,10 @@ pub(crate) fn dialog_open(screen: &str) -> bool {
     // Only what prose cannot produce counts (#825): the program's footer at the start of a line
     // (maybe behind a box border), or its cursor on a numbered option (any one: it moves). The
     // cursor is the last `❯`/`›` line: a past prompt has the program's input line below it.
-    let tail: Vec<&str> = screen
-        .lines()
+    let lines: Vec<&str> = screen.lines().collect();
+    let tail: Vec<&str> = bottom(&lines, 25)
+        .iter()
         .rev()
-        .take(25)
         .map(|l| l.trim_start_matches([' ', '│', '┃']))
         .collect();
     let footer = tail
@@ -479,6 +479,14 @@ pub(crate) fn dialog_open(screen: &str) -> bool {
     footer || cursor || question_footer(screen)
 }
 
+/// The last `n` rows of `lines`, blank ones at the end not counted: a program may draw its
+/// dialog from the top of a tall pane (#3035).
+pub(super) fn bottom<T: AsRef<str>>(lines: &[T], n: usize) -> &[T] {
+    let blank = |l: &&T| l.as_ref().trim_matches([' ', '│', '┃']).is_empty();
+    let end = lines.len() - lines.iter().rev().take_while(blank).count();
+    &lines[end.saturating_sub(n)..end]
+}
+
 /// How the footer under a question of Claude Code begins, as drawn at any width: a narrow pane
 /// drops the arrows (#2459). On `Submit` or `Next` of a question with several choices the cursor
 /// stands on no number, so the footer is all that shows it.
@@ -492,7 +500,7 @@ const QUESTION_FOOTERS: [&str; 5] = [
 
 /// Whether `screen` ends in a whole such footer, folded over up to 4 lines. Only the end: an
 /// answer that quotes one has the input box below it.
-fn question_footer(screen: &str) -> bool {
+pub(crate) fn question_footer(screen: &str) -> bool {
     let last: Vec<&str> = screen
         .lines()
         .rev()
@@ -502,7 +510,7 @@ fn question_footer(screen: &str) -> bool {
         .collect();
     (1..=last.len()).any(|n| {
         let foot: Vec<&str> = last[..n].iter().rev().copied().collect();
-        let foot = foot.join(" ");
+        let foot = foot.join(" ").to_lowercase();
         foot.ends_with(" · esc to cancel") && QUESTION_FOOTERS.iter().any(|f| foot.starts_with(f))
     })
 }
@@ -751,6 +759,21 @@ mod tests {
             assert!(dialog_open(screen), "{screen}");
             // tmux pads a screen with empty lines.
             assert!(dialog_open(&format!("{screen}\n\n\n")), "{screen}");
+        }
+    }
+
+    /// #3035: a form drawn at the top of a tall pane, blank rows below, its cursor on no number.
+    #[test]
+    fn dialog_open_sees_a_question_above_blank_rows() {
+        for footer in [
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+            "↑/↓ to navigate · Enter to confirm · Esc to cancel",
+        ] {
+            let form = format!(
+                "Which base?\n  1. main\n  2. dev\n❯ Submit\n\n{footer}{}",
+                "\n".repeat(40)
+            );
+            assert!(dialog_open(&form), "{footer}");
         }
     }
 

@@ -757,12 +757,8 @@ impl Host {
                 {
                     ring.apply(id, Move::Block);
                     ring.skip(id, to, "blocked on a dialog (or screen unreadable)");
-                    let why = if shown.is_some() {
-                        "dialog open"
-                    } else {
-                        "screen unreadable"
-                    };
-                    self.held_alert(&mut ring.held, &mut ring.alerted, &view.state, to, msg, why)
+                    let (held, alerted) = (&mut ring.held, &mut ring.alerted);
+                    self.held_by_screen(held, alerted, &view.state, to, msg, shown.as_deref())
                         .await;
                     continue;
                 }
@@ -876,12 +872,8 @@ impl Host {
                     drop(typing);
                     ring.apply(id, Move::Block);
                     ring.skip(id, to, "blocked on a dialog (or screen unreadable)");
-                    let why = if shown.is_some() {
-                        "dialog open"
-                    } else {
-                        "screen unreadable"
-                    };
-                    self.held_alert(&mut ring.held, &mut ring.alerted, &view.state, to, msg, why)
+                    let (held, alerted) = (&mut ring.held, &mut ring.alerted);
+                    self.held_by_screen(held, alerted, &view.state, to, msg, shown.as_deref())
                         .await;
                     continue;
                 }
@@ -3457,6 +3449,115 @@ mod tests {
         // The pass that counted the second hold sends its alert, if any, right after.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!alerted(), "held only since the second dialog");
+    }
+
+    /// `a`, idle with `screen` up and a tell for it, under its implementer's lead; `wait`: it
+    /// declared one; `tool`: what its program said it asks for.
+    async fn told_at_a_form(
+        dir: &std::path::Path,
+        screen: &str,
+        wait: bool,
+        tool: &str,
+    ) -> (Arc<Host>, Arc<FakeHerdr>) {
+        let (host, fake, _) = fake_host(dir, "idle", "claude", ("> ", true)).await;
+        caught_up(&host, &fake, ("idle", AgentState::Idle)).await;
+        *fake.screen.lock().unwrap() = screen.into();
+        let role = |agent: &str, level, lead: Option<&str>| {
+            let role = Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(Into::into),
+                domain: None,
+            });
+            let by = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            };
+            Envelope::new(by, "p", role)
+        };
+        let by_a = |body| {
+            let by = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            };
+            Envelope::new(by, "p", body)
+        };
+        let mut events = vec![
+            coordinator_role("agent:h/s/lead"),
+            role("agent:h/s/a", Level::Implementer, Some("agent:h/s/lead")),
+        ];
+        if wait {
+            events.push(by_a(Known::BlockerRaised(crate::event::BlockerRaised {
+                what: "the person's answers".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+            })));
+        }
+        events.push(by_a(Known::AgentSignal(crate::event::AgentSignal {
+            agent: "agent:h/s/a".into(),
+            program: "claude".into(),
+            signal: "asked".into(),
+            detail: Some(tool.into()),
+        })));
+        events.push(tell("OK"));
+        for e in events {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        // Past `HELD_ALERT`, over several tries.
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        (host, fake)
+    }
+
+    const FORM: &str = "Which base?\n  1. main\n  2. dev\n❯ Submit\n\n\
+                        Enter to select · ↑/↓ to navigate · Esc to cancel";
+
+    /// #3035: nobody is alarmed, and the tell goes once the form closes.
+    #[tokio::test]
+    async fn a_question_form_under_a_declared_wait_holds_the_tell_with_no_alarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = told_at_a_form(dir.path(), FORM, true, "AskUserQuestion").await;
+        assert!(stalled(&host).is_empty(), "{:?}", stalled(&host));
+        assert!(!types(&host).contains(&"ask.raised".to_string()));
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed into it");
+        assert!(fake.keys.lock().unwrap().is_empty(), "keys sent to it");
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+        *fake.screen.lock().unwrap() = "> ".into();
+        tokio::time::sleep(RETRY_AFTER).await;
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+    }
+
+    /// #3035: without the wait, or at a permission prompt, the lead hears as ever.
+    #[tokio::test]
+    async fn a_form_with_no_wait_and_a_permission_prompt_alarm_as_ever() {
+        const PERMISSION: &str =
+            "Allow this command?\n❯ 1. Yes\n  2. No\n\nEsc to cancel · Tab to amend";
+        for (screen, wait, tool) in [
+            (FORM, false, "AskUserQuestion"),
+            (PERMISSION, true, "Bash"),
+            (PERMISSION, true, "AskUserQuestion"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake) = told_at_a_form(dir.path(), screen, wait, tool).await;
+            let told = stalled(&host);
+            assert_eq!(told.len(), 1, "{wait} {tool}: {told:?}");
+            assert!(told[0].contains("dialog open"), "{}", told[0]);
+            assert!(fake.prompts.lock().unwrap().is_empty(), "typed into it");
+        }
     }
 
     async fn not_rung_over_a_dialog_until_it_closes(status: &str) {

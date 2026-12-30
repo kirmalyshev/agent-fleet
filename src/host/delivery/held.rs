@@ -108,6 +108,29 @@ impl Host {
         .await;
     }
 
+    /// A ring held by what the pane shows: a dialog, or no screen at all. A question form that
+    /// `to` declared it waits at alarms nobody (#3035). The hold still counts from its start,
+    /// so what follows the form is told of as ever.
+    pub(super) async fn held_by_screen(
+        &self,
+        held: &mut Option<Instant>,
+        alerted: &mut bool,
+        state: &State,
+        to: &str,
+        msg: &Msg,
+        shown: Option<&str>,
+    ) {
+        if shown.is_some_and(|t| crate::asking::question_awaited(state, to, t)) {
+            held.get_or_insert_with(Instant::now);
+            return;
+        }
+        let why = match shown {
+            Some(_) => "dialog open",
+            None => "screen unreadable",
+        };
+        self.held_alert(held, alerted, state, to, msg, why).await;
+    }
+
     /// Puts the held box of `to` into the operator's Inbox, once; whether it is there.
     async fn card_held_box(&self, state: &State, to: &str, why: &str, minutes: u64) -> bool {
         let cause = cause(to, &self.cfg.host);
