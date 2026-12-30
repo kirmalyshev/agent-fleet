@@ -480,7 +480,7 @@ function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, isTopped}:
   const {closing, change} = goal;
   if (!rows.length && !cards.length && !closing && !change) return null;
   return (
-    <Section title={!goal.waits ? 'Answered' : isTopped ? 'Also waits for you' : `Waits for you ${goal.waits}`}>
+    <Section title={!goal.waits ? 'Answered' : isTopped && goal.forYou.length ? 'Also waits for you' : `Waits for you ${goal.waits}`}>
       {change && <ChangeAsked key={change.proposal} goal={goal} change={change} token={token} now={now} />}
       {closing && <CloseAsked key={closing.proposal} goal={goal} closing={closing} token={token} now={now} />}
       {cards.length > 0 && <Asks ids={cards} board={board} token={token} skew={skew} askedAt={askedAt} paneOf={paneOf} />}
