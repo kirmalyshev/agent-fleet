@@ -57,12 +57,13 @@ export function OverviewBoxes({overview: {boxes, row}, places, go}: {overview: O
         </div>
       )}
       {row.length > 0 && (
-        <HStack gap={narrow ? 4 : 6} wrap="wrap" style={{rowGap: 4, paddingInline: narrow ? 12 : 20}}>
+        <HStack gap={narrow ? 4 : 6} wrap="wrap" vAlign="center" style={{rowGap: narrow ? 0 : 4, paddingInline: narrow ? 12 : 20}}>
+          {/* On a phone a link is as high as a finger: so is each line then, whatever stands in it. */}
           {row.map(({text, to}) => {
             const words = <Text key={text} type={narrow ? 'supporting' : 'body'} color="secondary" hasTabularNumbers>{text}</Text>;
             return to && places.has(to)
               ? <Link key={text} href="#stats" hasUnderline onClick={event => { event.preventDefault(); go(to); }} style={narrow ? {display: 'inline-flex', alignItems: 'center', minHeight: 44} : undefined}>{words}</Link>
-              : words;
+              : narrow ? <span key={text} style={{display: 'inline-flex', alignItems: 'center', minHeight: 44}}>{words}</span> : words;
           })}
         </HStack>
       )}

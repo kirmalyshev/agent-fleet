@@ -1004,6 +1004,7 @@ The Stats tab of the board covers the last 7 days (UTC). It begins with up to si
 saved (an estimate, see below), the questions agents settled without you, the disk space freed, the
 tasks finished, your decisions on the product, and the goals. The numbers are those of `stats
 --did`; what has not happened has no box. The sign in a box's corner says how it is counted.
+A press on a box goes to its list at the end of the page.
 
 Below, each thing is a square, day by day, in one of four views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
 space cleared (a square is 1 GB, by project only). The first three split by team or by project; a
@@ -1011,7 +1012,16 @@ team is named after the agent that leads it, and what the log does not say is "n
 change is named by its title, else by the task its author held, else by its number. A question's
 text is there only while the Inbox lists it. Under the squares, three tiles open their examples: the
 changes sent back before the merge, each task's time to its first change, and the share of tokens
-from a cheaper model. The page stores none of the rows in the browser.
+from a cheaper model.
+
+Last, what was done by name: goals, your decisions with your answers, tasks finished, changes
+merged, agents' folders cleaned up, and the questions one agent settled for another. Each list
+shows its newest three; a press opens the rest. "Asked you" stands on a task that had a card for
+you. Tasks that ended with a report and no change are listed again with the report itself:
+some are missed, none is made up, and a task that names a pull request is left out. "Why it was
+sent back" opens the messages that sent a change back, whole, with their senders. A question, an
+answer or a report is cut to one line of 300 characters, without a path or web address at its
+start. The page stores none of these rows in the browser.
 
 <img width="828" alt="The board's Stats tab in the dark theme, with invented figures of 7 days: six boxes (time saved, attention saved, space freed, work done, your decisions, goals), and under them the changes as a square each, day by day, coloured by team" src="images/stats.png">
 

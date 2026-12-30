@@ -51,7 +51,7 @@ The same board works on a phone.
 
 The Stats tab begins with what use the fleet was in the last 7 days: time, attention and space saved, work done,
 your decisions, goals. Below, a square each: changes, questions to you, tokens
-and disk space cleared, by team or by project ([what it counts](docs/GUIDE.md#what-the-fleet-did)).
+and disk space cleared, by team or by project; at the end, all of it by name ([what it counts](docs/GUIDE.md#what-the-fleet-did)).
 
 <img width="828" alt="The board's Stats tab in the dark theme, with invented figures of 7 days: six boxes (time saved, attention saved, space freed, work done, your decisions, goals), and under them the changes as a square each, day by day, coloured by team" src="docs/images/stats.png">
 
