@@ -2976,6 +2976,12 @@ pub async fn serve(
         let operator = Scope::Shared(tokens.own.clone());
         phones::start(&shared, config, dir, operator);
     }
+    (shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pane_names
+        .ends)
+        .are_mine();
     let app = router_shared(shared.clone(), tokens);
     match exe {
         Ok(exe) => {
@@ -2997,7 +3003,13 @@ pub async fn serve(
                         .unwrap_or_else(|e| e.into_inner())
                         .waiters
                         .release();
-                    tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(200)));
+                    // Before the lock below, which each write into a pane asks for.
+                    let last_words = async {
+                        let wait = tokio::time::sleep(Duration::from_millis(200));
+                        tokio::join!(wait, crate::pane_keeper::last_word());
+                    };
+                    let runtime = tokio::runtime::Handle::current();
+                    tokio::task::block_in_place(|| runtime.block_on(last_words));
                     // Between requests: one that writes twice (an answer) is not cut in half.
                     let mut held = shared.lock().unwrap_or_else(|e| e.into_inner());
                     held.drain();

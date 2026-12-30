@@ -381,16 +381,29 @@ impl Fleet {
                     "sleep 900",
                 ],
             );
-            let token = fleet.path("hub/data/token");
-            let mut host = fleet.command(who);
-            host.args(["host", "--session", "s", "--host-name", who])
-                .args(["--hub", &format!("http://{hub}"), "--token-file"])
-                .arg(token)
-                .stdout(Stdio::null())
-                .stderr(fleet.log(who));
-            fleet.watch.keep(host.spawn().unwrap());
+            fleet.host(who, hub);
         }
         (fleet, line)
+    }
+
+    /// Starts the host `who`, which dials `hub`. Its pid.
+    fn host(&self, who: &str, hub: &str) -> u32 {
+        let log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.path(&format!("{who}.log")))
+            .unwrap();
+        let mut host = self.command(who);
+        host.args(["host", "--session", "s", "--host-name", who])
+            .args(["--hub", &format!("http://{hub}"), "--token-file"])
+            .arg(self.path("hub/data/token"))
+            .stdout(Stdio::null())
+            .stderr(log);
+        let child = host.spawn().unwrap();
+        let pid = child.id();
+        std::fs::write(self.path(&format!("{who}.pid")), pid.to_string()).unwrap();
+        self.watch.keep(child);
+        pid
     }
 }
 
@@ -988,15 +1001,15 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
 
     // A page that gave its name: the line goes with its answer on the way, and what it sends
     // again on the next one is typed once, in order.
-    let named = async |page: &mut Socket, sent: u64| {
-        let name = json!({"type": "name", "name": "tab", "sent": sent, "ended": 0});
+    let named = async |page: &mut Socket, sent: u64, ended: u64| {
+        let name = json!({"type": "name", "name": "tab", "sent": sent, "ended": ended});
         say(page, name).await;
         let said = message(page, "named").await;
         assert_eq!(said["on"], true);
         said["known"] == true
     };
     let mut page = typed_view().await;
-    assert!(!named(&mut page, 0).await);
+    assert!(!named(&mut page, 0, 0).await);
     let first = json!({"type": "text", "text": "named-one\r", "n": 1, "after": 0});
     say(&mut page, first.clone()).await;
     fleet.until("typed", || got().contains("named-one").then_some(()));
@@ -1006,7 +1019,7 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     line.mend();
     fleet.offered("the far host is back again", before);
     let mut page = typed_view().await;
-    assert!(named(&mut page, 1).await, "the host still knows it");
+    assert!(named(&mut page, 1, 0).await, "the host still knows it");
     let second = json!({"type": "text", "text": "named-two\r", "n": 2, "after": 0});
     for mut input in [first, second] {
         input["kept"] = true.into();
@@ -1016,6 +1029,28 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     let typed = got();
     assert_eq!(typed.matches("named-one").count(), 1, "{typed}");
     assert!(typed.find("named-one") < typed.find("named-two"), "{typed}");
+
+    // The host's service is stopped: its last word reaches the page through the hub, and the
+    // page goes on with the next host.
+    let before = fleet.offers();
+    let pid = std::fs::read_to_string(fleet.path("far.pid")).unwrap();
+    // SAFETY: a signal to the host this test started and still holds as its child.
+    assert_eq!(
+        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGTERM) },
+        0
+    );
+    let stopped = Instant::now();
+    assert_eq!(message(&mut page, "last").await["n"], 2);
+    ended(&mut page).await;
+    eprintln!("the view ended {:?} after the stop", stopped.elapsed());
+    fleet.host("far", &line.addr);
+    fleet.offered("the next far host connects", before);
+    let mut page = typed_view().await;
+    assert!(!named(&mut page, 2, 2).await, "it begins with no names");
+    let third = json!({"type": "text", "text": "named-three\r", "n": 3, "after": 0});
+    say(&mut page, third).await;
+    assert_eq!(message(&mut page, "typed").await["n"], 3);
+    assert_eq!(got().matches("named-").count(), 3);
 
     let mut page = typed_view().await;
 

@@ -451,7 +451,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     let (sizes, mut resize) = mpsc::channel(4);
     // The socket is read apart from the pane's calls, so a slow one does not hide a pong.
     let (typed, inputs) = mpsc::channel::<Sent>(1024);
-    let named: Arc<Mutex<Option<(u64, mpsc::Sender<Word>)>>> = Arc::default();
+    let named: Arc<Mutex<Option<(u64, mpsc::Sender<Word>, Arc<()>)>>> = Arc::default();
     // Apart from the input task, so a probe's answer never waits for a pane call. Only the newest
     // waits: the page asks several at once and listens for the last one's number.
     let (probe, mut probes) = watch::channel(None);
@@ -487,18 +487,20 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         let named = named.clone();
         async move {
             let mut page: Option<Joined> = None;
-            loop {
+            'read: loop {
                 let message = tokio::select! {
                     message = stream.next() => message,
                     said = said_to(&mut page) => match said {
                         Some(text) => match out.send(Message::Text(text.into())).await {
                             Ok(()) => continue,
-                            Err(_) => return,
+                            Err(_) => break 'read,
                         },
-                        None => return,
+                        None => break 'read,
                     },
                 };
-                let Some(Ok(message)) = message else { return };
+                let Some(Ok(message)) = message else {
+                    break 'read;
+                };
                 *heard.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 let Message::Text(text) = message else {
                     continue;
@@ -508,9 +510,13 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
                         Ok(Says::Name {
                             name, sent, ended, ..
                         }) if page.is_none() => {
+                            if is_ending(&hub) {
+                                break 'read;
+                            }
                             page = join(&hub, &seat, &target, name, (sent, ended)).await;
-                            *named.lock().unwrap_or_else(|e| e.into_inner()) =
-                                page.as_ref().map(|p| (p.line, p.words.clone()));
+                            *named.lock().unwrap_or_else(|e| e.into_inner()) = page
+                                .as_ref()
+                                .map(|p| (p.line, p.words.clone(), p.open.clone()));
                             let said = pane_keeper::named(page.as_ref());
                             out.send(Message::Text(said.to_string().into()))
                                 .await
@@ -528,7 +534,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
                     if went {
                         continue;
                     }
-                    return;
+                    break 'read;
                 };
                 if matches!(sent.input, Input::Probe) {
                     let _ = probe.send(sent.n);
@@ -539,9 +545,22 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
                     _ => typed.send(sent).await.is_ok(),
                 };
                 if !went {
+                    break 'read;
+                }
+            }
+            let Some(page) = page.as_mut().filter(|p| p.words.is_closed()) else {
+                return;
+            };
+            // The hub ends. An input that came in just now must not cost the page the last word.
+            while let Some(text) = page.said.recv().await {
+                if out.send(Message::Text(text.into())).await.is_err() {
                     return;
                 }
             }
+            let _ = out.send(Message::Close(None)).await;
+            // To the page's own close: what is left unread could take the last word with it.
+            let read = async { while let Some(Ok(_)) = stream.next().await {} };
+            let _ = tokio::time::timeout(pane_keeper::LAST, read).await;
         }
     };
     let typist = Own {
@@ -562,7 +581,10 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     }
     drop(out);
     let page = named.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some((line, words)) = page {
+    // Held to the end of this function: until all is written.
+    let mut _open = None;
+    if let Some((line, words, open)) = page {
+        _open = Some(open);
         let removed = seat.peer.as_ref().is_some_and(|p| !p.still_paired());
         let stop = match removed {
             true => Some("this device was removed".to_string()),
@@ -593,6 +615,12 @@ fn asks_since(hub: &Shared, agent: &str) -> Option<u64> {
     let hub = hub.lock().unwrap_or_else(|e| e.into_inner());
     let agent = hub.state.agents.get(agent)?;
     (agent.state == AgentState::Blocked).then(|| agent.since.timestamp_millis().max(0) as u64)
+}
+
+/// Whether the hub ends: a page gives its name to the next one.
+fn is_ending(hub: &Shared) -> bool {
+    let hub = hub.lock().unwrap_or_else(|e| e.into_inner());
+    hub.pane_names.ends.is_ending()
 }
 
 /// The writer of the page `name`, and this socket as its newest. `None`: it types without.

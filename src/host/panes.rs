@@ -90,6 +90,7 @@ async fn offer(host: Arc<Host>, instance: String) {
         config_dir,
         names: Arc::default(),
     };
+    (offer.names.lock().unwrap_or_else(|e| e.into_inner()).ends).are_mine();
     let data_dir = offer.host.cfg.data_dir.clone();
     let mut wait = Duration::from_secs(2);
     let mut said = String::new();
@@ -364,6 +365,9 @@ impl Typing {
                     target: pane.target.clone(),
                 };
                 let mut names = pane.offer.names.lock().unwrap_or_else(|e| e.into_inner());
+                if names.ends.is_ending() {
+                    return Err("its host starts again".into());
+                }
                 self.page = names.join(owner, (sent, ended), hand);
                 Ok(Some(pane_keeper::named(self.page.as_ref())))
             }
@@ -379,14 +383,22 @@ impl Typing {
         }
     }
 
-    /// The view is over. Where nothing may be typed any more, no name leads back.
-    async fn end(self) {
-        let Some(page) = self.page else { return };
+    /// The view is over; `Some` when the host is too, held until the socket is closed. Where nothing may be typed any more, no name leads back.
+    async fn end(mut self, socket: &mut Socket) -> Option<Arc<()>> {
+        let mut page = self.page.take()?;
+        // The last word of a host that ends.
+        while let Ok(said) = page.said.try_recv() {
+            if send(socket, said).await.is_none() {
+                break;
+            }
+        }
         if let Some(why) = self.pane.forbids() {
             let _ = page.say(Word::Stop { why }).await;
         }
         let line = page.line;
+        let is_last = page.words.is_closed();
         let _ = page.say(Word::Closed { line }).await;
+        is_last.then_some(page.open)
     }
 }
 
@@ -532,13 +544,19 @@ async fn view(offer: Offer, open: Open, token: String) {
         &mut typing,
     )
     .await;
-    if let Some(typing) = typing {
-        typing.end().await;
-    }
+    let last = match typing {
+        Some(typing) => typing.end(&mut socket).await,
+        None => None,
+    };
     if let Some((why, is_final)) = end {
         let _ = send(&mut socket, gone(&why, is_final)).await;
     }
     let _ = socket.close(None).await;
+    if last.is_some() {
+        // To the hub's own close: what is left unread could take the last word with it.
+        let read = async { while let Some(Ok(_)) = socket.next().await {} };
+        let _ = tokio::time::timeout(pane_keeper::LAST, read).await;
+    }
     eprintln!("agent-fleet host: the view of {} ended", open.agent);
 }
 

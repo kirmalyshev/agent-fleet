@@ -2199,6 +2199,7 @@ async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
         false,
     )
     .await;
+    crate::pane_keeper::last_word().await;
     restart(&host, exe)
 }
 

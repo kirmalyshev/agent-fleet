@@ -1966,6 +1966,105 @@ async fn a_named_page_still_reads_the_history_and_a_page_without_a_name_types() 
     assert_eq!(said(&mut plain).await, json!({"type": "typed", "n": 1}));
 }
 
+/// The hub ends in order, and the next one begins with no names.
+async fn starts_again(rig: &Rig) {
+    let ends = rig.hub.lock().unwrap().pane_names.ends.clone();
+    ends.last_word().await;
+    rig.hub.lock().unwrap().pane_names = Default::default();
+}
+
+/// #2879: the call under way ends and is said; what waited behind it was not typed, and the page
+/// is told up to where all is settled.
+#[tokio::test]
+async fn a_hub_that_ends_in_order_says_up_to_where_all_is_settled() {
+    let rig = rig().await;
+    let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+    rig.mux.lock().unwrap().stuck = Duration::from_millis(100);
+    page.types(1, "\r", false).await;
+    page.types(2, "b", false).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    starts_again(&rig).await;
+    assert_eq!(page.end().await, "typed 1");
+    assert_eq!(next_last(&mut page).await, Some(1));
+    // The page sends the rest to the next hub, which does not know the name.
+    let (mut page, known) = Named::on(&rig, LEAD, "p", 1, 1).await;
+    assert!(!known);
+    page.types(2, "b", true).await;
+    assert_eq!(page.end().await, "typed 2");
+    assert_eq!(rig.typed(), "\rb");
+}
+
+/// A call that nobody can say the end of is a gap, and there is no last word after one.
+#[tokio::test]
+async fn a_hub_that_ends_while_a_write_hangs_has_no_last_word() {
+    let rig = rig().await;
+    let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+    rig.mux.lock().unwrap().hangs = Some("pane.send_text");
+    page.types(1, "a", false).await;
+    until("it hangs", || rig.typed() == "a").await;
+    let since = Instant::now();
+    starts_again(&rig).await;
+    assert!(since.elapsed() < Duration::from_secs(1), "it held the stop");
+    assert_eq!(page.end().await, "1-1 may_have_arrived");
+    assert_eq!(next_last(&mut page).await, None);
+}
+
+/// Up to where the last word says all is settled; `None` when the socket ends without it.
+async fn next_last(page: &mut Named) -> Option<u64> {
+    loop {
+        let v = next(&mut page.socket).await;
+        if v.is_null() || v["type"] == "last" {
+            return v["n"].as_u64();
+        }
+    }
+}
+
+/// An update in the middle of typing, again and again: whole, in order, once, and nothing named.
+#[tokio::test]
+async fn six_hundred_inputs_arrive_once_and_in_order_through_restarts_of_the_hub() {
+    let rig = rig().await;
+    let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+    let mut want = String::new();
+    let mut open: Vec<(u64, String)> = Vec::new();
+    for n in 1..=600_u64 {
+        let text = match n % 7 {
+            0 => "\r".to_string(),
+            _ => format!("{n},"),
+        };
+        want += &text;
+        page.types(n, &text, false).await;
+        open.push((n, text));
+        if n % 50 == 0 {
+            // Every other time with herdr away: what is held was not sent.
+            let is_away = n % 100 == 0;
+            if is_away {
+                rig.away(true);
+            }
+            starts_again(&rig).await;
+            let settled = loop {
+                let v = next(&mut page.socket).await;
+                assert_ne!(v["type"], "refused", "{v}");
+                assert!(!v.is_null(), "it ended with no last word");
+                if v["type"] == "last" {
+                    break v["n"].as_u64().unwrap();
+                }
+            };
+            if is_away {
+                rig.away(false);
+            }
+            open.retain(|(n, _)| *n > settled);
+            let (next, known) = Named::on(&rig, LEAD, "p", settled, settled).await;
+            assert!(!known);
+            page = next;
+            for (n, text) in &open {
+                page.types(*n, text, true).await;
+            }
+        }
+    }
+    while page.end().await != "typed 600" {}
+    assert_eq!(rig.typed(), want);
+}
+
 /// The whole road: the socket is cut again and again, herdr goes away in between, and the page
 /// sends again what it has no answer for.
 #[tokio::test]

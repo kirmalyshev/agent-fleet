@@ -3,6 +3,7 @@
 //! two sockets of the page, so that what is sent again is not typed twice.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -91,9 +92,107 @@ struct Kept<O> {
     line: watch::Receiver<Line>,
 }
 
+/// The writers of one program, for its orderly end.
+#[derive(Default)]
+pub(crate) struct Ends {
+    /// `None`: the program ends, and no page begins.
+    words: Mutex<Option<Vec<mpsc::Sender<Word>>>>,
+    /// One more for each socket that still has something to say.
+    sockets: Arc<()>,
+}
+
+/// Those of this program, once it has any.
+static MINE: OnceLock<Arc<Ends>> = OnceLock::new();
+/// The longest the end of a program waits for its last words.
+pub(crate) const LAST: Duration = Duration::from_millis(500);
+
+impl Ends {
+    pub(crate) fn new() -> Arc<Ends> {
+        Arc::new(Ends {
+            words: Mutex::new(Some(Vec::new())),
+            sockets: Arc::default(),
+        })
+    }
+
+    /// The program ends by these.
+    pub(crate) fn are_mine(self: &Arc<Self>) {
+        let _ = MINE.set(self.clone());
+    }
+
+    fn words(&self) -> MutexGuard<'_, Option<Vec<mpsc::Sender<Word>>>> {
+        self.words.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the program ends: a page that comes now is sent to the next one.
+    pub(crate) fn is_ending(&self) -> bool {
+        self.words().is_none()
+    }
+
+    /// Each page is told up to where all is settled and that nothing after it will be typed, as
+    /// far as [`LAST`] allows. Nothing is typed afterwards.
+    pub(crate) async fn last_word(&self) {
+        let writers = self.words().take().unwrap_or_default();
+        let ended = async {
+            let mut ends = Vec::new();
+            for words in writers {
+                let (done, ended) = oneshot::channel();
+                if words.send(Word::Last { done }).await.is_ok() {
+                    ends.push(ended);
+                }
+            }
+            for ended in ends {
+                let _ = ended.await;
+            }
+            // Said, and now sent: a socket goes once it has written all.
+            while Arc::strong_count(&self.sockets) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let _ = tokio::time::timeout(LAST, ended).await;
+    }
+}
+
+/// Before this program ends in order or replaces itself (#2879).
+pub(crate) async fn last_word() {
+    if let Some(mine) = MINE.get() {
+        mine.last_word().await;
+    }
+}
+
+/// Has a stop of the service and Ctrl+C say the last word first. Then the program ends by the
+/// same signal, as it did before. On a thread of its own: one that hangs elsewhere ends too.
+pub(crate) fn end_with_a_last_word() {
+    std::thread::spawn(|| {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let Ok(runtime) = runtime.enable_all().build() else {
+            return;
+        };
+        let got = runtime.block_on(async {
+            let mut term = signal(SignalKind::terminate()).ok()?;
+            let mut int = signal(SignalKind::interrupt()).ok()?;
+            let got = tokio::select! {
+                _ = term.recv() => SignalKind::terminate(),
+                _ = int.recv() => SignalKind::interrupt(),
+            };
+            last_word().await;
+            Some(got.as_raw_value())
+        });
+        if let Some(signal) = got {
+            // SAFETY: both only take a signal's number; the default action ends this process.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+            std::process::exit(128 + signal);
+        }
+    });
+}
+
 /// The pages that gave their name.
 pub(crate) struct Names<O> {
     kept: Vec<Kept<O>>,
+    pub(crate) ends: Arc<Ends>,
     /// The number of the last socket.
     lines: u64,
 }
@@ -102,6 +201,7 @@ impl<O> Default for Names<O> {
     fn default() -> Self {
         Names {
             kept: Vec::new(),
+            ends: Ends::new(),
             lines: 0,
         }
     }
@@ -116,6 +216,8 @@ pub(crate) struct Joined {
     /// What the page is told. Ends when a newer socket of the page took over, or this one brought
     /// more than waits for one.
     pub(crate) said: mpsc::UnboundedReceiver<String>,
+    /// Kept until the socket has written what it was told.
+    pub(crate) open: Arc<()>,
 }
 
 impl<O: PartialEq> Names<O> {
@@ -148,6 +250,7 @@ impl<O: PartialEq> Names<O> {
                     words,
                     known,
                     said,
+                    open: self.ends.sockets.clone(),
                 });
             }
             let why = "the agent was replaced".to_string();
@@ -163,6 +266,12 @@ impl<O: PartialEq> Names<O> {
             self.kept.remove(oldest);
         }
         let (words, heard) = mpsc::channel(WAITING);
+        {
+            let mut all = self.ends.words();
+            let all = all.as_mut()?;
+            all.retain(|w| !w.is_closed());
+            all.push(words.clone());
+        }
         let page = Page::new(line, sent, ended);
         let (now, seen) = watch::channel(page.line());
         tokio::spawn(keep(hand, Times::REAL, page, (line, out), heard, now));
@@ -176,6 +285,7 @@ impl<O: PartialEq> Names<O> {
             words,
             known: false,
             said,
+            open: self.ends.sockets.clone(),
         })
     }
 }
@@ -290,7 +400,8 @@ impl Times {
         pause: Duration::from_millis(50),
         long: Duration::from_millis(300),
         free: Duration::from_millis(500),
-        last: Duration::from_millis(500),
+        // Within `LAST`, with time left to send the word.
+        last: Duration::from_millis(400),
         tick: Duration::from_secs(1),
         slept: Duration::from_secs(5),
     };
