@@ -202,7 +202,8 @@ impl Host {
                 now,
                 chrono::Duration::seconds(digest_sec as i64),
                 &|id| {
-                    dead.iter().any(|d| *d == id)
+                    self.late_muted(id)
+                        || dead.iter().any(|d| *d == id)
                         || rings
                             .get(id)
                             .is_some_and(|r| r.alone || matches!(r.state, Delivery::Handed { .. }))
@@ -330,6 +331,13 @@ impl Host {
                 };
                 if digest_plan.held.contains(id) {
                     skip(&mut rings, "it goes in the coordinator's next digest");
+                    continue;
+                }
+                if self.late_muted(id) {
+                    skip(
+                        &mut rings,
+                        "it came back late, and its tells are read, answered or of a sender that is gone",
+                    );
                     continue;
                 }
                 if !again && quiet && view.state.held_quiet(id, now) {
@@ -3980,6 +3988,49 @@ mod tests {
         assert!(prompts[0].contains("TELL-DIGEST"), "{prompts:?}");
         let went: Vec<_> = digests(&host).into_iter().map(|d| d.closes).collect();
         assert_eq!(went, [ids.to_vec()]);
+    }
+
+    /// #2974: a letter seven days old that comes back rings for no tell of a sender that is gone.
+    #[tokio::test]
+    async fn a_letter_back_after_seven_days_rings_only_where_it_still_counts() {
+        for up in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake) = root_host(dir.path()).await;
+            if up {
+                let e = host.presence(Known::AgentUp(crate::event::AgentUp {
+                    agent: "agent:h/s/worker".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Working,
+                    pane: None,
+                }));
+                append(&host, &e.into_event());
+            }
+            let old = chrono::Utc::now() - chrono::Duration::days(7);
+            let tell = relay_to_coordinator("REVIEW", "old one", old);
+            append(&host, &tell);
+            let now = chrono::Utc::now();
+            let letters = host.view().unwrap().state.dead_letters("h", now);
+            let (id, letter) = &letters[0];
+            let mut e = host.presence(Known::MsgSent(letter.clone())).re(id);
+            e.id = dead_letter_id(std::slice::from_ref(id));
+            let mut e = e.into_event();
+            e.ts = old + chrono::Duration::days(1);
+            refused_before(&host, &e);
+            host.take_back(&e).unwrap();
+            assert_eq!(host.late_muted(&e.id), !up);
+            tokio::spawn(host.clone().delivery_loop());
+            let rang = || !fake.prompts.lock().unwrap().is_empty();
+            for _ in 0..if up { 100 } else { 20 } {
+                host.wake.notify_one();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if rang() {
+                    break;
+                }
+            }
+            assert_eq!(rang(), up, "{:?}", fake.prompts.lock().unwrap());
+            assert!(host.view().unwrap().state.mail.contains_key(&e.id));
+        }
     }
 
     /// #2972: a tell whose dead letter never folds is dead at every pass.
