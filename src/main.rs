@@ -970,7 +970,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let (dir, given) = (ctx.paths.dir.clone(), ctx.cli.hub.clone());
             let named = instance.clone();
             tokio::spawn(async move {
-                hub_file::keep(&Paths { dir }, &named, given.as_deref(), hub_file::AGAIN).await;
+                hub_file::keep(&Paths { dir }, &named, given.as_deref(), tokio::time::sleep).await;
             });
             host_loops::run(cfg, settled, client, hub_db, tick, instance).await?;
         }

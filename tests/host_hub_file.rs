@@ -142,7 +142,7 @@ fn doctor_names_an_old_address_whoever_wrote_it_and_what_to_write() {
     assert!(!m.doctor().contains("this file names the hub"));
     end(host);
     end(old_hub);
-    let (new, _) = m.hub();
+    let (new, new_hub) = m.hub();
     m.host(&new);
     let line = |says: &str| {
         format!(
@@ -164,6 +164,11 @@ fn doctor_names_an_old_address_whoever_wrote_it_and_what_to_write() {
     // What it says to do puts it right.
     std::fs::write(&file, format!("{new}\n")).unwrap();
     assert!(!said().contains("this file names the hub"));
+    // No hub runs: the file may be right, of a tunnel say, and nobody is told to write over it.
+    std::fs::write(&file, "http://127.0.0.1:1\n").unwrap();
+    assert!(said().contains("this file names the hub"));
+    end(new_hub);
+    soon("no line", || !said().contains("this file names the hub"));
 }
 
 /// A herdr pane is told no fleet: it goes by its session's name once the file is there. Open panes

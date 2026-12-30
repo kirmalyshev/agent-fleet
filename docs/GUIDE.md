@@ -2476,8 +2476,9 @@ and one herdr session. In a herdr pane, commands default to the instance named a
 once it has a `hub` file. For an instance whose hub is on another machine, a host given
 the address (`--hub`, `AGENT_FLEET_HUB`) writes that file once the hub has answered, unless there
 is one; without a host write it by hand: one line, the hub's URL. When the hub's address changes,
-write the new one into it: `doctor` names a file whose hub does not answer (`hub-file`).
-`agent-fleet instances` lists them, and `agent-fleet tui --all` shows them all on one screen.
+write the new one into it: `doctor` names a file whose hub does not answer while the host's does
+(`hub-file`). `agent-fleet instances` lists them, and `agent-fleet tui --all` shows them all on one
+screen.
 
 A spawn does not cross instances: `spawn --host <h>` refuses a host this instance's hub has no
 report of (#736). To move work to a host of another instance, run the spawn from a lead of that

@@ -6359,8 +6359,8 @@ on another machine gets that file from its host (#3016): one started with `--hub
 `AGENT_FLEET_HUB` writes that address, a list as it was given, once the hub takes the token in the
 instance's directory. The host never changes a file that is there, and writes none for the default
 instance. Without a host the file is made by hand: its one line is the hub's URL. `doctor` says
-`hub-file` when the file and the running host name different addresses and the hub of the file does
-not take that token.
+`hub-file` when the file and the running host name different addresses, the host's hub takes that
+token and the file's does not: with neither answering the hub is down, and the file may be right.
 
 `AGENT_FLEET_HUB`, `--hub` and that file take one URL or a comma-separated list of one hub's URLs
 (#1427). With a list, a client asks each for `GET /schema` with its token, 250 ms apart in the
