@@ -808,6 +808,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     text: done.text.clone(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ));
         }
@@ -852,6 +853,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     text: done.text.clone(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ));
         }

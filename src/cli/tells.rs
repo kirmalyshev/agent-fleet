@@ -265,6 +265,7 @@ async fn answer_board(ctx: &Ctx, kind: &str, reference: &str, text: &str) -> Res
             text: text.to_string(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         }),
     );
     ctx.write(e).await?;
@@ -853,6 +854,10 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     } else {
         text
     };
+    // #2967: from the hub's own state only; a replica may lag.
+    let owed = (replica.is_none())
+        .then(|| state.owed_hint(&me.id, &to, kind, reference, chrono::Utc::now()))
+        .flatten();
     let body = MsgSent {
         to: to.clone(),
         kind: kind.clone(),
@@ -860,10 +865,11 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     };
     ctx.write(Envelope::new(me, &ctx.cli.project, Known::MsgSent(body)))
         .await?;
-    if let Some(note) = note {
+    for note in note.into_iter().chain(owed) {
         eprintln!("agent-fleet: {note}");
     }
     if chat_asks {
@@ -950,6 +956,7 @@ mod tests {
                         text: text.into(),
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     }),
                 )
                 .into_event(),
@@ -1022,6 +1029,7 @@ mod tests {
                     text: id.into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
         };
@@ -1081,6 +1089,7 @@ mod tests {
                 text: "go".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let mut e = Envelope::new(from, "p", sent);
             e.id = id.clone();
@@ -1488,6 +1497,7 @@ mod another_hub {
             text: "?".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let there = Actor {
             kind: event::ActorKind::Agent,

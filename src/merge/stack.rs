@@ -1116,6 +1116,7 @@ impl<H: Hub> Runner<'_, H> {
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
         self.hub.write(None, Known::MsgSent(tell)).await?;
         Ok(())

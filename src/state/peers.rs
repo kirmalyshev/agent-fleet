@@ -1,7 +1,8 @@
 //! Tells to and from agents of another hub (#2570): who asked whom what, and how far it got.
 //! An address there is `peer:<peer>/<name>` (`agent_id::peer_of`). No host here rings such a
 //! tell: the other hub does, and reports back with `msg.delivered` and `msg.read` under the
-//! actor `peer:<peer>`. One table, `PeerPhase::next`; one writer of a phase, `peer_move`.
+//! actor `peer:<peer>`. The tables
+//! are `TellPhase` and `Chase` (`state/chase.rs`); one writer of a phase, `peer_move`.
 
 use super::*;
 use crate::agent_id::peer_of;
@@ -17,44 +18,6 @@ const MAX_PEER_TELLS: usize = 500;
 /// far hub writes it. The mail and the log hold the whole text.
 const PEER_TEXT: usize = 1000;
 
-/// How far a tell across hubs got. `Answered` is final; a `Failed` one (dead-lettered or
-/// dropped on the far side) can still be answered by whoever was handed it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "state", rename_all = "kebab-case")]
-pub enum PeerPhase {
-    Sent,
-    Delivered { at: DateTime<Utc> },
-    Read { at: DateTime<Utc> },
-    Answered { at: DateTime<Utc> },
-    Failed { at: DateTime<Utc> },
-}
-
-impl PeerPhase {
-    /// The transition table: `None` refuses, so a late or repeated receipt changes nothing.
-    pub fn next(&self, to: PeerPhase) -> Option<PeerPhase> {
-        use PeerPhase as P;
-        match (self, to) {
-            (P::Sent, P::Delivered { .. })
-            | (P::Sent | P::Delivered { .. }, P::Read { .. } | P::Failed { .. })
-            | (
-                P::Sent | P::Delivered { .. } | P::Read { .. } | P::Failed { .. },
-                P::Answered { .. },
-            ) => Some(to),
-            _ => None,
-        }
-    }
-
-    pub fn word(&self) -> &'static str {
-        match self {
-            Self::Sent => "sent",
-            Self::Delivered { .. } => "delivered",
-            Self::Read { .. } => "read",
-            Self::Answered { .. } => "answered",
-            Self::Failed { .. } => "failed",
-        }
-    }
-}
-
 /// One tell across hubs, keyed by the id of its `msg.sent`, which both hubs log. One of `from`
 /// and `to` is a `peer:` address: `to` for one asked from here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -67,10 +30,34 @@ pub struct PeerTell {
     /// The first 1000 characters.
     pub text: String,
     pub since: DateTime<Utc>,
-    pub phase: PeerPhase,
+    pub phase: TellPhase,
     /// The sender was told once that no answer came (`STILL-WAITING`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reminded: bool,
+    #[serde(
+        rename = "reminded",
+        default,
+        skip_serializing_if = "Chase::is_quiet",
+        with = "reminded_wire"
+    )]
+    #[schemars(with = "bool")]
+    pub chase: Chase,
+}
+
+/// Between hubs nobody but the sender is told, so `Chase` is written as the flag that every
+/// binary reads.
+mod reminded_wire {
+    use super::Chase;
+    use serde::Deserialize;
+
+    pub fn serialize<S: serde::Serializer>(c: &Chase, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bool(c.told())
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Chase, D::Error> {
+        Ok(match bool::deserialize(d)? {
+            true => Chase::ToldSender,
+            false => Chase::Quiet,
+        })
+    }
 }
 
 impl PeerTell {
@@ -88,14 +75,14 @@ impl PeerTell {
 
     /// A question that nobody answered yet. A report or a reply waits for none.
     pub fn unanswered(&self) -> bool {
-        !matches!(self.phase, PeerPhase::Answered { .. }) && TellKind::parse(&self.kind).asks()
+        !matches!(self.phase, TellPhase::Answered { .. }) && TellKind::parse(&self.kind).asks()
     }
 
     /// When nothing more is waited for.
     fn finished(&self) -> Option<DateTime<Utc>> {
         match self.phase {
-            PeerPhase::Answered { at } | PeerPhase::Failed { at } => Some(at),
-            PeerPhase::Read { at } if !self.unanswered() => Some(at),
+            TellPhase::Answered { at } | TellPhase::Failed { at } => Some(at),
+            TellPhase::Read { at } if !self.unanswered() => Some(at),
             _ => None,
         }
     }
@@ -109,7 +96,7 @@ fn peer_agent(id: &str) -> Option<&str> {
 }
 
 impl State {
-    fn peer_move(&mut self, id: &str, to: PeerPhase) {
+    fn peer_move(&mut self, id: &str, to: TellPhase) {
         if let Some(p) = self.peer_tells.get_mut(id)
             && let Some(next) = p.phase.next(to)
         {
@@ -125,7 +112,9 @@ impl State {
             && d.kind == STILL_WAITING
             && let Some(p) = e.re.as_ref().and_then(|re| self.peer_tells.get_mut(re))
         {
-            p.reminded = true;
+            if let Some(next) = p.chase.next(&ChaseMove::Told) {
+                p.chase = next;
+            }
             return;
         }
         let out = matches!(e.actor.kind, ActorKind::Agent | ActorKind::Human)
@@ -152,8 +141,8 @@ impl State {
                 reference: d.reference.clone(),
                 text,
                 since: ts,
-                phase: PeerPhase::Sent,
-                reminded: false,
+                phase: TellPhase::Sent,
+                chase: Chase::Quiet,
             });
     }
 
@@ -192,7 +181,7 @@ impl State {
                 .collect(),
         };
         for id in answered {
-            self.peer_move(&id, PeerPhase::Answered { at });
+            self.peer_move(&id, TellPhase::Answered { at });
         }
     }
 
@@ -215,9 +204,9 @@ impl State {
             return;
         }
         let phase = match (read, shown) {
-            (true, _) => PeerPhase::Read { at },
-            (false, true) => PeerPhase::Delivered { at },
-            (false, false) => PeerPhase::Failed { at },
+            (true, _) => TellPhase::Read { at },
+            (false, true) => TellPhase::Delivered { at },
+            (false, false) => TellPhase::Failed { at },
         };
         self.peer_move(id, phase);
     }
@@ -228,13 +217,8 @@ impl State {
         if self.peer_tells.get(id).is_none_or(PeerTell::outgoing) {
             return;
         }
-        let phase = match self.mail.get(id).map(Mail::state) {
-            Some(MailState::Delivered { at, .. }) => PeerPhase::Delivered { at: *at },
-            Some(MailState::Read { at, .. }) => PeerPhase::Read { at: *at },
-            Some(MailState::DeadLettered { at, .. } | MailState::Dropped { at }) => {
-                PeerPhase::Failed { at: *at }
-            }
-            _ => return,
+        let Some(phase) = (self.mail.get(id)).and_then(|m| TellPhase::of_mail(m.state())) else {
+            return;
         };
         self.peer_move(id, phase);
     }
@@ -293,6 +277,7 @@ mod tests {
             text: text.into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         })
     }
 
@@ -333,41 +318,6 @@ mod tests {
 
     fn word(s: &State, id: &str) -> &'static str {
         s.peer_tells[id].phase.word()
-    }
-
-    #[test]
-    fn the_phase_table_lists_every_legal_move_and_no_other() {
-        let at = DateTime::from_timestamp(9, 0).unwrap();
-        let all = [
-            PeerPhase::Sent,
-            PeerPhase::Delivered { at },
-            PeerPhase::Read { at },
-            PeerPhase::Answered { at },
-            PeerPhase::Failed { at },
-        ];
-        let legal = [
-            ("sent", "delivered"),
-            ("sent", "read"),
-            ("sent", "answered"),
-            ("sent", "failed"),
-            ("delivered", "read"),
-            ("delivered", "answered"),
-            ("delivered", "failed"),
-            ("read", "answered"),
-            ("failed", "answered"),
-        ];
-        for from in all {
-            for to in all {
-                let listed = legal.contains(&(from.word(), to.word()));
-                assert_eq!(
-                    from.next(to),
-                    listed.then_some(to),
-                    "{} -> {}",
-                    from.word(),
-                    to.word()
-                );
-            }
-        }
     }
 
     #[test]
@@ -524,7 +474,11 @@ mod tests {
         let told = sent(&mut s, 3, "INFO", "r2");
         let reminder = tell(ME, STILL_WAITING, "r1", "no answer");
         s.apply(&event(4, ActorKind::Hub, "hub", reminder, Some(&asked)));
-        assert!(s.peer_tells[&asked].reminded);
+        assert!(s.peer_tells[&asked].chase.told());
+        let wire = serde_json::to_value(&s.peer_tells[&asked]).unwrap();
+        assert_eq!(wire["reminded"], true, "an older binary reads the flag");
+        let back: PeerTell = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, s.peer_tells[&asked]);
         let read = Known::MsgRead(MsgRead {});
         s.apply(&event(5, ActorKind::Hub, "peer:b", read, Some(&told)));
         let from = DateTime::from_timestamp(5, 0).unwrap();

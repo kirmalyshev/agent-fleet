@@ -2777,6 +2777,21 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             ));
         }
     }
+    for o in s.owed_rung(now) {
+        if (s.agents.get(&o.from)).is_some_and(|a| a.state != AgentState::Working) {
+            out.push(finding(
+                "unanswered",
+                &o.from,
+                format!(
+                    "{} {} to {} {} ago, no reply",
+                    o.kind,
+                    o.reference,
+                    o.to,
+                    ago(now, o.since)
+                ),
+            ));
+        }
+    }
     // Worktree key → the live agents working in it.
     let mut occupied: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
     for (id, a) in &s.agents {

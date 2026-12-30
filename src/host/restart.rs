@@ -332,6 +332,7 @@ impl Host {
                 text,
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })))
             .await;
         }

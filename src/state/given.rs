@@ -579,6 +579,7 @@ mod tests {
                 text: "do it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event()
@@ -1122,6 +1123,7 @@ mod tests {
             text: "do it".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let task = f.fold(BOARD_ACTOR, body, None).id;
         f.s.apply(&tell("agent:h/s/boss", NAME, "GO", &task));

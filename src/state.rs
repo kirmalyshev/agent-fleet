@@ -48,6 +48,7 @@ pub(crate) use retire_hand::{YES, retire_question};
 mod asks;
 mod batches;
 mod cards;
+mod chase;
 mod ci;
 pub(crate) mod decisions;
 pub use ci::CI_TELL;
@@ -62,6 +63,7 @@ mod leads;
 mod load;
 mod mail;
 mod org;
+mod owed;
 mod peers;
 pub(crate) mod pr;
 mod prompts;
@@ -80,9 +82,11 @@ mod tasks;
 mod tokens;
 mod windows;
 pub(crate) use asks::*;
+pub(crate) use chase::*;
 pub(crate) use episodes::*;
 pub(crate) use mail::*;
 pub(crate) use org::*;
+pub(crate) use owed::*;
 pub(crate) use peers::*;
 pub(crate) use pr::*;
 #[cfg(test)]
@@ -159,6 +163,9 @@ pub struct State {
     /// Tells to and from agents of another hub, by the id of their `msg.sent` (#2570).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_tells: BTreeMap<String, PeerTell>,
+    /// The questions between agents here, by the id of their `msg.sent` (#2967).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owed: BTreeMap<String, Owed>,
     /// Which session of the coordinator (`Agent::life`) each card was shown to, by ask id
     /// (#2173): folded from `CARD` tells, which outlive neither their reading nor a rotation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -166,7 +173,7 @@ pub struct State {
     /// Spares the reducer a scan of `mail` after every event; no part of the state.
     #[serde(skip)]
     pub(crate) mail_due: MailDue,
-    /// Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).
+    /// Each agent's open `BLOCKED` to its lead, until answered (see `Waiting`).
     #[serde(default)]
     pub waiting: BTreeMap<String, Waiting>,
     /// Each up agent's last `msg.sent`, what `IDLE` quotes and `auto_retire` reads (`MERGED`).
@@ -2788,7 +2795,7 @@ impl State {
                             );
                         }
                         // One asked of another hub waits in `peer_tells`, not on a lead here.
-                        if ["BLOCKED", "QUESTION"].contains(&d.kind.as_str())
+                        if d.kind == "BLOCKED"
                             && self.agents.contains_key(&e.actor.id)
                             && crate::agent_id::peer_of(&d.to).is_none()
                         {
@@ -2921,6 +2928,7 @@ impl State {
                     self.escalated.extend(queued);
                 }
                 self.peer_sent(e, d, ts);
+                self.owed_sent(e, d, ts);
                 // A tell to the board answers a task there (#1902), and one to another hub is
                 // that hub's to ring (#2570); no host here rings either.
                 if d.to != crate::event::BOARD_ACTOR && crate::agent_id::peer_of(&d.to).is_none() {
@@ -3549,6 +3557,7 @@ impl State {
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.prune_mail(e.ts);
         self.prune_peer_tells(e.ts);
+        self.prune_owed(e.ts);
         self.prune_given();
         let mail = &self.mail;
         self.escalated
@@ -4449,6 +4458,7 @@ mod tests {
                     text: "stuck".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event(),
@@ -5081,6 +5091,7 @@ mod tests {
             text: "ready".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         }))
         .into_event();
         ready.actor.id = a.into();
@@ -5815,6 +5826,7 @@ mod tests {
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         };
         let state = |st| {
@@ -5911,6 +5923,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         };
         let state = |st| {
@@ -5975,6 +5988,7 @@ mod tests {
             text: "t".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let e = Envelope::new(
             Actor {
@@ -6012,6 +6026,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         };
         let st = |state| {
@@ -8074,6 +8089,7 @@ mod tests {
                 text: format!("gates green at {sha}"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         e.actor.id = agent.into();

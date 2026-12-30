@@ -791,6 +791,7 @@ pub(crate) async fn still_waiting(host: &Host, state: &State) {
                 text: w.text.clone(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }))
             .re(&w.id),
         )
@@ -812,6 +813,7 @@ pub(crate) async fn still_waiting(host: &Host, state: &State) {
                 ),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }))
             .re(id),
         )
@@ -866,6 +868,7 @@ fn unblocked(s: &State, prefix: &str) -> Vec<(String, MsgSent)> {
                 text: format!("what it waited for has ended: {}", ended.join(", ")),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             },
         ));
     }
@@ -928,6 +931,7 @@ fn whose_unsaid(s: &State, prefix: &str) -> Vec<(String, MsgSent)> {
                     text: crate::decide::whose_it_is(s.is_root(id)),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 },
             )
         })
@@ -1156,6 +1160,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
                     text,
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }));
                 host.publish(ring.re(stretch)).await;
             }
@@ -1346,6 +1351,7 @@ mod tests {
                 text: format!("gates green at {sha}"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
     }
@@ -1633,6 +1639,7 @@ mod tests {
             text: "one more".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         fold(&mut unread, ev("agent:h/s/lead", tell));
         assert!(!retires(&unread, now + hour), "an unread tell");
@@ -1706,6 +1713,7 @@ mod tests {
                     ),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ),
         );
@@ -1744,6 +1752,7 @@ mod tests {
                     ),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ),
         );
@@ -3584,6 +3593,7 @@ mod tests {
                         text: "done".into(),
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     }),
                     None,
                 ),
@@ -4685,6 +4695,7 @@ mod tests {
                     text: "read me".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ),
         );

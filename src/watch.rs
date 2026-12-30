@@ -1785,6 +1785,7 @@ async fn orphan_apply(
                         text,
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     })))
                     .await;
                 }
@@ -2262,6 +2263,7 @@ pub fn seat_tells(
                     text: format!("seat: {}", x.text()),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 });
             }
         }
@@ -2322,6 +2324,7 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
                 text: text.clone(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
         }
     }
@@ -2357,6 +2360,7 @@ async fn tell(
             reference: key.into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         })))
         .await;
     }
@@ -5038,6 +5042,7 @@ mod tests {
                 text: String::new(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();
@@ -5298,6 +5303,7 @@ mod tests {
                     text: String::new(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event();

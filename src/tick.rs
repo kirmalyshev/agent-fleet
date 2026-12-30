@@ -874,6 +874,7 @@ pub fn checks_rings(
                 text,
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
         }
     }
@@ -1007,6 +1008,7 @@ pub fn changes_rings(
                     text,
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 });
             }
         }
@@ -2232,6 +2234,7 @@ esac
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
 
         assert!(
@@ -2390,6 +2393,7 @@ esac
             text: "green".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
         let by = Actor {
             kind: ActorKind::Host,

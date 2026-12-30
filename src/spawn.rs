@@ -1837,6 +1837,7 @@ async fn write_reject(
                 },
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })))
             .await;
         }
@@ -11675,6 +11676,7 @@ profile = "devin"
                     text: "t".into(),
                     closes: vec![],
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event();

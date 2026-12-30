@@ -647,6 +647,7 @@ async fn tell_lead(host: &Host, s: &State, id: &str, text: String) {
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         })))
         .await;
     }
@@ -1471,6 +1472,7 @@ async fn close_ended(
                 text,
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         host.publish(tell).await;

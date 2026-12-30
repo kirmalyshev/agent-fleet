@@ -1060,7 +1060,7 @@ impl State {
     /// Whether the term of a reminder to `to` is over. It begins when the tell that carries the
     /// question was delivered, or at `from` where no tell is known, and begins again when a turn
     /// of `to` ends. Three terms after `from` it is over whatever the tell and the turn say.
-    fn term_over(
+    pub(super) fn term_over(
         &self,
         tell: Option<&str>,
         from: DateTime<Utc>,
@@ -1744,6 +1744,7 @@ mod tests {
             text: text.into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let kind = match re {
             Some(_) => ActorKind::Host,
@@ -2683,6 +2684,7 @@ mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         let mid = m.id.clone();
@@ -2854,6 +2856,7 @@ mod tests {
                 text: "b".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         msg.actor.id = "human:board".into();
@@ -2920,6 +2923,7 @@ mod tests {
                 text: "b".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         msg.actor.id = crate::event::BOARD_ACTOR.into();
