@@ -20,8 +20,8 @@ mod queue;
 #[cfg(target_os = "linux")]
 pub(crate) use hidden::{hides, own_hidden_host};
 pub(crate) use hook::{
-    GROK_UNKNOWN_CALL, checkout_guard, from_grok, herdr_hook, hook, pane_refusal, pane_refused,
-    session_socket,
+    AGY_UNKNOWN_CALL, GROK_UNKNOWN_CALL, agy_deny, checkout_guard, from_agy, from_grok, herdr_hook,
+    hook, pane_refusal, pane_refused, session_socket,
 };
 pub(crate) use limited::{
     TimedOut, limited, limited_cap, limited_filed, limited_in_group, limited_sync,

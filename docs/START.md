@@ -118,7 +118,7 @@ agent program there yourself.
 | Claude Code (`claude`) | yes | yes | yes | yes, the fleet sets them | yes |
 | Codex (`codex`) | not tried to the end | yes | by `spawn`, not tried | no | yes |
 | Devin (`devin`) | not tried | yes | by `spawn`, not tried | yes, after you [add them](GUIDE.md#wire-the-agents) | yes |
-| Antigravity (`agy`) | not tried | yes | by `spawn`, not tried | no | yes |
+| Antigravity (`agy`) | not tried | yes | by `spawn`, not tried | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
 | Oh My Pi (`omp`) | not tried | yes by the code, not tried | yes by the code, not tried | no | no |
 | Cursor (`cursor`) | not tried | yes by the code, no full live run | yes by the code, no full live run | not seen to work | no |
 | Grok Build (`grok`) | not tried | yes by the code, not yet with a real model | no | yes, the fleet sets them | yes, once reached |

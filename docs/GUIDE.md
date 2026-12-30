@@ -1560,6 +1560,19 @@ show each tell twice.
   `git checkout <ref>` and its switching forms, `git switch`, `gh pr checkout`,
   `git reset <ref>` or `git rebase` (use a worktree or `gh pr diff`; restores and recoveries
   pass, and so does a target the hook cannot resolve — see `docs/PROTOCOL.md`).
+- Antigravity gets `hook bash` from the fleet: a spawn writes a plugin of the fleet's,
+  `.agents/plugins/agent-fleet/`, into the agent's worktree and keeps that folder out of git. It
+  asks about `run_command` and the keys sent to a running command, and whatever keeps it from
+  answering is a refusal. Any other tool whose name holds `command`, `terminal`, `shell` or `exec`
+  is refused too (`command_status` excepted), so an MCP tool such as `execute_sql` is. A
+  repository's own `.agents/hooks.json` is left alone. An `agy` is not started where something
+  else is in that folder, or where `~/.gemini/config/config.json` switches the plugin
+  `agent-fleet` off or cannot be read (`agy plugin enable agent-fleet`), or where the
+  repository's `.agents/plugins.json` excludes it. Nor is an `agy` older than 1.6.5, the oldest
+  seen to load such a plugin, or one whose `--version` cannot be read (`agy update`). An agent in
+  place, in a checkout of its own, gets no such folder. Holes: agy lets a call pass when its hook
+  takes over 30 s; the agent can edit the files; the plugin switched off while agy runs stays off
+  unseen; and the version asked is of the host's `agy`, not of one a profile's own PATH finds.
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.
   The same `hooks` block works in Devin's user config, `~/.config/devin/config.json`, for every

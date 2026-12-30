@@ -4,8 +4,9 @@ mod common;
 use common::ClosedHome as _;
 
 use common::{HubSocket, Watch, write_script};
+use std::io::Write as _;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
@@ -3652,4 +3653,42 @@ fn an_agent_does_not_delete_the_unsaved_work_of_a_tree_nobody_is_in() {
     assert!(!out.status.success(), "{err}");
     assert!(err.contains("a person's own command"), "{err}");
     assert!(unsaved.exists(), "{err}");
+}
+
+/// #2894: Antigravity reads a refusal off stdout and passes a call whose hook exits with anything
+/// but 0; a pass says nothing, as `{}` and `allow` approve what agy itself would ask about.
+#[test]
+fn the_guard_answers_antigravity_in_its_own_form() {
+    let home = tempfile::tempdir().unwrap();
+    let hook = |call: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+            .args(["hook", "bash", "--agy"])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .env_remove("AGENT_FLEET_CONFIG_DIR")
+            .env_remove("HERDR_ENV")
+            .current_dir(home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It may not read what it is fed: a closed pipe is no failure here.
+        let _ = child.stdin.take().unwrap().write_all(call.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{call}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let run_command = |line: &str| {
+        format!(r#"{{"toolCall":{{"name":"run_command","args":{{"CommandLine":"{line}"}}}}}}"#)
+    };
+    assert_eq!(hook(&run_command("echo ok")), "");
+    assert_eq!(hook(r#"{"toolCall":{"name":"view_file","args":{}}}"#), "");
+    for call in [run_command("pkill -0 -f no-such-probe"), "not json".into()] {
+        let said: serde_json::Value = serde_json::from_str(&hook(&call)).unwrap();
+        assert_eq!(said["decision"], "deny", "{call}");
+    }
 }
