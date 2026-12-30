@@ -179,6 +179,12 @@ fn on_the_remote(tree: &Path, paths: &[&str], landed: &[String]) -> Result<Vec<b
 /// The status of `tree` as deleted files, untracked ignored directories and files `landed` holds;
 /// anything else is work, and named.
 fn listing(tree: &Path, landed: &[String]) -> Result<Listing, String> {
+    // What status does not show is work, whoever else holds it (#2960).
+    let hidden = crate::hidden::changed(tree).map_err(|e| format!("{}: {e}", tree.display()))?;
+    if !hidden.is_empty() {
+        let hidden = crate::hidden::sentence(&hidden);
+        return Err(format!("{}: {hidden}", holds_work(tree)));
+    }
     // Named flags: a `status.showUntrackedFiles=no` must not hide work.
     let status = git(
         tree,
