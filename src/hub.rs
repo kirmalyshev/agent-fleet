@@ -143,8 +143,9 @@ type StatsGate = Arc<tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>>;
 #[derive(Default)]
 struct StatsHold {
     lock: tokio::sync::Mutex<()>,
-    /// Whether a fold has read an event.
-    reading: std::sync::atomic::AtomicBool,
+    /// The folds that have read an event. A test asks here and not the hub, whose lock a broken
+    /// fold may hold: it then fails and does not hang.
+    reading: std::sync::atomic::AtomicU64,
 }
 
 /// How long a `/stats` answer may be served again: the page polls every 30 s, so a 25 s
@@ -4201,15 +4202,17 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
         (h.db.clone(), h.state.clone(), h.quiet_tells)
     };
     #[cfg(test)]
-    let hold = hub.lock().unwrap().stats_hold.clone();
+    let (hold, mut first) = (hub.lock().unwrap().stats_hold.clone(), true);
     let mut fold = stats::Window::new(chrono::Utc::now(), window).quiet(quiet);
     let from = fold.read_from_ms();
     let mut read = |s: &Store| {
         s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| {
             #[cfg(test)]
             {
-                hold.reading
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if std::mem::take(&mut first) {
+                    hold.reading
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 drop(hold.lock.blocking_lock());
             }
             fold.add(e, at)
@@ -6879,7 +6882,7 @@ mod tests {
         let stats = tokio::spawn(get("/stats?since=86400"));
         // Not asked of the hub: a fold that holds the hub's lock would stop this test there.
         let t = Instant::now();
-        while !hold.reading.load(std::sync::atomic::Ordering::SeqCst) {
+        while hold.reading.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             assert!(
                 t.elapsed() < Duration::from_secs(10),
                 "the stats fold never started"
@@ -6924,7 +6927,7 @@ mod tests {
                     .unwrap()
             }
         };
-        let folds = || shared.lock().unwrap().stats_folds;
+        let folds = || hold.reading.load(std::sync::atomic::Ordering::SeqCst);
         let until = async |what: &str, so: &dyn Fn() -> bool| {
             let t = Instant::now();
             while !so() {
@@ -6946,7 +6949,8 @@ mod tests {
         for r in [a.unwrap(), b.unwrap()] {
             assert!(r.status().is_success());
         }
-        assert_eq!(folds(), 1, "two callers in flight must run one fold");
+        let folds = shared.lock().unwrap().stats_folds;
+        assert_eq!(folds, 1, "two callers in flight must run one fold");
     }
 
     /// #1722: `types` narrows the read, and its cursor works on an event of any type.
