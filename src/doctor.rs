@@ -2879,6 +2879,13 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             .get(id)
             .map(|st| format!("; {}", st.cause.kind().name()))
             .unwrap_or_default();
+        if crate::asking::unguarded(s, id) {
+            out.push(finding(
+                "unguarded",
+                id,
+                format!("on {}: {}", a.host, crate::asking::UNGUARDED),
+            ));
+        }
         if let Some(asks) = crate::asking::too_often(s, id, now) {
             out.push(finding(
                 "asking",
