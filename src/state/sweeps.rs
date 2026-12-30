@@ -1,6 +1,8 @@
 //! What disk sweeps kept, as the reducer holds it: the newest record of each host and path, for
 //! `SWEEP_KEPT_HOURS` and `SWEEP_KEPT_CAP` paths a host.
 
+use std::collections::HashMap;
+
 use super::*;
 
 /// How many kept paths the state holds for one host; the longest unreported fall off first. A
@@ -27,41 +29,69 @@ pub struct KeptItem {
     pub regenerable: Option<u64>,
 }
 
-impl State {
+/// Who last had each tree and the newest goal of each agent, worked out once for all the kept
+/// paths: `GET /kept` answers under the hub's lock.
+pub(crate) struct HadTrees<'a> {
+    /// By `worktree_key`: since when, and who.
+    agents: HashMap<String, (DateTime<Utc>, &'a str)>,
+    /// By the agent's name now: the task's `since`, the goal and its words.
+    goals: HashMap<&'a str, (DateTime<Utc>, &'a str, &'a str)>,
+}
+
+impl<'a> HadTrees<'a> {
+    pub(crate) fn of(state: &'a State) -> Self {
+        let mut agents: HashMap<String, (DateTime<Utc>, &str)> = HashMap::new();
+        let mut had = |key: String, since: DateTime<Utc>, agent: &'a str| {
+            let last = agents.entry(key).or_insert((since, agent));
+            if since >= last.0 {
+                *last = (since, agent);
+            }
+        };
+        for s in state.spawns.values() {
+            for tree in s.trees() {
+                let key = crate::state::worktree_key(&s.request.host, tree);
+                had(key, s.since, &s.request.agent);
+            }
+        }
+        for (id, a) in &state.agents {
+            if let Some((key, _)) = crate::state::worktree_of(state, a) {
+                // When its session began: `since` moves with every change of state.
+                let began = (!a.life.is_empty()).then(|| State::ulid_ts(&a.life));
+                had(key.clone(), began.unwrap_or(a.since), id);
+            }
+        }
+        let mut goals: HashMap<&str, (DateTime<Utc>, &str, &str)> = HashMap::new();
+        for t in state.tasks.values() {
+            let (Some(owner), Some(under)) = (t.owner_or_last_owner(), t.goal.as_ref()) else {
+                continue;
+            };
+            let Some(goal) = state.goals.get(&under.goal) else {
+                continue;
+            };
+            let newest = (t.since, under.goal.as_str(), goal.words.text.as_str());
+            let last = goals.entry(state.current(owner)).or_insert(newest);
+            if t.since >= last.0 {
+                *last = newest;
+            }
+        }
+        Self { agents, goals }
+    }
+
     /// The agent that last had the tree at `path` on `host`, by the id it had then: the latest
     /// of the spawns into it and of the agents the hub still holds in that folder. `None`: no
     /// record.
-    pub(crate) fn last_in_tree(&self, host: &str, path: &str) -> Option<&str> {
-        let spawned = (self.spawns.values())
-            .filter(|s| s.request.host == host && s.trees().any(|t| t == path))
-            .map(|s| (s.since, s.request.agent.as_str()));
+    pub(crate) fn last_in_tree(&self, host: &str, path: &str) -> Option<&'a str> {
         let key = crate::state::worktree_key(host, path);
-        let here = (self.agents.iter())
-            .filter(|(_, a)| crate::state::worktree_of(self, a).is_some_and(|(k, _)| *k == key))
-            // When its session began: `since` moves with every change of state.
-            .map(|(id, a)| {
-                let began = (!a.life.is_empty()).then(|| Self::ulid_ts(&a.life));
-                (began.unwrap_or(a.since), id.as_str())
-            });
-        spawned
-            .chain(here)
-            .max_by_key(|(since, _)| *since)
-            .map(|(_, id)| id)
+        self.agents.get(&key).map(|(_, agent)| *agent)
     }
 
     /// The goal of the newest task `agent` holds or held, of those that are under one.
-    pub(crate) fn last_goal_of(&self, agent: &str) -> Option<(&str, &str)> {
-        (self.tasks.values())
-            .filter(|t| {
-                t.owner_or_last_owner()
-                    .is_some_and(|o| self.current(o) == agent)
-            })
-            .filter_map(|t| Some((t.since, t.goal.as_ref()?.goal.as_str())))
-            .filter_map(|(since, id)| Some((since, id, self.goals.get(id)?)))
-            .max_by_key(|(since, ..)| *since)
-            .map(|(_, id, g)| (id, g.words.text.as_str()))
+    pub(crate) fn last_goal_of(&self, agent: &str) -> Option<(&'a str, &'a str)> {
+        self.goals.get(agent).map(|(_, id, text)| (*id, *text))
     }
+}
 
+impl State {
     /// The fold of the events only sweeps' kept items read. `fold_one` calls it for these
     /// variants only.
     pub(super) fn fold_sweeps(&mut self, e: &Event, k: &Known) {

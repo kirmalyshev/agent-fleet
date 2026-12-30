@@ -19,6 +19,7 @@ const since = (at: string, now: number) =>
 
 type Top = {hue: 'orange' | 'red' | 'green' | 'border-emphasized'; head: string; next?: string; action?: {label: string; href: string; isOut?: boolean} | 'give' | 'accept';
   /** The item it says, which the page does not list again. */ said?: {wait?: string; ask?: string};
+  /** It shows the lead's last words, which "Who answers" then does not repeat. */ hasSaid?: boolean;
   /** What the third line says after its counts. */ also?: string;
   /** The third line says what runs, though nothing is counted as waiting. */ saysRunning?: boolean};
 
@@ -65,6 +66,7 @@ export function topOf(goal: GoalPage, board: Board, now: number, pane: string | 
   return {
     hue: 'border-emphasized',
     head: 'Nothing waits for you.',
+    hasSaid: !!said,
     next: said && `“${said.text}” ${[by && short(by), ago(said.at, now)].filter(Boolean).join(' · ')}`,
   };
 }

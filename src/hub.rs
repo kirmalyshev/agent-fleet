@@ -4479,16 +4479,18 @@ struct KeptGoal<'a> {
 async fn get_kept(AxState(hub): AxState<Shared>) -> Response {
     let hub = hub.lock().unwrap();
     let state = &hub.state;
+    // Once, not once a path: every writer waits for this lock.
+    let trees = crate::state::HadTrees::of(state);
     let kept: Vec<KeptOf> = (state.sweep_kept.iter())
         .map(|item| {
-            let had = state.last_in_tree(&item.host, &item.path);
+            let had = trees.last_in_tree(&item.host, &item.path);
             let agent = had.map(|a| state.current(a));
             KeptOf {
                 item,
                 agent,
                 was: had.filter(|a| agent != Some(*a)),
                 goal: agent
-                    .and_then(|a| state.last_goal_of(a))
+                    .and_then(|a| trees.last_goal_of(a))
                     .map(|(id, text)| KeptGoal { id, text }),
             }
         })

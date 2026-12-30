@@ -4,7 +4,7 @@ import {beforeEach, test} from 'node:test';
 import type {Page} from 'playwright';
 import type {Board} from '../src/board.ts';
 import {BOARD} from './fixture.ts';
-import {agent, CHECKOUT, goalPage, WORDS, withGoals} from './goalsFixture.ts';
+import {agent, change, CHECKOUT, closing, goalPage, WORDS, withGoals} from './goalsFixture.ts';
 import {fakeHub, overflow, widen, unfold} from './harness.ts';
 
 let board: Board = withGoals();
@@ -1300,6 +1300,28 @@ for (const [name, askedAt, next] of [['', undefined, 'Next: give it to a lead'],
   });
 }
 
+for (const [name, more] of [
+  ['nothing waits', {}],
+  ['the words wait for a yes', {words: {...goalPage().words, canAccept: true}}],
+  ['there is no lead', {lead: undefined}],
+  ['the lead is gone', {lead: {agent: agent('release-lead'), gone: true}}],
+  ['a wait of yours is on top', {waits: 1, forYou: [{id: 'w1', what: 'On hold.', since: new Date().toISOString()}]}],
+  ['a question is on top', {waits: 1, asks: [{id: 'q1'}]}],
+  ['the goal is said to be reached', {phase: 'closing', waits: 1, closing: closing()}],
+  ['a change is asked for', {waits: 1, change: change()}],
+  ['something waits that the top cannot name', {waits: 1}],
+] as const) {
+  test(`the lead’s last words are on the page once where ${name}`, () => {
+    page = {...goalOf(), ...more, said: {text: 'Half of it is done.', at: now()}};
+    return open('#tab=goals&token=good', COMPUTER, async tab => {
+      await toGoal(tab);
+      await tab.locator('[data-top]').waitFor();
+      await tab.getByText('Half of it is done.', {exact: false}).waitFor();
+      assert.equal(await tab.getByText('Half of it is done.', {exact: false}).count(), 1);
+    });
+  });
+}
+
 test('a yes to the words still asked: the top has the one press for it', () => {
   const {words} = goalPage();
   page = {...goalOf(), words: {...words, canAccept: true}};
@@ -1330,7 +1352,8 @@ test('a question typed into stays when it becomes the top’s', () => {
   board = {...board, inbox: [question('q1', 'What should the order button say?')]};
   return open('#tab=goals&token=good', COMPUTER, async tab => {
     await toGoal(tab);
-    const field = tab.getByRole('textbox').first();
+    // By name: the list this page is opened from has a field of its own.
+    const field = tab.getByRole('textbox', {name: 'Your answer'});
     await field.pressSequentially('Buy');
     page = {...(page as object), waits: 1, forYou: []};
     await tab.getByRole('link', {name: 'Choose'}).waitFor();

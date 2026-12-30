@@ -766,7 +766,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
       <div style={{display: 'grid', gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))', gap: 'var(--spacing-6)', alignItems: 'start'}}>
         {(isRunning || goal.lead || goal.projectLead) && (
           <Section title="Who answers">
-            <LeadCard goal={goal} paneOf={paneOf} now={now} leads={board.goals!.leads} token={token} board={board} isSaidAbove={isRunning && !goal.waits && !goal.lead?.gone} />
+            <LeadCard goal={goal} paneOf={paneOf} now={now} leads={board.goals!.leads} token={token} board={board} isSaidAbove={!!top_?.hasSaid} />
             {goal.projectLead && <ProjectLead lead={goal.projectLead} paneOf={paneOf} />}
           </Section>
         )}
