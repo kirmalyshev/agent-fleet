@@ -10,7 +10,7 @@ mod common;
 #[allow(dead_code)]
 mod setup_home;
 
-use setup_home::{soon, tmux_machine};
+use setup_home::{git, soon, tmux_machine};
 use std::process::Stdio;
 
 /// claude's trust question is the person's to answer, so `setup` stops before it starts anything.
@@ -72,8 +72,49 @@ fn an_untrusted_folder_stops_setup_before_anything_starts() {
 #[test]
 fn a_persons_window_outlives_remove_and_a_host_gone_before_is_not_noted() {
     let Some(home) = tmux_machine() else { return };
+    // A model the person chose is said; `setup_tmux.rs` has the run with none chosen.
+    let file = home.at("cfg/fleet.toml");
+    let machine = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{machine}\n[coordinator]\nmodel = \"opus\"\n"),
+    )
+    .unwrap();
     let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{out:?}");
+    assert!(
+        said.contains("the coordinator runs on the model `opus`"),
+        "{said}"
+    );
+    assert!(said.contains("✓ connected o/r ("), "{said}");
+
+    // A second repository is named as the first was, though no line says that the host serves it.
+    let two = home.at("two");
+    std::fs::create_dir(&two).unwrap();
+    git(&two, &["init", "-q"]);
+    git(
+        &two,
+        &["remote", "add", "origin", "https://github.com/o/two.git"],
+    );
+    let two = two.to_string_lossy().into_owned();
+    let (ok, said) = home.agent_fleet(&["setup", "--repo", "o/two", "--checkout", &two]);
+    assert!(ok && said.contains("✓ connected o/two ("), "{said}");
+    let talk = "Talk to the coordinator there, in the tab Panes.";
+    assert!(said.contains(talk), "{said}");
+
+    // Its coordinator is a chat in T3 Code: that is where the person talks to it, not in Panes.
+    let seat = home.at("data/coordinator-seat.json");
+    let seated = serde_json::json!({
+        "version": 1, "attempt": "a", "state": "seated", "session": "fleet", "program": "claude",
+        "url": "http://127.0.0.1:9", "token_file": home.at("none"), "thread": "t"
+    });
+    std::fs::write(&seat, seated.to_string()).unwrap();
+    let (ok, said) = home.agent_fleet(&["setup"]);
+    std::fs::remove_file(&seat).unwrap();
+    assert!(ok && said.contains("is the chat \"coordinator\""), "{said}");
+    assert!(!said.contains(talk), "{said}");
+    println!("--- T3 Code, second run\n{said}");
     home.kill_the_host();
 
     let own = home

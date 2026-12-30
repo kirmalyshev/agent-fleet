@@ -51,10 +51,15 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
         "{said}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        said.contains("the coordinator runs on the model `opus`"),
-        "{said}"
-    );
+    // What a person needs not know stays off the screen: `setup --guide` has it for their agent.
+    for line in [
+        "the coordinator runs on",
+        "switched off",
+        "own rules",
+        "the host serves",
+    ] {
+        assert!(!said.contains(line), "{line:?} in:\n{said}");
+    }
     // By this process `setup --merges` knows a coordinator that has no name in its environment.
     let made = std::fs::read_to_string(home.at("data/setup.json")).unwrap();
     let made: serde_json::Value = serde_json::from_str(&made).unwrap();
@@ -63,14 +68,13 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     assert!(coordinator["program"]["pid"].is_u64(), "{made}");
     // #2823: what a new fleet is told once, and that nothing could merge.
     let rules = home.at("cfg/rules.md");
-    let once = [
-        format!("the agents go into {}.", rules.display()),
-        "look through your repository and propose improvements".into(),
-    ];
+    let once = ["Want ideas for your project? Ask the coordinator."];
     for line in &once {
         assert!(said.contains(line), "no {line:?} in:\n{said}");
     }
     assert!(rules.is_file());
+    let talk = "says how to reach it.\nTalk to the coordinator there, in the tab Panes.\n";
+    assert!(said.contains(talk), "{said}");
     let unproven = "  ! o/r requires no checks on GitHub and has no gate of its own";
     assert!(said.contains(unproven), "{said}");
     let written = std::fs::read_to_string(&file).unwrap();
@@ -82,6 +86,7 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     // #2151: with no yes there is no test; with it, a coordinator that does nothing is said.
     let (ok, said) = home.agent_fleet(&["setup", "--program", "claude", "--test"]);
     assert!(ok && said.contains("not tested:"), "{said}");
+    assert!(said.contains(talk), "not on a second run:\n{said}");
     assert!(said.contains(unproven), "{said}");
     for line in &once {
         assert!(!said.contains(line), "said again: {line:?} in:\n{said}");

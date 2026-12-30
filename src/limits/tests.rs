@@ -452,3 +452,34 @@ mod line {
         assert!(gate("env").is_some());
     }
 }
+
+/// `setup` is silent only where they are switched off; `setup --check` and `doctor` say each reason
+/// with what it means and what to do.
+#[test]
+fn a_reason_for_no_limit_is_said_with_its_step() {
+    let on = || of("[limits]\non = true\n", TOTAL);
+    let off = || of("", TOTAL);
+    let cannot = || Some("this system cannot".to_string());
+    assert_eq!(NoLimit::of(on(), || None), None);
+    assert_eq!(NoLimit::of(off(), || None), Some(NoLimit::SwitchedOff));
+    for limits in [on(), off()] {
+        let why = NoLimit::of(limits, cannot).unwrap();
+        assert_eq!(why, NoLimit::Cannot("this system cannot".into()));
+    }
+    let bad = of("[limits]\non = 3\n", TOTAL);
+    let unread = NoLimit::of(bad, || None).unwrap();
+    assert!(matches!(unread, NoLimit::Unread(_)), "{unread:?}");
+
+    let dir = Some(Path::new("/s"));
+    assert_eq!(
+        NoLimit::SwitchedOff.full(dir),
+        "agents here have no memory or process limit: they are switched off. One that uses too \
+         much can slow or stop this computer. To limit them, set `on = true` under `[limits]` in \
+         /s/fleet.toml"
+    );
+    assert!(
+        unread
+            .full(dir)
+            .ends_with("Mend `[limits]` in /s/fleet.toml")
+    );
+}
