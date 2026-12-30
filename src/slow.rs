@@ -3806,6 +3806,22 @@ mod tests {
         let s = fold(&log);
         assert!(escalations(&s, "h", at(15), &cfg).is_empty());
         assert!(!s.ask_blocks(s.asks["c2"].ask()));
+        // So is the one for a `since` line the host cannot read (#2968), by its own cause.
+        let mut card = raised(
+            "c3",
+            0,
+            &Step::Raise {
+                to: ROOT.into(),
+                cause: String::new(),
+                question: String::new(),
+                action: String::new(),
+            },
+        );
+        card.body = Body::Known(Known::AskRaised(crate::host::unsure::card("h")));
+        log.push(card);
+        let s = fold(&log);
+        assert!(escalations(&s, "h", at(15), &cfg).is_empty());
+        assert!(!s.ask_blocks(s.asks["c3"].ask()));
     }
 
     #[test]

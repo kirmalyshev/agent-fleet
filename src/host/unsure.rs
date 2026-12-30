@@ -21,7 +21,7 @@ fn cause(host: &str) -> String {
     format!("since@{host}")
 }
 
-fn card(host: &str) -> AskRaised {
+pub(crate) fn card(host: &str) -> AskRaised {
     AskRaised {
         question: format!(
             "The fleet on {host} cannot tell what was there before it, so it deletes no worktree \
