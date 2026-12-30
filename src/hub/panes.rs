@@ -30,7 +30,9 @@ use crate::event::Level;
 use crate::mux::ORCA_BIN;
 use crate::mux::view::{AGAIN, Checks, Fault, Fit, Output, View, answered, sessions};
 use crate::pane_failures::Failures;
-use crate::pane_input::{self, Gate, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms};
+use crate::pane_input::{
+    self, Gate, Held, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms,
+};
 use crate::program::Program;
 use crate::remote_pane::{Muxes, OrcaPanes, WHO_READS, find, tty_size};
 use crate::state::State;
@@ -557,7 +559,7 @@ impl Gate for Own {
 }
 
 impl Typist for Own {
-    async fn take(&self, input: Input, beat: Option<u64>) -> Took {
+    async fn take(&self, input: Input, beat: Option<u64>, held: &Held) -> Took {
         match input {
             Input::History { lines } => Took::Answer(match self.target.history(lines).await {
                 Ok(text) => json!({ "type": "history", "text": text }).to_string(),
@@ -588,7 +590,7 @@ impl Typist for Own {
                     may_lack: true,
                     clock: wall_ms,
                 };
-                pane_input::write(&timely, &self.target, typed).await
+                pane_input::write(&timely, &self.target, typed, held).await
             }
         }
     }

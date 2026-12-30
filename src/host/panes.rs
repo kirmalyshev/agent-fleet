@@ -24,7 +24,7 @@ use crate::event::AgentState;
 use crate::mux::view::{AGAIN, Checks, Fault, Output, View, answered, sessions};
 use crate::pane_failures::Failures;
 use crate::pane_input::{
-    self, Fate, Gate, Input, Sent, Timely, Took, Typist, beat, refused_keys, wall_ms,
+    self, Fate, Gate, Held, Input, Sent, Timely, Took, Typist, beat, refused_keys, wall_ms,
 };
 use crate::remote_pane::{
     self, CONNECTED, LINK, MAX_MESSAGE, MAX_VIEWS, Muxes, Open, OrcaPanes, gone,
@@ -375,7 +375,7 @@ impl Gate for Pane {
 
 impl Typist for Pane {
     /// Words, keys and the composer's message: whatever else arrives is refused here too.
-    async fn take(&self, input: Input, beat: Option<u64>) -> Took {
+    async fn take(&self, input: Input, beat: Option<u64>, held: &Held) -> Took {
         match input {
             Input::Text { .. } | Input::Paste { .. } | Input::Key { .. } => {}
             Input::Send { ref files, .. } if files.is_empty() => {}
@@ -395,7 +395,7 @@ impl Typist for Pane {
             may_lack: false,
             clock: wall_ms,
         };
-        pane_input::write(&timely, &self.target, input).await
+        pane_input::write(&timely, &self.target, input, held).await
     }
 }
 

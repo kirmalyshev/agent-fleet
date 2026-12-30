@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -239,6 +240,19 @@ impl View {
     pub(crate) async fn key(&self, key: &str) -> Result<(), Fault> {
         let params = json!({ "pane_id": self.pane, "keys": [key] });
         self.call("pane.send_keys", params).await
+    }
+
+    pub(crate) async fn is_blocked(&self) -> anyhow::Result<bool> {
+        let got = herdr_call(&self.mux, "agent.get", json!({ "target": self.pane })).await?;
+        Ok(got["agent"]["agent_status"] == "blocked")
+    }
+
+    /// What the pane shows now, as plain text.
+    pub(crate) async fn screen(&self) -> anyhow::Result<String> {
+        let params = json!({ "pane_id": self.pane, "source": "visible", "strip_ansi": true });
+        let got = herdr_call(&self.mux, "pane.read", params).await?;
+        let text = got["read"]["text"].as_str();
+        Ok(text.context("herdr gave no screen")?.into())
     }
 
     pub(crate) async fn history(&self, lines: u32) -> Result<String, String> {

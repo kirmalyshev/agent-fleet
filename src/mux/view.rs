@@ -388,6 +388,17 @@ impl View {
         matches!(self, View::Tmux(v) if v.new_call())
     }
 
+    /// Whether the pane shows a question, by its screen or by what the multiplexer says of the
+    /// agent: what was typed before it came up would pick an answer (#2879).
+    pub(crate) async fn asks(&self) -> anyhow::Result<bool> {
+        let (says, screen) = match self {
+            View::Herdr(v) => (v.is_blocked().await?, v.screen().await?),
+            View::Tmux(v) => (false, v.screen().await?),
+            View::Orca(v) => (false, v.screen().await?),
+        };
+        Ok(says || crate::program::screen::dialog_open(screen.trim_end()))
+    }
+
     /// Bytes as typed. The caller has just asked `occupied`, as for `paste` and `key`.
     pub(crate) async fn text(&self, text: &str) -> Result<(), Fault> {
         match self {

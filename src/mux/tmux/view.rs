@@ -187,8 +187,8 @@ impl Mark {
         }
     }
 
-    /// `types`, a tmux command, unless this call was typed already: then `else_`.
-    fn once(&self, types: &str, else_: &str) -> [String; 7] {
+    /// The tmux command `types`, unless this call was typed already: then `else_`.
+    fn once(&self, types: &[&str], else_: &[&str]) -> [String; 7] {
         let (pane, option) = (&self.pane, &self.option);
         // As long as any other: tmux compares them as text.
         let n = format!("{:020}", self.call.load(Ordering::Relaxed));
@@ -198,10 +198,21 @@ impl Mark {
             "-t".into(),
             pane.clone(),
             format!("#{{>=:#{{{option}}},{n}}}"),
-            else_.into(),
-            format!("{types} ; set-option -p -t {pane} {option} {n}"),
+            one_string(else_),
+            format!(
+                "{} ; {}",
+                one_string(types),
+                one_string(&["set-option", "-p", "-t", pane, option, &n])
+            ),
         ]
     }
+}
+
+/// `words` as one string that tmux reads back as the same words: it parses a command inside a
+/// command, where a bare `C-\` is another key.
+fn one_string(words: &[&str]) -> String {
+    let quoted = |w: &&str| format!("'{}'", w.replace('\'', r"'\''"));
+    words.iter().map(quoted).collect::<Vec<_>>().join(" ")
 }
 
 impl Drop for Mark {
@@ -397,7 +408,7 @@ impl View {
         }
         let once;
         let once: Vec<&str> = if self.can.marks {
-            once = (self.mark).once(&paste.join(" "), &format!("delete-buffer -b {buf}"));
+            once = (self.mark).once(&paste, &["delete-buffer", "-b", &buf]);
             once.iter().map(String::as_str).collect()
         } else {
             paste
@@ -430,7 +441,7 @@ impl View {
         let send = ["send-keys", "-t", &self.pane, &key];
         let once;
         let once: Vec<&str> = if self.can.marks {
-            once = self.mark.once(&send.join(" "), "");
+            once = self.mark.once(&send, &[]);
             once.iter().map(String::as_str).collect()
         } else {
             send.to_vec()
@@ -440,6 +451,13 @@ impl View {
             .await
             .map(|_| ())
             .map_err(|e| Fault::of_write(&e, "tmux"))
+    }
+
+    /// What the pane shows now, as plain text.
+    pub(crate) async fn screen(&self) -> anyhow::Result<String> {
+        self.tmux
+            .run(&["capture-pane", "-p", "-t", &self.pane])
+            .await
     }
 
     pub(crate) async fn history(&self, lines: u32) -> Result<String, String> {
@@ -609,6 +627,8 @@ fn frame(cols: u16, rows: u16, bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -626,6 +646,91 @@ mod tests {
         assert_eq!(Can::parse(&older), can(false, true, true));
         let oldest = (older.replace(" [-f flags]", "")).replace("[-aFgopqsuUw]", "[-aFgosquw]");
         assert_eq!(Can::parse(&oldest), can(false, false, false));
+    }
+
+    /// Every key arrives as the same bytes from a command inside a command as from arguments.
+    #[tokio::test]
+    async fn a_key_typed_once_is_the_key_that_was_named() {
+        let has = std::process::Command::new("tmux").arg("-V").output();
+        if has.is_err() {
+            assert!(std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none());
+            eprintln!("tmux unavailable: skipped");
+            return;
+        }
+        let (dir, watch) = (
+            tempfile::tempdir().unwrap(),
+            crate::test_watch::Watch::new(),
+        );
+        watch.folder(dir.path());
+        let instance = format!("keys{}", std::process::id());
+        let tmux = Arc::new(Tmux::new(&instance, "s").unwrap());
+        watch.tmux_named(&tmux.socket);
+        let file = dir.path().join("got");
+        let reads = format!("stty raw -echo; echo ready; cat > '{}'", file.display());
+        let new = [
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-s",
+            "s",
+            &reads,
+        ];
+        let pane = tmux.run(&new).await.unwrap().trim().to_string();
+        let got = async |len: usize| {
+            for _ in 0..500 {
+                let got = std::fs::read(&file).unwrap_or_default();
+                if got.len() >= len {
+                    return got;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the pane did not get {len} bytes");
+        };
+        while !(tmux.run(&["capture-pane", "-p", "-t", &pane]).await)
+            .unwrap()
+            .contains("ready")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mark = Mark::new(&tmux, &pane);
+        let controls = (' '..='~').map(|c| format!("ctrl+{c}"));
+        let named = [
+            "enter",
+            "escape",
+            "tab",
+            "backspace",
+            "up",
+            "down",
+            "left",
+            "right",
+        ];
+        for key in controls.chain(named.map(String::from)) {
+            let name = key_name(&key).unwrap();
+            let send = ["send-keys", "-t", &pane, &name];
+            // An `x` ends each, so none is taken for the start of the next.
+            let end = ["send-keys", "-t", &pane, "x"];
+            let mut ways = Vec::new();
+            for once in [false, true] {
+                let before = got(0).await.len();
+                mark.call.fetch_add(1, Ordering::Relaxed);
+                let inner = mark.once(&send, &[]);
+                let inner: Vec<&str> = inner.iter().map(String::as_str).collect();
+                let how = if once { &inner[..] } else { &send[..] };
+                tmux.run_then(how, &end, None).await.unwrap();
+                let mut all = got(before + 1).await;
+                while !all.ends_with(b"x") || all.len() < before + 2 {
+                    all = got(all.len() + 1).await;
+                }
+                ways.push(all[before..].to_vec());
+            }
+            assert_eq!(ways[0], ways[1], "{key}");
+            if key == "ctrl+\\" {
+                assert_eq!(ways[1], b"\x1cx");
+            }
+        }
+        tmux.run(&["kill-server"]).await.unwrap();
     }
 
     #[test]

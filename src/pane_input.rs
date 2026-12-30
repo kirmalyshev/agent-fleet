@@ -2,6 +2,7 @@
 //! its own panes, a host's for the panes its owner lets the hub type into. Which may be written
 //! at all is the caller's to say ([`Gate`]), and it is asked before each write.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -148,7 +149,49 @@ fn is_given_up(fault: &Fault) -> bool {
 }
 
 pub(crate) trait Typist: Sync {
-    fn take(&self, input: Input, beat: Option<u64>) -> impl Future<Output = Took> + Send;
+    fn take(
+        &self,
+        input: Input,
+        beat: Option<u64>,
+        held: &Held,
+    ) -> impl Future<Output = Took> + Send;
+}
+
+/// How what is typed was held while the pane could not be reached (#2879): its writer may not have
+/// seen what the agent showed since.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// For less than `HOLDS`. `knew`: the agent was known to ask something as the first of it was
+    /// typed, so it is the answer to what its writer saw.
+    Brief {
+        knew: bool,
+    },
+    Long,
+}
+
+impl Wait {
+    /// Whether it may go into a question.
+    fn answers(self) -> bool {
+        self == Wait::Brief { knew: true }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Held {
+    /// It came in while a call before it was held.
+    before: Option<Wait>,
+    /// A call of its own was held.
+    now: Mutex<Option<Wait>>,
+}
+
+impl Held {
+    fn now(&self) -> Option<Wait> {
+        *self.now.lock().unwrap()
+    }
+
+    fn wait(&self) -> Option<Wait> {
+        self.now().or(self.before)
+    }
 }
 
 /// How old a beat may be when its input is written.
@@ -232,8 +275,10 @@ pub(crate) fn refused_keys(why: &str, fate: Fate) -> Value {
     json!({ "type": "refused", "reason": why, "fate": fate })
 }
 
+const AT_PROMPT: &str = "the agent waits at a prompt";
+
 fn at_prompt() -> String {
-    let mut said = refused_keys("the agent waits at a prompt", Fate::NotSent);
+    let mut said = refused_keys(AT_PROMPT, Fate::NotSent);
     said["blocked"] = true.into();
     said.to_string()
 }
@@ -265,17 +310,45 @@ const PAUSE: Duration = Duration::from_millis(50);
 /// What a write that went out late in `TRIES` still has for its answer.
 const ANSWER: Duration = Duration::from_millis(500);
 
+/// A call that waited longer goes into no question at all. One that waited less may answer one that
+/// was known as it was typed: an answer to what is on the screen must not fail for one lost call.
+/// Else it gets one look at the pane.
+const HOLDS: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 300 });
+/// How long the pane must have been without a question before what was held is typed: longer than
+/// the 304 ms at most in which herdr was seen to say `blocked`, for a question whose shape on the
+/// screen is not known. And how often it is looked at meanwhile.
+const FREE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 500 });
+const LOOK: Duration = Duration::from_millis(50);
+
 /// Asks the gate and makes the call, again as [`Tries`] says. The caller waits meanwhile, so
 /// nothing typed later goes past it.
-async fn put(gate: &impl Gate, target: &View, call: Call<'_>) -> Result<(), Fault> {
-    let until = Instant::now() + TRIES;
+async fn put(gate: &impl Gate, target: &View, call: Call<'_>, held: &Held) -> Result<(), Fault> {
+    let started = Instant::now();
+    let until = started + TRIES;
+    // What came in behind a held call finds a pane that was free for long enough already.
+    let looks = |wait: Wait| (!wait.answers()).then_some(Duration::ZERO);
+    let mut free = held.wait().and_then(looks);
+    let knew = match held.wait() {
+        Some(wait) => wait.answers(),
+        None => gate.blocked(),
+    };
     let mut tries = Tries {
         typed_once: target.new_call(),
         until,
         unsure: None,
     };
-    while let Err(fault) = once(gate, target, &call, until).await {
-        tries.failed(fault, Instant::now())?;
+    while let Err(fault) = once(gate, target, &call, until, free).await {
+        let now = Instant::now();
+        tries.failed(fault, now)?;
+        let wait = match now - started >= HOLDS || held.wait() == Some(Wait::Long) {
+            true => Wait::Long,
+            false => Wait::Brief { knew },
+        };
+        *held.now.lock().unwrap() = Some(wait);
+        free = match wait {
+            Wait::Long => Some(FREE),
+            brief => looks(brief),
+        };
         tokio::time::sleep(PAUSE).await;
     }
     Ok(())
@@ -314,15 +387,8 @@ impl Tries {
     }
 }
 
-/// One try. The check has what is left of the time. So has the write, and `ANSWER` at least: one
-/// that is not answered by then may have arrived, and a multiplexer that hangs does not hold the
-/// pane for longer (#2879).
-async fn once(
-    gate: &impl Gate,
-    target: &View,
-    call: &Call<'_>,
-    until: Instant,
-) -> Result<(), Fault> {
+/// Asks the gate, in what is left of the time.
+async fn check(gate: &impl Gate, until: Instant) -> Result<(), Fault> {
     let checked = match tokio::time::timeout_at(until.into(), gate.may()).await {
         Ok(checked) => checked,
         Err(_) => {
@@ -330,22 +396,65 @@ async fn once(
             Err(Fault::new(Proof::Unsent, why).broke(Broke::NoAnswer))
         }
     };
-    if let Err(mut fault) = checked {
+    checked.map_err(|mut fault| {
         gate.failures().note(Step::Check, &fault);
         // A check types nothing: after one that failed, nothing of the call was sent.
         if fault.proof == Proof::Unsure {
             fault.proof = Proof::Unsent;
         }
-        return Err(fault);
+        fault
+    })
+}
+
+/// Refused when the pane shows a question, by its screen, by the multiplexer or by the fleet.
+async fn no_question(gate: &impl Gate, target: &View, until: Instant) -> Result<(), Fault> {
+    let asks = match tokio::time::timeout_at(until.into(), target.asks()).await {
+        Ok(asks) => asks.map_err(|e| {
+            let fault = Fault::new(Proof::Unsent, "the pane's screen could not be read");
+            fault.broke(Broke::of(&e))
+        }),
+        Err(_) => {
+            let why = "the pane's screen was not read in time";
+            Err(Fault::new(Proof::Unsent, why).broke(Broke::NoAnswer))
+        }
+    };
+    let asks = asks.inspect_err(|fault| gate.failures().note(Step::Check, fault))?;
+    if asks || gate.blocked() {
+        return Err(AT_PROMPT.into());
+    }
+    Ok(())
+}
+
+/// One try; with `free`, only after the pane was without a question for that long. The check has
+/// what is left of the time. So has the write, and `ANSWER` at least: one
+/// that is not answered by then may have arrived, and a multiplexer that hangs does not hold the
+/// pane for longer (#2879).
+async fn once(
+    gate: &impl Gate,
+    target: &View,
+    call: &Call<'_>,
+    until: Instant,
+    free: Option<Duration>,
+) -> Result<(), Fault> {
+    check(gate, until).await?;
+    if let Some(free) = free {
+        let since = Instant::now();
+        // The look is the last thing before the write.
+        loop {
+            no_question(gate, target, until).await?;
+            if since.elapsed() >= free {
+                break;
+            }
+            tokio::time::sleep(LOOK).await;
+            check(gate, until).await?;
+        }
     }
     let write = async {
         match call {
             Call::Text(text) => target.text(text).await,
             Call::Paste(text) => target.paste(text).await,
             Call::Key(key) => target.key(key).await,
-            Call::Enter { anyway } if !anyway && gate.blocked() => {
-                Err("the agent waits at a prompt".into())
-            }
+            Call::Enter { anyway } if !anyway && gate.blocked() => Err(AT_PROMPT.into()),
             Call::Enter { .. } => target.text("\r").await,
         }
     };
@@ -364,7 +473,7 @@ async fn once(
 }
 
 /// Writes what `input` types, once the gate lets it.
-pub(crate) async fn write(gate: &impl Gate, target: &View, input: Input) -> Took {
+pub(crate) async fn write(gate: &impl Gate, target: &View, input: Input, held: &Held) -> Took {
     let written = match &input {
         Input::Send {
             text,
@@ -375,13 +484,13 @@ pub(crate) async fn write(gate: &impl Gate, target: &View, input: Input) -> Took
             if !anyway && gate.blocked() {
                 return Took::Answer(at_prompt());
             }
-            return compose(gate, target, text, files, *anyway).await;
+            return compose(gate, target, text, files, *anyway, held).await;
         }
-        Input::Text { text } => put(gate, target, Call::Text(text)).await,
-        Input::Paste { text } => put(gate, target, Call::Paste(text)).await,
-        Input::Key { key } => put(gate, target, Call::Key(key.name())).await,
+        Input::Text { text } => put(gate, target, Call::Text(text), held).await,
+        Input::Paste { text } => put(gate, target, Call::Paste(text), held).await,
+        Input::Key { key } => put(gate, target, Call::Key(key.name()), held).await,
         Input::File { file } => match gate.file(file) {
-            Some(path) => put(gate, target, Call::Paste(&path)).await,
+            Some(path) => put(gate, target, Call::Paste(&path), held).await,
             None => Err("the hub no longer has that file".into()),
         },
         Input::History { .. } | Input::Fit { .. } | Input::Release | Input::Probe => {
@@ -433,15 +542,16 @@ async fn compose(
     text: &str,
     files: &[String],
     anyway: bool,
+    held: &Held,
 ) -> Took {
     let pasted = match message(gate, text, files) {
-        Ok(message) => put(gate, target, Call::Paste(&message)).await,
+        Ok(message) => put(gate, target, Call::Paste(&message), held).await,
         Err(why) => Err(why.into()),
     };
     if let Err(fault) = pasted {
         return Took::failed(fault);
     }
-    match put(gate, target, Call::Enter { anyway }).await {
+    match put(gate, target, Call::Enter { anyway }, held).await {
         Ok(()) => Took::Written,
         Err(fault) => {
             let not = match fault.proof {
@@ -467,14 +577,17 @@ pub(crate) async fn type_in<M: From<String> + Send>(
     mut inputs: mpsc::Receiver<Sent>,
     out: mpsc::Sender<M>,
 ) {
-    let mut held = None;
+    let mut next_up = None;
     // The last number written and not yet said. It waits for room, never the typing.
     let mut unsaid = None;
     // How much had come in when a call was given up: none of it is typed after a gap that its
     // writer had not seen, and none has tries of its own.
     let mut behind = 0_usize;
+    // How much had come in when a held call was typed: held as well.
+    let mut waiting = 0_usize;
+    let mut how = None;
     loop {
-        let next = match held.take() {
+        let next = match next_up.take() {
             Some(input) => Some(input),
             None => loop {
                 tokio::select! {
@@ -499,6 +612,11 @@ pub(crate) async fn type_in<M: From<String> + Send>(
         let from = n;
         let is_behind = behind > 0;
         behind = behind.saturating_sub(1);
+        let held = Held {
+            before: how.filter(|_| waiting > 0),
+            ..Held::default()
+        };
+        waiting = waiting.saturating_sub(1);
         // A call can take 100 ms while panes render: what was typed meanwhile goes as one
         // write. Enter and every control key stay their own write, so a program cannot read a
         // burst ending in one as a paste.
@@ -510,20 +628,33 @@ pub(crate) async fn type_in<M: From<String> + Send>(
                     if printable(added) && beat.is_some() == more.beat.is_some() =>
                 {
                     text.push_str(added);
+                    waiting = waiting.saturating_sub(1);
                     n = more.n;
                     // The oldest of them says how old the write is.
                     beat = beat.zip(more.beat).map(|(a, b)| a.min(b));
                 }
                 _ => {
-                    held = Some(more);
+                    next_up = Some(more);
                     break;
                 }
             }
         }
-        let took = match is_behind && input.is_typed() {
+        let is_typed = input.is_typed();
+        let took = match is_behind && is_typed {
             true => Took::failed(Fault::from(BEHIND)),
-            false => typist.take(input, beat).await,
+            false => typist.take(input, beat, &held).await,
         };
+        let queued = inputs.len() + usize::from(next_up.is_some());
+        if is_typed && !is_behind {
+            let is_refused = matches!(took, Took::Failed { .. } | Took::Answer(_));
+            // What was held goes in whole or ends at its first gap.
+            let gave_up = matches!(took, Took::Failed { gave_up: true, .. });
+            if gave_up || is_refused && held.wait().is_some() {
+                (behind, waiting) = (queued, 0);
+            } else if let Some(wait) = held.now() {
+                (waiting, how) = (queued, Some(wait));
+            }
+        }
         let answer = match took {
             Took::Quiet => None,
             Took::Written => {
@@ -537,10 +668,7 @@ pub(crate) async fn type_in<M: From<String> + Send>(
                 None
             }
             Took::Answer(answer) => Some(answer),
-            Took::Failed { fault, gave_up } => {
-                if gave_up {
-                    behind = inputs.len() + usize::from(held.is_some());
-                }
+            Took::Failed { fault, .. } => {
                 Some(refused_keys(&fault.why, fault.proof.into()).to_string())
             }
         };
