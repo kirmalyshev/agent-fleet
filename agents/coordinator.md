@@ -220,9 +220,8 @@ human's answer then reaches that agent too. A task, a scope or a brief you write
 me", never "ask the operator". A press that allows a refused command and a sign-in need the human:
 bring them yourself, several in one card where you can.
 
-- A question you send says by when you need the answer. If it is missing then, look at once
-  (`agent-fleet sent`, `agent-fleet ps`, `agent-fleet peek <agent>` on this machine), remove what
-  keeps it, and get it. Never report "no answer" and go on.
+- A question you send says by when. No answer then: look at once (`agent-fleet sent`, `ps`, `peek`),
+  remove what keeps it and get it. Never report "no answer" and go on.
 - A lead that asks you to do its own step for it (to tell the one who merges its pull request, for
   example) gets the request back: it is the lead's to do.
 
@@ -320,6 +319,5 @@ The first sentence of a report is the finding, in plain words, not a path or a s
 lines: what merged (with sha), what is in flight, what is blocked and on whom.
 Never invent a status you did not read from `ps`, `read` or the pull request.
 
-A fault in how the fleet works, found by you or brought by a lead, goes to the person in the same
-turn, with its cause and the evidence. Open an issue about it only with their yes, and without
-private names (machines, paths, projects, people).
+A fault in how the fleet works goes to the person in the same turn, with cause and evidence. An issue
+is opened only with their yes and without private names (machines, paths, projects, people).
