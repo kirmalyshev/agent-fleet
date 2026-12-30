@@ -5,8 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -64,6 +64,9 @@ pub(crate) struct View {
     /// Scrolled back in herdr when last asked, with each size. Its clones share it: one view's
     /// check, another task's writes.
     back: Arc<AtomicBool>,
+    /// herdr's id of the pane's terminal as first seen, shared the same way: a herdr that
+    /// restarted may give the pane's name to another program (#2879).
+    terminal: Arc<OnceLock<String>>,
 }
 
 /// One `observe`: the pipe whose closing ends it, and its lines.
@@ -94,6 +97,7 @@ impl View {
             session: session.into(),
             pane: pane.into(),
             back: Arc::default(),
+            terminal: Arc::default(),
         }
     }
 
@@ -105,7 +109,17 @@ impl View {
         if agent["name"].as_str().is_some_and(|n| Some(n) != name) {
             return Err("another agent is in the pane".into());
         }
+        if !self.is_same_terminal(agent) {
+            return Err("the pane was replaced".into());
+        }
         Ok(())
+    }
+
+    /// Whether `of`, an agent's or a pane's answer, names the terminal this view began with. A
+    /// herdr that names none leaves it at the other checks.
+    fn is_same_terminal(&self, of: &Value) -> bool {
+        (of["terminal_id"].as_str())
+            .is_none_or(|id| self.terminal.get_or_init(|| id.into()).as_str() == id)
     }
 
     pub(crate) async fn size(
@@ -134,10 +148,10 @@ impl View {
     /// nobody sees (#2500). A herdr that does not say leaves it as it was.
     async fn ask_scroll(&self) {
         let got = herdr_call(&self.mux, "pane.get", json!({ "pane_id": self.pane })).await;
-        if let Some(n) = got
-            .ok()
-            .and_then(|v| v["pane"]["scroll"]["offset_from_bottom"].as_u64())
-        {
+        let Ok(got) = got else { return };
+        // Asked as the view opens, so the terminal is known before the first key.
+        self.is_same_terminal(&got["pane"]);
+        if let Some(n) = got["pane"]["scroll"]["offset_from_bottom"].as_u64() {
             self.back.store(n > 0, Ordering::Relaxed);
         }
     }

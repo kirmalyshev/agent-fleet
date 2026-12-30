@@ -36,6 +36,8 @@ struct Mux {
     lost: BTreeMap<&'static str, u32>,
     /// The pane is gone.
     closed: bool,
+    /// herdr's id of the pane's terminal.
+    terminal: &'static str,
 }
 
 struct Rig {
@@ -102,7 +104,7 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
                 match method.as_str() {
                     // Asked with every check, so it is not among the writes a test counts.
                     "pane.get" => {
-                        json!({ "result": { "pane": { "scroll": { "offset_from_bottom": mux.scrolled.0 } } } })
+                        json!({ "result": { "pane": { "terminal_id": mux.terminal, "scroll": { "offset_from_bottom": mux.scrolled.0 } } } })
                     }
                     "pane.scroll" if mux.scrolled.1 => {
                         json!({ "error": { "code": "unknown_method" } })
@@ -115,7 +117,7 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
                     }
                     "agent.get" => match &mux.agent {
                         Some(name) => {
-                            json!({ "result": { "agent": { "agent": "claude", "name": name } } })
+                            json!({ "result": { "agent": { "agent": "claude", "name": name, "terminal_id": mux.terminal } } })
                         }
                         None => json!({ "error": { "code": "agent_not_found" } }),
                     },
@@ -243,6 +245,7 @@ esac
         scrolled: (0, false),
         lost: BTreeMap::new(),
         closed: false,
+        terminal: "t1",
     }));
     serve_mux(&sock, mux.clone());
     let mut hub = Hub::new(Store::memory().unwrap()).unwrap();
@@ -1609,4 +1612,24 @@ async fn a_view_outlives_a_failed_check_and_ends_when_none_is_good_or_the_pane_i
     rig.mux.lock().unwrap().closed = true;
     let end = word(&mut socket).await;
     assert_eq!(end, json!({"type": "gone", "reason": "the pane is closed"}));
+}
+
+/// #2879: a herdr that restarted gives the pane's name to another terminal, with an agent of the
+/// same name in it.
+#[tokio::test]
+async fn nothing_is_typed_into_another_terminal_under_the_panes_name() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    // Before the first key: the terminal is known since the view began.
+    rig.mux.lock().unwrap().terminal = "t2";
+    say(&mut socket, json!({"type": "text", "text": "a", "n": 1})).await;
+    assert_eq!(
+        said(&mut socket).await,
+        json!({"type": "refused", "reason": "the pane was replaced", "from": 1, "n": 1, "fate": "not_sent"})
+    );
+    assert!(rig.calls().is_empty());
+    rig.mux.lock().unwrap().terminal = "t1";
+    say(&mut socket, json!({"type": "text", "text": "b", "n": 2})).await;
+    typed_up_to(&mut socket, 2).await;
+    assert_eq!(rig.typed(), "b");
 }
