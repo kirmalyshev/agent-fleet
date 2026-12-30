@@ -108,8 +108,8 @@ mod tests {
             if killed {
                 kill_gate(&tree);
             }
-            {
-                let _line = crate::since::tests::fleet_comes_later();
+            for line in crate::since::tests::sparing() {
+                let _line = crate::since::tests::pretend(line);
                 let why = reap(&co, &tree, probe, later()).await.unwrap_err();
                 assert!(why.contains("before the fleet") && tree.exists(), "{why}");
             }

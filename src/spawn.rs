@@ -13225,8 +13225,8 @@ env = { API_KEY = "sk-made-up-env" }"#,
         }
         let (host, _stub) = run(dir.path(), &[]).await;
         let gone = async || reclaim(&host, &co, "dv-7", &State::default(), "req1").await;
-        {
-            let _line = crate::since::tests::fleet_comes_later();
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
             assert!(!gone().await && co.join("old").exists());
         }
         let _line = crate::since::tests::fleet_was_first();

@@ -1596,6 +1596,12 @@ pub(crate) mod tests {
         }
         t.0.get_mut(&60).unwrap().started = None;
         assert!(before_fleet(&t, 60), "a start nobody can read");
+        t.0.get_mut(&60).unwrap().started = Some(now);
+        let _line = crate::since::tests::pretend(crate::since::Line::Unknown("x".into()));
+        let mut left = proved();
+        finalize_orphan_proofs(&s, &t, "h", &mut left, now);
+        assert!(left.is_empty(), "a line nobody can read: {left:?}");
+        assert!(keep_covers_for_automation(&s, &t, "h", 60, now));
     }
 
     #[test]

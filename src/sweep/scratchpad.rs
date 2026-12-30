@@ -744,8 +744,8 @@ pub(super) mod tests {
         let r = rig();
         clone_at(&r.pad.join("a"));
         clone_at(&r.pad.join("b"));
-        {
-            let _line = crate::since::tests::fleet_comes_later();
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
             run(&r, idle()).await;
             assert!(r.pad.join("a").exists() && r.pad.join("b").exists());
         }

@@ -3265,8 +3265,8 @@ mod tests {
     async fn an_idle_tree_from_before_the_fleet_stays_and_a_later_one_goes() {
         let (_dir, repo, tree, _) = pushed();
         const STAYS: &str = "from before the fleet";
-        {
-            let _line = since::fleet_comes_later();
+        for line in since::sparing() {
+            let _line = since::pretend(line);
             keeps(ruled(&repo, &tree, &no_owner(), 4).await, STAYS);
             // An agent may claim a person's tree: its mark alone proves nothing.
             let gd = crate::scan::worktree_gitdir(&tree).unwrap();

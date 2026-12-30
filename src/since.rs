@@ -453,6 +453,13 @@ pub(crate) mod tests {
         })
     }
 
+    /// Under each of these all a test makes stays: a fleet that comes later, and a file nobody
+    /// can read.
+    pub(crate) fn sparing() -> [Line; 2] {
+        let time = Utc::now() + TimeDelta::hours(1);
+        [Line::Since { time }, Line::Unknown("x".into())]
+    }
+
     /// A fleet that is here for an hour: what a test makes was made later.
     pub(crate) fn fleet_was_first() -> Pretend {
         pretend(Line::Since {

@@ -5097,8 +5097,8 @@ mod tests {
             let trees = [tree.clone()];
             sweep_orphans(&trees, &none.0, &none.1, &none.1, None, idle_probe(), no_pr).await
         };
-        {
-            let _line = crate::since::tests::fleet_comes_later();
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
             let rep = sweep().await;
             assert!(tree.exists(), "{rep:?}");
             assert_eq!(rep.kept[0].2, Phrase::BeforeFleet.text());
@@ -6545,6 +6545,13 @@ mod tests {
         let mut rep = Report::default();
         sweep_scratch_clones(&root, &[], busy_probe(), no_pr, &mut rep).await;
         assert!(good.exists() && busy.exists(), "in use: {rep:?}");
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            let mut rep = Report::default();
+            sweep_scratch_clones(&root, &[], idle_probe(), no_pr, &mut rep).await;
+            assert!(good.exists(), "from before the fleet: {rep:?}");
+        }
+        let _line = crate::since::tests::fleet_was_first();
         sweep_scratch_clones(&root, &[], idle_probe(), no_pr, &mut rep).await;
         assert!(!good.exists() && !busy.exists(), "{rep:?}");
         for d in [
@@ -7959,8 +7966,8 @@ mod tests {
         let free = |_: &crate::scan::Procs, _: u32| false;
         let grace = Duration::from_secs(1);
         // It ran before the fleet: every stop of the fleet's asks, whatever proof it brings.
-        {
-            let _line = crate::since::tests::fleet_comes_later();
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
             stop_leaked(vec![pid], since, &free).await;
             let it = crate::scan::Leftover {
                 pid,

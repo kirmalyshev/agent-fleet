@@ -516,8 +516,8 @@ mod tests {
         clone_at(&root.join("clean"));
         std::fs::write(root.join("pr12.diff"), "x").unwrap();
         age(&root);
-        {
-            let _line = crate::since::tests::fleet_comes_later();
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
             run(&root, uid, &[], idle()).await;
             assert!(root.join("clean").exists() && root.join("pr12.diff").exists());
         }

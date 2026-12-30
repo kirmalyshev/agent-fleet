@@ -4494,8 +4494,8 @@ mod tests {
         crate::sweep::mark(wt.to_str().unwrap(), "agent:h/s/gone");
         crate::sweep::made_long_ago(&wt);
         let made = [(co, wt.clone())];
-        {
-            let _line = crate::since::tests::fleet_comes_later();
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
             let kept = dead_pass(&host, &made, true).await;
             let before = |w: &String| w.contains("before the fleet");
             assert!(wt.exists() && kept.iter().any(before), "{kept:?}");

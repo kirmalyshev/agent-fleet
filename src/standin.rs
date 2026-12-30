@@ -616,8 +616,8 @@ mod tests {
         let s = stage(None, false, false);
         window(&s, &[]);
         assert!(proven(&s, &state).is_some(), "a window of its own");
-        {
-            let _line = crate::since::tests::fleet_comes_later();
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
             assert!(proven(&s, &state).is_none(), "from before the fleet");
         }
         let elsewhere = s.dir.path().join("elsewhere");

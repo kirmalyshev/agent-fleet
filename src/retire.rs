@@ -10283,8 +10283,8 @@ profile = "p"
         let mut plan = no_hook(&f);
         plan.extra = &trees;
         plan.merged = &is_merged;
-        {
-            let _line = crate::since::tests::fleet_comes_later();
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
             let why = take_extra(&plan, &check, None).await.unwrap_err();
             assert!(why.contains("before the fleet") && check.exists(), "{why}");
         }
