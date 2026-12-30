@@ -6,23 +6,22 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::program::start::{SCRATCH, TREE, WIDE as MARK};
+
 use super::hook::{
     Hash, SHELLS, WRAPPERS, base, comment_starts, reading, resolved, ssh_line, stripped,
 };
-
-/// The mark the fleet's own start puts in the agent's environment. A command the agent runs
-/// cannot change what its hook, a child of claude, reads.
-pub(crate) const MARK: &str = "AGENT_FLEET_WIDE";
 
 /// Runs git in a folder. The caller passes it in: `git` uses this module, not the other way.
 pub(crate) type Git = dyn Fn(&Path, &[&str]) -> std::process::Command;
 
 /// The refusal of this call, or `None`: it passes, or the level does not hold for this caller.
-/// Everything it cannot read is refused.
+/// Everything it cannot read is refused. `agy`: Antigravity's call, whose hook line names its tree.
 pub(crate) fn refusal(
     stdin: &str,
     env: &dyn Fn(&str) -> Option<String>,
     git: &Git,
+    agy: bool,
 ) -> Option<String> {
     if !marked(env) {
         return None;
@@ -61,7 +60,7 @@ pub(crate) fn refusal(
     let hows = [Hash::Known, Hash::Comment, Hash::Word];
     let hows = &hows[..if line.contains('#') { 3 } else { 1 }];
     hows.iter()
-        .find_map(|&how| Judge::new(env, git, how).line_refusal(line, cwd.clone()))
+        .find_map(|&how| Judge::new(env, git, how, agy).line_refusal(line, cwd.clone()))
 }
 
 /// Whether the fleet's start marked the agent this hook runs for.
@@ -401,6 +400,9 @@ fn unreadable(w: &[String]) -> Judged {
 
 const DELETE: &str = "deleting outside your own tree and $TMPDIR";
 const DELETE_OWN: &str = "what lies below your own tree or $TMPDIR";
+const RSYNC_OWN: &str = "rsync --delete into your own tree or $TMPDIR, an option's value written \
+                         as --option=value";
+const VALUE_OWN: &str = "for rsync, an option's value written as --option=value";
 const KEPT: &str = "deleting your tree, its .git or $TMPDIR itself";
 const KEPT_OWN: &str = "what lies below them, such as ./* or $TMPDIR/*";
 
@@ -416,15 +418,21 @@ struct Judge<'a> {
     /// How many deletes were met, so a `find` knows whether its `-exec` is one.
     deletes: usize,
     how: Hash,
+    agy: bool,
 }
 
 impl<'a> Judge<'a> {
-    fn new(env: &'a dyn Fn(&str) -> Option<String>, run_git: &'a Git, how: Hash) -> Self {
+    fn new(
+        env: &'a dyn Fn(&str) -> Option<String>,
+        run_git: &'a Git,
+        how: Hash,
+        agy: bool,
+    ) -> Self {
         let dir = |k: &str| {
             let v = env(k).filter(|v| Path::new(v).is_absolute())?;
             resolved(Path::new(&v))
         };
-        let tree = dir("CLAUDE_PROJECT_DIR");
+        let tree = dir(if agy { TREE } else { "CLAUDE_PROJECT_DIR" });
         let home = dir("HOME");
         // Its own only when it is the agent's alone.
         let scratch = dir("TMPDIR").filter(|t| {
@@ -435,7 +443,9 @@ impl<'a> Judge<'a> {
                 .into_iter()
                 .flatten()
                 .any(|d| d.starts_with(t));
-            !shared && !holds
+            // A hook run from a server agents share may have another one's.
+            let own = !agy || dir(SCRATCH).as_ref() == Some(t);
+            !shared && !holds && own
         });
         Judge {
             env,
@@ -446,6 +456,7 @@ impl<'a> Judge<'a> {
             git_at: Vec::new(),
             deletes: 0,
             how,
+            agy,
         }
     }
 
@@ -652,6 +663,8 @@ impl<'a> Judge<'a> {
             return None;
         }
         match name {
+            // Not a name agy's shell has, whatever its hook was left with.
+            "CLAUDE_PROJECT_DIR" if self.agy => None,
             "PWD" => at.cwd.as_ref()?.to_str().map(String::from),
             _ => (self.env)(name).filter(|v| !v.is_empty()),
         }
@@ -904,32 +917,36 @@ impl<'a> Judge<'a> {
             return Ok(());
         }
         self.deletes += 1;
-        // The destination is the last word that is neither an option nor an option's value.
-        const VALUED: [&str; 7] = [
-            "-e",
-            "--rsh",
-            "-f",
-            "--filter",
-            "--exclude",
-            "--include",
-            "--exclude-from",
-        ];
-        let (mut args, mut to) = (w[1..].iter(), None);
-        while let Some(a) = args.next() {
-            if VALUED.contains(&a.as_str()) {
-                args.next();
-            } else if !a.starts_with('-') {
-                to = Some(a);
+        // Which options take a value is rsync's to know, so none is guessed: every plain word after
+        // the first may be the destination.
+        let mut options = true;
+        let mut plain = Vec::new();
+        for a in &w[1..] {
+            if options && a == "--" {
+                options = false;
+            } else if !(options && a.starts_with('-')) {
+                plain.push(a);
             }
         }
-        let Some(to) = to else {
+        // The first is the source, unless it stands alone or the shell may make several words of it.
+        let source = plain.len() > 1
+            && self
+                .expand(plain[0], at)
+                .is_some_and(|f| !f.contains(['*', '?', '[']));
+        let targets = &plain[usize::from(source)..];
+        if targets.is_empty() {
             return unreadable(w);
-        };
-        let far = to.split('/').next().is_some_and(|head| head.contains(':'));
-        if at.piped || far {
-            return no(DELETE, "rsync --delete into your own tree or $TMPDIR", w);
         }
-        self.may_go(to, true, w, at)
+        for to in targets {
+            let far = to.split('/').next().is_some_and(|head| head.contains(':'));
+            if at.piped || far {
+                return no(DELETE, RSYNC_OWN, w);
+            }
+            // The word may be an option's value, and only `=` says so.
+            self.may_go(to, true, w, at)
+                .map_err(|why| why.replacen(".\n", &format!("; {VALUE_OWN}.\n"), 1))?;
+        }
+        Ok(())
     }
 
     /// The repository a git command in `dir` acts on.
@@ -1355,7 +1372,7 @@ mod tests {
     use super::*;
 
     fn refusal(stdin: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-        super::refusal(stdin, env, &crate::git::untrusted)
+        super::refusal(stdin, env, &crate::git::untrusted, false)
     }
 
     /// `tree/`: the agent's own repository on branch `work`, `origin`'s default is `trunk`;
@@ -1816,6 +1833,52 @@ mod tests {
     }
 
     #[test]
+    fn a_word_after_rsyncs_first_may_be_where_it_deletes() {
+        rig().holds(
+            &[
+                "rsync -a --delete sub/ {other}/ --log-file log",
+                "rsync -a --delete sub/ {other}/ --backup-dir bak",
+                "rsync -a --delete sub/ {other}/ --files-from list",
+                "rsync -a --delete sub/ {other}/ --compare-dest sub",
+                "rsync -a --delete sub/ {other}/ -T tmp",
+                "rsync -a --delete sub/ {other}/ -M --fake-super",
+                "rsync -a --delete sub/ {other}/ --port 22",
+                "rsync -a --delete sub/ {other}/ --max-delete 5",
+                "rsync -a --delete sub/ {other}/ --an-option-of-tomorrow x",
+                "rsync -a --delete sub/ box:/srv/x/ --log-file log",
+                "rsync -a --delete sub/ \"$X\" --log-file log",
+                "rsync -a --delete sub/ ./ --log-file log",
+                "rsync --log-file log -a --delete sub/ {other}/",
+                "rsync -a --delete -- sub/ -x/../../other/",
+                "rsync -a --delete {other}/",
+                // To the shell the first may be several words, the last of them the destination.
+                "rsync -a --delete ../*/ --log-file log",
+                "rsync -a --delete {sub,../other}/ --log-file log",
+                "rsync -a --delete $X --log-file log",
+            ],
+            &[
+                "rsync -a --delete sub/ \"$TMPDIR/c/\" --exclude x",
+                "rsync -a --delete sub/ \"$TMPDIR/c/\" --log-file log",
+                "rsync -a --delete {other}/ \"$TMPDIR/c/\"",
+                "rsync -a --delete box:/srv/x/ sub/",
+                "rsync -a --delete --exclude=.git --rsh=ssh ./ \"$TMPDIR/c/\"",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_refused_rsync_says_how_to_write_a_value() {
+        let r = rig();
+        for line in [
+            "rsync -a --delete sub/ \"$TMPDIR/c/\" --exclude .git",
+            "rsync -a --delete -e ssh box:/srv/x/ sub/",
+        ] {
+            let why = r.says("Bash", line).unwrap();
+            assert!(why.contains("--option=value"), "{line}: {why}");
+        }
+    }
+
+    #[test]
     fn daily_work_passes() {
         let r = rig();
         let daily = [
@@ -2202,6 +2265,62 @@ mod tests {
                 "{pattern} {name}"
             );
         }
+    }
+
+    /// agy's own call, with what the fleet's hook line for it sets (`program/agy.rs`).
+    #[test]
+    fn an_agy_that_asks_nothing_is_judged_by_its_own_tree() {
+        let r = rig();
+        let path = |p: &Path| p.to_str().unwrap().to_string();
+        let says = |line: &str, env: &dyn Fn(&str) -> Option<String>| {
+            let line = line.replace("{other}", r.other.to_str().unwrap());
+            let call = serde_json::json!({ "cwd": r.tree, "toolCall": {
+                "name": "run_command", "args": { "CommandLine": line } } });
+            let known = crate::kill::from_agy(&call.to_string()).unwrap().unwrap();
+            super::refusal(&known, env, &crate::git::untrusted, true)
+        };
+        let env = |k: &str| match k {
+            "AGENT_FLEET_TREE" => Some(path(&r.tree)),
+            "AGENT_FLEET_SCRATCH" => Some(path(&r.scratch)),
+            "CLAUDE_PROJECT_DIR" => None,
+            k => r.env(k),
+        };
+        for line in [
+            "rm -rf ~",
+            "rm -rf {other}",
+            "rm -rf .",
+            "git push --force origin main",
+            "gh pr merge 1",
+            // agy's shell has no such name: this is `/x`.
+            "rm -rf $CLAUDE_PROJECT_DIR/x",
+        ] {
+            assert!(says(line, &env).is_some(), "{line}");
+        }
+        for line in ["rm -rf sub", "rm -rf \"$TMPDIR/x\"", "git push origin work"] {
+            assert_eq!(says(line, &env), None, "{line}");
+        }
+        // A name another program left in its environment is neither its tree nor read in a line.
+        let left = |k: &str| match k {
+            "CLAUDE_PROJECT_DIR" => Some(path(&r.other)),
+            k => env(k),
+        };
+        assert!(says("rm -rf {other}/x", &left).is_some());
+        assert!(says("rm -rf $CLAUDE_PROJECT_DIR/x", &left).is_some());
+        assert_eq!(says("rm -rf sub", &left), None);
+        // A hook that has another agent's `TMPDIR` takes neither for its own.
+        let foreign = |k: &str| match k {
+            "TMPDIR" => Some(path(&r.other)),
+            k => env(k),
+        };
+        for line in ["rm -rf $TMPDIR/x", "rm -rf {other}/x"] {
+            assert!(says(line, &foreign).is_some(), "{line}");
+        }
+        // The tree of the hook line counts for agy alone.
+        let bare = |k: &str| match k {
+            "CLAUDE_PROJECT_DIR" => None,
+            k => env(k),
+        };
+        assert!(refusal(&call(&r.tree, "rm -rf sub"), &bare).is_some());
     }
 
     /// The list the operator is shown stays true: each of these passes.

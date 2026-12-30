@@ -147,23 +147,6 @@ impl Host {
                     );
                 }
             }
-            // Unread 10 min by an idle, blocked or hung agent: its sender is told once, in one
-            // letter per recipient; the tells stay queued.
-            let quiet = crate::fleet_config::tells_quiet(self.cfg.config_dir.as_deref());
-            let untried = |id: &str| rings.get(id).and_then(Ring::untried);
-            for (id, letter) in view.state.escalations(&self.cfg.host, now, quiet, &untried) {
-                let mut ids = vec![id.clone()];
-                ids.extend(letter.closes.iter().cloned());
-                let n = ids.len();
-                ids.push(crate::state::UNREAD.into());
-                let mut e = self.presence(Known::MsgSent(letter)).re(&id);
-                e.id = dead_letter_id(&ids);
-                if self.publish_letter(&mut letters, e).await {
-                    eprintln!(
-                        "agent-fleet host: {n} tell(s) from {id} on unread by an idle, blocked or hung agent; its sender told"
-                    );
-                }
-            }
             let dead: HashSet<&String> = dead.iter().map(|(id, _)| id).collect();
             let (pending, unread) = (view.state.msgs(), view.state.unread());
             let live = |id: &String| view.state.mail.get(id).is_some_and(Mail::queued);
@@ -291,6 +274,35 @@ impl Host {
                 digest_plan.held.remove(&id);
                 digest_woke = Some(Instant::now());
             }
+            let held_why = |ring: &Ring| {
+                if ring.held_for_digest.is_some_and(over) {
+                    return "no digest came within its window: another tell rang, and its read brings this one".into();
+                }
+                let window = window_text(digest_sec);
+                format!("it goes in the coordinator's next digest, within {window}")
+            };
+            // Unread 10 min by an idle, blocked or hung agent: its sender is told once, in one
+            // letter per recipient; the tells stay queued. After the digest's plan: a host that
+            // has just started has said no reason yet, and knows this one (#2972).
+            let quiet = crate::fleet_config::tells_quiet(self.cfg.config_dir.as_deref());
+            let untried = |id: &str| {
+                let ring = rings.get(id)?;
+                let held = digest_plan.held.contains(id) && ring.is_untried();
+                held.then(|| held_why(ring)).or_else(|| ring.untried())
+            };
+            for (id, letter) in view.state.escalations(&self.cfg.host, now, quiet, &untried) {
+                let mut ids = vec![id.clone()];
+                ids.extend(letter.closes.iter().cloned());
+                let n = ids.len();
+                ids.push(crate::state::UNREAD.into());
+                let mut e = self.presence(Known::MsgSent(letter)).re(&id);
+                e.id = dead_letter_id(&ids);
+                if self.publish_letter(&mut letters, e).await {
+                    eprintln!(
+                        "agent-fleet host: {n} tell(s) from {id} on unread by an idle, blocked or hung agent; its sender told"
+                    );
+                }
+            }
             // The cards that wait on the person go into the coordinator's conversation when
             // that is a T3 Code chat (#2173). With a terminal the person has the board.
             let root = view.state.coordinator().filter(|c| self.mine(c));
@@ -382,18 +394,7 @@ impl Host {
                     }
                 };
                 if digest_plan.held.contains(id) {
-                    let late = rings
-                        .get(id)
-                        .and_then(|r| r.held_for_digest)
-                        .is_some_and(over);
-                    let why = if late {
-                        "no digest came within its window: another tell rang, and its read brings this one".into()
-                    } else {
-                        format!(
-                            "it goes in the coordinator's next digest, within {}",
-                            window_text(digest_sec)
-                        )
-                    };
+                    let why = held_why(rings.entry(id.clone()).or_default());
                     skip(&mut rings, &why);
                     continue;
                 }
@@ -1396,10 +1397,13 @@ fn hold(rings: &mut HashMap<String, Ring>, id: &str, to: &str, why: impl Into<St
 }
 
 impl Ring {
+    fn is_untried(&self) -> bool {
+        self.attempts == 0 && matches!(self.state, Delivery::Pending | Delivery::Handed { .. })
+    }
+
     /// Why nothing was tried yet, for a ring of which that is so.
     fn untried(&self) -> Option<String> {
-        let waits = matches!(self.state, Delivery::Pending | Delivery::Handed { .. });
-        self.said.clone().filter(|_| waits && self.attempts == 0)
+        self.said.clone().filter(|_| self.is_untried())
     }
 
     /// Says why `id` is not rung, unless that was the last thing said of it; `true`: said.
@@ -4089,6 +4093,104 @@ mod tests {
             fake_host_cfg(dir, "working", "claude", ("> ", true), Some(config)).await;
         append(&host, &coordinator_role("agent:h/s/a").into_event());
         (host, fake)
+    }
+
+    /// The one `UNREAD` its sender gets for a tell sent `secs` ago to a coordinator idle for
+    /// 20 min, with a digest window of 1200 s. `rung`: it was rung then, and not read.
+    async fn unread_notice(secs: i64, rung: bool) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("fleet.toml"), "[tells]\ndigest_sec = 1200\n").unwrap();
+        let screen = ("> ", true);
+        let (host, _fake, _) =
+            fake_host_cfg(dir.path(), "idle", "claude", screen, Some(config)).await;
+        let root = "agent:h/s/a";
+        append(&host, &coordinator_role(root).into_event());
+        let worker = json!({ "name": "worker", "agent": "claude", "agent_status": "working" });
+        host.agent_up("w:2", &worker).await;
+        let role = Known::AgentRole(AgentRole {
+            agent: "agent:h/s/worker".into(),
+            level: Some(Level::Implementer),
+            lead: Some(root.into()),
+            domain: None,
+        });
+        let mut role = host.presence(role).into_event();
+        role.actor = Actor {
+            kind: ActorKind::Agent,
+            id: root.into(),
+        };
+        append(&host, &role);
+        let now = chrono::Utc::now();
+        for (mins, state) in [(30, AgentState::Working), (20, AgentState::Idle)] {
+            let mut e = host
+                .presence(Known::AgentState(crate::event::AgentStateChanged {
+                    agent: root.into(),
+                    state,
+                    session: None,
+                    bg_job: None,
+                }))
+                .into_event();
+            e.ts = now - chrono::Duration::minutes(mins);
+            append(&host, &e);
+        }
+        let at = now - chrono::Duration::seconds(secs);
+        let tell = relay_to_coordinator("REVIEW", "look at it", at);
+        append(&host, &tell);
+        if rung {
+            let rang = Known::MsgDelivered(MsgDelivered {
+                to: root.into(),
+                observed: AgentState::Idle,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: None,
+                taken: false,
+            });
+            let mut rang = host.presence(rang).re(&tell.id).into_event();
+            rang.ts = at;
+            append(&host, &rang);
+        }
+        let since = host.view().unwrap().state.agents[root].since;
+        assert!(since < now - chrono::Duration::minutes(15), "idle: {since}");
+        tokio::spawn(host.clone().delivery_loop());
+        let notices = || -> Vec<String> {
+            host.wake.notify_one();
+            let view = host.view().unwrap();
+            let mail = view.state.mail.values().map(|m| &m.msg);
+            mail.filter(|m| m.kind == crate::state::UNREAD)
+                .map(|m| m.text.clone())
+                .collect()
+        };
+        assert!(until(|| !notices().is_empty()).await, "it goes back");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let got = notices();
+        assert_eq!(got.len(), 1, "once: {got:?}");
+        got[0].clone()
+    }
+
+    /// #2972: the sender reads that its tell waits for the digest, and how long the window is.
+    #[tokio::test]
+    async fn an_unread_notice_of_a_held_tell_names_the_digest_and_its_window() {
+        // It turns 10 min old while the loop runs.
+        let text = unread_notice(599, false).await;
+        let why = "is idle (not rung: it goes in the coordinator's next digest, within 1200 s";
+        assert!(text.contains(why), "{text}");
+    }
+
+    /// #2972: the same at the first pass of a host that has just started.
+    #[tokio::test]
+    async fn an_unread_notice_names_the_digest_at_the_first_pass_too() {
+        let text = unread_notice(660, false).await;
+        let why = "is idle (not rung: it goes in the coordinator's next digest, within 1200 s";
+        assert!(text.contains(why), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_unread_notice_of_a_tell_that_was_rung_says_no_word_of_a_digest() {
+        let text = unread_notice(660, true).await;
+        assert!(text.contains("is idle and has not read it"), "{text}");
+        assert!(!text.contains("digest"), "{text}");
     }
 
     /// A digest of another tell in the log this host folds, dated `at`.

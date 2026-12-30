@@ -1015,6 +1015,7 @@ async fn run_spawn(
             real: crate::scan::real(&wt),
             home: home.as_deref(),
             level: r.level,
+            scratch: scratch.as_deref(),
             args: &prof.args,
         })?;
         prof.args.extend(more);
@@ -1093,6 +1094,7 @@ async fn run_spawn(
             },
             env: fleet_env,
             origin: crate::starts::Origin::Fleet,
+            asks_nothing: Program::of(&prof.kind).is_some_and(|p| p.asking.widest(&prof.args)),
             fleet_session: None,
             at: Some(Utc::now()),
         },
@@ -12565,6 +12567,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
                 real: "/w/a".into(),
                 home: None,
                 level,
+                scratch: None,
                 args,
             };
             Program::of(kind).unwrap().start.args.unwrap()(&at).unwrap()
@@ -12596,6 +12599,96 @@ env = { API_KEY = "sk-made-up-env" }"#,
                 _ => None,
             })
             .collect()
+    }
+
+    /// #2894: an agy in a person's own checkout has no guard hook; at the widest level it asks
+    /// nothing either.
+    #[tokio::test]
+    async fn an_agy_with_no_question_and_no_guard_is_said_once() {
+        for (own_checkout, asks_nothing, said) in [
+            (true, true, 1),
+            (true, false, 0),
+            (false, true, 0),
+            (false, false, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = run(dir.path(), &[]).await;
+            let mut s = stalled_state(None);
+            s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("agy".into());
+            let folder = dir.path().join("tree");
+            std::fs::create_dir(&folder).unwrap();
+            if own_checkout {
+                std::fs::create_dir(folder.join(".git")).unwrap();
+            } else {
+                std::fs::write(folder.join(".git"), "gitdir: /x\n").unwrap();
+            }
+            let record = crate::starts::Record {
+                agent: "agent:h/s/a".into(),
+                kind: "agy".into(),
+                folder: folder.to_string_lossy().into_owned(),
+                asks_nothing,
+                ..Default::default()
+            };
+            crate::starts::save(&host.cfg.data_dir, &record);
+            let signals = || {
+                let all = host.replica.lock().unwrap().all().unwrap();
+                all.iter()
+                    .filter(|e| matches!(&e.body, Body::Known(Known::AgentSignal(x)) if x.signal == "unguarded"))
+                    .count()
+            };
+            let tells = || {
+                let all = msgs(&host).into_iter();
+                all.filter(|m| m.text.contains("no guard"))
+                    .collect::<Vec<_>>()
+            };
+            let mut logs = crate::stuck::AgyLogs::default();
+            for _ in 0..2 {
+                crate::stuck::agy_logs(&host, &s, &mut logs).await;
+            }
+            let case = format!("own checkout {own_checkout}, asks nothing {asks_nothing}");
+            assert_eq!((signals(), tells().len()), (said, said), "{case}");
+            if let [m] = &tells()[..] {
+                assert_eq!(m.kind, "INFO");
+                assert!(m.text.contains("worktree") && m.text.contains("lower level"));
+            }
+            // A host that starts again finds it said in the log.
+            let life = s.agents["agent:h/s/a"].life.clone();
+            let asks = s.permission_asks.entry("agent:h/s/a".into()).or_default();
+            (asks.life, asks.unguarded) = (life, true);
+            let mut logs = crate::stuck::AgyLogs::default();
+            crate::stuck::agy_logs(&host, &s, &mut logs).await;
+            assert_eq!(tells().len(), said, "{case}");
+        }
+    }
+
+    /// #2985: a start's record may be written after the host first looks at the agent.
+    #[tokio::test]
+    async fn an_agy_whose_record_comes_later_is_said_once_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(None);
+        s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("agy".into());
+        let folder = dir.path().join("tree");
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        let tells = || {
+            let all = msgs(&host).into_iter();
+            all.filter(|m| m.text.contains("no guard")).count()
+        };
+        let mut logs = crate::stuck::AgyLogs::default();
+        crate::stuck::agy_logs(&host, &s, &mut logs).await;
+        assert_eq!(tells(), 0, "no record yet");
+        let record = crate::starts::Record {
+            agent: "agent:h/s/a".into(),
+            kind: "agy".into(),
+            folder: folder.to_string_lossy().into_owned(),
+            asks_nothing: true,
+            ..Default::default()
+        };
+        crate::starts::save(&host.cfg.data_dir, &record);
+        for pass in ["second", "third"] {
+            crate::stuck::agy_logs(&host, &s, &mut logs).await;
+            assert_eq!(tells(), 1, "{pass} pass");
+        }
     }
 
     #[tokio::test]

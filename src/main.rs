@@ -380,7 +380,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 }
                 // What a claude the fleet widened to no questions is refused beside that.
                 let env = |k: &str| std::env::var(k).ok();
-                if let Some(msg) = kill::wide_refusal(&input, &env, &git::untrusted) {
+                if let Some(msg) = kill::wide_refusal(&input, &env, &git::untrusted, *agy) {
                     refuse(&msg);
                 }
                 let queue = paths
