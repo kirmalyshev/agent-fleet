@@ -131,7 +131,7 @@ impl Covered {
 }
 
 /// The base's tip, fetched with the heads of `prs`.
-async fn fetch(co: &Path, base: &str, prs: &[u64]) -> Result<String> {
+pub(super) async fn fetch(co: &Path, base: &str, prs: &[u64]) -> Result<String> {
     let remote = format!("refs/remotes/origin/{base}");
     let mut args = vec![
         "fetch".to_string(),
