@@ -681,6 +681,7 @@ mod tests {
             reference: None,
             addressee: None,
             passes: Vec::new(),
+            merge_yes: None,
         })
     }
 

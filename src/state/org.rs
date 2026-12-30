@@ -888,6 +888,12 @@ impl State {
         out
     }
 
+    /// Whether `from` is a lead above `agent`, or the coordinator.
+    pub(crate) fn above(&self, from: &str, agent: &str) -> bool {
+        let from = self.current(from);
+        from != agent && (self.chain(agent).contains(&from) || self.coordinator() == Some(from))
+    }
+
     /// `from` is `agent`'s recorded lead, or the coordinator when it has none.
     pub(crate) fn is_lead_of(&self, from: &str, agent: &str) -> bool {
         let lead = self.roles.get(agent).and_then(|r| r.lead.as_deref());
@@ -1328,6 +1334,21 @@ mod tests {
             .into_event(),
         );
         assert_eq!(s.roles["agent:h/s/x"].level, Level::DomainLead);
+    }
+
+    /// #2797: what an agent gave back, and its lead's last work for it, follow its new name.
+    #[test]
+    fn a_rename_takes_along_what_an_agent_gave_back() {
+        let mut s = State::default();
+        let (at, by_lead) = (chrono::Utc::now(), true);
+        let back = crate::state::GivenBack { by_lead, at };
+        let of = std::collections::BTreeMap::from([("task:p/1".to_string(), back)]);
+        s.given_back.insert("agent:h/s/x".into(), of.clone());
+        s.lead_work.insert("agent:h/s/x".into(), at);
+        s.rename("agent:h/s/x", "agent:h/s/y").unwrap();
+        assert_eq!(s.given_back.get("agent:h/s/y"), Some(&of));
+        assert_eq!(s.lead_work.get("agent:h/s/y"), Some(&at));
+        assert!(!s.given_back.contains_key("agent:h/s/x"));
     }
 
     /// `agent-fleet rename` as `by` writes it.

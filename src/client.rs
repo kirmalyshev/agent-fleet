@@ -365,6 +365,26 @@ impl Hubs {
     }
 }
 
+/// The hubs of a command and the one it uses, for every client it makes: one that stays open
+/// (`agent-fleet tui`) neither asks a dead address at each read nor says the same change again.
+#[derive(Default)]
+pub(crate) struct KeptHubs(std::sync::Mutex<Option<(String, std::sync::Arc<Hubs>)>>);
+
+impl KeptHubs {
+    /// Those of `list`, chosen anew once the list is another one.
+    fn of(&self, list: &str) -> std::sync::Arc<Hubs> {
+        let mut kept = self.0.lock().unwrap();
+        match &*kept {
+            Some((of, hubs)) if of == list => hubs.clone(),
+            _ => {
+                let hubs = std::sync::Arc::new(Hubs::parse(list));
+                *kept = Some((list.to_string(), hubs.clone()));
+                hubs
+            }
+        }
+    }
+}
+
 /// A hub writes its log at least this often: each host reports every minute.
 const LOG_FRESH: Duration = Duration::from_secs(10 * 60);
 
@@ -635,6 +655,13 @@ pub(crate) fn stalled_replay(spool: &Path) -> Option<String> {
     crate::lock::is_held(&spool.with_extension("flush")).then_some(said)
 }
 
+/// What a look for one event in the hub's log came to (`Client::find_event`).
+#[derive(Debug)]
+pub enum Found {
+    Event(Box<Event>),
+    Not,
+}
+
 /// The hub's verdict on one replayed event, as `spool.verdicts.jsonl` keeps it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Verdict {
@@ -755,6 +782,14 @@ impl Client {
             before_spool_append: None,
             #[cfg(test)]
             dies_at: None,
+        }
+    }
+
+    /// `new`, with the hub in use taken from `kept` and left there.
+    pub(crate) fn keeping(kept: &KeptHubs, base: &str, token: String, spool: PathBuf) -> Self {
+        Self {
+            hubs: kept.of(base),
+            ..Self::new(base, token, spool)
         }
     }
 
@@ -1713,6 +1748,35 @@ impl Client {
                 matches!(&e.body, crate::event::Body::Known(k) if types.contains(&k.type_name()))
             }));
         }
+    }
+
+    /// Looks for the event `id` of type `ty` after the event `after`, in at most `pages` pages.
+    /// A hub that does not know `after` does not have it either; one that gives no answer is an
+    /// error.
+    pub async fn find_event(&self, id: &str, ty: &str, after: &str, pages: usize) -> Result<Found> {
+        let mut cursor = after.to_string();
+        for _ in 0..pages {
+            let path = format!("/events?types={ty}&after={cursor}");
+            let page: Vec<Event> = match self.get(&path).await {
+                Ok(res) => res.json().await?,
+                Err(err)
+                    if err
+                        .downcast_ref::<Refused>()
+                        .is_some_and(|r| r.status == StatusCode::GONE) =>
+                {
+                    return Ok(Found::Not);
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(last) = page.last() else {
+                return Ok(Found::Not);
+            };
+            cursor = last.id.clone();
+            if let Some(e) = page.into_iter().find(|e| e.id == id) {
+                return Ok(Found::Event(Box::new(e)));
+            }
+        }
+        Ok(Found::Not)
     }
 
     /// Follows `GET /events/stream` from `after`, calling `f` for each event until the stream ends.

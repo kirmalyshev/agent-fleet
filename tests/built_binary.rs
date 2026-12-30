@@ -3692,3 +3692,139 @@ fn the_guard_answers_antigravity_in_its_own_form() {
         assert_eq!(said["decision"], "deny", "{call}");
     }
 }
+
+/// #2725: the hub takes a `merge.done` and refuses the title written beside it: the PR is merged,
+/// the title is tried once and one line says so. A hub that takes both has the title.
+#[test]
+fn a_merge_whose_title_the_hub_refuses_is_still_a_merge() {
+    use std::io::Read as _;
+    use std::sync::{Arc, Mutex};
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    for refuses in [false, true] {
+        let fleet = ReviewHub::start(&[]);
+        let h = fleet.home.path();
+        let gh = h.join("gh");
+        write_script(
+            &gh,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *contents*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;; esac\necho '{{\"state\":\"MERGED\",\"headRefOid\":\"{sha}\",\"baseRefName\":\"main\",\"mergeable\":\"UNKNOWN\",\"mergeCommit\":{{\"oid\":\"m1\"}},\"title\":\"A title\"}}'\n"
+            ),
+        );
+        // The hub behind a door that sees every request, one a connection.
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = door.local_addr().unwrap().to_string();
+        let tried = Arc::new(Mutex::new(0));
+        let (hub, count) = (fleet.addr.clone(), tried.clone());
+        std::thread::spawn(move || {
+            for mut c in door.incoming().flatten() {
+                let (mut asked, mut buf) = (Vec::new(), [0; 4096]);
+                let (head, body) = loop {
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    asked.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&asked).into_owned();
+                    if n == 0 {
+                        break (text, String::new());
+                    }
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().unwrap())
+                    });
+                    if body.len() >= length.unwrap_or(0) {
+                        break (head.to_string(), body.to_string());
+                    }
+                };
+                if body.contains("\"pr.state\"") {
+                    *count.lock().unwrap() += 1;
+                    if refuses {
+                        let _ = write!(
+                            c,
+                            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 19\r\nconnection: close\r\n\r\n{{\"error\":\"refused\"}}"
+                        );
+                        continue;
+                    }
+                }
+                let lines: Vec<_> = (head.lines())
+                    .filter(|l| !l.to_ascii_lowercase().starts_with("connection:"))
+                    .collect();
+                let Ok(mut on) = std::net::TcpStream::connect(&hub) else {
+                    continue;
+                };
+                let _ = write!(
+                    on,
+                    "{}\r\nconnection: close\r\n\r\n{body}",
+                    lines.join("\r\n")
+                );
+                let _ = std::io::copy(&mut on, &mut c);
+            }
+        });
+        let out = ReviewHub::bin(h, &at)
+            .env("AGENT_FLEET_GH", &gh)
+            .args(["--as", "agent:h/s/lead", "merge", "o/r#7", sha])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(*tried.lock().unwrap(), 1, "one try: {err}");
+        let lines = err.lines().filter(|l| l.contains("title was not logged"));
+        assert_eq!(lines.count(), usize::from(refuses), "{err}");
+        let state = fleet.state();
+        let title = &state["pr_states"]["o/r#7"]["state"]["title"];
+        assert_eq!(title.as_str(), (!refuses).then_some("A title"), "{state}");
+        let spool = h.join("data/agent-fleet/spool.jsonl");
+        let left = std::fs::read_to_string(spool).unwrap_or_default();
+        assert!(!left.contains("pr.state"), "sent again later: {left}");
+    }
+}
+
+/// #2894: agy's own payload, with what the fleet's hook line sets for one that asks nothing.
+#[test]
+fn the_guard_of_an_antigravity_that_asks_nothing_refuses_more() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (tree, scratch) = (root.join("a tree"), root.join("it's"));
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let hook = |line: &str, wide: bool| {
+        let call = serde_json::json!({ "cwd": tree, "toolCall": {
+            "name": "run_command", "args": { "CommandLine": line } } });
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        cmd.args(["hook", "bash", "--agy"])
+            .env("HOME", &root)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("TMPDIR", &scratch)
+            .current_dir(&tree)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        for name in ["INSTANCE", "HOME", "CONFIG_DIR", "WIDE", "TREE", "SCRATCH"] {
+            cmd.env_remove(format!("AGENT_FLEET_{name}"));
+        }
+        cmd.env_remove("HERDR_ENV").env_remove("CLAUDE_PROJECT_DIR");
+        if wide {
+            cmd.env("AGENT_FLEET_WIDE", "1")
+                .env("AGENT_FLEET_TREE", &tree)
+                .env("AGENT_FLEET_SCRATCH", &scratch);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let _ = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(call.to_string().as_bytes());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{line}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for line in ["rm -rf ~", "git push --force origin main", "gh pr merge"] {
+        assert_eq!(hook(line, false), "", "{line}");
+        assert!(hook(line, true).contains("deny"), "{line}");
+    }
+    assert!(hook("tmux kill-server", true).contains("deny"));
+    for line in ["rm -rf sub", "rm -rf \"$TMPDIR/x\"", "git status"] {
+        assert_eq!(hook(line, true), "", "{line}");
+    }
+}

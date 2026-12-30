@@ -823,3 +823,29 @@ fn a_rollout_begun_by_an_older_binary_has_no_price_until_it_says_its_tier() {
         ]
     );
 }
+
+/// #2974: the event this read ended at was refused by the hub and came back later, at the end of
+/// the log: what lies between is still read.
+#[test]
+fn a_cursor_that_moved_to_the_end_skips_nothing() {
+    let mut f = Fx::new();
+    let up = serde_json::json!({ "agent": A, "host": "h", "kind": "claude", "state": "working" });
+    let up: AgentUp = serde_json::from_value(up).unwrap();
+    let actor = Actor {
+        kind: ActorKind::Host,
+        id: "host:h".into(),
+    };
+    let e = Envelope::new(actor, "p", Known::AgentUp(up)).into_event();
+    f.log.append_local(&e).unwrap();
+    f.ledger.follow(&f.log, "h").unwrap();
+    let refused = crate::store::Standing::Refused {
+        status: 409,
+        why: "test".into(),
+    };
+    assert!(f.log.advance(&e.id, refused).unwrap());
+    f.session(A, "s1");
+    f.assign("09:00:00", "task:p/1", A);
+    assert_eq!(f.log.replace_refused(&e).unwrap(), Some(true));
+    f.write("s1.jsonl", &[answer("m1", "09:10:00", 4)]);
+    assert_eq!(f.pass("15:00:00"), [row("task:p/1", 4)]);
+}

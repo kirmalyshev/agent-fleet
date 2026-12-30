@@ -62,6 +62,7 @@ mod jobs;
 mod leads;
 mod load;
 mod mail;
+mod merge_card;
 mod org;
 mod owed;
 mod peers;
@@ -85,6 +86,7 @@ pub(crate) use asks::*;
 pub(crate) use chase::*;
 pub(crate) use episodes::*;
 pub(crate) use mail::*;
+pub(crate) use merge_card::*;
 pub(crate) use org::*;
 pub(crate) use owed::*;
 pub(crate) use peers::*;
@@ -191,6 +193,14 @@ pub struct State {
     /// once its lead asks to retire it (#2891).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub asked: BTreeMap<String, DateTime<Utc>>,
+    /// When a lead above each up agent, or the coordinator, last gave it work by a tell: a `GO`,
+    /// `FIX`, `ASK` or `REVIEW`, read or not (#2797). Gone when its life ends.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lead_work: BTreeMap<String, DateTime<Utc>>,
+    /// The tasks each up agent held and does not any more, by agent and task: `task.unassigned`
+    /// (#2797). One goes when the agent is given the task again, all when its life ends.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub given_back: BTreeMap<String, BTreeMap<String, GivenBack>>,
     /// The first `READY` each up agent sent in this incarnation: what it delivered. One
     /// implementer, one PR: the hub assigns an implementer that delivered no other task (#457).
     /// Gone when its life ends.
@@ -1571,6 +1581,15 @@ impl Merge {
     }
 }
 
+/// How an agent lost a task it held (#2797).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GivenBack {
+    /// A lead above it or the coordinator took it. Not so for the agent itself, a host, the hub
+    /// or a person: their word says nothing of what the agent is to do next.
+    pub by_lead: bool,
+    pub at: DateTime<Utc>,
+}
+
 /// What an implementer delivered (#457).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Delivered {
@@ -1739,6 +1758,8 @@ impl State {
         self.told.remove(agent);
         self.lead_told.remove(agent);
         self.asked.remove(agent);
+        self.lead_work.remove(agent);
+        self.given_back.remove(agent);
         self.delivered.remove(agent);
         self.compactions.remove(agent);
         self.resets.remove(agent);
@@ -2478,6 +2499,7 @@ impl State {
             Known::AgentSignal(d) if d.signal == "sandbox" => {
                 self.note_sandbox(&d.agent, d.detail.as_deref(), ts);
             }
+            Known::AgentSignal(d) if d.signal == "unguarded" => self.note_unguarded(&d.agent),
             Known::AgentSignal(d) => {
                 if d.signal == "permission" {
                     self.note_prompt(&d.agent, ts);
@@ -2732,6 +2754,17 @@ impl State {
                         || self.chain(&to).contains(&e.actor.id.as_str())
                     {
                         self.lead_told.insert(to.clone(), ts);
+                    }
+                    if self.above(&e.actor.id, &to)
+                        && matches!(
+                            crate::event::TellKind::parse(&d.kind),
+                            crate::event::TellKind::Go
+                                | crate::event::TellKind::Fix
+                                | crate::event::TellKind::Ask
+                                | crate::event::TellKind::Review
+                        )
+                    {
+                        self.lead_work.insert(to.clone(), ts);
                     }
                     if crate::event::TellKind::parse(&d.kind).asks() {
                         self.asked.insert(to.clone(), ts);
@@ -3537,20 +3570,7 @@ impl State {
             .retain(|id, u| e.ts - u.since <= UPDATE_KEPT || keep.contains(id));
         self.disk_sweeps
             .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
-        let gone: Vec<String> = (self.asks.iter())
-            .filter(|(_, a)| {
-                let (ask, since) = match a {
-                    AskState::Answered(a) => (&a.ask, a.acked.unwrap_or(a.at)),
-                    AskState::Withdrawn(w) if w.answer.is_some() => (&w.ask, w.at),
-                    AskState::Withdrawn(w) => return e.ts - w.at > ANSWER_KEPT,
-                    _ => return false,
-                };
-                // The age first: this runs on every event.
-                let age = e.ts - since;
-                age > ANSWER_KEPT && (self.answer_kept_for(ask)).is_some_and(|kept| age > kept)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
+        let gone = self.asks_to_forget(e.ts);
         for id in &gone {
             self.asks.remove(id);
         }
@@ -6877,7 +6897,7 @@ mod tests {
         let update = MergeWait::SelfUpdate {
             target: "a".repeat(40),
         };
-        let gate = MergeWait::Gate { pr: 6 };
+        let gate = MergeWait::gate(6);
         let starts = |id: &str| {
             by(
                 "host:box",

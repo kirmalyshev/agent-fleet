@@ -112,6 +112,20 @@ pub(crate) fn hooks(program: &str) -> serde_json::Map<String, Value> {
     hooks
 }
 
+/// [`hooks`] for a claude the fleet marks and widens to no questions (#2894): its guard also
+/// sees `Monitor`, and every failure of the command is a refusal, a missing program too.
+/// Nothing writes it yet: the widening does (P5).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn wide_hooks(program: &str) -> serde_json::Map<String, Value> {
+    let mut hooks = hooks(program);
+    hooks.insert(
+        "PreToolUse".into(),
+        json!([{ "matcher": "Bash|exec|Monitor", "hooks": [{ "type": "command",
+            "command": format!("{program} hook bash || exit 2") }] }]),
+    );
+    hooks
+}
+
 fn fleet_hooks(config_root: &Path) -> Value {
     let hooks = hooks("agent-fleet");
     json!({

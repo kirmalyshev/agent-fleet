@@ -269,7 +269,7 @@
               "type": "string"
             },
             "signal": {
-              "description": "What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,\n`question`, `asked` (the tool a permission is asked for), `sandbox` (why it has none; no `detail`: it has one), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,\n`turn_end`.",
+              "description": "What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,\n`question`, `asked` (the tool a permission is asked for), `sandbox` (why it has none; no `detail`: it has one), `unguarded` (it asks nothing and has no guard), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,\n`turn_end`.",
               "type": "string"
             }
           },
@@ -678,6 +678,17 @@
                 "string",
                 "null"
               ]
+            },
+            "merge_yes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MergeYes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The one option that is a yes to merges, and to which (#2898). `State::refuses_merge_yes`\nsays which mark the hub takes. Read now, written once every host reads it."
             },
             "not_urgent": {
               "description": "The asker's mark that the answer can wait (#1239): the card sits under \"Not urgent\".\nRead now, written once every host reads it.",
@@ -2688,6 +2699,31 @@
           ],
           "type": "object"
         },
+        "MergeAsked": {
+          "additionalProperties": false,
+          "description": "One merge the operator is asked for.",
+          "properties": {
+            "head": {
+              "description": "The full head, 40 hex: the yes is of this one.",
+              "type": "string"
+            },
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "head"
+          ],
+          "type": "object"
+        },
         "MergeDone": {
           "additionalProperties": false,
           "description": "A PR's merge lifecycle ended — `agent-fleet merge` merged it or found it no longer open.",
@@ -2824,10 +2860,27 @@
                   "const": "gate",
                   "type": "string"
                 },
+                "place": {
+                  "description": "This merge's place in the line for the gate, 1 the next (#2979). Read by every\nreader; no host writes it yet.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "pr": {
                   "format": "uint64",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "since": {
+                  "description": "When this merge was asked for, which its place goes by. As `place`.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -2865,6 +2918,27 @@
           },
           "required": [
             "why"
+          ],
+          "type": "object"
+        },
+        "MergeYes": {
+          "additionalProperties": false,
+          "description": "What a merge card's yes is: `option`, pressed as it is written, approves each of `merges` at\nexactly its head. Any other answer, the option with a note included, approves none.",
+          "properties": {
+            "merges": {
+              "items": {
+                "$ref": "#/$defs/MergeAsked"
+              },
+              "type": "array"
+            },
+            "option": {
+              "description": "The text of one of the card's options.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "option",
+            "merges"
           ],
           "type": "object"
         },
@@ -8393,6 +8467,17 @@
                 "null"
               ]
             },
+            "merge_yes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MergeYes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`ask.raised`'s `merge_yes` (#2898)."
+            },
             "not_urgent": {
               "description": "`ask.raised`'s `not_urgent` (#1239).",
               "type": "boolean"
@@ -9721,6 +9806,24 @@
             "red"
           ],
           "type": "string"
+        },
+        "GivenBack": {
+          "description": "How an agent lost a task it held (#2797).",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by_lead": {
+              "description": "A lead above it or the coordinator took it. Not so for the agent itself, a host, the hub\nor a person: their word says nothing of what the agent is to do next.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "by_lead",
+            "at"
+          ],
+          "type": "object"
         },
         "GivenPhase": {
           "description": "Where a task from the board stands, but for what its agents' tasks say (#1902).\n\n| from \\ move | link an agent | answer |\n|---|---|---|\n| `Open` | `Open` | `Answered` |\n| `Answered` | refused | refused |",
@@ -11854,6 +11957,31 @@
           ],
           "type": "object"
         },
+        "MergeAsked": {
+          "additionalProperties": false,
+          "description": "One merge the operator is asked for.",
+          "properties": {
+            "head": {
+              "description": "The full head, 40 hex: the yes is of this one.",
+              "type": "string"
+            },
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "head"
+          ],
+          "type": "object"
+        },
         "MergeRequested": {
           "additionalProperties": false,
           "description": "`agent-fleet merge` for a repository whose fleet.toml `[merge] host` names another host asks\nthat host to run the whole merge: the verdict, pin and head checks, its gate, `gh pr merge`.",
@@ -12071,10 +12199,27 @@
                   "const": "gate",
                   "type": "string"
                 },
+                "place": {
+                  "description": "This merge's place in the line for the gate, 1 the next (#2979). Read by every\nreader; no host writes it yet.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "pr": {
                   "format": "uint64",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "since": {
+                  "description": "When this merge was asked for, which its place goes by. As `place`.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -12101,6 +12246,27 @@
               "type": "object"
             }
           ]
+        },
+        "MergeYes": {
+          "additionalProperties": false,
+          "description": "What a merge card's yes is: `option`, pressed as it is written, approves each of `merges` at\nexactly its head. Any other answer, the option with a note included, approves none.",
+          "properties": {
+            "merges": {
+              "items": {
+                "$ref": "#/$defs/MergeAsked"
+              },
+              "type": "array"
+            },
+            "option": {
+              "description": "The text of one of the card's options.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "option",
+            "merges"
+          ],
+          "type": "object"
         },
         "NameMove": {
           "description": "Whose name the replacement runs under (#1356).",
@@ -12739,6 +12905,10 @@
             "told": {
               "default": false,
               "description": "A tell of this life went out.",
+              "type": "boolean"
+            },
+            "unguarded": {
+              "description": "It asks nothing and has no guard: its host said so (#2894).",
               "type": "boolean"
             },
             "unsandboxed": {
@@ -17721,6 +17891,16 @@
           "type": "array",
           "uniqueItems": true
         },
+        "given_back": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "$ref": "#/$defs/GivenBack"
+            },
+            "type": "object"
+          },
+          "description": "The tasks each up agent held and does not any more, by agent and task: `task.unassigned`\n(#2797). One goes when the agent is given the task again, all when its life ends.",
+          "type": "object"
+        },
         "given_work": {
           "additionalProperties": {
             "$ref": "#/$defs/GivenWork"
@@ -17893,6 +18073,14 @@
             "type": "string"
           },
           "description": "The part of `told` from the agent's own lead chain, or the coordinator where it has no\nlead: what answers a question it put to its lead (#2714).",
+          "type": "object"
+        },
+        "lead_work": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": "When a lead above each up agent, or the coordinator, last gave it work by a tell: a `GO`,\n`FIX`, `ASK` or `REVIEW`, read or not (#2797). Gone when its life ends.",
           "type": "object"
         },
         "left_pane": {

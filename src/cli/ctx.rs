@@ -122,6 +122,42 @@ impl tui::Fleet for Ctx {
     }
 }
 
+/// The terminal app over `fleets` (`tui::run`), alone on its screen: a line this process writes to
+/// stderr meanwhile would scroll it away (#2982).
+pub(crate) async fn screen(fleets: &[Ctx], on: usize) -> Result<()> {
+    let _quiet = Quiet::new()?;
+    tui::run(fleets, on).await
+}
+
+/// Stderr leads nowhere while this lives, if it is a terminal: one sent to a file still gets
+/// every line. A panic is still shown.
+struct Quiet(std::sync::Arc<std::os::fd::OwnedFd>);
+
+impl Quiet {
+    fn new() -> Result<Option<Self>> {
+        use std::io::IsTerminal as _;
+        let stderr = std::io::stderr();
+        if !stderr.is_terminal() {
+            return Ok(None);
+        }
+        let kept = std::sync::Arc::new(rustix::io::fcntl_dupfd_cloexec(&stderr, 3)?);
+        let nowhere = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+        let (before, back) = (std::panic::take_hook(), kept.clone());
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = rustix::stdio::dup2_stderr(&back);
+            before(info);
+        }));
+        rustix::stdio::dup2_stderr(&nowhere)?;
+        Ok(Some(Self(kept)))
+    }
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        let _ = rustix::stdio::dup2_stderr(&self.0);
+    }
+}
+
 pub(crate) fn read_token(ctx: &Ctx) -> Result<String> {
     let file = ctx
         .cli
@@ -229,7 +265,8 @@ impl Ctx {
         // A sealed host's token is its own hub's: a token file named for this dir is read
         // instead (`other_instances`).
         let named = self.cli.token_file.as_ref() == Some(&self.paths.token());
-        Ok(Client::new(
+        Ok(Client::keeping(
+            &self.cli.hubs,
             &self.cli.hub.clone().unwrap_or_else(|| self.paths.hub_url()),
             match crate::hostseal::held().filter(|_| !named) {
                 Some(t) => t.to_string(),
@@ -513,29 +550,36 @@ impl Ctx {
         })
     }
 
+    /// Prints what became of a write; the terminal app says it in its own line.
+    fn wrote(&self, line: &str) {
+        if !matches!(self.cli.cmd, Cmd::Tui { .. }) {
+            println!("{line}");
+        }
+    }
+
     pub(crate) async fn write(&self, e: Envelope<Known>) -> Result<String> {
         let (ty, id) = (e.body.type_name(), e.id.clone());
         // A handoff request is a state-machine move: it is decided against the hub's present
         // and never spooled into a future the table may already have moved on (#640).
         if matches!(&e.body, Known::SpawnRequested(r) if r.replaces.is_some()) {
             let duplicate = self.client()?.write_exclusive(&e).await?;
-            println!(
+            self.wrote(&format!(
                 "{ty} {id}{}",
                 if duplicate {
                     " (already in the log)"
                 } else {
                     ""
                 }
-            );
+            ));
             return Ok(id);
         }
-        match self.client()?.write(&e).await? {
-            Sent::Accepted { duplicate: false } => println!("{ty} {id}"),
-            Sent::Accepted { duplicate: true } => println!("{ty} {id} (already in the log)"),
+        self.wrote(&match self.client()?.write(&e).await? {
+            Sent::Accepted { duplicate: false } => format!("{ty} {id}"),
+            Sent::Accepted { duplicate: true } => format!("{ty} {id} (already in the log)"),
             Sent::Spooled(why) => {
-                println!("{ty} {id} spooled ({why}); replays on the next write")
+                format!("{ty} {id} spooled ({why}); replays on the next write")
             }
-        }
+        });
         Ok(id)
     }
 
@@ -615,7 +659,7 @@ impl Ctx {
     pub(crate) async fn write_unspooled(&self, e: &Envelope<Known>) -> Result<String> {
         let (ty, id) = (e.body.type_name(), e.id.clone());
         self.client()?.write_unspooled(e).await?;
-        println!("{ty} {id}");
+        self.wrote(&format!("{ty} {id}"));
         Ok(id)
     }
 

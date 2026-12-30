@@ -29,8 +29,10 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod gate_trees;
 mod labels;
+mod line;
 mod mode;
 mod readers;
+pub use line::Place;
 pub(crate) use mode::no_card_here;
 pub(crate) use mode::nothing_could_prove;
 mod old_runs;
@@ -307,6 +309,8 @@ pub struct Ask<'a> {
     /// How long one `gh` of the merge may run (`crate::forge::LIMIT`; a test uses less). One that
     /// gives no answer refuses the merge.
     pub gh_limit: Duration,
+    /// Its place in the line for the gate's lock, the same for its rebuild and each new try.
+    pub place: Place,
 }
 
 impl Ask<'_> {
@@ -335,6 +339,46 @@ pub struct Merged {
     pub commit: Option<String>,
     /// It was merged at this head before this run (a repeated request): nothing was done.
     pub already: bool,
+    /// The PR's title, when the hub never saw the PR (`unseen_title`).
+    pub title: Option<crate::event::ForgeTitle>,
+}
+
+impl Merged {
+    /// Seen merged, not merely issued to a queue.
+    fn landed(&self) -> bool {
+        self.already || self.commit.is_some()
+    }
+
+    /// The `pr.state` of a merged PR no tick saw (#2725): without it the log has no title of
+    /// one opened and merged between two ticks. Written after `merge.done`, once, and nothing
+    /// hangs on it: refused, the PR is merged all the same.
+    pub(crate) fn seen(&self, repo: &str, pr: u64) -> Option<crate::event::PrState> {
+        let title = self.title.clone().filter(|_| self.landed())?;
+        Some(crate::event::PrState {
+            repo: repo.into(),
+            pr,
+            state: crate::event::PrPhase::Merged,
+            head: Some(self.head.clone()),
+            checks: None,
+            review: None,
+            mergeable: None,
+            ci: None,
+            title: Some(title),
+        })
+    }
+}
+
+/// The title of `p` when `state` has no observation of it. One the tick saw has its title in the
+/// log already, and the tick still owes its end and its check times: an end written here would
+/// take the PR out of its hands.
+fn unseen_title(
+    a: &Ask<'_>,
+    state: Option<&crate::state::State>,
+    p: &Pr,
+) -> Option<crate::event::ForgeTitle> {
+    let key = crate::state::State::verdict_key(a.repo, a.pr);
+    let unseen = !state?.pr_states.contains_key(&key);
+    p.title.clone().filter(|_| unseen)
 }
 
 use crate::forge::MergeView as Pr;
@@ -1443,10 +1487,16 @@ pub(crate) enum GateStep {
     Starts,
 }
 
-/// `GATE_LOCK`, with `on` told each second whose gate holds it while another's does. Its holder
+/// `GATE_LOCK` in the turn of `place`, with `on` told each second whose gate holds it while another's does. Its holder
 /// writes `<pr> <pid>` into the file and takes it out when it lets go.
-async fn gate_lock(lock: &Path, pr: u64, on: &(dyn Fn(GateStep) + Sync)) -> Result<Holding> {
-    let locked = crate::lock::lock_file(lock, GATE_MAX, "another merge gate");
+async fn gate_lock(
+    lock: &Path,
+    pr: u64,
+    place: &Place,
+    say: &(dyn Fn(String) + Sync),
+    on: &(dyn Fn(GateStep) + Sync),
+) -> Result<Holding> {
+    let locked = line::take(lock, pr, place, GATE_MAX, say);
     tokio::pin!(locked);
     let mut every = tokio::time::interval(Duration::from_secs(1));
     let held = loop {
@@ -1485,7 +1535,7 @@ fn holder(lock: &Path) -> crate::event::MergeWait {
     let pr = words.next().and_then(|w| w.parse().ok());
     let pid = words.next().and_then(|w| w.parse().ok());
     match (pr, pid.and_then(crate::scan::started_of)) {
-        (Some(pr), Some(_)) => crate::event::MergeWait::Gate { pr },
+        (Some(pr), Some(_)) => crate::event::MergeWait::gate(pr),
         _ => crate::event::MergeWait::Other {
             text: "another merge gate runs first".into(),
         },
@@ -1520,7 +1570,7 @@ async fn run_gate(
     .await
     .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
     let lock = PathBuf::from(&common).join(GATE_LOCK);
-    let _held = gate_lock(&lock, a.pr, on).await?;
+    let _held = gate_lock(&lock, a.pr, &a.place, say, on).await?;
     let note = PathBuf::from(&common).join(GATE_NOTE);
     if let Some((group, other)) = ownerless(&note) {
         bail!(
@@ -1657,6 +1707,8 @@ pub(crate) async fn gate_job(
         checkout: &checkout,
         tick: Duration::from_secs(1),
         gh_limit: crate::forge::LIMIT,
+        // None from a host of an older binary.
+        place: Place::asked(s.asked.unwrap_or_else(Utc::now), &s.request),
     };
     // Not `println!`: a job goes on when its log cannot be written (#2272).
     let say = |l| {
@@ -1698,6 +1750,7 @@ impl Detach<'_> {
             gate: gate.to_string(),
             head: head.to_string(),
             allow_pin_rewind: a.allow_pin_rewind.map(str::to_string),
+            asked: Some(a.place.at()),
             survives,
         };
         // A kept result was proved against the base of then (#2852): a host that stopped before
@@ -2120,6 +2173,11 @@ pub struct NotOpen {
 }
 
 impl NotOpen {
+    /// `Merged::seen` of a merged one.
+    pub(crate) fn seen(&self, repo: &str) -> Option<crate::event::PrState> {
+        self.merged.as_ref()?.seen(repo, self.pr)
+    }
+
     /// The `merge.done` of this end: of a merged PR at its own head, else of a close.
     pub(crate) fn done(&self, repo: &str, asked: &str) -> crate::event::MergeDone {
         match &self.merged {
@@ -2247,12 +2305,14 @@ pub(crate) async fn run_detaching(
         return server::run(a, &server, detach, say).await;
     }
     let pr = pr_view(a).await?;
+    let title = unseen_title(a, a.hub, &pr);
     // A repeated request (a host restarted before its answer went out) finds its own merge.
     if pr.state == "MERGED" && head_matches(&pr.head, a.sha).is_ok() {
         return Ok(Merged {
             head: pr.head,
             commit: pr.commit,
             already: true,
+            title,
         });
     }
     if pr.state != "OPEN" {
@@ -2260,6 +2320,7 @@ pub(crate) async fn run_detaching(
             head: pr.head,
             commit: pr.commit,
             already: true,
+            title,
         });
         return Err(NotOpen {
             pr: n,
@@ -2421,6 +2482,7 @@ pub(crate) async fn run_detaching(
                 }
                 return Ok(Merged {
                     head,
+                    title: unseen_title(a, latest_state.as_ref(), &p),
                     commit: p.commit,
                     already: false,
                 });
@@ -2450,6 +2512,7 @@ pub(crate) async fn run_detaching(
         head,
         commit: None,
         already: false,
+        title: None,
     })
 }
 
@@ -2515,7 +2578,7 @@ pub(crate) fn terminal_done(
     m: Merged,
     skip_review: Option<&str>,
 ) -> Option<crate::event::MergeDone> {
-    if !m.already && m.commit.is_none() {
+    if !m.landed() {
         return None;
     }
     Some(done(repo, pr, m, skip_review))
@@ -2654,20 +2717,22 @@ mod tests {
     /// #1607: a gate behind another names it, and only while the holder that noted it lives.
     #[tokio::test]
     async fn a_gate_behind_another_names_whose_it_is() {
-        use super::{GateStep, gate_lock, holder};
+        use super::{GateStep, Place, gate_lock, holder};
         use crate::event::MergeWait;
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join("gate.lock");
-        let first = gate_lock(&lock, 6, &|_| {}).await.unwrap();
+        let first = gate_lock(&lock, 6, &Place::now(), &|_| {}, &|_| {})
+            .await
+            .unwrap();
         let told = std::sync::Mutex::new(Vec::new());
         let on = |step| told.lock().unwrap().push(step);
         let wait = Duration::from_millis(500);
         assert!(
-            tokio::time::timeout(wait, gate_lock(&lock, 8, &on))
+            tokio::time::timeout(wait, gate_lock(&lock, 8, &Place::now(), &|_| {}, &on))
                 .await
                 .is_err()
         );
-        let six = GateStep::Waits(MergeWait::Gate { pr: 6 });
+        let six = GateStep::Waits(MergeWait::gate(6));
         assert_eq!(told.lock().unwrap().first(), Some(&six));
         drop(first);
         assert_eq!(
@@ -2676,7 +2741,11 @@ mod tests {
             "let go, unnamed"
         );
         told.lock().unwrap().clear();
-        drop(gate_lock(&lock, 8, &on).await.unwrap());
+        drop(
+            gate_lock(&lock, 8, &Place::now(), &|_| {}, &on)
+                .await
+                .unwrap(),
+        );
         assert!(told.lock().unwrap().is_empty(), "a free lock is no wait");
         // A note left by a gate that died, over a holder that writes none.
         std::fs::write(&lock, "6 4294967294").unwrap();
@@ -2692,10 +2761,7 @@ mod tests {
             "run": {"state": "requested", "why": {"kind": "gate", "pr": 6}}}))
         .unwrap();
         let mut said = None;
-        assert_eq!(
-            news(&mut said, Some(&merge)),
-            Some(MergeWait::Gate { pr: 6 })
-        );
+        assert_eq!(news(&mut said, Some(&merge)), Some(MergeWait::gate(6)));
         assert_eq!(news(&mut said, Some(&merge)), None);
         merge.run = crate::state::MergeRun::Requested {
             why: Some(MergeWait::SelfUpdate {
@@ -2771,10 +2837,10 @@ if [ -f $d/hang ]; then
 fi
 base=$(cat $d/base 2>/dev/null || echo main)
 case "$*" in
-  "pr view 7 -R o/r --json state,headRefOid,baseRefName,mergeable,mergeCommit")
+  "pr view 7 -R o/r --json state,headRefOid,baseRefName,mergeable,mergeCommit,title")
     h=$(cat $d/head); [ -f $d/head2 ] && [ -f $d/gated ] && h=$(cat $d/head2)
     st=OPEN; mc=null; [ -f $d/merged ] && {{ st=MERGED; mc='{{"oid":"m1"}}'; }}
-    echo "{{\"state\":\"$st\",\"headRefOid\":\"$h\",\"baseRefName\":\"$base\",\"mergeable\":\"MERGEABLE\",\"mergeCommit\":$mc}}" ;;
+    echo "{{\"state\":\"$st\",\"headRefOid\":\"$h\",\"baseRefName\":\"$base\",\"mergeable\":\"MERGEABLE\",\"mergeCommit\":$mc,\"title\":\"A title\"}}" ;;
   "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.agent-fleet/fleet.toml?ref="*)
     [ -f $d/config_err ] && {{ cat $d/config_err >&2; exit 1; }}
     [ -f $d/fleet.toml ] && cat $d/fleet.toml || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
@@ -2919,6 +2985,7 @@ esac
                 checkout: &co,
                 tick: Duration::ZERO,
                 gh_limit,
+                place: Place::now(),
             };
             let r = run(&a, &|l| said.lock().unwrap().push(l)).await;
             (r, said.into_inner().unwrap())
@@ -3400,6 +3467,7 @@ esac
             checkout: &checkout,
             tick: Duration::ZERO,
             gh_limit: crate::forge::LIMIT,
+            place: Place::now(),
         };
         let on = |_| {};
         let detach = Detach {
@@ -3416,6 +3484,7 @@ esac
             gate: "gate.sh".into(),
             head: head.clone(),
             allow_pin_rewind: None,
+            asked: None,
             survives: false,
         };
         let dir = crate::job::dir(&data, &spec);
@@ -3627,6 +3696,7 @@ esac
                 head: H.into(),
                 commit: Some("m1".into()),
                 already: false,
+                title: crate::event::ForgeTitle::said("A title"),
             }
         );
         let calls = f.calls();
@@ -4087,6 +4157,7 @@ esac
                 head: H.into(),
                 commit: Some("m1".into()),
                 already: false,
+                title: None,
             },
             Some("lead reviewed it by hand"),
         );
@@ -6395,6 +6466,7 @@ prefix = \"s-\"
             head: H.into(),
             commit,
             already,
+            title: None,
         };
         assert!(
             terminal_done("o/r", 7, merged(Some("m1".into()), false), None).is_some(),
@@ -6410,6 +6482,42 @@ prefix = \"s-\"
         );
     }
 
+    /// #2725: a merge the tick never saw open brings its title from the read it makes anyway; one
+    /// the tick saw is left to the tick, which still reads its check times.
+    #[tokio::test]
+    async fn a_merge_carries_the_title_of_a_pr_no_tick_saw() {
+        for seen in [false, true] {
+            let f = Fake::new();
+            let mut state = verdict_state(H);
+            if seen {
+                let open = serde_json::from_value(json!({
+                    "state": {"repo": "o/r", "pr": 7, "state": "open", "title": "A title"},
+                    "by": "host:h", "at": chrono::Utc::now(),
+                }));
+                state.pr_states.insert("o/r#7".into(), open.unwrap());
+            }
+            let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+            let wrote = r.unwrap().seen("o/r", 7);
+            assert_eq!(wrote.is_some(), !seen);
+            if let Some(o) = wrote {
+                assert_eq!(o.state, crate::event::PrPhase::Merged);
+                assert_eq!(o.head.as_deref(), Some(H));
+                assert_eq!(o.title, crate::event::ForgeTitle::said("A title"));
+            }
+            // A repeated request finds it merged and says the same.
+            let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+            assert_eq!(r.unwrap().seen("o/r", 7).is_some(), !seen);
+        }
+        // Only issued to a queue: not merged, so nothing is said of it.
+        let issued = Merged {
+            head: H.into(),
+            commit: None,
+            already: false,
+            title: crate::event::ForgeTitle::said("A title"),
+        };
+        assert_eq!(issued.seen("o/r", 7), None);
+    }
+
     #[test]
     fn a_merged_pr_is_never_written_as_a_close() {
         let gone = |merged| NotOpen {
@@ -6422,6 +6530,7 @@ prefix = \"s-\"
                 head: "h2".into(),
                 commit,
                 already: true,
+                title: None,
             })
         };
         let other_head = gone(merged(Some("m1".into()))).done("o/r", H);

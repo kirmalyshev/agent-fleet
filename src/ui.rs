@@ -1599,6 +1599,7 @@ mod tests {
                 reference: None,
                 addressee: None,
                 passes: Vec::new(),
+                merge_yes: None,
             })
         };
         let mut s = State::default();
@@ -2271,6 +2272,7 @@ mod tests {
             crate::state::AskState::Open(Ask {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2315,6 +2317,7 @@ mod tests {
                 crate::state::AskState::Open(crate::state::Ask {
                     addressee: None,
                     passes: vec![],
+                    merge_yes: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,
@@ -2343,6 +2346,7 @@ mod tests {
                 ask: crate::state::Ask {
                     addressee: None,
                     passes: vec![],
+                    merge_yes: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,

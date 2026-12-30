@@ -874,6 +874,17 @@ fn an_ask_that_went_to_the_coordinator_past_a_project_lead_is_carried() {
 }
 
 #[test]
+fn a_late_letter_about_a_question_rings_until_it_is_answered() {
+    for kind in ["BLOCKED", "QUESTION"] {
+        let mut l = Log::new();
+        let id = l.tell(1, ME, LEAD, kind, "r");
+        assert!(l.s.rings_late(&id), "{kind} is open");
+        l.tell(2, LEAD, ME, "ANSWER", "r");
+        assert!(!l.s.rings_late(&id), "{kind} is answered");
+    }
+}
+
+#[test]
 fn whoever_was_handed_the_dead_letter_can_answer() {
     let mut l = Log::new();
     let id = l.tell(1, ME, LEAD, "ASK", "r");

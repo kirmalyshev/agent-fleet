@@ -43,6 +43,8 @@ pub(crate) struct Record {
     /// The variables the fleet set itself.
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) origin: Origin,
+    /// Its arguments, the profile's with them, start it at its program's widest level.
+    pub(crate) asks_nothing: bool,
     /// The session last seen while the program in the pane ran with this record's settings
     /// file: the proof that a session is this agent's. It is not the latest session of
     /// `sessions.json`, which follows whatever runs under the name, a person's own too.

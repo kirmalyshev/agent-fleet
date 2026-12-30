@@ -37,6 +37,7 @@ mod failures;
 mod files;
 mod force;
 pub(crate) mod handover;
+mod late;
 pub(crate) mod orphans;
 mod panes;
 pub(crate) use panes::serve as panes_loop;
@@ -275,6 +276,10 @@ pub(crate) struct Host {
     pub(crate) others: OthersReader,
     /// The uploaded files not here yet (`files::Fetch`).
     fetches: Mutex<HashMap<String, files::Fetch>>,
+    /// The events the hub has and this host's log holds as refused, by id.
+    looks: Mutex<BTreeMap<String, late::Look>>,
+    /// The letters that came back late and ring for nothing.
+    late_muted: Mutex<BTreeSet<String>>,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
     /// The restarts this host runs (`restart.rs`).
@@ -293,6 +298,8 @@ pub(crate) struct Host {
     /// Lists a repository's open PRs for a rule's retire (#1444): `worktree::open_heads`; a
     /// test's says none.
     pub(crate) open_heads: Mutex<OpenHeads>,
+    /// Lists the merged PRs of a branch (#2797): `retire::merged_prs`; a test's says none.
+    pub(crate) merged_prs: Mutex<Arc<crate::retire::MergedPrs>>,
     /// Per task.ended candidate: when its PRs were last looked up, and whether one kept it.
     pub(crate) pr_looked: Mutex<BTreeMap<String, (DateTime<Utc>, bool)>>,
     /// The lookup a pass left running (#2830): a later pass takes its answer.
@@ -723,6 +730,7 @@ impl Host {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
         let restarts = Mutex::new(restart::Runs::load(&cfg.data_dir));
         let ran = Mutex::new(ran::load(&cfg.data_dir));
+        let late_muted = Mutex::new(late::read_muted(&replica));
         Self {
             cfg,
             client,
@@ -766,6 +774,8 @@ impl Host {
                 }
             },
             fetches: Default::default(),
+            looks: Mutex::default(),
+            late_muted,
             wake: Notify::new(),
             restarts,
             force_said: Default::default(),
@@ -783,6 +793,11 @@ impl Host {
             } else {
                 crate::worktree::open_heads
             })),
+            merged_prs: Mutex::new(if cfg!(test) {
+                Arc::new(|_: &str, _: &str| Ok(Vec::new()))
+            } else {
+                Arc::new(crate::retire::merged_prs)
+            }),
             pr_looked: Default::default(),
             pr_asking: Default::default(),
             handoffs_tried: Default::default(),
@@ -1156,6 +1171,7 @@ impl Host {
                 .map(|()| Sent::Accepted { duplicate: false }),
             _ => self.client.write(&e).await,
         };
+        let known = matches!(sent, Ok(Sent::Accepted { duplicate: true }));
         let spooled = match sent {
             Ok(Sent::Spooled(why)) => {
                 bump(&self.n.spooled);
@@ -1165,6 +1181,13 @@ impl Host {
             Ok(Sent::Accepted { .. }) => false,
             Err(err) => {
                 let refused = err.downcast_ref::<Refused>().is_some();
+                // No fault: the operator has just pressed, and each pass asks again.
+                if let Some(r) = err.downcast_ref::<Refused>()
+                    && r.message.contains(crate::state::BEING_ANSWERED)
+                {
+                    eprintln!("agent-fleet host: {ty} {}: later: {}", e.id, r.message);
+                    return PublishOutcome::Unwritten(r.message.clone());
+                }
                 // Never `recovered`: a later event of this type is not this one sent again.
                 let what = if refused {
                     "The hub refused this event, so it is not in the record."
@@ -1210,6 +1233,9 @@ impl Host {
         };
         if let Err(err) = appended {
             eprintln!("agent-fleet host: replica append: {err}");
+        }
+        if known {
+            self.look_for(&e);
         }
         PublishOutcome::Written { spooled }
     }
@@ -1580,7 +1606,7 @@ impl Host {
 
     /// Every `SCAN_EVERY`: each agent's process tree cost, and every worktree of the repositories
     /// agents work in, sent when it changed.
-    async fn scan_loop(self: Arc<Self>) {
+    async fn scan_loop(self: Arc<Self>, _: crate::since::Settled) {
         // agent → (cpu ms so far, when sampled); CPU % needs two samples.
         let mut prev: HashMap<String, (u64, Instant)> = HashMap::new();
         let mut hogwatch = crate::hog::Watch::default();
@@ -3338,15 +3364,25 @@ impl Host {
     }
 
     fn ingest(&self, events: &[Event], cursor: Option<&str>) -> Result<()> {
-        let replica = self.replica.lock().unwrap();
-        for e in events {
-            // Already here: an own write the hub echoes back, so it has it.
-            if !replica.append(e)? {
-                replica.advance(&e.id, Standing::Accepted)?;
+        let mut late = Vec::new();
+        {
+            let replica = self.replica.lock().unwrap();
+            for e in events {
+                // Already here: an own write the hub echoes back, so it has it.
+                if !replica.append(e)?
+                    && !replica.advance(&e.id, Standing::Accepted)?
+                    && replica.is_refused(&e.id)?
+                {
+                    late.push(e);
+                }
             }
         }
+        for e in late {
+            self.take_back(e)?;
+        }
+        // Last: a stop before it reads the page again.
         if let Some(c) = cursor {
-            replica.set_meta("cursor", c)?;
+            self.replica.lock().unwrap().set_meta("cursor", c)?;
         }
         Ok(())
     }
@@ -3607,7 +3643,15 @@ pub(crate) async fn init_path() {
 /// poisoned lock) ends the process, for a supervisor to restart, instead of leaving a host that
 /// looks healthy and no longer syncs or delivers. `above` runs the loops of the modules built on
 /// the host (`host_loops`); it starts with the host's own and ends when one of them stops.
-pub async fn run<F>(cfg: Config, client: Client, above: impl FnOnce(Arc<Host>) -> F) -> Result<()>
+///
+/// `settled`: it is written down since when this machine has a fleet, before this host makes its
+/// copy of the log or looks at a worktree (#2968).
+pub async fn run<F>(
+    cfg: Config,
+    settled: crate::since::Settled,
+    client: Client,
+    above: impl FnOnce(Arc<Host>) -> F,
+) -> Result<()>
 where
     F: Future<Output = Result<()>>,
 {
@@ -3632,9 +3676,10 @@ where
     tokio::select! {
         r = tokio::spawn(host.clone().sync_loop()) => bail!("replica sync stopped: {r:?}"),
         r = tokio::spawn(host.clone().health_loop()) => bail!("health reports stopped: {r:?}"),
+        r = tokio::spawn(host.clone().late_loop()) => bail!("the look for late events stopped: {r:?}"),
         r = tokio::spawn(host.clone().delivery_loop()) => bail!("doorbell delivery stopped: {r:?}"),
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
-        r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
+        r = tokio::spawn(host.clone().scan_loop(settled)) => bail!("scans stopped: {r:?}"),
         r = tokio::spawn(host.clone().ran_loop()) => bail!("the look at who runs stopped: {r:?}"),
         r = tokio::spawn(host.clone().handover_loop()) => bail!("hand-overs stopped: {r:?}"),
         r = tokio::spawn(host.clone().prove_loop()) => bail!("session proofs stopped: {r:?}"),
@@ -4918,7 +4963,7 @@ pub(crate) mod tests {
         fake_host_at(nobody, status, program, screen_echo, config_dir, fs).await
     }
 
-    async fn fake_host_at(
+    pub(super) async fn fake_host_at(
         (dir, hub): (&Path, &str),
         status: &str,
         program: &str,
@@ -5642,6 +5687,116 @@ pub(crate) mod tests {
         assert_eq!(orphans(&host), 1);
         crate::watch::tell_orphans(&host, now).await;
         assert_eq!(orphans(&host), 1, "told once");
+    }
+
+    /// #2882: the hub takes the withdrawal of a card from its asker, not from a host: the pass
+    /// tells the coordinator once, writes nothing the hub refuses, and the coordinator can do it.
+    #[tokio::test]
+    async fn a_settled_orphans_card_is_told_to_its_asker_once_and_nothing_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake) = fake_host_with_hub(dir.path()).await;
+        let (co, wt) = repo_tree(&root, "review");
+        let git = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            c.args(["-c", "user.email=t@t", "-c", "user.name=t", "-C"]);
+            assert!(
+                c.arg(&wt).args(args).status().unwrap().success(),
+                "{args:?}"
+            );
+        };
+        let other = root.join("other.git");
+        let to = other.to_str().unwrap();
+        git(&["init", "-q", "--bare", to]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["checkout", "-q", "--detach"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "the PR"]);
+        git(&["push", "-q", to, "HEAD:refs/pull/7/head"]);
+        let key = format!("url.{to}.insteadOf");
+        git(&["config", &key, "https://github.com/other/lib.git"]);
+        let head = crate::worktree::git(&wt, &["rev-parse", "HEAD"]).unwrap();
+        let (head, path) = (head.trim(), wt.to_string_lossy().into_owned());
+        let key = crate::state::worktree_key("h", &path);
+        let coordinator = "agent:h/s/lead";
+        let by = |kind, id: &str| Actor {
+            kind,
+            id: id.into(),
+        };
+        let of = |v: Value| serde_json::from_value(v);
+        let tree = of(json!({
+            "host": "h", "path": path, "repo": co, "branch": null, "head": head, "unpushed": 1,
+            "dirty": 0, "files": [], "last_commit": "2026-01-01T00:00:00Z", "in_main": false,
+            "herdr": true,
+        }));
+        let tree = Known::WorktreeState(tree.unwrap());
+        let ask = serde_json::from_value(json!({
+            "question": "What do we do with them?", "options": ["push", "keep"], "context": key,
+            "rule": "deleting or irreversible", "why": "Only you decide.",
+        }));
+        let mut ask = Envelope::new(
+            by(ActorKind::Agent, coordinator),
+            "p",
+            Known::AskRaised(ask.unwrap()),
+        );
+        ask.task = Some("orphan-h-review".into());
+        let id = ask.id.clone();
+        for e in [
+            coordinator_role(coordinator),
+            Envelope::new(by(ActorKind::Host, "host:h"), "p", tree),
+            ask,
+        ] {
+            let sent = host.client.write(&e).await.unwrap();
+            assert!(matches!(sent, Sent::Accepted { .. }), "the hub takes it");
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+        // The record that names the reviewed pull request.
+        let request = serde_json::from_value(json!({
+            "name": "rv", "agent": "agent:h/s/rv", "host": "h", "session": "s", "repo": "o/r",
+            "branch": "rv", "profile": "y", "brief": "b",
+            "why": format!("agent:h/s/w READY other/lib#7 at {head}; profile x has review = \"y\""),
+        }));
+        let request = Known::SpawnRequested(request.unwrap());
+        let request = Envelope::new(by(ActorKind::Host, "host:h"), "p", request).into_event();
+        host.replica.lock().unwrap().append(&request).unwrap();
+        let told = || -> Vec<MsgSent> {
+            let view = host.view().unwrap();
+            let sent = view.events.iter().filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.reference == key => Some(m.clone()),
+                _ => None,
+            });
+            sent.collect()
+        };
+        let before = host.stats();
+        for _pass in 0..2 {
+            crate::watch::tell_orphans(&host, Utc::now()).await;
+            let told = told();
+            assert_eq!(told.len(), 1, "once: {told:?}");
+            assert_eq!((&*told[0].to, &*told[0].kind), ("coordinator", "INFO"));
+            let run = format!("agent-fleet ask withdraw {id} --reason ");
+            assert!(told[0].text.contains(&run), "{}", told[0].text);
+        }
+        let after = host.stats();
+        assert_eq!(after.write_failures, before.write_failures);
+        assert_eq!(after.spooled, before.spooled, "the hub answered");
+        // Why the host does not write it itself, and that the one it told can.
+        let withdrawn = |kind, who: &str| {
+            let w = serde_json::from_value(json!({"reason": "nothing in it is unique"}));
+            Envelope::new(by(kind, who), "p", Known::AskWithdrawn(w.unwrap())).re(&id)
+        };
+        let refused = host
+            .client
+            .write(&withdrawn(ActorKind::Host, "host:h"))
+            .await;
+        assert!(refused.unwrap_err().downcast_ref::<Refused>().is_some());
+        let taken = host
+            .client
+            .write(&withdrawn(ActorKind::Agent, coordinator))
+            .await;
+        assert!(matches!(taken.unwrap(), Sent::Accepted { .. }));
     }
 
     /// #1544: a tree gone under an up agent is named; a tree on disk, a down agent's and one a
