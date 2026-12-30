@@ -9930,7 +9930,7 @@
               "type": "object"
             },
             {
-              "description": "The coordinator found nothing to do, and said so.",
+              "description": "The coordinator reported on it, once: the first report stands.",
               "properties": {
                 "at": {
                   "format": "date-time",
@@ -10001,6 +10001,14 @@
             },
             "text": {
               "type": "string"
+            },
+            "waits_since": {
+              "description": "Since when a board task with agents is kept for its report alone: its tell is gone and\nits work at rest (#2884). It takes no more agents or tasks and no list shows it.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

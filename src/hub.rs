@@ -1289,7 +1289,9 @@ impl Hub {
             } else {
                 DONE_SHOWN
             };
-            finished.is_some_and(|at| now - at >= shown)
+            // A report that comes late is shown its own day.
+            let from = finished.map(|at| answered_at(id).map_or(at, |said| at.max(said)));
+            from.is_some_and(|at| now - at >= shown)
         };
         let sent: Vec<Value> = ids
             .into_iter()
@@ -1325,7 +1327,7 @@ impl Hub {
                     // An answer's line counts its age from the answer.
                     "since": answered_at(id).unwrap_or(since),
                     "state": state,
-                    "outcome": work.map(|w| self.state.outcome_of(w)),
+                    "outcome": work.map(|w| self.state.line_outcome(w)),
                     "answer": work.and_then(|w| match &w.phase {
                         crate::state::GivenPhase::Answered { words, .. } => Some(words),
                         crate::state::GivenPhase::Open => None,
@@ -1372,7 +1374,9 @@ impl Hub {
             self.state
                 .given_work
                 .iter()
-                .filter(|(id, w)| w.chat.is_none() && !mail.contains_key(id))
+                .filter(|(id, w)| {
+                    w.chat.is_none() && !w.waits_for_report() && !mail.contains_key(id)
+                })
                 .map(|(id, w)| (w.since, id)),
         );
         ids.sort_by(|a, b| b.cmp(a));
@@ -11119,7 +11123,7 @@ console.log("ok");
             );
             h.submit(&serde_json::to_value(e).unwrap())
         };
-        let long = "x".repeat(crate::state::MAX_ANSWER + 1);
+        let long = "x".repeat(crate::state::MAX_REPORT + 1);
         for (from, kind, reference, text) in [
             ("agent:h/s/a", "DONE", "press:p1", "no"),
             (root, "INFO", "press:p1", "no"),
@@ -11146,26 +11150,64 @@ console.log("ok");
         let at = |after| h.given(chrono::Utc::now() + after)["sent"].clone();
         assert_eq!(at(DONE_SHOWN)[0]["answer"], json!("Already there."));
         assert_eq!(at(ANSWER_SHOWN), json!([]));
+    }
 
-        // One an agent has taken on ends by that agent's work, not by an answer.
-        h.give("do it", "p2", t0).unwrap();
-        presence(&mut h, "agent:h/s/a", Some(AgentState::Idle));
-        let go = Envelope::new(
-            agent(root),
-            "s",
-            Known::MsgSent(event::MsgSent {
-                to: "agent:h/s/a".into(),
-                kind: "GO".into(),
-                reference: "press:p2".into(),
-                text: "do it".into(),
+    /// #2884: the coordinator passes a board task on, the work ends, and it reports the result.
+    #[test]
+    fn a_board_task_takes_a_report_after_its_work_ended() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let a = "agent:h/s/a";
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        presence(&mut h, a, Some(AgentState::Idle));
+        h.give("do it", "p1", chrono::Utc::now()).unwrap();
+        let tell = |to: &str, kind: &str, text: &str| {
+            let body = Known::MsgSent(event::MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: "press:p1".into(),
+                text: text.into(),
                 closes: Vec::new(),
                 group: None,
                 answer_by: None,
-            }),
+            });
+            serde_json::to_value(Envelope::new(agent(root), "s", body)).unwrap()
+        };
+        h.submit(&tell(a, "GO", "do it")).unwrap();
+        let assigned = Known::TaskAssigned(event::TaskAssigned {
+            agent: a.into(),
+            lead: None,
+            expect: None,
+        });
+        let assigned = Envelope::new(agent(a), "s", assigned).task("task:o/r#1");
+        let attempt = assigned.id.clone();
+        h.submit(&serde_json::to_value(assigned).unwrap()).unwrap();
+        let done = Known::TaskState(event::TaskStateChanged {
+            state: event::TaskState::Completed,
+            reason: None,
+        });
+        let done = Envelope::new(agent(a), "s", done)
+            .task("task:o/r#1")
+            .re(&attempt);
+        h.submit(&serde_json::to_value(done).unwrap()).unwrap();
+        assert_eq!(h.given(chrono::Utc::now())["sent"][0]["outcome"], "done");
+        // An hour later the line has left; the report brings it back for its day.
+        let at = |h: &Hub, after| h.given(chrono::Utc::now() + after)["sent"].clone();
+        let id = h.state.given_work.keys().next().unwrap().clone();
+        let an_hour = chrono::Duration::hours(1);
+        h.state.given_work.get_mut(&id).unwrap().finished_at =
+            Some(chrono::Utc::now() - an_hour * 48);
+        assert_eq!(at(&h, chrono::Duration::zero()), json!([]));
+        h.submit(&tell(event::BOARD_ACTOR, "DONE", "Done, as asked."))
+            .unwrap();
+        let line = at(&h, ANSWER_SHOWN - an_hour)[0].clone();
+        assert_eq!(
+            (&line["outcome"], &line["answer"]),
+            (&json!("done"), &json!("Done, as asked."))
         );
-        h.submit(&serde_json::to_value(go).unwrap()).unwrap();
-        let taken = tell(&mut h, root, "DONE", "press:p2", "No need.");
-        assert!(matches!(taken, Err(Reject::Conflict(_))), "{taken:?}");
+        assert_eq!(at(&h, ANSWER_SHOWN), json!([]));
     }
 
     /// #1902: an answered ask waits no more: the row offers again, and a second ask is taken.

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -34,15 +34,15 @@ const PASSED_OVER: [&str; 11] = [
     "msg.delivered",
     "msg.read",
 ];
-/// The kind of the tell that answers a board task with words, and starts nothing (#1902).
+/// The kind of the tell that reports on a given task, with words (#1902, #2884).
 pub const ANSWERS: &str = "DONE";
 /// The kinds an agent says with that its work is done (#2951).
 const RESULTS: [&str; 2] = ["DONE", "READY"];
-/// How long such an answer may be, in characters.
-pub const MAX_ANSWER: usize = 300;
-/// How long the report on a task from a chat may be (#2192): what was done, the links, what was
-/// not checked.
+/// How long such a report may be, in characters: what was done, the links, what was not checked.
 pub const MAX_REPORT: usize = 2000;
+/// How long a board task that lists nowhere any more is kept for its report (#2884). A chat's
+/// has no such end.
+pub const REPORT_KEPT: Duration = Duration::days(7);
 /// How the `ref` of a `TASK` from a chat starts (#2192).
 pub const CHAT_REF: &str = "chat:";
 /// How many board tasks are followed at most, and as many from chats beside them.
@@ -60,7 +60,7 @@ pub enum GivenPhase {
     /// What came of it is what its agents' tasks say.
     #[default]
     Open,
-    /// The coordinator found nothing to do, and said so.
+    /// The coordinator reported on it, once: the first report stands.
     Answered {
         words: String,
         at: DateTime<Utc>,
@@ -125,6 +125,17 @@ pub struct GivenWork {
     /// nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<String>,
+    /// Since when a board task with agents is kept for its report alone: its tell is gone and
+    /// its work at rest (#2884). It takes no more agents or tasks and no list shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_since: Option<DateTime<Utc>>,
+}
+
+impl GivenWork {
+    /// Whether only its report is still to come.
+    pub fn waits_for_report(&self) -> bool {
+        self.waits_since.is_some() && self.phase.is_open()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -185,6 +196,7 @@ impl State {
                         finished_at: None,
                         phase: GivenPhase::Open,
                         chat: chat_of(e, &m.reference),
+                        waits_since: None,
                     },
                 );
             }
@@ -257,6 +269,9 @@ impl State {
                     return;
                 }
                 for work in self.given_work.values_mut() {
+                    if work.waits_for_report() {
+                        continue;
+                    }
                     if let Some(linked) = work.agents.get_mut(&a.agent).filter(|l| !l.ended) {
                         linked.tasks.insert(task.clone());
                     }
@@ -316,25 +331,23 @@ impl State {
         let Some((id, work)) = self.given_named(task) else {
             return Some(format!("no board task {task}"));
         };
-        let chat = work.chat.is_some();
-        let max = if chat { MAX_REPORT } else { MAX_ANSWER };
         let length = m.text.trim().chars().count();
-        if length == 0 || length > max {
-            return Some(format!("an answer is 1 to {max} characters, not {length}"));
-        }
-        // A chat's report comes after its agents' work, so neither of them refuses it.
-        if !chat && let Some(agent) = work.agents.keys().next() {
+        if length == 0 || length > MAX_REPORT {
             return Some(format!(
-                "{agent} has taken {task} on; its work says how it ends"
+                "an answer is 1 to {MAX_REPORT} characters, not {length}"
+            ));
+        }
+        // Agents on it and their work ended refuse nothing: the report comes after them (#2884).
+        if work.phase.next(Move::Link).is_none() {
+            return Some(format!(
+                "{task} has its report already; the first one stands"
             ));
         }
         let is_dead = self
             .mail
             .get(id)
             .is_some_and(|m| matches!(m.state(), crate::tell::MailState::DeadLettered { .. }));
-        let is_over =
-            work.phase.next(Move::Link).is_none() || (!chat && work.finished_at.is_some());
-        (is_over || is_dead).then(|| format!("{task} has ended already"))
+        is_dead.then(|| format!("{task} has ended already"))
     }
 
     /// Keeps each work's `finished_at` with its outcome: any event that ends a linked task sets
@@ -407,6 +420,7 @@ impl State {
             BTreeSet::new()
         };
         if let Some(work) = self.given_work.get_mut(work)
+            && !work.waits_for_report()
             && work.phase.next(Move::Link).is_some()
         {
             work.agents
@@ -452,6 +466,28 @@ impl State {
         }
     }
 
+    /// The word of a board task's line. A report on work that has ended leaves the work's own
+    /// word; with a linked task still open, or none at all, it reads answered (#2884).
+    pub fn line_outcome(&self, work: &GivenWork) -> Outcome {
+        let outcome = self.outcome_of(work);
+        if outcome != Outcome::Answered {
+            return outcome;
+        }
+        let states: Vec<TaskState> = work
+            .agents
+            .values()
+            .flat_map(|l| &l.tasks)
+            .filter_map(|t| self.tasks.get(t).map(|t| t.state()))
+            .collect();
+        if states.is_empty() || states.iter().any(|s| !s.is_terminal()) {
+            Outcome::Answered
+        } else if states.iter().all(|s| *s == TaskState::Completed) {
+            Outcome::Done
+        } else {
+            Outcome::Failed
+        }
+    }
+
     /// Whether anything of `work` is still open: a failed task does not end the others.
     fn unfinished(&self, work: &GivenWork) -> bool {
         self.outcome_of(work) == Outcome::Working
@@ -463,9 +499,10 @@ impl State {
     }
 
     /// An entry stays while its tell is kept, which is while the Inbox lists it, or while work on
-    /// it is unfinished. Past the bound the oldest finished goes first.
-    pub(super) fn prune_given(&mut self) {
-        let gone: Vec<String> = self
+    /// it is unfinished. After that a board task with agents and no report waits
+    /// [`REPORT_KEPT`] for one. Past the bound those waiting go first, then the oldest finished.
+    pub(super) fn prune_given(&mut self, now: DateTime<Utc>) {
+        let at_rest: BTreeSet<String> = self
             .given_work
             .iter()
             .filter(|(id, w)| {
@@ -477,9 +514,15 @@ impl State {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        for id in gone {
-            self.given_work.remove(&id);
-        }
+        self.given_work.retain(|id, w| {
+            if at_rest.contains(id) {
+                if w.agents.is_empty() {
+                    return false;
+                }
+                w.waits_since.get_or_insert(now);
+            }
+            !(w.waits_for_report() && w.waits_since.is_some_and(|at| now - at >= REPORT_KEPT))
+        });
         // Each kind has its own bound: a chat's never pushes a board task out.
         for chat in [false, true] {
             let of_kind = |w: &GivenWork| w.chat.is_some() == chat;
@@ -488,7 +531,7 @@ impl State {
                     .given_work
                     .iter()
                     .filter(|(_, w)| of_kind(w))
-                    .min_by_key(|(_, w)| (self.unfinished(w), w.since))
+                    .min_by_key(|(_, w)| (!w.waits_for_report(), self.unfinished(w), w.since))
                     .map(|(id, _)| id.clone())
                 else {
                     break;
@@ -721,20 +764,101 @@ mod tests {
         assert!(waits(&s, A, "DONE", &task));
     }
 
-    /// The board's limit and rows are as they were, and chats do not push its tasks out.
     #[test]
-    fn a_board_task_keeps_its_limit_and_its_place_beside_chat_tasks() {
+    fn chat_tasks_do_not_push_a_board_task_out() {
         let (mut s, task) = given();
-        assert_eq!(
-            s.refuses_board_answer(&report(ROOT, &task, 301)).as_deref(),
-            Some("an answer is 1 to 300 characters, not 301")
-        );
         for i in 0..=MAX_GIVEN_WORK {
             s.apply(&tell(CHAT, "coordinator", BOARD_TASK, &format!("chat:{i}")));
         }
         assert!(s.given_work.contains_key(&task));
         let chats = s.given_work.values().filter(|w| w.chat.is_some()).count();
         assert_eq!(chats, MAX_GIVEN_WORK);
+    }
+
+    /// A board task with `A`'s one task finished and its tell no longer kept.
+    fn waiting_for_report() -> (State, String) {
+        let (mut s, t) = given();
+        spawn(&mut s, ROOT, A);
+        s.apply(&tell(ROOT, A, "GO", &t));
+        let a = assign(&mut s, A, "task:o/r#1");
+        s.mail.clear();
+        finish(&mut s, A, "task:o/r#1", &a, TaskState::Completed);
+        (s, t)
+    }
+
+    /// #2884: a long task's tell is gone before its work ends.
+    #[test]
+    fn a_finished_board_task_whose_tell_is_gone_still_takes_its_report() {
+        let (mut s, t) = waiting_for_report();
+        assert!(s.given_work[&t].waits_for_report());
+        // It takes no more: a long-lived agent's next work is not this task's.
+        assign(&mut s, A, "task:o/r#2");
+        s.apply(&tell(ROOT, B, "GO", &t));
+        assert_eq!(agents(&s, &t), [A]);
+        assert_eq!(s.given_work[&t].agents[A].tasks.len(), 1);
+        let said = report(ROOT, &t, 2000);
+        assert_eq!(s.refuses_board_answer(&said), None);
+        s.apply(&said);
+        assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Done);
+        assert_eq!(
+            s.refuses_board_answer(&report(ROOT, &t, 5)),
+            Some(format!("{t} has its report already; the first one stands"))
+        );
+    }
+
+    #[test]
+    fn a_board_task_nobody_reports_is_dropped_after_a_week() {
+        let (mut s, t) = waiting_for_report();
+        let since = s.given_work[&t].waits_since.unwrap();
+        s.prune_given(since + REPORT_KEPT - Duration::seconds(1));
+        assert!(s.given_work.contains_key(&t));
+        s.prune_given(since + REPORT_KEPT);
+        assert!(!s.given_work.contains_key(&t));
+    }
+
+    /// The bound takes those only waiting for a report before a task just given.
+    #[test]
+    fn a_task_waiting_for_its_report_goes_before_a_new_one() {
+        let (mut s, t) = waiting_for_report();
+        for i in 0..MAX_GIVEN_WORK {
+            let press = format!("press:n{i}");
+            s.apply(&tell(BOARD_ACTOR, "coordinator", BOARD_TASK, &press));
+        }
+        assert!(!s.given_work.contains_key(&t));
+        assert_eq!(s.given_work.len(), MAX_GIVEN_WORK);
+    }
+
+    /// #2884: the report is taken whenever it comes; the word is the work's once it has ended.
+    /// An agent that ran already counts its later tasks here, so an open one refuses nothing.
+    #[test]
+    fn a_report_beside_a_later_task_of_a_long_lived_lead_is_taken() {
+        let (mut s, t) = given();
+        s.apply(&tell(ROOT, LEAD, "GO", &t));
+        let first = assign(&mut s, LEAD, "task:o/r#1");
+        finish(&mut s, LEAD, "task:o/r#1", &first, TaskState::Completed);
+        assign(&mut s, LEAD, "task:o/r#2");
+        let said = report(ROOT, &t, 5);
+        assert_eq!(s.refuses_board_answer(&said), None);
+        s.apply(&said);
+        assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Answered);
+    }
+
+    #[test]
+    fn a_reported_line_says_how_the_work_ended() {
+        for (state, word) in [
+            (TaskState::Completed, Outcome::Done),
+            (TaskState::Failed, Outcome::Failed),
+        ] {
+            let (mut s, t) = given();
+            s.apply(&tell(ROOT, A, "GO", &t));
+            let a = assign(&mut s, A, "task:o/r#1");
+            finish(&mut s, A, "task:o/r#1", &a, state);
+            s.apply(&report(ROOT, &t, 5));
+            assert_eq!(s.line_outcome(&s.given_work[&t]), word);
+        }
+        let (mut s, t) = given();
+        s.apply(&report(ROOT, &t, 5));
+        assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Answered);
     }
 
     /// Only an agent named as a chat, with a chat's ref, hands in.

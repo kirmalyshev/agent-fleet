@@ -26,7 +26,7 @@ pub use crate::retire_state::Retire;
 pub use gates::{GateRun, Green, RedAgain};
 pub(crate) use gates::{red_task, red_title};
 #[cfg(test)]
-pub use given::MAX_ANSWER;
+pub use given::MAX_REPORT;
 pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
 pub(crate) use given::{PASSES, SETUP_TEST_CHAT};
 pub use given::{chat_task_head, chat_task_text};
@@ -3590,7 +3590,7 @@ impl State {
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.prune_mail(e.ts);
         self.prune_peer_tells(e.ts);
-        self.prune_given();
+        self.prune_given(e.ts);
         let mail = &self.mail;
         self.escalated
             .retain(|id| mail.get(id).is_some_and(Mail::queued));
