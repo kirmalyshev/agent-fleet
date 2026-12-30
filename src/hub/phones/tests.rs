@@ -455,6 +455,8 @@ const PATHS: &[(&str, Option<&str>)] = &[
     ("/disk", None),
     ("/did", None),
     ("/did/field", None),
+    ("/did/names", None),
+    ("/did/sent-back", None),
     ("/kept", None),
     ("/tokens", None),
     ("/asks/{ask}/images", None),

@@ -4,6 +4,7 @@ mod goals;
 mod going;
 mod inbox;
 mod merge_yes;
+mod open_long;
 use crate::state::Agent;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;

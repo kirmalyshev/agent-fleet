@@ -929,7 +929,8 @@ The host asks the agent its name points to to claim it (`agent-fleet worktree cl
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
 give up each. One from [before the fleet](#what-was-there-before-the-fleet) goes to the card at
 once. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
-`scripts/merge-gate.sh` beside a checkout are asked about by nobody.
+`scripts/merge-gate.sh` beside a checkout are asked about by nobody, and neither is a tree you
+locked with `git worktree lock`: the lock is the answer "keep". `doctor` says "locked" of it.
 
 A tree a killed gate left, with tracked files deleted and its build output showing as untracked,
 can be given up like a clean one ([what that takes](PROTOCOL.md)). A gate script's temporary
@@ -969,6 +970,8 @@ roots; each reports the count and bytes freed.
 - The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
   as a patch first; the files git ignores are not. With commits that are not pushed it stays. So do
   not keep your own work there.
+- The fleet's own copies of a git index, `agent-fleet-index-*` in the temporary folder, which a host
+  that was stopped in the middle of a look left there: when a host starts, those over an hour old.
 - Programs left running in the background, such as a preview server whose terminal was closed, in a
   worktree that no agent uses: one in herdr's worktree folder, also one you made there, or one the
   fleet made for an agent that has ended. They can be stopped after 10 minutes, in an ended agent's
@@ -1000,16 +1003,30 @@ git apply <the file>.patch
 
 ### What the fleet did
 
-The Stats tab of the board draws the last 7 days (UTC), a square each, day by day, in one of four
-views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
+The Stats tab of the board covers the last 7 days (UTC). It begins with up to six boxes: the time
+saved (an estimate, see below), the questions agents settled without you, the disk space freed, the
+tasks finished, your decisions on the product, and the goals. The numbers are those of `stats
+--did`; what has not happened has no box. The sign in a box's corner says how it is counted.
+A press on a box goes to its list at the end of the page.
+
+Below, each thing is a square, day by day, in one of four views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
 space cleared (a square is 1 GB, by project only). The first three split by team or by project; a
 team is named after the agent that leads it, and what the log does not say is "not recorded". A
 change is named by its title, else by the task its author held, else by its number. A question's
 text is there only while the Inbox lists it. Under the squares, three tiles open their examples: the
 changes sent back before the merge, each task's time to its first change, and the share of tokens
-from a cheaper model. The page stores none of the rows in the browser.
+from a cheaper model.
 
-<img width="828" alt="The board's Stats tab in the dark theme, with invented figures: 299 changes of the last 7 days as a square each, day by day, coloured by team, and under them three tiles about attention, time and tokens" src="images/stats.png">
+Last, what was done by name: goals, your decisions with your answers, tasks finished, changes
+merged, agents' folders cleaned up, and the questions one agent settled for another. Each list
+shows its newest three; a press opens the rest. "Asked you" stands on a task that had a card for
+you. Tasks that ended with a report and no change are listed again with the report itself:
+some are missed, none is made up, and a task that names a pull request is left out. "Why it was
+sent back" opens the messages that sent a change back, whole, with their senders. A question, an
+answer or a report is cut to one line of 300 characters, without a path or web address at its
+start. The page stores none of these rows in the browser.
+
+<img width="828" alt="The board's Stats tab in the dark theme, with invented figures of 7 days: six boxes (time saved, attention saved, space freed, work done, your decisions, goals), and under them the changes as a square each, day by day, coloured by team" src="images/stats.png">
 
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
@@ -1170,6 +1187,11 @@ build to take. In a fork whose CI publishes no builds, a Mac does not update.
 A Linux host of `main` takes only a commit whose Linux checks passed. When none ahead has, it
 stays where it is; to build the head anyway, copy the running program aside first (this keeps no
 `.prev`), then run `cargo install --locked --path .` in the clone and restart the service.
+
+A host that follows `main` updates by itself at most once an hour, then to the newest commit it may
+take, and waits for its merges (at most 3 hours) and for tells not rung yet (at most 15 minutes)
+([details](PROTOCOL.md#self-update)). So a merge is on it up to an hour later, or later still while
+merges run. To have it at once: `agent-fleet self-update`.
 
 A machine can follow releases instead of `main`, with this in its own `fleet.toml`:
 
@@ -1483,7 +1505,9 @@ once per job. It stops nothing. macOS and Linux alike.
 
 When several jobs wait for the heavy queue, a merge check goes first, then whatever has waited 30
 minutes, then reviewers, then the order of your goals and tasks, then age. Right after a merge
-check the job that has waited longest has a turn, so that checks back to back starve nobody. The same order picks
+check the job that has waited longest has a turn, if it asked before every merge check that waits:
+checks back to back starve no older job, and a younger one does not go first. While a merge check
+runs, the next one has no precedence. The same order picks
 among queued spawns and offers of work. `agent-fleet priority` prints it; `agent-fleet goal before`
 and `agent-fleet task before` change it, for the coordinator or you
 ([PROTOCOL](PROTOCOL.md#the-one-order)).
