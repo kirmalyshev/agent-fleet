@@ -455,18 +455,12 @@ async fn a_lost_reply_is_not_called_a_refusal() {
         message: String::new(),
     };
     for (e, want) in [
-        (get(at.clone()).await, "Not confirmed as sent"),
+        (get(at).await, "Not confirmed as sent"),
         (
             broken.into(),
             "Not confirmed as sent: the hub said 502 Bad Gateway. You may send it",
         ),
-        (
-            {
-                drop(deaf);
-                get(at).await
-            },
-            "Not sent: the fleet cannot be reached.\n",
-        ),
+        (away().await, "Not sent: the fleet cannot be reached.\n"),
     ] {
         keys(&mut app, &hub, "⏎1y").await;
         *hub[0].refuses.lock().unwrap() = Some(e);
@@ -484,13 +478,11 @@ async fn a_lost_reply_is_not_called_a_refusal() {
     assert!(shown.contains(want), "{shown}");
 }
 
-/// What a client says when nothing listens where the hub was.
+/// What a client says when nothing listens where the hub was. Port 1, not a port just freed: a
+/// test beside this one may take that.
 pub(super) async fn away() -> anyhow::Error {
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let at = format!("http://{}", gone.local_addr().unwrap());
-    drop(gone);
     reqwest::Client::new()
-        .get(at)
+        .get("http://127.0.0.1:1")
         .send()
         .await
         .unwrap_err()
