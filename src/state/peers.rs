@@ -30,15 +30,12 @@ pub struct PeerTell {
     /// The first 1000 characters.
     pub text: String,
     pub since: DateTime<Utc>,
+    // lint-allow(wire): not new, only its type has another name; the wire is the same.
     pub phase: TellPhase,
     /// The sender was told once that no answer came (`STILL-WAITING`).
-    #[serde(
-        rename = "reminded",
-        default,
-        skip_serializing_if = "Chase::is_quiet",
-        with = "reminded_wire"
-    )]
     #[schemars(with = "bool")]
+    #[serde(rename = "reminded", with = "reminded_wire")]
+    #[serde(default, skip_serializing_if = "Chase::is_quiet")]
     pub chase: Chase,
 }
 
