@@ -263,16 +263,28 @@ impl Home {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// Ends the host that this home's `setup` started, and waits until it is gone.
-    pub fn kill_the_host(&self) {
-        let home = self;
-        let record = std::fs::read(home.at("data/setup.json")).unwrap();
+    /// The pid of the host that this home's `setup` started.
+    fn host_pid(&self) -> libc::pid_t {
+        let record = std::fs::read(self.at("data/setup.json")).unwrap();
         let made: serde_json::Value = serde_json::from_slice(&record).unwrap();
         let host = made["panes"].as_array().unwrap().iter();
-        let pid = host
-            .filter(|p| p["role"] == "host")
+        host.filter(|p| p["role"] == "host")
             .find_map(|p| p["program"]["pid"].as_i64())
-            .unwrap_or_else(|| panic!("{made}")) as libc::pid_t;
+            .unwrap_or_else(|| panic!("{made}")) as libc::pid_t
+    }
+
+    /// Holds that host still: it keeps its lock and reports nothing. A test that fails before it
+    /// ends the host leaves that to the watcher.
+    pub fn stop_the_host(&self) {
+        let pid = self.host_pid();
+        self.watch.process(pid as u32);
+        // SAFETY: the pid of the host that this test's own `setup` started.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    }
+
+    /// Ends that host, and waits until it is gone.
+    pub fn kill_the_host(&self) {
+        let pid = self.host_pid();
         // SAFETY: the pid of the host that this test's own `setup` started.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         soon("the host ended", || {

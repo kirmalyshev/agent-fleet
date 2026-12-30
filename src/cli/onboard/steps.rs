@@ -103,6 +103,14 @@ fn report_gap() -> Duration {
     let every = crate::stats::health_every();
     every + every / 4
 }
+/// How long `setup` looks for the host's report of a repository before it says that it waits: the
+/// first report of a host that starts names none, and the full one follows 5 s later. Part of
+/// [`REPORT_WAIT`]. A test sets its own, so that it does not hang on the clock.
+fn report_look() -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_REPORT_LOOK_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    Duration::from_secs(set.unwrap_or(10)).min(REPORT_WAIT)
+}
 /// How long the host gets to start the coordinator; `spawn` itself waits for as long as its
 /// request lives, a quarter of an hour.
 const SPAWN_WAIT: Duration = Duration::from_secs(180);
@@ -2067,8 +2075,8 @@ fn seat_lets_remove(data: &Path) -> Result<()> {
     }
 }
 
-/// Waits until the host reports `slug`, and says so where it has not yet: one that runs reports a
-/// repository connected just now with its next heartbeat.
+/// Waits until the host reports `slug`, and says so where that takes longer than [`report_look`]:
+/// a host that runs reports a repository connected just now with its next heartbeat.
 async fn served(ctx: &Ctx, slug: &str) {
     let name = ctx.host_name();
     let reported = async || {
@@ -2080,12 +2088,13 @@ async fn served(ctx: &Ctx, slug: &str) {
             .any(|r| r == slug)
             .then_some(())
     };
-    let mut seen = reported().await;
+    let look = report_look();
+    let mut seen = until(look, reported).await;
     if seen.is_none() {
         say(pending(format!(
             "waiting for this computer's host to report {slug}, up to a minute"
         )));
-        seen = until(REPORT_WAIT, reported).await;
+        seen = until(REPORT_WAIT - look, reported).await;
     }
     match seen {
         // Nothing for a person to do or to know.
@@ -3368,6 +3377,14 @@ mod tests {
             args.join(" "),
             "agent-fleet setup --agreed services --program claude"
         );
+    }
+
+    /// Longer than the 5 s from the first report of a host that starts to its full one.
+    #[test]
+    fn setup_looks_ten_seconds_for_a_report_before_it_says_that_it_waits() {
+        use super::{REPORT_WAIT, report_look};
+        assert_eq!(report_look().as_secs(), 10);
+        assert_eq!(REPORT_WAIT.as_secs(), 100, "the look included");
     }
 
     /// #2957: plain `agent-fleet setup` asks for the repository first, and still waits.
