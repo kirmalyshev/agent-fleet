@@ -166,13 +166,20 @@ pub fn book_of(store: &Store) -> Result<(State, Book, Option<String>)> {
 }
 
 /// The content of this binary's file, hashed, and its commit. The commit is compiled in, so a
-/// file replaced under a running process never passes for the build that runs.
+/// file replaced under a running process never passes for the build that runs. Read once: every
+/// save asks for it, and the program that runs stays the same.
 fn this_build() -> Result<String> {
+    static BUILD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut build = BUILD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(build) = &*build {
+        return Ok(build.clone());
+    }
     let exe = std::fs::read(crate::cmdline::running_exe()?)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(&exe, &mut h);
     let commit = crate::cmdline::COMMIT.unwrap_or("unknown");
-    Ok(format!("{commit} {:016x}", std::hash::Hasher::finish(&h)))
+    let said = format!("{commit} {:016x}", std::hash::Hasher::finish(&h));
+    Ok(build.insert(said).clone())
 }
 
 /// `empty` is what a fold of the whole log begins with.

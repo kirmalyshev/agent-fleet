@@ -5221,7 +5221,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             assert_eq!(memory_short(&m, None), short);
             let rule = heavy::Rule {
                 min_memory_free: floor,
-                ..q.rule.clone()
+                ..q.rule
             };
             assert_eq!(memory_short(&m, Some(&rule)), short);
         }
