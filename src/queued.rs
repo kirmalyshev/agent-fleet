@@ -447,6 +447,7 @@ async fn tell(host: &Host, s: &State, id: &str, q: &Queued, text: String) -> boo
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         }))
         .re(id);
     host.publish(e).await

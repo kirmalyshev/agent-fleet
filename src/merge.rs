@@ -339,6 +339,46 @@ pub struct Merged {
     pub commit: Option<String>,
     /// It was merged at this head before this run (a repeated request): nothing was done.
     pub already: bool,
+    /// The PR's title, when the hub never saw the PR (`unseen_title`).
+    pub title: Option<crate::event::ForgeTitle>,
+}
+
+impl Merged {
+    /// Seen merged, not merely issued to a queue.
+    fn landed(&self) -> bool {
+        self.already || self.commit.is_some()
+    }
+
+    /// The `pr.state` of a merged PR no tick saw (#2725): without it the log has no title of
+    /// one opened and merged between two ticks. Written after `merge.done`, once, and nothing
+    /// hangs on it: refused, the PR is merged all the same.
+    pub(crate) fn seen(&self, repo: &str, pr: u64) -> Option<crate::event::PrState> {
+        let title = self.title.clone().filter(|_| self.landed())?;
+        Some(crate::event::PrState {
+            repo: repo.into(),
+            pr,
+            state: crate::event::PrPhase::Merged,
+            head: Some(self.head.clone()),
+            checks: None,
+            review: None,
+            mergeable: None,
+            ci: None,
+            title: Some(title),
+        })
+    }
+}
+
+/// The title of `p` when `state` has no observation of it. One the tick saw has its title in the
+/// log already, and the tick still owes its end and its check times: an end written here would
+/// take the PR out of its hands.
+fn unseen_title(
+    a: &Ask<'_>,
+    state: Option<&crate::state::State>,
+    p: &Pr,
+) -> Option<crate::event::ForgeTitle> {
+    let key = crate::state::State::verdict_key(a.repo, a.pr);
+    let unseen = !state?.pr_states.contains_key(&key);
+    p.title.clone().filter(|_| unseen)
 }
 
 use crate::forge::MergeView as Pr;
@@ -2133,6 +2173,11 @@ pub struct NotOpen {
 }
 
 impl NotOpen {
+    /// `Merged::seen` of a merged one.
+    pub(crate) fn seen(&self, repo: &str) -> Option<crate::event::PrState> {
+        self.merged.as_ref()?.seen(repo, self.pr)
+    }
+
     /// The `merge.done` of this end: of a merged PR at its own head, else of a close.
     pub(crate) fn done(&self, repo: &str, asked: &str) -> crate::event::MergeDone {
         match &self.merged {
@@ -2260,12 +2305,14 @@ pub(crate) async fn run_detaching(
         return server::run(a, &server, detach, say).await;
     }
     let pr = pr_view(a).await?;
+    let title = unseen_title(a, a.hub, &pr);
     // A repeated request (a host restarted before its answer went out) finds its own merge.
     if pr.state == "MERGED" && head_matches(&pr.head, a.sha).is_ok() {
         return Ok(Merged {
             head: pr.head,
             commit: pr.commit,
             already: true,
+            title,
         });
     }
     if pr.state != "OPEN" {
@@ -2273,6 +2320,7 @@ pub(crate) async fn run_detaching(
             head: pr.head,
             commit: pr.commit,
             already: true,
+            title,
         });
         return Err(NotOpen {
             pr: n,
@@ -2434,6 +2482,7 @@ pub(crate) async fn run_detaching(
                 }
                 return Ok(Merged {
                     head,
+                    title: unseen_title(a, latest_state.as_ref(), &p),
                     commit: p.commit,
                     already: false,
                 });
@@ -2463,6 +2512,7 @@ pub(crate) async fn run_detaching(
         head,
         commit: None,
         already: false,
+        title: None,
     })
 }
 
@@ -2528,7 +2578,7 @@ pub(crate) fn terminal_done(
     m: Merged,
     skip_review: Option<&str>,
 ) -> Option<crate::event::MergeDone> {
-    if !m.already && m.commit.is_none() {
+    if !m.landed() {
         return None;
     }
     Some(done(repo, pr, m, skip_review))
@@ -2787,10 +2837,10 @@ if [ -f $d/hang ]; then
 fi
 base=$(cat $d/base 2>/dev/null || echo main)
 case "$*" in
-  "pr view 7 -R o/r --json state,headRefOid,baseRefName,mergeable,mergeCommit")
+  "pr view 7 -R o/r --json state,headRefOid,baseRefName,mergeable,mergeCommit,title")
     h=$(cat $d/head); [ -f $d/head2 ] && [ -f $d/gated ] && h=$(cat $d/head2)
     st=OPEN; mc=null; [ -f $d/merged ] && {{ st=MERGED; mc='{{"oid":"m1"}}'; }}
-    echo "{{\"state\":\"$st\",\"headRefOid\":\"$h\",\"baseRefName\":\"$base\",\"mergeable\":\"MERGEABLE\",\"mergeCommit\":$mc}}" ;;
+    echo "{{\"state\":\"$st\",\"headRefOid\":\"$h\",\"baseRefName\":\"$base\",\"mergeable\":\"MERGEABLE\",\"mergeCommit\":$mc,\"title\":\"A title\"}}" ;;
   "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.agent-fleet/fleet.toml?ref="*)
     [ -f $d/config_err ] && {{ cat $d/config_err >&2; exit 1; }}
     [ -f $d/fleet.toml ] && cat $d/fleet.toml || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
@@ -3021,6 +3071,7 @@ esac
             text: text.into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         })
     }
 
@@ -3645,6 +3696,7 @@ esac
                 head: H.into(),
                 commit: Some("m1".into()),
                 already: false,
+                title: crate::event::ForgeTitle::said("A title"),
             }
         );
         let calls = f.calls();
@@ -4105,6 +4157,7 @@ esac
                 head: H.into(),
                 commit: Some("m1".into()),
                 already: false,
+                title: None,
             },
             Some("lead reviewed it by hand"),
         );
@@ -6413,6 +6466,7 @@ prefix = \"s-\"
             head: H.into(),
             commit,
             already,
+            title: None,
         };
         assert!(
             terminal_done("o/r", 7, merged(Some("m1".into()), false), None).is_some(),
@@ -6428,6 +6482,42 @@ prefix = \"s-\"
         );
     }
 
+    /// #2725: a merge the tick never saw open brings its title from the read it makes anyway; one
+    /// the tick saw is left to the tick, which still reads its check times.
+    #[tokio::test]
+    async fn a_merge_carries_the_title_of_a_pr_no_tick_saw() {
+        for seen in [false, true] {
+            let f = Fake::new();
+            let mut state = verdict_state(H);
+            if seen {
+                let open = serde_json::from_value(json!({
+                    "state": {"repo": "o/r", "pr": 7, "state": "open", "title": "A title"},
+                    "by": "host:h", "at": chrono::Utc::now(),
+                }));
+                state.pr_states.insert("o/r#7".into(), open.unwrap());
+            }
+            let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+            let wrote = r.unwrap().seen("o/r", 7);
+            assert_eq!(wrote.is_some(), !seen);
+            if let Some(o) = wrote {
+                assert_eq!(o.state, crate::event::PrPhase::Merged);
+                assert_eq!(o.head.as_deref(), Some(H));
+                assert_eq!(o.title, crate::event::ForgeTitle::said("A title"));
+            }
+            // A repeated request finds it merged and says the same.
+            let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+            assert_eq!(r.unwrap().seen("o/r", 7).is_some(), !seen);
+        }
+        // Only issued to a queue: not merged, so nothing is said of it.
+        let issued = Merged {
+            head: H.into(),
+            commit: None,
+            already: false,
+            title: crate::event::ForgeTitle::said("A title"),
+        };
+        assert_eq!(issued.seen("o/r", 7), None);
+    }
+
     #[test]
     fn a_merged_pr_is_never_written_as_a_close() {
         let gone = |merged| NotOpen {
@@ -6440,6 +6530,7 @@ prefix = \"s-\"
                 head: "h2".into(),
                 commit,
                 already: true,
+                title: None,
             })
         };
         let other_head = gone(merged(Some("m1".into()))).done("o/r", H);

@@ -1042,8 +1042,17 @@ impl<H: Hub> Runner<'_, H> {
         let commit = Some(commit);
         self.step(BatchStep::Merged { pr, commit }).await?;
         self.ran.merged.push(pr);
+        let seen = merged.seen(self.s.repo, pr);
         if let Some(done) = terminal_done(self.s.repo, pr, merged, None) {
             self.hub.write(None, Known::MergeDone(done)).await?;
+        }
+        // One try: refused, the PR is merged all the same and the batch goes on.
+        if let Some(seen) = seen
+            && let Err(e) = self.hub.write(None, Known::PrState(seen)).await
+        {
+            (self.say)(format!(
+                "#{pr}: merged, but its title was not logged: {e:#}"
+            ));
         }
         // Not the first of the lot, and never the newest.
         if let [_, .., old, new] = &self.commits[..] {
@@ -1120,6 +1129,7 @@ impl<H: Hub> Runner<'_, H> {
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
         self.hub.write(None, Known::MsgSent(tell)).await?;
         Ok(())
@@ -1210,7 +1220,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Memory(std::sync::Mutex<(State, Vec<Known>)>);
+    struct Memory(std::sync::Mutex<(State, Vec<Known>)>, bool);
 
     impl Hub for Memory {
         async fn state(&self) -> Result<State> {
@@ -1219,6 +1229,9 @@ mod tests {
         async fn write(&self, re: Option<&str>, body: Known) -> Result<String> {
             let mut hub = self.0.lock().unwrap();
             hub.1.push(body.clone());
+            if self.1 && matches!(body, Known::PrState(_)) {
+                bail!("refused");
+            }
             Ok(apply(&mut hub.0, ME, re, body))
         }
     }
@@ -1376,7 +1389,7 @@ case "$*" in
     # A push to the PR's branch moves its head.
     h=$($g rev-parse -q --verify refs/heads/pr$3) && { echo $h > $d/head$3; $g update-ref refs/pull/$3/head $h; }
     st=OPEN; mc=null; [ -f $d/merged$3 ] && { st=MERGED; mc="{\"oid\":\"$(cat $d/merged$3)\"}"; }
-    echo "{\"state\":\"$st\",\"headRefOid\":\"$(cat $d/head$3)\",\"baseRefName\":\"main\",\"mergeable\":\"MERGEABLE\",\"mergeCommit\":$mc}" ;;
+    echo "{\"state\":\"$st\",\"headRefOid\":\"$(cat $d/head$3)\",\"baseRefName\":\"main\",\"mergeable\":\"MERGEABLE\",\"mergeCommit\":$mc,\"title\":\"PR $3\"}" ;;
   "pr view "*" --json isDraft") echo '{"isDraft":false}' ;;
   "api -X POST repos/o/r/issues/"*)
     n=${4#repos/o/r/issues/}
@@ -1519,6 +1532,25 @@ esac
         // Main's CI: once to gather, then only right before each merge.
         let calls = std::fs::read_to_string(f.dir.path().join("calls")).unwrap();
         assert_eq!(calls.matches("--event push ").count(), 4, "{calls}");
+    }
+
+    /// #2725: the title of a PR no tick saw is one try. A hub that refuses it costs one line and
+    /// no merge.
+    #[tokio::test]
+    async fn a_batch_goes_on_when_the_hub_refuses_a_title() {
+        for refuses in [false, true] {
+            let mut f = Fleet::new(&[(1, "a"), (2, "b")]);
+            f.hub.1 = refuses;
+            let (ran, said) = f.run().await;
+            let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+            assert_eq!(ran.merged, [1, 2], "{said:?}");
+            assert_eq!(f.phase(), BatchPhase::Done);
+            let written = &f.hub.0.lock().unwrap().1;
+            let titles = written.iter().filter(|k| matches!(k, Known::PrState(_)));
+            assert_eq!(titles.count(), 2, "one try each");
+            let lines = said.iter().filter(|l| l.contains("title was not logged"));
+            assert_eq!(lines.count(), if refuses { 2 } else { 0 }, "{said:?}");
+        }
     }
 
     /// #2823: in a batch too, an inherited gate proves nothing where no check is required.

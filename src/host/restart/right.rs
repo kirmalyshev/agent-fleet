@@ -564,6 +564,7 @@ impl Host {
                 text: AFTER.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             self.publish(self.presence(m)).await;
         }

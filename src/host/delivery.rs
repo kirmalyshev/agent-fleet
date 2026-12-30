@@ -1705,6 +1705,7 @@ mod tests {
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();
@@ -3255,6 +3256,7 @@ mod tests {
         let card = host.presence(Known::AskRaised(crate::event::AskRaised {
             addressee: None,
             passes: vec![],
+            merge_yes: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -4042,6 +4044,7 @@ mod tests {
         let (host, fake) = root_host(dir.path()).await;
         let ids = two_old(&host, "stuck", 400);
         let mut lost = host.presence(Known::MsgSent(MsgSent {
+            answer_by: None,
             to: "coordinator".into(),
             kind: crate::state::TELL_DIGEST.into(),
             reference: "digest".into(),
@@ -4198,6 +4201,7 @@ mod tests {
         let tell = relay_to_coordinator("INFO", "went before", at);
         append(host, &tell);
         let digest = MsgSent {
+            answer_by: None,
             to: "coordinator".into(),
             kind: crate::state::TELL_DIGEST.into(),
             reference: "digest".into(),
@@ -4315,6 +4319,7 @@ mod tests {
         let first = fake.prompts.lock().unwrap()[0].clone();
         assert!(first.contains(&ids[0]), "{first}");
         let late = MsgSent {
+            answer_by: None,
             to: "coordinator".into(),
             kind: crate::state::TELL_DIGEST.into(),
             reference: "digest".into(),

@@ -579,6 +579,7 @@ impl Host {
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let notice = self.presence(m);
         let id = notice.id.clone();
@@ -1807,6 +1808,7 @@ impl Host {
                             .publish(self.presence(Known::AskRaised(crate::event::AskRaised {
                                 addressee: None,
                                 passes: vec![],
+                                merge_yes: None,
                                 note_options: vec![],
                                 not_urgent: true,
                                 rule: Some("only a person decides to add a cleanup".into()),

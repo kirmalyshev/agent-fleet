@@ -67,80 +67,10 @@ fn recommended(ask: &Ask) -> Option<usize> {
     })
 }
 
-/// Whether `option` asks the person to write something, so it is never sent bare. The rule of
-/// `needsNote` in `web/src/inbox.ts`; a test holds the two to the same examples.
+/// Whether `option` asks the person to write something, so it is never sent bare: the asker says
+/// so, or its words do (`wants_note`), as on the board.
 pub(super) fn needs_words(ask: &Ask, option: &str) -> bool {
-    /// Begins a word.
-    const STEMS: [&str; 26] = [
-        "заметк",
-        "правк",
-        "поправк",
-        "другой вариант",
-        "переделат",
-        "доработ",
-        "изменения",
-        "изменений",
-        "напиш",
-        "впиш",
-        "допиш",
-        "свой вариант",
-        "свою версию",
-        "свои слова",
-        "change requested",
-        "changes requested",
-        "change needed",
-        "changes needed",
-        "request changes",
-        "requesting changes",
-        "need changes",
-        "needs changes",
-        "something else",
-        "your own",
-        "in the note",
-        "with a note",
-    ];
-    /// Begins a word, any ending.
-    const MORE: [&str; 4] = ["write it", "write them", "write your", "add a note"];
-    /// Whole words.
-    const WORDS: [&str; 9] = [
-        "другое",
-        "иначе",
-        "edit first",
-        "edits first",
-        "edit needed",
-        "edits needed",
-        "edit requested",
-        "edits requested",
-        "edit it",
-    ];
-    /// Whole words at the very start.
-    const FIRST: [&str; 3] = ["other", "changes", "edit first"];
-    if ask.note_options.iter().any(|o| o == option) {
-        return true;
-    }
-    let label = parts(option).0.trim();
-    if label.ends_with('…') || label.ends_with("...") {
-        return true;
-    }
-    let text = option.to_lowercase();
-    let begins = |w: &str| {
-        let mut found = text.match_indices(w);
-        found.any(|(at, _)| !text[..at].ends_with(char::is_alphabetic))
-    };
-    let whole = |text: &str, w: &str| {
-        text.match_indices(w).any(|(at, _)| {
-            !text[..at].ends_with(char::is_alphabetic)
-                && !text[at + w.len()..].starts_with(char::is_alphabetic)
-        })
-    };
-    let first = |w: &&str| {
-        let t = text.trim_start();
-        t.starts_with(*w) && !t[w.len()..].starts_with(char::is_alphabetic)
-    };
-    !begins("без изменени")
-        && (STEMS.iter().chain(&MORE).any(|w| begins(w))
-            || WORDS.iter().any(|w| whole(&text, w))
-            || FIRST.iter().any(first))
+    ask.note_options.iter().any(|o| o == option) || crate::state::wants_note(option)
 }
 
 /// Who gets the answer, as the hub sends it: the asker, or who stands in for one that is gone;

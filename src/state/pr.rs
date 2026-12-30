@@ -152,6 +152,14 @@ impl State {
         (n.bytes().all(|c| c.is_ascii_digit()) && !n.starts_with('0')).then_some((repo, number))
     }
 
+    /// The reference [`State::referred_pr`] reads as the pull request `n` of `repo`.
+    pub(crate) fn pr_reference(&self, repo: &str, n: u64) -> String {
+        match self.numbers_apart(repo) {
+            true => format!("{repo}#pr{n}"),
+            false => format!("{repo}#{n}"),
+        }
+    }
+
     /// Whether `reference` is the pull request `<repo>#<pr>`.
     pub(crate) fn refers_to_pr(&self, reference: &str, repo: &str, pr: u64) -> bool {
         self.referred_pr(reference)
@@ -1509,7 +1517,7 @@ impl State {
 
 /// Whether `text` names the PR `key` (`<owner>/<repo>#<n>`, or `#<n>` of any repository) as a
 /// whole: `o/r#12` is named neither by `o/r#123` nor by `foo/r#12`'s tail.
-fn names_pr(text: &str, key: &str) -> bool {
+pub(super) fn names_pr(text: &str, key: &str) -> bool {
     let slug = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
     text.match_indices(key).any(|(i, m)| {
         !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit())
@@ -4424,6 +4432,7 @@ mod tests {
                 text: format!("gates green at {sha}"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         e.actor.id = "agent:h/s/dv-7".into();
@@ -4612,6 +4621,7 @@ mod tests {
                     text: text.into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event()
@@ -5572,6 +5582,66 @@ mod tests {
             "a late verdict resurrected the lifecycle"
         );
         assert_eq!(s.implementer_of("o/r", 7), None);
+    }
+
+    /// #2725: `merge` writes the title of a PR no tick saw as a `pr.state` beside its
+    /// `merge.done`. The merge is over by then: nothing but the observation itself changes, so
+    /// no lifecycle, task, tell or card moves a second time.
+    #[test]
+    fn a_title_written_beside_merge_done_moves_nothing_a_second_time() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let lead = "agent:h/s/lead";
+        let mut s = State::default();
+        s.apply(&role(lead, Level::DomainLead));
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, sha));
+        s.apply(&verdict_by(lead, crate::event::Verdict::Ready, sha));
+        // The task of its implementer, and an open card about the PR.
+        let worker = "agent:h/s/dv-7";
+        for (ty, data) in [
+            ("task.created", serde_json::json!({"title": "a task"})),
+            ("task.assigned", serde_json::json!({"agent": worker})),
+            (
+                "ask.raised",
+                serde_json::json!({"question": "Merge o/r#7?", "options": ["yes", "no"]}),
+            ),
+        ] {
+            let body = serde_json::from_value(serde_json::json!({"type": ty, "data": data}));
+            s.apply(&agent_ev(body.unwrap()).task("task:r/1").into_event());
+        }
+        assert_eq!((s.tasks.len(), s.asks.len()), (1, 1));
+        let done = agent_ev(Known::MergeDone(MergeDone {
+            repo: "o/r".into(),
+            pr: 7,
+            sha: sha.into(),
+            commit: Some("m1".into()),
+            skip_review: None,
+        }))
+        .into_event();
+        s.apply(&done);
+        let rest = |s: &State| {
+            let mut v = serde_json::to_value(s).unwrap();
+            for own in ["pr_states", "last"] {
+                v.as_object_mut().unwrap().remove(own);
+            }
+            v
+        };
+        let before = rest(&s);
+        let mut title = agent_ev(Known::PrState(PrState {
+            repo: "o/r".into(),
+            pr: 7,
+            state: crate::event::PrPhase::Merged,
+            head: Some(sha.into()),
+            checks: None,
+            review: None,
+            mergeable: None,
+            ci: None,
+            title: crate::event::ForgeTitle::said("A title"),
+        }))
+        .into_event();
+        title.ts = done.ts;
+        s.apply(&title);
+        assert!(s.pr_states.contains_key("o/r#7"));
+        assert_eq!(rest(&s), before);
     }
 
     const OLD: &str = "agent:h/s/old";

@@ -39,6 +39,7 @@ pub(crate) fn card(host: &str) -> AskRaised {
         why: Some("The file that says since when there is a fleet cannot be read.".into()),
         addressee: None,
         passes: vec![],
+        merge_yes: None,
     }
 }
 

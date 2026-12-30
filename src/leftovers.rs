@@ -963,6 +963,7 @@ async fn raise(host: Arc<Host>, paths: Vec<String>) {
         why: Some("No maker or lead answered for these trees.".into()),
         addressee: None,
         passes: vec![],
+        merge_yes: None,
     }));
     if !host.publish(card).await {
         eprintln!("agent-fleet host: the ownerless-worktree card was not sent");
@@ -1025,19 +1026,22 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     for (t, look) in trees.iter_mut().zip(found) {
         t.look = look;
     }
-    let (steps, after) = plan(&trees, ledger, card_of(s, name).as_ref(), now);
-    // Saved first: a pass that cannot remember what it asked asks nothing.
-    if after != before {
+    let (steps, mut after) = plan(&trees, ledger, card_of(s, name).as_ref(), now);
+    let save = |ledger: &Ledger| {
         let tmp = file.with_extension("json.tmp");
-        let saved = serde_json::to_vec_pretty(&after)
+        serde_json::to_vec_pretty(ledger)
             .map_err(std::io::Error::other)
             .and_then(|b| std::fs::write(&tmp, b))
-            .and_then(|()| std::fs::rename(&tmp, &file));
-        if let Err(err) = saved {
-            return eprintln!("agent-fleet host: {}: {err}", file.display());
-        }
+            .and_then(|()| std::fs::rename(&tmp, &file))
+            .inspect_err(|err| eprintln!("agent-fleet host: {}: {err}", file.display()))
+            .is_ok()
+    };
+    // Saved first: a pass that cannot remember what it asked asks nothing.
+    if after != before && !save(&after) {
+        return;
     }
     for step in steps {
+        let withdraws = matches!(step, Step::Withdraw(_));
         let event = match step {
             Step::Ask { to, path, lead } => {
                 let mut text = ask_text(&path, name, lead);
@@ -1053,6 +1057,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     reference: path,
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }))
             }
             Step::Raise(paths) => {
@@ -1069,6 +1074,13 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
         };
         if !host.publish(event).await {
             eprintln!("agent-fleet host: an ownerless-worktree event was not sent");
+            // The old card still stands, perhaps with a press on it: no second one beside it. The
+            // next pass looks again.
+            if withdraws {
+                after.raised = before.raised;
+                save(&after);
+                return;
+            }
         }
     }
 }
@@ -2025,6 +2037,7 @@ mod tests {
                 why: None,
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
             });
             event(id, mins, ActorKind::Host, body, None)
         };

@@ -51,6 +51,7 @@ impl tui::Fleet for Ctx {
             text: text.to_string(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
         self.write(Envelope::new(
             self.me().await?,

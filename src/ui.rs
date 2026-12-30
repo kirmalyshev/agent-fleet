@@ -123,7 +123,7 @@ pub fn heavy(s: &State, now: DateTime<Utc>) -> String {
 
 /// One tell across hubs (#2570), as `sent`, `read` and `ps` show it.
 pub fn peer_line(id: &str, p: &crate::state::PeerTell, now: DateTime<Utc>) -> String {
-    let reminded = if p.reminded { "  no answer" } else { "" };
+    let reminded = if p.chase.told() { "  no answer" } else { "" };
     format!(
         "{id}  {:>7}  {} → {}  {} {}  {}{reminded}\n",
         ago(now, p.since),
@@ -1599,6 +1599,7 @@ mod tests {
                 reference: None,
                 addressee: None,
                 passes: Vec::new(),
+                merge_yes: None,
             })
         };
         let mut s = State::default();
@@ -2084,8 +2085,8 @@ mod tests {
             reference: "o/r#1".into(),
             text: "?".into(),
             since: now,
-            phase: crate::state::PeerPhase::Read { at: now },
-            reminded: true,
+            phase: crate::state::TellPhase::Read { at: now },
+            chase: crate::state::Chase::ToldSender,
         };
         s.peer_tells.insert("E".into(), p);
         let line = "agent:h/s/lead → peer:b/lead  ASK o/r#1  read  no answer";
@@ -2271,6 +2272,7 @@ mod tests {
             crate::state::AskState::Open(Ask {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2315,6 +2317,7 @@ mod tests {
                 crate::state::AskState::Open(crate::state::Ask {
                     addressee: None,
                     passes: vec![],
+                    merge_yes: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,
@@ -2343,6 +2346,7 @@ mod tests {
                 ask: crate::state::Ask {
                     addressee: None,
                     passes: vec![],
+                    merge_yes: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,

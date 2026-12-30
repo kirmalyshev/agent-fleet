@@ -82,6 +82,10 @@ agent-fleet task done task:repo/123
 Agents run the same commands themselves: they claim tasks, raise blockers, ask you questions
 and message each other.
 
+A question from one agent to another (`ASK`, `QUESTION`) waits for an answer, not only for a read:
+after 10 minutes the hub rings the agent that owes it once (`STILL-WAITING`, with the command that
+answers), and later tells the one who asked, once, why none came (`UNANSWERED`).
+
 **Status:** early (0.1.0). It runs a real fleet every day, but the CLI, the config and the
 protocol can still change without notice.
 
@@ -1034,6 +1038,15 @@ the questions you answered and those taken back before an answer, each on the da
 how many are open now; the questions to each lead; and the hours agents with a task stood still, waiting for you, CI, a lead or nobody the log
 names. A lead with none of those reasons is waiting for its team's work and has a row of its own. One that is done and whose PR is merged or closed, or that said `DONE`, waits for nobody. An hour counts once, in that order, and an agent released at `READY` holds no seat, so that wait is not in them. It counts only what the log records and says from which day.
 A question told to a lead has no id of its own, so the number says where it went, not who answered.
+
+Then what the fleet did for you, for the same periods (#2725): tasks finished, and how many of them
+never had a card for you; questions one agent asked and another settled; merged changes that were
+sent back before the merge, each once; commands that hung and were ended; handovers to a fresh
+session; agents closed and their folders cleaned up; goals reached; and your decisions on product
+choices, with the answers whose rule is none of the listed names beside them. "Apart from those
+tasks" leaves out what an agent did that held one of the tasks finished without a card, so that
+adding the rows counts nothing twice. A task opened again is not finished, and `setup`'s own test
+is in none of these.
 
 ### What the tokens went to
 
@@ -2317,6 +2330,9 @@ context with its links, the options (a list above the field, one row each with i
 with the detail under the label, the recommended one marked at the row's end), and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
+On a card that asks for merges the asker can mark which option is your yes; pressing that option, with
+no note, approves the merges the card names, each at the commit it had then. A note with it is no
+yes yet: the asker does what you wrote and asks again. No command sets the mark yet (#2898).
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker. "For: <goal>" under it is the goal of the question's
 task, a link to its page. A mark beside the name is that agent's state, the same

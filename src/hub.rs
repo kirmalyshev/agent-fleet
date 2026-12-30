@@ -43,6 +43,7 @@ mod files;
 mod fonts;
 mod goals;
 mod link;
+mod owed;
 mod panes;
 mod peers;
 mod phones;
@@ -792,6 +793,9 @@ impl Hub {
                     )));
                 }
             }
+            if let Some(why) = self.state.refuses_merge_yes(d) {
+                return Err(Reject::BadRequest(why));
+            }
         }
         // The chat that handed a task in closes a question of it with the person's words
         // (#2192), and nothing else.
@@ -808,7 +812,7 @@ impl Hub {
         // A withdrawal decides nothing, but it still closes someone's ask: only the asker, an
         // agent on its lead chain or the root coordinator may write it, and only while the ask
         // is undecided.
-        if let (Known::AskWithdrawn(_), Some(ask)) = (&e.body, &e.re)
+        if let (Known::AskWithdrawn(d), Some(ask)) = (&e.body, &e.re)
             && !from_chat
         {
             match self.state.asks.get(ask) {
@@ -828,6 +832,12 @@ impl Hub {
                         "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator; one about a PR's review rounds, also a lead of that work)",
                         e.actor.id
                     )));
+                }
+                // The person has pressed: without words of theirs it would erase the press, and the
+                // answer it changes (#2898).
+                Some(AskState::Pending(_)) if d.answer.is_none() => {
+                    let being = crate::state::BEING_ANSWERED;
+                    return Err(Reject::Conflict(format!("{ask} {being}")));
                 }
                 _ => {}
             }
@@ -1224,6 +1234,7 @@ impl Hub {
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         e.ts = now;
@@ -1543,9 +1554,14 @@ impl Hub {
         let avoidable = said.avoidable.filter(|_| !open.by.starts_with("host:"));
         // A card sent back (#2881) is no yes to what it asked, whatever the post says.
         let sent_back = avoidable == Some(true) && answer.starts_with(SENT_BACK);
+        // Where the asker marked the yes (#2898), only that option is one, whatever the post says.
+        let approve = match &open.merge_yes {
+            Some(mark) => mark.is_yes(answer),
+            None => said.approve,
+        };
         let said = Said {
             avoidable,
-            approve: said.approve && !sent_back,
+            approve: approve && !sent_back,
         };
         if let Some(a) = prior {
             let held = &a.answer;
@@ -1634,6 +1650,7 @@ impl Hub {
                     text,
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
         };
@@ -1642,6 +1659,11 @@ impl Hub {
         } else {
             answer.to_string()
         };
+        if !approve && (open.merge_yes.as_ref()).is_some_and(|m| m.is_yes_with_note(answer)) {
+            text = format!(
+                "{text} [a yes with a note approves no merge yet: do what the note says, then ask again at the head you have]"
+            );
+        }
         if let Some(old) = prior {
             text = format!("{text} (replaces: {old})");
         }
@@ -2109,6 +2131,7 @@ impl Hub {
                         ),
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     }),
                 );
                 checked(e)
@@ -2275,13 +2298,15 @@ async fn look_at_own_host_forever(hub: Shared) {
     }
 }
 
-/// How often the hub looks for due tasks.
+/// How often the hub looks for due tasks and for questions nobody answered.
 const DUE_POLL: Duration = Duration::from_secs(60);
 
 async fn ring_due_forever(hub: Shared) {
     loop {
         tokio::time::sleep(DUE_POLL).await;
-        hub.lock().unwrap().ring_due(chrono::Utc::now());
+        let (mut hub, now) = (hub.lock().unwrap(), chrono::Utc::now());
+        hub.ring_due(now);
+        hub.remind_owed(now);
     }
 }
 
@@ -2302,6 +2327,7 @@ impl Hub {
                 text: ring.text,
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let mut e = event::Envelope::new(actor, ring.project, tell).task(ring.task);
             e.ts = now;
@@ -2382,6 +2408,7 @@ fn answer_tell(to: &str, reference: &str, kind: &str, text: String) -> Known {
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     })
 }
 
@@ -4215,7 +4242,19 @@ async fn get_did(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response 
 }
 
 async fn read_did(hub: Shared) -> anyhow::Result<crate::did::Report> {
-    read_tally(hub, |tally, _| tally.report(chrono::Utc::now())).await
+    read_tally(hub, |tally, hub| {
+        // Only what it needs is taken under the lock; the counting is done without it.
+        let held = {
+            let hub = hub.lock().unwrap();
+            crate::did::kinds::Held::of(&hub.state, hub.book.get())
+        };
+        let now = chrono::Utc::now();
+        crate::did::Report {
+            kinds: Some(tally.kinds(&held, now)),
+            ..tally.report(now)
+        }
+    })
+    .await
 }
 
 /// `GET /did/field?days=<n>`: the rows the Stats page draws (#2573), off the same tally as
@@ -5096,6 +5135,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             serde_json::to_value(Envelope::new(actor, "p", body)).unwrap()
         };
@@ -5316,6 +5356,7 @@ mod tests {
                 text: "make it so".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             Envelope::new(from, "p", body).into_event()
         };
@@ -5359,6 +5400,7 @@ mod tests {
                 text: "the operator, on goal:c: accepted it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             Envelope::new(board_operator(), "p", body).into_event()
         };
@@ -5478,6 +5520,7 @@ mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         serde_json::to_value(e).unwrap()
@@ -5522,6 +5565,7 @@ mod tests {
                     text: "a idle".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .re(re)
@@ -5597,6 +5641,7 @@ mod tests {
                     text: "hi".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
         };
@@ -5973,6 +6018,7 @@ mod tests {
                     text: "t".into(),
                     closes: vec![],
                     group: None,
+                    answer_by: None,
                 }),
                 None,
             )
@@ -7863,6 +7909,7 @@ console.log("ok");
             crate::state::AskState::Open(crate::state::Ask {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8056,6 +8103,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8093,6 +8141,7 @@ console.log("ok");
                 reference: None,
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 question: "who signs in?".into(),
                 options: vec!["done".into()],
                 recommendation: None,
@@ -8432,6 +8481,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8485,6 +8535,7 @@ console.log("ok");
         let ask = |to: Option<&str>, passes: Vec<String>| {
             Known::AskRaised(AskRaised {
                 passes,
+                merge_yes: None,
                 addressee: to.map(Into::into),
                 ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
             })
@@ -8553,6 +8604,7 @@ console.log("ok");
         let ask = |to: Option<&str>, passes: Vec<String>| {
             Known::AskRaised(AskRaised {
                 passes,
+                merge_yes: None,
                 addressee: to.map(Into::into),
                 ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
             })
@@ -8694,6 +8746,7 @@ console.log("ok");
                 text: "press it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent("agent:h/s/a"), "p", body);
             let got = h.submit(&serde_json::to_value(e).unwrap());
@@ -8942,6 +8995,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8983,6 +9037,7 @@ console.log("ok");
                     Known::AskRaised(AskRaised {
                         addressee: None,
                         passes: vec![],
+                        merge_yes: None,
                         note_options: vec![],
                         not_urgent: false,
                         rule: None,
@@ -9059,6 +9114,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -9233,6 +9289,151 @@ console.log("ok");
         );
         h.send_due(t0 + secs(20));
         assert_eq!(h.state.msgs().len(), 1, "sent once");
+    }
+
+    /// #2898: what is approved stays with its own press through a hold, an Undo and a change,
+    /// from an approval to a no and back.
+    #[test]
+    fn an_approval_and_a_no_do_not_mix_through_undo_and_change() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let (yes, no) = ("Yes, merge", "No — the phone page first");
+        let pending = |h: &Hub| h.state.asks[&ask].pending().map(|p| p.approve);
+        let stands = |h: &Hub| {
+            let a = h.state.asks[&ask].answered().unwrap();
+            (a.answer.clone(), a.approve, a.approves.is_some())
+        };
+        let first = h.hold(&ask, yes, true, None, "p1", t0).unwrap();
+        assert_eq!(pending(&h), Some(true));
+        h.undo(&ask, &held(&first), t0 + secs(1)).unwrap();
+        h.hold(&ask, no, false, None, "p2", t0 + secs(2)).unwrap();
+        assert_eq!(pending(&h), Some(false));
+        h.send_due(t0 + secs(7));
+        assert_eq!(stands(&h), (no.into(), false, false));
+
+        let back = h
+            .hold(&ask, yes, true, Some(no), "p3", t0 + secs(10))
+            .unwrap();
+        h.undo(&ask, &held(&back), t0 + secs(11)).unwrap();
+        assert_eq!(stands(&h), (no.into(), false, false), "the no stands again");
+        h.hold(&ask, yes, true, Some(no), "p4", t0 + secs(12))
+            .unwrap();
+        h.send_due(t0 + secs(17));
+        assert_eq!(stands(&h), (yes.into(), true, true));
+
+        h.hold(&ask, no, false, Some(yes), "p5", t0 + secs(20))
+            .unwrap();
+        h.send_due(t0 + secs(25));
+        assert_eq!(stands(&h), (no.into(), false, false));
+    }
+
+    /// #2898: on a card whose asker marked the yes, that option alone approves, whatever the post
+    /// says: each option, bare and with a note, sent at once, held and sent, undone and changed.
+    #[test]
+    fn only_the_marked_option_approves_a_merge() {
+        let lead = "agent:h/s/lead";
+        let head = "0123456789".repeat(4);
+        let yes = "Yes, merge";
+        let options = [
+            yes,
+            "Yes, merge \u{2014} after the release",
+            "Only the first",
+            "No",
+        ];
+        let raise = |h: &mut Hub, change: serde_json::Value| {
+            let mut card = json!({"question": "Merge o/r#7?", "reference": "o/r#7",
+                "rule": "merge approval", "options": options,
+                "merge_yes": {"option": yes, "merges": [{"repo": "o/r", "pr": 7, "head": head}]}});
+            for (k, v) in change.as_object().unwrap() {
+                card[k.as_str()] = v.clone();
+            }
+            let body = Known::AskRaised(serde_json::from_value(card).unwrap());
+            let e = Envelope::new(agent(lead), "p", body).task("task:p/1");
+            h.submit(&serde_json::to_value(e).unwrap()).map(|a| a.id)
+        };
+        let mut h = hub();
+        lead_asks(&mut h, lead, Level::DomainLead);
+        // A mark that does not fit is refused at raising, with the reason: no card is made.
+        let before = h.state.asks.len();
+        match raise(&mut h, json!({ "options": ["No"] })) {
+            Err(Reject::BadRequest(why)) => assert!(why.contains("not exactly one"), "{why}"),
+            r => panic!("taken: {r:?}"),
+        }
+        assert_eq!(h.state.asks.len(), before);
+
+        let mut answers: Vec<(String, bool)> = Vec::new();
+        for option in options {
+            answers.push((option.into(), option == yes));
+            answers.push((format!("{option} \u{2014} fix the title first"), false));
+            answers.push((option.to_lowercase(), false));
+        }
+        answers.push(("yes".into(), false));
+        answers.push((format!("  {yes}\n"), true)); // the hub trims every answer
+        let t0 = chrono::Utc::now();
+        let stands = |h: &Hub, ask: &str| {
+            let a = h.state.asks[ask].answered().unwrap();
+            (a.approve, a.approves.is_some())
+        };
+        for (answer, approves) in &answers {
+            for post in [true, false] {
+                let at = format!("{answer:?}, the post says {post}");
+                let ask = raise(&mut h, json!({})).unwrap();
+                h.answer(&ask, answer, post, None).unwrap();
+                assert_eq!(stands(&h, &ask), (*approves, *approves), "{at}");
+                // The same answer again is a repeat, whatever the post says.
+                let again = h.answer(&ask, answer, !post, None).unwrap();
+                assert!(again.duplicate, "{at}");
+                let msg = &h.state.asks[&ask].answered().unwrap().msg;
+                let tell = &h.state.mail[msg].msg;
+                let noted = answer.starts_with(&format!("{yes} \u{2014} "));
+                assert_eq!(
+                    tell.text.contains("a yes with a note approves no merge"),
+                    noted,
+                    "{at}"
+                );
+
+                let ask = raise(&mut h, json!({})).unwrap();
+                let first = h.hold(&ask, answer, post, None, "p1", t0).unwrap();
+                assert_eq!(
+                    h.state.asks[&ask].pending().unwrap().approve,
+                    *approves,
+                    "{at}"
+                );
+                h.undo(&ask, &held(&first), t0 + secs(1)).unwrap();
+                assert!(h.state.asks[&ask].open().is_some(), "{at}");
+                h.hold(&ask, answer, post, None, "p2", t0 + secs(2))
+                    .unwrap();
+                h.send_due(t0 + secs(7));
+                assert_eq!(stands(&h, &ask), (*approves, *approves), "{at}");
+                // Changed to the other word, undone, and changed for good.
+                let other = if *approves { "No" } else { yes };
+                let held_answer = answer.trim();
+                let change = h
+                    .hold(&ask, other, post, Some(held_answer), "p3", t0 + secs(8))
+                    .unwrap();
+                h.undo(&ask, &held(&change), t0 + secs(9)).unwrap();
+                assert_eq!(stands(&h, &ask).0, *approves, "{at}");
+                h.hold(&ask, other, post, Some(held_answer), "p4", t0 + secs(10))
+                    .unwrap();
+                h.send_due(t0 + secs(15));
+                assert_eq!(stands(&h, &ask).0, !*approves, "{at}, changed");
+            }
+        }
+        // Sent back it is no yes, and a chat's words are none.
+        let ask = raise(&mut h, json!({})).unwrap();
+        let back = Said {
+            approve: true,
+            avoidable: Some(true),
+        };
+        h.answer(&ask, SENT_BACK, back, None).unwrap();
+        assert_eq!(stands(&h, &ask), (false, false));
+        // An agent answers none, with the very words.
+        let ask = raise(&mut h, json!({})).unwrap();
+        let body = json!({"answer": yes, "approve": true, "msg": "m"});
+        let body = Known::AskAnswered(serde_json::from_value(body).unwrap());
+        let e = Envelope::new(agent(lead), "p", body).re(&ask);
+        assert!(h.submit(&serde_json::to_value(e).unwrap()).is_err());
+        assert!(h.state.asks[&ask].open().is_some());
     }
 
     /// #1741: a tick already held in the log goes out with the answer at its deadline.
@@ -9672,7 +9873,14 @@ console.log("ok");
             withdraw(&mut h, "agent:h/s/other", &ask),
             Err(Reject::Forbidden(_))
         ));
-        withdraw(&mut h, lead, &ask).unwrap();
+        // The hub takes none without words now (#2898); a log that has one folds as it did.
+        assert!(matches!(
+            withdraw(&mut h, lead, &ask),
+            Err(Reject::Conflict(_))
+        ));
+        let gone = serde_json::from_value(json!({ "reason": "stale" })).unwrap();
+        let gone = Envelope::new(agent(lead), "p", Known::AskWithdrawn(gone)).re(&ask);
+        h.append(gone.into_event()).unwrap();
         h.send_due(t0 + secs(5));
         assert!(h.state.asks[&ask].withdrawal().is_some());
         assert!(h.state.msgs().is_empty());
@@ -9864,6 +10072,67 @@ console.log("ok");
         assert!(late["at"].is_string() && late["now"].is_string());
     }
 
+    /// #2898: over HTTP: a card in its Undo time, of a first press or of a change, is not
+    /// withdrawn without words; after the Undo it is, and after the send it is answered.
+    #[tokio::test]
+    async fn an_answer_in_its_undo_time_is_not_withdrawn_away() {
+        let lead = "agent:h/s/lead";
+        for (changes, undone) in [(false, true), (false, false), (true, true), (true, false)] {
+            let at = format!("a change: {changes}, undone: {undone}");
+            let shared: Shared = Arc::new(Mutex::new(hub()));
+            let ask = lead_asks(&mut shared.lock().unwrap(), lead, Level::DomainLead);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let http = reqwest::Client::new();
+            let post = async |path: &str, body: Value| {
+                let sent = http.post(format!("{base}{path}")).bearer_auth("tok");
+                let r = sent.json(&body).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap())
+            };
+            let withdraw = async || {
+                let data = json!({ "reason": "stale" });
+                let body = Known::AskWithdrawn(serde_json::from_value(data).unwrap());
+                let e = Envelope::new(agent(lead), "p", body).re(&ask);
+                let (status, said) = post("/events", serde_json::to_value(e).unwrap()).await;
+                (
+                    status,
+                    said["error"].as_str().unwrap_or_default().to_string(),
+                )
+            };
+            let card = || shared.lock().unwrap().state.asks[&ask].clone();
+            if changes {
+                let first = json!({ "ask": ask, "answer": "a" });
+                assert_eq!(post("/board/answer", first).await.0, 200, "{at}");
+            }
+            let mut press = json!({ "ask": ask, "answer": "b", "hold": true, "press": "p1" });
+            if changes {
+                press["replaces"] = "a".into();
+            }
+            let (status, first) = post("/board/answer", press).await;
+            assert_eq!(status, 200, "{at}: {first}");
+            let before = card();
+            assert_eq!(before.pending().unwrap().prior.is_some(), changes, "{at}");
+            let being = format!("{ask} {}", crate::state::BEING_ANSWERED);
+            assert_eq!(withdraw().await, (409, being), "{at}");
+            assert_eq!(card(), before, "{at}: the card is as it was");
+            let answered = (409, format!("{ask} is already answered"));
+            if undone {
+                let undo = json!({ "ask": ask, "held": first["held"] });
+                assert_eq!(post("/board/undo", undo).await.0, 200, "{at}");
+                match changes {
+                    true => assert_eq!(withdraw().await, answered, "{at}"),
+                    false => assert_eq!(withdraw().await.0, 200, "{at}"),
+                }
+            } else {
+                let late = chrono::Utc::now() + secs(6);
+                assert!(shared.lock().unwrap().send_due(late));
+                assert_eq!(withdraw().await, answered, "{at}");
+            }
+        }
+    }
+
     /// #1496: the board's task field over HTTP: who gets it, one press once, what it refuses,
     /// and what the board says became of it.
     #[tokio::test]
@@ -9993,6 +10262,7 @@ console.log("ok");
                 text: "fix it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         {
@@ -10075,6 +10345,7 @@ console.log("ok");
                 text: "theirs".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let task = Envelope::new(agent(&chat), "p", task);
             h.submit(&serde_json::to_value(task).unwrap()).unwrap();
@@ -10170,6 +10441,7 @@ console.log("ok");
                 text: "work".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent(from), "p", body);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -10350,6 +10622,7 @@ console.log("ok");
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent(from), "p", body);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -10402,6 +10675,7 @@ console.log("ok");
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent(from), "p", body);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -10626,6 +10900,7 @@ console.log("ok");
                     text: text.into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             );
             h.submit(&serde_json::to_value(e).unwrap())
@@ -10671,6 +10946,7 @@ console.log("ok");
                 text: "do it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         h.submit(&serde_json::to_value(go).unwrap()).unwrap();
@@ -10711,6 +10987,7 @@ console.log("ok");
                 text: "Already there.".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         h.submit(&serde_json::to_value(done).unwrap()).unwrap();
@@ -10812,6 +11089,7 @@ console.log("ok");
                     text: "t".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             );
             let post = reqwest::Client::new()
@@ -11436,6 +11714,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -11471,6 +11750,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

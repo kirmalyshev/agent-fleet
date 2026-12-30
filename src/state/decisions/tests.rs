@@ -130,6 +130,7 @@ fn raised() -> Known {
         why: None,
         addressee: None,
         passes: vec![],
+        merge_yes: None,
     })
 }
 
