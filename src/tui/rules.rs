@@ -131,13 +131,17 @@ pub(super) fn took(app: &mut App, project: &str, got: Result<serde_json::Value>)
     let read = match got {
         Ok(got) => match serde_json::from_value::<Rules>(got) {
             Ok(rules) if rules.rows.iter().any(|r| r.key.is_some()) => Ok(rules),
-            _ => Err(Why::Old),
+            Ok(_) => Err(Why::Old),
+            Err(_) => Err(Why::Refused(UNKNOWN_SHAPE.into())),
         },
         Err(e) => Err(match e.downcast_ref::<Refused>() {
             None => Why::NoAnswer,
             Some(r) if r.status == StatusCode::FORBIDDEN => Why::NotShared(r.message.clone()),
             // No words of the screen's own: the hub has no such address.
             Some(r) if r.status == StatusCode::NOT_FOUND && r.message.is_empty() => Why::Old,
+            // As the board has it, from 500 on the hub is away and does not refuse: a proxy speaks
+            // for it. The hub's own errors have words.
+            Some(r) if r.status.is_server_error() && r.message.is_empty() => Why::NoAnswer,
             Some(r) if r.message.is_empty() => Why::Refused(r.status.to_string()),
             Some(r) => Why::Refused(r.message.clone()),
         }),
@@ -179,6 +183,7 @@ pub(super) fn projects_listed(app: &App) -> &[String] {
 }
 
 const UNREADABLE: &str = "Cannot be read";
+const UNKNOWN_SHAPE: &str = "the hub's answer has a shape this app does not know";
 const NOT_SET: &str = "Not set";
 const NOBODY: &str = "Nobody";
 /// Said while no Save can be pressed anywhere: the hub reads no repository's file then.
@@ -426,6 +431,9 @@ pub(super) fn open_rules(app: &mut App) {
     );
 }
 
+/// The least room for a project's name.
+const NAME: usize = 10;
+
 /// The room for a project's lead.
 const LEAD: u16 = 26;
 
@@ -445,6 +453,11 @@ pub(super) fn rules(app: &App, width: u16) -> View<'_> {
     if wide {
         heads.push("PROJECT LEAD");
         columns.push(LEAD);
+    }
+    // A row says which project it is before anything else: the last columns go first.
+    while !columns.is_empty() && left_of(width, &columns) < NAME {
+        columns.pop();
+        heads.pop();
     }
     let column = left_of(width, &columns);
     let room = column.saturating_sub(free);

@@ -127,6 +127,48 @@ async fn the_row_and_the_words_below_fit_both_sizes() {
     }
 }
 
+/// Only one that parses and has no keys is an older hub's: "update it" would be wrong here.
+#[tokio::test]
+async fn an_answer_of_another_shape_cannot_be_read() {
+    let (mut app, hub, asked) = on_rules().await;
+    let mut later = plain(&asked[0]);
+    later["rows"] = json!({"user_sees": "You"});
+    took(&mut app, &asked[0], Ok(later));
+    took(&mut app, &asked[1], Ok(plain(&asked[1])));
+    let shown = flat_screen(&app, &hub);
+    let why = "Cannot be read: the hub's answer has a shape this app does not know";
+    assert!(shown.contains(why), "{shown}");
+    assert!(!shown.contains("older"), "{shown}");
+    assert!(shown.contains("You, for what a user sees"), "{shown}");
+}
+
+/// Below 80 columns the other columns go, the last first; `Enter` has them all.
+#[tokio::test]
+async fn a_narrow_screen_still_names_every_project() {
+    let (mut app, hub, asked) = on_rules().await;
+    for project in &asked {
+        took(&mut app, project, Ok(plain(project)));
+    }
+    for (w, last) in [
+        (80, "TEST SERVER"),
+        (72, "DEPLOY"),
+        (66, "DEPLOY"),
+        (60, "WHAT A USER SEES"),
+        (50, "MERGE"),
+        (40, "MERGE"),
+        (30, "PROJECT"),
+    ] {
+        let shown = drawn(&app, &hub, w, 24);
+        let mut lines = shown.lines().skip_while(|l| !l.contains("PROJECT"));
+        let head = lines.next().unwrap();
+        assert!(head.trim_end().ends_with(last), "{w}: {head:?}");
+        for (project, line) in asked.iter().zip(lines) {
+            let name: String = project.chars().take(9).collect();
+            assert!(line.contains(&name), "{project} at {w}:\n{shown}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn every_merge_mode_has_its_words_and_an_unknown_one_its_own() {
     let (mut app, hub, asked) = on_rules().await;
@@ -318,7 +360,7 @@ async fn where_there_is_none_the_list_says_why_once() {
     let not_shared = "only the shared token answers the board";
     let away = || Err(anyhow::anyhow!("connection refused"));
     type Got<'a> = &'a dyn Fn() -> Result<Value>;
-    let cases: [(Got, &str); 4] = [
+    let cases: [(Got, &str); 5] = [
         (&|| Ok(older.clone()), older_hub),
         (&|| Err(refused(404, "")), older_hub),
         (
@@ -326,6 +368,10 @@ async fn where_there_is_none_the_list_says_why_once() {
             "Cannot be read: only the shared token answers the board",
         ),
         (&away, "Not known: the fleet cannot be read."),
+        (
+            &|| Err(refused(504, "")),
+            "Not known: the fleet cannot be read.",
+        ),
     ];
     for (got, want) in cases {
         let (mut app, ..) = on_rules().await;
@@ -342,9 +388,20 @@ async fn where_there_is_none_the_list_says_why_once() {
             took(&mut app, project, Ok(plain(project)));
         }
         assert_eq!(app.tables[Tab::Rules as usize].selected(), Some(0));
-        // What was read stays while the hub is away.
-        took(&mut app, &asked[0], away());
-        assert!(drawn(&app, &hub, 80, 24).contains("You, for what a user sees"));
+        // What was read stays while the hub is away, a proxy's word for it too.
+        for gone in [away(), Err(refused(502, "")), Err(refused(503, ""))] {
+            took(&mut app, &asked[0], gone);
+            let shown = drawn(&app, &hub, 80, 24);
+            assert!(shown.contains("You, for what a user sees"), "{shown}");
+            assert!(!shown.contains("Cannot be read"), "{shown}");
+        }
+        // The hub's own error has words, and they are shown.
+        took(&mut app, &asked[0], Err(refused(500, "the file is broken")));
+        let shown = drawn(&app, &hub, 80, 24);
+        assert!(
+            shown.contains("Cannot be read: the file is broken"),
+            "{shown}"
+        );
     }
     let hub = Hub::new(State::default());
     let mut app = App::new();
