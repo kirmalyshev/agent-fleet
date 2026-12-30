@@ -1714,7 +1714,14 @@ const ASKED: &str = "the pane did not answer for a moment and the agent asks som
 /// #2879: one of each shape that `dialog_open` knows; its own tests hold the variants.
 #[tokio::test]
 async fn what_was_held_is_not_typed_into_a_question_on_the_screen() {
+    // At the top of a tall pane, its cursor on no number (#3035).
+    let tall = format!(
+        "Which base?\n  1. main\n  2. dev\n❯ Submit\n\n\
+         Enter to select · ↑/↓ to navigate · Esc to cancel{}",
+        "\n".repeat(40)
+    );
     for screen in [
+        &tall,
         "Do you want to proceed?\n❯ 1. Yes\n  2. No",
         "Do you want to proceed?\n› 2) No",
         "Would you like to run the following command?\n\n  $ touch a\n\n› 1. Yes, proceed (y)\n  \
