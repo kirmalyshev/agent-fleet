@@ -51,6 +51,12 @@ agent-fleet doctor --comeback          # if the multiplexer's server ended now, 
 `doctor` also says which profiles could not start an agent now and why, what would start instead,
 whose limits are not known, and when a program's limit windows changed.
 
+One of its first lines says since when this computer has a fleet. That is written down once, in
+`fleet-since.json` in the data folder, for every instance under your account: by `setup`, or by the
+host at its first start. A restart or an update does not change it; `setup --remove` of the last
+instance ends it. A computer whose home folder is shared with another one shares the file too: the
+first of the two to start a fleet sets the time for both. No cleanup reads it yet.
+
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
 an empty quota), agent-fleet reads its screen, names the cause and sends a message to the agent's
 lead, or to the agent you made coordinator. agent-fleet types each message into the recipient's
@@ -1623,6 +1629,30 @@ show each tell twice.
 - An agent that keeps asking for permissions (3 prompts in 15 min, or one waiting 15 min) is
   told to its lead once, and shows in `ps` and `doctor`. Questions it puts to you are not counted.
   Nothing is changed: its level stays as its profile set it.
+- A `claude` the fleet widens to no questions (no fleet does yet) is refused more, with the
+  allowed form named. Refused: deleting outside its own worktree and `$TMPDIR`, or either of them
+  whole, or the worktree's `.git`; a push by force, one that deletes, or one to the default
+  branch; `git reset` or `git clean` in another repository; `gh pr merge`, `gh repo archive`,
+  whatever `gh` deletes and `gh api` that writes; a `find` that would delete the worktree's `.git`
+  with the rest; removing another worktree, `git branch -D`,
+  `git stash drop` and `clear`; and whatever the guard cannot read in such a place. A shell line
+  of `Monitor` is judged too, and a hook that cannot run refuses the call.
+  **What it does not see:** sending and paying (a mail, a message, a paid or foreign service is an
+  ordinary command to it); what a script, a `make`, `npm` or `just` target or a build deletes or
+  pushes; `python -c`, `node -e` and other languages; git and shell aliases, functions, a command
+  name from a variable, text piped to `sh`, a here-document fed to a shell or a `$(…)` inside
+  one; a command behind a runner it does not know (`parallel rm`, `flock`, `su -c`,
+  `coproc`, `ionice`, `busybox`, `docker exec c rm -rf /x`); what another tool deletes in its own place (`docker volume rm`,
+  `kubectl delete`, `aws s3 rm`, `terraform destroy`, `psql -c "drop table x"`); `>` over a file,
+  `Write` and `Edit`, `mv`, `truncate`, `dd`, `git rm`, `git checkout` and `git restore`;
+  `git stash pop` (the stash is shared, so it can take another agent's), `git branch -M` and `-f`,
+  `git update-ref -d`, `git gc --prune`, `git reflog expire`, `rsync --remove-source-files`;
+  other `gh` writes (`secret set`, `workflow run`, `release create`, `repo edit`,
+  `pr close --delete-branch`); another forge client, `curl`, the web or an MCP tool; a `cd` that
+  fails, may not run (`[ -d x ] && cd sub; …`, `cd sub & …`, `cd sub | …`) or happens in a loop, a
+  function or a sourced file: what follows is judged as if it had run once, where it stands. A hook that runs past its time limit passes,
+  and the agent can edit the settings file that names it. It guards against a slip, not against an
+  agent that wants round it. A comment that itself spells a refused command is refused too.
 - An Antigravity profile with `--mode auto` needs a terminal sandbox. Where the host has none,
   the agent runs and asks at each command: its lead is told why, and `doctor` names the host
   until a later start has one. The fleet changes no system setting.

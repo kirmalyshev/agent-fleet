@@ -560,6 +560,30 @@ impl State {
         self.mail.get(id).is_some_and(|m| m.msg.kind == TELL_DIGEST) && self.batched(id).is_empty()
     }
 
+    /// Whether a letter about the tell `id` that comes back late still has something to ring for:
+    /// the tell is unread, its sender is up, and a question has no answer yet. A STOP or HOLD
+    /// rings whoever sent it (#2714).
+    pub fn rings_late(&self, id: &str) -> bool {
+        let Some(mail) = self.mail.get(id) else {
+            return false;
+        };
+        let m = &mail.msg;
+        if m.kind == TELL_DIGEST {
+            return self.batched(id).iter().any(|id| self.rings_late(id));
+        }
+        // One in a digest that nobody read is unread too.
+        if mail.ended().is_some() {
+            return false;
+        }
+        if ["STOP", "HOLD"].contains(&m.kind.as_str()) {
+            return true;
+        }
+        let gone = m.from.starts_with("agent:") && !self.agents.contains_key(&m.from);
+        let answered = ["BLOCKED", "QUESTION"].contains(&m.kind.as_str())
+            && !self.waiting.values().any(|w| w.id == id);
+        !gone && !answered
+    }
+
     /// The last ring of the tell `id`, or of the digest standing for it.
     pub fn delivered_at(&self, id: &str) -> Option<DateTime<Utc>> {
         match self.mail.get(id)?.state() {

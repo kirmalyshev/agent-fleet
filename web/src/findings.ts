@@ -97,6 +97,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   "forge-broken": ["you", "The server of a repository's `[forge]` entry cannot be asked, or its token's file is open to others; the detail has what fixes it.", true],
   unproven: ["you", "Grok Build on this machine is of a major version the fleet's guard was not proven on; the detail has the proof script.", true],
   tick: ["you", "No scheduler completes `coordinator tick` on the coordinator's host, so red or conflicting PRs wake nobody; the detail has the scheduler line.", true],
+  since: ["you", "The file that says since when this computer has a fleet cannot be understood, or its time lies ahead of the clock. The detail says which and what follows; nothing is stopped."],
   bug: ["you", "agent-fleet caught a bug in itself.", true],
 };
 

@@ -184,6 +184,7 @@ installers goes there.
 | `src/hostseal.rs` | The host's token kept from its agents on Linux (#547): `host-install`, the root launcher `host-launch` (token into a possessor-only session keyring, drop to the user, exec), and the host's one-time `adopt`. |
 | `src/host/typing.rs` | Who may type into a pane now (#2714): the typing lock, in memory and on `typing.flock`, and the mark on a pane whose agent is being briefed. |
 | `src/host/delivery.rs` | The host's tell delivery: the delivery loop and each tell's ring, the rings kept across a restart (`unseen-rings.json`), the pane mailbox and `hook mail`, retransmits (`MAX_RINGS`, `retransmit_after`), dead-letter ids, the doorbell text. |
+| `src/host/late.rs` | Events the hub has and this host holds as refused: how they come back, and which letters then ring for nothing |
 | `src/host/disk.rs` | The host's disk breakdown: the roots it measures (worktrees and declared caches, never the rest of home, never a root on another mount than home), `dust` over them within one budget (`DUST_TIMEOUT`), the order roots are measured in, and the split of cache use into each agent's own dirs; and the disk sweep: `sweep_once` (attribution; a sweep when asked, daily, or short on disk), the job it runs off the scan loop (`run_sweep`, `SweepJob`, `SweepDone`), a repo's own `[sweep] clean` (`run_repo_cleans`), and what it keeps between scans (`Sweeps`). |
 | `src/host/failures.rs` | What stands behind the host's three failure counts: the one function that counts a failed ring, herdr call or write and lists it in `HostStats.recent` (the last 10, one for each kind and subject), and the recovery of an entry. |
 | `src/host/handover.rs` | The socket `hand-over` asks on: who asks, by the connection's process and the pane it runs under. |
@@ -290,6 +291,7 @@ installers goes there.
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
 | `src/signal/card.rs` | The card check of `hook signal` on `Stop`: a coordinator or a lead whose last message leaves the operator a step with no card is refused the end of the turn, once (#1538, #2565). `fixtures/` holds the turns its tests read. |
 | `src/signal/card/steps.rs` | What in a message is a step left to the operator: a question, a `! <command>`, a request to act, an item of what waits for them; from the words, English and Russian. |
+| `src/since.rs` | Since when this machine has a fleet (#2968): the file `fleet-since.json`, its states and table, who writes it before what, and `older`. `src/cli/onboard/still.rs`: which instances still count after `setup --remove`. |
 | `src/scratch_host.rs` | When a host is a scratch host (its data dir is disposable) and which multiplexers it refuses (#1559). |
 | `src/shown.rs` | The tells `hook unread` printed and nothing proves shown yet (#1270): one file per agent, and what the session's transcript says of each (`Fate`). Also which tell, if any, is the prompt of the turn that just ended (#2160). |
 | `src/typed.rs` | What a person typed in an agent's pane (#2509), read from the transcript at the turn's end, and the note of what a host typed itself. |
@@ -323,6 +325,7 @@ installers goes there.
 | `src/dev.rs` | `agent-fleet dev`: per-worktree slots and services from `.agent-fleet/dev.toml`. |
 | `src/kill.rs` | `agent-fleet kill`: the process table and the kill policy. `src/kill/hidden.rs`: a scratch host that hides its environment, proven by the database it holds open. |
 | `src/kill/hook.rs` | `hook bash`: reading a shell line, and the refusals of raw kills, agents started outside herdr, herdr writes into another agent's pane and HEAD moves in a repository's own checkout. |
+| `src/kill/wide.rs` | `hook bash`: what a claude the fleet widened to no questions is refused besides, where it cannot read included (#2894). |
 | `src/kill/mux_stop.rs` | `hook bash`: the refusal of a command that ends a whole multiplexer server (tmux, herdr, the unit that holds the server) and every agent on it. |
 | `src/kill/queue.rs` | `hook bash`: the refusal of a heavy command outside the machine's queue (`run --heavy`): the built-in list and the pattern syntax of the machine's and a repository's `[heavy] commands`. |
 | `src/kill/limited.rs` | `limited` — the process-group-timeout runner every timed hook and command goes through. |

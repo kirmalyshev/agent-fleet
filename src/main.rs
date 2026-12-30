@@ -119,6 +119,7 @@ mod shipped;
 mod short_cmd;
 mod shown;
 mod signal;
+mod since;
 mod slow;
 mod spawn;
 mod stall;
@@ -367,9 +368,18 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         Err(why) => refuse(why),
                     }
                 } else {
+                    // Claude passes any exit but 2 (#2894).
+                    if read.is_err() && kill::wide_marked(&|k| std::env::var(k).ok()) {
+                        refuse("agent-fleet: the fleet's guard cannot read this tool call");
+                    }
                     read?;
                 }
                 if let Some(msg) = kill::hook(&input) {
+                    refuse(&msg);
+                }
+                // What a claude the fleet widened to no questions is refused beside that.
+                let env = |k: &str| std::env::var(k).ok();
+                if let Some(msg) = kill::wide_refusal(&input, &env, &git::untrusted) {
                     refuse(&msg);
                 }
                 let queue = paths
@@ -927,6 +937,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 stuck_act: *stuck_act,
                 scratch,
             };
+            // Before anything of this host is on the disk (#2968).
+            let settled = since::host_starts(&cfg.data_dir)?;
             // Held while this host runs; the exec of a self-update lets it go and takes it anew.
             let every = std::time::Duration::from_secs(5);
             let hub = ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url());
@@ -951,7 +963,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let mut tick = ctx.cli.passed_on();
             tick.extend(["coordinator".into(), "tick".into()]);
             let instance = ctx.cli.instance.clone();
-            host_loops::run(cfg, ctx.client()?, ctx.paths.hub_db(), tick, instance).await?;
+            let (client, hub_db) = (ctx.client()?, ctx.paths.hub_db());
+            host_loops::run(cfg, settled, client, hub_db, tick, instance).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
@@ -1481,11 +1494,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if !forge::any_connected_on_github() {
                 missing.retain(|(program, _)| *program != "gh");
             }
-            let missing = doctor::missing_findings(missing);
+            let mut missing = doctor::missing_findings(missing);
             let config = fleet_config::machine_dir(&ctx.cli.instance);
             if !*json && let Some(line) = limits::off_line(config.as_deref()) {
                 println!("{line}");
             }
+            let (line, since) = cli::onboard::since_here(&ctx, now);
+            if !*json {
+                println!("{line}");
+            }
+            missing.extend(since);
             let state = match ctx.state().await {
                 Ok(s) => s,
                 Err(e) => {

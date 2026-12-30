@@ -1838,7 +1838,13 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
 - **Replica.** The host agent pulls `GET /events?after=<cursor>` and then follows the SSE feed
   into its own SQLite copy. Each row of the host's own writes has a standing: `local` (spooled,
   folded), accepted (the hub echoed it) or refused (a verdict on its replay: no longer folded).
-  A local row moves to accepted or refused; both are final. Its own writes go into the replica at once, unless they could not
+  A local row moves to accepted or refused. Accepted is final. A refused row gives way only to
+  the event itself from the hub's log, which goes to the end of the replica and is folded there as
+  the hub has it, whatever the refused one said (#2974); a write of this host never replaces it.
+  Where the hub answers such a write as a duplicate, the host looks for the event in the hub's
+  log, from the first tell it names on; a look with no answer is tried again after 1 min, then
+  at doubled distances up to an hour. A letter that comes back so rings only while a tell it
+  names is unread, its sender up and, for a question, no answer given; it stays readable. Its own writes go into the replica at once, unless they could not
   be written. Copies merge by event id, with no conflicts. If the hub answers `410` (its log was
   replaced), the host re-reads the whole log. Read commands (`ps`, `task ls/show`, `state`,
   `ui`) ask the hub and fall back to the replica only when the hub is unreachable, saying how
@@ -3760,6 +3766,29 @@ hook does not see runs unqueued, unless the script queues it itself.
 
 The guard passes everything when the binary is absent, and an exit 2 refusal still
 blocks the tool call when it is there.
+
+**A claude widened to no questions** (#2894; nothing marks one yet). Where the hook's environment
+holds `AGENT_FLEET_WIDE` (not empty) and the payload's `permission_mode` is `bypassPermissions`
+or absent, `hook bash` also refuses, each time naming the allowed form (`src/kill/wide.rs`):
+a delete (`rm`, `rmdir`, `unlink`, `shred`, `find` that deletes, `rsync --del…`) outside the
+tree (`CLAUDE_PROJECT_DIR`) and the scratch (`TMPDIR`), or of the tree, its `.git` or the scratch
+whole, links followed and globs matched on the disk; `TMPDIR` counts only when it is not `/`,
+`/tmp`, `/var/tmp` and holds neither the tree nor `HOME`; a delete over `ssh` or through `xargs`;
+`git push` that forces, deletes, mirrors, prunes, takes all branches or reaches the remote's
+default branch (where none is known, as for a URL: `main`, `master` and the default of each remote), and a bare push the config sends
+elsewhere; `git reset` and `clean` in a repository that is not its own; `gh pr merge`,
+`repo archive`, every `delete` of `gh` and a writing `gh api`; a `find` that deletes from above the
+tree's `.git` with no `-name`, `-path`, `-regex`, `-empty` or `-prune`; `git worktree remove` of another tree,
+`git branch -D`, `git stash drop|clear`; a target, destination or repository only the shell can
+say (of variables, `TMPDIR`, `CLAUDE_PROJECT_DIR`, `HOME` and `PWD` are expanded where the line
+does not set them); a line nested more than 4 deep; and a call it cannot read. `cd`, `git -C`,
+`env -C` and `sudo -D` are followed; `env -S` is refused, and after `sudo -i` the folder is not
+known. A clear beginning of a refused long option of git counts as that option. A line with a `#`
+is judged in each of the three readings, each with its own folder and branch. It reads
+`Monitor`'s `command` too. The hook of such an agent is matched on `Bash|exec|Monitor` and is
+`agent-fleet hook bash || exit 2`, so a missing or failing program refuses. Every other agent's
+hook and answers are unchanged. It guards against a slip; docs/GUIDE.md lists what it does not
+see.
 
 ## Every agent runs in herdr
 
