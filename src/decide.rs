@@ -238,7 +238,10 @@ const RULES: [Rule; 14] = [
         "a step only you can do",
         "what only the operator's own hands can do: a command as root, a press on their device",
     ),
-    rule(NEW_GOAL, "the yes to a new goal, its words, and its end"),
+    rule(
+        NEW_GOAL,
+        "the yes to a new goal and its words; a goal that is there already: `goal change` for new words, `goal close` for its end",
+    ),
     chat_rule(
         PRODUCT_CHOICE,
         "what users see, what to build, how it looks, its name; never access, guards, money, publishing or deleting",
