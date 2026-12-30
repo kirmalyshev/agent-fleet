@@ -921,10 +921,11 @@ roots; each reports the count and bytes freed.
 - The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
   as a patch first; the files git ignores are not. With commits that are not pushed it stays. So do
   not keep your own work there.
-- Programs left running in the background in a worktree that no agent uses, such as a preview server
-  whose terminal was closed. They can be stopped after 10 minutes. Programs you started in the
-  project's main folder are left alone. To keep one: run it in a terminal window that stays open,
-  not in the background.
+- Programs left running in the background, such as a preview server whose terminal was closed, in a
+  worktree that no agent uses: one in herdr's worktree folder, also one you made there, or one the
+  fleet made for an agent that has ended. They can be stopped after 10 minutes, in an ended agent's
+  worktree sooner. In your own worktrees elsewhere and in the project's main folder they are left
+  alone. To keep one: run it in a terminal window that stays open, not in the background.
 - When the disk is nearly full: build caches, which fill again by themselves.
 
 [Clean up worktrees](#clean-up-worktrees) has every condition.

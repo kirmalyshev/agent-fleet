@@ -121,9 +121,10 @@ you run setup.
 The fleet cleans up your project by itself:
   - Worktrees with no commit or checkout for 3 days are deleted, ignored files
     (.env) too, once the rest is pushed. Temporary ones and those of ended
-    agents go sooner; an agent's changes are saved first.
+    agents go sooner; an agent's uncommitted changes are saved first.
       To keep one:  git -C <its folder> worktree lock .
-  - Programs left in the background in worktrees no agent uses are stopped.
+  - Programs left in the background in herdr's and the fleet's worktrees are
+    stopped once no agent uses them.
 Your main project folder is never deleted.
 All the rules: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#what-the-fleet-cleans-up-by-itself
 ```
@@ -138,10 +139,11 @@ For you, not to read out: answer their questions about it from these rules.
 - The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
   as a patch first; the files git ignores are not. With commits that are not pushed it stays. So do
   not keep your own work there.
-- Programs left running in the background in a worktree that no agent uses, such as a preview server
-  whose terminal was closed. They can be stopped after 10 minutes. Programs you started in the
-  project's main folder are left alone. To keep one: run it in a terminal window that stays open,
-  not in the background.
+- Programs left running in the background, such as a preview server whose terminal was closed, in a
+  worktree that no agent uses: one in herdr's worktree folder, also one you made there, or one the
+  fleet made for an agent that has ended. They can be stopped after 10 minutes, in an ended agent's
+  worktree sooner. In your own worktrees elsewhere and in the project's main folder they are left
+  alone. To keep one: run it in a terminal window that stays open, not in the background.
 - When the disk is nearly full: build caches, which fill again by themselves.
 
 Where the patches are: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#where-saved-changes-are
