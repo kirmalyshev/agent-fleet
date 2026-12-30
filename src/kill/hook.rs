@@ -1792,10 +1792,23 @@ pub(super) mod tests {
             }
         }
         let cli = crate::cli::Cli::command();
-        let valued = |a: &&clap::Arg| a.get_action().takes_values() && a.get_long().is_some();
-        let long = |a: &clap::Arg| format!("--{}", a.get_long().unwrap());
-        let global: Vec<String> = cli.get_arguments().filter(valued).map(long).collect();
-        assert_eq!(global, OWN_VALUED);
+        // Short ones too: the reader knows none that takes a value.
+        let valued = |c: &clap::Command| -> Vec<String> {
+            let takes = |a: &&clap::Arg| a.get_action().takes_values() && !a.is_positional();
+            let name = |a: &clap::Arg| match (a.get_short(), a.get_long()) {
+                (None, Some(long)) => format!("--{long}"),
+                (short, long) => format!("-{short:?} --{long:?}"),
+            };
+            c.get_arguments().filter(takes).map(name).collect()
+        };
+        assert_eq!(valued(&cli), OWN_VALUED);
+        // An option of these themselves with a value: its value would be read as the program.
+        for path in [&["run"][..], &["hook"], &["hook", "statusline"]] {
+            let own = path
+                .iter()
+                .fold(&cli, |c, name| c.find_subcommand(name).unwrap());
+            assert_eq!(valued(own), [""; 0], "{path:?}: tell `behind_own`");
+        }
         let mut found = Vec::new();
         trailing(&cli, "", &mut found);
         let (read, text): (Vec<String>, Vec<String>) = found.into_iter().partition(|path| {
