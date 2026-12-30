@@ -17,6 +17,7 @@ mod hook;
 mod limited;
 mod mux_stop;
 mod queue;
+mod wide;
 
 #[cfg(target_os = "linux")]
 pub(crate) use hidden::{hides, own_hidden_host};
@@ -28,6 +29,7 @@ pub(crate) use limited::{
     TimedOut, limited, limited_cap, limited_filed, limited_in_group, limited_sync,
 };
 pub(crate) use queue::heavy_guard;
+pub(crate) use wide::{marked as wide_marked, refusal as wide_refusal};
 
 #[derive(Debug, Clone)]
 pub struct Proc {

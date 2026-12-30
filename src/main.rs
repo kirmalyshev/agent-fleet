@@ -367,9 +367,18 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         Err(why) => refuse(why),
                     }
                 } else {
+                    // Claude passes any exit but 2 (#2894).
+                    if read.is_err() && kill::wide_marked(&|k| std::env::var(k).ok()) {
+                        refuse("agent-fleet: the fleet's guard cannot read this tool call");
+                    }
                     read?;
                 }
                 if let Some(msg) = kill::hook(&input) {
+                    refuse(&msg);
+                }
+                // What a claude the fleet widened to no questions is refused beside that.
+                let env = |k: &str| std::env::var(k).ok();
+                if let Some(msg) = kill::wide_refusal(&input, &env, &git::untrusted) {
                     refuse(&msg);
                 }
                 let queue = paths

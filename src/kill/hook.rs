@@ -32,7 +32,7 @@ fn heredoc_marker(w: &str) -> Option<Option<String>> {
 
 /// Whether a `#` after `prev`, outside quotes and here-documents, opens a comment: only at the
 /// start of a word, so not in `a#b`, `$#` or `${#a}` (#2944).
-fn comment_starts(prev: Option<char>) -> bool {
+pub(super) fn comment_starts(prev: Option<char>) -> bool {
     matches!(
         prev,
         None | Some(' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')')
@@ -41,7 +41,7 @@ fn comment_starts(prev: Option<char>) -> bool {
 
 /// What a reading takes a `#` at the start of a word for.
 #[derive(Clone, Copy, PartialEq)]
-enum Hash {
+pub(super) enum Hash {
     /// A comment, but not where the shells have none: in `${…}`, `[[ … ]]` and `((…))`.
     Known,
     /// A comment wherever it stands: for where [`Hash::Known`] takes one of those to be open
@@ -67,7 +67,7 @@ fn commands(line: &str) -> Vec<Vec<String>> {
 }
 
 /// One reading of `line`.
-fn reading(line: &str, hash: Hash) -> Vec<Vec<String>> {
+pub(super) fn reading(line: &str, hash: Hash) -> Vec<Vec<String>> {
     let (mut cmds, mut cmd, mut word) = (Vec::new(), Vec::new(), String::new());
     let mut quoted = false;
     // Set after an unquoted redirect operator: the next word is its target, not an argument.
@@ -288,8 +288,11 @@ fn value_opts(wrapper: &str) -> &'static [&'static str] {
         "timeout" => &["-k", "-s"],
         "nice" => &["-n"],
         "exec" => &["-a"],
-        "sudo" | "doas" => &["-u", "-g", "-h", "-p", "-C"],
-        "env" => &["-u", "-S", "-C"],
+        "sudo" | "doas" => &[
+            "-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "--user", "--group",
+            "--chdir", "--chroot",
+        ],
+        "env" => &["-u", "-S", "-C", "--unset", "--chdir"],
         "stdbuf" => &["-i", "-o", "-e"],
         "xargs" => &["-n", "-s", "-P", "-I", "-i", "-L", "-d"],
         _ => &[],
@@ -304,7 +307,7 @@ fn is_duration(w: &str) -> bool {
     !num.is_empty() && num.parse::<f64>().is_ok() && matches!(unit, "" | "s" | "m" | "h" | "d")
 }
 /// Words that run the command after them.
-const WRAPPERS: &[&str] = &[
+pub(super) const WRAPPERS: &[&str] = &[
     "sudo", "doas", "nohup", "command", "builtin", "exec", "env", "nice", "setsid", "time",
     "timeout", "xargs", "stdbuf", "then", "do", "else", "if", "elif", "while", "until", "!",
 ];
@@ -314,12 +317,76 @@ pub(super) fn base(w: &str) -> &str {
     w.rsplit('/').next().unwrap_or(w)
 }
 
-fn is_assignment(w: &str) -> bool {
+pub(super) fn is_assignment(w: &str) -> bool {
     w.split_once('=').is_some_and(|(k, _)| {
         !k.is_empty()
             && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             && !k.starts_with(|c: char| c.is_ascii_digit())
     })
+}
+
+/// A simple command without the assignments and wrappers before it, and those assignments.
+pub(super) fn stripped(words: &[String]) -> (Vec<String>, &[String]) {
+    let mut w: &[String] = words;
+    let mut assigns: Vec<String> = Vec::new();
+    loop {
+        // `base` would cut `GIT_DIR=/r/.git` at its last `/`, so test the raw word.
+        match w.first().map(|s| {
+            if is_assignment(s) {
+                s.as_str()
+            } else {
+                base(s)
+            }
+        }) {
+            Some(f) if is_assignment(f) => {
+                assigns.push(w[0].clone());
+                w = &w[1..];
+            }
+            // `command -v|-V` asks where a program lives; it runs nothing.
+            Some("command") if matches!(w.get(1).map(String::as_str), Some("-v" | "-V")) => {
+                break;
+            }
+            Some(f) if WRAPPERS.contains(&f) => {
+                let opts = value_opts(f);
+                w = &w[1..];
+                while let Some(a) = w.first() {
+                    if a.starts_with('-') {
+                        let taken = if f == "env" {
+                            super::mux_stop::env_cleared(a, w.get(1), &mut assigns)
+                        } else {
+                            0
+                        };
+                        if taken > 0 {
+                            w = &w[taken.min(w.len())..];
+                            continue;
+                        }
+                        // Options that take a value lose it too: `sudo -u bob`, `exec -a x`,
+                        // `env -u FOO`, `timeout -k 2`.
+                        w = &w[if opts.contains(&a.as_str()) { 2 } else { 1 }.min(w.len())..];
+                    } else {
+                        if is_assignment(a) {
+                            assigns.push(a.clone());
+                        } else if !(a.parse::<f64>().is_ok() || is_duration(a)) {
+                            break;
+                        }
+                        w = &w[1..];
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    (assigns, w)
+}
+
+/// The line `ssh <options> <host> …` runs on that host.
+pub(super) fn ssh_line(w: &[String]) -> String {
+    let mut i = 1;
+    while let Some(a) = w.get(i).filter(|a| a.starts_with('-')) {
+        let takes = a.len() == 2 && "bcDEeFIiJLlmOopQRSWw".contains(&a[1..]);
+        i += if takes { 2 } else { 1 };
+    }
+    w.get(i + 1..).unwrap_or_default().join(" ")
 }
 
 /// Each simple command in `line` gets `hit` on its argv stripped of assignments and wrappers, and
@@ -347,55 +414,7 @@ pub(super) fn scan_cmds_full<T>(
         return None;
     }
     for words in commands(line) {
-        let mut w: &[String] = &words;
-        let mut assigns: Vec<String> = Vec::new();
-        loop {
-            // `base` would cut `GIT_DIR=/r/.git` at its last `/`, so test the raw word.
-            match w.first().map(|s| {
-                if is_assignment(s) {
-                    s.as_str()
-                } else {
-                    base(s)
-                }
-            }) {
-                Some(f) if is_assignment(f) => {
-                    assigns.push(w[0].clone());
-                    w = &w[1..];
-                }
-                // `command -v|-V` asks where a program lives; it runs nothing.
-                Some("command") if matches!(w.get(1).map(String::as_str), Some("-v" | "-V")) => {
-                    break;
-                }
-                Some(f) if WRAPPERS.contains(&f) => {
-                    let opts = value_opts(f);
-                    w = &w[1..];
-                    while let Some(a) = w.first() {
-                        if a.starts_with('-') {
-                            let taken = if f == "env" {
-                                super::mux_stop::env_cleared(a, w.get(1), &mut assigns)
-                            } else {
-                                0
-                            };
-                            if taken > 0 {
-                                w = &w[taken.min(w.len())..];
-                                continue;
-                            }
-                            // Options that take a value lose it too: `sudo -u bob`, `exec -a x`,
-                            // `env -u FOO`, `timeout -k 2`.
-                            w = &w[if opts.contains(&a.as_str()) { 2 } else { 1 }.min(w.len())..];
-                        } else {
-                            if is_assignment(a) {
-                                assigns.push(a.clone());
-                            } else if !(a.parse::<f64>().is_ok() || is_duration(a)) {
-                                break;
-                            }
-                            w = &w[1..];
-                        }
-                    }
-                }
-                _ => break,
-            }
-        }
+        let (assigns, w) = stripped(&words);
         let Some(first) = w.first().map(|s| base(s)) else {
             continue;
         };
@@ -412,12 +431,7 @@ pub(super) fn scan_cmds_full<T>(
         } else if first == "eval" {
             vec![w[1..].join(" ")]
         } else if first == "ssh" {
-            let mut i = 1;
-            while let Some(a) = w.get(i).filter(|a| a.starts_with('-')) {
-                let takes = a.len() == 2 && "bcDEeFIiJLlmOopQRSWw".contains(&a[1..]);
-                i += if takes { 2 } else { 1 };
-            }
-            vec![w.get(i + 1..).unwrap_or_default().join(" ")]
+            vec![ssh_line(w)]
         } else {
             w.iter()
                 .enumerate()

@@ -3761,6 +3761,29 @@ hook does not see runs unqueued, unless the script queues it itself.
 The guard passes everything when the binary is absent, and an exit 2 refusal still
 blocks the tool call when it is there.
 
+**A claude widened to no questions** (#2894; nothing marks one yet). Where the hook's environment
+holds `AGENT_FLEET_WIDE` (not empty) and the payload's `permission_mode` is `bypassPermissions`
+or absent, `hook bash` also refuses, each time naming the allowed form (`src/kill/wide.rs`):
+a delete (`rm`, `rmdir`, `unlink`, `shred`, `find` that deletes, `rsync --del…`) outside the
+tree (`CLAUDE_PROJECT_DIR`) and the scratch (`TMPDIR`), or of the tree, its `.git` or the scratch
+whole, links followed and globs matched on the disk; `TMPDIR` counts only when it is not `/`,
+`/tmp`, `/var/tmp` and holds neither the tree nor `HOME`; a delete over `ssh` or through `xargs`;
+`git push` that forces, deletes, mirrors, prunes, takes all branches or reaches the remote's
+default branch (where none is known, as for a URL: `main`, `master` and the default of each remote), and a bare push the config sends
+elsewhere; `git reset` and `clean` in a repository that is not its own; `gh pr merge`,
+`repo archive`, every `delete` of `gh` and a writing `gh api`; a `find` that deletes from above the
+tree's `.git` with no `-name`, `-path`, `-regex`, `-empty` or `-prune`; `git worktree remove` of another tree,
+`git branch -D`, `git stash drop|clear`; a target, destination or repository only the shell can
+say (of variables, `TMPDIR`, `CLAUDE_PROJECT_DIR`, `HOME` and `PWD` are expanded where the line
+does not set them); a line nested more than 4 deep; and a call it cannot read. `cd`, `git -C`,
+`env -C` and `sudo -D` are followed; `env -S` is refused, and after `sudo -i` the folder is not
+known. A clear beginning of a refused long option of git counts as that option. A line with a `#`
+is judged in each of the three readings, each with its own folder and branch. It reads
+`Monitor`'s `command` too. The hook of such an agent is matched on `Bash|exec|Monitor` and is
+`agent-fleet hook bash || exit 2`, so a missing or failing program refuses. Every other agent's
+hook and answers are unchanged. It guards against a slip; docs/GUIDE.md lists what it does not
+see.
+
 ## Every agent runs in herdr
 
 Agents are pane processes: the fleet knows an agent only because herdr hosts it. Two guards
