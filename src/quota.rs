@@ -421,6 +421,16 @@ mod tests {
         assert_eq!(q.windows[0].used_pct, 3.0);
     }
 
+    /// The report in tests/fixtures/quota (#2876): a status line that sent its week alone.
+    #[test]
+    fn claude_reads_the_windows_of_the_kept_report() {
+        let file =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quota/claude-week.json");
+        let q = claude("h", &file).unwrap();
+        let names: Vec<_> = q.windows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["week"]);
+    }
+
     #[test]
     fn claude_reads_the_statusline_file() {
         let stored = json!({ "read_at": "2026-10-17T10:00:00Z", "rate_limits": {

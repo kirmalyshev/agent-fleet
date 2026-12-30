@@ -1,0 +1,1 @@
+{"timestamp": "2026-09-30T23:13:42.926Z", "type": "event_msg", "payload": {"type": "token_count", "rate_limits": {"limit_id": "codex", "primary": {"used_percent": 96.0, "window_minutes": 300, "resets_at": 1790827684}, "secondary": {"used_percent": 35.0, "window_minutes": 10080, "resets_at": 1791066523}, "plan_type": "plus", "rate_limit_reached_type": null}}}

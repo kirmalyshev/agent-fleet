@@ -301,6 +301,30 @@ fn quota(host: &str, output: &str, read_at: DateTime<Utc>) -> Option<AgentQuota>
 mod tests {
     use super::*;
 
+    /// The reports in tests/fixtures/quota (#2876), one of them rebuilt, not real.
+    #[test]
+    fn agy_reads_the_windows_of_each_kept_report() {
+        let names = |report: &str| {
+            let q = quota("h", report, DateTime::UNIX_EPOCH).unwrap();
+            q.windows.into_iter().map(|w| w.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(include_str!("../../tests/fixtures/quota/agy-week.json")),
+            ["gemini week"]
+        );
+        assert_eq!(
+            names(include_str!(
+                "../../tests/fixtures/quota/agy-5h-week-rebuilt.json"
+            )),
+            [
+                "gemini week",
+                "gemini 5h",
+                "claude/gpt week",
+                "claude/gpt 5h"
+            ]
+        );
+    }
+
     #[test]
     fn agy_trusts_its_worktree_and_keeps_the_rest_of_its_settings() {
         let d = tempfile::tempdir().unwrap();
