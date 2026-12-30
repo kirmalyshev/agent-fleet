@@ -4741,6 +4741,8 @@ handoff checks its tree before `spawn.requested` (#779): on the agent's host the
 whether the recorded tree is live, elsewhere the host's scan in the fold does (once two scans ran
 since the spawn landed). A gone tree is refused, naming `--worktree <path>` (and the pane's own
 tree when it may go) and `--fresh`; both flags are refused while the recorded tree is live.
+`agent-fleet handoff --dry-run` builds the same request with the same checks and prints it instead
+of writing it (#2791); what the host checks when it takes a request is not known to it.
 `--worktree` takes only a live tree, by absolute path, that a fleet spawn of the repo made (so
 the replacement can retire it), that no other agent works in or a newer spawn holds, and that is
 clean unless the agent works in it; the host checks it again and also that it is a linked
