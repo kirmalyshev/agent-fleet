@@ -1445,6 +1445,15 @@ moves: a writer lifts its own, the root any, and the reviewer any that is not a 
 is sent once per kind, recipient and sha (a hold: per writer too; a same-kind tell naming the sha in
 the recipient's mail or this host's spool stops it). A `READY` written after an open `changes` at its sha is passed to that verdict's writer too (`READY again <time> from <implementer> at <sha>: ...`, #1386): no new reader starts, so the writer reads again; a writer that is gone leaves it to the `READY`'s lead, which is told instead. It needs no `gh`. The root coordinator is never told.
 
+The tick tells how a PR ended (#3051), once, to whoever sent its last READY (a plain worker, or the
+lead that wrote it): `MERGED`, ref `<repo>#<pr>`, `merged at <sha> by <agent> (<time>)`, or `outside
+the fleet` where no agent asked for the merge; a PR closed without one is a `REPORT` that begins `closed
+without a merge at <sha>`. It needs no CI and no `gh`: the end is the lifecycle's, by whatever way it
+came. An author that is gone is stood in for as below, then by the lead of that READY; with nobody up
+it is sent once somebody is. Nobody is told of a merge it asked for itself, nor where its mail holds a
+`MERGED` of that PR already, whoever wrote it. A merge that names nobody waits 2 min for the
+`merge.done` that may; one that ended 24 h ago is not told.
+
 The tick also tells what came after the merge (#2830), kind `CHANGES`, ref `<repo>#<pr>`: `late
 review by <reviewer>: <n findings|CHANGES> at <sha>, after the merge (<time>). ...`,
 or `and the PR was merged past it` for a `changes` that stood when it ended. It goes to the

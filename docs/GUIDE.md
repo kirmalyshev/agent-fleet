@@ -2933,6 +2933,9 @@ any profile, and then needs `--reason` too.
    batch leaves the PR out instead.
    A review or a `CHANGES` that comes after the merge does not undo it, but is not lost: it is
    kept with the PR, and the author's lead and whoever merged it are told of the findings.
+   Whoever sent the last `READY` hears once how the PR ended, merged or closed, at which commit and
+   by which agent or outside the fleet, also in a repository with no CI (#3051); not of a merge it
+   asked for itself.
    A lead or the root that sent the `READY` tell on its own PR, one no worker announced, is its
    author: neither it nor the agent that replaces it can approve it (#1265). A lead that passes
    its worker's `READY` on still can. Before the worker told it, `tell` refuses the lead's `READY`
