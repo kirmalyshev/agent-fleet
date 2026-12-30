@@ -808,7 +808,7 @@ impl Hub {
         // A withdrawal decides nothing, but it still closes someone's ask: only the asker, an
         // agent on its lead chain or the root coordinator may write it, and only while the ask
         // is undecided.
-        if let (Known::AskWithdrawn(_), Some(ask)) = (&e.body, &e.re)
+        if let (Known::AskWithdrawn(d), Some(ask)) = (&e.body, &e.re)
             && !from_chat
         {
             match self.state.asks.get(ask) {
@@ -828,6 +828,12 @@ impl Hub {
                         "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator; one about a PR's review rounds, also a lead of that work)",
                         e.actor.id
                     )));
+                }
+                // The person has pressed: without words of theirs it would erase the press, and the
+                // answer it changes (#2898).
+                Some(AskState::Pending(_)) if d.answer.is_none() => {
+                    let being = crate::state::BEING_ANSWERED;
+                    return Err(Reject::Conflict(format!("{ask} {being}")));
                 }
                 _ => {}
             }
@@ -9189,7 +9195,14 @@ console.log("ok");
             withdraw(&mut h, "agent:h/s/other", &ask),
             Err(Reject::Forbidden(_))
         ));
-        withdraw(&mut h, lead, &ask).unwrap();
+        // The hub takes none without words now (#2898); a log that has one folds as it did.
+        assert!(matches!(
+            withdraw(&mut h, lead, &ask),
+            Err(Reject::Conflict(_))
+        ));
+        let gone = serde_json::from_value(json!({ "reason": "stale" })).unwrap();
+        let gone = Envelope::new(agent(lead), "p", Known::AskWithdrawn(gone)).re(&ask);
+        h.append(gone.into_event()).unwrap();
         h.send_due(t0 + secs(5));
         assert!(h.state.asks[&ask].withdrawal().is_some());
         assert!(h.state.msgs().is_empty());
@@ -9379,6 +9392,67 @@ console.log("ok");
         .await;
         assert_eq!((status, &late["answer"]), (409, &json!("c")));
         assert!(late["at"].is_string() && late["now"].is_string());
+    }
+
+    /// #2898: over HTTP: a card in its Undo time, of a first press or of a change, is not
+    /// withdrawn without words; after the Undo it is, and after the send it is answered.
+    #[tokio::test]
+    async fn an_answer_in_its_undo_time_is_not_withdrawn_away() {
+        let lead = "agent:h/s/lead";
+        for (changes, undone) in [(false, true), (false, false), (true, true), (true, false)] {
+            let at = format!("a change: {changes}, undone: {undone}");
+            let shared: Shared = Arc::new(Mutex::new(hub()));
+            let ask = lead_asks(&mut shared.lock().unwrap(), lead, Level::DomainLead);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let http = reqwest::Client::new();
+            let post = async |path: &str, body: Value| {
+                let sent = http.post(format!("{base}{path}")).bearer_auth("tok");
+                let r = sent.json(&body).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap())
+            };
+            let withdraw = async || {
+                let data = json!({ "reason": "stale" });
+                let body = Known::AskWithdrawn(serde_json::from_value(data).unwrap());
+                let e = Envelope::new(agent(lead), "p", body).re(&ask);
+                let (status, said) = post("/events", serde_json::to_value(e).unwrap()).await;
+                (
+                    status,
+                    said["error"].as_str().unwrap_or_default().to_string(),
+                )
+            };
+            let card = || shared.lock().unwrap().state.asks[&ask].clone();
+            if changes {
+                let first = json!({ "ask": ask, "answer": "a" });
+                assert_eq!(post("/board/answer", first).await.0, 200, "{at}");
+            }
+            let mut press = json!({ "ask": ask, "answer": "b", "hold": true, "press": "p1" });
+            if changes {
+                press["replaces"] = "a".into();
+            }
+            let (status, first) = post("/board/answer", press).await;
+            assert_eq!(status, 200, "{at}: {first}");
+            let before = card();
+            assert_eq!(before.pending().unwrap().prior.is_some(), changes, "{at}");
+            let being = format!("{ask} {}", crate::state::BEING_ANSWERED);
+            assert_eq!(withdraw().await, (409, being), "{at}");
+            assert_eq!(card(), before, "{at}: the card is as it was");
+            let answered = (409, format!("{ask} is already answered"));
+            if undone {
+                let undo = json!({ "ask": ask, "held": first["held"] });
+                assert_eq!(post("/board/undo", undo).await.0, 200, "{at}");
+                match changes {
+                    true => assert_eq!(withdraw().await, answered, "{at}"),
+                    false => assert_eq!(withdraw().await.0, 200, "{at}"),
+                }
+            } else {
+                let late = chrono::Utc::now() + secs(6);
+                assert!(shared.lock().unwrap().send_due(late));
+                assert_eq!(withdraw().await, answered, "{at}");
+            }
+        }
     }
 
     /// #1496: the board's task field over HTTP: who gets it, one press once, what it refuses,

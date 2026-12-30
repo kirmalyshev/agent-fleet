@@ -152,6 +152,14 @@ impl State {
         (n.bytes().all(|c| c.is_ascii_digit()) && !n.starts_with('0')).then_some((repo, number))
     }
 
+    /// The reference [`State::referred_pr`] reads as the pull request `n` of `repo`.
+    pub(crate) fn pr_reference(&self, repo: &str, n: u64) -> String {
+        match self.numbers_apart(repo) {
+            true => format!("{repo}#pr{n}"),
+            false => format!("{repo}#{n}"),
+        }
+    }
+
     /// Whether `reference` is the pull request `<repo>#<pr>`.
     pub(crate) fn refers_to_pr(&self, reference: &str, repo: &str, pr: u64) -> bool {
         self.referred_pr(reference)

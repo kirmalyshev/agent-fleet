@@ -47,6 +47,10 @@ pub struct Ask {
     pub since: DateTime<Utc>,
 }
 
+/// What the hub's refusal of a withdrawal without words says of a card whose answer is in its
+/// Undo time; a host reads it as "later".
+pub const BEING_ANSWERED: &str = "is being answered: retry in a few seconds";
+
 /// The host's `--waiting-min` when not set, in minutes: the term of a reminder. The hub, which
 /// does not know a host's flag, reads it too.
 pub const WAITING_MIN: u64 = 10;
@@ -459,6 +463,8 @@ impl AskState {
                 why: d.why.clone(),
             })),
             (
+                // Pending without words too: the hub refuses to write one ([`BEING_ANSWERED`]), but a
+                // log that has it already must fold as it always did.
                 AskState::Open(ask)
                 | AskState::Passed(Passed { ask, .. })
                 | AskState::Pending(Pending { ask, .. }),

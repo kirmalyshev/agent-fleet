@@ -215,8 +215,9 @@ async fn operators_yes(
 ) -> Result<()> {
     let (repo, n) = (a.repo, a.pr);
     let all = cards(state, repo, n);
+    let name = state.pr_reference(repo, n);
     let card = format!(
-        "`agent-fleet ask <task> \"Merge {repo}#{n} at {head}?\" --ref {repo}#{n} --rule \"{RULE}\" --why \"...\"`"
+        "`agent-fleet ask <task> \"Merge {name} at {head}?\" --ref {name} --rule \"{RULE}\" --why \"...\"`"
     );
     // What a user sees is the lead's to judge. A merge card says it is such a change, whatever
     // its head and answer: from then on it needs the yes at this head.
@@ -585,6 +586,108 @@ mod tests {
                 assert!(said.contains(part), "{part}: {said}");
             }
         }
+    }
+
+    /// The command a refusal prints raises a card whose yes passes, also where the forge numbers
+    /// issues and pull requests apart.
+    #[tokio::test]
+    async fn the_printed_ask_raises_a_card_that_can_approve() {
+        for (apart, name) in [(false, "o/r#7"), (true, "o/r#pr7")] {
+            let mut state = State::default();
+            if apart {
+                state.numbers_apart.insert("o/r".into());
+            }
+            let said = held(&state, "o/r", 7, HEAD).await.unwrap_err().to_string();
+            let question = said.split('"').nth(1).unwrap();
+            let reference = said
+                .split("--ref ")
+                .nth(1)
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap();
+            assert_eq!(reference, name, "{said}");
+            assert_eq!(question, format!("Merge {name} at {HEAD}?"));
+            for e in a_card("a1", "this head", "yes", 0) {
+                let mut raw = serde_json::to_value(&e).unwrap();
+                if raw["type"] == "ask.raised" {
+                    raw["data"]["question"] = question.into();
+                    raw["data"]["reference"] = reference.into();
+                } else {
+                    raw["data"]["approves"] = question.into();
+                }
+                state.apply(&serde_json::from_value(raw).unwrap());
+            }
+            held(&state, "o/r", 7, HEAD).await.unwrap();
+        }
+    }
+
+    /// #2898: a no that is being changed cannot be withdrawn away: the merge stays held.
+    #[tokio::test]
+    async fn a_no_being_changed_holds_through_a_withdrawal() {
+        let hub = crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(hub, "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let post = async |path: &str, body: serde_json::Value| {
+            let sent = http.post(format!("{base}{path}")).bearer_auth("tok");
+            let r = sent.json(&body).send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        };
+        let machine = Config::default();
+        let checkout = || -> Result<std::path::PathBuf> { panic!("no carry is asked for") };
+        let ask = asked(&machine, &checkout, "o/r", 7, HEAD);
+        let refused = async |at: &str| {
+            let r = http.get(format!("{base}/state")).bearer_auth("tok").send();
+            let state: State = r.await.unwrap().json().await.unwrap();
+            for mode in [MergeMode::Visible, MergeMode::Ask] {
+                let mut proven = HashSet::new();
+                let got =
+                    operators_yes(&ask, mode, &state, "main", HEAD, &mut proven, &|_| {}).await;
+                assert!(got.is_err(), "{at}: {mode:?}");
+            }
+        };
+        let event = |kind: &str, data: serde_json::Value, re: Option<&str>| {
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            };
+            let body = serde_json::json!({"type": kind, "data": data});
+            let body = serde_json::from_value::<crate::event::Known>(body).unwrap();
+            let e = crate::event::Envelope::new(actor, "p", body).task("task:p/1");
+            match re {
+                Some(re) => e.re(re),
+                None => e,
+            }
+        };
+        let raised = event(
+            "ask.raised",
+            serde_json::json!({"question": format!("Merge o/r#7 at {HEAD}?"),
+                "reference": "o/r#7", "rule": RULE}),
+            None,
+        );
+        let id = raised.id.clone();
+        let sent = post("/events", serde_json::to_value(raised).unwrap()).await;
+        assert_eq!(sent.0, 200, "{}", sent.1);
+        let no = serde_json::json!({"ask": id, "answer": "Not yet", "approve": false});
+        assert_eq!(post("/board/answer", no).await.0, 200);
+        refused("answered no").await;
+        let yes = serde_json::json!({"ask": id, "answer": "Approve this merge", "approve": true,
+            "replaces": "Not yet", "hold": true, "press": "p1"});
+        let (status, said) = post("/board/answer", yes).await;
+        assert_eq!(status, 200, "{said}");
+        refused("being changed").await;
+        let gone = event(
+            "ask.withdrawn",
+            serde_json::json!({"reason": "stale"}),
+            Some(&id),
+        );
+        let (status, said) = post("/events", serde_json::to_value(gone).unwrap()).await;
+        assert_eq!(status, 409, "{said}");
+        assert!(said.contains(crate::state::BEING_ANSWERED), "{said}");
+        refused("after the withdrawal").await;
     }
 
     /// #2898: from the board's own route through the hub to the merge: `approve: true` on the
