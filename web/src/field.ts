@@ -115,6 +115,9 @@ export function groupsOf(items: Item[], by: By, colors: Map<string, string>): Gr
   ].filter(g => g.total > 0);
 }
 
+/** The days of the period a kind is held for: one before its first day is not a day with nothing. */
+export const heldDays = (field: Field, since?: string | null): string[] => daysOf(field.from, field.to).filter(day => !since || day >= since);
+
 export function daysOf(from: string, to: string): string[] {
   const days = [];
   for (let at = Date.parse(from); at <= Date.parse(to); at += 86_400_000) days.push(new Date(at).toISOString().slice(0, 10));

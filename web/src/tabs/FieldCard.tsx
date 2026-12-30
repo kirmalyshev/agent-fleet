@@ -10,7 +10,7 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
-import {colorsOf, daysOf, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
+import {colorsOf, heldDays, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
 import {dayName, type Told} from '../freed.ts';
 import {count} from '../tokens.ts';
 import {idOf} from './NamesCard.tsx';
@@ -210,15 +210,13 @@ export function FieldCard({field, disk, note, most, view, setView}: {field: Fiel
     reset();
   }
 
-  const week = daysOf(field.from, field.to);
-  // A day before the disk was measured is not a day nothing was cleared.
   const measured = disk?.measured?.since?.slice(0, 10);
-  const days = view === 'disk' && measured ? week.filter(day => day >= measured) : week;
+  const since = view === 'disk' ? measured : field.since[view === 'work' ? 'changes' : view];
+  const days = heldDays(field, since);
   const {tokens} = field;
   const splits = by === 'team' ? tokens.teams : tokens.projects;
   const splitOf = (group: Group) => (group.key === undefined ? undefined : splits.find(s => s.name === group.key));
-  const since = view === 'disk' ? measured : field.since[view === 'work' ? 'changes' : view];
-  const period = since && since > field.from ? `since ${dayName(since, false)}` : `in the last ${week.length} days`;
+  const period = since && since > field.from ? `since ${dayName(since, false)}` : `in the last ${days.length} days`;
   const about = VIEWS.find(v => v.view === view)!;
   const tiles = tilesOf(field);
   const cut = Object.entries(field.left_out ?? {}).map(([list, n]) => `${n} ${list}`);

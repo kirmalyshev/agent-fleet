@@ -92,7 +92,11 @@ for (const [name, options] of [['390', phone], ['1440', wide], ['1280', {viewpor
       await tab.getByRole('radio', {name: '30 days'}).click();
       await work.getByText('310').waitFor();
       await tab.getByText('21 February to 22 March').waitFor();
-      assert.equal(await tab.getByRole('group', {name: /^(today|\d+ (Feb|Mar)): /}).count(), 30);
+      assert.equal(await tab.getByRole('group', {name: /^(today|\d+ (Feb|Mar)): /}).count(), 22, 'changes are held since 1 March');
+      const rows = await tab.getByRole('row').getByRole('rowheader').allInnerTexts();
+      assert.deepEqual([rows.length, rows[0]], [22, '1 Mar 2026'], 'the table for screen readers begins there too');
+      await tab.getByText(/^Counted since 1 Mar\./).waitFor();
+      assert.equal(await tab.getByRole('link', {name: /that asked you$/}).count(), 0);
       assert.deepEqual(await overflow(tab), []);
       await tab.getByRole('radio', {name: 'All', exact: true}).click();
       await work.getByText('702').waitFor();

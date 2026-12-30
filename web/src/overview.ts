@@ -99,6 +99,13 @@ export function fromOf(did: Did, field: Field, span: Span): string {
   return Object.entries(did.kinds?.since ?? {}).flatMap(([kind, day]) => (day && kind !== 'log' ? [day] : [])).sort()[0] ?? field.from;
 }
 
+/** The day from which a task that asked the person can be told from one that did not, where the period holds days
+ * before it: then nothing is said of the two. A log that began later lacks nothing. */
+export function cardsFrom(did: Did, field: Field, span: Span): string | undefined {
+  const {cards, log} = did.kinds?.since ?? {};
+  return cards && log && cards > log && cards > fromOf(did, field, span) ? cards : undefined;
+}
+
 /** Whether the squares have two days to show: before that there is nothing to compare. */
 export const hasDays = (field: Field) => Object.values(field.since).some(day => !!day && day < field.to);
 
@@ -121,9 +128,9 @@ export function overviewOf(did: Did, field: Field, disk: Told | null, span: Span
   const freedLate = measured && measured > from ? ` since ${longDay(measured)}` : '';
   const boxes: (Box | false | undefined)[] = [
     p.saved && time(p.saved),
-    p.settled.all > 0 && {name: 'Attention saved', to: 'settled', big: n(p.settled.all), unit: `${p.settled.all === 1 ? 'question' : 'questions'} settled without you${late('settled')}`, small: asked ? `${n(asked)} came to you` : ''},
-    bytes > 0 && {name: 'Space freed', to: 'folders', big: freed, unit: `${unit}${freedLate}`, small: p.folders ? `${of(p.folders, 'agent’s folder', 'agents’ folders')} and other leftovers` : ''},
-    p.tasks > 0 && work(p, p.merged ?? all(field, 'changes'), !late('cards'), after(did.since?.merges)),
+    p.settled.all > 0 && {name: 'Attention saved', to: 'settled', big: n(p.settled.all), unit: `${p.settled.all === 1 ? 'question' : 'questions'} settled without you${late('settled')}`, small: asked && !late('settled') ? `${n(asked)} came to you` : ''},
+    bytes > 0 && {name: 'Space freed', to: 'folders', big: freed, unit: `${unit}${freedLate}`, small: p.folders ? `${of(p.folders, 'agent’s folder', 'agents’ folders')}${late('folders') && `${late('folders')},`} and other leftovers` : ''},
+    p.tasks > 0 && work(p, p.merged ?? all(field, 'changes'), !cardsFrom(did, field, span), after(did.since?.merges)),
     p.decisions && p.decisions.product > 0 && decisions(p.decisions, late('decisions')),
     p.goals_reached > 0 ? {name: 'Goals', to: 'goals', big: n(p.goals_reached), unit: 'reached', small: open ? `${n(open)} open` : ''}
       : open > 0 && {name: 'Goals', to: 'goals', big: n(open), unit: 'open', small: span === 'all' ? 'none reached yet' : 'none reached in these days'},

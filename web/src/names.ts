@@ -22,6 +22,8 @@ export type Kind = {
   id: string; title: string; isPart?: boolean; n: number; lines: Line[]; all: string; ask?: List;
   /** A second way in: only the lines with a mark. */
   marked?: string;
+  /** Before this day no line has a mark: it cannot be known. */
+  marksFrom?: string;
   /** Its order, where that is not by time. */
   first?: 'largest';
 };
@@ -34,7 +36,7 @@ const when = (at: string, today: string) => `${at.slice(0, 10) === today ? 'Toda
 const joined = (...parts: (string | undefined | false)[]) => parts.filter(Boolean).join(' · ');
 
 /** One row of the hub's as a line. */
-export function lineOf(list: List, row: NameRow, today: string): Line {
+export function lineOf(list: List, row: NameRow, today: string, marksFrom = ''): Line {
   const key = `${row.id} ${row.at}`;
   const at = when(row.at, today);
   const name = row.text ?? row.id;
@@ -44,7 +46,7 @@ export function lineOf(list: List, row: NameRow, today: string): Line {
     case 'goals_open': return {key, name, href: goalAddress(row.id), about: joined(row.by && `${row.by} leads it`, `since ${dayName(row.at.slice(0, 10), false)}`)};
     case 'goals_reached': return {key, name, href: goalAddress(row.id), about: joined(at, row.project)};
     case 'decisions': return {key, name: row.text ?? 'A question whose text is no longer kept', about: joined(at, row.project), said: row.said && `Your answer: ${row.said}`};
-    case 'tasks': return {key, name, href, mark: row.asked_you ? 'asked you' : undefined, about: joined(at, row.project)};
+    case 'tasks': return {key, name, href, mark: row.asked_you && row.at.slice(0, 10) >= marksFrom ? 'asked you' : undefined, about: joined(at, row.project)};
     case 'reports': return {key, name, href, about: joined(at, row.project), said: row.said && `Report: ${row.said}`};
     case 'tokens': return {key, name, href, about: joined(`${count(row.tokens ?? 0)}${row.price ? `, ${row.price}` : ''}`, row.project)};
     case 'folders': return {key, name: row.id, about: joined(at, row.project, row.bytes !== undefined && size(row.bytes))};
@@ -72,14 +74,15 @@ export function mostOf(names: Names | null, today: string): Kind | null {
   };
 }
 
-/** The lists in their order. `period`: of the same days, for how many tasks asked the person. */
-export function kindsOf(names: Names, today: string, period?: Period): Kind[] {
+/** The lists in their order. `period`: of the same days, for how many tasks asked the person; `marksFrom`: the day
+ * from which that is known, where the period begins before it. */
+export function kindsOf(names: Names, today: string, period?: Period, marksFrom?: string): Kind[] {
   const hub = (list: List, id: string, title: string, all: string, isPart?: boolean): Kind | false => {
     const of = names.lists[list];
-    return !!of && {id, title, isPart, n: of.n, lines: of.rows.map(row => lineOf(list, row, today)), all, ask: of.n > of.rows.length ? list : undefined};
+    return !!of && {id, title, isPart, n: of.n, lines: of.rows.map(row => lineOf(list, row, today, marksFrom)), all, marksFrom, ask: of.n > of.rows.length ? list : undefined};
   };
   const {goals_reached, goals_open, tasks, reports, changes, sent_back} = names.lists;
-  const asked = period ? period.tasks - period.without_card : 0;
+  const asked = period && !marksFrom ? period.tasks - period.without_card : 0;
   const finished = hub('tasks', 'tasks', tasks?.n === 1 ? 'Task finished' : 'Tasks finished', `All ${n(tasks?.n ?? 0)} tasks finished`);
   const kinds: (Kind | false)[] = [
     hub('goals_reached', 'goals', 'Goals reached', `All ${n(goals_reached?.n ?? 0)} goals reached`),

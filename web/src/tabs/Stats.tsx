@@ -7,7 +7,7 @@ import {useState} from 'react';
 import type {Field, View} from '../field.ts';
 import type {Told} from '../freed.ts';
 import {kindsOf, mostOf, type Names} from '../names.ts';
-import {daysIn, daysSaid, fromOf, hasDays, overviewOf, periodOf, type Did, type Span} from '../overview.ts';
+import {cardsFrom, daysIn, daysSaid, fromOf, hasDays, overviewOf, periodOf, type Did, type Span} from '../overview.ts';
 import {Page} from '../Page.tsx';
 import {askError, askStatus, isSettled, useAsked} from '../useAsked.ts';
 import {FieldCard} from './FieldCard.tsx';
@@ -34,7 +34,7 @@ export function StatsTab({title, board, token}: TabProps) {
   const isReady = field && (did || isSettled('/did', token)) && (disk || isSettled('/disk', token));
   const overview = did && field && overviewOf(did, field, disk, span);
   // A hub from before the lists has no card of them, and its boxes lead nowhere.
-  const kinds = field && names ? kindsOf(names, field.to, periodOf(did, span)) : [];
+  const kinds = field && names ? kindsOf(names, field.to, periodOf(did, span), did ? cardsFrom(did, field, span) : undefined) : [];
   const most = field && mostOf(names, field.to);
   const narrow = useMediaQuery('(max-width: 640px)');
   // On the first day the boxes say it all. A hub with no boxes always has its squares.

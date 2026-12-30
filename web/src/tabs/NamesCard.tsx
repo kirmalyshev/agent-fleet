@@ -80,7 +80,7 @@ export function KindRows({kind, today, days, token, narrow}: {kind: Kind; today:
   const {ask} = kind;
   const path = `/did/names?${days ? `days=${days}&` : ''}list=${ask}`;
   const rest = useAsked<Names>(path, token, 300_000, !!ask && shown !== 'newest');
-  const got = ask && rest?.lists[ask]?.rows.map(row => lineOf(ask, row, today));
+  const got = ask && rest?.lists[ask]?.rows.map(row => lineOf(ask, row, today, kind.marksFrom));
   const every = ask ? got : kind.lines;
   const lines = (shown === 'newest' ? null : shown === 'marked' ? every?.filter(line => line.mark) : every) ?? kind.lines.slice(0, NEWEST);
   // The hub gives the newest of a very long list alone.

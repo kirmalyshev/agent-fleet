@@ -72,7 +72,7 @@ const week = {
 };
 export const didOf = (): Did => ({since: {merges: '2026-03-01'}, kinds: {
   goals_open: 2,
-  since: {log: '2026-01-04', tasks: '2026-01-05', cards: '2026-02-25', settled: '2026-03-02', sent_back: '2026-01-05', hung: '2026-01-05', handed: '2026-01-05', closed: '2026-01-05', folders: '2026-01-05', decisions: '2026-01-05', tokens: '2026-01-05'},
+  since: {log: '2026-01-04', tasks: '2026-01-05', cards: '2026-02-25', settled: '2026-03-02', sent_back: '2026-01-05', hung: '2026-01-05', handed: '2026-01-05', closed: '2026-01-05', folders: '2026-03-03', decisions: '2026-01-05', tokens: '2026-01-05'},
   periods: [
     week,
     {...week, days: 30, tasks: 310, without_card: 290, merged: 1240, asked: 150, tokens: 70_000_000},

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {daysSaid, fromOf, hasDays, overviewOf, type Did, type Period} from '../src/overview.ts';
+import {cardsFrom, daysSaid, fromOf, hasDays, overviewOf, type Did, type Period} from '../src/overview.ts';
 import {didOf, diskOf, fieldOf, MONTH} from './fieldFixture.ts';
 
 const nothing: Period = {days: 7, tasks: 0, without_card: 0, settled: {all: 0, apart: 0}, sent_back: {all: 0, apart: 0}, hung: {all: 0, apart: 0}, handed: 0, closed: 0, folders: 0, goals_reached: 0};
@@ -85,13 +85,15 @@ test('rows the hub left out are counted, and answers of no listed rule are said'
 test('a longer span says the first day of what the log holds shorter, and no number it cannot know', () => {
   const said = (span: '30' | 'all') => {
     const {boxes, row} = overviewOf(didOf(), fieldOf(MONTH), diskOf(), span)!;
-    return {settled: boxes[1].unit, work: `${boxes[3].big}: ${boxes[3].small}`, freed: boxes[2].unit, row: row.map(small => small.text)};
+    return {settled: `${boxes[1].unit}|${boxes[1].small}`, folders: boxes[2].small, work: `${boxes[3].big}: ${boxes[3].small}`, freed: boxes[2].unit, row: row.map(small => small.text)};
   };
-  assert.equal(said('30').settled, 'questions settled without you since 2 March');
+  // Six days of the one are not set beside thirty of the other.
+  assert.equal(said('30').settled, 'questions settled without you since 2 March|');
   // Before 25 February no task can be said to have had no card.
   assert.equal(said('30').work, '310: 1,240 changes merged since 1 March');
   assert.equal(said('all').work, '702: 2,810 changes merged since 1 March');
   assert.equal(said('30').freed, 'GB since 16 March');
+  assert.equal(said('30').folders, '35 agents’ folders since 3 March, and other leftovers');
   assert.deepEqual(said('all').row.slice(0, 2), ['151M tokens written', '38 agents closed']);
   assert.equal(fromOf(didOf(), fieldOf(MONTH), 'all'), '2026-01-05');
 });
@@ -107,4 +109,16 @@ test('of the whole log no goal is reached yet, of some days none in them', () =>
   for (const period of did.kinds!.periods) period.goals_reached = 0;
   const goals = (span: '30' | 'all') => overviewOf(did, fieldOf(MONTH), diskOf(), span)!.boxes.find(box => box.name === 'Goals')!.small;
   assert.deepEqual([goals('30'), goals('all')], ['none reached in these days', 'none reached yet']);
+});
+
+test('a task without a question is told from one with, but for days before that was known', () => {
+  const small = (since: Record<string, string>, field = fieldOf()) => {
+    const did = didOf();
+    did.kinds!.since = since;
+    return [overviewOf(did, field, diskOf(), field.from === MONTH[0] ? '30' : '7')!.boxes.find(box => box.name === 'Work done')!.small.includes('without a question'), cardsFrom(did, field, field.from === MONTH[0] ? '30' : '7')];
+  };
+  assert.deepEqual(small({log: '2026-01-04', cards: '2026-02-25'}), [true, undefined]);
+  assert.deepEqual(small({log: '2026-01-04', cards: '2026-03-18'}), [false, '2026-03-18'], '7 days that begin before it');
+  assert.deepEqual(small({log: '2026-01-04', cards: '2026-02-25'}, fieldOf(MONTH)), [false, '2026-02-25']);
+  assert.deepEqual(small({log: '2026-03-10', cards: '2026-03-10'}, fieldOf(MONTH)), [true, undefined], 'a younger fleet lacks nothing');
 });

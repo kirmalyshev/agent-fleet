@@ -521,7 +521,8 @@ impl Period {
 }
 
 /// Before this day a card mostly named the task of the agent that raised it, not the one it was
-/// about, so tasks look as if they had none.
+/// about, so tasks look as if they had none. It is the day this program changed: a fleet that
+/// updated later has a few days counted too many.
 fn cards_named_from() -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 12, 23).expect("a day of the calendar")
 }

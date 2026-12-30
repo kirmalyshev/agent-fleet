@@ -48,3 +48,12 @@ test('only a web address of a task becomes a link', () => {
     assert.equal(lineOf(list, {id: 'a', at, url: 'https://a.example/1'}, TODAY).href, 'https://a.example/1');
   }
 });
+
+test('who asked you is said of no day before it was known', () => {
+  const row = (id: string, day: string) => ({id, at: `${day}T09:00:00Z`, asked_you: true});
+  const lists = {tasks: {n: 9, rows: [row('b', '2026-02-25'), row('a', '2026-02-24')]}};
+  const month = kindsOf({lists}, TODAY, week, '2026-02-25')[0]!;
+  assert.deepEqual([month.marked, month.lines.map(line => line.mark)], [undefined, ['asked you', undefined]]);
+  const known = kindsOf({lists}, TODAY, week)[0]!;
+  assert.deepEqual([known.marked, known.lines.map(line => line.mark)], ['The 8 that asked you', ['asked you', 'asked you']]);
+});
