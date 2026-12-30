@@ -1,8 +1,8 @@
 ## A new goal starts with an interview
 
 Only where your brief or your `GO` says `interview first`; a goal open before goes on as it was.
-Took over a goal and `agent-fleet decisions <goal>` shows answers of an interview but no yes to its
-summary: ask the coordinator before any work.
+Took over a goal (`HANDOFF` in your brief) that has no yes to a summary on record
+(`agent-fleet decisions <goal>`) and no task but yours: ask the coordinator before any work.
 Until the person says yes to your summary: no new task, no design, no new agent. The program does not
 check this yet: you hold it.
 
