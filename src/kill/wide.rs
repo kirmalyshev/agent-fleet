@@ -6,26 +6,23 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::program::start::{SCRATCH, TREE, WIDE as MARK};
+
 use super::hook::{
     Hash, SHELLS, WRAPPERS, base, comment_starts, reading, resolved, ssh_line, stripped,
 };
-
-/// The mark the fleet's own start puts in the agent's environment. A command the agent runs
-/// cannot change what its hook, a child of claude, reads.
-pub(crate) const MARK: &str = "AGENT_FLEET_WIDE";
 
 /// Runs git in a folder. The caller passes it in: `git` uses this module, not the other way.
 pub(crate) type Git = dyn Fn(&Path, &[&str]) -> std::process::Command;
 
 /// The refusal of this call, or `None`: it passes, or the level does not hold for this caller.
-/// Everything it cannot read is refused.
+/// Everything it cannot read is refused. `agy`: Antigravity's call, whose hook line names its tree.
 pub(crate) fn refusal(
     stdin: &str,
     env: &dyn Fn(&str) -> Option<String>,
     git: &Git,
     agy: bool,
 ) -> Option<String> {
-    let _ = agy;
     if !marked(env) {
         return None;
     }
@@ -63,7 +60,7 @@ pub(crate) fn refusal(
     let hows = [Hash::Known, Hash::Comment, Hash::Word];
     let hows = &hows[..if line.contains('#') { 3 } else { 1 }];
     hows.iter()
-        .find_map(|&how| Judge::new(env, git, how).line_refusal(line, cwd.clone()))
+        .find_map(|&how| Judge::new(env, git, how, agy).line_refusal(line, cwd.clone()))
 }
 
 /// Whether the fleet's start marked the agent this hook runs for.
@@ -418,15 +415,21 @@ struct Judge<'a> {
     /// How many deletes were met, so a `find` knows whether its `-exec` is one.
     deletes: usize,
     how: Hash,
+    agy: bool,
 }
 
 impl<'a> Judge<'a> {
-    fn new(env: &'a dyn Fn(&str) -> Option<String>, run_git: &'a Git, how: Hash) -> Self {
+    fn new(
+        env: &'a dyn Fn(&str) -> Option<String>,
+        run_git: &'a Git,
+        how: Hash,
+        agy: bool,
+    ) -> Self {
         let dir = |k: &str| {
             let v = env(k).filter(|v| Path::new(v).is_absolute())?;
             resolved(Path::new(&v))
         };
-        let tree = dir("CLAUDE_PROJECT_DIR");
+        let tree = dir(if agy { TREE } else { "CLAUDE_PROJECT_DIR" });
         let home = dir("HOME");
         // Its own only when it is the agent's alone.
         let scratch = dir("TMPDIR").filter(|t| {
@@ -437,7 +440,9 @@ impl<'a> Judge<'a> {
                 .into_iter()
                 .flatten()
                 .any(|d| d.starts_with(t));
-            !shared && !holds
+            // A hook run from a server agents share may have another one's.
+            let own = !agy || dir(SCRATCH).as_ref() == Some(t);
+            !shared && !holds && own
         });
         Judge {
             env,
@@ -448,6 +453,7 @@ impl<'a> Judge<'a> {
             git_at: Vec::new(),
             deletes: 0,
             how,
+            agy,
         }
     }
 
@@ -654,6 +660,8 @@ impl<'a> Judge<'a> {
             return None;
         }
         match name {
+            // Not a name agy's shell has, whatever its hook was left with.
+            "CLAUDE_PROJECT_DIR" if self.agy => None,
             "PWD" => at.cwd.as_ref()?.to_str().map(String::from),
             _ => (self.env)(name).filter(|v| !v.is_empty()),
         }
