@@ -20,6 +20,7 @@ pub(super) const FACTS: Facts = Facts {
     opener: "xdg-open",
     caches: ".cache",
     tool_caches: &[],
+    socket_path_max: 107,
     tmp: &["/tmp"],
     tmpdir_is_apps: false,
     apple_devices: false,

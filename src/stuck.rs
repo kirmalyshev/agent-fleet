@@ -190,7 +190,7 @@ fn task_closed(s: &State, id: &str) -> bool {
 /// typed `Stop` (`program` set), or for Devin, which has no hooks, the account-level quota
 /// read (`agent.quota` exhausted) while it sits idle. A screen-read record (`program` unset)
 /// is the check's own output, not an input — it names no cause of its own.
-fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Cause> {
+pub(crate) fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Cause> {
     match s.episodes.get(id) {
         // A record speaks for the turn it arrived in: anything older than the last
         // working stretch is a replay, not a live cause.
@@ -270,6 +270,19 @@ fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Ca
             None
         }
     }
+}
+
+/// Whether a prompt of `kind`'s own program stands on `screen` (#2891): a permission or trust
+/// question, or a question it puts to a person. A limit's choice is none.
+pub(crate) fn prompt_open(kind: &str, screen: &str) -> bool {
+    use crate::event::StuckCause::{Account, Quota, RateLimit};
+    let limit = stuck_cause(Some(kind), screen, None, Utc::now())
+        .is_some_and(|c| matches!(c.kind, Quota | RateLimit | Account));
+    let blocking = crate::program::screen::blocking_screen(Some(kind), screen)
+        .is_some_and(|c| c != SWITCH_PICKER_CAUSE);
+    let own = crate::program::screen::prompt_reader(kind)
+        .is_some_and(|read| read(screen) == Some(AgentState::Blocked));
+    !limit && (crate::program::screen::dialog_open(screen) || blocking || own)
 }
 
 /// What a limit notice on a screen says beside the limit already recorded for its agent.
@@ -920,6 +933,8 @@ pub(crate) fn background_shell(screen: &str) -> bool {
 #[derive(Default)]
 pub struct AgyLogs {
     offsets: HashMap<String, u64>,
+    /// The lives whose start was read for its sandbox (#2890).
+    sandbox_read: HashSet<(String, String)>,
     reported: HashMap<String, DateTime<Utc>>,
 }
 
@@ -973,6 +988,93 @@ fn agy_quota_line(line: &str) -> Option<&str> {
     line.get(at..).map(str::trim)
 }
 
+/// How much of a log holds what agy says as it starts.
+const AGY_START: u64 = 64 * 1024;
+
+/// What the start of an agy log says of the sandbox `--mode auto` needs (#2890): `Some(Some(why))`
+/// it is not there, `Some(None)` the mode was asked for and nothing says so, `None` it says nothing
+/// of it (another mode, or not yet written). A line still being written is no evidence.
+fn agy_sandbox(start: &str) -> Option<Option<&str>> {
+    let start = &start[..start.rfind('\n').map_or(0, |end| end + 1)];
+    let asked = start.contains("--mode: overriding agent mode to auto");
+    let why = start.lines().find_map(|line| {
+        let (_, why) = line.split_once("Terminal sandbox unavailable:")?;
+        Some(why.trim())
+    });
+    match why {
+        Some(why) if asked => Some(Some(why)),
+        _ => asked.then_some(None),
+    }
+}
+
+/// #2890: reads once a life whether the agent `id` got the sandbox it asked for, says it to the
+/// log and, where it did not, to who leads it. A start that has one clears its host's record.
+async fn agy_start(
+    host: &Host,
+    state: &State,
+    logs: &mut AgyLogs,
+    id: &str,
+    path: &std::path::Path,
+) {
+    use std::io::Read;
+    let Some(a) = state.agents.get(id) else {
+        return;
+    };
+    let key = (id.to_string(), a.life.clone());
+    // A restarted host reads it again: what was said of this life stands.
+    let said = state
+        .permission_asks
+        .get(id)
+        .is_some_and(|p| p.life == a.life && p.unsandboxed);
+    if said || logs.sandbox_read.contains(&key) {
+        return;
+    }
+    let mut start = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(AGY_START).read_to_end(&mut start));
+    if read.is_err() {
+        return;
+    }
+    let start = String::from_utf8_lossy(&start);
+    match agy_sandbox(&start) {
+        Some(Some(why)) => {
+            let why: String = why.chars().take(240).collect();
+            if !publish_signal(host, id, "sandbox", Some(why.clone())).await {
+                return;
+            }
+            let m = sandbox_tell(state, id, &why);
+            host.publish(host.presence(Known::MsgSent(m))).await;
+        }
+        // Once it has worked its start is written: no sandbox line, or no word of the mode,
+        // is its answer too. Before that agy may not have written the rest.
+        said if a.worked.is_some() => {
+            let stale = said == Some(None) && state.no_sandbox.contains_key(&a.host);
+            if stale && !publish_signal(host, id, "sandbox", None).await {
+                return;
+            }
+        }
+        _ => return,
+    }
+    logs.sandbox_read.insert(key);
+}
+
+/// #2890: the one tell of a life that asks at each command; its reference marks it told.
+fn sandbox_tell(s: &State, id: &str, why: &str) -> MsgSent {
+    MsgSent {
+        to: crate::doctor::escalate(s, id)
+            .unwrap_or(crate::event::COORDINATOR)
+            .to_string(),
+        kind: "INFO".into(),
+        reference: format!("{}{id}", crate::state::ASKS_REF),
+        text: format!(
+            "{} was started with `--mode auto` and has no sandbox on its host, so it runs but \
+             asks at each command: {why}. The fleet changes no system setting",
+            crate::agent_id::short(id)
+        ),
+        closes: Vec::new(),
+        group: None,
+    }
+}
+
 /// The quota row a live `Individual quota reached` line proves: the shared Gemini 5-hour bucket
 /// is spent until the reset the line named. The other buckets keep the probe's last numbers.
 fn agy_capped_quota(
@@ -1015,6 +1117,8 @@ pub async fn agy_logs(host: &Host, state: &State, logs: &mut AgyLogs) {
     let now = Utc::now();
     logs.offsets.retain(|id, _| state.agents.contains_key(id));
     logs.reported.retain(|id, _| state.agents.contains_key(id));
+    logs.sandbox_read
+        .retain(|(id, _)| state.agents.contains_key(id));
     for (id, a) in &state.agents {
         let Some(kind) = a.kind.as_deref().filter(|k| *k == "agy") else {
             continue;
@@ -1023,6 +1127,7 @@ pub async fn agy_logs(host: &Host, state: &State, logs: &mut AgyLogs) {
             continue;
         }
         let path = crate::host::log_path(&host.cfg.data_dir, kind, crate::agent_id::short(id));
+        agy_start(host, state, logs, id, &path).await;
         let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
@@ -1078,7 +1183,7 @@ pub async fn agy_logs(host: &Host, state: &State, logs: &mut AgyLogs) {
                     continue;
                 }
                 let detail: String = detail.chars().take(240).collect();
-                if self_publish_signal(host, id, &detail).await {
+                if publish_signal(host, id, "quota", Some(detail)).await {
                     logs.reported.insert(id.clone(), now);
                     // The account-level row follows the line at once: a spawn in the minutes before
                     // the next `/usage` probe must not read the pre-cap remainder as headroom.
@@ -1230,12 +1335,12 @@ pub async fn devin_logs(host: &Host, state: &State, logs: &mut DevinLogs) {
     }
 }
 
-async fn self_publish_signal(host: &Host, id: &str, detail: &str) -> bool {
+async fn publish_signal(host: &Host, id: &str, signal: &str, detail: Option<String>) -> bool {
     host.publish(host.presence(Known::AgentSignal(AgentSignal {
         agent: id.to_string(),
         program: "agy".into(),
-        signal: "quota".into(),
-        detail: Some(detail.to_string()),
+        signal: signal.into(),
+        detail,
     })))
     .await
 }
@@ -1834,6 +1939,42 @@ pub fn handoff_suggestion(s: &State, id: &str, cmd: Option<&str>, why: &str) -> 
     }
 }
 
+/// The level the profile of `id` starts its program at (`Asking::level`); `unknown` where the
+/// profile cannot be read.
+fn permission_level(host: &Host, s: &State, id: &str) -> String {
+    let level = (|| {
+        let sp = s.spawn_of(id)?;
+        let checkout = host.cfg.checkouts_now().ok()?.remove(&sp.request.repo)?;
+        let (cfg, _) =
+            crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
+        let prof = cfg.profiles.get(&sp.request.profile)?;
+        Some(
+            crate::program::Program::of(&prof.kind)?
+                .asking
+                .level(&prof.args),
+        )
+    })();
+    level.unwrap_or_else(|| "unknown".into())
+}
+
+/// #2894: what the lead of an agent that keeps asking is told. The reference marks it told.
+fn asking_tell(s: &State, id: &str, asks: &crate::asking::Asks, level: &str) -> MsgSent {
+    MsgSent {
+        to: crate::doctor::escalate(s, id)
+            .unwrap_or(crate::event::COORDINATOR)
+            .to_string(),
+        kind: "INFO".into(),
+        reference: format!("{}{id}", crate::state::ASKS_REF),
+        text: format!(
+            "{} {}; its permission level is {level}. Nothing was changed: look in its pane",
+            crate::agent_id::short(id),
+            asks.words()
+        ),
+        closes: Vec::new(),
+        group: None,
+    }
+}
+
 /// #458: the tell that asks domain lead `agent` to hand itself over.
 fn rotate_tell(s: &State, ask: &crate::rotate::LeadAsk) -> MsgSent {
     let agent = ask.agent.as_str();
@@ -2345,6 +2486,25 @@ pub(crate) async fn stuck(
                 &prefix,
             ))
     {
+        host.publish(host.presence(Known::MsgSent(m))).await;
+    }
+    // #2894: one that keeps asking for permissions is told to its lead, once a life.
+    for (id, a) in &state.agents {
+        if a.host != host.cfg.host || !id.starts_with(&prefix) || !state.in_tree(id) {
+            continue;
+        }
+        let Some(asks) = crate::asking::too_often(state, id, now) else {
+            continue;
+        };
+        if state.permission_asks.get(id).is_some_and(|p| p.told) {
+            continue;
+        }
+        let level = permission_level(host, state, id);
+        eprintln!(
+            "agent-fleet host: {id} {}, level {level}: told its lead",
+            asks.words()
+        );
+        let m = asking_tell(state, id, &asks, &level);
         host.publish(host.presence(Known::MsgSent(m))).await;
     }
     // #457: a fresh session of its profile takes over an implementer worn out by compactions.
@@ -7135,5 +7295,30 @@ profile = "work"
             1,
             "existing full-id QUOTA tell prevents duplicate"
         );
+    }
+}
+#[cfg(test)]
+mod sandbox_tests {
+    use super::agy_sandbox;
+
+    const ASKED: &str = "--mode: overriding agent mode to auto\n";
+
+    #[test]
+    fn the_start_of_a_log_says_whether_the_sandbox_is_there() {
+        for why in [
+            "AppArmor restricts unprivileged user namespaces (x = 1; y)",
+            "bwrap: not found",
+        ] {
+            let log = format!("{ASKED}Terminal sandbox unavailable: {why}\nmore\n");
+            assert_eq!(agy_sandbox(&log), Some(Some(why)));
+        }
+        assert_eq!(agy_sandbox(&format!("{ASKED}more\n")), Some(None));
+        // Another mode, or nothing written yet: no claim.
+        assert_eq!(agy_sandbox("Terminal sandbox unavailable: x\n"), None);
+        assert_eq!(agy_sandbox(""), None);
+        // Half a reason is none yet.
+        let half = format!("{ASKED}Terminal sandbox unavailable: AppArmor restr");
+        assert_eq!(agy_sandbox(&half), Some(None));
+        assert_eq!(agy_sandbox(ASKED.trim_end()), None);
     }
 }

@@ -148,7 +148,7 @@ fn every_job_of_the_rust_workflow_is_judged_or_said_not_to_be() {
         "prune-caches",  // cleans up
         "linux-program", // publishes what `binary` built, after the checks asked for here
     ];
-    let mut judged = [&LINUX[..], &MAC, &others].concat();
+    let mut judged = [&LINUX[..], &MAC, &MAC_PARTS, &others].concat();
     said.sort_unstable();
     judged.sort_unstable();
     assert_eq!(said, judged);

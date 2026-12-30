@@ -5,14 +5,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::cmdline::sh_quote;
-use crate::mux::{Mux, ServerId, T3Code, T3Settings, herdr_call, mux_gone, running_agent};
+use crate::mux::{HeldUp, Mux, ServerId, T3Code, T3Settings, herdr_call, mux_gone, running_agent};
 use crate::seat::{self, At, COORDINATOR, Place, Read, Seat};
 use crate::seat_move::{self, Facts, Leaving, Notes, Old, Step, say};
 
@@ -32,8 +31,8 @@ pub(crate) struct Moving {
     home_empty: Held,
     /// A chat was just seated: the panes are read at once, not at the next slow re-read.
     pub(super) seated: tokio::sync::Notify,
-    /// Whether the log says the new chat's refusal that stands now.
-    refused: AtomicBool,
+    /// What the log last said holds the new chat up.
+    held_up: std::sync::Mutex<Option<HeldUp>>,
     /// A refusal began or ended: the host reports now, not at its next minute.
     pub(super) report_now: tokio::sync::Notify,
 }
@@ -112,7 +111,7 @@ impl super::Host {
         }
         self.end_left_launch();
         // Before the returns below: a seated or removed seat ends a refusal.
-        self.say_refused();
+        self.say_held_up();
         let Read::Seat(seat) = seat::read(&self.cfg.data_dir) else {
             return;
         };
@@ -154,21 +153,26 @@ impl super::Host {
         });
     }
 
-    /// Says once in the log that the new chat stopped before it took its place, for the command
-    /// that waits on it; again when it went on and stopped anew. The host reports at once when
-    /// that begins and when it ends.
-    fn say_refused(&self) {
+    /// Says once in the log what holds the new chat up, for the command that waits on it: it has
+    /// not begun, and the command waits on, or it stopped before it took its place; again when
+    /// it went on and stopped anew. The host reports at once when a stop begins and ends.
+    pub(super) fn say_held_up(&self) {
         let Mux::Joined(joined) = &self.cfg.mux else {
             return;
         };
-        let refused = joined.new_refused();
-        if self.moving.refused.swap(refused, Ordering::Relaxed) == refused {
+        let now = joined.new_held_up();
+        let was = std::mem::replace(&mut *self.moving.held_up.lock().unwrap(), now);
+        if was == now {
             return;
         }
-        if refused {
-            say(&self.cfg.data_dir, crate::state::AWAY_NEW_REFUSED);
+        match now {
+            Some(HeldUp::NotBegun) => say(&self.cfg.data_dir, seat_move::NOT_BEGUN),
+            Some(HeldUp::Stopped) => say(&self.cfg.data_dir, crate::state::AWAY_NEW_REFUSED),
+            None => {}
         }
-        self.moving.report_now.notify_one();
+        if [was, now].contains(&Some(HeldUp::Stopped)) {
+            self.moving.report_now.notify_one();
+        }
     }
 
     async fn seat_step(&self, seat: &Seat) -> Result<()> {
@@ -387,6 +391,11 @@ impl super::Host {
                     return self.abort_move(seat, &why).await;
                 }
             };
+            // Before anything of it ends: a chat beside an earlier coordinator would be a second
+            // one, and with this one gone nobody would be left in charge (#2828).
+            if let Some(what) = crate::ended::unproved::blocks_beside(data, held.as_ref()) {
+                return self.stay(seat, &seat_move::not_moved(&what)).await;
+            }
             seat_move::update(data, &seat.attempt, |n| n.old = held.clone())?;
             // Already in the background, and the pane only views it: `/exit` would end nothing.
             if let Some(held) = held.as_ref().filter(|_| moved) {
@@ -682,11 +691,14 @@ impl super::Host {
     }
 
     async fn abort_move(&self, seat: &Seat, why: &str) -> Result<()> {
+        let line = format!("given up, the coordinator stays where it was: {why}");
+        self.stay(seat, &line).await
+    }
+
+    /// Ends a move that touched nothing, with `line` in the log.
+    async fn stay(&self, seat: &Seat, line: &str) -> Result<()> {
         self.move_to(seat, At::Home)?;
-        say(
-            &self.cfg.data_dir,
-            &format!("given up, the coordinator stays where it was: {why}"),
-        );
+        say(&self.cfg.data_dir, line);
         self.finish(seat).await
     }
 
@@ -735,6 +747,11 @@ impl super::Host {
                  known. To go on: {}",
                 seat_move::LOOK_FIRST
             );
+            return self.no_successor(seat, &why).await;
+        }
+        // The gate of every other start. The one this move ended is proved so and passes; what
+        // was noted since `/exit` does not.
+        if let Some(why) = crate::ended::unproved::refusal(data) {
             return self.no_successor(seat, &why).await;
         }
         let Mux::Joined(joined) = &self.cfg.mux else {
@@ -1377,6 +1394,164 @@ mod tests {
             sees_shells: true,
             marks: Default::default(),
         }
+    }
+
+    /// #2828: an earlier coordinator that may still run refuses the move, and nothing changes.
+    #[tokio::test]
+    async fn a_move_ends_nobody_while_an_earlier_coordinator_may_still_run() {
+        use crate::ended::unproved;
+        for runs_on in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, notes) = pretend(dir.path()).await;
+            let seat = seat_at(dir.path(), At::Agreed(place()));
+            seat_move::note(dir.path(), &notes).unwrap();
+            unproved::add(dir.path(), &old_session(dir.path(), runs_on)).unwrap();
+            let sent = host.end_old(&seat, "w:1");
+            let leaves = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                *fake.left.lock().unwrap() = true;
+            };
+            tokio::join!(sent, leaves).0.unwrap();
+            let log = seat_move::said(dir.path());
+            if !runs_on {
+                assert_eq!(fake.prompts.lock().unwrap().len(), 1, "ended: {log}");
+                continue;
+            }
+            assert!(fake.prompts.lock().unwrap().is_empty(), "no /exit: {log}");
+            assert!(fake.closed.lock().unwrap().is_empty());
+            assert_eq!(seat::read(dir.path()), Read::Missing, "given up");
+            let what = unproved::blocks_beside(dir.path(), None).unwrap();
+            assert_eq!(log, format!("{}\n", seat_move::not_moved(&what)));
+            assert!(unproved::refusal(dir.path()).is_some(), "the note stays");
+        }
+    }
+
+    /// A process in the pane `w:1` that holds a session, with what the list notes of it.
+    struct Sitting(std::process::Child, crate::ended::Held);
+
+    impl Drop for Sitting {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    async fn sitting(dir: &Path, fake: &FakeHerdr, runs_on: bool) -> Sitting {
+        // The folder first, with what of it runs in the background.
+        let folder = old_session(dir, runs_on).folder;
+        std::fs::create_dir_all(folder.join("sessions")).unwrap();
+        if runs_on {
+            // At rest, and as the program's daemon lists what it moved there.
+            let (me, now) = (std::process::id(), chrono::Utc::now().timestamp_millis());
+            let moved = "b7dcd047-df20-4cf6-ac95-e3e0b2fccd70";
+            let from = "/h/.claude/projects/-w/09b7b907-ad5f-48ee-b608-fda335ae8dca.jsonl";
+            let roster = json!({ "proto": 1, "workers": { "b7dcd047": { "sessionId": moved,
+                "replPid": me, "startedAt": now, "dispatch": { "source": "slash",
+                "launch": { "sessionId": from, "fork": true } } } } });
+            let live = json!({ "pid": me, "sessionId": moved, "startedAt": now, "kind": "bg",
+                "status": "idle", "jobId": "b7dcd047" });
+            std::fs::create_dir_all(folder.join("daemon")).unwrap();
+            std::fs::write(folder.join("daemon/roster.json"), roster.to_string()).unwrap();
+            std::fs::write(folder.join(format!("sessions/{me}.json")), live.to_string()).unwrap();
+        }
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .env("CLAUDE_CONFIG_DIR", &folder)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let record = json!({ "pid": pid, "sessionId": "09b7b907-ad5f-48ee-b608-fda335ae8dca",
+            "startedAt": chrono::Utc::now().timestamp_millis(), "kind": "interactive",
+            "status": "idle" });
+        std::fs::write(
+            folder.join(format!("sessions/{pid}.json")),
+            record.to_string(),
+        )
+        .unwrap();
+        // A child's environment reads empty for a moment after its spawn.
+        let mut held = None;
+        for _ in 0..500 {
+            held = crate::ended::held_of(pid).unwrap();
+            if held.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fake.shell_pids
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), pid.into());
+        Sitting(child, held.expect("the pane tells its session"))
+    }
+
+    /// #2828: the list may hold the very coordinator that is moved, also where its conversation
+    /// went to the background: its own note is not in its way.
+    #[tokio::test]
+    async fn the_coordinator_that_sits_does_not_refuse_its_own_move() {
+        for runs_on in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, notes) = pretend(dir.path()).await;
+            let seat = seat_at(dir.path(), At::Agreed(place()));
+            seat_move::note(dir.path(), &notes).unwrap();
+            let sits = sitting(dir.path(), &fake, runs_on).await;
+            crate::ended::unproved::add(dir.path(), &sits.1).unwrap();
+            let refused = crate::ended::unproved::refusal(dir.path());
+            assert_eq!(refused.is_some(), runs_on, "{refused:?}");
+            let sent = host.end_old(&seat, "w:1");
+            let leaves = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                *fake.left.lock().unwrap() = true;
+            };
+            tokio::join!(sent, leaves).0.unwrap();
+            let log = seat_move::said(dir.path());
+            assert!(!log.contains("is not moved"), "{log}");
+            match runs_on {
+                false => assert_eq!(fake.prompts.lock().unwrap().len(), 1, "{log}"),
+                // It got as far as ending that one, which this pretend program cannot.
+                true => assert!(log.contains("it runs in the background"), "{log}"),
+            }
+        }
+    }
+
+    /// #2828: a host that died after `/exit` goes on, with the old one on the list.
+    #[tokio::test]
+    async fn a_move_that_was_broken_off_is_not_locked_out_by_its_own_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, mut notes) = pretend(dir.path()).await;
+        let seat = seat_at(dir.path(), At::Agreed(place()));
+        let old = old_session(dir.path(), false);
+        crate::ended::unproved::add(dir.path(), &old).unwrap();
+        notes.asked = true;
+        notes.old = Some(old);
+        seat_move::note(dir.path(), &notes).unwrap();
+        *fake.left.lock().unwrap() = true;
+        host.seat_step(&seat).await.unwrap();
+        tokio::time::sleep(EMPTY_HOLDS * 2).await;
+        host.seat_step(&seat).await.unwrap();
+        let Read::Seat(now) = seat::read(dir.path()) else {
+            panic!("the move goes on");
+        };
+        assert_eq!(now.at, At::OldEnded(place()));
+        // On: past the gate, as far as this pretend host has what it takes.
+        let on = host.start_chat(&now, &notes).await.unwrap_err();
+        assert!(format!("{on:#}").contains("t3"), "{on:#}");
+        // And back: the start at home passes the same list.
+        host.return_home(&now, "no chat", None).unwrap();
+        seat::refuse_start_by_command(dir.path(), Some("one")).unwrap();
+    }
+
+    /// #2828: one noted after `/exit` is as much in the way as one before it.
+    #[tokio::test]
+    async fn no_chat_starts_beside_one_noted_after_the_old_one_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, notes) = pretend(dir.path()).await;
+        let seat = seat_at(dir.path(), At::OldEnded(place()));
+        crate::ended::unproved::add(dir.path(), &old_session(dir.path(), true)).unwrap();
+        host.start_chat(&seat, &notes).await.unwrap();
+        assert_eq!(seat::read(dir.path()), Read::Missing, "given up");
+        let log = seat_move::said(dir.path());
+        assert!(log.contains(seat_move::NO_COORDINATOR), "{log}");
+        assert!(log.contains(crate::ended::unproved::FORGET), "{log}");
     }
 
     /// #2409: a session that begins after `old_ended` starts no chat.

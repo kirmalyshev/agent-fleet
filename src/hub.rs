@@ -1540,9 +1540,12 @@ impl Hub {
             return Err(Reject::BadRequest("the answer is empty".into()));
         }
         // A host's escalation is no asker's question: it takes no tick (#1741).
+        let avoidable = said.avoidable.filter(|_| !open.by.starts_with("host:"));
+        // A card sent back (#2881) is no yes to what it asked, whatever the post says.
+        let sent_back = avoidable == Some(true) && answer.starts_with(SENT_BACK);
         let said = Said {
-            avoidable: said.avoidable.filter(|_| !open.by.starts_with("host:")),
-            ..said
+            avoidable,
+            approve: said.approve && !sent_back,
         };
         if let Some(a) = prior {
             let held = &a.answer;
@@ -1580,7 +1583,20 @@ impl Hub {
             Some(_) => self.state.recipient(event::COORDINATOR),
             None => Some(open.by.as_str()),
         };
-        let to: Vec<&str> = [asker, lead].into_iter().flatten().collect();
+        // Sent back (#2881), the words are read by who decides and by the asker while it is up.
+        let now_runs = self.state.running_now(&open.by);
+        let decider = (sent_back.then(|| self.state.decides_sent_back(open))).flatten();
+        let to: Vec<&str> = match &decider {
+            Some(decider) => {
+                let up = self.state.agents.contains_key(&now_runs);
+                let asker = up.then_some(now_runs.as_str());
+                [asker, Some(decider.as_str())]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            }
+            None => [asker, lead].into_iter().flatten().collect(),
+        };
         self.check_files(answer, &to)?;
         Ok(Answerable::New {
             open: Box::new(open.clone()),
@@ -1660,7 +1676,68 @@ impl Hub {
                 "{text} [this says only that it was decided: {finder} finds what and tells you; do not put it to the operator again]"
             );
         }
-        let msg = tell(to, if approve { "APPROVED" } else { "ANSWER" }, text);
+        // The questions this card passes on that get its answer below (#1750).
+        let card_at = match self.state.asks.get(ask) {
+            Some(AskState::Answered(a)) => Some(a.at),
+            Some(AskState::Pending(p)) => p.prior.as_ref().map(|a| a.at),
+            _ => None,
+        };
+        let passed: Vec<(&String, &crate::state::Ask)> = (open.passes.iter())
+            .filter_map(|id| match self.state.asks.get(id) {
+                Some(AskState::Passed(p)) if p.card == ask => Some((id, &p.ask)),
+                // The one this card wrote: in the same step as the card's own answer.
+                Some(AskState::Answered(a)) if a.by.is_none() && card_at == Some(a.at) => {
+                    Some((id, &a.ask))
+                }
+                _ => None,
+            })
+            .collect();
+        // A card sent back (#2881): who decides, as the button said, and whether the asker is
+        // there to be told so. Nobody is told to wait for itself.
+        let sent_back = avoidable == Some(true) && answer.starts_with(SENT_BACK);
+        let decider = (sent_back.then(|| self.state.decides_sent_back(open))).flatten();
+        let asker = self.state.running_now(&open.by);
+        let asker_up = self.state.agents.contains_key(&asker);
+        let mut to = to.to_string();
+        // The order to a decider that is not the asker, where the asker is told beside it.
+        let mut order = None;
+        if sent_back {
+            let waiting: Vec<String> = (passed.iter())
+                .map(|(_, q)| self.state.running_now(&q.by))
+                .filter(|who| Some(who) != decider.as_ref())
+                .collect();
+            let theirs = match waiting.is_empty() {
+                true => String::new(),
+                false => format!(
+                    " [{} wait for your answer: tell them what is decided]",
+                    waiting.join(", ")
+                ),
+            };
+            match &decider {
+                Some(decider) if *decider != asker && asker_up => {
+                    to = asker.clone();
+                    text = format!(
+                        "{text} [the operator sent this back: your lead {decider} decides, wait for its word; do not raise the same card again]"
+                    );
+                    let tell_it = order_to_decide(&open.by, &open.question, answer, Some(&asker));
+                    order = Some((decider.clone(), tell_it + &theirs));
+                }
+                Some(decider) if *decider != asker => {
+                    to = decider.clone();
+                    let tell_it = order_to_decide(&open.by, &open.question, answer, None);
+                    text = tell_it + &theirs;
+                }
+                _ => {
+                    if asker_up {
+                        to = asker.clone();
+                    }
+                    text = format!(
+                        "{text} [the operator sent this back: decide it yourself by your lead's rules, or ask your own lead; what those rules keep for the operator stays the operator's; do not raise the same card again]{theirs}"
+                    );
+                }
+            }
+        }
+        let msg = tell(&to, if approve { "APPROVED" } else { "ANSWER" }, text);
         let find_msg = finder.as_ref().map(|finder| {
             tell(
                 finder,
@@ -1671,22 +1748,22 @@ impl Hub {
                 ),
             )
         });
-        // The implementer's lead hears what the operator told it.
-        let told_lead = self
-            .is_implementer(&open.by)
+        // The implementer's lead hears what the operator told it. A card sent back is its
+        // decider's order instead: a kind that is acted on and handed on, and acks no card.
+        let told_lead = (self.is_implementer(&open.by) && !sent_back)
             .then(|| self.state.roles.get(&open.by).and_then(|r| r.lead.clone()))
             .flatten()
             .filter(|lead| finder.as_ref() != Some(lead));
-        let lead_msg = told_lead.as_ref().map(|lead| {
-            tell(
-                lead,
-                "FYI",
-                format!(
+        let lead_msg = match order {
+            Some((decider, said)) => Some(tell(&decider, "DECIDE", said)),
+            None => told_lead.as_ref().map(|lead| {
+                let said = format!(
                     "the operator answered {}'s ask \"{}\": {answer}",
                     open.by, open.question
-                ),
-            )
-        });
+                );
+                tell(lead, "FYI", said)
+            }),
+        };
         // A question that waits on an agent is closed for it too: without this it would not
         // hear (#2823). So are those its reminders reached above it. Once each: not where one of
         // the tells above already goes there.
@@ -1699,7 +1776,12 @@ impl Hub {
         };
         let mut waiting: Vec<String> = self.state.answerer(open).into_iter().chain(above).collect();
         waiting.dedup();
-        waiting.retain(|a| *a != to && finder.as_ref() != Some(a) && told_lead.as_ref() != Some(a));
+        waiting.retain(|a| {
+            *a != to
+                && finder.as_ref() != Some(a)
+                && told_lead.as_ref() != Some(a)
+                && decider.as_ref() != Some(a)
+        });
         let waits_msgs = waiting.iter().map(|agent| {
             tell(
                 agent,
@@ -1733,35 +1815,52 @@ impl Hub {
             .collect();
         // The questions this card passes on get the same answer, in the same transaction
         // (#1750); a changed answer replaces the one they had from this card.
-        for id in &open.passes {
-            let question = match self.state.asks.get(id) {
-                Some(AskState::Passed(p)) if p.card == ask => &p.ask,
-                Some(AskState::Answered(a))
-                    if a.by.is_none() && prior.is_some_and(|old| old == a.answer) =>
-                {
-                    &a.ask
-                }
-                _ => continue,
+        for (id, question) in passed {
+            let by = self.state.running_now(&question.by);
+            let who = decider.as_deref().unwrap_or(&asker);
+            // What the record says: the words that went to the card say nothing to this asker.
+            let recorded = match sent_back {
+                true => format!("{SENT_BACK_FOR}{} decides", short_name(who)),
+                false => answer.to_string(),
             };
-            let mut text = format!(
-                "the operator answered your question \"{}\", passed on by {}: {answer}",
-                question.question, open.by
-            );
+            // One that is gone waits for nothing: its tell is the decider's, to decide.
+            let is_gone = sent_back && !self.state.agents.contains_key(&by);
+            let mut text = if sent_back && (who == by || is_gone) {
+                format!(
+                    "the operator sent your question \"{}\", passed on by {}, back: it is yours to decide, by your lead's rules; what those keep for the operator stays the operator's",
+                    question.question, open.by
+                )
+            } else if sent_back {
+                format!(
+                    "the operator sent your question \"{}\", passed on by {}, back: {who} decides and tells you; do not decide it yourself",
+                    question.question, open.by
+                )
+            } else {
+                format!(
+                    "the operator answered your question \"{}\", passed on by {}: {answer}",
+                    question.question, open.by
+                )
+            };
             if approve {
                 text = format!("{text} (approves: {})", open.question);
             }
             if let Some(old) = prior {
                 text = format!("{text} (replaces: {old})");
             }
-            let msg = board_event(question, now, answer_tell(&question.by, id, "ANSWER", text));
+            let to = match (sent_back, is_gone) {
+                (false, _) => question.by.as_str(),
+                (true, false) => by.as_str(),
+                (true, true) => who,
+            };
+            let msg = board_event(question, now, answer_tell(to, id, "ANSWER", text));
             let mut answered = board_event(
                 question,
                 now,
                 Known::AskAnswered(event::AskAnswered {
                     rule: None,
                     why: None,
-                    avoidable: None,
-                    answer: answer.into(),
+                    avoidable: sent_back.then_some(true),
+                    answer: recorded,
                     approve: false,
                     approves: None,
                     msg: msg.id.clone(),
@@ -1943,7 +2042,13 @@ impl Hub {
             .iter()
             .filter_map(|(ask, state)| match state {
                 // A host's escalation is answered to the coordinator: nobody stands above.
-                AskState::Answered(a) if a.acked.is_none() && host_of(&a.ask).is_none() => {
+                AskState::Answered(a)
+                    if a.acked.is_none()
+                        && host_of(&a.ask).is_none()
+                        && !(a.by.is_none()
+                            && a.avoidable == Some(true)
+                            && a.answer.starts_with(SENT_BACK_FOR)) =>
+                {
                     Some((ask, a))
                 }
                 _ => None,
@@ -1961,6 +2066,33 @@ impl Hub {
                     .as_ref()
                     .map_or_else(|| "the operator's".into(), |l| format!("{l}'s"));
                 let next = s.next_up(by, |to| tells.iter().any(|(_, m)| m.to == to))?;
+                // Sent back (#2881), the one above is told to decide, never to wait for
+                // whom the asker's own tell names, which can be itself.
+                let sent_back = a.by.is_none()
+                    && a.avoidable == Some(true)
+                    && a.answer.starts_with(SENT_BACK);
+                let said = match sent_back {
+                    true => {
+                        let waiting: Vec<String> = (a.ask.passes.iter())
+                            .filter_map(|id| match s.asks.get(id) {
+                                Some(AskState::Answered(p)) if p.at == a.at => {
+                                    Some(s.running_now(&p.ask.by))
+                                }
+                                _ => None,
+                            })
+                            .filter(|who| *who != next)
+                            .collect();
+                        let order = order_to_decide(by, &a.ask.question, &a.answer, None);
+                        match waiting.is_empty() {
+                            true => order,
+                            false => format!(
+                                "{order} [{} wait for your answer: tell them what is decided]",
+                                waiting.join(", ")
+                            ),
+                        }
+                    }
+                    false => first.text.clone(),
+                };
                 let e = board_event(
                     &a.ask,
                     now,
@@ -1970,7 +2102,7 @@ impl Hub {
                         reference: ask.clone(),
                         text: format!(
                             "[{whose} answer, relayed from {by}, who did not take it; see to it. Question: \"{}\"] {}",
-                            a.ask.question, first.text
+                            a.ask.question, said
                         ),
                         closes: Vec::new(),
                         group: None,
@@ -1992,6 +2124,27 @@ impl Hub {
 /// The host that raised `ask` as its escalation.
 fn host_of(ask: &crate::state::Ask) -> Option<&str> {
     ask.by.strip_prefix("host:")
+}
+
+/// What "Send it back: the lead decides" answers (#2881); `web/src/inbox.ts` writes the same.
+const SENT_BACK: &str = "Decide this yourself";
+
+/// How the answer of a question passed on begins when its card is sent back: "Sent back: <name>
+/// decides". `web/src/inbox.ts` reads the same.
+const SENT_BACK_FOR: &str = "Sent back: ";
+
+/// The last part of an agent's id.
+fn short_name(agent: &str) -> &str {
+    agent.rsplit('/').next().unwrap_or(agent)
+}
+
+/// What the one who decides a card sent back is told. `asker`: who waits for the decision, where
+/// it is still there.
+fn order_to_decide(by: &str, question: &str, answer: &str, asker: Option<&str>) -> String {
+    let tell = asker.map_or_else(String::new, |a| format!(". Tell {a} what you decide"));
+    format!(
+        "the operator sent {by}'s ask \"{question}\" back ({answer}): it is yours to decide now, by your lead's rules; what those keep for the operator stays the operator's; do not raise the same card again{tell}"
+    )
 }
 
 /// How long a held answer waits for an Undo before the hub sends it (#1269). The page keeps an
@@ -3385,7 +3538,7 @@ fn board_json(
         .iter()
         .filter_map(|(id, a)| Some((id, crate::state::worktree_of(s, a)?.0)))
         .collect();
-    let inbox = s.inbox();
+    let inbox = hub.inbox_shown(s.inbox());
     let mut projected = s.board_projection(now, all_tasks);
     // The newest event's id is another with every event, and the page never reads it.
     projected.last = None;
@@ -7618,6 +7771,7 @@ console.log("ok");
             crate::state::Host {
                 session: String::new(),
                 with_cleanup: Vec::new(),
+                rotate_refused: Vec::new(),
                 disk_free: 1,
                 disk_total: 2,
                 agents: 1,
@@ -8662,6 +8816,44 @@ console.log("ok");
         h.submit(&serde_json::to_value(e).unwrap())
     }
 
+    /// #2923: a rename the state cannot fold is refused with the reason, never taken and
+    /// without effect; `rename` and `succeed` alike.
+    #[test]
+    fn a_rename_the_state_cannot_fold_is_refused_with_the_reason() {
+        use crate::state::succession_tests::{Fleet, NAME, NEXT, succeed};
+        let refused = |h: &mut Hub, e: Envelope<Known>| {
+            let before = h.state.current(NEXT).to_string();
+            let got = h.submit(&serde_json::to_value(e).unwrap());
+            let Err(Reject::Conflict(why)) = got else {
+                panic!("taken or refused otherwise");
+            };
+            assert!(why.contains("does not read back"), "{why}");
+            assert_eq!(h.state.current(NEXT), before);
+        };
+        let (mut f, _) = Fleet::lead();
+        f.due("w1");
+        let prev = f.s.prev_id(NAME).unwrap();
+        let mut h = hub();
+        h.state = f.s;
+        h.state.follows_renames("h");
+        h.state.hosts.get_mut("h").unwrap().succeeds = true;
+        h.state.make_unreadable();
+        let renamed = Known::AgentRenamed(event::AgentRenamed {
+            agent: "agent:h/s/other".into(),
+            pane: "w1".into(),
+            from: Some(NEXT.into()),
+            rule: "rename".into(),
+            prev: None,
+        });
+        refused(&mut h, Envelope::new(agent(NEXT), "p", renamed));
+        let taken = succeed(NAME, NEXT, &prev, "w1");
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        refused(&mut h, Envelope::new(host, "p", taken));
+    }
+
     #[test]
     fn a_withdrawal_decides_nothing_but_not_anyones_to_write() {
         let mut h = hub();
@@ -9058,6 +9250,282 @@ console.log("ok");
             panic!("a new answer");
         };
         assert_eq!(said.avoidable, None);
+    }
+
+    fn agent_up(h: &mut Hub, agent: &str) {
+        let host = event::Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let up = Known::AgentUp(event::AgentUp {
+            agent: agent.into(),
+            host: "h".into(),
+            kind: None,
+            state: event::AgentState::Idle,
+            pane: Some("p".into()),
+        });
+        h.state.apply(&Envelope::new(host, "p", up).into_event());
+    }
+
+    /// #2881: a card sent back approves nothing, whatever the post says, and its asker is told
+    /// what to do without getting past what stays the operator's.
+    #[test]
+    fn a_card_sent_back_is_no_yes() {
+        let mut h = hub();
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let said = Said {
+            approve: true,
+            avoidable: Some(true),
+        };
+        h.answer(&ask, SENT_BACK, said, None).unwrap();
+        let a = h.state.asks[&ask].answered().unwrap().clone();
+        assert_eq!((a.approve, a.approves.as_deref()), (false, None));
+        let m = h.state.msgs()[&a.msg].clone();
+        assert_eq!(m.kind, "ANSWER");
+        assert!(
+            m.text
+                .starts_with("Decide this yourself [the operator sent this back:")
+        );
+        let stays = "what those rules keep for the operator stays the operator's";
+        assert!(m.text.contains(stays), "{}", m.text);
+    }
+
+    /// #2881: an implementer's card sent back is its lead's to decide, and both are told so; a
+    /// question the card passes on is not for its asker to decide either.
+    #[test]
+    fn a_card_sent_back_names_who_decides() {
+        let mut h = hub();
+        let (lead, worker) = ("agent:h/s/lead", "agent:h/s/worker");
+        let passed = lead_asks(&mut h, worker, Level::Implementer);
+        let card = lead_asks(&mut h, lead, Level::DomainLead);
+        let own = lead_asks(&mut h, "agent:h/s/impl", Level::Implementer);
+        h.state.roles.get_mut("agent:h/s/impl").unwrap().lead = Some(lead.into());
+        for agent in [lead, worker, "agent:h/s/impl"] {
+            agent_up(&mut h, agent);
+        }
+        match h.state.asks.get_mut(&card) {
+            Some(AskState::Open(a)) => a.passes = vec![passed.clone()],
+            _ => panic!("open"),
+        }
+        let asked = h.state.asks[&passed].open().unwrap().clone();
+        let held = AskState::Passed(crate::state::Passed {
+            ask: asked,
+            card: card.clone(),
+        });
+        h.state.asks.insert(passed, held);
+        let said = Said {
+            approve: false,
+            avoidable: Some(true),
+        };
+        let told = |h: &Hub, to: &str| {
+            let mail = h.state.msgs();
+            let texts = mail.values().filter(|m| m.to == to).map(|m| m.text.clone());
+            texts.collect::<Vec<_>>().join("\n")
+        };
+        h.answer(&card, SENT_BACK, said, None).unwrap();
+        let worker_told = told(&h, worker);
+        let waits = format!("{lead} decides and tells you; do not decide it yourself");
+        assert!(worker_told.contains(&waits), "{worker_told}");
+        assert!(!worker_told.contains(SENT_BACK), "{worker_told}");
+        assert!(told(&h, lead).contains(&format!("{worker} wait for your answer")));
+        let words = format!("{SENT_BACK} — keep it cheap");
+        h.answer(&own, &words, said, None).unwrap();
+        let impl_told = told(&h, "agent:h/s/impl");
+        assert!(
+            impl_told.contains(&format!("your lead {lead} decides, wait")),
+            "{impl_told}"
+        );
+        let lead_told = told(&h, lead);
+        assert!(
+            lead_told.contains("it is yours to decide now"),
+            "{lead_told}"
+        );
+        assert!(lead_told.contains("keep it cheap"), "{lead_told}");
+    }
+
+    /// #2881: who decides is who holds the lead's place now; with nobody there, the next one
+    /// up. The button and the tells name the same one.
+    #[test]
+    fn a_sent_back_card_goes_to_who_runs_in_the_leads_place() {
+        let (old, new) = ("agent:h/s/lead", "agent:h/s/lead-2");
+        let (worker, root) = ("agent:h/s/impl", "agent:h/s/root");
+        for handed_over in [true, false] {
+            let mut h = hub();
+            let ask = lead_asks(&mut h, worker, Level::Implementer);
+            lead_asks(&mut h, root, Level::RootCoordinator);
+            h.state.roles.get_mut(worker).unwrap().lead = Some(old.into());
+            agent_up(&mut h, worker);
+            agent_up(&mut h, root);
+            if handed_over {
+                agent_up(&mut h, new);
+                h.state.successors.insert(old.into(), new.into());
+            }
+            let decider = if handed_over { new } else { root };
+            match h.state.asks.get_mut(&ask) {
+                Some(AskState::Open(a)) => a.rule = Some("product choice".into()),
+                _ => panic!("open"),
+            }
+            let shown = h.state.inbox().into_iter().find(|i| i.id == ask);
+            assert_eq!(shown.unwrap().send_back.as_deref(), Some(decider));
+            let said = Said {
+                approve: false,
+                avoidable: Some(true),
+            };
+            h.answer(&ask, SENT_BACK, said, None).unwrap();
+            let mail = h.state.msgs();
+            let told = |to: &str| {
+                mail.values()
+                    .any(|m| m.to == to && m.text.contains(decider))
+            };
+            assert!(told(worker), "{mail:?}");
+            let theirs = mail
+                .values()
+                .any(|m| m.to == decider && m.text.contains("yours to decide now"));
+            assert!(theirs, "{mail:?}");
+        }
+    }
+
+    /// A card of `lead` under a rule that may be sent back, passing on a question of `worker`.
+    fn card_passing_on(h: &mut Hub, lead: &str, worker: &str) -> (String, String) {
+        let passed = lead_asks(h, worker, Level::Implementer);
+        let card = lead_asks(h, lead, Level::DomainLead);
+        match h.state.asks.get_mut(&card) {
+            Some(AskState::Open(a)) => {
+                a.passes = vec![passed.clone()];
+                a.rule = Some("product choice".into());
+            }
+            _ => panic!("open"),
+        }
+        let ask = h.state.asks[&passed].open().unwrap().clone();
+        let card_id = card.clone();
+        let held = AskState::Passed(crate::state::Passed { ask, card: card_id });
+        h.state.asks.insert(passed.clone(), held);
+        (card, passed)
+    }
+
+    fn send_back(h: &mut Hub, card: &str) {
+        let said = Said {
+            approve: false,
+            avoidable: Some(true),
+        };
+        h.answer(card, SENT_BACK, said, None).unwrap();
+    }
+
+    fn told_to(h: &Hub, to: &str) -> Vec<(String, String)> {
+        let mail = h.state.msgs();
+        let theirs = mail.values().filter(|m| m.to == to);
+        theirs.map(|m| (m.kind.clone(), m.text.clone())).collect()
+    }
+
+    /// #2881: with the asker gone, the one who decides hears who waits, and is at no time told
+    /// to wait for itself.
+    #[test]
+    fn a_decider_is_never_told_to_wait_for_itself() {
+        let (lead, worker) = ("agent:h/s/lead", "agent:h/s/worker");
+        let root = "agent:h/s/root";
+        for asker_up in [false, true] {
+            let mut h = hub();
+            let (card, _) = card_passing_on(&mut h, lead, worker);
+            lead_asks(&mut h, root, Level::RootCoordinator);
+            agent_up(&mut h, worker);
+            agent_up(&mut h, root);
+            // Up, but it takes no tell: what it was told is handed on.
+            if asker_up {
+                agent_up(&mut h, lead);
+                h.state.roles.get_mut(lead).unwrap().level = Level::Implementer;
+                h.state.roles.get_mut(lead).unwrap().lead = Some(root.into());
+            }
+            send_back(&mut h, &card);
+            h.hand_on(chrono::Utc::now() + HAND_ON + secs(1));
+            let heard = told_to(&h, root);
+            assert!(!heard.is_empty());
+            for (_, text) in &heard {
+                assert!(text.contains("yours to decide now"), "{text}");
+                assert!(text.contains(&format!("{worker} wait for your")), "{text}");
+                assert!(!text.contains(&format!("{root} decides, wait")), "{text}");
+            }
+        }
+    }
+
+    /// #2881: an asker replaced by a handoff: the button and the tell name its successor, with
+    /// the old spawn record there and with it pruned.
+    #[test]
+    fn a_sent_back_card_of_a_replaced_asker_reaches_its_successor() {
+        let (old, new) = ("agent:h/s/lead", "agent:h/s/lead-2");
+        for pruned in [false, true] {
+            let mut h = hub();
+            let ask = lead_asks(&mut h, old, Level::DomainLead);
+            match h.state.asks.get_mut(&ask) {
+                Some(AskState::Open(a)) => a.rule = Some("product choice".into()),
+                _ => panic!("open"),
+            }
+            let mut request = spawn_request();
+            request.agent = old.into();
+            let body = Known::SpawnRequested(Box::new(request));
+            h.state
+                .apply(&Envelope::new(agent(old), "p", body).into_event());
+            if pruned {
+                h.state.spawns.clear();
+            }
+            h.state.successors.insert(old.into(), new.into());
+            agent_up(&mut h, new);
+            let shown = h.state.inbox().into_iter().find(|i| i.id == ask);
+            assert_eq!(shown.unwrap().send_back.as_deref(), Some(new));
+            send_back(&mut h, &ask);
+            assert!(told_to(&h, old).is_empty());
+            let heard = told_to(&h, new);
+            assert!(heard[0].1.contains("decide it yourself"), "{heard:?}");
+        }
+    }
+
+    /// #2881: a passed-on question records who decides, not words that tell its asker to; a
+    /// changed answer still reaches it.
+    #[test]
+    fn a_passed_on_question_records_who_decides() {
+        let (lead, worker) = ("agent:h/s/lead", "agent:h/s/worker");
+        let mut h = hub();
+        let (card, passed) = card_passing_on(&mut h, lead, worker);
+        agent_up(&mut h, lead);
+        agent_up(&mut h, worker);
+        send_back(&mut h, &card);
+        let record = h.state.asks[&passed].answered().unwrap();
+        assert_eq!(record.answer, "Sent back: lead decides");
+        assert_eq!((record.approve, record.avoidable), (false, Some(true)));
+        h.answer(&card, "b", false, Some(SENT_BACK)).unwrap();
+        let record = h.state.asks[&passed].answered().unwrap();
+        assert_eq!((record.answer.as_str(), record.avoidable), ("b", None));
+        // The same beginning typed by a person is an answer like any other: it is handed on.
+        let typed = "Sent back: by courier";
+        h.answer(&card, typed, false, Some("b")).unwrap();
+        let root = "agent:h/s/root";
+        lead_asks(&mut h, root, Level::RootCoordinator);
+        agent_up(&mut h, root);
+        h.hand_on(chrono::Utc::now() + HAND_ON + secs(1));
+        let handed = told_to(&h, root);
+        let relayed = handed.iter().filter(|(_, t)| t.contains("passed on by"));
+        assert_eq!(relayed.count(), 1, "{handed:?}");
+    }
+
+    /// #2881: the order to decide is acted on and handed on, and reading it acks no card.
+    #[test]
+    fn the_order_to_decide_is_a_kind_that_acts() {
+        let (lead, worker) = ("agent:h/s/lead", "agent:h/s/worker");
+        let mut h = hub();
+        let ask = lead_asks(&mut h, worker, Level::Implementer);
+        match h.state.asks.get_mut(&ask) {
+            Some(AskState::Open(a)) => a.rule = Some("product choice".into()),
+            _ => panic!("open"),
+        }
+        h.state.roles.get_mut(worker).unwrap().lead = Some(lead.into());
+        agent_up(&mut h, lead);
+        agent_up(&mut h, worker);
+        send_back(&mut h, &ask);
+        let heard = told_to(&h, lead);
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert_eq!(heard[0].0, "DECIDE");
+        let mail = h.state.msgs();
+        let order = mail.values().find(|m| m.to == lead).unwrap();
+        assert!(!order.carries_answer() && !order.silent());
     }
 
     #[test]

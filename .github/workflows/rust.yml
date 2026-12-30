@@ -5,7 +5,7 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
-    # `labeled`: so that adding `mac` starts the run that has the macOS job.
+    # `labeled`: so that adding `mac` starts the run that has the Mac jobs.
     types: [opened, synchronize, reopened, labeled]
 
 env:
@@ -19,7 +19,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 # A push to main is a group of its own, so each merge runs its Linux jobs at once and fills the
-# cache; only the macOS job waits its turn (below). A PR's newer push cancels the older run.
+# cache; only the Mac jobs wait their turn (below). A PR's newer push cancels the older run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -119,9 +119,11 @@ jobs:
       timeout-minutes: 1
       run: find target/debug -type f -executable -size +50M -delete
 
-  build-macos:
+  # The Mac, in two parts that each build only what they run (#2916): the program with its unit
+  # tests here, the program and the tests of tests/ in `mac-rest`. `build-macos` below sums them.
+  mac-unit:
     # Every push to main, and a PR only when it asks with the label `mac` (#1751): a Mac host
-    # takes only a published commit, and nothing is published unless this passed on it.
+    # takes only a published commit, and nothing is published unless both parts passed on it.
     # `!cancelled()`: GitHub asks a job's condition again when its run is cancelled, and lets the
     # job run on while it holds. The label holds, so the newer run of a PR waited for the older
     # one's whole Mac time (#1563).
@@ -130,27 +132,51 @@ jobs:
     # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
     runs-on: macos-26-intel
-    # Two at a time on main (#1563): a push takes the second slot when its run's number is odd.
-    # PR runs take numbers too, so this alternates by chance, not by turns. In each slot the
-    # running job finishes, and a newer push replaces the waiting one, whose run then ends
-    # `cancelled`, which says nothing about its commit. A run started again keeps its number, so
-    # its slot. Back to one at a time: empty the name '-second' below. The first slot keeps the
-    # group's older name, so that runs from before share it.
+    # Two slots on main for each part (#1563): a push takes the second when its run's number is
+    # odd. PR runs take numbers too, so this alternates by chance, not by turns. In each slot the
+    # running job finishes, and a newer push replaces the waiting one, which ends `cancelled` and
+    # says nothing about its commit. So at most 4 Macs for main, and 2 for each PR with `mac`.
+    # Back to one slot: empty the name '-second' on the `group:` line of each part.
     concurrency:
-      group: build-macos-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'push' && (endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && '-second' || '' }}
+      group: mac-unit-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'push' && (endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && '-second' || '' }}
       cancel-in-progress: false
-    # One run each with the dependencies built (23 Dec): ARM, Clippy 52 s and tests 343 s;
-    # Intel with debug info, 149 s and 609 s, and the median of 60 PR and main jobs that day
-    # was 250 s and 740 s. Cold, without debug info: ARM 92 s and 365 s, Intel 334 s and 718 s.
-    # The first Intel run without debug info on a PR, with no cache (#1519), was slower: Clippy
-    # 432 s and tests 954 s, 24 min for the job. The limits are about 1.4x those times, and the
-    # job's covers both steps and the setup: 1.4x those 24 min. A frozen machine runs past a
-    # step's limit and only this one ends it, holding one of the few Macs until then: 15 of 381
-    # jobs did in 2 days (#1563). Since then the test step alone outgrew its 22 min on a slow
-    # machine; see at the step. The job's covers it, a tag's Clippy and the setup.
-    timeout-minutes: 62
+    # Both limits are below the 51 min at which GitHub drops a job, so that a slow part ends red
+    # with a log. Before the split (6e402371) setup took 3 min, the build 22.4, these tests 16.3.
+    timeout-minutes: 50
     # No incremental results: they make each cache several times larger, the 10 GB are shared,
     # and this job comes after the merge (#1525).
+    env:
+      AGENT_FLEET_PAGE: built
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+      with:
+        fetch-depth: 0
+    # Restores what `mac-rest` saves, and saves nothing: both parts build the same dependencies.
+    - uses: ./.github/actions/rust-cache
+      with:
+        of: mac-rest
+      timeout-minutes: 5
+      continue-on-error: true
+    # The program embeds the page built here, never the copy kept in git (#2006).
+    - name: The board page
+      timeout-minutes: 8
+      run: scripts/build-page.sh
+    # The build and the tests took 38.7 min together there, with both compiles side by side.
+    - name: Run tests
+      timeout-minutes: 45
+      run: cargo test --verbose --bins
+
+  mac-rest:
+    if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) }}
+    runs-on: macos-26-intel
+    concurrency:
+      group: mac-rest-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'push' && (endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && '-second' || '' }}
+      cancel-in-progress: false
+    # As `mac-unit`. These tests took 6.3 min.
+    timeout-minutes: 50
     env:
       AGENT_FLEET_PAGE: built
       CARGO_INCREMENTAL: "0"
@@ -167,6 +193,7 @@ jobs:
       env:
         AGENTS_LINT_BASE: origin/${{ github.base_ref }}
       run: scripts/lint-agents.sh
+    # The one writer of the Mac cache: the release's `mac-test.yml` restores it too.
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
@@ -174,13 +201,10 @@ jobs:
     - name: The board page
       timeout-minutes: 8
       run: scripts/build-page.sh
-    # 28 and 29 Dec, this step on main, oldest first: green in 22, 24, 34, 27 and 36.5 min
-    # (7772d179, 2bc65b3c, 4f2c9b75, 2de71466, 84dbf5d8); 8172f720 was cut at 40 with no failed
-    # test. Its compile took 23.1 min, that of three green ones 13.1 to 20.1. About 1.4 times the
-    # slowest green.
+    # The build took 22.4 min with both compiles side by side. `'*'` is every file of tests/.
     - name: Run tests
-      timeout-minutes: 50
-      run: cargo test --verbose
+      timeout-minutes: 35
+      run: cargo test --verbose --test '*'
     # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
     # rebuilt the crate and timed out (#1085); `cargo test` already built target/debug/agent-fleet.
     - name: Host install refuses off Linux
@@ -213,6 +237,24 @@ jobs:
         brew install local/fleet/agent-fleet
         brew test local/fleet/agent-fleet
         brew uninstall agent-fleet
+
+  # One check for the Mac, by the name the merge gate and the release ask for: it succeeds only
+  # when each part did. Skipped, it passes in places, so it is skipped only where the parts are:
+  # and on main when a part was thrown out of its slot and none failed, which says nothing about
+  # the commit (`release` and `publish` want success).
+  build-macos:
+    needs: [mac-unit, mac-rest]
+    if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) && !(github.event_name == 'push' && contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'failure')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Both Mac parts succeeded
+      timeout-minutes: 1
+      env:
+        RESULTS: ${{ join(needs.*.result, ' ') }}
+      run: |
+        echo "$RESULTS"
+        [ "$RESULTS" = "success success" ]
 
   # The web tests on three machines (#1563). `web/test/shards.ts` says which files each takes. They
   # need no Rust: they run the committed page. The one that needs the hub is in `host-install`.
@@ -365,7 +407,7 @@ jobs:
         [ "$RESULTS" = "success success success" ]
 
   # `host-install` and `host-launch` for real, with the runner's passwordless sudo (#547): the
-  # root path no unit test can run. Linux only; macOS runs its check in `build-macos`.
+  # root path no unit test can run. Linux only; macOS runs its check in `mac-rest`.
   # It builds the hub, so the one web test that needs it runs here too (#1563); `web` counts it.
   host-install:
     runs-on: ubuntu-latest

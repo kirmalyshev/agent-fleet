@@ -27,7 +27,7 @@ export function goalsHub(now: () => {board: Board; page: ReturnType<typeof goalP
         sent.push(route.request().postDataJSON() as Record<string, unknown>);
         return route.fulfill(reply);
       });
-      await tab.getByText('12 goals').waitFor();
+      await tab.getByText('5 things wait for you').waitFor();
       await tab.evaluate(to => void (location.hash = to), hash);
       await run(tab, sent, (status, json) => void (reply = {status, json}));
     }, expected);

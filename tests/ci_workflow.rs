@@ -8,9 +8,8 @@ fn workflow() -> String {
     .unwrap()
 }
 
-fn macos_job(text: &str) -> &str {
-    job(text, "build-macos")
-}
+/// The two parts of the Mac job (#2916).
+const MAC_PARTS: [&str; 2] = ["mac-unit", "mac-rest"];
 
 fn job<'a>(text: &'a str, name: &str) -> &'a str {
     let at = text
@@ -48,29 +47,6 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
         ),
         "superseded runs must not keep competing for macOS runners"
     );
-    let macos = macos_job(&text);
-    // #1563: two slots on main, the second for a push whose run number is odd; a PR keeps one.
-    // Emptying '-second' is the way back to one.
-    let odd = [1, 3, 5, 7, 9]
-        .map(|n| format!("endsWith(github.run_number, '{n}')"))
-        .join(" || ");
-    let group = format!(
-        "    concurrency:\n      group: build-macos-${{{{ github.event.pull_request.number || github.ref }}}}${{{{ github.event_name == 'push' && ({odd}) && '-second' || '' }}}}\n      cancel-in-progress: false\n"
-    );
-    assert!(
-        macos.contains(&group),
-        "main's macOS jobs run two at a time at most, and a running one finishes"
-    );
-    // Two may end in either order, and the older one's cache is then the newest: without
-    // incremental results it holds the same dependencies, so a restore of it costs nothing.
-    assert!(macos.contains("      CARGO_INCREMENTAL: \"0\"\n"));
-    let runner = macos
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("runs-on:"))
-        .map(str::trim)
-        .expect("build-macos runs-on");
-    // Intel is the way back when ARM runners cannot be had (#588): one line.
-    assert!(["macos-26", "macos-26-intel"].contains(&runner), "{runner}");
     let (top, _) = text.split_once("\njobs:\n").expect("jobs");
     for profile in ["DEV", "TEST"] {
         assert!(
@@ -78,38 +54,196 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             "debug info doubles the ARM test build"
         );
     }
-    let before_steps = macos
-        .split_once("\n    steps:\n")
-        .map(|(before, _)| before)
-        .expect("build-macos steps");
-    assert!(
-        before_steps
+    // #1563: two slots on main, the second for a push whose run number is odd; a PR keeps one.
+    // Emptying '-second' is the way back to one.
+    let odd = [1, 3, 5, 7, 9]
+        .map(|n| format!("endsWith(github.run_number, '{n}')"))
+        .join(" || ");
+    // Each below GitHub's 51 min, so that a slow part ends red with a log. The steps are about
+    // 1.15x and 1.2x the build and the tests before the split.
+    for (part, step_limit) in MAC_PARTS.into_iter().zip([45, 35]) {
+        let macos = job(&text, part);
+        let group = format!(
+            "    concurrency:\n      group: {part}-${{{{ github.event.pull_request.number || github.ref }}}}${{{{ github.event_name == 'push' && ({odd}) && '-second' || '' }}}}\n      cancel-in-progress: false\n"
+        );
+        assert!(
+            macos.contains(&group),
+            "main's {part} jobs run two at a time at most, and a running one finishes"
+        );
+        // Two may end in either order, and the older one's cache is then the newest: without
+        // incremental results it holds the same dependencies, so a restore of it costs nothing.
+        assert!(macos.contains("      CARGO_INCREMENTAL: \"0\"\n"), "{part}");
+        let runner = macos
             .lines()
-            .any(|line| line == "    timeout-minutes: 62"),
-        "the macOS job itself is bounded so an unlisted step cannot hold a scarce runner"
+            .find_map(|l| l.trim().strip_prefix("runs-on:"))
+            .map(str::trim)
+            .expect("runs-on");
+        // Intel is the way back when ARM runners cannot be had (#588): one line.
+        assert!(["macos-26", "macos-26-intel"].contains(&runner), "{runner}");
+        let before_steps = macos.split_once("\n    steps:\n").expect("steps").0;
+        assert!(
+            before_steps
+                .lines()
+                .any(|line| line == "    timeout-minutes: 50"),
+            "{part} is bounded so an unlisted step cannot hold a scarce runner"
+        );
+        assert!(
+            step(macos, "Run tests")
+                .lines()
+                .any(|line| line.trim() == format!("timeout-minutes: {step_limit}")),
+            "a hung test step of {part} is bounded"
+        );
+        assert!(
+            !macos
+                .lines()
+                .any(|line| line.trim().starts_with("run: cargo build")),
+            "cargo test already builds what {part} runs"
+        );
+        // #2003: the Mac lints for a release only (`release-build.yml`); the `clippy` job covers
+        // every merge.
+        assert!(!macos.contains("cargo clippy"));
+    }
+}
+
+/// #2916: what a run of the workflow says as `build-macos`: the job's own condition and script,
+/// for the parts' results `parts`.
+#[cfg(unix)]
+fn mac_sum(event: &str, label: bool, parts: [&str; 2], run_cancelled: bool) -> &'static str {
+    let text = workflow();
+    let sum = job(&text, "build-macos");
+    assert!(sum.contains("\n    needs: [mac-unit, mac-rest]\n"));
+    let (_, condition) = sum.split_once("\n    if: ${{ ").expect("a condition");
+    let mut condition = condition
+        .split_once(" }}\n")
+        .expect("its end")
+        .0
+        .to_string();
+    let any = |result: &str| parts.contains(&result);
+    for (atom, value) in [
+        ("cancelled()", run_cancelled),
+        ("github.event_name == 'push'", event == "push"),
+        (
+            "contains(github.event.pull_request.labels.*.name, 'mac')",
+            label,
+        ),
+        ("contains(needs.*.result, 'cancelled')", any("cancelled")),
+        ("contains(needs.*.result, 'failure')", any("failure")),
+    ] {
+        condition = condition.replace(atom, &value.to_string());
+    }
+    // `true` and `false` are commands; every mix of `&&` and `||` there is in parentheses.
+    let holds = Command::new("bash")
+        .args(["-c", &condition.replace('!', "! ")])
+        .status()
+        .unwrap();
+    match holds.code() {
+        Some(0) => {}
+        Some(1) => return "skipped",
+        code => panic!("an unknown term in {condition}: {code:?}"),
+    }
+    assert!(sum.contains("        RESULTS: ${{ join(needs.*.result, ' ') }}\n"));
+    let (_, run) = sum.split_once("      run: |\n").expect("its script");
+    let script: String = run
+        .lines()
+        .take_while(|l| l.starts_with("        "))
+        .map(|l| format!("{}\n", &l[8..]))
+        .collect();
+    let out = Command::new("bash")
+        .args(["-eo", "pipefail", "-c", &script])
+        .env("RESULTS", parts.join(" "))
+        .output()
+        .unwrap();
+    if out.status.success() {
+        "success"
+    } else {
+        "failure"
+    }
+}
+
+/// #2916: `release`, `publish` and the label `mac` ask `build-macos`, so it succeeds only when
+/// both parts did.
+#[cfg(unix)]
+#[test]
+fn build_macos_succeeds_only_when_both_mac_parts_did() {
+    let ok = "success";
+    for (event, label) in [("push", false), ("pull_request", true)] {
+        assert_eq!(mac_sum(event, label, [ok, ok], false), "success");
+        // A job over its limit reads `failure` or `cancelled`; one no machine took, `cancelled`.
+        for bad in ["failure", "skipped"] {
+            for parts in [[bad, ok], [ok, bad], [bad, bad]] {
+                assert_eq!(mac_sum(event, label, parts, false), "failure", "{parts:?}");
+            }
+        }
+        for parts in [["failure", "cancelled"], ["cancelled", "failure"]] {
+            assert_eq!(mac_sum(event, label, parts, false), "failure", "{parts:?}");
+        }
+        assert_eq!(mac_sum(event, label, [ok, ok], true), "skipped");
+    }
+    for parts in [["cancelled", ok], [ok, "cancelled"], ["cancelled"; 2]] {
+        assert_eq!(mac_sum("pull_request", true, parts, false), "failure");
+        // On main a part thrown out of its slot says nothing about the commit.
+        assert_eq!(mac_sum("push", false, parts, false), "skipped");
+    }
+    // A pull request without the label: the parts are skipped, and so is this.
+    assert_eq!(
+        mac_sum("pull_request", false, ["skipped"; 2], false),
+        "skipped"
     );
-    assert!(
-        !macos
-            .lines()
-            .any(|line| line.trim().starts_with("run: cargo build")),
-        "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
-    );
-    // About 1.4x the slowest green Intel test step seen (29 Dec); it fits the job's 62.
-    assert!(
-        step(macos, "Run tests")
-            .lines()
-            .any(|line| line.trim() == "timeout-minutes: 50"),
-        "a hung macOS test step is bounded instead of holding a scarce runner"
-    );
-    // #2003: the Mac lints for a release only (`release-build.yml`); the `clippy` job covers
-    // every merge.
-    assert!(!macos.contains("cargo clippy"));
+}
+
+/// #2916: every test target cargo lists is run by one of the two parts, so a new one falls into
+/// a part with nobody editing a list. Cargo lists no doc test here: the crate has no library.
+#[test]
+fn every_test_binary_cargo_lists_runs_in_one_mac_part() {
+    let out = Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = workflow();
+    let commands: Vec<&str> = MAC_PARTS
+        .into_iter()
+        .map(|part| {
+            step(job(&text, part), "Run tests")
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("run: cargo test --verbose "))
+                .expect("the tests of a part")
+        })
+        .collect();
+    // What each choice of targets takes.
+    assert_eq!(commands, ["--bins", "--test '*'"]);
+    let (mut bins, mut tests) = (0, 0);
+    for target in said["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["targets"].as_array().unwrap())
+    {
+        assert_eq!(target["doctest"], false, "no part runs doc tests: {target}");
+        // Skipped by both choices unless its features are on.
+        assert!(target["required-features"].is_null(), "{target}");
+        match (target["kind"][0].as_str().unwrap(), target["test"] == true) {
+            ("bin", true) => bins += 1,
+            ("test", true) => tests += 1,
+            ("custom-build", false) => {}
+            _ => panic!("no part of the Mac job runs the tests of {target}"),
+        }
+    }
+    assert!(bins == 1 && tests > 30, "{bins} and {tests}");
 }
 
 #[test]
 fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
     let text = workflow();
-    let linux = &text[..text.find("\n  build-macos:\n").expect("build-macos job")];
+    let linux = &text[..text.find("\n  mac-unit:\n").expect("mac-unit job")];
     // A missing tmux fails the live tmux tests there (`src/mux/tmux.rs`, `Server::start`).
     assert!(
         linux.contains("    - name: Install tmux\n"),
@@ -129,7 +263,9 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
         "the live tmux tests run on a newer tmux too"
     );
     // Homebrew builds tmux from source on macOS: too slow for the scarce runner.
-    assert!(!macos_job(&text).contains("tmux"));
+    for part in MAC_PARTS {
+        assert!(!job(&text, part).contains("tmux"));
+    }
 }
 
 /// #1370: a machine runs the published binary with its agents' rights.
@@ -286,7 +422,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
     }
-    assert!(steps > 20 && caches == 5, "{steps} steps, {caches} caches");
+    assert!(steps > 20 && caches == 6, "{steps} steps, {caches} caches");
     let names = jobs.lines().filter(|l| {
         l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
     });
@@ -321,7 +457,8 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
 #[test]
 fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     let text = workflow();
-    assert_eq!(text.matches("runs-on: macos").count(), 1);
+    // The two parts of the tests; the lint has no machine of its own.
+    assert_eq!(text.matches("runs-on: macos").count(), 2);
     let binary = job(&text, "binary");
     assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
     // The web tests' two machines are Linux.
@@ -333,20 +470,30 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
             .replace(shards, "")
             .contains("matrix")
     );
-    let lint = step(macos_job(&text), "Lint AGENTS.md rules");
+    let rest = job(&text, "mac-rest");
+    let lint = step(rest, "Lint AGENTS.md rules");
     assert!(lint.contains("run: scripts/lint-agents.sh"), "{lint}");
-    assert!(macos_job(&text).contains("fetch-depth: 0"));
+    assert!(rest.contains("fetch-depth: 0"));
+    for name in [
+        "Host install refuses off Linux",
+        "The Homebrew formula installs",
+    ] {
+        step(rest, name);
+    }
 }
 
 /// #1751: no PR waits for a Mac unless it asks. The label starts a run, and `main` always runs.
 #[test]
 fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     let text = workflow();
-    let macos = macos_job(&text);
-    // `!cancelled()`: without it a cancelled run's Mac job ran on and held the next run back.
-    assert!(macos.contains(
-        "\n    if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) }}\n"
-    ));
+    for part in MAC_PARTS {
+        let macos = job(&text, part);
+        // `!cancelled()`: without it a cancelled run's Mac job ran on and held the next run back.
+        assert!(macos.contains(
+            "\n    if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) }}\n"
+        ), "{part}");
+        assert!(!macos.contains("\n    needs:"), "{part}");
+    }
     let desktop = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/desktop.yml"),
     )
@@ -354,9 +501,8 @@ fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     assert!(desktop.contains(
         "\n    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || contains(github.event.pull_request.labels.*.name, 'mac')) }}\n"
     ));
-    assert!(!macos.contains("\n    needs:"));
     assert!(text.contains(
-        "  pull_request:\n    branches: [ \"main\" ]\n    # `labeled`: so that adding `mac` starts the run that has the macOS job.\n    types: [opened, synchronize, reopened, labeled]\n"
+        "  pull_request:\n    branches: [ \"main\" ]\n    # `labeled`: so that adding `mac` starts the run that has the Mac jobs.\n    types: [opened, synchronize, reopened, labeled]\n"
     ));
 }
 
@@ -582,6 +728,17 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
         assert!(!ok, "{said}");
     }
     assert!(run_with("pull_request", "exit 101", fine, None, "elsewhere").0);
+}
+
+/// #2916: one part writes the Mac cache, the other only reads it.
+#[test]
+fn one_mac_part_writes_the_cache_and_the_other_restores_it() {
+    let text = workflow();
+    let cache = "uses: ./.github/actions/rust-cache\n";
+    assert!(
+        job(&text, "mac-unit").contains(&format!("{cache}      with:\n        of: mac-rest\n"))
+    );
+    assert!(job(&text, "mac-rest").contains(&format!("{cache}      timeout-minutes: 5\n")));
 }
 
 /// #1563: what a pull request built must never be what `main` restores.

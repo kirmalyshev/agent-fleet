@@ -85,7 +85,7 @@ pub(super) fn settled(data: &Path, journal: &mut Journal, wanted: &Wanted) -> Re
     }
     if !wanted.agreed && !(wanted.asked && run::said_yes(data, Agreed::TestTask)?) {
         say(fyi(
-            "not tested: the test is one small task on your agent program's plan; \
+            "not tested: the test is one small task on your own subscription to the AI program; \
              `agent-fleet setup --agreed test-task` runs it",
         ));
         return Ok(true);

@@ -107,6 +107,9 @@ pub(crate) enum StateReader {
     Unread,
     /// It does, for a multiplexer that knows no state of its own (tmux).
     Plain(fn(&str) -> Option<AgentState>),
+    /// As `Plain`, and its `Blocked`, the program's own prompt, outranks herdr's status, which
+    /// does not follow all of them (#2891).
+    Prompt(fn(&str) -> Option<AgentState>),
     /// It outranks herdr's status too, which does not follow the program's limit notice: Devin
     /// at a rate limit, Codex at its usage limit.
     Notice(ScreenReader),
@@ -227,7 +230,18 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
 pub(crate) fn screen_reader(kind: &str) -> Option<ScreenReader> {
     match Program::of(kind)?.screen.state {
         StateReader::Notice(read) | StateReader::LimitOnly(read) => Some(read),
-        StateReader::Plain(_) | StateReader::Words(_) | StateReader::Unread => None,
+        StateReader::Plain(_)
+        | StateReader::Prompt(_)
+        | StateReader::Words(_)
+        | StateReader::Unread => None,
+    }
+}
+
+/// The reader of a `kind` whose own prompt outranks herdr's status (`StateReader::Prompt`).
+pub(crate) fn prompt_reader(kind: &str) -> Option<fn(&str) -> Option<AgentState>> {
+    match Program::of(kind)?.screen.state {
+        StateReader::Prompt(read) => Some(read),
+        _ => None,
     }
 }
 
@@ -235,7 +249,7 @@ pub(crate) fn screen_reader(kind: &str) -> Option<ScreenReader> {
 pub(crate) fn state_on_screen(kind: &str, screen: &str) -> Option<AgentState> {
     match Program::of(kind)?.screen.state {
         StateReader::Unread => None,
-        StateReader::Plain(read) => read(screen),
+        StateReader::Plain(read) | StateReader::Prompt(read) => read(screen),
         StateReader::Words(words) => words.read(screen),
         StateReader::Notice(read) | StateReader::LimitOnly(read) => {
             read(screen, Utc::now(), *chrono::Local::now().offset()).map(|s| s.state)

@@ -49,6 +49,14 @@ pub fn is_prev_of(id: &str, of: &str) -> bool {
     a == b && prev_names(of).any(|n| n == name)
 }
 
+/// Whether a pane named `n` is `agent`'s. A succession cut off after its pane rename leaves it
+/// under a `-prev` name while the records still say `agent` (#1356). Whoever asks of the pane a
+/// replacement replaced asks this; a retire asks [`State::retire_takes`].
+pub(crate) fn goes_by(agent: &str, n: &str) -> bool {
+    let (base, name) = agent.rsplit_once('/').unwrap_or(("", agent));
+    n == name || is_prev_of(&format!("{base}/{n}"), agent)
+}
+
 /// A handoff whose successor is up and has still to take the name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NameDue {
@@ -233,6 +241,15 @@ impl State {
         if a.pane.as_deref() != Some(r.pane.as_str()) {
             return Some(format!("{from} is not in pane {}", r.pane));
         }
+        // One pane runs one session: with the name up in it, the succession is done (#2923).
+        let held = self.agents.get(&r.agent).and_then(|a| a.pane.as_deref());
+        if held == Some(r.pane.as_str()) {
+            return Some(format!(
+                "{} is up in pane {} already",
+                crate::agent_id::short(&r.agent),
+                r.pane
+            ));
+        }
         let due = self.name_due(&r.agent).is_some_and(|d| d.successor == from);
         if !due {
             if self.agents.contains_key(&r.agent) {
@@ -265,6 +282,7 @@ impl State {
         (by != format!("host:{}", a.host))
             .then(|| self.refuses_renamer(by, from))
             .flatten()
+            .or_else(|| self.unreadable())
     }
 
     /// The fold of a succession; one the hub would refuse changes nothing.
@@ -279,9 +297,8 @@ impl State {
         let before = self.clone();
         self.retire_name(&d.agent, prev, from);
         self.merge_given(from, &d.agent);
-        self.rename(from, &d.agent);
-        // `rename` leaves a state that does not round-trip as it was: then nothing moves.
-        if !self.agents.contains_key(&d.agent) {
+        // A state `rename` cannot rewrite: then nothing moves.
+        if self.rename(from, &d.agent).is_err() || !self.agents.contains_key(&d.agent) {
             *self = before;
             return;
         }
@@ -411,6 +428,20 @@ impl State {
         self.earlier(agent, |a| a.host == host && a.pane.as_deref() == Some(pane))
     }
 
+    /// Whether a retire of `agent` may close `pane`, which the multiplexer names `n`. Its own
+    /// name always. A `-prev` one is also what a succession leaves its predecessor under, which
+    /// may be alive: only where the fold has `agent` itself up in that very pane, and no earlier
+    /// session in it, is it the succession cut off after its rename (#2864).
+    pub(crate) fn retire_takes(&self, agent: &str, pane: &str, n: &str) -> bool {
+        n == crate::agent_id::short(agent)
+            || goes_by(agent, n)
+                && self
+                    .agents
+                    .get(agent)
+                    .is_some_and(|a| a.pane.as_deref() == Some(pane))
+                && !self.earlier_pane(agent, pane)
+    }
+
     /// Whether the fold has `pane` as an earlier session's of `agent`: nothing for `agent` is
     /// typed there, though the host's own record may still say so.
     pub fn earlier_pane(&self, agent: &str, pane: &str) -> bool {
@@ -421,6 +452,17 @@ impl State {
 
 #[cfg(test)]
 impl State {
+    /// Test fixture: a state whose wire shape does not read back (a number that is none).
+    pub(crate) fn make_unreadable(&mut self) {
+        let h = self.hosts.get_mut("h").unwrap();
+        let mut load: crate::event::MachineStats = serde_json::from_value(serde_json::json!({
+            "load1": 0.0, "load5": 0.0, "load15": 0.0, "cores": 1,
+            "memory_used": 0, "memory_total": 0 }))
+        .unwrap();
+        load.load1 = f64::NAN;
+        h.machine = Some(load);
+    }
+
     /// Test fixture: `host` reports, now, whether it follows successions.
     pub(crate) fn follows_successions(&mut self, host: &str, succeeds: bool) {
         self.follows_renames(host);
@@ -446,6 +488,8 @@ pub(crate) mod tests {
     pub(crate) struct Fleet {
         pub(crate) s: State,
         pub(crate) at: DateTime<Utc>,
+        /// What `fold` folded, in order.
+        log: Vec<Event>,
     }
 
     impl Fleet {
@@ -455,6 +499,7 @@ pub(crate) mod tests {
             Self {
                 s,
                 at: Utc::now() - Duration::hours(1),
+                log: Vec::new(),
             }
         }
 
@@ -470,6 +515,7 @@ pub(crate) mod tests {
         pub(crate) fn fold(&mut self, by: &str, body: Known, re: Option<&str>) -> Event {
             let e = self.event(by, body, re);
             self.s.apply(&e);
+            self.log.push(e.clone());
             e
         }
 
@@ -626,6 +672,78 @@ pub(crate) mod tests {
             rule: SUCCEED.into(),
             prev: Some(prev.into()),
         })
+    }
+
+    /// #2923: an agent past a prompt held every rename of the fleet back, and after a restart
+    /// the done one ran again. Folded anew from the log, it happens once and nothing is due.
+    #[test]
+    fn a_succession_folds_once_while_another_agent_works_past_a_prompt() {
+        let worker = "agent:h/s/worker";
+        let (mut f, _) = Fleet::lead();
+        f.due("w1");
+        f.tell(worker);
+        for state in [AgentState::Blocked, AgentState::Working] {
+            let body = Known::AgentState(AgentStateChanged {
+                agent: worker.into(),
+                state,
+                session: None,
+                bg_job: None,
+            });
+            f.fold(HOST, body, None);
+        }
+        let phase = f.s.prompts[worker].phase;
+        assert!(
+            matches!(phase, crate::state::PromptPhase::Working { .. }),
+            "{phase:?}"
+        );
+        let e = f.take("w1");
+        assert_eq!(f.s.refuses_succession(&e), None);
+        f.s.apply(&e);
+        f.log.push(e);
+        assert_eq!(f.s.agents[NAME].pane.as_deref(), Some("w1"));
+
+        // The restart: the same log, folded anew.
+        let mut anew = Fleet::new();
+        for e in &f.log {
+            anew.s.apply(e);
+        }
+        assert_eq!(anew.s.agents[NAME].pane.as_deref(), Some("w1"));
+        assert!(!anew.s.agents.contains_key(NEXT));
+        assert_eq!(anew.s.name_due(NAME), None);
+    }
+
+    /// #2923: the name is up in the pane the event names, so that session has it already,
+    /// though the handoff still says `due`.
+    #[test]
+    fn a_name_up_in_the_successors_pane_is_not_taken_again() {
+        let (mut f, _) = Fleet::lead();
+        f.due("w1");
+        f.up(NAME, "w1");
+        assert!(f.s.name_due(NAME).is_some() && f.s.agents.contains_key(NEXT));
+        let e = f.take("w1");
+        let why = f.s.refuses_succession(&e).unwrap_or_default();
+        assert_eq!(why, "ui-lead is up in pane w1 already");
+        f.s.apply(&e);
+        assert_eq!(f.s.agents[NAME].pane.as_deref(), Some("w1"));
+        assert!(f.s.agents.contains_key(NEXT) && !f.s.agents.contains_key(PREV));
+    }
+
+    /// #2923: never taken and without effect.
+    #[test]
+    fn a_succession_on_a_state_that_does_not_read_back_is_refused_with_the_reason() {
+        let (mut f, _) = Fleet::lead();
+        f.due("w1");
+        f.s.make_unreadable();
+        let e = f.take("w1");
+        let why = f.s.refuses_succession(&e).unwrap();
+        assert!(why.contains("does not read back"), "{why}");
+        let pane = f.s.agents[NAME].pane.clone();
+        f.s.apply(&e);
+        assert_eq!(f.s.agents[NAME].pane, pane);
+        assert!(f.s.agents.contains_key(NEXT) && !f.s.agents.contains_key(PREV));
+        let why = f.s.rename(NEXT, "agent:h/s/other").unwrap_err();
+        assert!(why.contains("does not read back"), "{why}");
+        assert!(f.s.agents.contains_key(NEXT));
     }
 
     /// "Done when" of #1356: five handoffs, and a tell sent in each phase of each is read once.

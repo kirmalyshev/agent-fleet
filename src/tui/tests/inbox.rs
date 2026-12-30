@@ -852,6 +852,7 @@ fn the_words_are_the_boards() {
     let page = [
         include_str!("../../../web/src/PhoneInbox.tsx"),
         include_str!("../../../web/src/inbox.ts"),
+        include_str!("../../../web/src/tabs/Inbox.tsx"),
     ]
     .concat();
     for word in [BLOCKS, NOT_URGENT, ANSWERED, WHY_YOU] {

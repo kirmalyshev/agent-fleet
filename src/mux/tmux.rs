@@ -325,6 +325,12 @@ impl std::fmt::Debug for Tmux {
     }
 }
 
+/// The name `tmux -L` takes for the server of `instance`: its socket is
+/// `<TMUX_TMPDIR>/tmux-<uid>/<name>`.
+pub(crate) fn server_name(instance: &str) -> String {
+    format!("agent-fleet-{instance}")
+}
+
 impl Tmux {
     /// The fleet `session` of `instance`, on the instance's server `agent-fleet-<instance>`.
     /// tmux reads `.` and `:` in a target as its window and pane parts, so a session named
@@ -340,7 +346,7 @@ impl Tmux {
             unit,
             #[cfg(test)]
             unit_says: std::sync::Mutex::default(),
-            socket: format!("agent-fleet-{instance}"),
+            socket: server_name(instance),
             session: session.to_string(),
             instance: instance.to_string(),
             unit_starts: AtomicU32::new(0),

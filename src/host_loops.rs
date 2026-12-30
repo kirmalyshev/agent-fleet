@@ -105,6 +105,7 @@ async fn requests_loop(host: Arc<Host>) {
         crate::stuck::devin_logs(&host, state, &mut devin_logs).await;
         host.run_failures(state).await;
         host.program_screens(state).await;
+        crate::idle::watch_keys(&host, state).await;
         host.background_jobs(state).await;
         crate::stuck::handoffs(&host, state, events, &mut warned).await;
         crate::stuck::tell_held_profiles(&host, state, &mut profiles_told).await;

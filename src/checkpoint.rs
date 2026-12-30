@@ -440,6 +440,35 @@ mod tests {
         }
     }
 
+    /// #2923: a state with an agent past a prompt is saved and read. The same file in the shape
+    /// the build without the mend wrote, `since` twice, is thrown away and the log folded anew.
+    #[test]
+    fn a_saved_file_with_two_since_keys_is_folded_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = log(dir.path());
+        let a = "agent:h/s/a";
+        let tell = json!({ "to": a, "kind": "TASK", "ref": "x", "text": "t" });
+        store.append(&ev(6, "msg.sent", tell)).unwrap();
+        for (n, state) in [(7, "blocked"), (8, "working")] {
+            let data = json!({ "agent": a, "state": state });
+            store.append(&ev(n, "agent.state", data)).unwrap();
+        }
+        for kind in [File::State, File::Book] {
+            restore(&store, kind, build("b"), 1).unwrap();
+            let file = dir.path().join(format!("hub.{}", kind.extension()));
+            let saved = load(&file, &store, build("b")).unwrap().state;
+            assert_eq!(saved, whole(&store));
+            let text = std::fs::read_to_string(&file).unwrap();
+            let old = text.replace("\"working_since\":", "\"since\":");
+            assert_ne!(old, text, "an agent is past a prompt");
+            std::fs::write(&file, old).unwrap();
+            let why = load(&file, &store, build("b")).err().unwrap();
+            assert!(format!("{why:#}").contains("duplicate field"), "{why:#}");
+            let folded = restore(&store, kind, build("b"), 1).unwrap().state;
+            assert_eq!(folded, whole(&store));
+        }
+    }
+
     #[test]
     fn a_state_that_cannot_be_saved_still_starts_the_hub() {
         let dir = tempfile::tempdir().unwrap();

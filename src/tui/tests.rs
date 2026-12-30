@@ -706,6 +706,7 @@ fn the_command_line_reads_at_once_asks_before_a_write_and_dry_runs_a_spawn() {
     for read in [
         "help",
         "api schema",
+        "handoff a --dry-run",
         "task add --help",
         "block -h",
         "dev ls",

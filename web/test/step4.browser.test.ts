@@ -41,6 +41,8 @@ const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: tr
 const hash = (page: Page) => page.evaluate(() => decodeURIComponent(location.hash));
 const card = (page: Page, id: string) => page.locator(`[data-card="${id}"]`);
 const open = (page: Page) => page.getByRole('link', {name: 'Open pane'});
+/** On a card each name is the way to its pane (#2881). */
+const names = (page: Page, id?: string) => page.locator(`${id ? `[data-card="${id}"]` : '[data-card]'} a[href^="#panes/"]`);
 // Each from the same Inbox, whatever the one before it left.
 const run = (name: string, at: string, size: typeof DESK | typeof PHONE, body: (page: Page) => Promise<void>) =>
   test(name, () => {
@@ -52,16 +54,17 @@ const sockets = (page: Page) =>
     for (const type of ['answers', 'composes']) route.send(JSON.stringify({type}));
   });
 
-run('a question of an agent with a pane opens it, by button and by Alt+O', 'inbox', DESK, async page => {
+run('a question of an agent with a pane opens it, by name and by Alt+O', 'inbox', DESK, async page => {
   await sockets(page);
-  await card(page, 'q1').getByRole('link', {name: 'Open pane'}).waitFor();
-  assert.equal(await open(page).count(), 3, 'not for one with no seat or no terminal');
+  await names(page, 'q1').first().waitFor();
+  assert.equal(await open(page).count(), 0);
+  assert.equal(await names(page, 'q4').count(), 0, 'not for one with no seat or no terminal');
   // One an implementer asked opens the pane of the lead it names.
   await card(page, 'q3').focus();
   await page.keyboard.press('Alt+o');
   assert.equal(await hash(page), `#panes/${lead}`);
   await page.goBack();
-  await card(page, 'q3').getByRole('link', {name: 'Open pane'}).waitFor();
+  await names(page, 'q3').first().waitFor();
   for (const id of ['q4']) {
     await card(page, id).focus();
     await page.keyboard.press('Alt+o');
@@ -71,7 +74,7 @@ run('a question of an agent with a pane opens it, by button and by Alt+O', 'inbo
   await page.keyboard.press('Alt+o');
   assert.equal(await hash(page), `#panes/${lead}`);
   await page.goBack();
-  await card(page, 'q1').getByRole('link', {name: 'Open pane'}).click();
+  await names(page, 'q1').first().click();
   assert.equal(await hash(page), '#panes/coordinator');
 });
 
@@ -83,9 +86,9 @@ run('the card inside Panes has no such button', 'inbox', DESK, async page => {
   assert.equal(await open(page).count(), 0);
 });
 
-run('a phone’s question screen opens the pane by a button', 'inbox', PHONE, async page => {
+run('a phone’s question screen opens the pane by the name', 'inbox', PHONE, async page => {
   await page.evaluate(() => void (location.hash = 'inbox/q2'));
-  await open(page).tap();
+  await page.locator(`a[href="#panes/${encodeURIComponent(lead)}"]`).first().tap();
   assert.equal(await hash(page), `#panes/${lead}`);
 });
 
@@ -105,7 +108,7 @@ for (const [size, width] of [[DESK, 1440], [PHONE, 390]] as const) {
 run('the Inbox asks for the seats rarely, and not at all with nothing to ask about', 'inbox', DESK, async page => {
   let asked = 0;
   page.on('request', request => void (request.url().endsWith('/board/panes') && asked++));
-  await card(page, 'q1').getByRole('link', {name: 'Open pane'}).waitFor();
+  await names(page, 'q1').first().waitFor();
   asked = 0;
   for (let i = 0; i < 5; i++) {
     await page.clock.runFor(3000);
@@ -176,8 +179,6 @@ const wordsAt = (locator: ReturnType<Page['locator']>) =>
 const linedUp = async (link: ReturnType<Page['locator']>, text: ReturnType<Page['locator']>) => assert.ok(Math.abs((await wordsAt(link)) - (await wordsAt(text))) <= 1, `${await wordsAt(link)} under ${await wordsAt(text)}`);
 
 run('Open pane stands on the asker’s row, or lined up with the card’s text', 'inbox', DESK, async page => {
-  const q = card(page, 'q1');
-  await onTheRow(q.getByRole('link', {name: 'Open pane'}), q.getByText(/asks you, .* ago/));
   await page.evaluate(() => void (location.hash = 'kanban'));
   const row = (text: string) => page.locator('[data-row]').filter({hasText: text});
   await onTheRow(row('Cart totals').getByRole('link', {name: 'Open pane'}), row('Cart totals').getByText('· studio'));
@@ -186,8 +187,8 @@ run('Open pane stands on the asker’s row, or lined up with the card’s text',
 
 run('on a phone it is lined up with the text and high enough for a finger', 'inbox', PHONE, async page => {
   await page.evaluate(() => void (location.hash = 'inbox/q2'));
-  await linedUp(open(page), page.getByRole('heading', {name: 'Keep the export?'}));
-  assert.ok((await box(open(page))).height >= 44);
+  await names(page, 'q2').first().waitFor();
+  assert.ok((await box(names(page, 'q2').first())).height >= 44);
   await page.evaluate(() => void (location.hash = 'kanban'));
   const link = page.locator('[data-row]').filter({hasText: 'Cart totals'}).getByRole('link', {name: 'Open pane'});
   await link.waitFor();

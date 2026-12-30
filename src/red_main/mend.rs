@@ -48,12 +48,15 @@ impl State {
     }
 }
 
+/// The job that sums the Mac parts says what they say, though it runs on Linux (#2916).
 pub(crate) fn on_mac(job: &Value) -> bool {
     let labels = job["labels"].as_array();
-    labels
-        .into_iter()
-        .flatten()
-        .any(|l| l.as_str().is_some_and(|l| l.starts_with("macos")))
+    let name = job["name"].as_str().unwrap_or_default();
+    crate::release::MAC.contains(&name)
+        || labels
+            .into_iter()
+            .flatten()
+            .any(|l| l.as_str().is_some_and(|l| l.starts_with("macos")))
 }
 
 /// What [`judge`] reads.
@@ -420,6 +423,21 @@ mod tests {
         }
         let history: &[Commit] = &[(FIRST, "failure", RED), (MEND, "success", PENDING)];
         assert_eq!(state(history, &closed, &["mac"]), State::Red);
+    }
+
+    /// #2916: the sum runs on Linux, and a Mac part's failure fails it too.
+    #[test]
+    fn the_sum_of_the_mac_parts_is_a_mac_job() {
+        let red: &[(&str, &str)] = &[
+            ("test", "success"),
+            ("mac-unit", "failure"),
+            ("build-macos", "failure"),
+        ];
+        let pending: &[(&str, &str)] = &[("test", "success"), ("mac-unit", "")];
+        let history: &[Commit] = &[(MEND, "", pending), (FIRST, "failure", red)];
+        let closed = [merged(9, MEND, "053672c9")];
+        let got = state(history, &closed, &["build-macos", "mac-unit"]);
+        assert!(is_mended(&got, 9), "{got:?}");
     }
 
     #[test]

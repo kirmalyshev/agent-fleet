@@ -54,6 +54,9 @@ pub fn map(v: &Value) -> Option<(String, Option<String>)> {
             .join(": ");
             (sig, detail)
         }
+        // The tool a permission is asked for, before the prompt shows (#2894). Nothing is
+        // printed: the hook answers nothing.
+        "PermissionRequest" => ("asked", v["tool_name"].as_str()?.to_string()),
         "Notification" => (
             match v["notification_type"].as_str()? {
                 "permission_prompt" => "permission",
@@ -940,6 +943,17 @@ pub fn questions(s: &State) -> Vec<(&str, chrono::DateTime<chrono::Utc>, &str)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_permission_request_names_its_tool() {
+        let v = json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash" });
+        let got = map(&v);
+        assert_eq!(got, Some(("asked".to_string(), Some("Bash".to_string()))));
+        assert_eq!(
+            map(&json!({ "hook_event_name": "PermissionRequest" })),
+            None
+        );
+    }
 
     #[test]
     fn a_turns_typed_words_and_reply_are_spooled_masked_for_a_fleet_pane_only() {
