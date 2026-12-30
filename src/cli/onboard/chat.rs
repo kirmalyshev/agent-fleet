@@ -82,7 +82,8 @@ pub(super) fn say_later(data: &Path, kind: MuxKind, program: Option<&str>, said_
 /// leads, and in `setup --guide` for the agent. The rules:
 /// `worktree::idle_tree`, `sweep::sweep_orphans`, `scan::unheld_strays`.
 pub(super) const CLEANS: &str = "\
-The fleet cleans up your project by itself:
+The fleet cleans up your project by itself. What was here before the fleet
+stays until you say yes. What comes later:
   - Worktrees with no commit or checkout for 3 days are deleted, ignored files
     (.env) too, once the rest is pushed. Temporary ones and those of ended
     agents go sooner; an agent's uncommitted changes are saved first.
@@ -91,6 +92,20 @@ The fleet cleans up your project by itself:
     stopped once no agent uses them.
 Your main project folder is never deleted.
 All the rules: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#what-the-fleet-cleans-up-by-itself";
+
+/// `CLEANS` for this machine: a fleet from before there was a line does not know what was there
+/// before it, so it promises nothing.
+pub(super) fn cleans() -> String {
+    cleans_of(&crate::since::here())
+}
+
+fn cleans_of(line: &crate::since::Line) -> String {
+    let promise = ". What was here before the fleet\nstays until you say yes. What comes later:";
+    match line {
+        crate::since::Line::Existing => CLEANS.replace(promise, ":"),
+        _ => CLEANS.to_string(),
+    }
+}
 
 fn choice(herdr: &str) -> String {
     format!(
@@ -227,7 +242,8 @@ impl Stop {
         };
         format!(
             "\nShow this to the person and ask. Do not answer for them.\nsetup has started \
-             nothing yet.\n\n{CLEANS}\n\nWhat needs you:\n{}\n\n{next}\n    {}\n",
+             nothing yet.\n\n{}\n\nWhat needs you:\n{}\n\n{next}\n    {}\n",
+            cleans(),
             parts.join("\n\n"),
             self.command
         )
@@ -442,6 +458,7 @@ mod tests {
 
     #[test]
     fn the_shortest_stop_asks_for_the_yes_and_the_test() {
+        let _line = crate::since::tests::pretend(crate::since::Line::NoFile);
         let said = Stop {
             unasked: vec!["Claude Code"],
             test: true,
@@ -466,6 +483,7 @@ mod tests {
     /// #2957: the person reads what goes by itself before what they are asked for.
     #[test]
     fn the_stop_says_what_the_fleet_cleans_up_before_it_asks() {
+        let _line = crate::since::tests::pretend(crate::since::Line::NoFile);
         let said = Stop {
             command: command(),
             ..Stop::default()
@@ -487,6 +505,15 @@ mod tests {
         let (_, anchor) = CLEANS.split_once('#').unwrap();
         assert_eq!(anchor, "what-the-fleet-cleans-up-by-itself");
         assert!(!all_the_rules().is_empty());
+    }
+
+    #[test]
+    fn only_a_fleet_that_knows_what_was_there_promises_to_leave_it() {
+        use crate::since::Line;
+        assert_eq!(cleans_of(&Line::NoFile), CLEANS);
+        let old = cleans_of(&Line::Existing);
+        assert!(old.starts_with("The fleet cleans up your project by itself:\n  - Worktrees"));
+        assert_eq!(old.lines().count() + 1, CLEANS.lines().count());
     }
 
     /// The list in the section of docs/GUIDE.md that [`CLEANS`] leads to.

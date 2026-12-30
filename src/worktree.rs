@@ -1352,6 +1352,8 @@ pub async fn run(
             }
             continue;
         }
+        let before = crate::sweep::Phrase::BeforeFleet.text();
+        let old = |r: &&Row| matches!(&r.verdict, Verdict::Blocked { why } if why.contains(before));
         let retire: Vec<&Row> = sc.rows.iter().filter(|r| r.verdict.retires()).collect();
         for r in &sc.rows {
             match &r.verdict {
@@ -1374,14 +1376,12 @@ pub async fn run(
                         out += &format!("      processes nothing could be read of: {unseen:?}\n");
                     }
                 }
-                Verdict::Blocked { why } if r.stale.is_some() => {
+                Verdict::Blocked { why } if r.stale.is_some() && !old(&r) => {
                     out += &format!("  keep worktree {}: {why}\n", r.path);
                 }
                 _ => {}
             }
         }
-        let before = crate::sweep::Phrase::BeforeFleet.text();
-        let old = |r: &&Row| matches!(&r.verdict, Verdict::Blocked { why } if why.contains(before));
         let old: Vec<&Row> = sc.rows.iter().filter(old).collect();
         if !old.is_empty() {
             out += &format!("  {} worktrees stay, each {before}:\n", old.len());

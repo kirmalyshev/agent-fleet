@@ -950,6 +950,10 @@ roots; each reports the count and bytes freed.
 
 `setup` says this in short before it starts anything. All of it:
 
+- What was on the computer before the fleet stays until the person says yes: worktrees, by when they
+  were made, and running programs, by when they started. The rules below are for what comes later. A
+  fleet from before there was this rule does not know what was there before it: there the 3 days hold
+  for every worktree, and `agent-fleet doctor` says "no record of when the fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
   3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
   program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
@@ -965,7 +969,8 @@ roots; each reports the count and bytes freed.
   alone. To keep one: run it in a terminal window that stays open, not in the background.
 - When the disk is nearly full: build caches, which fill again by themselves.
 
-[Clean up worktrees](#clean-up-worktrees) has every condition.
+[Clean up worktrees](#clean-up-worktrees) has every condition, and
+[what was there before the fleet](#what-was-there-before-the-fleet) how its age is told.
 
 ### Where saved changes are
 
