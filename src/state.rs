@@ -50,6 +50,7 @@ mod batches;
 mod cards;
 mod chase;
 mod ci;
+mod closing;
 pub(crate) mod decisions;
 pub use ci::CI_TELL;
 mod episodes;
@@ -197,6 +198,9 @@ pub struct State {
     /// `FIX`, `ASK` or `REVIEW`, read or not (#2797). Gone when its life ends.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lead_work: BTreeMap<String, DateTime<Utc>>,
+    /// The closing words each up agent's lead told it last (#3004). Gone when its life ends.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub closing: BTreeMap<String, closing::ClosingWords>,
     /// The tasks each up agent held and does not any more, by agent and task: `task.unassigned`
     /// (#2797). One goes when the agent is given the task again, all when its life ends.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1759,6 +1763,7 @@ impl State {
         self.lead_told.remove(agent);
         self.asked.remove(agent);
         self.lead_work.remove(agent);
+        self.closing.remove(agent);
         self.given_back.remove(agent);
         self.delivered.remove(agent);
         self.compactions.remove(agent);
@@ -2769,6 +2774,7 @@ impl State {
                     if crate::event::TellKind::parse(&d.kind).asks() {
                         self.asked.insert(to.clone(), ts);
                     }
+                    self.note_closing(&e.id, &e.actor.id, &to, &d.kind, ts);
                     self.told.insert(to, ts);
                 }
                 // A queue's `SPAWN-FAILED` tell (`re` = the entry, from its host) is what marks

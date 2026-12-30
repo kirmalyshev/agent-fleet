@@ -28,6 +28,8 @@ pub(crate) struct Merged {
 }
 
 const NONE: &str = "it has no task that ended";
+/// How `ended` ends its reason when a lead gave more work by a tell.
+pub(crate) const MORE: &str = "after the last word of its lead";
 
 /// What ended the work of `id`; `Err`: nothing did, and why. `by_lead`: a lead above asks. The
 /// cleanup by itself asks more: a lead may give the next work by a tell, or have taken a task
@@ -49,7 +51,7 @@ pub(crate) fn ended(s: &State, id: &str, by_lead: bool) -> Result<Ended, String>
         (Ended::Merged(merged), Some(at))
     };
     if !by_lead && s.lead_work.get(id).is_some_and(|t| Some(*t) > at) {
-        return Err(format!("{NONE} after the last word of its lead"));
+        return Err(format!("{NONE} {MORE}"));
     }
     Ok(ended)
 }
