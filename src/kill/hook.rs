@@ -369,7 +369,91 @@ pub(super) fn is_assignment(w: &str) -> bool {
     })
 }
 
-/// A simple command without the assignments and wrappers before it, and those assignments.
+/// The options of `agent-fleet` that take a value and stand anywhere before a trailing command; a
+/// test holds them against the command line itself.
+const OWN_VALUED: &[&str] = &[
+    "--instance",
+    "--hub",
+    "--token-file",
+    "--as",
+    "--project",
+    "--host-name",
+];
+
+/// The foreign command line behind one of our own commands.
+pub(super) struct Behind<'a> {
+    pub words: &'a [String],
+    /// It waits in the machine's queue.
+    pub queued: bool,
+}
+
+/// The one reader of the words behind `agent-fleet run` and `agent-fleet hook statusline`, with or
+/// without `--`. `host-launch` keeps the program apart from its words: [`launched`]. Our other
+/// commands run no words of their caller: they are text, names, or arguments of a program that a
+/// file names.
+pub(super) fn behind_own(words: &[String]) -> Option<Behind<'_>> {
+    if base(words.first()?) != "agent-fleet" {
+        return None;
+    }
+    let mut i = 1;
+    let mut queued = false;
+    let mut options = |i: &mut usize| {
+        while let Some(a) = words.get(*i).filter(|a| a.starts_with('-') && *a != "--") {
+            queued |= a == "--heavy";
+            *i += if OWN_VALUED.contains(&a.as_str()) {
+                2
+            } else {
+                1
+            };
+        }
+    };
+    options(&mut i);
+    if words.get(i)? == "hook" {
+        i += 1;
+        options(&mut i);
+        words.get(i).filter(|a| *a == "statusline")?;
+    } else {
+        words.get(i).filter(|a| *a == "run")?;
+    }
+    i += 1;
+    options(&mut i);
+    if words.get(i).is_some_and(|a| a == "--") {
+        i += 1;
+    }
+    let words = words.get(i..).filter(|w| !w.is_empty())?;
+    Some(Behind { words, queued })
+}
+
+/// Whether `wrappers`, what stood before a command, has one of ours: the command is a program of
+/// its own then, so a `cd` there moves nothing that follows.
+pub(super) fn has_own(wrappers: &[String]) -> bool {
+    wrappers.iter().any(|w| base(w) == "agent-fleet")
+}
+
+/// The line `agent-fleet host-launch … --exe <program> … -- <args>` runs.
+pub(super) fn launched(w: &[String]) -> Option<String> {
+    if base(w.first()?) != "agent-fleet" || !w.iter().any(|a| a == "host-launch") {
+        return None;
+    }
+    let end = w.iter().position(|a| a == "--").unwrap_or(w.len());
+    let exe = w[..end]
+        .iter()
+        .enumerate()
+        .find_map(|(i, a)| match a.as_str() {
+            "--exe" => w.get(i + 1).map(String::as_str),
+            a => a.strip_prefix("--exe="),
+        })?;
+    let args = w.get(end + 1..).unwrap_or_default().iter();
+    let line = std::iter::once(exe).chain(args.map(String::as_str));
+    Some(line.map(in_quotes).collect::<Vec<_>>().join(" "))
+}
+
+fn in_quotes(w: &str) -> String {
+    format!("'{}'", w.replace('\'', r"'\''"))
+}
+
+/// A simple command without the assignments and wrappers before it, and those assignments. Our own
+/// commands that run a foreign one are wrappers too ([`behind_own`]).
 pub(super) fn stripped(words: &[String]) -> (Vec<String>, &[String]) {
     let mut w: &[String] = words;
     let mut assigns: Vec<String> = Vec::new();
@@ -417,10 +501,18 @@ pub(super) fn stripped(words: &[String]) -> (Vec<String>, &[String]) {
                     }
                 }
             }
-            _ => break,
+            _ => match behind_own(w) {
+                Some(behind) => w = behind.words,
+                None => break,
+            },
         }
     }
     (assigns, w)
+}
+
+/// Whether a command behind `wrappers` waits in the machine's queue.
+fn is_queued(words: &[String], wrappers: usize) -> bool {
+    (0..wrappers).any(|i| behind_own(&words[i..]).is_some_and(|b| b.queued))
 }
 
 /// The command `env -S <value> …` runs, as a line: what was set and cleared before it, the value,
@@ -473,7 +565,7 @@ fn env_split_at(mut assigns: Vec<String>, args: &[String]) -> Option<String> {
             }
         }
     };
-    let quoted = |w: &String| format!("'{}'", w.replace('\'', r"'\''"));
+    let quoted = |w: &String| in_quotes(w);
     let mut line = vec!["env".to_string()];
     line.extend(assigns.iter().map(quoted));
     // `\_` is its way to write a space.
@@ -502,7 +594,20 @@ fn scan_cmds<T>(
     remote: bool,
     hit: &impl Fn(&[String], bool) -> Option<T>,
 ) -> Option<T> {
-    scan_cmds_full(line, depth, remote, &|_, w, remote| hit(w, remote))
+    let within = Within {
+        remote,
+        queued: false,
+    };
+    scan_cmds_full(line, depth, within, &|_, w, within| hit(w, within.remote))
+}
+
+/// What a command runs under.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Within {
+    /// On another machine.
+    pub remote: bool,
+    /// In a job of the machine's queue.
+    pub queued: bool,
 }
 
 /// `scan_cmds`, with the environment assignments (`FOO=bar`, before the command or behind a
@@ -510,13 +615,13 @@ fn scan_cmds<T>(
 pub(super) fn scan_cmds_full<T>(
     line: &str,
     depth: u32,
-    remote: bool,
-    hit: &impl Fn(&[String], &[String], bool) -> Option<T>,
+    under: Within,
+    hit: &impl Fn(&[String], &[String], Within) -> Option<T>,
 ) -> Option<T> {
     walk(
         line,
         depth,
-        remote,
+        under,
         None,
         &Place::default(),
         &mut |_, a, w, r| hit(a, w, r),
@@ -527,7 +632,8 @@ pub(super) fn scan_cmds_full<T>(
 #[derive(Clone, Default)]
 struct Place {
     at: Vec<usize>,
-    /// The `env -S` it is inside of: a `cd` in there moves nothing outside.
+    /// The `env -S`, or the command of ours that runs it, it is inside of: a `cd` in there moves
+    /// nothing outside.
     env: Vec<usize>,
     /// `at` does not say whether it comes before another command.
     unclear: bool,
@@ -538,10 +644,10 @@ struct Place {
 fn walk<T>(
     line: &str,
     depth: u32,
-    remote: bool,
+    under: Within,
     how: Option<Hash>,
     within: &Place,
-    hit: &mut impl FnMut(&Place, &[String], &[String], bool) -> Option<T>,
+    hit: &mut impl FnMut(&Place, &[String], &[String], Within) -> Option<T>,
 ) -> Option<T> {
     if depth > 4 {
         return None;
@@ -560,8 +666,14 @@ fn walk<T>(
         place.at.push(at);
         place.unclear |= elsewhere;
         let (assigns, w) = stripped(&words);
+        let wrappers = words.len() - w.len();
+        let mut under = under;
+        under.queued |= is_queued(&words, wrappers);
+        if has_own(&words[..wrappers]) {
+            place.env = place.at.clone();
+        }
         if !w.is_empty()
-            && let Some(found) = hit(&place, assigns.as_slice(), w, remote)
+            && let Some(found) = hit(&place, assigns.as_slice(), w, under)
         {
             return Some(found);
         }
@@ -577,6 +689,9 @@ fn walk<T>(
             vec![w[1..].join(" ")]
         } else if first == "ssh" {
             vec![ssh_line(w)]
+        } else if let Some(line) = launched(w) {
+            place.env = place.at.clone();
+            vec![line]
         } else {
             w.iter()
                 .enumerate()
@@ -590,14 +705,14 @@ fn walk<T>(
         if let Some(split) = split {
             let mut inside = place.clone();
             inside.env = place.at.clone();
-            if let Some(found) = walk(&split, depth + 1, remote, how, &inside, hit) {
+            if let Some(found) = walk(&split, depth + 1, under, how, &inside, hit) {
                 return Some(found);
             }
         }
-        let remote = remote || first == "ssh";
+        under.remote |= first == "ssh";
         if let Some(found) = inner
             .iter()
-            .find_map(|s| walk(s, depth + 1, remote, how, &place, hit))
+            .find_map(|s| walk(s, depth + 1, under, how, &place, hit))
         {
             return Some(found);
         }
@@ -1042,7 +1157,7 @@ fn runs_again(line: &str) -> bool {
     text.split(apart).any(|w| WORDS.contains(&w))
         || function()
         // `e\val`, `"eval"`.
-        || walk(&text, 0, false, None, &Place::default(), &mut |_, _, w, _| {
+        || walk(&text, 0, Within::default(), None, &Place::default(), &mut |_, _, w, _| {
             WORDS.contains(&w[0].as_str()).then_some(())
         })
         .is_some()
@@ -1061,11 +1176,11 @@ fn steps(line: &str, how: Option<Hash>) -> Vec<(Place, Step)> {
     walk(
         line,
         0,
-        false,
+        Within::default(),
         how,
         &Place::default(),
-        &mut |place, assigns, w, remote| {
-            if remote {
+        &mut |place, assigns, w, under| {
+            if under.remote {
                 return None;
             }
             let step = match base(&w[0]) {
@@ -1547,9 +1662,164 @@ pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The ways a command line stands behind one of ours; each runs the words after it.
+    pub(in crate::kill) fn behind_ours() -> Vec<String> {
+        let mut ways: Vec<String> = [
+            "agent-fleet run --heavy",
+            "agent-fleet run --heavy --",
+            "agent-fleet run --detach",
+            "agent-fleet run --heavy --detach --",
+            "/usr/local/bin/agent-fleet run --detach --",
+            "sudo -u me agent-fleet run --detach",
+            "FOO=1 agent-fleet run --detach -- env BAR=1 nohup",
+            "agent-fleet run --heavy -- agent-fleet run --detach",
+            "agent-fleet run --detach -- agent-fleet --as x run --heavy -- timeout 5",
+            "agent-fleet hook statusline --",
+            "agent-fleet hook --as x statusline --line",
+            "agent-fleet host-launch --user me --exe /usr/bin/env --",
+            "agent-fleet host-launch --exe=/bin/agent-fleet -- run --detach --",
+        ]
+        .map(String::from)
+        .into();
+        for option in OWN_VALUED {
+            ways.push(format!("agent-fleet {option} x run --detach"));
+            ways.push(format!("agent-fleet {option}=x run --heavy --"));
+            ways.push(format!("agent-fleet run {option} x --detach --"));
+        }
+        ways
+    }
+
+    /// `run` as `line` for a shell behind a command of ours, and that command in a shell.
+    pub(in crate::kill) fn each_way(run: &str) -> Vec<String> {
+        let ways = behind_ours().into_iter();
+        ways.flat_map(|way| {
+            [
+                format!("{way} {run}"),
+                format!("{way} sh -c '{run}'"),
+                format!("bash -lc '{way} {run}'"),
+                format!("cd sub && {way} {run} && ls"),
+            ]
+        })
+        .collect()
+    }
+
+    #[test]
+    fn every_guard_reads_the_words_behind_a_command_of_ours() {
+        let refused = |line: &str| {
+            let call = json!({ "tool_name": "Bash", "tool_input": { "command": line } });
+            hook(&call.to_string())
+        };
+        for run in ["kill 1", "pkill -f x", "/usr/bin/killall x"] {
+            for line in each_way(run) {
+                let why = refused(&line).unwrap_or_else(|| panic!("{line}"));
+                assert!(why.contains(HOOK_REFUSAL), "{line}: {why}");
+            }
+        }
+        for line in each_way("claude --resume") {
+            assert!(agent_start(&line, true).is_some(), "{line}");
+        }
+        for line in each_way("herdr pane send-text p1 x") {
+            assert_eq!(herdr_writes(&line).len(), 1, "{line}");
+        }
+        for line in each_way("herdr server stop") {
+            assert!(refused(&line).is_some(), "{line}");
+        }
+        for line in each_way("git switch x") {
+            assert_eq!(checkout_moves(&line).len(), 1, "{line}");
+        }
+        for run in ["cargo test", "bun run dev", "kill -0 1", "claude --version"] {
+            for line in each_way(run) {
+                assert_eq!(refused(&line), None, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn words_that_a_command_of_ours_does_not_run_are_text() {
+        for line in [
+            "agent-fleet tell x INFO - pkill it",
+            "agent-fleet tell x INFO - \"run pkill x\"",
+            "agent-fleet tell x INFO run kill 1",
+            "agent-fleet --as run tell x INFO - kill 1",
+            "agent-fleet broadcast INFO - kill 1",
+            "agent-fleet ask t \"which?\" --run 'kill 1'",
+            "agent-fleet hook signal kill 1",
+            "agent-fleet dev test unit kill",
+            "agent-fleet dev up kill",
+            "agent-fleet host-install --user me -- --repo kill",
+            "agent-fleet kill 1",
+            "agent-fleet run --heavy --list",
+            "agent-fleet run",
+            "agent-fleet",
+            "echo agent-fleet run kill 1",
+        ] {
+            assert_eq!(raw_kill(line), None, "{line}");
+        }
+    }
+
+    /// What runs behind a command of ours is a process of its own: its `cd` moves nothing after it.
+    #[test]
+    fn a_cd_behind_a_command_of_ours_moves_nothing_that_follows() {
+        for way in behind_ours() {
+            for cd in ["cd /x", "cd -", "sh -c 'cd /x'", "sh -c 'cd -'"] {
+                let line = format!("{way} {cd}; git switch x");
+                let moves = checkout_moves(&line);
+                assert_eq!(moves.len(), 1, "{line}");
+                assert!(moves[0].dir.is_empty(), "{line}: {moves:?}");
+            }
+            let inside = checkout_moves(&format!("{way} sh -c 'cd /x && git switch x'"));
+            assert_eq!(inside[0].dir, ["/x"], "{way}");
+        }
+    }
+
+    /// The reader knows our command line by heart: a new option with a value, or a new command
+    /// that takes the rest of the line, has to be told to [`behind_own`], or be listed here as one
+    /// that runs none of its words.
+    #[test]
+    fn the_reader_knows_every_command_of_ours_that_takes_a_command_line() {
+        fn trailing(c: &clap::Command, path: &str, out: &mut Vec<String>) {
+            for sub in c.get_subcommands() {
+                let path = format!("{path} {}", sub.get_name());
+                let takes = |a: &clap::Arg| a.is_trailing_var_arg_set() || a.is_last_set();
+                if sub.get_arguments().any(takes) {
+                    out.push(path.trim_start().to_string());
+                }
+                trailing(sub, &path, out);
+            }
+        }
+        let cli = crate::cli::Cli::command();
+        let valued = |a: &&clap::Arg| a.get_action().takes_values() && a.get_long().is_some();
+        let long = |a: &clap::Arg| format!("--{}", a.get_long().unwrap());
+        let global: Vec<String> = cli.get_arguments().filter(valued).map(long).collect();
+        assert_eq!(global, OWN_VALUED);
+        let mut found = Vec::new();
+        trailing(&cli, "", &mut found);
+        let (read, text): (Vec<String>, Vec<String>) = found.into_iter().partition(|path| {
+            let line = format!("agent-fleet {path} --exe kill -- kill 1");
+            raw_kill(&line).is_some()
+        });
+        assert_eq!(read, ["host-launch", "run", "hook statusline"]);
+        assert_eq!(
+            text,
+            [
+                "host-install",
+                "dev up",
+                "dev restart",
+                "dev test",
+                "hook signal",
+                "hook answered",
+                "hook look",
+                "hook mail",
+                "hook unread",
+                "tell",
+                "broadcast",
+            ]
+        );
+    }
 
     #[test]
     fn raw_kills_are_found_where_they_hide() {
