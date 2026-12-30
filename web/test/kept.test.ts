@@ -71,6 +71,9 @@ test('what would be lost is the host’s counts, and never nothing', () => {
   assert.equal(lost('unpushed', tree({unpushed: 2, dirty: 0})), 'Would be lost: 2 commits nowhere else');
   assert.equal(lost('dirty', tree({unpushed: 1, dirty: 3})), 'Would be lost: 1 commit nowhere else, 3 files not committed');
   assert.equal(lost('dirty', tree({unpushed: 0, dirty: 0})), 'What would be lost is not known: the host’s last report counts nothing');
+  // The count the reason stands on reads zero: that part is not known.
+  assert.equal(lost('unpushed', tree({unpushed: 0, dirty: 2})), 'Would be lost: 2 files not committed. The rest is not known: the host’s last report counts no commit.');
+  assert.equal(lost('dirty', tree({unpushed: 3, dirty: 0})), 'Would be lost: 3 commits nowhere else. The rest is not known: the host’s last report counts no file.');
   assert.equal(lost('has_ignored_files', tree({dirty: 1})), 'Would be lost: 1 file not committed. The rest is not known: ignored files are not counted.');
   assert.equal(lost('dirty', fleet), 'What would be lost is not known: the host does not report this folder');
 });

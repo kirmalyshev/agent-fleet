@@ -9,14 +9,15 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import type {Board} from '../board.ts';
 import type {GoalPage} from '../goals.ts';
 import {ago, day, plural, short} from '../goalsView.ts';
-import {Give} from './GoalActs.tsx';
+import {Accept, Give} from './GoalActs.tsx';
 import {agentsOf, Dim, Words, type Paneof} from './goalParts.tsx';
+import {grouped} from './GoalWay.tsx';
 
 /** A time today by the clock, an earlier one by the day. */
 const since = (at: string, now: number) =>
   new Date(at).toDateString() === new Date(now).toDateString() ? new Date(at).toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'}) : day(at);
 
-type Top = {hue: 'orange' | 'red' | 'green' | 'border-emphasized'; head: string; next?: string; action?: {label: string; href: string; isOut?: boolean} | 'give';
+type Top = {hue: 'orange' | 'red' | 'green' | 'border-emphasized'; head: string; next?: string; action?: {label: string; href: string; isOut?: boolean} | 'give' | 'accept';
   /** The item it says, which the page does not list again. */ said?: {wait?: string; ask?: string};
   /** What the third line says after its counts. */ also?: string;
   /** The third line says what runs, though nothing is counted as waiting. */ saysRunning?: boolean};
@@ -39,7 +40,8 @@ export function topOf(goal: GoalPage, board: Board, now: number, pane: string | 
   });
   if (asks.length) {
     const [{id, item}] = asks;
-    const held = asks.filter(a => a.holds).length;
+    // Two questions may hold one task.
+    const held = new Set(asks.flatMap(({holds}) => (holds ? [holds.task ?? holds.url ?? holds.title] : []))).size;
     const choices = asks.length === 1 ? 'One choice of yours' : `${asks.length} choices of yours`;
     return {
       hue: 'orange',
@@ -53,6 +55,11 @@ export function topOf(goal: GoalPage, board: Board, now: number, pane: string | 
   if (closing) return {hue: 'green', head: `${short(closing.by)} says the goal is reached, ${ago(closing.at, now)}. ${counts.done} of ${counts.all} tasks done.`, next: 'Next: your yes or no, below.'};
   if (change) return {hue: 'orange', head: `${short(change.by)} asks to change the goal, ${ago(change.at, now)}.`, next: 'Next: your yes or no, below.'};
   if (lead?.gone) return {hue: 'red', head: `No lead${lead.goneSince ? ` since ${since(lead.goneSince, now)}` : ''}: ${short(lead.agent)} is gone.`, next: 'Next: give the goal to a new lead', action: 'give', saysRunning: true};
+  if (!lead) {
+    const askedAt = board.goals?.rows.find(r => r.id === goal.id)?.askedAt;
+    return {hue: 'red', head: 'No lead yet.', next: askedAt ? 'Next: the coordinator names one, or give it to a lead yourself' : 'Next: give it to a lead', action: 'give'};
+  }
+  if (goal.words.canAccept) return {hue: 'orange', head: 'The words wait for your yes.', next: 'Next: accept them, or reword the goal.', action: 'accept'};
   if (goal.waits) return {hue: 'orange', head: `Waits for you: ${goal.waits}.`};
   const by = said?.by ?? undefined;
   return {
@@ -68,9 +75,12 @@ export function GoalTop({goal, board, now, paneOf, leads, token}: {goal: GoalPag
   const pane = goal.lead && !goal.lead.gone ? paneOf(goal.lead.agent) : null;
   const top = topOf(goal, board, now, pane);
   const {hue, head, next, action, also} = top;
-  const running = goal.counts.working ? `${plural(goal.counts.working, 'task')} ${goal.counts.working === 1 ? 'runs' : 'run'}.` : 'Nothing runs.';
+  const inWork = grouped(goal, board).of.working.length;
+  const running = inWork ? `${plural(inWork, 'task')} ${inWork === 1 ? 'runs' : 'run'}.` : 'Nothing runs.';
   const press = action === 'give'
     ? <Button variant="primary" size={isMobile ? 'md' : undefined} label="Give to a lead" onClick={() => setGive(true)} />
+    : action === 'accept'
+    ? <Accept key={goal.words.version} goal={goal} token={token} />
     : action && <Button variant="primary" size={isMobile ? 'md' : undefined} label={action.label} href={action.href} target={action.isOut ? '_blank' : undefined} />;
   return (
     <Card padding={0}>

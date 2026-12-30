@@ -1,6 +1,6 @@
 // Where an agent's name leads (#2918), decided here and nowhere else: to its pane where the hub has
 // a terminal for it, else to its row in Agents; a name of an agent that is not up stays text.
-import {createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode} from 'react';
+import {createContext, useCallback, useContext, useEffect, useMemo, useState, type CSSProperties, type ReactNode} from 'react';
 import {Link} from '@astryxdesign/core/Link';
 import {Text} from '@astryxdesign/core/Text';
 import type {Board} from './board.ts';
@@ -27,13 +27,13 @@ export function AgentLinks({board, token, children}: {board: Board | null; token
  * An agent's name. `name`: said in place of the short one. `isHere`: it stands in the agent's own
  * row, so only its pane is somewhere else.
  */
-export function AgentLink({agent, name, isHere, type = 'code', color, weight}: {agent: string; name?: string; isHere?: boolean; type?: 'code' | 'supporting'; color?: 'primary' | 'secondary'; weight?: 'semibold'}) {
+export function AgentLink({agent, name, isHere, type = 'code', color, weight, style}: {agent: string; name?: string; isHere?: boolean; type?: 'code' | 'supporting'; color?: 'primary' | 'secondary'; weight?: 'semibold'; /** Of the press, where it is one. */ style?: CSSProperties}) {
   const {pane, row, want} = useContext(Where);
   useEffect(want, [want]);
   const to = pane(agent) ?? (isHere ? null : row(agent));
   const text = <Text type={type} color={color} weight={weight} wordBreak="break-word">{name ?? shortId(agent)}</Text>;
   // A row of a tree or a table opens on a press of its own: the name's press is the name's.
-  return to ? <Link href={to} hasUnderline onClick={event => event.stopPropagation()}>{text}</Link> : text;
+  return to ? <Link href={to} hasUnderline style={style} onClick={event => event.stopPropagation()}>{text}</Link> : text;
 }
 
 /** Names beside each other, with commas. */

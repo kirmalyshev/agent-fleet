@@ -533,6 +533,32 @@ fn a_reached_goal_leaves_the_rows_and_is_counted() {
 }
 
 #[test]
+fn a_goals_page_dates_a_reached_goals_close() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    let closed = Known::GoalClosed(GoalClosed {
+        goal: "goal:a".into(),
+        outcome: GoalOutcome::Reached,
+        why: None,
+    });
+    l.say(BOARD_ACTOR, closed, None);
+    let steps = l.page("goal:a")["steps"].clone();
+    let close = steps.as_array().unwrap().last().unwrap();
+    assert_eq!(close["at"], json!(l.at), "{steps}");
+}
+
+#[test]
+fn a_goals_page_names_the_task_a_question_holds() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.task("task:p/1", Some("goal:a"));
+    let q = json!({"question": "keep it?", "addressee": crate::state::OPERATOR});
+    let q = Known::AskRaised(serde_json::from_value(q).unwrap());
+    l.say(ROOT, q, Some("task:p/1"));
+    assert_eq!(l.page("goal:a")["asks"][0]["holds"]["task"], "task:p/1");
+}
+
+#[test]
 fn a_task_shows_a_pull_request_only_when_it_is_certain() {
     let mut l = Log::new();
     l.goal(LEAD, "goal:a", "A", false);

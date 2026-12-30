@@ -2509,11 +2509,14 @@ the window of the goal's page. The row then names the new lead, or says when the
 A goal's page starts with one sentence and one action. A wait of yours is said in its own words,
 and a **Next** line says what to do: look at its pull request (**Open PR**), else tell the lead in
 its pane (**Open pane**) or in its window on a named computer; with no lead, give the goal to a new
-one. A question of yours has **Choose**; a gone lead has **Give to a lead**. With nothing of that it
-says "Nothing waits for you." and the lead's last `goal said`. Under it, **Where it stands** draws each task once on the way to
+one. A question of yours has **Choose**; a gone lead, and a goal with no lead yet, have **Give to a
+lead** (the second also says when the coordinator was asked for one); words you have not accepted
+have **Yes, start**. With nothing of that it says "Nothing waits for you." and the lead's last
+`goal said`. Under it, **Where it stands** draws each task once on the way to
 reached: done, what waits for you, is in work or is held, and not started. The arrows mean only that
-way; they are no order among the tasks. With a wait of yours and nothing in work, the middle reads
-"The goal is on hold". Then come the decisions, who answers, links and what waits
+way; they are no order among the tasks. A task that waits for you is not counted as in work. With a
+wait or a question of yours and nothing in work, the middle reads "The goal is on hold". The last
+box of a reached goal says when it was reached, of a dropped one "Dropped". Then come the decisions, who answers, links and what waits
 for others. What the agents wrote to each other is folded at the foot (**Answer it yourself** steps
 in). **Add a link** is under **Change**. For a repository connected on the hub's machine there is
 **Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]

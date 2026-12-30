@@ -59,11 +59,8 @@ const asksToAccept = (row: GoalRow) => isProposed(row) && !row.notAGoal;
 const Proposed = () => <Token size="sm" label="New goal" />;
 const Nobody = ({isQuiet}: {isQuiet: boolean}) => (isQuiet ? <Dim>Nobody yet</Dim> : <Tagged label="Nobody yet" />);
 
-/** What a row says of the lead's words: one line, the older version first. */
-function note({behind, notLooked}: GoalRow): string | null {
-  if (behind) return 'has not confirmed your last change yet';
-  return notLooked ? `${plural(notLooked.tasks, 'task')} not checked against your change` : null;
-}
+/** What a row says of the lead's words. */
+const note = ({behind}: GoalRow): string | null => (behind ? 'has not confirmed your last change yet' : null);
 /** What waits for the person, in orange; "Start it?" of a new goal stands apart. */
 const waitsSays = ({waits, notAGoal}: GoalRow) => (notAGoal || !waits?.n ? '' : waits.ask === 'close' ? 'Close it?' : waits.ask === 'change' ? 'Change it?' : String(waits.n));
 
@@ -428,7 +425,8 @@ function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, topped}: {
   // card, with Undo, stays.
   const listed = useRef(new Set<string>());
   for (const {id} of goal.asks) if (id !== topped?.ask && board.inbox?.some(i => i.id === id && !i.answer)) listed.current.add(id);
-  const cards = isMobile ? [] : [...listed.current].filter(id => board.inbox?.some(i => i.id === id && (id !== topped?.ask || i.answer)));
+  // A card drawn once stays, also when its question becomes the top's: it may be typed in.
+  const cards = isMobile ? [] : [...listed.current].filter(id => board.inbox?.some(i => i.id === id));
   for (const {id, holds} of isMobile ? goal.asks : []) {
     const item = board.inbox?.find(i => i.id === id);
     if (!item || item.answer || id === topped?.ask) continue;
@@ -479,8 +477,10 @@ function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, topped}: {
   }
   const {closing, change} = goal;
   if (!rows.length && !cards.length && !closing && !change) return null;
+  // "Also" only beside one the top has said, not for that one alone.
+  const isTopsAlone = !rows.length && !closing && !change && cards.length === 1 && cards[0] === topped?.ask;
   return (
-    <Section title={!goal.waits ? 'Answered' : topped ? 'Also waits for you' : `Waits for you ${goal.waits}`}>
+    <Section title={!goal.waits ? 'Answered' : isTopsAlone ? 'Waits for you' : topped ? 'Also waits for you' : `Waits for you ${goal.waits}`}>
       {change && <ChangeAsked key={change.proposal} goal={goal} change={change} token={token} now={now} />}
       {closing && <CloseAsked key={closing.proposal} goal={goal} closing={closing} token={token} now={now} />}
       {cards.length > 0 && <Asks ids={cards} board={board} token={token} skew={skew} askedAt={askedAt} paneOf={paneOf} />}
@@ -722,6 +722,9 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
   const {head, rest} = headed(words.text);
   const isEnded = goal.phase === 'reached' || goal.phase === 'dropped';
   const isRunning = goal.phase === 'open' || goal.phase === 'closing';
+  const top_ = isRunning ? topOf(goal, board, now, null) : undefined;
+  // Where the top asks for the yes to the words, the one button is there.
+  const isAcceptAbove = top_?.action === 'accept';
   return (
     <VStack gap={6}>
       <VStack gap={3}>
@@ -746,7 +749,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
               <b>Reached when: </b>{words.known}
             </Text>
           )}
-          {goal.phase === 'proposed' ? <ProposedLine goal={goal} row={board.goals!.rows.find(r => r.id === id)} token={token} now={now} skew={skew} onReword={() => setReword(true)} /> : (isEnded || words.canAccept) && (
+          {goal.phase === 'proposed' ? <ProposedLine goal={goal} row={board.goals!.rows.find(r => r.id === id)} token={token} now={now} skew={skew} onReword={() => setReword(true)} /> : (isEnded || (words.canAccept && !isAcceptAbove)) && (
             <HStack gap={3} vAlign="center" wrap="wrap">
               {isEnded && <Token size="sm" color={goal.phase === 'dropped' ? 'default' : 'green'} label={goal.phase === 'reached' ? 'Reached' : 'Dropped'} />}
               {!isEnded && <Text display="block">Not accepted by you yet</Text>}
@@ -757,7 +760,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
         </VStack>
       </VStack>
       {isRunning && <GoalTop goal={goal} board={board} now={now} paneOf={paneOf} leads={board.goals!.leads} token={token} />}
-      <WaitsForYou goal={goal} board={board} token={token} now={now} skew={skew} askedAt={askedAt} paneOf={paneOf} topped={isRunning ? topOf(goal, board, now, null).said : undefined} />
+      <WaitsForYou goal={goal} board={board} token={token} now={now} skew={skew} askedAt={askedAt} paneOf={paneOf} topped={top_?.said} />
       {(goal.phase !== 'proposed' || goal.tasks.length > 0) && <GoalWay goal={goal} board={board} now={now} under={isEnded ? undefined : goal.id} token={token} />}
       <GoalDecisions project={goal.project} decisions={goal.decisions} all={goal.decisionsAll} failed={goal.decisionsFailed} token={token} />
       <div style={{display: 'grid', gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))', gap: 'var(--spacing-6)', alignItems: 'start'}}>

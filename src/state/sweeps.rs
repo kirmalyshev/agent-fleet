@@ -28,20 +28,25 @@ pub struct KeptItem {
 }
 
 impl State {
-    /// The agent that last had the tree at `path` on `host`, by the id it had then: of its spawn,
-    /// else one the hub still holds in that folder. `None`: no record.
+    /// The agent that last had the tree at `path` on `host`, by the id it had then: the latest
+    /// of the spawns into it and of the agents the hub still holds in that folder. `None`: no
+    /// record.
     pub(crate) fn last_in_tree(&self, host: &str, path: &str) -> Option<&str> {
         let spawned = (self.spawns.values())
             .filter(|s| s.request.host == host && s.trees().any(|t| t == path))
-            .max_by_key(|s| s.since)
-            .map(|s| s.request.agent.as_str());
-        spawned.or_else(|| {
-            let key = crate::state::worktree_key(host, path);
-            (self.agents.iter())
-                .filter(|(_, a)| crate::state::worktree_of(self, a).is_some_and(|(k, _)| *k == key))
-                .max_by_key(|(_, a)| a.since)
-                .map(|(id, _)| id.as_str())
-        })
+            .map(|s| (s.since, s.request.agent.as_str()));
+        let key = crate::state::worktree_key(host, path);
+        let here = (self.agents.iter())
+            .filter(|(_, a)| crate::state::worktree_of(self, a).is_some_and(|(k, _)| *k == key))
+            // When its session began: `since` moves with every change of state.
+            .map(|(id, a)| {
+                let began = (!a.life.is_empty()).then(|| Self::ulid_ts(&a.life));
+                (began.unwrap_or(a.since), id.as_str())
+            });
+        spawned
+            .chain(here)
+            .max_by_key(|(since, _)| *since)
+            .map(|(_, id)| id)
     }
 
     /// The goal of the newest task `agent` holds or held, of those that are under one.

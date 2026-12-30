@@ -52,7 +52,8 @@ for (const options of WIDTHS) {
     open('#tab=goals&token=good', options, async tab => {
       await widen(tab);
       await tab.getByText('5 things wait for you, 1 goal does not move, 2 have no lead, 2 new goals.').waitFor();
-      for (const words of [WORDS, 'has not confirmed your last change yet', 'Nobody yet', 'Gone for 6h', '4 tasks not checked against your change', 'Start it?']) await tab.getByText(words).first().waitFor();
+      for (const words of [WORDS, 'has not confirmed your last change yet', 'Nobody yet', 'Gone for 6h', 'Start it?']) await tab.getByText(words).first().waitFor();
+      assert.equal(await tab.getByText('not checked against your change', {exact: false}).count(), 0);
       await fits(tab);
       await tab.getByRole('radio', {name: 'By lead'}).click();
       await tab.getByText('No goal, started 3h ago').waitFor();
@@ -76,7 +77,7 @@ for (const options of WIDTHS) {
       await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
       await tab.getByRole('heading', {name: WORDS}).waitFor();
       await tab.waitForFunction(() => document.activeElement?.textContent?.startsWith('A customer can pay'));
-      for (const words of ['Check addresses in Ireland', 'Next: look at PR #221', 'Waits for you: 2 · 3 tasks run. The agent that asked is gone.', 'Also waits for you', '2 in work',  'What should the order button say?', 'Has not confirmed your last change yet: “two minutes” is now “a minute”.']) {
+      for (const words of ['Check addresses in Ireland', 'Next: look at PR #221', 'Waits for you: 2 · 2 tasks run. The agent that asked is gone.', 'Also waits for you', '2 in work',  'What should the order button say?', 'Has not confirmed your last change yet: “two minutes” is now “a minute”.']) {
         await tab.getByText(words).first().waitFor();
       }
       // What waits for others is shown, with nothing to press.
@@ -107,7 +108,7 @@ for (const options of WIDTHS) {
       await tab.getByLabel('Token').fill('good');
       await tab.keyboard.press('Enter');
       await tab.getByText('Nobody answers for this goal yet').waitFor();
-      await tab.getByText('Nothing waits for you.').waitFor();
+      await tab.getByText('No lead yet.').waitFor();
       for (const absent of ['Waits for you 0', 'Also waits for you', 'Waits for others', 'Has not confirmed', 'Links 0']) assert.equal(await tab.getByText(absent).count(), 0);
       await fits(tab);
     });
@@ -1252,5 +1253,109 @@ test('a gone lead is not counted as waiting for you, and the top still says what
     await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
     await tab.getByText('3 tasks run.', {exact: true}).waitFor();
     assert.equal(await tab.getByText('Waits for you:', {exact: false}).count(), 0);
+  });
+});
+
+const now = () => new Date().toISOString();
+const question = (id: string, words: string) => ({id, ask: {by: agent('checkout-lead'), question: words, since: now()} as never});
+const goalOf = () => ({...goalPage(), asks: [], forYou: [], waits: 0});
+const toGoal = async (tab: Page) => tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+const see = (tab: Page, words: string) => tab.getByText(words, {exact: true}).waitFor();
+
+test('a task that waits for you does not run: the top, the map and the hold say the same', () => {
+  const [working] = goalPage().tasks.filter(t => t.kind === 'working');
+  page = {...goalOf(), waits: 1, forYou: [{id: 'w1', what: 'Look at the button.', pr: working!.pr, since: now()}], tasks: [working]};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await toGoal(tab);
+    await see(tab, 'Waits for you: 1 · Nothing runs.');
+    await tab.getByRole('heading', {name: 'The goal is on hold'}).waitFor();
+    await tab.getByRole('heading', {name: 'Waits for you 1'}).waitFor();
+  });
+});
+
+test('a question holds the task it names, of two with one address', () => {
+  const [first] = goalPage().tasks.filter(t => t.kind === 'working');
+  const tasks = [first!, {...first!, id: 'task:acme/storefront#2', title: 'The other half'}];
+  page = {...goalOf(), waits: 1, asks: [{id: 'q1', holds: {title: first!.title, url: first!.url, task: 'task:acme/storefront#2'}}], tasks};
+  board = {...board, inbox: [question('q1', 'Which half first?')]};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await toGoal(tab);
+    await tab.getByText('One choice of yours holds 1 task', {exact: false}).waitFor();
+    await tab.getByRole('heading', {name: 'Waits for you 1'}).waitFor();
+    await tab.getByRole('heading', {name: 'In work 1'}).waitFor();
+  });
+});
+
+for (const [name, askedAt, next] of [['', undefined, 'Next: give it to a lead'], [', the coordinator asked', new Date().toISOString(), 'Next: the coordinator names one, or give it to a lead yourself']] as const) {
+  test(`a goal with no lead${name}: the top says so and gives it to one`, () => {
+    page = {...goalOf(), lead: undefined};
+    board = {...board, goals: {...board.goals!, rows: board.goals!.rows.map(r => (r.id === CHECKOUT ? {...r, lead: undefined, askedAt} : r))}};
+    return open('#tab=goals&token=good', COMPUTER, async tab => {
+      await toGoal(tab);
+      await tab.getByRole('heading', {name: 'No lead yet.'}).waitFor();
+      await see(tab, next);
+      await tab.locator('[data-top]').getByRole('button', {name: 'Give to a lead'}).waitFor();
+      assert.equal(await tab.getByText('Nothing waits for you.').count(), 0);
+    });
+  });
+}
+
+test('a yes to the words still asked: the top has the one press for it', () => {
+  const {words} = goalPage();
+  page = {...goalOf(), words: {...words, canAccept: true}};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await toGoal(tab);
+    await tab.getByRole('heading', {name: 'The words wait for your yes.'}).waitFor();
+    await tab.locator('[data-top]').getByRole('button', {name: 'Yes, start'}).waitFor();
+    assert.equal(await tab.getByRole('button', {name: 'Yes, start'}).count(), 1);
+    assert.equal(await tab.getByText('Nothing waits for you.').count(), 0);
+  });
+});
+
+for (const [phase, head] of [['reached', 'Reached 24 Dec'], ['dropped', 'Dropped']] as const) {
+  test(`a ${phase} goal’s last box says so, and asks for no yes`, () => {
+    const {words} = goalPage();
+    page = {...goalOf(), phase, words: {...words, known: undefined}, steps: phase === 'reached' ? [{is: 'close', mark: 'done', at: '2026-12-24T12:00:00Z'}] : []};
+    return open('#tab=goals&token=good', COMPUTER, async tab => {
+      await toGoal(tab);
+      await tab.getByRole('heading', {name: head, exact: true}).waitFor();
+      assert.equal(await tab.getByText('Your yes to close').count(), 0);
+      assert.equal(await tab.getByRole('heading', {name: 'Reached', exact: true}).count(), 0);
+    });
+  });
+}
+
+test('a question typed into stays when it becomes the top’s', () => {
+  page = {...goalOf(), waits: 2, forYou: [{id: 'w1', what: 'On hold until the interview.', since: now()}], asks: [{id: 'q1'}]};
+  board = {...board, inbox: [question('q1', 'What should the order button say?')]};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await toGoal(tab);
+    const field = tab.getByRole('textbox').first();
+    await field.pressSequentially('Buy');
+    page = {...(page as object), waits: 1, forYou: []};
+    await tab.getByRole('link', {name: 'Choose'}).waitFor();
+    assert.equal(await field.inputValue(), 'Buy');
+    assert.equal(await field.evaluate(node => node === document.activeElement), true);
+    assert.equal(await tab.getByText('Also waits for you').count(), 0);
+  });
+});
+
+test('at 390 px the names and “n more” of the map are high enough, and the focus follows “n more”', () => {
+  const [first] = goalPage().tasks.filter(t => t.kind === 'working');
+  const names = ['checkout-lead', 'review-233', 'checkout-tax-rates', 'order-button-words', 'checkout-card-field'];
+  const tasks = Array.from({length: 5}, (_, i) => ({...first!, id: `task:acme/storefront#${i}`, title: `Step ${i}`, agents: i ? [] : names.map(name => ({agent: agent(name), does: 'has the task'}))}));
+  page = {...goalOf(), tasks};
+  return open('#tab=goals&token=good', PHONE, async tab => {
+    await toGoal(tab);
+    const map = tab.locator('[data-tasks]');
+    const tall = async (name: string) => {
+      for (const press of await map.getByRole('link', {name, exact: true}).all()) assert.ok((await press.boundingBox())!.height >= 43, name);
+    };
+    await tall('checkout-lead');
+    await tall('2 more');
+    await map.getByRole('link', {name: '2 more'}).first().press('Enter');
+    await tab.waitForFunction(() => document.activeElement?.textContent?.includes('order-button-words'));
+    await map.getByRole('link', {name: '2 more'}).press('Enter');
+    await tab.waitForFunction(() => document.activeElement?.tagName === 'LI' && document.activeElement.textContent?.includes('Step 3'));
   });
 });

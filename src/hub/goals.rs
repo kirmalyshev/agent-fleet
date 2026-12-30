@@ -871,7 +871,15 @@ fn steps(state: &State, g: &Goal, now: DateTime<Utc>) -> Vec<Step> {
         at: g.versions.iter().find_map(|v| v.accepted_at),
         ..step("yes", yes)
     };
-    out.extend([said, step("open", open), step("close", close)]);
+    let closed_at = match g.phase() {
+        GoalPhase::Reached { at, .. } => Some(*at),
+        _ => None,
+    };
+    let closing = Step {
+        at: closed_at,
+        ..step("close", close)
+    };
+    out.extend([said, step("open", open), closing]);
     out
 }
 
@@ -947,6 +955,9 @@ struct Link {
     reference: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pr: Option<Pull>,
+    /// The task's id, where the page has to find it among its tasks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1113,6 +1124,7 @@ fn link(state: &State, task: &Task) -> Link {
         url: task.url.clone(),
         reference: task.url.as_deref().and_then(reference),
         pr: open_pull(state, task),
+        task: None,
     }
 }
 
@@ -1227,7 +1239,10 @@ pub(super) fn page(
         let task = ask.task.as_ref().and_then(|t| state.tasks.get(t))?;
         (state.goal_of(task) == Some(id)).then(|| PageAsk {
             id: ask_id.clone(),
-            holds: Some(link(state, task)),
+            holds: Some(Link {
+                task: ask.task.clone(),
+                ..link(state, task)
+            }),
         })
     });
     let closing = match g.phase() {

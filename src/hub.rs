@@ -7385,6 +7385,13 @@ mod tests {
         let spawn =
             crate::state::Spawn::requested(asked, "you".into(), "p".into(), chrono::Utc::now());
         hub.state.spawns.insert("s1".into(), spawn);
+        // An older start into a tree that somebody works in since: the later one had it.
+        let mut asked = spawn_request();
+        (asked.agent, asked.host) = ("agent:h/s/before".into(), "h".into());
+        asked.worktree = Some("/w/a".into());
+        let day_ago = chrono::Utc::now() - chrono::Duration::days(1);
+        let spawn = crate::state::Spawn::requested(asked, "you".into(), "p".into(), day_ago);
+        hub.state.spawns.insert("s0".into(), spawn);
         // One task under a goal each, the second held under the name it had then.
         let by_you = |n: u8, task: Option<&str>, ty: &str, data: Value| {
             serde_json::from_value(json!({"id": format!("01J0000000000000000000001{n}"),

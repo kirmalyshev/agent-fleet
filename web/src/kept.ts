@@ -92,12 +92,20 @@ const UNCOUNTED: Record<string, string> = {
   'A rebase or bisect stopped halfway': 'the stopped rebase or bisect is not counted',
 };
 
+/** The count a reason stands on, by its words, and what to say where the report has none. */
+const COUNTED: Record<string, ['unpushed' | 'dirty', string]> = {
+  'Commits are on no remote': ['unpushed', 'the host’s last report counts no commit'],
+  'Files are not committed': ['dirty', 'the host’s last report counts no file'],
+};
+
 function wouldLose(tree: {unpushed?: number; dirty?: number} | undefined, why: string): string {
   const counts = [
     tree?.unpushed ? `${plural(tree.unpushed, 'commit')} nowhere else` : '',
     tree?.dirty ? `${plural(tree.dirty, 'file')} not committed` : '',
   ].filter(Boolean).join(', ');
-  const unknown = !tree ? 'the host does not report this folder' : (UNCOUNTED[why] ?? (counts ? '' : 'the host’s last report counts nothing'));
+  const own = COUNTED[why];
+  const missing = !counts ? 'the host’s last report counts nothing' : own && !tree?.[own[0]] ? own[1] : '';
+  const unknown = !tree ? 'the host does not report this folder' : (UNCOUNTED[why] ?? missing);
   if (!unknown) return `Would be lost: ${counts}`;
   return counts ? `Would be lost: ${counts}. The rest is not known: ${unknown}.` : `What would be lost is not known: ${unknown}`;
 }
