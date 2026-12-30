@@ -1667,6 +1667,15 @@ impl Client {
         Ok(self.get("/flow").await?.json().await?)
     }
 
+    /// `GET /board/goals/rules?project=`. The hub may fetch the repository first.
+    pub async fn rules(&self, project: &str) -> Result<Value> {
+        let within = Duration::from_secs(30);
+        let got = self.get_with("/board/goals/rules", within, |_, r| {
+            r.query(&[("project", project)])
+        });
+        Ok(got.await?.json().await?)
+    }
+
     /// `GET /assess` (#2198): the finished tasks as the log has them, of `repo` or of all.
     pub async fn assess(&self, repo: Option<&str>) -> Result<Vec<crate::assess::Record>> {
         let query = repo.map_or_else(String::new, |r| format!("?repo={r}"));

@@ -4,6 +4,7 @@ mod goals;
 mod going;
 mod inbox;
 mod merge_yes;
+mod rules;
 use crate::state::Agent;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -356,7 +357,7 @@ fn a_rule_row_puts_expiry_in_for_and_explains_itself() {
     .map(ev)
     .collect();
     let state = State::fold(&events);
-    let mut tables: [TableState; 10] = Default::default();
+    let mut tables: [TableState; TABS.len()] = Default::default();
     tables[Tab::Resources as usize].select(Some(1));
     let mut app = App {
         tab: Tab::Resources,
