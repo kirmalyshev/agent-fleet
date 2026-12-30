@@ -401,7 +401,7 @@ pub fn serve(
                 hub_now: Some(&hub_now),
                 machine: &machine_merge,
                 checkout: &co,
-                tick: Duration::from_secs(1),
+                tick: super::tick(),
                 gh_limit: crate::forge::LIMIT,
                 place,
             };
@@ -466,15 +466,14 @@ pub fn serve(
                         Err(e) => match e.downcast::<StillRead>() {
                             // With no guard either: a restart meanwhile finds the request again.
                             Ok(read) if read.waits() => {
-                                drop(busy);
-                                let tell = |text| on(GateStep::Waits(MergeWait::Other { text }));
-                                let now = read.wait(&ask, &tell).await;
+                                let Some((again, now)) =
+                                    wait_unguarded(&host, busy, work(), read, &ask, &on).await
+                                else {
+                                    return;
+                                };
+                                busy = again;
                                 if now.is_some() {
                                     fresh = now;
-                                }
-                                match host.busy_guard(work()) {
-                                    Some(again) => busy = again,
-                                    None => return,
                                 }
                             }
                             Ok(read) => break Err(read.into()),
@@ -541,6 +540,34 @@ pub fn serve(
             answer(&host, &id, ok, text).await;
             drop(busy);
         });
+    }
+}
+
+/// `read.wait` with no guard of the host held, so its self-update need not wait (#2830). `on` is
+/// told each second for whom: a wait is said once it is long, and `Told` learns that only from the
+/// next step. The guard for `work` again and the hub's state as last read, or `None` once the host
+/// drains.
+pub(super) async fn wait_unguarded<'h>(
+    host: &'h crate::host::Host,
+    busy: crate::host::Busy<'h>,
+    work: String,
+    read: StillRead,
+    ask: &Ask<'_>,
+    on: &(dyn Fn(GateStep) + Sync),
+) -> Option<(crate::host::Busy<'h>, Option<crate::state::State>)> {
+    drop(busy);
+    let why = std::sync::Mutex::new(None);
+    let tell = |text| *why.lock().unwrap() = Some(MergeWait::Other { text });
+    let mut wait = std::pin::pin!(read.wait(ask, &tell));
+    loop {
+        let ended = tokio::time::timeout(Duration::from_secs(1), &mut wait).await;
+        let said = why.lock().unwrap().clone();
+        if let Some(why) = said {
+            on(GateStep::Waits(why));
+        }
+        if let Ok(state) = ended {
+            return host.busy_guard(work).map(|busy| (busy, state));
+        }
     }
 }
 

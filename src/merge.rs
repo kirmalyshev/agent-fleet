@@ -1509,6 +1509,14 @@ fn pipe_holders(pipes: &[Option<PathBuf>]) -> Vec<(u32, String)> {
         .collect()
 }
 
+/// [`Ask::tick`] of a merge: 1 s, or the shorter one a test sets, so that it need not sit through
+/// the reads of a preview that stays wrong, or of a reviewer that has not answered.
+pub(crate) fn tick() -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_TICK_MS").ok();
+    let set = set.and_then(|ms| ms.parse().ok());
+    set.map_or(Duration::from_secs(1), Duration::from_millis)
+}
+
 /// How far a gate got: what holds it back, or that it has started.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4630,6 +4638,78 @@ esac
                     assert!(e.contains(why), "{e}");
                     assert!(!f.calls().contains("pr merge"), "{}", f.calls());
                 }
+            }
+        }
+    }
+
+    /// #2830: on the merge host no guard is held while it waits, so a self-update need not wait
+    /// for the reviewer; it is held again after, and a host that drains meanwhile goes no further.
+    #[tokio::test]
+    async fn the_merge_host_holds_no_guard_while_it_waits_for_a_reviewer() {
+        const WORK: &str = "merge of o/r#7";
+        let state = one_still_reads(H);
+        let mut posted = state.clone();
+        post(&mut posted, RV[0], H);
+        for drains in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = std::sync::Arc::new(crate::host::Host::new(
+                crate::spawn::tests::host_cfg(dir.path(), dir.path().join("sock"), false),
+                crate::client::Client::new(
+                    "http://127.0.0.1:9",
+                    "t".into(),
+                    dir.path().join("spool.jsonl"),
+                ),
+                crate::store::Store::open(&dir.path().join("replica.db")).unwrap(),
+            ));
+            let (seen, end) = (
+                std::sync::Arc::new(std::sync::Mutex::new(vec![])),
+                posted.clone(),
+            );
+            let hub_now = {
+                let (host, seen) = (host.clone(), seen.clone());
+                move || {
+                    seen.lock().unwrap().push(host.busy_work());
+                    if drains {
+                        let until = tokio::time::Instant::now() + Duration::from_secs(60);
+                        assert!(host.drain_unless_merging("abc".into(), until));
+                    }
+                    let end = end.clone();
+                    Box::pin(async move { Some(end) }) as Read
+                }
+            };
+            let co = || bail!("no checkout");
+            let a = Ask {
+                gh: "false",
+                repo: "o/r",
+                pr: 7,
+                sha: H,
+                allow_pin_rewind: None,
+                skip_review: None,
+                caller: Some("agent:h/s/lead"),
+                hub: Some(&state),
+                hub_now: Some(&hub_now),
+                machine: &Config::default(),
+                checkout: &co,
+                tick: Duration::ZERO,
+                gh_limit: crate::forge::LIMIT,
+                place: Place::now(),
+            };
+            let (r, _) = Fake::new().run_review(H, None, None, Some(&state)).await;
+            let read = r.unwrap_err().downcast::<StillRead>().unwrap();
+            let busy = host.busy_guard(WORK).unwrap();
+            assert_eq!(host.busy_work(), [WORK]);
+            let on = |_| {};
+            let after = serve::wait_unguarded(&host, busy, WORK.into(), read, &a, &on).await;
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [Vec::<String>::new()],
+                "while it waits"
+            );
+            assert_eq!(after.is_none(), drains);
+            if let Some((busy, now)) = after {
+                assert_eq!(host.busy_work(), [WORK], "the gate is guarded");
+                assert!(now.is_some());
+                drop(busy);
             }
         }
     }

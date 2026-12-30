@@ -629,6 +629,106 @@ fn a_merge_waits_for_the_second_reviewer_and_heeds_it() {
     }
 }
 
+/// #2830: the same on the host that `[merge] host` names, by a real one: it says in the log and to
+/// the asker, once, for whom it waits and until when. The review ends the wait and it merges; a
+/// `CHANGES` ends it and it refuses.
+#[test]
+fn a_merge_on_another_host_waits_for_the_second_reviewer_and_heeds_it() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    std::thread::scope(|both| {
+        for changes in [false, true] {
+            both.spawn(move || {
+                let fleet = Fleet::on("gitlab");
+                let at = |p: &str| fleet.at().join(p);
+                std::fs::write(at("lands"), "").unwrap();
+                let settings = "brief = \"brief.md\"\n[merge]\ngate = \"gate.sh\"\nhost = \"m\"\n";
+                std::fs::write(at("app/.agent-fleet/fleet.toml"), settings).unwrap();
+                let machine = std::fs::read_to_string(at("cfg/fleet.toml")).unwrap();
+                std::fs::write(at("cfg/fleet.toml"), format!("[merge]\nhost = \"m\"\n{machine}"))
+                    .unwrap();
+                let token = std::fs::read_to_string(at("token")).unwrap();
+                let (pr, head) = ("team/app#pr2", fleet.head.as_str());
+                for (n, name) in [(4, "rv-1"), (5, "rv-2")] {
+                    let id = format!("agent:h/s/{name}");
+                    let up = format!(
+                        r#"{{"id":"01J00000000000000000000{n:03}","v":1,"type":"agent.up","ts":"{}","project":"p","actor":{{"kind":"host","id":"host:h"}},"data":{{"agent":"{id}","host":"h","kind":"claude","state":"working"}}}}"#,
+                        chrono::Utc::now().to_rfc3339()
+                    );
+                    post(&fleet.addr, token.trim(), &up);
+                    let (ok, said) = fleet.run("lead", &["reviewer", pr, &id]);
+                    assert!(ok, "{said}");
+                }
+                let (ok, said) = fleet.run("rv-2", &["review-posted", pr, head, "0"]);
+                assert!(ok, "{said}");
+
+                let log = std::fs::File::create(at("host.log")).unwrap();
+                let host = fleet
+                    .command()
+                    .env("AGENT_FLEET_HOME", at("m"))
+                    .args(["host", "--session", "s", "--host-name", "m", "--herdr-socket"])
+                    .arg(at("none.sock"))
+                    .stdout(Stdio::null())
+                    .stderr(log)
+                    .spawn()
+                    .unwrap();
+                fleet._watch.keep(host);
+                let host_said = || std::fs::read_to_string(at("host.log")).unwrap();
+                let merge = fleet
+                    .command()
+                    .args(["--as", "agent:h/s/lead", "merge", pr, head])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let waits = format!(
+                    "waits for the review of agent:h/s/rv-1 at {}, until ",
+                    &head[..8]
+                );
+                let logged = || events(&fleet.addr, token.trim());
+                let end = Instant::now() + Duration::from_secs(40);
+                while !logged().contains("\"merge.waiting\"") && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                let seen = logged();
+                assert!(
+                    seen.contains("\"merge.waiting\"") && seen.contains(&waits),
+                    "never said: {}",
+                    host_said()
+                );
+                assert!(!fleet.pushed(), "{}", host_said());
+                let answer = match changes {
+                    true => ["verdict", pr, "CHANGES", head],
+                    false => ["review-posted", pr, head, "0"],
+                };
+                // The asker reads the hub every 2 s: it is to see the wait before its end.
+                std::thread::sleep(Duration::from_secs(3));
+                fleet.run("rv-1", &answer);
+                let out = merge.wait_with_output().unwrap();
+                let lines = |b: &[u8]| {
+                    let lines = BufReader::new(b).lines().map_while(Result::ok);
+                    lines.collect::<Vec<_>>()
+                };
+                let said = [lines(&out.stderr), lines(&out.stdout)].concat();
+                let told = said.iter().filter(|l| l.contains(&waits)).count();
+                assert_eq!(told, 1, "the asker reads it once: {said:?}");
+                let events = logged();
+                let waiting = events.matches("\"merge.waiting\"").count();
+                assert_eq!(waiting, 1, "said once: {events}");
+                let end = match changes {
+                    true => "CHANGES at",
+                    false => "MERGED at ",
+                };
+                assert!(said.iter().any(|l| l.contains(end)), "{said:?}");
+                assert_eq!(out.status.success(), !changes, "{said:?}");
+                assert_eq!(fleet.pushed(), !changes, "{said:?}");
+                assert_eq!(events.contains("\"merge.done\""), !changes, "{events}");
+            });
+        }
+    });
+}
+
 /// The rewrites a person has for their own pushes, often to SSH, take nothing of the fleet's.
 #[test]
 fn a_rewrite_of_the_address_in_the_checkout_does_not_move_the_push() {
