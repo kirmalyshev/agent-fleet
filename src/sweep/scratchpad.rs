@@ -427,6 +427,7 @@ pub(super) mod tests {
     fn clone_at(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         sh(dir, &["init", "-q", "-b", "main"]);
+        sh(dir, &["config", "maintenance.auto", "false"]);
         sh(dir, &["commit", "-q", "--allow-empty", "-m", "c"]);
         sh(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     }
@@ -553,6 +554,7 @@ pub(super) mod tests {
         std::fs::create_dir_all(repo.join("src")).unwrap();
         let put = |f: &str, s: &str| std::fs::write(repo.join(f), s).unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["config", "maintenance.auto", "false"]);
         put("README.md", "readme");
         put("src/lib.rs", "one");
         put("run.sh", "#!/bin/sh\n");

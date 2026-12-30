@@ -686,9 +686,34 @@ the fleet neither removes the one nor stops the other by itself.
 - Build output and caches go as before, also in an old worktree: they can be made again.
 
 No agent is asked about such a worktree, and none can remove it with the fleet's commands, also when
-an agent took it over. It stands on the card of worktrees nobody claimed, and "give up" there is your
-yes. You remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
+an agent took it over. You are asked about them on one card, once, 3 days after the fleet began here at
+the earliest:
+
+- It names every old worktree that nobody has used for 3 days, with all its commits pushed, no
+  uncommitted work, no program in it and no lock on it. The board shows the first three by name; "and N more" opens
+  every path.
+- **Delete** is for the worktrees of that card and no other. The host looks at each again right before
+  it goes. One used or changed since the card, or that you locked with `git worktree lock`, stays, and the coordinator and `agent-fleet doctor` say which and
+  why. An edited `.env` counts; a file edited in place inside an ignored folder is not seen. The files git
+  ignores, such as `.env`, go with the folder; the branch stays.
+- **A project with a cleanup script of its own** (`retire` in `fleet.toml`, `.agent-fleet/retire.sh` or
+  `.agent-fleet/hook`): that script removes the worktree and may remove more, such as the branch. The card
+  names the project. When the script is another one by the time you answer, the worktree stays.
+- **Keep**, or no answer: nothing goes, and you are not asked again.
+- **An answer in your own words deletes nothing**, also "Delete" typed by hand: only the option itself
+  does. The coordinator gets your words with the paths, and tells you so. The card
+  stays in the Inbox for 30 days, where you can change the answer to the option.
+- While the host is cut off from the hub it deletes nothing, and goes on when it is back.
+- A changed answer counts: Keep stops a removal that is under way, and what still stands stays.
+- One that was not ready that day, say with a commit not pushed, is on no card, ever. It stays, and
+  `doctor` says how many there are.
+
+![The card about the old worktrees, opened: every path, Keep and Delete](images/old-worktrees-card.png)
+
+You remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
 deletes the files it ignores, such as `.env`. `agent-fleet dev clean` leaves old ones and names them.
+The card and your answer are in `old-trees.json` in the host's data folder. When that file cannot be
+read nothing goes and nobody asks again; `doctor` names it.
 
 **A fleet from before this rule** (its `doctor` line reads "no record of when the fleet started
 here") does not know what was there before it. There nothing is protected by its age: the 3 days hold
@@ -927,8 +952,8 @@ inside the tree keep it as before. Nothing removes a bundle; `doctor` says their
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
-give up each. One from [before the fleet](#what-was-there-before-the-fleet) goes to the card at
-once. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
+give up each. One from [before the fleet](#what-was-there-before-the-fleet) is not on it: it has a
+card of its own. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody, and neither is a tree you
 locked with `git worktree lock`: the lock is the answer "keep". `doctor` says "locked" of it.
 
@@ -959,7 +984,8 @@ roots; each reports the count and bytes freed.
 `setup` says this in short before it starts anything. All of it:
 
 - What was on the computer before the fleet stays until the person says yes: worktrees, by when they
-  were made, and running programs, by when they started. The rules below are for what comes later. A
+  were made, and running programs, by when they started. After 3 days one card asks, once, about the
+  old worktrees nobody used; programs are left alone. The rules below are for what comes later. A
   fleet from before there was this rule does not know what was there before it: there the 3 days hold
   for every worktree, and `agent-fleet doctor` says "no record of when the fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
@@ -2501,9 +2527,12 @@ its own directory (`instances/<name>` under the data directory), so its own hub,
 spool and replica, and its own `fleet.toml` and connected repos (`instances/<name>` under the
 config directory). Two hubs on one machine need two `--listen` ports. A host serves one instance
 and one herdr session. In a herdr pane, commands default to the instance named after the session
-once it has a `hub` file. For an instance whose hub is on another machine, write that file by
-hand: one line, the hub's URL. `agent-fleet instances` lists them, and `agent-fleet tui --all`
-shows them all on one screen.
+once it has a `hub` file. For an instance whose hub is on another machine, a host given
+the address (`--hub`, `AGENT_FLEET_HUB`) writes that file once the hub has answered, unless there
+is one; without a host write it by hand: one line, the hub's URL. When the hub's address changes,
+write the new one into it: `doctor` names a file whose hub does not answer while the host's does
+(`hub-file`). `agent-fleet instances` lists them, and `agent-fleet tui --all` shows them all on one
+screen.
 
 A spawn does not cross instances: `spawn --host <h>` refuses a host this instance's hub has no
 report of (#736). To move work to a host of another instance, run the spawn from a lead of that
@@ -2820,7 +2849,10 @@ so a PR cannot change the rules that route it.
   to spawns on those repositories (each connected in `[repos]`), together with its `match`; with no
   `match` it is their own default, placed before the general one. An older build refuses a
   `fleet.toml` with `repos` in a rule, so set it only once every host that reads the file is updated. A rule's `host` says where the agent runs, for
-  work that needs a particular machine (a simulator, say). A profile can pin its own `host`
+  work that needs a particular machine (a simulator, say). With a list, `host = ["one", "two"]`, a
+  spawn that finds the first over its limits takes another of them, also when it already waits in
+  the queue. With no host named, a spawn stays on the machine you ran it on; when that one is full
+  and another has room, the refusal names it and what to type. A profile can pin its own `host`
   (useful when only one machine has the program or login); the pin is strict unless an explicit
   `--host` overrides it.
 - A profile is one agent program with its arguments, prefix and `cap` (live agents per
@@ -2878,8 +2910,9 @@ any profile, and then needs `--reason` too.
    spawns the reviewer when the worker's profile in fleet.toml carries `review = "sonnet"`
    (or another reviewer profile). A profile without `review` gets no host reviewer at `READY`
    and `merge` owes it no review: a lead or the root decides. While a reviewer named for the PR is
-   up and can review it, the host asks that one and starts none of its own; when it cannot, the
-   host sees to the review and the worker's lead hears why. A `READY` tell of a named reviewer that
+   up or starting and can review it, the host asks that one once it is up and starts none of its
+   own; when it cannot, or does not come up, the host sees to the review and the worker's lead
+   hears why. A `READY` tell of a named reviewer that
    was started as a reviewer and owns no other task makes it no author. Any other reviewer started by hand
    with `agent-fleet spawn` is an ordinary implementer, and its review and verdict do not count
    until it is named. `agent-fleet spawn <owner/repo> --reviews <owner/repo>#<pr>` starts a
@@ -2898,6 +2931,8 @@ any profile, and then needs `--reason` too.
    it, except a hold (#1377): a `CHANGES` by a lead of the task or by the root, which only its
    writer or the root lifts. The author and the reviewer are told of a hold, and `merge` names
    each open `CHANGES`.
+   A review or a `CHANGES` that comes after the merge does not undo it, but is not lost: it is
+   kept with the PR, and the author's lead and whoever merged it are told of the findings.
    A lead or the root that sent the `READY` tell on its own PR, one no worker announced, is its
    author: neither it nor the agent that replaces it can approve it (#1265). A lead that passes
    its worker's `READY` on still can. Before the worker told it, `tell` refuses the lead's `READY`
@@ -3130,7 +3165,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `panes` | Whether the board on the hub may show the panes of this machine's coordinator and leads, read only: `on <token file>` or `off`. Run it on the machine whose panes they are |
 | `host` | Run the host agent for one herdr session: presence, machine load/memory/disk, replica, doorbell delivery, and spawn requests for this host |
 | `host-install` | Linux, as root, once per host: keep the host's token where its agents cannot read it (see Sealed host token) |
-| `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run |
+| `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run, which the fleet ends once the same gate is green at that commit or a newer one, unless an agent has taken it |
 | `api` | Protocol metadata |
 | `ps` | What every agent is doing, with the memory (RSS) and CPU of its whole process tree as its host last sampled it, a PARKED column for an agent held on a blocker or queued for a resource, and a SEATS table of busy, parked and idle agents per profile and repository |
 | `found` | The agents that run already and the fleet does not know: T3 Code's chats and the programs the hosts' scan sees. It only reads, and prints no text of a chat |

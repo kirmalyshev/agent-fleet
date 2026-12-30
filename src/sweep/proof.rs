@@ -1222,6 +1222,7 @@ mod tests {
             let origin = at.join("origin");
             std::fs::create_dir(&origin).unwrap();
             git(&origin, &["init", "-q", "-b", "main"]);
+            git(&origin, &["config", "maintenance.auto", "false"]);
             put(&origin.join(".gitignore"), ".env\nout/\ntarget/\n");
             git(&origin, &["add", ".gitignore"]);
             git(&origin, &["commit", "-q", "-m", "i"]);

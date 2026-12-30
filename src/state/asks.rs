@@ -342,6 +342,15 @@ impl Ask {
     }
 }
 
+impl Ask {
+    /// The one card about the worktrees from before the fleet (#2968), cause
+    /// `ownerless@<host>/before-fleet`.
+    pub(crate) fn about_old_trees(&self) -> bool {
+        let ours = |c: &str| c.starts_with("ownerless@") && c.ends_with("/before-fleet");
+        self.cause.as_deref().is_some_and(ours)
+    }
+}
+
 impl AskState {
     /// The transition table; `None`: refused — a withdrawn ask moves no more. An answered one
     /// takes a new answer (it replaces the old and waits for its own tell's ack) or the one
@@ -676,9 +685,12 @@ impl State {
     }
 
     /// How long the answer of `ask` stays once read; `None`: as long as its pull request has not
-    /// ended. Longer than `ANSWER_KEPT` for a merge card alone, so that a no is not forgotten
-    /// (#2823).
+    /// ended. Longer than `ANSWER_KEPT` for a merge card, so that a no is not forgotten
+    /// (#2823), and for the one card about the worktrees from before the fleet.
     pub(super) fn answer_kept_for(&self, ask: &Ask) -> Option<chrono::Duration> {
+        if ask.about_old_trees() {
+            return Some(ONE_CARD_KEPT);
+        }
         if !is_merge_approval(ask.rule.as_deref()) {
             return Some(ANSWER_KEPT);
         }
@@ -713,6 +725,10 @@ impl State {
 /// How long an acked answer stays in the state, measured against later events' `ts`; that of a
 /// merge card stays longer ([`State::answer_kept_for`]).
 pub const ANSWER_KEPT: chrono::Duration = chrono::Duration::hours(24);
+
+/// The same for the card about the worktrees from before the fleet (#2968): it comes once, its
+/// host may be off for days, and only its answer in the state lets anything go.
+pub const ONE_CARD_KEPT: chrono::Duration = chrono::Duration::days(30);
 
 /// One Inbox row: a question from a lead or the root coordinator, open or answered.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

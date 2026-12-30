@@ -9,6 +9,8 @@ export type Ask = {
   options?: string[];
   recommendation?: string | null;
   context?: string | null;
+  /** A host's own card: `<cause>@<host>`. */
+  cause?: string | null;
   note_options?: string[];
   not_urgent?: boolean;
   /** The agent it is for; absent: the person. */
@@ -49,8 +51,11 @@ export const asPressed = (a: {answer: string; avoidable?: boolean | null}) => (i
 const UNDO_MS = 5000;
 
 /** An answered card leaves when the Undo time is over and an agent has taken the answer (#1350). */
-function isOver({answer, pending}: Item, now: number): boolean {
+function isOver({ask, answer, pending}: Item, now: number): boolean {
   if (!answer?.acked || pending) return false;
+  // The one card about the old worktrees (#2968) comes once: own words delete nothing, so it can
+  // be changed to its option for as long as the hub has it, 30 days.
+  if (oldTrees(ask) && !ask.options?.includes(answer.answer)) return false;
   return now >= (answer.hold ? Date.parse(answer.hold.until) : Date.parse(answer.at ?? answer.acked) + UNDO_MS);
 }
 
@@ -377,6 +382,19 @@ export function layout(question: string): {body: string[][]; asks: string | null
     }
   }
   return {body: paragraphs(rest).flatMap(spaced), asks};
+}
+
+/**
+ * The host's one card about the worktrees from before the fleet (#2968): its words, and every
+ * worktree `Delete` stands for. The text itself has them all, as `- <name>: <path>`, for what
+ * shows it as it is. `null` for any other card, or a line that does not read so.
+ */
+export function oldTrees({cause, context}: Pick<Ask, 'cause' | 'context'>): {words: string; trees: {name: string; path: string}[]} | null {
+  if (!cause?.startsWith('ownerless@') || !cause.endsWith('/before-fleet')) return null;
+  const [words, ...rest] = (context ?? '').split('\n').filter(line => line.trim());
+  const trees = rest.map(line => /^- (.+?): (\/.*)$/.exec(line));
+  if (!words || !trees.length || trees.some(tree => !tree)) return null;
+  return {words, trees: trees.map(tree => ({name: tree![1], path: tree![2]}))};
 }
 
 /** The asker's context as its words and, apart from them, the commands to copy (#1641, #1992). */

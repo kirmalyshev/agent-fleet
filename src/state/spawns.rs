@@ -27,6 +27,20 @@ pub(super) fn respawned(
         .any(|s| s.request.agent == agent && s.since > since && s.result().is_none_or(|r| r.ok))
 }
 
+/// The most the git fetches of one start may take together. One past it ends the start as failed.
+pub(crate) const START_FETCH: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The most one `worktree.create` may take: a loaded host checks a tree out for minutes (#1387).
+pub(crate) const START_TREE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// The most a repository's ready script may take.
+pub(crate) const START_READY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// How long after its `spawn.started` an unanswered start keeps room (#3033): its steps up to the
+/// end of the ready script, the create twice as after a reclaim. From then on its tree and build
+/// are in the disk figure of the next report. A slower start loses its room and nothing else.
+pub(crate) const START_KEEPS_ROOM: chrono::Duration = chrono::Duration::seconds(
+    (START_FETCH.as_secs() + 2 * START_TREE.as_secs() + START_READY.as_secs()) as i64,
+);
+
 /// How long a health report may not show what a started agent takes.
 const UNSEEN: chrono::Duration = chrono::Duration::minutes(5);
 
@@ -421,7 +435,46 @@ pub(crate) const MARK_MARGIN: chrono::Duration = chrono::Duration::hours(1);
 /// How long an open PR's last `pr.state` stands unrefreshed (#855).
 pub const PR_OPEN_KEPT: chrono::Duration = chrono::Duration::days(30);
 
+/// Where an agent that is not up stands, by its newest spawn (`State::coming`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Coming {
+    /// On its way, and not for longer than a start takes.
+    Starting,
+    /// Asked for or begun, and not up in the time a start takes.
+    Overdue,
+    Failed,
+    /// Not answered, or not seen up, and its host stopped reporting.
+    HostDown,
+    /// No spawn on record, or one that came up long ago.
+    Gone,
+}
+
 impl State {
+    /// Whether `agent`, which is not up, is still coming (#2830). A host may be slow and answer
+    /// after these times: the caller stops waiting for the agent and touches nothing of it.
+    pub(crate) fn coming(&self, agent: &str, now: DateTime<Utc>) -> Coming {
+        let Some(sp) = self.spawn_of(agent) else {
+            return Coming::Gone;
+        };
+        let within = |since: DateTime<Utc>, limit, past| match now - since <= limit {
+            true => Coming::Starting,
+            false => past,
+        };
+        let down = (self.hosts.get(&sp.request.host)).is_some_and(|h| now - h.ts > HOST_DOWN_AFTER);
+        let is = match &sp.phase {
+            SpawnPhase::Requested => within(sp.since, REQUEST_MAX_AGE, Coming::Overdue),
+            SpawnPhase::Running { start } => within(start.at, START_KEEPS_ROOM, Coming::Overdue),
+            // Answered ok before the host's `agent.up` is in the log.
+            SpawnPhase::Up { answer } => within(answer.at, UNSEEN, Coming::Gone),
+            SpawnPhase::Expired { .. } => Coming::Overdue,
+            SpawnPhase::Failed { .. } => Coming::Failed,
+        };
+        match is {
+            Coming::Starting if down => Coming::HostDown,
+            is => is,
+        }
+    }
+
     /// Whether `by` is the host of a spawn of `agent` that replaces `old` (#474): it may move
     /// `old`'s tasks to `agent`.
     pub fn takes_over(&self, agent: &str, old: &str, by: &str) -> bool {
@@ -542,7 +595,9 @@ impl State {
     }
 
     /// The spawns on `host` that its last health report, of `report`, may not show yet: waiting
-    /// for their answer, or started since the report or in the last `UNSEEN` (#2830). What keeps
+    /// for their answer, for `START_KEEPS_ROOM` from the start at most, or answered since the
+    /// report or in the last `UNSEEN` (#2830). A tree reported while its spawn still runs frees
+    /// nothing: the ready script may be building in it. What keeps
     /// memory and disk for them asks this.
     pub(crate) fn unseen_spawns<'a>(
         &'a self,
@@ -551,9 +606,10 @@ impl State {
         now: chrono::DateTime<chrono::Utc>,
     ) -> impl Iterator<Item = &'a Spawn> {
         let cutoff = report.min(now - UNSEEN);
+        let stuck = move |sp: &Spawn| sp.start().is_some_and(|s| now - s.at > START_KEEPS_ROOM);
         self.spawns.values().filter(move |sp| {
             sp.request.host == host
-                && (self.spawn_pending(sp, now)
+                && ((self.spawn_pending(sp, now) && !stuck(sp))
                     || (sp.result().is_none_or(|r| r.ok)
                         && sp.answered().unwrap_or(sp.since) > cutoff))
         })
@@ -1979,6 +2035,61 @@ mod tests {
             !phase(silent, &spawn_answer("other", &re, ok)),
             "never an ok"
         );
+    }
+
+    /// #3033: a start with no answer gives its room back, and holds its seat all the same.
+    #[test]
+    fn a_start_past_its_steps_keeps_no_room_and_still_its_seat() {
+        let (req, re) = spawn_asked();
+        let start = spawn_started("h", &re, "run1");
+        let s = State::fold(&[req, start.clone()]);
+        let at = |after: chrono::Duration| {
+            let now = start.ts + after;
+            let room = s.unseen_spawns("h", now, now).count();
+            (room, s.seat_holders(now).len())
+        };
+        let second = chrono::Duration::seconds(1);
+        assert_eq!(at(START_KEEPS_ROOM), (1, 1));
+        assert_eq!(at(START_KEEPS_ROOM + second), (0, 1));
+    }
+
+    /// #2830: each phase with the last moment at which the agent still counts as coming.
+    #[test]
+    fn an_agent_that_is_not_up_is_coming_only_as_long_as_a_start_takes() {
+        let (req, re) = spawn_asked();
+        let start = spawn_started("h", &re, "run1");
+        let ok = spawn_answer("h", &re, spawn_ok("p"));
+        let failed = |why: &str| {
+            let mut r = spawn_ok("p");
+            r.ok = false;
+            r.error = Some(why.into());
+            spawn_answer("h", &re, r)
+        };
+        let agent = "agent:h/s/dv-1";
+        assert_eq!(State::default().coming(agent, req.ts), Coming::Gone);
+        for (events, limit, past) in [
+            (vec![&req], REQUEST_MAX_AGE, Coming::Overdue),
+            (vec![&req, &start], START_KEEPS_ROOM, Coming::Overdue),
+            (vec![&req, &start, &ok], UNSEEN, Coming::Gone),
+        ] {
+            let last = events.last().unwrap().ts;
+            let s = State::fold(&events.into_iter().cloned().collect::<Vec<_>>());
+            assert_eq!(s.coming(agent, last + limit), Coming::Starting);
+            let second = chrono::Duration::seconds(1);
+            assert_eq!(s.coming(agent, last + limit + second), past);
+            // Its host says nothing any more: no waiting. One never heard of proves nothing.
+            let mut s = s;
+            let mut h = crate::spawn::tests::machine_host(0.0);
+            h.ts = last - HOST_DOWN_AFTER;
+            s.hosts.insert("h".into(), h);
+            assert_eq!(s.coming(agent, last), Coming::Starting);
+            assert_eq!(s.coming(agent, last + second), Coming::HostDown);
+        }
+        for (why, is) in [("boom", Coming::Failed), (SPAWN_EXPIRED, Coming::Overdue)] {
+            let e = failed(why);
+            let s = State::fold(&[req.clone(), start.clone(), e.clone()]);
+            assert_eq!(s.coming(agent, e.ts), is);
+        }
     }
 
     #[test]
