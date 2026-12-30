@@ -1203,6 +1203,7 @@ fn drain_warnings(s: &State, text: &str) -> Vec<MsgSent> {
             text: text.to_string(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         })
         .collect()
 }

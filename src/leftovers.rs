@@ -1023,6 +1023,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     reference: path,
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }))
             }
             Step::Raise(paths) => {

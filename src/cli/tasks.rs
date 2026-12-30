@@ -1476,6 +1476,7 @@ async fn ring_lead(
         text: format!("{text} {}", crate::state::how_to_answer(id)),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     });
     ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
         .await?;

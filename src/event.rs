@@ -1131,6 +1131,8 @@ pub enum TellKind {
     Orphan,
     Unread,
     StillWaiting,
+    /// #2967: the hub's word to the sender of a question that nobody answered.
+    Unanswered,
     Unblocked,
     Deadletter,
     TellDigest,
@@ -1211,6 +1213,7 @@ impl TellKind {
             | Self::Orphan
             | Self::Unread
             | Self::StillWaiting
+            | Self::Unanswered
             | Self::Unblocked
             | Self::Deadletter
             | Self::TellDigest
@@ -1238,7 +1241,7 @@ impl TellKind {
     }
 
     /// Every named kind and its wire spelling.
-    pub const NAMED: [(TellKind, &'static str); 55] = [
+    pub const NAMED: [(TellKind, &'static str); 56] = [
         (Self::Ready, "READY"),
         (Self::Done, "DONE"),
         (Self::Merged, "MERGED"),
@@ -1266,6 +1269,7 @@ impl TellKind {
         (Self::Orphan, "ORPHAN"),
         (Self::Unread, "UNREAD"),
         (Self::StillWaiting, "STILL-WAITING"),
+        (Self::Unanswered, "UNANSWERED"),
         (Self::Unblocked, "UNBLOCKED"),
         (Self::Deadletter, "DEADLETTER"),
         (Self::TellDigest, "TELL-DIGEST"),
@@ -2501,6 +2505,10 @@ pub struct MsgSent {
     /// A broadcast: every recipient's `msg.sent` shares this id (`agent-fleet broadcast`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// By when its sender needs the answer (#2967). Read, not written yet: an older binary
+    /// refuses the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_by: Option<DateTime<Utc>>,
 }
 
 /// The `msg.sent` named by `re` reached the agent, which then turned `observed`.
@@ -4806,6 +4814,7 @@ mod tests {
                     text: "t".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             );
             parse_strict(&serde_json::to_value(e).unwrap())

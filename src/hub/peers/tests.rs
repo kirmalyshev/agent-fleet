@@ -424,15 +424,16 @@ fn the_sender_is_told_once_of_a_question_nobody_answered() {
             text: "?".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         }),
     );
     let id = ask.id.clone();
     let since = ask.ts;
     hub.append(ask.into_event()).unwrap();
     hub.peer_remind(&[], since + chrono::Duration::hours(3));
-    assert!(!hub.state.peer_tells[&id].reminded);
+    assert!(!hub.state.peer_tells[&id].chase.told());
     hub.peer_remind(&[], since + chrono::Duration::hours(4));
-    assert!(hub.state.peer_tells[&id].reminded);
+    assert!(hub.state.peer_tells[&id].chase.told());
     hub.peer_remind(&[], since + chrono::Duration::hours(9));
     let told: Vec<_> = hub
         .state

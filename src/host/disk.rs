@@ -579,6 +579,7 @@ impl Host {
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let notice = self.presence(m);
         let id = notice.id.clone();
