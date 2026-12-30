@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::event::RetireOutcome;
@@ -29,6 +30,7 @@ pub(crate) mod bare;
 use bare::{BarePane, Proof, close_bare, open_window};
 mod kept;
 pub(crate) mod mux_left;
+pub(crate) mod reviewed;
 mod serve;
 #[cfg(test)]
 pub(crate) use serve::unproven_here;
@@ -203,7 +205,7 @@ fn head_advertised(inner: &Path) -> bool {
 fn own_remotes_list(inner: &Path, head: &str) -> Option<bool> {
     let mut all = Some(false);
     for remote in git(inner, &["remote"])?.lines() {
-        match advertises(inner, remote, &[], head) {
+        match advertises(inner, remote, head) {
             Some(true) => return Some(true),
             Some(false) => {}
             None => all = None,
@@ -217,28 +219,45 @@ fn own_remotes_list(inner: &Path, head: &str) -> Option<bool> {
 const LS_REMOTE_LIMIT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 5 } else { 20 });
 
-/// Whether `remote` lists `head` under one of `refs`, or under any ref when `refs` is empty.
-/// `None`: it did not answer.
-fn advertises(inner: &Path, remote: &str, refs: &[&str], head: &str) -> Option<bool> {
+/// Whether `remote` lists `head` under any ref. `None`: it did not answer.
+fn advertises(inner: &Path, remote: &str, head: &str) -> Option<bool> {
+    Some(
+        listed(inner, remote, &[])?
+            .iter()
+            .any(|(sha, _)| sha == head),
+    )
+}
+
+/// No question of git or ssh waits for somebody to answer it.
+fn never_prompt(inner: &Path, c: &mut std::process::Command) {
+    c.env("GIT_TERMINAL_PROMPT", "0");
     let own_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
         || git(inner, &["config", "core.sshCommand"]).is_some();
-    let mut c = crate::git::untrusted(inner, &["ls-remote", "--", remote]);
-    c.args(refs).env("GIT_TERMINAL_PROMPT", "0");
     if !own_ssh {
         c.env(
             "GIT_SSH_COMMAND",
             "ssh -o BatchMode=yes -o ConnectTimeout=15",
         );
     }
+}
+
+/// What `remote` lists under `refs`, or under any ref when `refs` is empty, as commit and name.
+/// `None`: it did not answer.
+fn listed(inner: &Path, remote: &str, refs: &[&str]) -> Option<Vec<(String, String)>> {
+    let mut c = crate::git::untrusted(inner, &["ls-remote", "--", remote]);
+    c.args(refs);
+    never_prompt(inner, &mut c);
     match crate::kill::limited_sync(c, LS_REMOTE_LIMIT) {
         Ok(o) if o.status.success() => Some(
             String::from_utf8_lossy(&o.stdout)
                 .lines()
-                .any(|l| l.split('\t').next() == Some(head)),
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(sha, name)| (sha.to_string(), name.to_string()))
+                .collect(),
         ),
         Ok(o) => {
             eprintln!(
-                "agent-fleet: retire: {} could not ask its remote {remote} for {head}: {}",
+                "agent-fleet: retire: {} could not ask its remote {remote}: {}",
                 inner.display(),
                 crate::cmdline::without_userinfo(String::from_utf8_lossy(&o.stderr).trim())
             );
@@ -250,25 +269,6 @@ fn advertises(inner: &Path, remote: &str, refs: &[&str], head: &str) -> Option<b
             None
         }
     }
-}
-
-/// #2830: whether `sha` is the head of the pull request `sp` was made to review, where that one
-/// is of another repository than its tree. The repository and the number are the spawn's
-/// record's, never the tree's. A caller asks the tree's own remote first, and this only when
-/// that one does not list the HEAD. `None`: the repository did not answer.
-fn heads_reviewed_elsewhere(sp: &crate::state::Spawn, tree: &Path, sha: &str) -> Option<bool> {
-    if !crate::state::made(sp) {
-        return Some(false);
-    }
-    let Some((_, slug, pr, _)) = crate::state::made_parts(&sp.request.why) else {
-        return Some(false);
-    };
-    if slug.eq_ignore_ascii_case(&sp.request.repo) {
-        return Some(false);
-    }
-    let origin = git(tree, &["remote", "get-url", "origin"]).unwrap_or_default();
-    let remote = crate::forge::pr_remote(&origin, &sp.request.repo, &slug);
-    advertises(tree, &remote, &[&crate::forge::pr_ref(&slug, pr)], sha)
 }
 
 /// Whose detached tree [`detached_tree`] proves, which says what its HEAD reflog may hold.
@@ -284,7 +284,7 @@ enum Holder<'a> {
 
 /// #2830, #2838: what a detached tree of an agent's own proves to hold nothing of its own. `Err`
 /// names the part that is missing; no answer from git or from the remote is a missing part.
-/// `elsewhere` asks another repository ([`heads_reviewed_elsewhere`]), after the tree's own
+/// `elsewhere` asks the repository of a reviewed PR ([`reviewed::saved`]), after the tree's own
 /// remote.
 fn detached_tree(
     tree: &Path,
@@ -380,8 +380,8 @@ fn implementers_reflog(tree: &Path, heads: MergedHeads<'_>) -> Result<(), String
         Err(e) => format!("; GitHub did not say whether a merged PR has it: {e}"),
     };
     Err(format!(
-        "only its HEAD reflog or refs/worktree holds commit {}{silent}; a `retire` of the agent \
-         by name writes it to a bundle first",
+        "only its HEAD reflog or refs/worktree holds commit {}{silent}; if it is needed, put it \
+         on a branch and push that",
         one.unwrap_or("?")
     ))
 }
@@ -541,6 +541,94 @@ fn own_only(tree: &Path, merged: MergedHeads) -> Result<Option<OwnOnly>, Keep> {
     Ok(None)
 }
 
+/// The files under `dir`, none when it is not there.
+fn walkdir_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(at) = dirs.pop() {
+        for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(e.path()),
+                Ok(t) if t.is_file() => out.push(e.path()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// The reason that keeps the repository at `dir` when all its logs hold beyond its remotes are
+/// commits a remote had before it was rewritten: no work of this machine, but maybe nowhere else
+/// any more (#2882). `None`: a log of its own holds some, or git cannot say.
+pub(crate) fn rewritten_on_remote(dir: &Path) -> Option<Keep> {
+    // Both sides of an entry: `git log -g` shows the new one alone, and what a rewrite dropped
+    // is the old one.
+    let common = git(dir, &["rev-parse", "--git-common-dir"])?;
+    let common = dir.join(common.trim());
+    let mut own = Vec::new();
+    let mut theirs = Vec::new();
+    for log in walkdir_files(&common.join("logs")) {
+        let to = match log.strip_prefix(common.join("logs/refs/remotes")) {
+            Ok(name) => Some(name.display().to_string()),
+            Err(_) => None,
+        };
+        let text = std::fs::read_to_string(&log).ok()?;
+        for sha in text.lines().flat_map(|l| l.split(' ').take(2)) {
+            match &to {
+                Some(name) => theirs.push((sha.to_string(), name.clone())),
+                None => own.push(sha.to_string()),
+            }
+        }
+    }
+    for log in walkdir_files(&common.join("worktrees")) {
+        if log.components().any(|c| c.as_os_str() == "logs") {
+            let text = std::fs::read_to_string(&log).ok()?;
+            let shas = text.lines().flat_map(|l| l.split(' ').take(2));
+            own.extend(shas.map(String::from));
+        }
+    }
+    let beyond = |shas: &[String]| {
+        let input: String = here(dir, shas)
+            .ok()?
+            .iter()
+            .map(|s| format!("{s}\n"))
+            .collect();
+        // Nothing asked is nothing found: with no commit named `rev-list` would fail.
+        match input.is_empty() {
+            true => Some(String::new()),
+            false => git_fed(dir, &["rev-list", "--stdin", "--not", "--remotes"], &input),
+        }
+    };
+    let refs = git(dir, &["rev-list", "--all", "--not", "--remotes"])?;
+    if !refs.trim().is_empty() || !beyond(&own)?.trim().is_empty() {
+        return None;
+    }
+    let shas: Vec<String> = theirs.iter().map(|(sha, _)| sha.clone()).collect();
+    let lost = beyond(&shas)?;
+    let lost: std::collections::HashSet<&str> = lost.lines().collect();
+    let all = git(
+        dir,
+        &[
+            "rev-list",
+            "--count",
+            "--all",
+            "--reflog",
+            "--not",
+            "--remotes",
+        ],
+    )?;
+    let (_, of) = theirs.iter().find(|(sha, _)| lost.contains(sha.as_str()))?;
+    // Something else holds the rest.
+    (all.trim() == lost.len().to_string()).then(|| {
+        let s = if lost.len() == 1 { "" } else { "s" };
+        Keep::work(format!(
+            "{} commit{s} only the log of {of} holds: the remote had them and was rewritten",
+            lost.len()
+        ))
+        .stable("only the log of a remote branch holds commits")
+    })
+}
+
 fn repos_pushed_by(tree: &Path, reviewer: bool, merged: MergedHeads) -> Result<(), Keep> {
     let at = [
         "rev-parse",
@@ -689,6 +777,13 @@ fn repos_pushed_by(tree: &Path, reviewer: bool, merged: MergedHeads) -> Result<(
         .map(|l| l.lines().collect::<Vec<_>>().join("; "))
         .unwrap_or_default();
         let s = |n: u64| if n == 1 { "" } else { "s" };
+        if let Some(why) = rewritten_on_remote(g) {
+            return Err(why.within(&format!("{}: ", g.display())).then(&format!(
+                " ({shown}); put what you need on a branch and push it, then drop the rest with \
+                 `git -C {} reflog expire --expire-unreachable=now --all`",
+                g.display()
+            )));
+        }
         return Err(Keep::work(if on_refs == 0 {
             format!(
                 "{all} commit{} of {} {} (made on a detached HEAD, or reset \
@@ -1000,7 +1095,7 @@ pub(crate) fn open_pr_keeps(
     {
         let repo = &sp.request.repo;
         let merged = |t: &Path, sha: &str| merged_head(t, repo, sha);
-        let elsewhere = |sha: &str| heads_reviewed_elsewhere(sp, t, sha);
+        let elsewhere = |sha: &str| reviewed::saved(state, Some(agent), repo, t, sha);
         let heads = |t: &Path| merged_heads(t, ONE_RETIRE);
         let (holder, whose) = match own_reviewer {
             true => (Holder::Reviewer, "a reviewer's"),
@@ -1539,7 +1634,7 @@ pub async fn run_hook(
                 None => accepted,
                 Some(false) => {
                     return Err(Keep::work(format!(
-                        "{wt} has a submodule with uncommitted or {} work, which `git worktree remove --force` would delete; push it, or add a `retire` hook; nothing removed",
+                        "{wt} has a submodule with uncommitted or {} work, which `git worktree remove --force` would delete; commit and push it; nothing removed",
                         Phrase::Unpushed
                     ))
                     .into());
@@ -2184,16 +2279,44 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
             // pull request's.
             && !proved_detached(plan, tree)
         {
+            // #2882: a saved HEAD is not what a person has to decide about: its files are.
+            let head = git(tree, &["rev-parse", "HEAD"]).unwrap_or_default();
+            let own = changes(tree, plan.base, "", plan.reviewer)?;
+            if !own.is_empty() && (plan.merged)(tree, head.trim()) {
+                let n = own.len();
+                let s = if n == 1 { "" } else { "s" };
+                let files: Vec<&str> = own.iter().take(5).map(|c| c.path.as_str()).collect();
+                let more = if n > 5 { ", ..." } else { "" };
+                return Err(Keep::work(format!(
+                    "{} has {n} uncommitted change{s}: {}{more}; commit and push what you need, \
+                     and discard the rest",
+                    tree.display(),
+                    files.join(", ")
+                ))
+                .into());
+            }
             return Err(Keep::work(format!(
-                "{} has commits {} (a detached HEAD or a rebase in progress), which `git worktree remove` would lose; branch them, or add a `retire` hook",
+                "{} has commits {} (a detached HEAD or a rebase in progress), which `git worktree remove` would lose; {}",
                 tree.display(),
-                Phrase::NoBranch
+                Phrase::NoBranch,
+                way_out(tree)
             ))
             .into());
         }
         changes(tree, plan.base, &branch_of(tree), plan.reviewer)
     } else {
         Ok(vec![])
+    }
+}
+
+/// What ends a refusal over commits on no branch for every way a retire is asked (#2882): a local
+/// branch alone would be refused next as on no remote.
+fn way_out(tree: &Path) -> &'static str {
+    match git(tree, &["remote"]) {
+        Some(remotes) if remotes.trim().is_empty() => {
+            "merge them into the branch of the main checkout"
+        }
+        _ => "put them on a branch and push it",
     }
 }
 
@@ -4210,7 +4333,28 @@ pub(crate) async fn pane_quiet(
     Ok(())
 }
 
+/// A refusal says too that the repository of a reviewed pull request did not answer (#2882).
+fn with_silence(got: Result<Done>, silent: &AtomicBool) -> Result<Done> {
+    let why = reviewed::SILENT;
+    match got {
+        got if !silent.load(Ordering::Relaxed) => got,
+        Ok(mut d) => {
+            if d.outcome == RetireOutcome::Refused {
+                d.text.push_str(&format!("; {why}"));
+            }
+            Ok(d)
+        }
+        Err(e) => Ok(done(RetireOutcome::Refused, format!("{e:#}; {why}"))),
+    }
+}
+
 async fn try_here(h: &Here<'_>) -> Result<Done> {
+    let silent = AtomicBool::new(false);
+    with_silence(try_here_asking(h, &silent).await, &silent)
+}
+
+/// `silent`: set once a reviewed repository did not answer.
+async fn try_here_asking(h: &Here<'_>, silent: &AtomicBool) -> Result<Done> {
     let sp = h.sp;
     let agent = crate::agent_id::short(&sp.request.agent);
     // A replaced incarnation owns no tree and no role: the handoff moved both to the
@@ -4582,7 +4726,11 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         &sp.request.agent,
     );
     let merged = |t: &Path, sha: &str| {
-        merged_head(t, &repo, sha) || heads_reviewed_elsewhere(sp, t, sha) == Some(true)
+        merged_head(t, &repo, sha)
+            || heard(
+                reviewed::saved(h.state, Some(&sp.request.agent), &repo, t, sha),
+                silent,
+            )
     };
     let cmd = format!("agent-fleet retire {agent}");
     let transcripts =
@@ -5179,9 +5327,8 @@ async fn close_unrecorded(
 fn rule_refuses(tree: &Path, merged: &MergedHead<'_>, reviewer: bool) -> Option<String> {
     match git(tree, &["remote"]) {
         Some(remotes) if remotes.trim().is_empty() => not_in_checkout(tree),
-        Some(_) => {
-            unpushed(tree, merged, reviewer).map(|why| format!("{why}: push, or merge the PR"))
-        }
+        Some(_) => unpushed(tree, merged, reviewer)
+            .map(|why| format!("{why}: push them, or merge their pull request")),
         None => Some("remotes git could not read".into()),
     }
 }
@@ -5241,9 +5388,7 @@ fn not_in_checkout(tree: &Path) -> Option<String> {
 
 /// What a rule's retire says when `rule_refuses` stops it.
 fn rule_leaves(wt: &str, why: &str) -> String {
-    format!(
-        "{wt} is left, and its pane: the rule takes no tree with {why}, or `retire` the agent by name"
-    )
+    format!("{wt} is left, and its pane: the rule takes no tree with {why}")
 }
 
 /// The tree a retire leaves behind, and the merged-PR-head test its unpushed commits are
@@ -5505,6 +5650,25 @@ async fn try_path(
     recheck: Option<Recheck<'_>>,
     names: Option<Names<'_>>,
     before: Option<Before<'_>>,
+) -> Result<Done> {
+    let silent = AtomicBool::new(false);
+    let got = try_path_asking(h, up, recheck, names, before, &silent).await;
+    with_silence(got, &silent)
+}
+
+/// Whether a reviewed repository showed the commit; no answer is noted in `silent`.
+fn heard(answer: Option<bool>, silent: &AtomicBool) -> bool {
+    silent.fetch_or(answer.is_none(), Ordering::Relaxed);
+    answer == Some(true)
+}
+
+async fn try_path_asking(
+    h: &PathArgs<'_>,
+    up: Option<(&Unrecorded, Option<&Mux>)>,
+    recheck: Option<Recheck<'_>>,
+    names: Option<Names<'_>>,
+    before: Option<Before<'_>>,
+    silent: &AtomicBool,
 ) -> Result<Done> {
     let me = up.map(|(u, _)| u.agent.as_str());
     if h.wt.trim().is_empty() {
@@ -5780,9 +5944,15 @@ async fn try_path(
                 .and_then(|a| crate::state::find_spawn(h.state, a))
         });
     let reviewer = maker.is_some_and(|m| h.state.reviewer_record(m));
+    let who = owner.or(maker.map(|m| m.request.agent.as_str()));
+    let in_reviewed = |t: &Path, sha: &str| {
+        let of = slug.as_deref().unwrap_or_default();
+        heard(reviewed::saved(h.state, who, of, t, sha), silent)
+    };
+    // The record of a reviewer ends a day after it; the proof of its HEAD does not.
+    let reviewer = reviewer || reviewed::stands_on(Path::new(&wt), &in_reviewed);
     let merged = |t: &Path, sha: &str| {
-        slug.as_deref().is_some_and(|r| merged_head(t, r, sha))
-            || maker.is_some_and(|m| heads_reviewed_elsewhere(m, t, sha) == Some(true))
+        slug.as_deref().is_some_and(|r| merged_head(t, r, sha)) || in_reviewed(t, sha)
     };
     let transcripts = cfg
         .as_ref()
@@ -9215,15 +9385,19 @@ profile = "p"
             "git@github.com:other/lib.git"
         );
         let f = fx();
-        let (_, sp, head) = reviewer_in(&f, "other/lib");
-        assert_eq!(heads_reviewed_elsewhere(&sp, &f.wt, &head), Some(true));
+        let (s, _, head) = reviewer_in(&f, "other/lib");
+        let me = Some("agent:h/s/t-1");
+        let saved = |s: &crate::state::State| reviewed::saved(s, me, "o/r", &f.wt, &head);
+        assert_eq!(saved(&s), Some(true));
         let recorded = |pr: &str| {
-            let mut other = sp.clone();
-            other.request.why = sp.request.why.replace("other/lib#7", pr);
-            other
+            let mut s = s.clone();
+            for sp in s.spawns.values_mut() {
+                sp.request.why = sp.request.why.replace("other/lib#7", pr);
+            }
+            s
         };
         for pr in ["other/lib#8", "third/lib#7"] {
-            let answer = heads_reviewed_elsewhere(&recorded(pr), &f.wt, &head);
+            let answer = saved(&recorded(pr));
             assert_ne!(answer, Some(true), "{pr}");
         }
         // The tree's own remote lists it: the other repository is not the one to ask.
@@ -9252,11 +9426,18 @@ profile = "p"
     /// `--reviews` one.
     #[tokio::test]
     async fn a_reviewers_detached_tree_is_retired() {
-        let cases = [(false, "o/r"), (true, "o/r"), (false, "other/lib")];
+        let cases = [
+            (false, "o/r"),
+            (true, "o/r"),
+            (false, "other/lib"),
+            (true, "other/lib"),
+        ];
         for ((by_hand, of), rule) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
             let f = fx();
-            let (mut s, mut sp, _) = reviewer_in(&f, of);
+            let (mut s, mut sp, head) = reviewer_in(&f, of);
             if by_hand {
+                // #2882: its spawn names no pull request; the review it posted does.
+                posted(&mut s, of, &head);
                 sp.by = "agent:h/s/lead".into();
                 sp.request.profile = "reviewer".into();
                 sp.request.why = "asked".into();
@@ -9293,6 +9474,263 @@ profile = "p"
             );
             assert!(!f.wt.exists(), "{by_hand} {of} {rule}: {}", d.text);
         }
+    }
+
+    /// The merged `of`#7, with the review `agent:h/s/t-1` posted at `sha`.
+    fn posted(s: &mut crate::state::State, of: &str, sha: &str) {
+        use crate::pr_lifecycle::{PrEnded, PrLifecycle, ReviewPost};
+        let at = chrono::Utc::now();
+        let post = ReviewPost {
+            sha: sha.into(),
+            findings: 0,
+            by: "agent:h/s/t-1".into(),
+            at,
+        };
+        let ended = PrEnded {
+            sha: sha.into(),
+            commit: Some("m".into()),
+            skip_review: None,
+            recorded_reviews: vec![post],
+            closed: false,
+            at,
+        };
+        s.prs.insert(format!("{of}#7"), PrLifecycle::Ended(ended));
+    }
+
+    /// The retire a rule asks of `reviewer_in`'s agent, as its host serves it.
+    async fn retired_by_rule(
+        f: &Fx,
+        s: &mut crate::state::State,
+        sp: &crate::state::Spawn,
+    ) -> Done {
+        unstoppable(s, "agent:h/s/t-1");
+        crate::spawn::tests::fleet_toml(&f.co);
+        // One socket for each retire.
+        let at = tempfile::tempdir_in(f.co.parent().unwrap()).unwrap();
+        let (sock, _) = herdr(at.path());
+        let machine = f.co.parent().unwrap().join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        let repos = format!("[repos]\n\"o/r\" = \"{}\"\n", f.co.display());
+        std::fs::write(machine.join("fleet.toml"), repos).unwrap();
+        let recheck = || None;
+        let mut here = here_with(f, s, sp, sock, &recheck);
+        here.machine = Some(machine);
+        here.rule = true;
+        run_here(&here).await
+    }
+
+    /// #2882: what the reviewed repository holds is saved, and only that: each thing beside it
+    /// keeps the tree, and so does a repository that has the commit no more or does not answer.
+    #[tokio::test]
+    async fn beside_a_reviewed_head_everything_else_still_keeps_the_tree() {
+        type Spoil = fn(&Fx);
+        let cases: [(&str, Spoil, &str); 9] = [
+            ("nothing", |_| {}, ""),
+            // #2882: the first refusal's own advice, followed.
+            (
+                "a local branch on it",
+                |f| sh(&f.wt, &["switch", "-qc", "mine"]),
+                "",
+            ),
+            (
+                "a new file",
+                |f| f.dirty(),
+                "2 uncommitted changes: a.txt, new.txt",
+            ),
+            (
+                "a changed file",
+                |f| std::fs::write(f.wt.join("a.txt"), "mine").unwrap(),
+                "a.txt",
+            ),
+            (
+                "a hidden change",
+                |f| {
+                    sh(&f.wt, &["update-index", "--assume-unchanged", "a.txt"]);
+                    std::fs::write(f.wt.join("a.txt"), "mine").unwrap();
+                },
+                "a.txt",
+            ),
+            (
+                "a commit on top",
+                |f| sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "mine"]),
+                "put them on a branch and push it",
+            ),
+            (
+                "the head rewritten since",
+                |f| {
+                    let other = f.co.parent().unwrap().join("other.git");
+                    let to = other.to_str().unwrap();
+                    sh(&f.co, &["push", "-qf", to, "main:refs/pull/7/head"]);
+                    // A ref here of the same name proves nothing.
+                    sh(&f.wt, &["update-ref", "refs/pull/7/head", "HEAD"]);
+                },
+                "put them on a branch and push it",
+            ),
+            (
+                "no answer",
+                |f| std::fs::remove_dir_all(f.co.parent().unwrap().join("other.git")).unwrap(),
+                "did not answer",
+            ),
+            (
+                "a person's lock",
+                |f| sh(&f.co, &["worktree", "lock", "--reason", "mine", f.wt()]),
+                "locked",
+            ),
+        ];
+        for (what, spoil, says) in cases {
+            let f = fx();
+            std::fs::write(f.co.join("a.txt"), "a").unwrap();
+            sh(&f.co, &["add", "a.txt"]);
+            sh(&f.co, &["commit", "-qm", "a"]);
+            let (mut s, sp, _) = reviewer_in(&f, "other/lib");
+            spoil(&f);
+            let d = retired_by_rule(&f, &mut s, &sp).await;
+            let text = &d.text;
+            assert_eq!(f.wt.exists(), !says.is_empty(), "{what}: {text}");
+            assert!(text.contains(says), "{what}: {text}");
+        }
+    }
+
+    /// #2882: an older head of the pull request is under the one it has now, which is fetched
+    /// from there; a branch the repository lists proves as well.
+    #[test]
+    fn an_older_reviewed_head_is_saved_under_what_its_repository_lists_now() {
+        let f = fx();
+        let (_, _, head) = reviewer_in(&f, "other/lib");
+        let dir = f.co.parent().unwrap();
+        let (other, clone) = (dir.join("other.git"), dir.join("theirs"));
+        let to = other.to_str().unwrap();
+        sh(dir, &["clone", "-q", to, "theirs"]);
+        sh(&clone, &["fetch", "-q", "origin", "refs/pull/7/head"]);
+        sh(&clone, &["switch", "-q", "--detach", "FETCH_HEAD"]);
+        sh(&clone, &["commit", "-q", "--allow-empty", "-m", "later"]);
+        sh(&clone, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+        let refs = || git(&f.co, &["for-each-ref"]).unwrap();
+        let before = refs();
+        let saved =
+            |pr: u64| reviewed::on_forge(&f.wt, "o/r", &vec![("other/lib".into(), pr)], &head);
+        assert_eq!(saved(7), Some(true));
+        assert_eq!(refs(), before, "no ref is written");
+        assert!(git(&f.co, &["rev-parse", "-q", "--verify", "FETCH_HEAD"]).is_none());
+        assert_eq!(saved(8), Some(false), "no such pull request");
+        sh(
+            &f.co,
+            &["push", "-q", to, &format!("{head}:refs/heads/kept")],
+        );
+        assert_eq!(saved(8), Some(true), "a branch there");
+    }
+
+    /// #2882: a folder of this machine is no forge, whatever branch it has.
+    #[test]
+    fn an_origin_that_is_a_folder_proves_no_reviewed_head() {
+        let f = fx();
+        let (_, _, head) = reviewer_in(&f, "o/r");
+        sh(
+            &f.co,
+            &["push", "-q", "origin", &format!("{head}:refs/heads/x")],
+        );
+        let own = vec![("o/r".to_string(), 7)];
+        assert_eq!(reviewed::on_forge(&f.wt, "o/r", &own, &head), Some(false));
+    }
+
+    /// #2882: each way out a refusal names is taken as written, and the next retire, asked the
+    /// same way, takes the tree.
+    #[tokio::test]
+    async fn what_a_refusal_tells_to_do_ends_it() {
+        let me = "agent:h/s/t-1";
+        for detached in [true, false] {
+            let f = fx();
+            let (s, sp, _) = implementer_on(&f);
+            let mut s = s;
+            if !detached {
+                sh(&f.wt, &["switch", "-qc", "work"]);
+            }
+            sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+            let d = retired_by_rule(&f, &mut s, &sp).await;
+            assert!(f.wt.exists(), "{}", d.text);
+            let way = if detached {
+                "on a branch and push it"
+            } else {
+                "push them, or merge"
+            };
+            assert!(d.text.contains(way), "{}", d.text);
+            assert!(!d.text.contains("by name"), "{}", d.text);
+            sh(&f.wt, &["push", "-q", "origin", "HEAD:refs/heads/saved"]);
+            sh(&f.wt, &["fetch", "-q", "origin"]);
+            let d = retired_by_rule(&f, &mut s, &sp).await;
+            assert!(!f.wt.exists(), "{detached} {me}: {}", d.text);
+        }
+        // Commits on no branch, with no rule: a branch that is pushed ends it, and with no
+        // remote the branch of the main checkout does.
+        for remote in [true, false] {
+            let f = fx();
+            if remote {
+                let dir = f.co.parent().unwrap();
+                sh(dir, &["init", "-q", "--bare", "remote.git"]);
+                let url = dir.join("remote.git");
+                sh(&f.co, &["remote", "add", "origin", url.to_str().unwrap()]);
+            }
+            sh(&f.wt, &["switch", "-q", "--detach"]);
+            sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+            let asked = async || guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap().0;
+            let Outcome::Refused(why) = asked().await else {
+                panic!("not refused")
+            };
+            let head = git(&f.wt, &["rev-parse", "HEAD"]).unwrap();
+            if remote {
+                assert!(why.contains("put them on a branch and push it"), "{why}");
+                sh(&f.wt, &["branch", "saved"]);
+                sh(&f.wt, &["push", "-q", "origin", "saved"]);
+            } else {
+                assert!(why.contains("the branch of the main checkout"), "{why}");
+                sh(&f.co, &["merge", "-q", "--ff-only", head.trim()]);
+                assert_eq!(not_in_checkout(&f.wt), None, "nor does a rule refuse it");
+            }
+            assert_eq!(asked().await, Outcome::Retired, "{remote}");
+        }
+    }
+
+    /// #2882: commits a remote had before its branch was rewritten are kept, and are not called
+    /// work of this machine; with some of its own, those are said. The way out ends it.
+    #[test]
+    fn what_a_rewritten_remote_branch_had_is_said_as_that() {
+        let f = fx();
+        let dir = f.co.parent().unwrap();
+        sh(dir, &["init", "-q", "--bare", "up.git"]);
+        let up = dir.join("up.git");
+        sh(&f.co, &["push", "-q", up.to_str().unwrap(), "main"]);
+        let old = ["commit", "-q", "--allow-empty", "-m", "old"];
+        sh(&f.co, &["switch", "-qc", "f"]);
+        sh(&f.co, &old);
+        sh(&f.co, &["push", "-q", up.to_str().unwrap(), "f"]);
+        let inner = f.wt.join("inner");
+        sh(
+            &f.wt,
+            &["clone", "-q", "-b", "main", up.to_str().unwrap(), "inner"],
+        );
+        assert_eq!(rewritten_on_remote(&inner), None);
+        sh(
+            &f.co,
+            &["commit", "-q", "--amend", "--allow-empty", "-m", "new"],
+        );
+        sh(&f.co, &["push", "-qf", up.to_str().unwrap(), "f"]);
+        sh(&inner, &["fetch", "-q"]);
+        let why = rewritten_on_remote(&inner).expect("said").to_string();
+        assert!(why.starts_with("1 commit only the log of "), "{why}");
+        assert!(why.contains("origin/f holds: the remote had them"), "{why}");
+        let kept = repos_pushed(&f.wt, false).unwrap_err().to_string();
+        assert!(
+            kept.contains(&why) && !kept.contains("only a reflog"),
+            "{kept}"
+        );
+        sh(&inner, &["switch", "-q", "--detach"]);
+        sh(&inner, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        sh(&inner, &["switch", "-q", "main"]);
+        let kept = repos_pushed(&f.wt, false).unwrap_err().to_string();
+        assert!(kept.contains("only a reflog holds"), "{kept}");
+        let drop = ["reflog", "expire", "--expire-unreachable=now", "--all"];
+        sh(&inner, &drop);
+        assert_eq!(repos_pushed(&f.wt, false), Ok(()));
     }
 
     /// #2830: a remote that never answers ends at the limit, and the tree stays.

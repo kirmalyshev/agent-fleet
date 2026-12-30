@@ -1138,6 +1138,66 @@ pub async fn judge(
     vet(tree, pr_head).await
 }
 
+/// What `named_changes` says of a submodule.
+#[derive(Clone, Copy)]
+enum Submodules {
+    /// One on another commit than the one recorded is a change.
+    Moved,
+    /// Nothing: a reason beside this one names it.
+    Judged,
+}
+
+/// The uncommitted files of `dir` for a reason that keeps it: the changed tracked ones first, a
+/// submodule's own work left to that submodule. `None`: there are none.
+async fn named_changes(dir: &Path, submodules: Submodules) -> Result<Option<String>, Keep> {
+    const FILES: usize = 5;
+    let status = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--no-renames",
+        match submodules {
+            Submodules::Moved => "--ignore-submodules=dirty",
+            Submodules::Judged => "--ignore-submodules=all",
+        },
+        "--untracked-files=normal",
+    ];
+    let out = ask(dir, &status).await?;
+    let (new, tracked): (Vec<&str>, Vec<&str>) = out
+        .split('\0')
+        .filter(|l| !l.is_empty())
+        .partition(|l| l.starts_with("?? "));
+    let said = |lines: &[&str], what: &str| {
+        let n = lines.len();
+        let shown: Vec<&str> = lines
+            .iter()
+            .take(FILES)
+            .filter_map(|l| l.get(3..))
+            .collect();
+        let more = match n.saturating_sub(FILES) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let s = if n == 1 { "" } else { "s" };
+        (n > 0).then(|| format!("{n} {what} file{s}: {}{more}", shown.join(", ")))
+    };
+    let both = [said(&tracked, "changed tracked"), said(&new, "untracked")];
+    let both: Vec<String> = both.into_iter().flatten().collect();
+    Ok((!both.is_empty()).then(|| both.join("; ")))
+}
+
+/// One reason of the several that keep a clone, each with its evidence. One where only ignored
+/// files stand in the way comes last: `judge_or_prove` may still prove those.
+fn all_reasons(mut whys: Vec<Keep>) -> Option<Keep> {
+    let ignored = |k: &Keep| k.to_string().ends_with(IGNORED);
+    if whys.iter().any(|k| !ignored(k)) {
+        whys.retain(|k| !ignored(k));
+    }
+    let mut whys = whys.into_iter();
+    let first = whys.next()?;
+    Some(whys.fold(first, Keep::and))
+}
+
 fn submodule_work() -> Keep {
     Keep::work(format!(
         "a submodule with uncommitted or {} work",
@@ -1147,6 +1207,16 @@ fn submodule_work() -> Keep {
 
 /// `judge`'s git half: the HEAD of a tree that holds no unique work, or why it stays.
 pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, Keep> {
+    vet_reviewed(tree, pr_head, |_| Vec::new()).await
+}
+
+/// `vet`, where the HEAD may also be saved in the repository of a pull request that was reviewed
+/// (#2882): `reviewed` names those on record for a commit.
+pub(crate) async fn vet_reviewed(
+    tree: &Path,
+    pr_head: PrHead,
+    reviewed: impl Fn(&str) -> crate::retire::reviewed::Prs,
+) -> Result<String, Keep> {
     if kept_by_name(tree) {
         return Err(Keep::quiet(Phrase::KeptByName.text()));
     }
@@ -1161,7 +1231,11 @@ pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, Keep> {
     }
     // Named flags: a `status.showUntrackedFiles=no` must not hide work.
     if !ask(tree, &STATUS).await?.trim().is_empty() {
-        return Err(Keep::work(Phrase::Dirty.text()));
+        let why = Keep::work(Phrase::Dirty.text());
+        return Err(match named_changes(tree, Submodules::Moved).await? {
+            Some(files) => why.seen_now(&files),
+            None => why,
+        });
     }
     let tip = ask(tree, &["rev-parse", "HEAD"]).await?.trim().to_string();
     if ask(tree, &["branch", "-r", "--contains", &tip])
@@ -1171,10 +1245,20 @@ pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, Keep> {
     {
         // A squash-merged PR's head is on no remote branch once its branch is deleted, but
         // GitHub keeps it under the PR: no work is lost.
-        match pr_head(tree, &tip).await {
-            Ok(true) => {}
-            Ok(false) => return Err(Keep::work(Phrase::Unpushed.text())),
-            Err(e) => return Err(Keep::pr_lookup_failed(&e)),
+        let of = crate::fleet_config::slug_of(tree).unwrap_or_default();
+        let asked = crate::retire::reviewed::proves(tree, &of, reviewed(&tip), &tip).await;
+        if asked != Ok(true) {
+            let why = match pr_head(tree, &tip).await {
+                Ok(true) => None,
+                Ok(false) => Some(Keep::work(Phrase::Unpushed.text())),
+                Err(e) => Some(Keep::pr_lookup_failed(&e)),
+            };
+            if let Some(why) = why {
+                return Err(match asked {
+                    Err(silent) => why.seen_now(silent),
+                    Ok(_) => why,
+                });
+            }
         }
     }
     if submodules_pushed_blocking(tree).await == Some(false) {
@@ -2351,7 +2435,7 @@ async fn judge_submodule(
         "--remotes",
     ];
     if ask(sub, &ahead).await?.trim() != "0" {
-        return Err(Keep::work(Phrase::Reflog.text()));
+        return Err(logged_only(sub).await);
     }
     if ignored {
         let same = theirs.and_then(|(theirs, clone)| {
@@ -2368,6 +2452,17 @@ async fn judge_submodule(
         }
     }
     Ok(gitdir)
+}
+
+/// The reason that keeps `dir` for commits only its logs hold: this machine's own work, or what a
+/// remote had before it was rewritten.
+async fn logged_only(dir: &Path) -> Keep {
+    let at = dir.to_path_buf();
+    let of_remote = tokio::task::spawn_blocking(move || crate::retire::rewritten_on_remote(&at));
+    match of_remote.await {
+        Ok(Some(why)) => why,
+        _ => Keep::work(Phrase::Reflog.text()),
+    }
 }
 
 /// Every git dir under `modules`, nested ones too. Anything else in there is unknown.
@@ -2411,11 +2506,26 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
             "a rebase, merge, cherry-pick, revert or bisect in progress",
         ));
     }
-    // Before the clone's own status, which would call a submodule's work the clone's.
-    judge_submodules(dir, None).await?;
-    only_build_output_ignored(dir, Phrase::Dirty).await?;
-    if !ask(dir, &["stash", "list"]).await?.trim().is_empty() {
-        return Err(Keep::work("has a stash"));
+    // All of them: the first one found may be the least of what a person would lose (#2882).
+    let submodules = judge_submodules(dir, None).await.err();
+    let own = match only_build_output_ignored(dir, Phrase::Dirty).await {
+        Err(why) if why.to_string() == Phrase::Dirty.text() => {
+            let of = match submodules {
+                Some(_) => Submodules::Judged,
+                None => Submodules::Moved,
+            };
+            match named_changes(dir, of).await? {
+                Some(files) => Some(why.seen_now(&files)),
+                // All of it is in a submodule, which says so itself.
+                None => submodules.is_none().then_some(why),
+            }
+        }
+        other => other.err(),
+    };
+    let stash = !ask(dir, &["stash", "list"]).await?.trim().is_empty();
+    let stash = stash.then(|| Keep::work("has a stash"));
+    if let Some(why) = all_reasons([own, stash, submodules].into_iter().flatten().collect()) {
+        return Err(why);
     }
     let wt = ask(dir, &["worktree", "list", "--porcelain"]).await?;
     // The first one listed is the clone itself.
@@ -2438,7 +2548,7 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
             "--all",
         ];
         if ask(dir, &lost).await?.trim() != "0" {
-            return Err(Keep::work(Phrase::Reflog.text()));
+            return Err(logged_only(dir).await);
         }
     }
     let scratch = pad.is_some() && scratch_merge(dir).await?;
@@ -4579,7 +4689,7 @@ mod tests {
                 "/w has 2 uncommitted changes; nothing removed.\n  M src/x.rs — edited\ndecide: agent-fleet retire --worktree /w --decide=delete|keep|stash",
             ),
             Keep::hook_said(
-                "/w has a submodule with uncommitted or unpushed work, which `git worktree remove --force` would delete; push it, or add a `retire` hook; nothing removed",
+                "/w has a submodule with uncommitted or unpushed work, which `git worktree remove --force` would delete; commit and push it; nothing removed",
             ),
             Keep::hook_said(
                 "2 commits of /w only a reflog holds (made on a detached HEAD, or reset away): abc work; check them",
@@ -5248,7 +5358,8 @@ mod tests {
                 .find(|(p, ..)| Path::new(p) == t)
                 .map(|(_, _, w)| w.clone())
         };
-        assert_eq!(why(&dirty).as_deref(), Some("dirty"), "{rep:?}");
+        let new = "dirty. Seen now: 1 untracked file: new";
+        assert_eq!(why(&dirty).as_deref(), Some(new), "{rep:?}");
         assert_eq!(why(&local).as_deref(), Some("unpushed"), "{rep:?}");
         assert_eq!(why(&marked), None, "a live agent's tree is not news");
     }
@@ -5280,7 +5391,7 @@ mod tests {
             "a PR head is no excuse for uncommitted work"
         );
         assert_eq!(rep.kept.len(), 1, "{rep:?}");
-        assert_eq!(rep.kept[0].2, "dirty");
+        assert_eq!(rep.kept[0].2.reason(), "dirty");
         let (_, local) = repo_with_tree(&root, "x-3-check", false);
         old(&local);
         let rep = sweep_orphans(
@@ -6442,6 +6553,53 @@ mod tests {
             cache.join(".c-target").exists(),
             "a dot-name is never taken"
         );
+    }
+
+    /// #2882: every reason that keeps a clone is said, a person's changed files first and by
+    /// name, not the submodule that was looked at first.
+    #[tokio::test]
+    async fn a_kept_clone_names_its_changed_files_before_its_submodules_log() {
+        let root = tmp("t2882");
+        let tree = tree_with_submodule(&root);
+        let clone = root.join("clone");
+        let file = ["-c", "protocol.file.allow=always"];
+        let (from, to) = (root.join("repo"), clone.to_string_lossy().into_owned());
+        for f in ["a.jpg", "b.png"] {
+            std::fs::write(from.join(f), "theirs").unwrap();
+        }
+        sh(&from, &["add", "."]);
+        sh(&from, &["commit", "-qm", "pictures"]);
+        let args = [
+            "clone",
+            "-q",
+            "--recurse-submodules",
+            &from.to_string_lossy(),
+            &to,
+        ];
+        sh(&tree, &[&file[..], &args].concat());
+        assert!(judge_clone(&clone, None, no_pr).await.is_ok());
+        // The submodule's remote branch is rewritten, and fetched.
+        let up = root.join("up-s");
+        sh(&up, &["commit", "-q", "--allow-empty", "-m", "old"]);
+        sh(&clone.join("s"), &[&file[..], &["fetch", "-q"]].concat());
+        sh(
+            &up,
+            &["commit", "-q", "--amend", "--allow-empty", "-m", "new"],
+        );
+        sh(&clone.join("s"), &[&file[..], &["fetch", "-q"]].concat());
+        let why = judge_clone(&clone, None, no_pr).await.unwrap_err();
+        assert!(
+            why.starts_with("submodule s: 1 commit only the log of"),
+            "{why}"
+        );
+        for f in ["a.jpg", "b.png"] {
+            std::fs::write(clone.join(f), "mine").unwrap();
+        }
+        let why = judge_clone(&clone, None, no_pr).await.unwrap_err();
+        let said = "dirty. Seen now: 2 changed tracked files: a.jpg, b.png; submodule s: 1 commit";
+        assert!(why.starts_with(said), "{why}");
+        assert_eq!(why.class(), Class::Work);
+        assert!(!why.reason().contains("a.jpg"), "{}", why.reason());
     }
 
     /// #511: a full clone in a scratchpad goes only when idle and every commit, change and ref

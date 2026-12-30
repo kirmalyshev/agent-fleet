@@ -103,6 +103,8 @@ pub struct Tree {
     pub lead: Option<String>,
     /// Somebody is using it: it goes on no card.
     pub busy: bool,
+    /// Nothing in it is unique ([`settles`]): nobody is asked, and it leaves the card.
+    pub settled: bool,
 }
 
 /// The host's latest card.
@@ -167,7 +169,7 @@ pub fn plan(
         .trees
         .retain(|p, s| *s == Stage::Kept || trees.iter().any(|t| t.path == *p));
     let answered = apply_answer(&mut ledger, card, now);
-    for t in trees {
+    for t in trees.iter().filter(|t| !t.settled) {
         let due = |at: &DateTime<Utc>| now - *at >= ANSWER_IN;
         let lead = || {
             t.lead.clone().map(|to| {
@@ -220,7 +222,8 @@ pub fn plan(
         .trees
         .iter()
         .filter(|(p, s)| {
-            matches!(s, Stage::Card { .. }) && trees.iter().any(|t| t.path == **p && !t.busy)
+            matches!(s, Stage::Card { .. })
+                && trees.iter().any(|t| t.path == **p && !t.busy && !t.settled)
         })
         .map(|(p, _)| p.clone())
         .take(LISTED)
@@ -314,7 +317,7 @@ pub fn may_give_up(
     caller: Option<&str>,
 ) -> Result<(), String> {
     may_on_record(s, host, data_dir, path, caller)?;
-    clean_and_pushed(Path::new(&crate::scan::real(path)))
+    clean_and_pushed(s, Path::new(&crate::scan::real(path)))
 }
 
 /// How long one pass waits, for all its asks of leads together, to hear what a give-up would
@@ -322,11 +325,11 @@ pub fn may_give_up(
 const HINT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What a give-up of `tree` would refuse now; `None` too once `until` is past.
-async fn refusal_by(tree: &str, until: tokio::time::Instant) -> Option<String> {
+async fn refusal_by(s: &State, tree: &str, until: tokio::time::Instant) -> Option<String> {
     if tokio::time::Instant::now() >= until {
         return None;
     }
-    tokio::time::timeout_at(until, proven_aside(tree))
+    tokio::time::timeout_at(until, proven_aside(s, tree))
         .await
         .ok()?
         .err()
@@ -350,7 +353,7 @@ pub async fn give_up(
     let tree = crate::scan::real(path);
     // No pane is closed for a tree that stays.
     let may = match may_on_record(s, host, data_dir, &tree, caller) {
-        Ok(()) => proven_aside(&tree).await.map(drop),
+        Ok(()) => proven_aside(s, &tree).await.map(drop),
         Err(why) => Err(why),
     };
     let cleared = match may {
@@ -358,7 +361,7 @@ pub async fn give_up(
         Err(why) => Err(why),
     };
     let removable = match cleared {
-        Ok(left) => still_removable(&tree, &left)
+        Ok(left) => still_removable(s, &tree, &left)
             .await
             .map(|proof| (left, proof)),
         Err(why) => Err(why),
@@ -553,13 +556,17 @@ pub async fn serve_giveups(host: &Host, taken: &mut Taken) {
 
 /// Nothing is lost with the tree (`sweep::deletions`).
 #[cfg(test)]
-fn clean_and_pushed(tree: &Path) -> Result<(), String> {
-    proven(tree).map(drop)
+fn clean_and_pushed(s: &State, tree: &Path) -> Result<(), String> {
+    proven(tree, &reviewed_by_name(s, &tree.to_string_lossy())).map(drop)
 }
 
 /// The proof that nothing is lost with `tree`: what the default branch of `origin` or a merged PR
 /// head holds is not (#2441). It asks git, and GitHub: never on the runtime's thread.
-fn proven(tree: &Path) -> Result<crate::sweep::deletions::Proof, String> {
+/// `reviewed`: the pull requests on record whose repository may hold its HEAD (#2882).
+fn proven(
+    tree: &Path,
+    reviewed: &crate::retire::reviewed::Prs,
+) -> Result<crate::sweep::deletions::Proof, String> {
     let mut landed: Vec<String> = crate::sweep::deletions::default_branch(tree)
         .into_iter()
         .collect();
@@ -570,20 +577,54 @@ fn proven(tree: &Path) -> Result<crate::sweep::deletions::Proof, String> {
         }
         Err(e) => Some(e),
     };
-    crate::sweep::deletions::prove_landed(tree, SystemTime::now(), &landed).map_err(|why| {
-        match &unread {
-            None => why,
-            Some(e) => format!(
-                "{why} (the merged PRs could not be read: {e}, so only the default branch counted)"
-            ),
-        }
+    let saved = |sha: &str| {
+        let of = crate::fleet_config::slug_of(tree).unwrap_or_default();
+        crate::retire::reviewed::on_forge(tree, &of, reviewed, sha)
+    };
+    let now = SystemTime::now();
+    crate::sweep::deletions::prove_saved(tree, now, &landed, &saved).map_err(|why| match &unread {
+        None => why,
+        Some(e) => format!(
+            "{why} (the merged PRs could not be read: {e}, so only the default branch counted)"
+        ),
     })
 }
 
+/// The pull requests on record for the tree at `path`: those of the agent its mark or its name
+/// points at, and those reviewed at its HEAD.
+fn reviewed_by_name(s: &State, path: &str) -> crate::retire::reviewed::Prs {
+    let head = crate::worktree::git(Path::new(path), &["rev-parse", "HEAD"]);
+    let who = crate::scan::marked_agent(path).or_else(|| maker_of(s, path));
+    s.reviewed_prs(who.as_deref(), head.unwrap_or_default().trim())
+}
+
+/// Whether nobody needs to be asked about the tree at `path` (#2882): its HEAD is saved in the
+/// repository of a pull request that was reviewed, and nothing else in it is unique. The cleanup
+/// takes it by its own rules. For a question only: a removal proves it again.
+pub(crate) async fn settles(s: &State, path: &str, head: &str) -> bool {
+    let reviewed = reviewed_by_name(s, path);
+    if reviewed.is_empty() {
+        return false;
+    }
+    let (path, head) = (path.to_string(), head.to_string());
+    let look = move || {
+        crate::retire::reviewed::remembered(&path, &head, || {
+            let tree = Path::new(&path);
+            proven(tree, &reviewed).is_ok_and(|p| p.clean())
+                && crate::retire::repos_pushed_in_pass(tree).is_ok()
+        })
+    };
+    // The host's loop waits: past the limit the answer is remembered for a later pass.
+    match tokio::time::timeout(HINT_WAIT, tokio::task::spawn_blocking(look)).await {
+        Ok(Ok(settles)) => settles,
+        _ => false,
+    }
+}
+
 /// [`proven`] off the runtime.
-async fn proven_aside(tree: &str) -> Result<crate::sweep::deletions::Proof, String> {
-    let at = PathBuf::from(tree);
-    tokio::task::spawn_blocking(move || proven(&at))
+async fn proven_aside(s: &State, tree: &str) -> Result<crate::sweep::deletions::Proof, String> {
+    let (at, reviewed) = (PathBuf::from(tree), reviewed_by_name(s, tree));
+    tokio::task::spawn_blocking(move || proven(&at, &reviewed))
         .await
         .unwrap_or_else(|e| Err(e.to_string()))
 }
@@ -591,10 +632,11 @@ async fn proven_aside(tree: &str) -> Result<crate::sweep::deletions::Proof, Stri
 /// The proof again, past the idle shells' panes. A tree that is not clean may have nothing in
 /// it but the shells left running.
 async fn still_removable(
+    s: &State,
     tree: &str,
     left: &[u32],
 ) -> Result<crate::sweep::deletions::Proof, String> {
-    let proof = proven_aside(tree).await?;
+    let proof = proven_aside(s, tree).await?;
     if !proof.clean() {
         let probe = crate::sweep::real_probe(Path::new(tree)).await?;
         if probe.holders.iter().any(|pid| !left.contains(pid)) {
@@ -894,7 +936,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     };
     let mut ledger = before.clone();
     forget_gone(&mut ledger);
-    let trees: Vec<Tree> = asked_about(s, name)
+    let mut trees: Vec<Tree> = asked_about(s, name)
         .into_iter()
         .filter(|w| {
             let known = before.trees.contains_key(&w.state.path);
@@ -907,9 +949,15 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 maker,
                 lead,
                 busy: busy(s, w, now),
+                settled: false,
             }
         })
         .collect();
+    for t in &mut trees {
+        let key = crate::state::worktree_key(name, &t.path);
+        let head = s.worktrees.get(&key).map(|w| w.state.head.as_str());
+        t.settled = settles(s, &t.path, head.unwrap_or_default()).await;
+    }
     let (steps, after) = plan(&trees, ledger, card_of(s, name).as_ref(), now);
     // Saved first: a pass that cannot remember what it asked asks nothing.
     if after != before {
@@ -929,7 +977,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 let mut text = ask_text(&path, name, lead);
                 // The one told to give it up hears now what would refuse (#2441). The host's
                 // loop waits for the pass: past its deadline the tells go without it.
-                if lead && let Some(why) = refusal_by(&path, hints_until).await {
+                if lead && let Some(why) = refusal_by(s, &path, hints_until).await {
                     text += &format!(" As it is now, that is refused: {why}.");
                 }
                 host.presence(Known::MsgSent(MsgSent {
@@ -973,6 +1021,7 @@ mod tests {
             maker: maker.map(Into::into),
             lead: lead.map(Into::into),
             busy: false,
+            settled: false,
         }
     }
 
@@ -1070,6 +1119,79 @@ mod tests {
         assert!(steps.is_empty(), "not under the operator's hand: {steps:?}");
     }
 
+    /// #2882: a tree with nothing unique in it is asked about by nobody, and leaves the card.
+    #[test]
+    fn a_settled_tree_raises_no_question_and_leaves_the_open_card() {
+        let t0 = Utc::now();
+        let settled = Tree {
+            settled: true,
+            ..tree("/w/a", Some("m"), Some("l"))
+        };
+        let (steps, l) = plan(std::slice::from_ref(&settled), Ledger::default(), None, t0);
+        assert!(steps.is_empty() && l.trees.is_empty(), "{steps:?}");
+        let both = [tree("/w/a", None, None), tree("/w/b", None, None)];
+        let (steps, l) = plan(&both, Ledger::default(), None, t0);
+        assert_eq!(steps, [raise(&["/w/a", "/w/b"])]);
+        let open = card("c1", &["/w/a", "/w/b"], None);
+        let later = t0 + Duration::hours(2);
+        let now = [settled, tree("/w/b", None, None)];
+        let (steps, l) = plan(&now, l, Some(&open), later);
+        assert_eq!(steps, [Step::Withdraw("c1".into()), raise(&["/w/b"])]);
+        let open = card("c2", &["/w/a"], None);
+        let (steps, _) = plan(&now[..1], l, Some(&open), later);
+        assert_eq!(steps, [Step::Withdraw("c2".into())]);
+    }
+
+    /// #2882: the proof is the reviewed repository's, for the question and for the give-up.
+    #[tokio::test]
+    async fn a_tree_on_a_head_its_reviewed_repository_holds_settles_until_work_is_in_it() {
+        let (d, tree, path, s) = nobodys_tree();
+        let git = |at: &Path, args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            c.arg("-C").arg(at);
+            c.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+            assert!(c.args(args).status().unwrap().success(), "{args:?}");
+        };
+        let tree = match tree.join(".git").exists() && tree.display().to_string() == path {
+            true => tree,
+            false => PathBuf::from(&path),
+        };
+        git(&tree, &["commit", "-q", "--allow-empty", "-m", "the PR"]);
+        let head = crate::worktree::git(&tree, &["rev-parse", "HEAD"]).unwrap();
+        let head = head.trim();
+        assert!(!settles(&s, &path, "before").await, "no record names a PR");
+        assert!(clean_and_pushed(&s, &tree).is_err());
+        let other = d.path().join("other.git");
+        git(d.path(), &["init", "-q", "--bare", "other.git"]);
+        git(
+            &tree,
+            &[
+                "push",
+                "-q",
+                other.to_str().unwrap(),
+                "HEAD:refs/pull/7/head",
+            ],
+        );
+        let key = format!("url.{}.insteadOf", other.display());
+        git(&tree, &["config", &key, "https://github.com/other/lib.git"]);
+        let mut s = s;
+        let ended = serde_json::json!({"ended": {
+            "sha": head, "at": "2026-01-01T00:00:00Z", "recorded_reviews":
+            [{"sha": head, "findings": 0, "by": "agent:h/s/gone", "at": "2026-01-01T00:00:00Z"}],
+        }});
+        let ended = serde_json::from_value(ended).unwrap();
+        s.prs.insert("other/lib#7".into(), ended);
+        assert_eq!(clean_and_pushed(&s, &tree), Ok(()));
+        assert!(settles(&s, &path, head).await);
+        std::fs::write(tree.join("mine"), "x").unwrap();
+        assert!(clean_and_pushed(&s, &tree).is_err());
+        assert!(!settles(&s, &path, "asked anew").await);
+        std::fs::remove_file(tree.join("mine")).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+        let why = clean_and_pushed(&s, &tree).unwrap_err();
+        assert!(why.contains("did not answer"), "{why}");
+    }
+
     #[tokio::test]
     async fn a_pass_past_its_deadline_asks_without_the_hint() {
         let (_d, _co, tree) =
@@ -1077,9 +1199,11 @@ mod tests {
         std::fs::write(tree.join("src/a"), "mine\n").unwrap();
         let path = tree.display().to_string();
         let now = tokio::time::Instant::now();
-        assert_eq!(refusal_by(&path, now).await, None);
+        assert_eq!(refusal_by(&State::default(), &path, now).await, None);
         let later = now + std::time::Duration::from_secs(600);
-        assert!(refusal_by(&path, later).await.unwrap().contains("src/a"));
+        let s = State::default();
+        let why = refusal_by(&s, &path, later).await.unwrap();
+        assert!(why.contains("src/a"), "{why}");
     }
 
     #[test]
@@ -1309,11 +1433,13 @@ mod tests {
         std::fs::create_dir(&tree).unwrap();
         git(&["init", "-q"]);
         git(&["commit", "-q", "--allow-empty", "-m", "a"]);
-        assert!(clean_and_pushed(&tree).is_err(), "no remote has it");
+        let s = State::default();
+        let why = clean_and_pushed(&s, &tree).unwrap_err();
+        assert!(why.contains("1 commit on no remote"), "{why}");
         git(&["update-ref", "refs/remotes/origin/a", "HEAD"]);
-        assert_eq!(clean_and_pushed(&tree), Ok(()));
+        assert_eq!(clean_and_pushed(&s, &tree), Ok(()));
         std::fs::write(tree.join("x"), "x").unwrap();
-        assert!(clean_and_pushed(&tree).is_err(), "an untracked file");
+        assert!(clean_and_pushed(&s, &tree).is_err(), "an untracked file");
     }
 
     /// A clean, pushed, detached tree nobody owns, and the state host `h` scanned it into.

@@ -140,7 +140,11 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
             None => (false, format!("no clone of {} on this host", req.repo)),
             Some(c) => {
                 let clones = clones(state, &host.cfg.host, &c);
-                let merged = |t: &std::path::Path, sha: &str| merged_head(t, &req.repo, sha);
+                let merged = |t: &std::path::Path, sha: &str| {
+                    merged_head(t, &req.repo, sha)
+                        || super::reviewed::saved(state, Some(&req.agent), &req.repo, t, sha)
+                            == Some(true)
+                };
                 sweep(state, &clones, &req.agent, &merged).await
             }
         };

@@ -2207,9 +2207,45 @@ fn episode(procs: &Procs, pid: u32, fallback: DateTime<Utc>) -> DateTime<Utc> {
 /// Publishes `orphan_tells` for this host from the replica's view (#455).
 pub(crate) async fn tell_orphans(host: &Host, now: DateTime<Utc>) {
     let Ok(view) = host.view() else { return };
-    for m in orphan_tells(&view.state, &view.events, &host.cfg.host, now) {
+    let s = &view.state;
+    for m in orphan_tells(s, &view.events, &host.cfg.host, now) {
+        // #2882: nothing in it is unique, so there is nothing to ask.
+        if let Some(w) = s.worktrees.get(&m.reference)
+            && crate::leftovers::settles(s, &w.state.path, &w.state.head).await
+        {
+            continue;
+        }
         host.publish(host.presence(Known::MsgSent(m))).await;
     }
+    for (id, w) in orphan_cards(s, &host.cfg.host) {
+        if crate::leftovers::settles(s, &w.state.path, &w.state.head).await {
+            let answer = Known::AskWithdrawn(crate::event::AskWithdrawn {
+                reason: format!(
+                    "nothing in {} is unique: the repository of the pull request reviewed there \
+                     has its commits; the cleanup takes the tree",
+                    w.state.path
+                ),
+                answer: None,
+                standing: None,
+            });
+            host.publish(host.presence(answer).re(&id)).await;
+        }
+    }
+}
+
+/// The open cards an `ORPHAN` tell led to, each with the tree of `host` it names as its context.
+fn orphan_cards<'a>(s: &'a State, host: &str) -> Vec<(String, &'a crate::state::Worktree)> {
+    s.asks
+        .iter()
+        .filter(|(_, a)| matches!(a, crate::state::AskState::Open(_)))
+        .filter_map(|(id, a)| {
+            let ask = a.ask();
+            let task = ask.task.as_deref()?;
+            let name = task.rsplit(['/', ':']).next()?;
+            let w = s.worktrees.get(ask.context.as_deref()?.trim())?;
+            (name.starts_with("orphan-") && w.state.host == host).then(|| (id.clone(), w))
+        })
+        .collect()
 }
 
 /// Publishes `seat_tells` for this host's agents, for each repository its checkouts name whose
@@ -2488,6 +2524,43 @@ mod tests {
         )
         .into_event();
         assert!(orphan_tells(&s, &[sent], "h", now).is_empty(), "told once");
+    }
+
+    /// #2882: the card an `ORPHAN` tell led to is found again by its task and its context, for
+    /// the host that has the tree; another question about the tree is not.
+    #[test]
+    fn the_open_card_of_an_orphan_is_found_by_its_task_and_context() {
+        use crate::event::{Actor, ActorKind, Envelope};
+        let by = |kind, id: &str| Actor {
+            kind,
+            id: id.into(),
+        };
+        let state = serde_json::json!({
+            "host": "h", "path": "/w/gone", "repo": "/r/main", "branch": "b", "head": "abc",
+            "unpushed": 3, "dirty": 0, "files": [], "last_commit": "2026-01-01T00:00:00Z", "in_main": false,
+            "herdr": true,
+        });
+        let tree = Known::WorktreeState(serde_json::from_value(state).unwrap());
+        let tree = Envelope::new(by(ActorKind::Host, "host:h"), "p", tree).into_event();
+        let ask = |task: &str, context: &str| {
+            let q =
+                serde_json::json!({"question": "q?", "options": ["a", "b"], "context": context});
+            let q = Known::AskRaised(serde_json::from_value(q).unwrap());
+            let mut e = Envelope::new(by(ActorKind::Agent, "agent:h/s/root"), "p", q);
+            e.task = Some(task.into());
+            e.into_event()
+        };
+        let card = ask("orphan-h-w-gone", "h:/w/gone");
+        let id = card.id.to_string();
+        let other = ask("task:o/r/12", "h:/w/gone");
+        let away = ask("orphan-h-w-else", "h:/w/else");
+        let s = State::fold(&[tree, card, other, away]);
+        let found: Vec<String> = orphan_cards(&s, "h")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(found, [id]);
+        assert!(orphan_cards(&s, "elsewhere").is_empty());
     }
 
     const AGENT: u32 = 10;
