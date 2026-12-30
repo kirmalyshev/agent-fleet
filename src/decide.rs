@@ -284,7 +284,7 @@ pub fn offered(answers: &Answers) -> String {
         })
         .collect();
     format!(
-        "Rules:\n{lines}Two fit: take the stricter, which stands first. Money, access, publishing, data, a weaker protection, loss of work, a merge and a deploy go before product choice.\n{DEPLOY_NAMES}"
+        "Rules:\n{lines}Two fit: take the stricter, which stands first. Money, access, publishing, data, a weaker protection, loss of work, a new goal, a merge and a deploy go before product choice.\n{DEPLOY_NAMES}"
     )
 }
 

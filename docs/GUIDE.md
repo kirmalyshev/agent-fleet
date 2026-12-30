@@ -2450,7 +2450,8 @@ in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>`
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a new goal
 or its end, a merge, a deploy, money, deleting, sending outside, access or a login, personal or
-customer data, the fleet's settings or guards, or names no rule the fleet knows: such a card waits for your press on the board.
+customer data, the fleet's settings or guards, or names no rule the fleet knows: such a card waits
+for your press on the board.
 What was decided before is found with `agent-fleet decisions <words>`, and `ask` shows it to an
 agent before it raises a question: a repeated question, or a second card within an hour on an
 issue already answered, is refused unless the agent says what changed (`--new-fact`, shown on the card). When
