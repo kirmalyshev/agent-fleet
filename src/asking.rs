@@ -180,6 +180,23 @@ mod tests {
     }
 
     #[test]
+    fn ps_says_the_stop_that_stands_over_how_often_it_asked() {
+        let mut s = asked(3, "Bash");
+        let row = |s: &State| {
+            let out = crate::ui::ps(s, after(300), &Default::default());
+            out.lines().find(|l| l.starts_with(A)).unwrap().to_string()
+        };
+        assert!(row(&s).contains("permission x3"), "{}", row(&s));
+        s.apply(&state(290, AgentState::Working));
+        s.apply(&signal(295, "rate_limit", None));
+        let row = row(&s);
+        assert!(
+            row.contains("rate_limit") && !row.contains("permission x"),
+            "{row}"
+        );
+    }
+
+    #[test]
     fn a_tell_of_it_is_marked() {
         let mut s = asked(3, "Bash");
         let tell = serde_json::json!({ "to": LEAD, "kind": "INFO",
@@ -206,5 +223,25 @@ mod tests {
             "--dangerously-skip-permissions",
         ]);
         assert_eq!(claude.level(&two), "unknown");
+        // A value the list does not have is said as written, never as no level.
+        for value in ["bypassPermissions", "dontAsk", "plan"] {
+            let said = format!("--permission-mode {value}");
+            assert_eq!(claude.level(&args(&["--permission-mode", value])), said);
+            let joined = format!("--permission-mode={value}");
+            assert_eq!(claude.level(&args(&[&joined])), said);
+        }
+    }
+
+    /// Each program reads the levels it has, the ones a file answers for too.
+    #[test]
+    fn each_program_reads_its_levels() {
+        for program in crate::program::all() {
+            let asking = program.asking;
+            assert!(!asking.levels.is_empty(), "{}", program.kind);
+            for level in asking.levels {
+                let args: Vec<String> = level.iter().map(|a| a.to_string()).collect();
+                assert_eq!(asking.level(&args), level.join(" "), "{}", program.kind);
+            }
+        }
     }
 }

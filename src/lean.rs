@@ -91,11 +91,16 @@ pub(crate) fn hooks(program: &str) -> serde_json::Map<String, Value> {
         "Stop",
         "StopFailure",
         "Notification",
-        "PermissionRequest",
         "PreCompact",
     ] {
         hooks.insert(ev.into(), cmd(format!("{program} hook signal || true")));
     }
+    // It says which tool is asked for and answers nothing, so the prompt does not wait for it.
+    hooks.insert(
+        "PermissionRequest".into(),
+        json!([{ "hooks": [{ "type": "command", "async": true,
+            "command": format!("{program} hook signal || true") }] }]),
+    );
     // A tool call that failed runs only the second (2.1.358).
     for ev in ["PostToolUse", "PostToolUseFailure"] {
         hooks.insert(ev.into(), cmd(guard("hook unread || true")));

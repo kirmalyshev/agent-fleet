@@ -43,8 +43,9 @@ impl Asking {
         questions: &[],
     };
 
-    /// The level `args` start it at, in the arguments' own words: `none` without any, `unknown`
-    /// where two levels are named.
+    /// The level `args` start it at, in the arguments' own words: `none` without any, the flag
+    /// and value as written where its value names no level of the list, `unknown` where two are
+    /// named.
     pub fn level(&self, args: &[String]) -> String {
         let has = |level: &[&str]| match level {
             [one] => args.iter().any(|a| a == one),
@@ -54,10 +55,29 @@ impl Asking {
             }
             _ => false,
         };
-        let mut found = self.levels.iter().filter(|l| has(l));
-        match (found.next(), found.next()) {
-            (None, _) => "none".into(),
-            (Some(l), None) => l.join(" "),
+        let mut found: Vec<String> = self
+            .levels
+            .iter()
+            .filter(|l| has(l))
+            .map(|l| l.join(" "))
+            .collect();
+        for (i, arg) in args.iter().enumerate() {
+            let (flag, value) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg.as_str(), args.get(i + 1).map(String::as_str)),
+            };
+            let mut known = self.levels.iter().filter(|l| l.len() == 2 && l[0] == flag);
+            if let Some(value) = value
+                && let Some(first) = known.next()
+                && first[1] != value
+                && known.all(|l| l[1] != value)
+            {
+                found.push(format!("{flag} {value}"));
+            }
+        }
+        match found.as_slice() {
+            [] => "none".into(),
+            [one] => one.clone(),
             _ => "unknown".into(),
         }
     }

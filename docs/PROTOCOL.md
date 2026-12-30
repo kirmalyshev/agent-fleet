@@ -2980,7 +2980,7 @@ Devin CLI and Codex match where their hook payloads share the shape.
 | `StopFailure` `error: overloaded`, `server_error`, anything else | `error` |
 | `StopFailure` `error: billing_error`, `account_on_hold`, `authentication_failed`, `oauth_org_not_allowed` | `account` |
 | `Notification` `permission_prompt` | `permission` |
-| `PermissionRequest` | `asked` (`detail` = the tool a permission is asked for; nothing is printed, so the hook answers nothing). It ends no stop. A hub from before #2894 reads it as an unnamed signal, which ends one |
+| `PermissionRequest` | `asked` (`detail` = the tool a permission is asked for; nothing is printed, so the hook answers nothing; the fleet sets it `async`, so no prompt waits for it). It ends no stop. A hub from before #2894 reads it as an unnamed signal, which ends one |
 | `Notification` `idle_prompt` | `idle` |
 | `Notification` `agent_needs_input`, `elicitation_dialog`, `elicitation_url_dialog` | `question` (`detail` = `message`) |
 | `Notification` `quota_auto_resume_stale`, `quota_auto_resume_disabled` | `quota` |
@@ -3027,7 +3027,7 @@ the `|| true` keeps an old binary from blocking the program it hooks.
   "Stop":             [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
   "StopFailure":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
   "Notification":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
-  "PermissionRequest": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
+  "PermissionRequest": [ { "hooks": [ { "type": "command", "async": true, "command": "agent-fleet hook signal || true" } ] } ],
   "PreCompact":       [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
   "SessionStart":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
   "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ] } }

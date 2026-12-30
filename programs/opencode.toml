@@ -12,8 +12,10 @@
 
 # Shift+Enter types Ctrl+J: its `input.newline` binding has it (opencode.ai/docs/keybinds).
 newline = "\n"
+# `--auto` answers its permission prompts itself.
+levels = [["--auto"]]
 
-# A phrase set matches when one of the last lines holds every phrase of it, case ignored.levels = [["--auto"]]
+# A phrase set matches when one of the last lines holds every phrase of it, case ignored.
 
 [screen.state]
 working = [["esc interrupt"], ["esc again to interrupt"]]
