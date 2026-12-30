@@ -25,6 +25,10 @@ pub enum What {
     SentBack,
     /// To notice that a command hangs and end it: nothing to read or write.
     Hung,
+    /// A kind a newer hub counts: an older command reads the rest of the answer all the same, and
+    /// the line's own `each` and the hub's sum say what it took. Never written.
+    #[serde(other)]
+    Other,
 }
 
 impl What {
@@ -34,6 +38,7 @@ impl What {
         match self {
             Self::Task | Self::Question | Self::SentBack => 2,
             Self::Hung => 1,
+            Self::Other => 0,
         }
     }
 }
@@ -129,6 +134,7 @@ mod tests {
                 What::Question => 0,
                 What::SentBack => 3,
                 What::Hung => 7,
+                What::Other => 0,
             },
             None,
         )
@@ -136,6 +142,18 @@ mod tests {
         assert_eq!(s.lines.len(), 3);
         assert_eq!(s.minutes, 5 * 2 + 3 * 2 + 7);
         assert_eq!(s.minutes, s.lines.iter().map(|l| l.n * l.each).sum::<u64>());
+    }
+
+    /// The hub and the hosts update at different times: a kind this binary does not know must not
+    /// cost the whole answer, and the sum is the hub's.
+    #[test]
+    fn a_kind_of_a_newer_hub_is_read_and_its_sum_kept() {
+        let newer = r#"{"lines":[{"what":"hung","n":3,"each":1},{"what":"made_up","n":4,"each":30}],"minutes":123}"#;
+        let s: Saved = serde_json::from_str(newer).unwrap();
+        assert_eq!(s.lines[0].what, What::Hung);
+        assert_eq!((s.lines[1].what, s.lines[1].each), (What::Other, 30));
+        assert_eq!(s.words(), "2 hours");
+        assert!(!What::ALL.contains(&What::Other), "no hub writes it");
     }
 
     /// The operator said yes to these: another number is a decision, not a mend.

@@ -379,6 +379,7 @@ impl Period {
             What::Question => self.settled.apart,
             What::SentBack => self.sent_back.apart,
             What::Hung => self.hung.apart,
+            What::Other => 0,
         }
     }
 }
