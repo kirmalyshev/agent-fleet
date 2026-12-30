@@ -122,6 +122,24 @@ fn post(addr: &str, token: &str, event: &str) {
     );
 }
 
+/// The hub's whole log, as it answers it.
+fn events(addr: &str, token: &str) -> String {
+    use std::io::Read as _;
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        c,
+        "GET /events HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {token}\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut said = String::new();
+    c.read_to_string(&mut said).unwrap();
+    assert!(
+        said.lines().next().unwrap_or_default().contains("200"),
+        "{said}"
+    );
+    said.split_once("\r\n\r\n").unwrap().1.to_string()
+}
+
 /// What the stand-in answers as a GitLab does.
 /// With a file `lands`, a push that was tried reads as arrived, its answer lost, and the branch
 /// as one that got another commit meanwhile.
@@ -668,4 +686,46 @@ fn repo_add_connects_a_gitlab_project_and_says_what_is_still_to_do() {
     let (ok, said) = fleet.run("lead", &["repo", "rm", "team/new"]);
     assert!(ok && said.contains("is still there"), "{said}");
     assert!(!read().contains("team/new"), "{}", read());
+}
+
+/// #2906: `--dry-run`, `--max` and `--only` without `--batch` were dropped, and the pull request
+/// merged.
+#[test]
+fn a_flag_of_a_batch_on_one_pull_request_starts_no_merge() {
+    let fleet = Fleet::start();
+    let gate_ran = fleet.at().join("gate-ran");
+    std::fs::write(
+        fleet.at().join("during"),
+        format!("touch '{}'\n", gate_ran.display()),
+    )
+    .unwrap();
+    let token = std::fs::read_to_string(fleet.at().join("token")).unwrap();
+    let log = || events(&fleet.addr, token.trim());
+    let logged = log();
+    assert!(logged.contains("review.verdict"), "{logged}");
+    let asked = fleet.asked.lock().unwrap().len();
+    for (flag, more) in [
+        ("--dry-run", vec!["--dry-run"]),
+        // Typed, though it is the default.
+        ("--max", vec!["--max", "4"]),
+        ("--only", vec!["--only", "2"]),
+        ("--dry-run", vec!["--only", "2", "--max", "1", "--dry-run"]),
+    ] {
+        let mut args = vec!["merge", "team/app#pr2", &fleet.head];
+        args.extend(more);
+        let (ok, said) = fleet.run("lead", &args);
+        assert!(!ok, "{args:?}: {said}");
+        assert!(
+            said.contains(&format!("{flag} goes with --batch only")),
+            "{args:?}: {said}"
+        );
+        assert!(said.contains("--batch"), "{args:?}: {said}");
+        assert!(!gate_ran.exists(), "{args:?} ran the gate: {said}");
+    }
+    assert_eq!(log(), logged, "an event was written");
+    let since = fleet.asked.lock().unwrap().split_off(asked);
+    assert!(since.is_empty(), "the server was asked: {since:?}");
+    // The control: without them the same merge runs the gate and comes to push.
+    let (_, said) = fleet.merge();
+    assert!(gate_ran.exists() && fleet.pushed(), "{said}");
 }

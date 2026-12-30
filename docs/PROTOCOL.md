@@ -5302,6 +5302,8 @@ Every step but `stopped` is taken only from the writer of the `started`.
 `agent-fleet merge --batch <owner/repo> [--only <pr>,<pr>] [--max 4] [--dry-run]` runs one, on the merge host, from
 a checkout the host serves (`[repos]`, or its `--repo` flag, which the host notes in its data
 dir).
+`--only`, `--max` and `--dry-run` go with `--batch` only: a merge of one pull request that carries
+one is refused and starts nothing.
 
 - **A READY verdict means the PR may merge now:** a batch takes every one it finds. Whoever
   holds a PR back (the wire rule, a workflow) gives the verdict when it may go.
