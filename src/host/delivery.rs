@@ -3941,6 +3941,7 @@ mod tests {
         let (host, fake) = root_host(dir.path()).await;
         let ids = two_old(&host, "stuck", 400);
         let mut lost = host.presence(Known::MsgSent(MsgSent {
+            answer_by: None,
             to: "coordinator".into(),
             kind: crate::state::TELL_DIGEST.into(),
             reference: "digest".into(),

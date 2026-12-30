@@ -16931,7 +16931,7 @@
           "type": "object"
         },
         "Waiting": {
-          "description": "An agent's last `BLOCKED`, open until the lead tells it anything or it works. A `QUESTION` in\nit is from a state written before #2967 and ends by the same rule; a new one is in `State::owed`.",
+          "description": "An agent's last `BLOCKED`, open until the lead tells it anything or it works. A `QUESTION` in\nit is only what a state folded by a build before #2967 holds, and ends by the same rule; this\nbuild folds the log anew and has it in `State::owed`.",
           "properties": {
             "id": {
               "description": "The id of the `msg.sent`.",
