@@ -32,7 +32,8 @@ test('a name opens its pane, without one its row in Agents, and one that is not 
   open('#tasks&token=good', wide, async tab => {
     await tab.goto(tab.url().replace(/#.*/, '#findings'));
     await tab.getByRole('button', {name: /duplicate/}).waitFor();
-    assert.equal(await tab.getByRole('link', {name: 'payments-reviewer'}).getAttribute('href'), `#panes/${encodeURIComponent(REVIEWER)}`);
+    // Until the panes are answered the name leads to its row in Agents.
+    await tab.locator(`a[href="#panes/${encodeURIComponent(REVIEWER)}"]`, {hasText: 'payments-reviewer'}).waitFor();
     await tab.getByText('gone-helper (not up any more)').waitFor();
     assert.equal(await tab.getByRole('link', {name: /gone-helper/}).count(), 0);
     await tab.getByRole('link', {name: 'checkout-implementer-with-a-very-long-name'}).click();
