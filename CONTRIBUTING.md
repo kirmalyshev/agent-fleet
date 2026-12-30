@@ -375,6 +375,7 @@ installers goes there.
 | `src/prs.rs` | `dev agents` and `dev prs`: open PRs, their health, and the agents on them. |
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |
 | `src/update.rs` | `self-update`: the host pulls its clone, rebuilds and restarts. |
+| `src/update/hold.rs` | What holds back the update a host on `main` would ask itself for (#3019): the hour after the last one, merges, tells, and where that time is kept. |
 | `src/release.rs` | What the next release is: its commit, number and notes (`release --plan`). |
 | `src/version.rs` | The version a binary carries and how versions compare; `build.rs` compiles it too. |
 | `src/ui.rs` | Text views. |

@@ -26,7 +26,7 @@ pub(super) async fn unproven(dir: &Path, repo: &str) -> Option<Line> {
         return None;
     }
     let gh = forge::program();
-    let looked = tokio::time::timeout(LIMIT, proves_nothing(&gh, dir, repo));
+    let looked = tokio::time::timeout(super::patience(LIMIT), proves_nothing(&gh, dir, repo));
     looked
         .await
         .is_ok_and(|nothing| nothing)
