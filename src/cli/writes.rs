@@ -845,7 +845,7 @@ mod tests {
 
     #[test]
     fn priority_keeps_its_help_beside_the_new_commands() {
-        let cli = <crate::cli::Cli as clap::CommandFactory>::command();
+        let cli = crate::cli::Cli::command();
         let about = |name| {
             cli.find_subcommand(name)
                 .unwrap()
