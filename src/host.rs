@@ -4652,6 +4652,12 @@ pub(crate) mod tests {
                                     json!({ "id": req["id"], "error": { "code": "x", "message": ERROR_WORDS } })
                                 )
                             } else {
+                                // As herdr: only a styled read has the colours.
+                                let text = if styled {
+                                    text
+                                } else {
+                                    crate::program::screen::plain(&text)
+                                };
                                 reply(json!({ "type": "pane_read", "read": { "text": text } }))
                             };
                             wr.write_all(answer.as_bytes()).await.unwrap();

@@ -3157,11 +3157,34 @@ mod tests {
         let ours = |id: &str| format!("[fleet lead→a] OK r#1: go (ack {id})");
         let again =
             |id: &str| format!("[fleet lead→a] OK r#1: go (ack {id}; run agent-fleet read)");
-        for inside in [&suggestion as &dyn Fn(&str) -> String, &ours, &again] {
+        // #3045: it begins with a version number, which is no choice of a menu.
+        let version = |_: &str| "\x1b[2m0.1.14 is cut, push PR 1\x1b[0m".to_string();
+        for inside in [
+            &suggestion as &dyn Fn(&str) -> String,
+            &version,
+            &ours,
+            &again,
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let (_host, fake) = told_with_a_box(dir.path(), false, inside).await;
             assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
         }
+    }
+
+    /// #3045: the same words as a person's draft are held as a draft, not as a dialog.
+    #[tokio::test]
+    async fn a_draft_that_begins_with_a_version_is_held_as_a_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let typed = |_: &str| "0.1.14 is cut, push PR 1".to_string();
+        let (host, fake) = told_with_a_box(dir.path(), false, typed).await;
+        for _ in 0..4 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| !stalled(&host).is_empty()).await, "no alert");
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed over it");
+        let told = stalled(&host);
+        assert!(told[0].contains("holds unsent text since "), "{}", told[0]);
     }
 
     /// A person's words after our own unsent doorbell are still theirs.
