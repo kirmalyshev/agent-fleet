@@ -99,6 +99,15 @@ pub(super) const AGY: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    asking: super::Asking {
+        levels: &[
+            &["--mode", "accept-edits"],
+            &["--mode", "auto"],
+            &["--dangerously-skip-permissions"],
+        ],
+        signalled: false,
+        questions: &[],
+    },
     detaching: None,
     commands: Commands {
         admin: &[],

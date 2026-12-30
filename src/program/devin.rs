@@ -72,6 +72,15 @@ pub(super) const DEVIN: Program = Program {
         sessions: Sessions::Devin,
     },
     version_of: None,
+    asking: super::Asking {
+        levels: &[
+            &["--permission-mode", "accept-edits"],
+            &["--permission-mode", "smart"],
+            &["--permission-mode", "dangerous"],
+        ],
+        signalled: false,
+        questions: &[],
+    },
     detaching: None,
     commands: Commands {
         admin: &[],

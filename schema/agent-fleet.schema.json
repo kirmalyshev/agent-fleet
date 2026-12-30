@@ -269,7 +269,7 @@
               "type": "string"
             },
             "signal": {
-              "description": "What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,\n`question`, `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,\n`turn_end`.",
+              "description": "What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,\n`question`, `asked` (the tool a permission is asked for), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,\n`turn_end`.",
               "type": "string"
             }
           },
@@ -12583,6 +12583,41 @@
           ],
           "type": "object"
         },
+        "PermissionAsks": {
+          "description": "The permission prompts of one agent life (#2894): what `asking` counts.",
+          "properties": {
+            "at": {
+              "default": [],
+              "description": "When each prompt began, the newest [`KEPT`].",
+              "items": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "life": {
+              "type": "string"
+            },
+            "questions": {
+              "default": [],
+              "description": "When its program said that a question, not a permission, waits.",
+              "items": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "told": {
+              "default": false,
+              "description": "A tell of this life went out.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "life"
+          ],
+          "type": "object"
+        },
         "Phase": {
           "description": "The one state a queued spawn moves through; every writer goes through `next`.",
           "oneOf": [
@@ -17600,6 +17635,13 @@
             "$ref": "#/$defs/Pending"
           },
           "description": "Asks with an answer pressed and not sent yet (#1269).",
+          "type": "object"
+        },
+        "permission_asks": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PermissionAsks"
+          },
+          "description": "The permission prompts of each agent's life (#2894).",
           "type": "object"
         },
         "pr_states": {

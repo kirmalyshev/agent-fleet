@@ -1834,6 +1834,42 @@ pub fn handoff_suggestion(s: &State, id: &str, cmd: Option<&str>, why: &str) -> 
     }
 }
 
+/// The level the profile of `id` starts its program at (`Asking::level`); `unknown` where the
+/// profile cannot be read.
+fn permission_level(host: &Host, s: &State, id: &str) -> String {
+    let level = (|| {
+        let sp = s.spawn_of(id)?;
+        let checkout = host.cfg.checkouts_now().ok()?.remove(&sp.request.repo)?;
+        let (cfg, _) =
+            crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
+        let prof = cfg.profiles.get(&sp.request.profile)?;
+        Some(
+            crate::program::Program::of(&prof.kind)?
+                .asking
+                .level(&prof.args),
+        )
+    })();
+    level.unwrap_or_else(|| "unknown".into())
+}
+
+/// #2894: what the lead of an agent that keeps asking is told. The reference marks it told.
+fn asking_tell(s: &State, id: &str, asks: &crate::asking::Asks, level: &str) -> MsgSent {
+    MsgSent {
+        to: crate::doctor::escalate(s, id)
+            .unwrap_or(crate::event::COORDINATOR)
+            .to_string(),
+        kind: "INFO".into(),
+        reference: format!("{}{id}", crate::asking::REF),
+        text: format!(
+            "{} {}; its permission level is {level}. Nothing was changed: look in its pane",
+            crate::agent_id::short(id),
+            asks.words()
+        ),
+        closes: Vec::new(),
+        group: None,
+    }
+}
+
 /// #458: the tell that asks domain lead `agent` to hand itself over.
 fn rotate_tell(s: &State, ask: &crate::rotate::LeadAsk) -> MsgSent {
     let agent = ask.agent.as_str();
@@ -2345,6 +2381,25 @@ pub(crate) async fn stuck(
                 &prefix,
             ))
     {
+        host.publish(host.presence(Known::MsgSent(m))).await;
+    }
+    // #2894: one that keeps asking for permissions is told to its lead, once a life.
+    for (id, a) in &state.agents {
+        if a.host != host.cfg.host || !id.starts_with(&prefix) || !state.in_tree(id) {
+            continue;
+        }
+        let Some(asks) = crate::asking::too_often(state, id, now) else {
+            continue;
+        };
+        if state.permission_asks.get(id).is_some_and(|p| p.told) {
+            continue;
+        }
+        let level = permission_level(host, state, id);
+        eprintln!(
+            "agent-fleet host: {id} {}, level {level}: told its lead",
+            asks.words()
+        );
+        let m = asking_tell(state, id, &asks, &level);
         host.publish(host.presence(Known::MsgSent(m))).await;
     }
     // #457: a fresh session of its profile takes over an implementer worn out by compactions.

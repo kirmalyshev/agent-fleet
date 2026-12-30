@@ -91,6 +91,7 @@ pub(crate) fn hooks(program: &str) -> serde_json::Map<String, Value> {
         "Stop",
         "StopFailure",
         "Notification",
+        "PermissionRequest",
         "PreCompact",
     ] {
         hooks.insert(ev.into(), cmd(format!("{program} hook signal || true")));
