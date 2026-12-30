@@ -190,7 +190,7 @@ fn task_closed(s: &State, id: &str) -> bool {
 /// typed `Stop` (`program` set), or for Devin, which has no hooks, the account-level quota
 /// read (`agent.quota` exhausted) while it sits idle. A screen-read record (`program` unset)
 /// is the check's own output, not an input — it names no cause of its own.
-fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Cause> {
+pub(crate) fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Cause> {
     match s.episodes.get(id) {
         // A record speaks for the turn it arrived in: anything older than the last
         // working stretch is a replay, not a live cause.
@@ -270,6 +270,19 @@ fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Ca
             None
         }
     }
+}
+
+/// Whether a prompt of `kind`'s own program stands on `screen` (#2891): a permission or trust
+/// question, or a question it puts to a person. A limit's choice is none.
+pub(crate) fn prompt_open(kind: &str, screen: &str) -> bool {
+    use crate::event::StuckCause::{Account, Quota, RateLimit};
+    let limit = stuck_cause(Some(kind), screen, None, Utc::now())
+        .is_some_and(|c| matches!(c.kind, Quota | RateLimit | Account));
+    let blocking = crate::program::screen::blocking_screen(Some(kind), screen)
+        .is_some_and(|c| c != SWITCH_PICKER_CAUSE);
+    let own = crate::program::screen::prompt_reader(kind)
+        .is_some_and(|read| read(screen) == Some(AgentState::Blocked));
+    !limit && (crate::program::screen::dialog_open(screen) || blocking || own)
 }
 
 /// What a limit notice on a screen says beside the limit already recorded for its agent.

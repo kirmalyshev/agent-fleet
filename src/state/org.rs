@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// How long a spawn that answered may take to have its agent up, for its lead to count it.
+const STARTING: chrono::Duration = chrono::Duration::minutes(30);
+
 /// `agent.renamed`'s rule for `agent-fleet rename` (#711).
 pub const RENAME: &str = "rename";
 
@@ -492,6 +495,34 @@ impl State {
             .filter(|(k, r)| r.lead.as_deref() == Some(id) && self.agents.contains_key(k))
             .map(|(k, _)| k)
             .collect()
+    }
+
+    /// Whether no agent that is up, starting or due back has `id` as its lead (#2891).
+    pub(crate) fn leads_nobody(&self, id: &str, now: DateTime<Utc>) -> bool {
+        use crate::presence::Life;
+        let live = |agent: &str| {
+            self.agents.returning(agent)
+                || matches!(
+                    self.life(agent, now),
+                    Life::Up | Life::Retiring | Life::Requested { .. } | Life::Down { .. }
+                )
+        };
+        // A spawn that answered and whose agent is not up yet is still starting.
+        let starting = |sp: &crate::state::Spawn| {
+            sp.result().is_some_and(|r| r.ok)
+                && matches!(self.life(&sp.request.agent, now), Life::Unknown)
+                && now - sp.since < STARTING
+        };
+        let mut reports = self
+            .roles
+            .iter()
+            .filter(|(_, r)| r.lead.as_deref() == Some(id));
+        let mut spawns = self
+            .spawns
+            .values()
+            .filter(|sp| sp.request.lead.as_deref() == Some(id));
+        !reports.any(|(agent, _)| live(agent))
+            && !spawns.any(|sp| live(&sp.request.agent) || starting(sp))
     }
 
     /// The up agent holding the root-coordinator role; of several, the latest declared, so a

@@ -64,6 +64,7 @@ mod mail;
 mod org;
 mod peers;
 pub(crate) mod pr;
+mod prompts;
 mod proofs;
 mod proposals;
 pub(crate) mod repeats;
@@ -82,6 +83,9 @@ pub(crate) use mail::*;
 pub(crate) use org::*;
 pub(crate) use peers::*;
 pub(crate) use pr::*;
+#[cfg(test)]
+pub(crate) use prompts::tests as prompts_tests;
+pub(crate) use prompts::*;
 pub(crate) use proofs::*;
 pub(crate) use proposals::*;
 pub(crate) use retire::*;
@@ -172,6 +176,10 @@ pub struct State {
     /// lead: what answers a question it put to its lead (#2714).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lead_told: BTreeMap<String, DateTime<Utc>>,
+    /// The part of `told` that asks for an answer (`TellKind::asks`): what still waits for one
+    /// once its lead asks to retire it (#2891).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asked: BTreeMap<String, DateTime<Utc>>,
     /// The first `READY` each up agent sent in this incarnation: what it delivered. One
     /// implementer, one PR: the hub assigns an implementer that delivered no other task (#457).
     /// Gone when its life ends.
@@ -181,6 +189,12 @@ pub struct State {
     #[serde(flatten, with = "crate::idle_state::wire")]
     #[schemars(with = "crate::idle_state::Wire")]
     pub idle: BTreeMap<String, Episode>,
+    /// The clock of each agent that met a prompt of its program (#2891).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompts: BTreeMap<String, Prompted>,
+    /// The last prompt each up agent's program said it was given (#2891).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompt_said: BTreeMap<String, PromptSaid>,
     /// Tells handed back to their sender as `UNREAD` (`escalations`), kept while they are queued.
     #[serde(default)]
     pub escalated: BTreeSet<String>,
@@ -1690,9 +1704,12 @@ impl State {
         self.wake_move(WakeEvent::Turn { agent });
         self.waiting.remove(agent);
         self.idle.remove(agent);
+        self.prompts.remove(agent);
+        self.prompt_said.remove(agent);
         self.reports.remove(agent);
         self.told.remove(agent);
         self.lead_told.remove(agent);
+        self.asked.remove(agent);
         self.delivered.remove(agent);
         self.compactions.remove(agent);
         self.resets.remove(agent);
@@ -1804,6 +1821,7 @@ impl State {
             .agents
             .get(agent)
             .is_some_and(|a| a.worked.is_some() || a.state == AgentState::Working);
+        let before = self.agents.get(agent).map(|a| (a.state, a.since));
         let run = Move::Run {
             session,
             state,
@@ -1813,6 +1831,8 @@ impl State {
         if !self.agents.apply(agent, run) {
             return;
         }
+        let begun = self.turn_begun(agent, before, ts);
+        self.prompt_move(agent, ts, begun);
         if state == AgentState::Working {
             clear_asks(&mut self.waiting, &mut self.idle, agent);
             self.wake_move(WakeEvent::Turn { agent });
@@ -2042,6 +2062,10 @@ impl State {
                     self.end_life(&d.agent);
                     self.forget_rings(&d.agent);
                 }
+                // A new life has no turn behind it.
+                let before = old.as_ref().filter(|_| !new_incarnation);
+                let begun = self.turn_begun(&d.agent, before.map(|a| (a.state, a.since)), ts);
+                self.prompt_move(&d.agent, ts, begun);
                 // A handoff's replacement continues its predecessor's PR only once the
                 // current incarnation's handoff proof names it (#477, #553).
                 if new_incarnation {
@@ -2179,6 +2203,12 @@ impl State {
                 let key = worktree_key(&d.host, &d.path);
                 self.gone_trees.remove(&key);
                 let orphaned = self.worktrees.get(&key).and_then(|w| w.orphaned);
+                // A commit got somewhere (#2891).
+                if let Some(old) = self.worktrees.get(&key)
+                    && old.state.head != d.head
+                {
+                    self.prompt_tree_moved(&d.host, &d.path);
+                }
                 self.worktrees.insert(
                     key,
                     Worktree {
@@ -2352,6 +2382,7 @@ impl State {
             Known::AgentRenamed(_) | Known::AgentRole(_) => self.fold_org(e, k),
             Known::AgentCleared(d) => {
                 // A `/clear` keeps the life but starts a new program session.
+                self.prompts.remove(&d.agent);
                 self.drop_context(&d.agent, ts);
                 self.forget_rings(&d.agent);
                 self.note_reset(&d.agent, ts);
@@ -2410,6 +2441,9 @@ impl State {
                 if d.signal == "compacting" && Compaction::of(&d.program) == Compaction::After => {}
             Known::AgentSignal(d) if d.signal == "context_reset" => self.note_reset(&d.agent, ts),
             Known::AgentSignal(d) => {
+                if d.signal == "prompt" {
+                    self.prompt_signal(&d.agent, d.detail.is_some(), ts);
+                }
                 let proof = match Compaction::of(&d.program) {
                     Compaction::Before => "compacting",
                     Compaction::After => "compacted",
@@ -2649,6 +2683,9 @@ impl State {
                         || self.chain(&to).contains(&e.actor.id.as_str())
                     {
                         self.lead_told.insert(to.clone(), ts);
+                    }
+                    if crate::event::TellKind::parse(&d.kind).asks() {
+                        self.asked.insert(to.clone(), ts);
                     }
                     self.told.insert(to, ts);
                 }
@@ -2946,6 +2983,8 @@ impl State {
             }
             // Only the recipient's own read counts: the agent `to` names, or holds as a role.
             Known::MsgRead(_) => {
+                // A read got somewhere (#2891).
+                self.prompts.remove(&e.actor.id);
                 if let Some(re) = &e.re {
                     self.peer_receipt(re, &e.actor, ts, true, true);
                 }

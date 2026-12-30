@@ -13365,6 +13365,129 @@
           ],
           "type": "object"
         },
+        "PromptSaid": {
+          "description": "What an up agent was given to do since it last rested, as far as the log says.",
+          "properties": {
+            "began": {
+              "description": "When its turn began: where work followed a rest, not where it followed a prompt.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "heard": {
+              "default": false,
+              "description": "It said it was given a prompt: the next one is not its spawn's brief.",
+              "type": "boolean"
+            },
+            "person": {
+              "description": "The last prompt a person gave it. A doorbell takes it away never.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "Prompted": {
+          "oneOf": [
+            {
+              "properties": {
+                "at": {
+                  "const": "blocked",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A turn since the last prompt, or since the rest after it (`prompted` false).",
+              "properties": {
+                "at": {
+                  "const": "working",
+                  "type": "string"
+                },
+                "prompted": {
+                  "type": "boolean"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at",
+                "since",
+                "prompted"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "const": "rest",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "type": "object"
+            }
+          ],
+          "properties": {
+            "begun": {
+              "description": "When the turn that ended at the first question began. `None`: not known, which the\ncleanup by itself reads as a person's.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "first": {
+              "description": "The messages unread at the first question.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "life": {
+              "type": "string"
+            },
+            "met": {
+              "additionalProperties": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "description": "How many prompts met each unread message, by its id.",
+              "type": "object"
+            },
+            "person": {
+              "default": false,
+              "description": "A prompt a person gave began that turn.",
+              "type": "boolean"
+            },
+            "since": {
+              "description": "The first question.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "since",
+            "life",
+            "first",
+            "met"
+          ],
+          "type": "object"
+        },
         "ProofState": {
           "description": "The state, with each state's data on that state. `Orphan` is killable proof;\n`ReportOnly` is the same scan visibility for a stray in a live tree and never permits a\nkill. `Kept` and `Service` are live claims that win over a scan proof of the same process.",
           "oneOf": [
@@ -17063,6 +17186,14 @@
           "description": "Asks answered on the board; kept for 24 h after the ack.",
           "type": "object"
         },
+        "asked": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": "The part of `told` that asks for an answer (`TellKind::asks`): what still waits for one\nonce its lead asks to retire it (#2891).",
+          "type": "object"
+        },
         "asks": {
           "additionalProperties": {
             "$ref": "#/$defs/Ask"
@@ -17540,6 +17671,20 @@
             "$ref": "#/$defs/Place"
           },
           "type": "array"
+        },
+        "prompt_said": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PromptSaid"
+          },
+          "description": "The last prompt each up agent's program said it was given (#2891).",
+          "type": "object"
+        },
+        "prompts": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Prompted"
+          },
+          "description": "The clock of each agent that met a prompt of its program (#2891).",
+          "type": "object"
         },
         "proofs": {
           "additionalProperties": {
