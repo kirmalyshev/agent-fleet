@@ -235,6 +235,14 @@ pub fn rotate_refused_findings(refused: Vec<(String, String)>) -> Vec<Finding> {
         .collect()
 }
 
+/// [`rotate_refused_findings`] of this machine's own look, less the leads that its host's last
+/// report already put into `said`: a host of an older build reports none.
+pub fn rotate_refused_here(refused: Vec<(String, String)>, said: &[Finding]) -> Vec<Finding> {
+    let mut here = rotate_refused_findings(refused);
+    here.retain(|f| !(said.iter()).any(|x| x.kind == f.kind && x.subject == f.subject));
+    here
+}
+
 /// How long a move of the coordinator may stand in one state before it is said.
 const MOVE_STUCK: std::time::Duration = std::time::Duration::from_secs(45 * 60);
 
@@ -3441,6 +3449,10 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if let Some(why) = &h.no_check {
             out.push(finding("update", format!("host:{name}"), why.clone()));
         }
+        let refused = h.rotate_refused.iter();
+        out.extend(rotate_refused_findings(
+            refused.map(|r| (r.agent.clone(), r.why.clone())).collect(),
+        ));
     }
     // Hosts that reported lately and missed an update they could take. That they run different
     // builds says nothing by itself: a macOS host follows only published ones (#1751), and
@@ -3635,6 +3647,7 @@ mod tests {
             heavy: None,
             homebrew: false,
             with_cleanup: Vec::new(),
+            rotate_refused: Vec::new(),
             session: String::new(),
             ts: now,
             started: Some(old),
@@ -3694,6 +3707,7 @@ mod tests {
             let mut host = crate::state::Host {
                 session: String::new(),
                 with_cleanup: Vec::new(),
+                rotate_refused: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -4811,6 +4825,7 @@ mod tests {
             crate::state::Host {
                 session: String::new(),
                 with_cleanup: Vec::new(),
+                rotate_refused: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -4926,6 +4941,7 @@ mod tests {
         let host = |ago_min: i64| crate::state::Host {
             session: String::new(),
             with_cleanup: Vec::new(),
+            rotate_refused: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -5011,6 +5027,7 @@ mod tests {
         let host = |commit: &str| crate::state::Host {
             session: String::new(),
             with_cleanup: Vec::new(),
+            rotate_refused: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -5080,6 +5097,7 @@ mod tests {
             crate::state::Host {
                 session: String::new(),
                 with_cleanup: Vec::new(),
+                rotate_refused: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -5166,6 +5184,7 @@ mod tests {
         let host = |reported_ago: Duration| crate::state::Host {
             session: String::new(),
             with_cleanup: Vec::new(),
+            rotate_refused: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -5233,6 +5252,7 @@ mod tests {
         let host = |started_min_ago: i64| crate::state::Host {
             session: String::new(),
             with_cleanup: Vec::new(),
+            rotate_refused: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -5879,6 +5899,7 @@ mod tests {
             let h = crate::state::Host {
                 session: String::new(),
                 with_cleanup: Vec::new(),
+                rotate_refused: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -5963,6 +5984,7 @@ mod tests {
             let h = crate::state::Host {
                 session: String::new(),
                 with_cleanup: Vec::new(),
+                rotate_refused: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -6053,6 +6075,7 @@ mod tests {
             let h = crate::state::Host {
                 session: String::new(),
                 with_cleanup: Vec::new(),
+                rotate_refused: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -7810,6 +7833,35 @@ mod tests {
         assert_eq!(kinds(&findings(&s, now)), [], "a later spawn succeeded");
     }
 
+    /// #2791: from the hub's state, so the board has it too; a silent host's last word is not
+    /// shown as if it were now, and the lead's own machine says it once.
+    #[test]
+    fn a_refused_handover_is_said_from_the_report_of_a_live_host_and_once_on_its_machine() {
+        let now = Utc::now();
+        let lead = "agent:h/s/lead";
+        let mut s = State::default();
+        let host = serde_json::json!({ "disk_free": 50_000_000_000_u64,
+            "disk_total": 100_000_000_000_u64, "agents": 1, "ts": now,
+            "rotate_refused": [{ "agent": lead, "why": "no profile" }] });
+        s.hosts
+            .insert("h".into(), serde_json::from_value(host).unwrap());
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), [("rotate-refused", lead)]);
+        assert!(f[0].detail.ends_with("refused: no profile"), "{f:#?}");
+
+        let own = || vec![(lead.to_string(), "no profile".to_string())];
+        assert!(rotate_refused_here(own(), &f).is_empty());
+        let other = vec![("agent:h/s/other".to_string(), "why".to_string())];
+        let both = [own(), other].concat();
+        let here = rotate_refused_here(both, &f);
+        assert_eq!(kinds(&here), [("rotate-refused", "agent:h/s/other")]);
+
+        s.hosts.get_mut("h").unwrap().ts = now - HOST_LIVE - Duration::seconds(1);
+        let silent = findings(&s, now);
+        assert_eq!(kinds(&silent), []);
+        assert_eq!(rotate_refused_here(own(), &silent).len(), 1);
+    }
+
     #[test]
     fn a_host_over_spawn_limits_is_a_finding_with_the_disk_breakdown() {
         let now = Utc::now();
@@ -7819,6 +7871,7 @@ mod tests {
             crate::state::Host {
                 session: String::new(),
                 with_cleanup: Vec::new(),
+                rotate_refused: Vec::new(),
                 disk_free: 1_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,

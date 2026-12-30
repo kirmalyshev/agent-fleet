@@ -1392,6 +1392,7 @@ impl Host {
                 heavy: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: None,
+                rotate_refused: None,
                 programs: Some(programs()),
             }))))
             .await;
@@ -1560,6 +1561,8 @@ impl Host {
                 heavy: heavy_queue(self.cfg.heavy_root.clone()).await,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
+                // Read first, written once every hub and host reads it (#2791).
+                rotate_refused: None,
                 programs: Some(programs()),
             })));
             let accepted = matches!(
@@ -6334,6 +6337,7 @@ pub(crate) mod tests {
                     heavy: None,
                     homebrew: None,
                     with_cleanup: None,
+                    rotate_refused: None,
                     programs: None,
                 })),
             )
