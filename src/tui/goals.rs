@@ -368,7 +368,7 @@ pub(super) fn goals_below(app: &App, now: DateTime<Utc>, width: usize) -> Vec<Li
     let mut l = vec![Line::styled("  Goals", Style::new().bold())];
     l.extend(all.iter().map(|g| {
         let text = cut(&g.text.replace('\n', " "), room);
-        let text = text.clone() + &" ".repeat(room - Span::raw(text).width());
+        let text = text.clone() + &" ".repeat(room.saturating_sub(Span::raw(text).width()));
         let who = cut(&g.lead.word(now), lead);
         Line::raw(format!(
             "  {text} {who:<lead$} {:<done$} {}",

@@ -380,3 +380,75 @@ async fn a_new_goal_is_shown_and_not_counted() {
     app.tab = Tab::Goals;
     assert!(drawn(&app, &hub, 80, 24).contains("new goal"));
 }
+
+/// A narrow or low screen shows less and never ends the app.
+#[tokio::test]
+async fn no_screen_is_too_small_to_draw() {
+    let (mut app, hub) = with_goals().await;
+    {
+        let now = Utc::now();
+        let mut s = hub[0].state.lock().unwrap();
+        let tree = serde_json::json!({"state": {"host": "mini", "path": "/work/shop/a", "repo": "/work/shop/main", "branch": "a", "head": "1f2e3d4c5b6a", "unpushed": 1, "dirty": 2, "files": [], "last_commit": now}, "since": now});
+        let tree = serde_json::from_value(tree).unwrap();
+        s.worktrees
+            .insert(worktree_key("mini", "/work/shop/a"), tree);
+        let host = serde_json::json!({"ts": now, "agents": 4, "disk_free": 1, "disk_total": 2, "machine": {"load1": 11.4, "load5": 1.0, "load15": 1.0, "cores": 12, "memory_used": 1, "memory_total": 2, "swap_used": 0, "swap_total": 0}});
+        s.hosts
+            .insert("mini".into(), serde_json::from_value(host).unwrap());
+        let limit = serde_json::json!({"host": "mini", "name": "native", "resources": ["simulator"], "max": 1});
+        let limit = serde_json::from_value(limit).unwrap();
+        s.limits.insert("mini:native".into(), limit);
+    }
+    refresh(&mut app, &hub).await;
+    let found = |kind| crate::doctor::finding(kind, "mini", "14%, not charging".into());
+    app.found = vec![found("battery"), found("hung")];
+    let mut ended = Vec::new();
+    let mut try_all = |app: &App, hub: &[Hub; 1], what: &str| {
+        for (w, h) in [(20, 8), (30, 10), (40, 12)] {
+            let draws = std::panic::AssertUnwindSafe(|| drawn(app, hub, w, h));
+            if std::panic::catch_unwind(draws).is_err() {
+                ended.push(format!("{what} at {w}x{h}"));
+            }
+        }
+    };
+    for (tab, name) in TABS {
+        app.turn(tab);
+        for at in 0..app.ids(tab).len().max(1) {
+            app.tables[tab as usize].select(Some(at));
+            try_all(&app, &hub, &format!("{name}, row {at}"));
+        }
+    }
+    app.turn(Tab::Goals);
+    app.choose(Tab::Goals, "goal:one-page");
+    keys(&mut app, &hub, "t").await;
+    try_all(&app, &hub, "the tasks of a goal");
+    let shown = drawn(&app, &hub, 80, 24);
+    let blocked = "\nblocked: the rates are not known\n";
+    assert!(shown.contains(blocked), "nobody has it: no owner\n{shown}");
+    app.turn(Tab::Inbox);
+    app.tables[0].select(Some(0));
+    for (press, name) in [("⏎", "a question"), ("w", "own words"), ("Larger", "words")] {
+        keys(&mut app, &hub, press).await;
+        try_all(&app, &hub, name);
+    }
+    app.mode = Mode::Help;
+    try_all(&app, &hub, "the help");
+    let quiet = goal_events().into_iter().filter(|e| {
+        let crate::event::Body::Known(k) = &e.body else {
+            return true;
+        };
+        !matches!(
+            k,
+            Known::AskRaised(_)
+                | Known::GoalWaitAdded(_)
+                | Known::GoalCloseProposed(_)
+                | Known::GoalChangeProposed(_)
+        )
+    });
+    let hub = Hub::new(with_agents(State::fold(&quiet.collect::<Vec<_>>())));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    assert!(app.ids(Tab::Inbox).is_empty() && !app.goals.rows.is_empty());
+    try_all(&app, &hub, "the empty Inbox");
+    assert!(ended.is_empty(), "{ended:#?}");
+}

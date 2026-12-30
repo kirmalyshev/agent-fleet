@@ -245,11 +245,10 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             .filter(|b| b.task.as_deref() == Some(id))
         {
             l.push(Line::styled(
-                format!(
-                    "blocked: {} (owner {})",
-                    b.what,
-                    b.owner.as_deref().unwrap_or("-")
-                ),
+                match &b.owner {
+                    Some(owner) => format!("blocked: {} (owner {owner})", b.what),
+                    None => format!("blocked: {}", b.what),
+                },
                 waits(),
             ));
         }
