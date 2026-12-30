@@ -3807,6 +3807,113 @@ mod tests {
         assert_eq!(digests[0].closes, ids);
     }
 
+    /// `e`, written here while the hub was away and refused on the replay: out of what this
+    /// host folds, for good, also when the same event is written again.
+    fn refused_before(host: &Host, e: &Event) {
+        let replica = host.replica.lock().unwrap();
+        assert!(replica.append_local(e).unwrap());
+        let refused = crate::store::Standing::Refused {
+            status: 409,
+            why: "test".into(),
+        };
+        assert!(replica.advance(&e.id, refused).unwrap());
+    }
+
+    /// The texts of the digests this host wrote and folds.
+    fn digests(host: &Host) -> Vec<MsgSent> {
+        let view = host.view().unwrap();
+        let log = host.replica.lock().unwrap().all().unwrap();
+        log.into_iter()
+            .filter(|e| view.state.mail.contains_key(&e.id))
+            .filter_map(|e| match e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #2972: a digest this host never folds, and a dead letter it never folds, hold back
+    /// neither the tells that came after nor, for long, their own.
+    #[tokio::test]
+    async fn a_digest_that_never_folds_does_not_stop_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        let role = coordinator_role("agent:h/s/a").into_event();
+        host.replica.lock().unwrap().append(&role).unwrap();
+        let now = chrono::Utc::now();
+        let old = |kind, text, secs| {
+            relay_to_coordinator(kind, text, now - chrono::Duration::seconds(secs))
+        };
+        let append = |e: &Event| assert!(host.replica.lock().unwrap().append(e).unwrap());
+        let stuck = [old("INFO", "stuck one", 400), old("INFO", "stuck two", 399)];
+        stuck.iter().for_each(&append);
+        let ids = stuck.each_ref().map(|e| e.id.clone());
+        let mut lost = host.presence(Known::MsgSent(MsgSent {
+            to: "coordinator".into(),
+            kind: crate::state::TELL_DIGEST.into(),
+            reference: "digest".into(),
+            text: "lost".into(),
+            closes: ids.to_vec(),
+            group: None,
+        }));
+        lost.id = dead_letter_id(&ids);
+        refused_before(&host, &lost.into_event());
+        // Rung twice at a lead that has become the coordinator: dead at every pass.
+        let text = format!("dead one {}", crate::state::REROUTED);
+        let dead = old("REVIEW", &text, 3 * 3600);
+        append(&dead);
+        for mins in [170, 160] {
+            let mut rung = Envelope::new(
+                host.actor(),
+                "p",
+                Known::MsgDelivered(MsgDelivered {
+                    to: "agent:h/s/a".into(),
+                    observed: AgentState::Idle,
+                    rung: None,
+                    attempts: Some(1),
+                    ack: true,
+                    session: None,
+                    taken: false,
+                }),
+            )
+            .re(&dead.id)
+            .into_event();
+            rung.ts = now - chrono::Duration::minutes(mins);
+            append(&rung);
+        }
+        let view = host.view().unwrap();
+        let (_, letter) = (view.state.dead_letters("h", now).into_iter())
+            .find(|(id, _)| *id == dead.id)
+            .expect("it is dead");
+        let mut e = host.presence(Known::MsgSent(letter)).re(&dead.id);
+        e.id = dead_letter_id(std::slice::from_ref(&dead.id));
+        refused_before(&host, &e.into_event());
+
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let new = [old("INFO", "new one", 340), old("INFO", "new two", 339)];
+        new.iter().for_each(&append);
+        host.wake.notify_one();
+        let new_ids = new.each_ref().map(|e| e.id.clone());
+        let went = until(|| digests(&host).iter().any(|d| d.closes == new_ids)).await;
+        assert!(went, "the new ones go out: {:?}", digests(&host));
+        // Its own never fold: they ring as themselves.
+        let rang = |text: &str| {
+            let prompts = fake.prompts.lock().unwrap();
+            prompts.iter().any(|p| p.contains(text))
+        };
+        assert!(
+            until(|| {
+                host.wake.notify_one();
+                rang("stuck one") || rang("stuck two")
+            })
+            .await,
+            "{:?}",
+            fake.prompts.lock().unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn a_ready_relay_joins_the_coordinator_digest_after_the_window() {
         let dir = tempfile::tempdir().unwrap();
