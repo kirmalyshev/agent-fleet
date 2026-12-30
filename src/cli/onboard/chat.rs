@@ -78,28 +78,18 @@ pub(super) fn say_later(data: &Path, kind: MuxKind, program: Option<&str>, said_
 
 /// What the fleet removes and stops by itself, and how a person keeps one of each (#2957). A
 /// `setup` that connects a repository says it before anything starts, and `setup --guide` in the
-/// same words. The rules:
+/// same words. Short: a person reads it. All of it stands in docs/GUIDE.md, where the last line
+/// leads, and in `setup --guide` for the agent. The rules:
 /// `worktree::idle_tree`, `sweep::sweep_orphans`, `scan::unheld_strays`.
 pub(super) const CLEANS: &str = "\
-What the fleet will clean up by itself in your project:
-  - Old worktrees (extra folders of the project, made with `git worktree`).
-    One can be deleted after 3 days without a commit or a checkout in it, if
-    everything in it is committed and pushed and no program runs in it. A
-    temporary one that is on no branch: after 6 hours. The whole folder goes,
-    with the files git ignores, such as .env. The branch stays.
+The fleet cleans up your project by itself:
+  - Worktrees with no commit or checkout for 3 days are deleted, ignored files
+    (.env) too, once the rest is pushed. Temporary ones sooner; ended agents'
+    too, their changes saved.
       To keep one:  git -C <its folder> worktree lock .
-  - The worktree of an agent that has ended: after 6 hours. Changes that are
-    not committed are saved as a patch first; the files git ignores are not.
-    With commits that are not pushed it stays. So do not keep your own work
-    there.
-  - Programs left running in the background in a worktree that no agent uses,
-    such as a preview server whose terminal was closed. They can be stopped
-    after 10 minutes. Programs you started in the project's main folder are
-    left alone.
-      To keep one: run it in a terminal window that stays open, not in the
-      background.
-  - When the disk is nearly full: build caches, which fill again by themselves.
-Where the patches are: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#where-saved-changes-are";
+  - Programs left in the background in worktrees no agent uses are stopped.
+Your main project folder is never deleted.
+All the rules: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#what-the-fleet-cleans-up-by-itself";
 
 fn choice(herdr: &str) -> String {
     format!(
@@ -493,10 +483,30 @@ mod tests {
 
     #[test]
     fn the_guide_has_the_section_the_cleanup_lines_lead_to() {
-        let guide = include_str!("../../../docs/GUIDE.md");
         let (_, anchor) = CLEANS.split_once('#').unwrap();
-        assert_eq!(anchor, "where-saved-changes-are");
-        assert!(guide.contains("\n### Where saved changes are\n"));
+        assert_eq!(anchor, "what-the-fleet-cleans-up-by-itself");
+        assert!(!all_the_rules().is_empty());
+    }
+
+    /// The list in the section of docs/GUIDE.md that [`CLEANS`] leads to.
+    fn all_the_rules() -> &'static str {
+        let guide = include_str!("../../../docs/GUIDE.md");
+        let (_, section) = guide
+            .split_once("\n### What the fleet cleans up by itself\n")
+            .unwrap();
+        let (section, _) = section.split_once("\n### ").unwrap();
+        let from = section.find("\n- ").unwrap() + 1;
+        let end = section[from..].find("\n\n").unwrap();
+        &section[from..from + end]
+    }
+
+    /// The agent answers questions from the same rules, and does not read them out.
+    #[test]
+    fn the_setup_guide_gives_the_agent_all_the_rules_after_the_lines_it_shows() {
+        let guide = super::super::GUIDE;
+        let at = |part: &str| guide.find(part).unwrap_or_else(|| panic!("{part}"));
+        assert!(at(CLEANS) < at("For you, not to read out"));
+        assert!(at("For you, not to read out") < at(all_the_rules()));
     }
 
     /// The times it names are those the rules go by.
@@ -506,8 +516,9 @@ mod tests {
         assert_eq!(crate::worktree::IDLE, hours(3 * 24));
         assert_eq!(crate::sweep::TREE_IDLE, hours(6));
         assert_eq!(crate::scan::UNHELD_MIN, chrono::Duration::minutes(10));
-        for said in ["after 3 days", "after 6 hours", "after 10 minutes"] {
-            assert!(CLEANS.contains(said), "{said}");
+        assert!(CLEANS.contains("for 3 days"));
+        for said in ["after\n  3 days", "after 6 hours", "after 10 minutes"] {
+            assert!(all_the_rules().contains(said), "{said}");
         }
     }
 

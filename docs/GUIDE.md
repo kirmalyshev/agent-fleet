@@ -901,6 +901,26 @@ no live path still encodes to it, so a checkout's own folder is never taken. In 
 `fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
 roots; each reports the count and bytes freed.
 
+### What the fleet cleans up by itself
+
+`setup` says this in short before it starts anything. All of it:
+
+- Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
+  3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
+  program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
+  with the files git ignores, such as `.env`. The branch stays. To keep one:
+  `git -C <its folder> worktree lock .`
+- The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
+  as a patch first; the files git ignores are not. With commits that are not pushed it stays. So do
+  not keep your own work there.
+- Programs left running in the background in a worktree that no agent uses, such as a preview server
+  whose terminal was closed. They can be stopped after 10 minutes. Programs you started in the
+  project's main folder are left alone. To keep one: run it in a terminal window that stays open,
+  not in the background.
+- When the disk is nearly full: build caches, which fill again by themselves.
+
+[Clean up worktrees](#clean-up-worktrees) has every condition.
+
 ### Where saved changes are
 
 When the fleet removes the worktree of an agent that has ended, it saves uncommitted changes there

@@ -191,7 +191,7 @@ for line in "started the herdr server" "started the hub" "started the host" "con
   said "$line"
 done
 # What the fleet cleans up by itself is said before anything starts (#2957).
-cleans="What the fleet will clean up by itself in your project:"
+cleans="The fleet cleans up your project by itself:"
 said "$cleans"
 awk -v c="$cleans" 'index($0, c) { said = 1 } /✓ started/ { exit !said }' "$t/out" ||
   { echo "setup-e2e: started before it said what is cleaned up" >&2; exit 1; }
@@ -385,7 +385,7 @@ run herdr pane run "$theirs_pane" "$by_person" >/dev/null
 run herdr pane wait-output "$theirs_pane" --match "Press Enter to go on" --timeout 30000 >/dev/null
 run herdr pane read "$theirs_pane" | tee "$t/out"
 # The end of the lines: the pane may be too low for all of them.
-said "Where the patches are:"
+said "All the rules:"
 run herdr pane send-keys "$theirs_pane" ctrl+c >/dev/null
 nothing_yet() {
   sleep 2
