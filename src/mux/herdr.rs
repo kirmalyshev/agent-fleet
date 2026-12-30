@@ -167,6 +167,7 @@ pub(crate) fn mux_gone(e: &anyhow::Error, codes: &[&str]) -> bool {
 
 /// One call in herdr's vocabulary, answered by `mux`.
 pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value> {
+    crate::quiet::note_typing(method, &params, chrono::Utc::now());
     match mux {
         Mux::Herdr(sock) => Ok(send(sock, method, params).await?.0),
         Mux::Orca(o) => o.call(method, params).await,

@@ -166,7 +166,7 @@ for (const options of [PHONE, COMPUTER]) {
       await tab.getByRole('button', {name: 'Undo'}).waitFor({state: 'detached'});
       assert.deepEqual(without(sent[1]), {do: 'take-back', goal: GIFT_ID, held: 'h1'});
       await tab.evaluate(to => void (location.hash = to), proposed);
-      await tab.getByRole('button', {name: 'Accept', exact: true}).click();
+      await tab.getByRole('button', {name: 'Yes, start', exact: true}).click();
       await until(tab, () => sent.length === 3);
       assert.deepEqual(without(sent[2]), {do: 'accept', goal: GIFT_ID, version: 1});
     }));
@@ -215,7 +215,7 @@ test('rewording a proposed goal accepts it with the same press', () =>
   at(`goals/${GIFT_ID}`, PHONE, async (tab, sent) => {
     await tab.getByRole('button', {name: 'Reword'}).click();
     await tab.getByText('This makes version 2 and accepts the goal.', {exact: false}).waitFor();
-    await tab.getByRole('button', {name: 'Save and accept'}).click();
+    await tab.getByRole('button', {name: 'Save and start'}).click();
     await tab.getByRole('dialog').waitFor({state: 'detached'});
     assert.equal(sent.length, 1);
     assert.equal(sent[0].accept, true);

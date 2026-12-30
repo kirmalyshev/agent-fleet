@@ -2,6 +2,9 @@
 //! only proof is GitHub's annotation of that very job: its one failure annotation is, whole, one
 //! of [`SENTENCES`]. Any doubt, or no answer, leaves the job as it was: red. The newest run of a
 //! workflow gets one re-run of such a job; GitHub's attempt number remembers it.
+//!
+//! A job that only sums others (`build-macos`, #2916) is lost with them, and is not counted: the
+//! re-run of a part runs it again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +14,7 @@ use serde_json::Value;
 use super::{AT_ONCE, Cache, checks, failed, id_of, listed, name_of, recipients, short, told};
 use crate::event::MsgSent;
 use crate::forge;
+use crate::release::{MAC, MAC_PARTS};
 
 const SENTENCES: [&str; 2] = [
     "The hosted runner lost communication with the server. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error.",
@@ -41,6 +45,26 @@ pub enum Then {
 /// The mark [`mark`] puts on a job, and [`super::judge`] reads: it proves nothing.
 pub(super) fn is(job: &Value) -> bool {
     job["lost"] == true
+}
+
+fn name(job: &Value) -> &str {
+    job["name"].as_str().unwrap_or_default()
+}
+
+/// The sum of the Mac parts fails with a lost one. Where a part is lost and none failed for
+/// itself, the sum is lost with them.
+fn mark_sum(jobs: &mut [Value]) {
+    let mut parts = jobs.iter().filter(|j| MAC_PARTS.contains(&name(j)));
+    let lost = parts.clone().any(is);
+    if !lost || parts.any(|j| failed(j) && !is(j)) {
+        return;
+    }
+    for j in jobs.iter_mut() {
+        if MAC.contains(&name(j)) && failed(j) {
+            j["lost"] = Value::Bool(true);
+            j["sum"] = Value::Bool(true);
+        }
+    }
 }
 
 fn proven(annotations: &Value) -> bool {
@@ -92,6 +116,11 @@ pub(super) async fn mark(
             }
         }
     }
+    for run in jobs.values_mut() {
+        if let Some(all) = run["jobs"].as_array_mut() {
+            mark_sum(all);
+        }
+    }
 }
 
 /// What is owed for the lost jobs: of each workflow's newest run only, since a newer run checks
@@ -115,7 +144,8 @@ pub(super) fn found(
         if !failed(r) || all.iter().any(other) {
             continue;
         }
-        let lost: Vec<&Value> = all.iter().filter(|j| is(j)).collect();
+        let own = |j: &&Value| is(j) && j["sum"] != true;
+        let lost: Vec<&Value> = all.iter().filter(own).collect();
         let then = match r["attempt"].as_u64() {
             Some(1) if lost.len() == 1 => Then::Rerun,
             Some(1) => Then::Hand,
@@ -125,7 +155,7 @@ pub(super) fn found(
             workflow: workflow.to_string(),
             sha: r["headSha"].as_str().unwrap_or_default().to_string(),
             run: id_of(r),
-            job: j["name"].as_str().unwrap_or_default().to_string(),
+            job: name(j).to_string(),
             id: j["id"].as_u64().unwrap_or_default(),
             then,
         }));
@@ -364,6 +394,32 @@ esac
             gh.put("said-31", &said(&[SENTENCES[0]]));
             assert!(gh.read(&cache).await.red.is_empty(), "{early}");
         }
+    }
+
+    /// #2916: the sum of the Mac parts fails with a lost part, and the part still gets its re-run.
+    #[tokio::test]
+    async fn a_sum_of_a_lost_part_is_lost_with_it() {
+        let gh = lost_mac(SENTENCES[0]);
+        let exit = said(&["Process completed with exit code 1."]);
+        let jobs = |other: &str| {
+            [
+                job(31, "mac-unit", "failure"),
+                job(32, "mac-rest", other),
+                job(33, "build-macos", "failure"),
+            ]
+        };
+        gh.put("said-32", &exit);
+        gh.put("said-33", &exit);
+        gh.jobs(3, &jobs("success"));
+        let ci = gh.read(&Cache::default()).await;
+        assert!(ci.red.is_empty(), "{ci:?}");
+        assert_eq!((ci.lost.len(), ci.lost[0].id), (1, 31), "{ci:?}");
+        assert_eq!(ci.lost[0].then, Then::Rerun);
+
+        gh.jobs(3, &jobs("failure"));
+        let ci = gh.read(&Cache::default()).await;
+        assert_eq!(ci.red[0].jobs, ["build-macos", "mac-rest"], "{ci:?}");
+        assert!(ci.lost.is_empty(), "{ci:?}");
     }
 
     #[tokio::test]

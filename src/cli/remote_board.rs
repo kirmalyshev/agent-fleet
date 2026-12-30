@@ -103,10 +103,13 @@ pub(crate) fn in_fleet(text: &str, instance: &str) -> String {
     ["`", ": ", "; ", "TMUX "]
         .iter()
         .fold(text.to_string(), |out, before| {
-            out.replace(
-                &format!("{before}agent-fleet "),
-                &format!("{before}agent-fleet --instance {instance} "),
-            )
+            let named = format!("{before}agent-fleet --instance {instance} ");
+            // A command that names a fleet already keeps that name alone.
+            out.replace(&format!("{before}agent-fleet "), &named)
+                .replace(
+                    &format!("{named}--instance "),
+                    &format!("{before}agent-fleet --instance "),
+                )
         })
 }
 

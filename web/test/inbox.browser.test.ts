@@ -2,10 +2,9 @@
 import assert from 'node:assert/strict';
 import {availableParallelism} from 'node:os';
 import {after, before, suite, test} from 'node:test';
-import {chromium, type Browser, type BrowserContext, type Locator, type Page} from 'playwright';
+import {chromium, type Browser, type BrowserContext, type Page} from 'playwright';
 import {TABS} from '../src/address.ts';
 import {freeze, pass, polled, soon} from './clock.ts';
-import {still} from './still.ts';
 import {arrived, fakeHub} from './fakeHub.ts';
 
 let browser: Browser;
@@ -266,9 +265,9 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
 
   test('typed words are said to go with a pressed option', () =>
     open(async page => {
-      await card(page, 'first').getByText('Press one to answer:').waitFor();
+      await card(page, 'first').getByRole('button', {name: /Yearly first/}).waitFor();
       await card(page, 'first').getByRole('textbox').fill('after the backup');
-      await card(page, 'first').getByText('Press one to answer. Your words below go with it:').waitFor();
+      await card(page, 'first').getByText('Your words below go with your choice:').waitFor();
     }));
 
   test('line 6: each card names the lead with its work, or says none is named', () =>
@@ -358,7 +357,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       await option(page, 'first', 'Yearly first').click();
       const failed = card(page, 'first').getByText('Not saved: The hub is unreachable.');
       await failed.waitFor();
-      assert.ok((await failed.boundingBox())!.y < (await option(page, 'first', 'Yearly first').boundingBox())!.y);
+      assert.ok((await failed.boundingBox())!.y > (await option(page, 'first', 'Yearly first').boundingBox())!.y, 'at the foot, by the press');
       await page.reload();
       await card(page, 'first').getByText(/Your choice is kept: .*Yearly first/).waitFor();
       hub.unreachable = false;
@@ -537,7 +536,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       assert.deepEqual(order, ['first', 'third', 'second']);
       await card(page, 'first').getByText('gets your answer').waitFor();
       await card(page, 'second').getByText('your answer waits for a coordinator. The task is finished.', {exact: false}).waitFor();
-      await page.getByText('3 questions wait').waitFor();
+      await page.getByText('What blocks work comes first.').waitFor();
     }));
 
 
@@ -588,7 +587,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           const items = ['first', 'second', 'third'].map(id => hub.item(id)!);
           hub.change(() => []);
           await soon(page, field(page).waitFor());
-          await page.getByText('No questions for you right now.').waitFor();
+          await page.getByText('Nothing waits for you.').waitFor();
           assert.equal(await page.getByText(/blockers first|Nothing is waiting/).count(), 0);
           assert.equal(await page.getByRole('button', {name: 'Start new'}).count(), 0, 'the page is the prompt already');
           await field(page).click();
@@ -916,71 +915,127 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
   }
 });
 
-suite('the tick', {concurrency: availableParallelism()}, () => {
-  const TICK = 'The asker should have answered this without me';
-  for (const width of [1440, 390]) {
-    test(`stands under the field, small, and its words tick it, at ${width} px (#1964)`, () =>
-      open(
-        async page => {
-          const scope = width < 600 ? page.locator('body') : card(page, 'first');
-          const field = scope.getByRole('textbox').first();
-          const tick = scope.getByRole('checkbox', {name: TICK});
-          const words = scope.getByText(TICK);
-          await words.waitFor();
-          const size = (text: Locator) => text.evaluate(e => getComputedStyle(e).fontSize);
-          assert.equal(await size(words), await size(scope.getByText(/^Why you/).first()), 'the supporting size');
-          const gap = async () => (await still(page), (await words.boundingBox())!.y - (await field.boundingBox())!.y - (await field.boundingBox())!.height);
-          const before = await gap();
-          assert.ok(before > 0, `under the field: ${before}`);
-          await field.fill('one\ntwo\nthree');
-          assert.ok(Math.abs((await gap()) - before) < 2, 'only moves by what the field grew');
-          const line = (await scope.locator('label', {hasText: TICK}).boundingBox())!.height;
-          if (width < 600) assert.ok(line >= 44, `a finger's line: ${line}`);
-          await words.click();
-          assert.ok(!(await tick.isChecked()));
-          // The box after a pick that needs a note has it under its field too.
-          await field.fill('');
-          await settle(page);
-          await scope.getByRole('button', {name: /Something else/}).first().click();
-          await scope.getByText('What should change?').waitFor();
-          await still(page);
-          assert.ok((await words.boundingBox())!.y > (await field.boundingBox())!.y);
-        },
-        {width, hash: width < 600 ? '#inbox/first' : ''},
-      ));
-    test(`is on, goes with the answer as it stands, and a host has none, at ${width} px (#1741)`, () =>
+for (const width of [1200, 390]) {
+  test(`a card says which goal it is for and leads its rule to the project's Rules, at ${width} px (#2881)`, () =>
+    open(
+      async (page, hub) => {
+        hub.change(items => {
+          items[0].goal = {id: 'goal:pay', text: 'A customer can pay on one page'};
+          items[0].rules = 'storefront';
+          items[0].ask.rule = 'product choice';
+          items[0].ask.why = 'It changes what visitors see.';
+        });
+        if (width < 600) await page.goto(`${hub.url}#inbox/first`);
+        const scope = width < 600 ? page.locator('body') : card(page, 'first');
+        await scope.getByRole('link', {name: 'A customer can pay on one page'}).waitFor({timeout: 10_000});
+        assert.equal(await scope.getByRole('link', {name: 'A customer can pay on one page'}).getAttribute('href'), '#goals/goal:pay');
+        assert.equal(await scope.getByRole('link', {name: 'product choice'}).getAttribute('href'), '#goals/rules/storefront');
+        assert.equal(await page.getByRole('link', {name: 'Open pane'}).count(), 0);
+      },
+      {width},
+    ));
+}
+
+// A refusal is said where the press was, and its card keeps the mark (#2881).
+for (const [how, press] of [
+  ['an option', async (page: Page) => option(page, 'first', 'Yearly first').click()],
+  ['own words', async (page: Page) => (await card(page, 'first').getByRole('textbox').fill('my words'), card(page, 'first').getByRole('button', {name: 'Send my words'}).click())],
+  ['the send back', async (page: Page) => card(page, 'first').getByRole('button', {name: /^Send it back/}).click()],
+] as const) {
+  test(`a refused press of ${how} is shown at the foot of its card, which stays marked (#2881)`, () =>
+    open(async (page, hub) => {
+      hub.change(items => {
+        items[0].send_back = 'agent:studio/acme/coordinator';
+      });
+      await page.route('**/board/answer', route => route.fulfill({status: 409, json: {error: 'ask:1 is already answered ("b"); an implementer\'s ask takes one answer'}}));
+      await card(page, 'first').getByRole('button', {name: /^Send it back/}).waitFor({timeout: 10_000});
+      await settle(page);
+      await press(page);
+      const refused = card(page, 'first').getByText('Not sent: this question was answered already.');
+      await refused.waitFor({timeout: 10_000});
+      // What was pressed, not the words the asker would get.
+      if (how === 'the send back') await card(page, 'first').getByText('Your choice was “Send it back”').waitFor({timeout: 10_000});
+      await page.waitForFunction(() => (document.activeElement as HTMLElement | null)?.dataset.card === 'first');
+      const box = (await refused.boundingBox())!;
+      assert.ok(box.y >= 0 && box.y + box.height <= page.viewportSize()!.height, `in sight, at ${box.y}`);
+      assert.equal(await page.getByRole('button', {name: 'Try again'}).count(), 0, 'the same press cannot succeed');
+      await card(page, 'first').getByRole('button', {name: 'Show the answer'}).click();
+      await refused.waitFor({state: 'detached'});
+    }));
+}
+
+test('any other refusal is said in the hub’s words (#2881)', () =>
+  open(async page => {
+    await page.route('**/board/answer', route => route.fulfill({status: 409, json: {error: 'ask:1 is passed on; answer the card ask:2'}}));
+    await settle(page);
+    await option(page, 'first', 'Yearly first').click();
+    await card(page, 'first').getByText('Not saved: ask:1 is passed on; answer the card ask:2').waitFor({timeout: 10_000});
+    assert.equal(await page.getByRole('button', {name: 'Try again'}).count(), 0);
+  }));
+
+suite('send it back (#2881)', {concurrency: availableParallelism()}, () => {
+  const BACK = 'Send it back: pricing-lead decides';
+  for (const width of [1200, 390]) {
+    test(`answers “Decide this yourself” as no approval, with Undo; other answers mark nothing, at ${width} px`, () =>
       open(
         async (page, hub) => {
           hub.change(items => {
-            items[0].ask.rule = 'product choice';
-            items[0].ask.why = 'It changes what visitors see.';
-            items[2].ask.by = 'host:studio';
+            items[0].send_back = 'agent:studio/acme/pricing-lead';
           });
           const show = async (id: string) => {
             if (width < 600) await page.goto(`${hub.url}#inbox/${id}`);
           };
-          const press = async (name: string) => {
-            await settle(page);
-            const before = hub.posts.length;
-            await page.getByRole('button', {name: new RegExp(name)}).first().click();
-            await arrived(hub.posts, before + 1);
-          };
+          const scope = (id: string) => (width < 600 ? page.locator('body') : card(page, id));
           await show('first');
-          await page.getByText('Why you: product choice. It changes what visitors see.').waitFor({timeout: 10_000});
-          await press('Yearly first');
+          await scope('first').getByRole('button', {name: BACK}).waitFor();
+          assert.equal(await page.getByText('Not sent yet').count(), 0, 'nothing typed, nothing to warn of');
+          await scope('first').getByRole('textbox').fill('half a thought');
+          await scope('first').getByText('Not sent yet').waitFor();
+          await scope('first').getByRole('textbox').fill('');
+          assert.equal(await page.getByRole('checkbox').count(), 0, 'no tick anywhere');
+          await settle(page);
+          await scope('first').getByRole('button', {name: BACK}).click();
+          await arrived(hub.posts, 1);
+          await page.getByText('Sent back. pricing-lead decides.').first().waitFor();
+          await settle(page);
+          await page.getByRole('button', {name: 'Undo'}).first().click();
+          // A phone went back to the list with the press.
+          await show('first');
+          await scope('first').getByRole('button', {name: BACK}).waitFor();
+          await settle(page);
+          await scope('first').getByRole('button', {name: /Yearly first/}).click();
+          await arrived(hub.posts, 3);
+          const answers = hub.posts.filter(p => p.answer);
+          assert.deepEqual(answers.map(p => [p.answer, p.approve, p.avoidable]), [['Decide this yourself', false, true], ['Yearly first — the saving is shown next to the price', false, undefined]]);
+          // Where the hub does not offer it, there is no button.
           await show('second');
-          const tick = width < 600 ? page.getByRole('checkbox', {name: TICK}) : card(page, 'second').getByRole('checkbox', {name: TICK});
-          assert.ok(await tick.isChecked());
-          await tick.uncheck();
-          await press('Keep them');
-          await show('third');
-          await page.getByText('Why you: not given').first().waitFor();
-          if (width < 600) assert.equal(await page.getByRole('checkbox', {name: TICK}).count(), 0);
-          else assert.equal(await card(page, 'third').getByRole('checkbox').count(), 0);
-          await press('Publish');
-          assert.deepEqual(hub.posts.map(p => p.avoidable), [true, false, undefined]);
+          await scope('second').getByRole('button', {name: /./}).first().waitFor();
+          assert.equal(await scope('second').getByRole('button', {name: BACK}).count(), 0);
         },
         {width},
       ));
   }
 });
+
+// #2881: a finding only the person can handle is one line above the questions, and not counted.
+for (const width of [1200, 390]) {
+  test(`the fleet’s own alarm is one line above the questions, with the way to it, at ${width} px`, () =>
+    open(
+      async (page, hub) => {
+        hub.finds([{kind: 'bug', subject: 'host:studio', detail: 'a caught error'}]);
+        await page.clock.runFor(11_000);
+        const line = page.getByText('agent-fleet found a bug in itself.');
+        await line.waitFor();
+        const first = page.locator('[data-card], a[href="#inbox/first"]').first();
+        const at = (await line.boundingBox())!;
+        assert.ok(at.y < (await first.boundingBox())!.y, 'above the questions');
+        assert.ok(at.height < 60, `one line or two: ${at.height}`);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        assert.ok((await page.title()).startsWith('(3) '), 'the red number counts questions only');
+        await page.getByRole('link', {name: 'Open', exact: true}).click();
+        await page.getByRole('heading', {level: 1, name: 'Findings'}).waitFor();
+        assert.equal(await line.count(), 0, 'the Findings tab shows each itself');
+      },
+      {width},
+    ));
+}

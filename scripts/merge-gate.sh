@@ -19,7 +19,9 @@
 # unless the PR changes .github/, scripts/, .agent-fleet/ or what cargo builds from. GitHub runs
 # no `two_hosts` on a PR, so that test is then not run before the merge either.
 # Up to 3 failed tests get a second run by themselves (#2224), none of a file the gate's PRs
-# change; each is listed in issue $flaky_issue. The price: a rare race these PRs bring in through a
+# change; each is listed in issue $flaky_issue. When they pass, the gate's last lines say what each
+# said on the first run, and name the file that keeps both runs' output
+# (`merge-gate.logs/<pr>.<time>.flaky.log`, 7 days). The price: a rare race these PRs bring in through a
 # file they do not touch can pass on the second run.
 # Tests named in merge-gate.known-failures (this script's own directory, so base branch content)
 # are skipped: host-specific failures that pass in CI.
@@ -379,6 +381,15 @@ list_flaky() {
     timeout 60 gh issue comment "$flaky_issue" --repo "$repo" --body "$body" </dev/null >/dev/null 2>&1 ||
         say_second "merge gate: could not list the second run in issue #$flaky_issue"
 }
+# What the test $1 said when it failed, from $log, which holds the first run before the second: the
+# first lines of its message, each cut, as the gate's last 4 KiB hold three tests of them.
+first_words() {
+    awk -v head="---- $1 stdout ----" '
+        $0 == head { on = 1; next }
+        on && (/^---- / || /^failures:$/) { exit }
+        on && NF { print "    " substr($0, 1, 250); if (++n == 4) exit }
+    ' "$log"
+}
 # A second run of the failed tests of the red runs in $@, their whole output in $log after it.
 # Returns whether all of them passed.
 second_run() {
@@ -414,6 +425,9 @@ second_run() {
     list_flaky "$list" "$result"
     while IFS="$tab" read -r target name; do
         say_second "merge gate: $result on a second run: $target $name"
+        # A red one has its words in the gate's report already.
+        [ "$result" != passed ] || second="$second$(first_words "$name")
+"
     done <"$list"
     rm -f "$list"
     [ "$result" = passed ]
@@ -486,7 +500,10 @@ test_step() {
         fail "cargo test failed on the merge result: no test ran where $meant were meant"
     fi
     if [ -n "$second" ]; then
-        mv "$log" "$logs/$n.flaky.log"
+        # A name of its own: a later gate of this PR does not write over these words.
+        kept="$logs/$n.$(date -u +%m%d-%H%M%S).flaky.log"
+        mv "$log" "$kept"
+        say_second "merge gate: the whole output of both runs: $kept"
     else
         slow "$log" ${pid:+"$beside"}
     fi

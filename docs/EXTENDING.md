@@ -25,6 +25,7 @@ answer gets the careful answer, the one an unknown program gets:
 |---|---|---|
 | `process` | its process's name and its executable on `PATH`, at most 15 characters | the kind |
 | `coordinator.args` | the arguments that start it as the coordinator, with `{prompt}` and `{opening}` in them | it is no coordinator |
+| `levels` | the arguments of each permission level above its default, lowest first, such as `[["--auto"]]` (#2894) | a shipped program must name them: the test `each_program_reads_its_levels` fails |
 | `newline` | what Shift+Enter in the board's terminal types, such as `"\n"` for Ctrl+J: its input box takes that for a new line | the terminal's Enter, which sends |
 | `offered = "alone"` | `init` writes it a profile. Shipped files only | `init` does not look for it |
 | `screen.state` | the phrases of its screen, in `working` and `idle` (both needed), `asking` and `limited` | the screen tells nothing, and tmux does not start it |
@@ -58,6 +59,9 @@ whose screen tells its state. A host refuses to spawn a kind it knows no program
    it is the careful one, with a comment on what another answer changes. Change only what you saw
    the program do. Say at its head why a file cannot.
 2. In `src/program.rs` add `mod <kind>;` and a line in `IN_CODE`.
+   Its `asking.levels` names its permission levels (#2894): the test
+   `each_program_reads_its_levels` fails for a program with none, so one that truly has no level
+   is excepted there, with the reason.
 3. Give it a profile in `docs/fleet.example.toml` and a row in the table of `docs/START.md`, which
    says what was tried and what was not.
 4. Set `offered` once it has run on a fleet; until then `init` does not suggest it.

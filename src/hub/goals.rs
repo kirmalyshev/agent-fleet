@@ -17,7 +17,7 @@ use crate::event::{BOARD_ACTOR, Body, Known, TaskState};
 use crate::pr_lifecycle::PrLifecycle;
 use crate::state::decisions::Book;
 use crate::state::{
-    Answers, AskState, Asked, Goal, GoalPhase, OPERATOR, Reminder, State, Task, TaskRow,
+    Answers, AskState, Asked, Goal, GoalPhase, InboxItem, OPERATOR, Reminder, State, Task, TaskRow,
 };
 use crate::tell::MailState;
 
@@ -94,11 +94,16 @@ struct Row {
     id: String,
     project: String,
     text: String,
+    /// The words' version, which "Give to a lead" names (#2881).
+    version: u32,
     mark: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     lead: Option<Lead>,
     #[serde(skip_serializing_if = "Option::is_none")]
     behind: Option<Behind>,
+    /// When the coordinator was asked for a lead, while the goal still has none that is up.
+    #[serde(rename = "askedAt", skip_serializing_if = "Option::is_none")]
+    asked_at: Option<DateTime<Utc>>,
     #[serde(rename = "notLooked", skip_serializing_if = "Option::is_none")]
     not_looked: Option<NotLooked>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,6 +141,9 @@ struct Project {
     no_goal: NoGoalCounts,
     reached: usize,
     dropped: usize,
+    /// Its Rules screen answers.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    rules: bool,
 }
 
 #[derive(Serialize, Default)]
@@ -165,6 +173,18 @@ struct ByLead {
 struct GoalName {
     id: String,
     text: String,
+}
+
+/// An Inbox item as `/board` sends it: with its task's goal and, where the hub's machine has the
+/// repository, the project whose Rules screen answers, for the card's links (#2881).
+#[derive(Serialize)]
+pub(super) struct Shown {
+    #[serde(flatten)]
+    item: InboxItem,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal: Option<GoalName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -337,7 +357,12 @@ impl<'a> Index<'a> {
             id: id.into(),
             project: g.project.clone(),
             text: g.words.text.clone(),
+            version: g.words.version,
             mark,
+            asked_at: lead_of(self.state, g, now)
+                .is_none_or(|l| l.gone)
+                .then(|| asked_at(self.state, id, g))
+                .flatten(),
             lead: lead_of(self.state, g, now),
             behind,
             not_looked,
@@ -359,6 +384,17 @@ fn lead_of(state: &State, g: &Goal, now: DateTime<Utc>) -> Option<Lead> {
         gone: gone.is_some(),
         gone_since: gone.flatten(),
     })
+}
+
+/// When "Give to a lead" was last pressed with the coordinator to choose (#2881), as far as the
+/// tells the state still holds say.
+fn asked_at(state: &State, id: &str, g: &Goal) -> Option<DateTime<Utc>> {
+    let start = format!("the operator, on {id} \"{}\": ", g.words.text);
+    (state.mail.values())
+        .filter(|m| m.msg.to == crate::event::COORDINATOR)
+        .filter(|m| m.msg.text == format!("{start}{}", press::ASK_FOR_A_LEAD))
+        .map(|m| m.msg.since)
+        .max()
 }
 
 fn name(id: &str, g: &Goal) -> GoalName {
@@ -508,6 +544,7 @@ fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
             no_goal: NoGoalCounts::default(),
             reached: 0,
             dropped: 0,
+            rules: false,
         })
     }
     for g in state.goals.values() {
@@ -1264,7 +1301,7 @@ fn page_task(state: &State, id: &str, task: &Task, row: TaskRow, not_looked: boo
         reference: task.url.as_deref().and_then(reference),
         pr: open_pull(state, task),
         why: (kind == "blocked")
-            .then(|| why_blocked(state, id, task))
+            .then(|| state.why_blocked(id, task))
             .flatten(),
         not_looked,
         agents: agents.into_iter().collect(),
@@ -1279,21 +1316,6 @@ fn sort_tasks(tasks: &mut [PageTask]) {
             .position(|k| *k == kind)
     };
     tasks.sort_by(|a, b| (order(a.kind), b.since, &a.id).cmp(&(order(b.kind), a.since, &b.id)));
-}
-
-/// What holds a blocked task up: its open blocker's words, the task it waits for, or that it
-/// failed.
-fn why_blocked(state: &State, id: &str, task: &Task) -> Option<String> {
-    if task.state() == TaskState::Failed {
-        return Some("failed".into());
-    }
-    if let Some((_, b)) = state.holding(id).next() {
-        return Some(b.what.clone());
-    }
-    task.blocked_by.iter().find_map(|on| {
-        let t = state.tasks.get(on)?;
-        (!t.state().is_terminal()).then(|| format!("waits for: {}", t.title))
-    })
 }
 
 #[derive(Deserialize)]
@@ -1322,9 +1344,33 @@ pub(super) async fn get_goal(
 }
 
 impl Hub {
+    /// The projects whose Rules screen answers.
+    fn with_rules(&self) -> BTreeSet<String> {
+        let dir = self.machine_dir.as_deref();
+        dir.map(|d| self.rules_read.connected(d))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn inbox_shown(&self, items: Vec<InboxItem>) -> Vec<Shown> {
+        let with_rules = self.with_rules();
+        let shown = |item: InboxItem| {
+            let task = item.ask.task.as_ref().and_then(|t| self.state.tasks.get(t));
+            let goal = task.and_then(|t| self.state.goal_of(t));
+            let goal = goal.and_then(|id| Some(name(id, self.state.goals.get(id)?)));
+            let has = with_rules.contains(&item.ask.project.to_lowercase());
+            let rules = has.then(|| item.ask.project.clone());
+            Shown { item, goal, rules }
+        };
+        items.into_iter().map(shown).collect()
+    }
+
     /// `board.goals`, without what the person cleared from the list.
     pub(super) fn goals_board(&self, now: DateTime<Utc>) -> GoalsBoard {
         let mut goals = board(&self.state, &self.goal_presses.held, self.book.get(), now);
+        let with_rules = self.with_rules();
+        for project in &mut goals.projects {
+            project.rules = with_rules.contains(&project.name.to_lowercase());
+        }
         goals.without_noted(&self.cleared_notes());
         // With no goal there is nothing of the book to show, so nothing to say it failed for.
         if !self.state.goals.is_empty() {

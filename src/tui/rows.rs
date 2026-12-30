@@ -65,6 +65,25 @@ pub(super) fn left_of(width: u16, columns: &[u16]) -> usize {
     width.saturating_sub(taken) as usize
 }
 
+/// What an agent that does not work is held up by: its tasks, its open questions, the wait it
+/// declared; and at its program's own question, where to answer that.
+fn held_up(s: &State, id: &str, a: &crate::state::Agent) -> Vec<Line<'static>> {
+    let mut l = Vec::new();
+    if a.state == AgentState::Blocked {
+        l.push("Its program asks something: p goes to its pane.".to_string());
+    }
+    if a.state != AgentState::Working {
+        let own = (s.tasks.iter())
+            .filter(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
+            .filter_map(|(task, t)| Some(format!("Blocked: {}", s.why_blocked(task, t)?)));
+        l.extend(own);
+        let asked = (s.asks.values().filter_map(|q| q.open())).filter(|q| q.by == id);
+        l.extend(asked.map(|q| format!("Waits for an answer: {}", q.question.replace('\n', " "))));
+        l.extend(s.wait_of(id).map(|b| format!("Waits for: {}", b.what)));
+    }
+    l.into_iter().map(|t| Line::styled(t, waits())).collect()
+}
+
 pub(super) fn agents(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let s = &app.state;
     let wide = width >= WIDE;
@@ -123,6 +142,7 @@ pub(super) fn agents(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
                 Span::styled(id.clone(), Style::new().bold()),
                 Span::raw(said),
             ])];
+            l.extend(held_up(s, id, a));
             if let Some(st) = s.episodes.get(id) {
                 l.push(Line::raw(format!(
                     "stuck: {} — {}",

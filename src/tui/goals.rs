@@ -232,10 +232,13 @@ impl GoalAsk {
         ])
     }
 
-    /// The whole of it, in the board's words.
-    pub(super) fn reading(&self, width: usize) -> Vec<Line<'static>> {
+    /// The whole of it, in the board's words. `named`: the goal stands on the screen already.
+    pub(super) fn reading(&self, width: usize, named: bool) -> Vec<Line<'static>> {
         let by = self.by.as_deref().map_or("Its lead", short);
-        let mut l = vec![Line::styled(self.text.clone(), Style::new().bold())];
+        let mut l = Vec::new();
+        if !named {
+            l.push(Line::styled(self.text.clone(), Style::new().bold()));
+        }
         l.extend(known_line(&self.known));
         match &self.wants {
             Wants::Close(why) => {

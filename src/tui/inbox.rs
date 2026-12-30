@@ -236,13 +236,15 @@ fn gap(l: &mut Vec<Line<'static>>) {
 }
 
 /// A question for reading, in lines of at most `width`. `whole`: on its own screen, with who
-/// asks and the keys that answer; else as the lower part of the list has it.
+/// asks and the keys that answer; else as the lower part of the list has it. `named`: its goal
+/// stands on the screen already.
 pub(super) fn reading(
     s: &State,
     i: &InboxItem,
     now: DateTime<Utc>,
     width: usize,
     whole: bool,
+    named: bool,
 ) -> Vec<Line<'static>> {
     let mut l: Vec<Line> = Vec::new();
     let add = |l: &mut Vec<Line>, line: Line, indent| l.extend(wrap(&line, width, indent));
@@ -271,7 +273,7 @@ pub(super) fn reading(
             add(&mut l, Line::raw("The agent that asked is gone."), 0);
         }
     }
-    if let Some(goal) = for_goal(s, &i.ask) {
+    if let Some(goal) = for_goal(s, &i.ask).filter(|_| !named) {
         add(&mut l, Line::raw(goal), 0);
     }
     if whole {
@@ -334,6 +336,11 @@ pub(super) fn reading(
 /// The list and, below it, the chosen question.
 pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let items = entries(app);
+    // Answered ones stay on the list for a while: with only those, nothing waits.
+    let heading = match items.iter().all(|e| e.group() == ANSWERED) {
+        true => nothing(app),
+        false => "",
+    };
     // Between the columns, and the mark of the chosen row.
     let room = (width as usize).saturating_sub(16 + 5 + BLOCKS.len() + 3 + 2);
     let rows = items
@@ -358,10 +365,11 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
         None => goals_below(app, now, width as usize),
         Some(_) => vec![],
     };
+    let named = is_named_above(app, width as usize);
     let about = (items.get(app.at())).map_or_else(below, |e| {
         let i = match e {
             Entry::Question(i) => i,
-            Entry::Goal(g) => return g.reading(width as usize),
+            Entry::Goal(g) => return g.reading(width as usize, named),
         };
         let mut l = Vec::new();
         // The row has cut it, so it is whole here.
@@ -369,11 +377,11 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             let whole = Line::styled(i.ask.question.replace('\n', " "), Style::new().bold());
             l.extend(wrap(&whole, width as usize, 0));
         }
-        l.extend(reading(&app.state, i, now, width as usize, false));
+        l.extend(reading(&app.state, i, now, width as usize, false, named));
         l
     });
     (
-        vec![""; 4],
+        vec![heading, "", "", ""],
         vec![
             Constraint::Min(20),
             Constraint::Length(16),

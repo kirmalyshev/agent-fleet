@@ -732,9 +732,9 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
             && let Some((ask, a)) = question::sending(&app)
         {
             let fleet = &fleets[app.on];
-            answering = Some(Box::pin(
-                async move { fleet.answer(&ask, &a.text, false).await },
-            ));
+            answering = Some(Box::pin(async move {
+                fleet.answer(&ask, &a.text, a.approves()).await
+            }));
         }
         if let Some(got) = answering.as_mut().and_then(|f| f.now_or_never()) {
             answering = None;
@@ -948,17 +948,20 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
             let lists = PAGES[app.tab.page()].lists.len();
             app.turn(app.tab.beside(lists - 1));
         }
-        KeyCode::Char(c @ '1'..='9') => match PAGES.iter().find(|p| p.number == c) {
-            Some(p) => app.turn(p.lists[0]),
-            None if c == '5' => app.say("Rules are not here yet."),
-            None => {}
-        },
+        KeyCode::Char(c @ '1'..='9') => {
+            if let Some(p) = PAGES.iter().find(|p| p.number == c) {
+                app.turn(p.lists[0]);
+            }
+        }
         KeyCode::Enter if app.tab == Tab::Findings => jump(app),
         KeyCode::Enter if app.tab == Tab::Inbox => match entries(app).into_iter().nth(app.at()) {
             Some(Entry::Question(item)) => question::open(app, *item),
-            Some(Entry::Goal(_)) => app.say("Answer it on the board: o"),
+            Some(Entry::Goal(_)) => app.say(ANSWER_THERE),
             None => {}
         },
+        KeyCode::Enter if matches!(app.tab, Tab::Agents | Tab::Tasks) => {
+            going(app, 'p', fleet).await
+        }
         KeyCode::Enter if app.tab == Tab::Goals => {
             if let Some(goal) = app.chosen() {
                 app.go(Tab::Inbox, None, Some(goal));
@@ -973,7 +976,6 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
     true
 }
 
-/// From a finding to the agent or worktree it is about.
 /// The row a finding is about, on the first tab that has one.
 fn about(app: &App, f: &Finding) -> Option<(Tab, String)> {
     let subject = f.subject.split(" + ").next().unwrap_or_default();
@@ -995,6 +997,7 @@ fn to_kill(f: &Finding, host: &str) -> Result<Vec<u32>, String> {
     }
 }
 
+/// From a finding to the agent or worktree it is about.
 fn jump(app: &mut App) {
     let Some(f) = app.found.get(app.at()) else {
         return;
@@ -1039,6 +1042,15 @@ fn left_running<'a>(app: &'a App, host: &str) -> Result<&'a crate::event::Worktr
 async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     let at = app.at();
     match (app.tab, c) {
+        // Opens the question with the field of its approval.
+        (Tab::Inbox, 'A') => match entries(app).into_iter().nth(at) {
+            Some(Entry::Question(item)) => {
+                question::open(app, *item);
+                question::key(app, KeyCode::Char('A'));
+            }
+            Some(Entry::Goal(_)) => app.say(ANSWER_THERE),
+            None => {}
+        },
         (Tab::Agents, 'm') => {
             if let Some(agent) = app.chosen() {
                 app.mode = Mode::Input(Input::Tell(agent.clone()), String::new());
@@ -1782,6 +1794,9 @@ fn found<'a>(app: &'a App, host: &str, width: u16) -> View<'a> {
             Style::new().bold(),
         )];
         l.extend(f.what_to_do().map(what_to_do));
+        if f.kind == "bug" {
+            l.push(Line::raw("Report it on the board: o"));
+        }
         l.extend(match on_another(f, host) {
             Some(lines) => lines,
             None => vec![Line::raw(f.detail.clone())],
@@ -2020,26 +2035,19 @@ fn flow(app: &App) -> View<'_> {
         .flow
         .iter()
         .map(|(p, f)| {
-            let lead = if f.lead_min.n == 0 {
-                "none merged".to_string()
-            } else {
-                format!(
-                    "p50 {}m p90 {}m n={} fix rounds {}",
-                    f.lead_min.p50, f.lead_min.p90, f.lead_min.n, f.fix_rounds
-                )
+            let time = |min: u64| match min {
+                min if min < 120 => format!("{min} min"),
+                min => format!("{} h", (min + 30) / 60),
             };
-            let split = [
-                ("released", &f.lead_released_min),
-                ("kept", &f.lead_kept_min),
-            ]
-            .iter()
-            .filter(|(_, d)| d.n > 0)
-            .map(|(n, d)| format!(" · author {n} p50 {}m n={}", d.p50, d.n))
-            .collect::<String>();
-            Line::raw(format!(
-                "{p}: READY→merged 7d {lead}{split} · idle seat-hours today {:.1}",
-                f.idle_seat_s as f64 / 3600.0
-            ))
+            let said = match &f.lead_min {
+                d if d.n == 0 => "nothing merged in 7 days".into(),
+                d => format!(
+                    "From ready to merged: half within {}, nine of ten within {}",
+                    time(d.p50),
+                    time(d.p90)
+                ),
+            };
+            Line::raw(format!("{p}: {said}"))
         })
         .collect();
     (

@@ -4,6 +4,9 @@
 
 use super::*;
 
+/// What only the board can answer yet.
+pub(super) const ANSWER_THERE: &str = "Answer it on the board: o";
+
 /// Where one was before a step: `Esc` leads there.
 pub(super) struct Place {
     tab: Tab,

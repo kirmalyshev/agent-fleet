@@ -176,12 +176,24 @@ pub(super) fn tab_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         let goal = app.goals.rows.iter().find(|g| g.id == *of);
         let end = keys_line(&[("Esc", "back")]);
         let text = goal.map_or(of.as_str(), |g| &g.text).replace('\n', " ");
-        let text = cut(&text, width.saturating_sub(end.width() + 9));
+        let text = cut(&text, named_room(width));
         let mut line = Line::raw(format!(" For: {text}   "));
         line.extend(end.spans);
         lines.push(line);
     }
     lines
+}
+
+/// The room of a goal's name over its own rows, beside the way back.
+fn named_room(width: usize) -> usize {
+    width.saturating_sub(keys_line(&[("Esc", "back")]).width() + 9)
+}
+
+/// Whether the goal these rows are of stands whole over them, so that no row says it again.
+pub(super) fn is_named_above(app: &App, width: usize) -> bool {
+    let goal = |of: &String| app.goals.rows.iter().find(|g| g.id == *of);
+    (app.of.as_ref().and_then(goal))
+        .is_some_and(|g| !g.text.contains('\n') && g.text.chars().count() <= named_room(width))
 }
 
 /// What an empty tab says: that nothing is there, or that nothing is known.
@@ -215,12 +227,11 @@ pub(super) fn footer(app: &App, host: &str, width: usize) -> Line<'static> {
     let mut keys: Vec<(&str, &str)> = match app.tab {
         Tab::Inbox => match entries(app).get(app.at()) {
             Some(Entry::Question(i)) => {
-                let enter = if is_open(i) {
-                    "open and answer"
-                } else {
-                    "open"
-                };
+                help = "keys";
+                let open = is_open(i);
+                let enter = if open { "open and answer" } else { "open" };
                 ([("Enter", enter)].into_iter())
+                    .chain(open.then_some(("A", "approve")))
                     .chain(goal)
                     .chain(pane)
                     .collect()
@@ -283,6 +294,11 @@ pub(super) fn footer(app: &App, host: &str, width: usize) -> Line<'static> {
         keys.push(("[ ]", "instance"));
     }
     keys.extend([("?", help), ("q", "quit")]);
+    fitting(keys, width)
+}
+
+/// The keys in one line of `width`: the last ones go first, never the way back or the help.
+pub(super) fn fitting(mut keys: Vec<(&str, &str)>, width: usize) -> Line<'static> {
     while keys_line(&keys).width() > width {
         let Some(last) = keys.iter().rposition(|(k, _)| !matches!(*k, "Esc" | "?")) else {
             break;

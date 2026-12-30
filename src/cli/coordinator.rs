@@ -123,7 +123,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             let found = setup::terminal_skills(&setup::project_skill_dirs(&top));
             print!("{}", setup::skills_report(&found));
             let scripts = crate::repo_scripts::check_all(&top, Some(&dir)).await;
-            print!("scripts:\n{}", crate::repo_scripts::report(&scripts));
+            print!("{}", crate::repo_scripts::report(repo, &scripts));
             // The server is asked at once, as `doctor` asks it.
             if let Some(entry) = setup::server_entry(&dir, repo)? {
                 let found = crate::forge::entry_findings(repo, entry).await;
@@ -330,9 +330,9 @@ pub(crate) async fn repo_check(ctx: &Ctx, one: Option<String>) -> Result<()> {
         }
     }
     for (repo, co) in repos {
-        println!("{repo} {}", co.display());
+        println!("{repo}  {}", co.display());
         let scripts = crate::repo_scripts::check_all(&co, Some(&dir)).await;
-        print!("{}", crate::repo_scripts::report(&scripts));
+        print!("{}", crate::repo_scripts::report(&repo, &scripts));
         print!("{}", crate::repo_scripts::long_scripts(&co));
         print!("{}", crate::repo_scripts::new_scripts(&co));
         // A pull request's scripts are in the worktree one stands in, not the connected checkout.

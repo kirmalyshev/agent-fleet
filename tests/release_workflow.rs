@@ -486,26 +486,36 @@ fn a_release_reads_start_md_of_main_against_its_program() {
     );
 }
 
-/// A commit that `main`'s Mac job never reached is tested by the release, as that job tests.
+/// A commit that `main`'s Mac jobs never reached is tested by the release, in one job what they
+/// run in two (#2916).
 #[test]
 fn a_release_publishes_only_after_the_mac_tests_of_its_commit() {
     let (rust, mac) = (workflow("rust"), workflow("mac-test"));
-    let (main, ours) = (job(&rust, "build-macos"), job(&mac, "test"));
-    for name in ["Run tests", "Host install refuses off Linux"] {
-        let of = |text: &str| {
-            let (_, step) = text.split_once(&format!("- name: {name}\n")).expect(name);
-            let step = step.split("\n    #").next().unwrap();
-            step.split("\n    - ")
-                .next()
-                .unwrap()
-                .trim_end()
-                .to_string()
-        };
-        assert_eq!(of(main), of(ours), "{name}");
+    let (unit, rest) = (job(&rust, "mac-unit"), job(&rust, "mac-rest"));
+    let ours = job(&mac, "test");
+    let step = |text: &str, name: &str| {
+        let (_, step) = text.split_once(&format!("- name: {name}\n")).expect(name);
+        let step = step.split("\n    #").next().unwrap();
+        step.split("\n    - ")
+            .next()
+            .unwrap()
+            .trim_end()
+            .to_string()
+    };
+    for (text, run) in [
+        (unit, "run: cargo test --verbose --bins"),
+        (rest, "run: cargo test --verbose --test '*'"),
+        (ours, "run: cargo test --verbose"),
+    ] {
+        assert!(step(text, "Run tests").ends_with(run), "{run}");
     }
-    for same in ["runs-on: macos-26-intel\n", "timeout-minutes: 62\n"] {
-        assert!(main.contains(same) && ours.contains(same), "{same}");
+    let install = "Host install refuses off Linux";
+    assert_eq!(step(rest, install), step(ours, install));
+    for part in [unit, rest, ours] {
+        assert!(part.contains("runs-on: macos-26-intel\n"));
     }
+    // The cache that `mac-rest` saves.
+    assert!(ours.contains("        of: mac-rest\n"));
     let build = workflow("release-build");
     let publish = job(&build, "publish");
     assert!(publish.contains("needs.mac-tested.result == 'success'"));

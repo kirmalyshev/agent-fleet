@@ -2597,7 +2597,7 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, Keep> {
 }
 
 /// A repository's own listing of what stays behind, run when no `[sweep] left` is committed.
-const REPO_LEFT_SH: &str = ".agent-fleet/left.sh";
+pub(crate) const REPO_LEFT_SH: &str = ".agent-fleet/left.sh";
 
 /// The `left` argv, under the same proof as `repo_clean`.
 pub async fn repo_left(dir: &Path) -> Result<Option<Vec<String>>, Keep> {

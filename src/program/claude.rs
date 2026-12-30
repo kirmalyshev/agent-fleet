@@ -65,6 +65,15 @@ pub(super) const CLAUDE: Program = Program {
         sessions: Sessions::Claude,
     },
     version_of: Some(version_of),
+    asking: super::Asking {
+        levels: &[
+            &["--permission-mode", "acceptEdits"],
+            &["--permission-mode", "auto"],
+            &["--dangerously-skip-permissions"],
+        ],
+        signalled: true,
+        questions: &["AskUserQuestion", "ExitPlanMode"],
+    },
     detaching: Some(sessions::DETACHING),
     commands: Commands {
         admin: &[],

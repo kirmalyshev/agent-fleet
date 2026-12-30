@@ -21,7 +21,7 @@ use crate::event::*;
 use crate::host::{Busy, Host};
 use crate::mux::herdr_call;
 use crate::service_unit::Away;
-use crate::state::{SPAWN_EXPIRED, Spawn, State};
+use crate::state::{SPAWN_EXPIRED, Spawn, State, goes_by};
 use std::sync::atomic::Ordering;
 
 mod grok;
@@ -2372,13 +2372,6 @@ async fn held_by_another(host: &Host, agent: &str, pane: &str) -> bool {
     })
 }
 
-/// Whether a pane named `n` is `agent`'s. A succession cut off after its pane rename leaves it
-/// under a `-prev` name while the records still say `agent` (#1356).
-fn goes_by(agent: &str, n: &str) -> bool {
-    let (base, name) = agent.rsplit_once('/').unwrap_or(("", agent));
-    n == name || crate::state::is_prev_of(&format!("{base}/{n}"), agent)
-}
-
 /// Whether a name goes over with this replacement: the coordinator's, a lead's, or one the
 /// request takes.
 fn name_goes_over(state: &State, r: &SpawnRequested) -> bool {
@@ -3556,6 +3549,7 @@ pub(crate) mod tests {
         crate::state::Host {
             session: String::new(),
             with_cleanup: Vec::new(),
+            rotate_refused: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -7294,6 +7288,12 @@ profile = "devin"
     ) -> (Vec<(String, Value)>, SpawnResult) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
+        // agy's spawn asks its version: this stand-in answers, never the machine's program.
+        if kind == "agy" {
+            let bin = crate::tmpdir::base().unwrap().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            crate::write_script(&bin.join("agy"), "#!/bin/sh\necho 1.6.5\n");
+        }
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
         // Only claude needs its browser tools left on here (its browser-off args read a config
@@ -7629,6 +7629,34 @@ profile = "devin"
         s.apply(&answered);
         assert!(close_replaced(&host, &s.spawns[&asked.id], None).await);
         assert!(!stub.calls().contains(&"pane.close".into()));
+    }
+
+    /// #2864: the replaced session is the predecessor, so its close takes its `-prev` pane
+    /// (#1356) as it did; a row per kind of name.
+    #[tokio::test]
+    async fn the_replaced_panes_close_takes_its_own_name_and_a_prev_one() {
+        for (name, closes) in [
+            ("dv-7", true),
+            ("dv-7-prev", true),
+            ("dv-7-prev-2", true),
+            ("dv-7-next", false),
+            ("other", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let got = json!({"result": {"agent":
+                {"name": name, "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+            let (host, stub) = run(dir.path(), &[("agent.get", vec![got])]).await;
+            let [asked, answered] = spawned_old("agent:h/s/dv-7");
+            let mut s = State::default();
+            s.apply(&asked);
+            s.apply(&answered);
+            assert!(close_replaced(&host, &s.spawns[&asked.id], None).await);
+            assert_eq!(
+                stub.calls().contains(&"pane.close".into()),
+                closes,
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ use anyhow::Result;
 
 use super::run;
 use super::stop::Halt;
-use crate::cli::coordinator_move::{NoCoordinator, Refused};
+use crate::cli::coordinator_move::{EarlierRuns, NoCoordinator, Refused};
 use crate::cli::ctx::Ctx;
 use crate::fleet_config::MuxKind;
 use crate::seat::{At, Read, Seat};
@@ -116,13 +116,14 @@ fn services(names: &str) -> String {
 fn test_task(chat: bool) -> &'static str {
     match chat {
         true => {
-            "  If you want it: at the end one small task on your plan of the AI program,
-    to see that the fleet works. With the coordinator in a chat, it waits for
-    your yes there at the steps that act.     yes: --agreed test-task"
+            "  If you want it: at the end one small task on your own subscription to the AI
+    program, to see that the fleet works. With the coordinator in a chat,
+    it waits for your yes there at the steps
+    that act.                                 yes: --agreed test-task"
         }
         false => {
-            "  If you want it: at the end one small task on your plan of the AI program,
-    to see that the fleet works.              yes: --agreed test-task"
+            "  If you want it: at the end one small task on your own subscription to the AI
+    program, to see that the fleet works.     yes: --agreed test-task"
         }
     }
 }
@@ -239,6 +240,16 @@ fn not_moved(why: &str) -> String {
     )
 }
 
+/// [`not_moved`] where an earlier coordinator may still run: `what` of it, and how to end it.
+fn earlier_runs(what: &str) -> String {
+    format!(
+        "  ! the coordinator did not move into T3 Code: {what}.\n\nYour fleet runs all the same, \
+         with the coordinator in herdr. Start no other coordinator.\nOnce the earlier one has \
+         ended, try again, in a terminal:  agent-fleet coordinator move --to t3code\n{}",
+        crate::seat_move::take_off()
+    )
+}
+
 fn home(data: &Path) -> bool {
     matches!(
         crate::seat::read(data),
@@ -269,6 +280,11 @@ pub(super) async fn move_in(ctx: &Ctx) -> Result<bool> {
     if !home(data) || !run::chat_to_do(data)? {
         return Ok(false);
     }
+    // Before it is noted as tried: once the earlier one has ended, the next `setup` moves it.
+    if let Some(what) = crate::cli::coordinator_move::refused_for_setup(ctx).await {
+        println!("\n{}", super::named(&earlier_runs(&what)));
+        return Ok(true);
+    }
     run::note_chat_tried(data)?;
     println!();
     match crate::cli::coordinator_move::into_chat_for_setup(ctx).await {
@@ -279,6 +295,11 @@ pub(super) async fn move_in(ctx: &Ctx) -> Result<bool> {
             Err(Halt::told(NONE_NOW, none_runs(&why)))
         }
         Err(e) if e.is::<Refused>() => Err(refused()),
+        Err(e) if e.is::<EarlierRuns>() => {
+            let what = e.downcast::<EarlierRuns>()?.0;
+            println!("{}", super::named(&earlier_runs(&what)));
+            Ok(true)
+        }
         Err(e) if home(data) => {
             println!("{}", super::named(&not_moved(&format!("{e:#}"))));
             Ok(true)
@@ -328,6 +349,81 @@ mod tests {
         "agent-fleet setup --program claude --agreed work-without-asking".into()
     }
 
+    /// #2828: the move is refused before anything is written, and the next `setup` tries it.
+    #[tokio::test]
+    async fn a_setup_whose_earlier_coordinator_may_still_run_changes_nothing() {
+        use crate::event::{Actor, ActorKind, AgentState, AgentUp, Envelope, Known};
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let store = crate::store::Store::open(&data.join("hub.db")).unwrap();
+        let up = Known::AgentUp(AgentUp {
+            agent: "agent:h/no-such-session/coordinator".into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some("w:1".into()),
+        });
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let me = "agent:h/no-such-session/coordinator";
+        let role = Known::AgentRole(crate::event::AgentRole {
+            agent: me.into(),
+            level: Some(crate::event::Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        let agent = Actor {
+            kind: ActorKind::Agent,
+            id: me.into(),
+        };
+        for (by, body) in [(host, up), (agent, role)] {
+            store
+                .append(&Envelope::new(by, "p", body).into_event())
+                .unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(crate::hub::Hub::new(store).unwrap(), "tok".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        std::fs::write(data.join("token"), "tok").unwrap();
+        let token = data.join("token").to_string_lossy().into_owned();
+        let args = ["agent-fleet", "--hub", &hub, "--token-file", &token];
+        let ctx = Ctx {
+            cli: crate::cli::Cli::try_parse_from(args.into_iter().chain([
+                "--host-name",
+                "h",
+                "ps",
+            ]))
+            .unwrap(),
+            paths: crate::client::Paths { dir: data.into() },
+        };
+        let yes = super::super::Agreed::CoordinatorInT3Code.word();
+        run::note_yes(data, &[yes]).unwrap();
+        assert!(run::chat_to_do(data).unwrap());
+        // A program that keeps no records cannot be asked: its end stays not known.
+        let held = crate::ended::Held {
+            kind: "nothing".into(),
+            pid: 1,
+            started: chrono::Utc::now(),
+            session: "s".into(),
+            folder: data.into(),
+            folder_set: None,
+            program: data.join("x"),
+            sees_shells: true,
+            marks: Default::default(),
+        };
+        crate::ended::unproved::add(data, &held).unwrap();
+
+        assert!(move_in(&ctx).await.unwrap(), "it says that it did not move");
+
+        assert!(run::chat_to_do(data).unwrap(), "still to be done");
+        assert_eq!(crate::seat::read(data), Read::Missing);
+        assert_eq!(crate::seat_move::noted(data), None);
+        server.abort();
+    }
+
     #[test]
     fn the_shortest_stop_asks_for_the_yes_and_the_test() {
         let said = Stop {
@@ -343,8 +439,8 @@ mod tests {
              setup has started nothing yet.\n\nWhat needs you:\n\
              \x20 Your yes: agents that the fleet starts with Claude Code run commands\n\
              \x20   and change files without asking first.\n\n\
-             \x20 If you want it: at the end one small task on your plan of the AI program,\n\
-             \x20   to see that the fleet works.              yes: --agreed test-task\n\n\
+             \x20 If you want it: at the end one small task on your own subscription to the AI\n\
+             \x20   program, to see that the fleet works.     yes: --agreed test-task\n\n\
              What to do next, after their yes, with the words of each yes added:\n\
              \x20   agent-fleet setup --program claude --agreed work-without-asking\n"
         );
@@ -368,7 +464,7 @@ mod tests {
             "yes: --agreed coordinator-in-t3code",
             "yes: --agreed coordinator-in-herdr",
             "yes: --agreed services",
-            "there at the steps that act.     yes: --agreed test-task",
+            "that act.                                 yes: --agreed test-task",
             "gh auth login",
             "Trust your folder:  cd ~/proj && claude",
             "after the terminal step",

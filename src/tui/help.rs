@@ -10,11 +10,11 @@ agent-fleet tui
 g its goal   p its pane   t its task   o on the board: from any row
 Esc   back   q   quit, from the tabs   [ ]   other instance (tui --all)
 
-1 Inbox      Enter opens a question: 1-9 pick, w your own words, n next
+1 Inbox      Enter opens: 1-9 pick, w your own words, A approve, n next
 2 Goals      Enter its questions, t its tasks, L give it to a lead
-3 Agents     m message, R role, H hand over
+3 Agents     Enter its pane, m message, R role, H hand over
 4 Tasks      n new, a assign, d done, u release, x cancel, b block,
-             B unblock, w wait for another task, W no longer
+             B unblock, w wait for another task, W no longer, Enter pane
 6 Work       Worktrees: x remove a free one, K kill what a removed one left
              Resources: L add a limit, U remove the chosen one
              Flow: pull requests that wait for a reviewer

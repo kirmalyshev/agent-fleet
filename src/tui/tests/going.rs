@@ -233,3 +233,133 @@ async fn an_old_key_never_acts() {
         }
     }
 }
+
+#[tokio::test]
+async fn enter_on_an_agent_or_a_task_does_what_p_does() {
+    let (mut app, hub) = with_goals().await;
+    for tab in [Tab::Agents, Tab::Tasks] {
+        for at in 0..app.ids(tab).len() {
+            let mut said = Vec::new();
+            for key in ["p", "⏎"] {
+                app.turn(tab);
+                app.note = None;
+                app.tables[tab as usize].select(Some(at));
+                keys(&mut app, &hub, key).await;
+                said.push(note(&app).to_string());
+            }
+            assert!(!said[0].is_empty() && said[0] == said[1], "{said:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_agent_says_what_holds_it_up() {
+    use crate::event::{AgentState, BlockerRaised};
+    let (mut app, hub) = with_goals().await;
+    let id = agent("checkout-lead");
+    {
+        let mut s = hub[0].state.lock().unwrap();
+        for (task, what) in [
+            (Some("task:shop/11"), "the card terminal is not here"),
+            (None, "the night build"),
+        ] {
+            let raised = Known::BlockerRaised(BlockerRaised {
+                what: what.into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+            });
+            s.apply(&event("checkout-lead", 5, raised, task));
+        }
+        s.agents.get_mut(&id).unwrap().state = AgentState::Blocked;
+    }
+    refresh(&mut app, &hub).await;
+    app.tab = Tab::Agents;
+    assert!(app.choose(Tab::Agents, &id));
+    let shown = drawn(&app, &hub, 120, 40);
+    for want in [
+        "Its program asks something: p goes to its pane.",
+        "Blocked: the card terminal is not here",
+        "Waits for an answer: May a guest order without an address?",
+        "Waits for: the night build",
+    ] {
+        assert!(shown.contains(want), "lacks {want:?}\n{shown}");
+    }
+    // One that works is held up by nothing.
+    (hub[0].state.lock().unwrap().agents.get_mut(&id).unwrap()).state = AgentState::Working;
+    refresh(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 120, 40);
+    assert!(
+        !shown.contains("Waits for") && !shown.contains("Blocked: "),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
+async fn a_goal_stands_once_over_its_own_questions() {
+    let (mut app, hub) = with_goals().await;
+    app.tab = Tab::Goals;
+    let text = "A customer can pay on one page";
+    assert!(app.choose(Tab::Goals, "goal:one-page"));
+    keys(&mut app, &hub, "⏎").await;
+    // Whole above at 120; cut at 80, so the whole of it is still below.
+    for (w, times) in [(120, 1), (80, 2)] {
+        let shown = drawn(&app, &hub, w, 40);
+        assert_eq!(shown.matches(text).count(), times, "{w}\n{shown}");
+    }
+    // Among all questions the row's goal is said below.
+    keys(&mut app, &hub, "1").await;
+    let guest = id_of(&app.state, "May a guest order without an address?");
+    assert!(app.choose(Tab::Inbox, &guest));
+    let shown = drawn(&app, &hub, 120, 40);
+    assert!(shown.contains(&format!("\nFor: {text}")), "{shown}");
+}
+
+/// The list of one goal: `A` opens its approval, and after an answer Esc stays among its rows.
+#[tokio::test]
+async fn an_answer_on_the_list_of_one_goal_stays_with_it() {
+    let (mut app, hub) = with_goals().await;
+    app.tab = Tab::Goals;
+    assert!(app.choose(Tab::Goals, "goal:one-page"));
+    keys(&mut app, &hub, "⏎A").await;
+    assert_eq!(*step(&app), At::Writing(question::For::Approval));
+    keys(&mut app, &hub, "yes⏎y").await;
+    send(&mut app, &hub).await;
+    keys(&mut app, &hub, "⎋").await;
+    assert_eq!(app.of.as_deref(), Some("goal:one-page"));
+    // What a goal itself asks has no approval here.
+    app.turn(Tab::Goals);
+    assert!(app.choose(Tab::Goals, "goal:find"));
+    keys(&mut app, &hub, "⏎A").await;
+    assert!(app.open.is_none());
+    assert_eq!(note(&app), "Answer it on the board: o");
+}
+
+#[tokio::test]
+async fn flow_says_its_times_in_plain_words() {
+    let (mut app, hub) = with_goals().await;
+    let flow = |n, p50, p90| {
+        let d = serde_json::json!({"n": n, "p50": p50, "p90": p90, "p99": p90, "max": p90});
+        serde_json::from_value(serde_json::json!({
+            "lead_min": d, "fix_rounds": 3, "waiting": [], "idle_seat_s": 60
+        }))
+        .unwrap()
+    };
+    app.flow = [
+        ("api".to_string(), flow(0, 0, 0)),
+        ("search".to_string(), flow(4, 130, 400)),
+        ("shop".to_string(), flow(57, 42, 95)),
+    ]
+    .into();
+    app.tab = Tab::Flow;
+    let shown = drawn(&app, &hub, 100, 30);
+    for want in [
+        "api: nothing merged in 7 days",
+        "search: From ready to merged: half within 2 h, nine of ten within 7 h",
+        "shop: From ready to merged: half within 42 min, nine of ten within 95 min",
+    ] {
+        assert!(shown.contains(want), "lacks {want:?}\n{shown}");
+    }
+}

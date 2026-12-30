@@ -79,3 +79,162 @@ impl Quiet {
         }
     }
 }
+
+/// What the fleet typed lately, as `(target, when)`: the calls of this process that send keys.
+static TYPED: std::sync::Mutex<std::collections::VecDeque<(String, DateTime<Utc>)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// How far from the fleet's own typing a read of the terminal is still its: a terminal's time
+/// of last read moves in steps of some seconds.
+const FLEET_KEYS_SLACK: Duration = Duration::seconds(10);
+
+/// How late after the first question the watch may begin and still have seen all of it.
+const WATCH_LATE: Duration = Duration::minutes(1);
+
+/// Notes a multiplexer call that types into a pane, so that it is not taken for a person's.
+pub(crate) fn note_typing(method: &str, params: &serde_json::Value, at: DateTime<Utc>) {
+    let types = matches!(
+        method,
+        "agent.prompt"
+            | "agent.send"
+            | "agent.send_keys"
+            | "pane.send_text"
+            | "pane.send_input"
+            | "pane.send_keys"
+    );
+    let target = params["target"].as_str().or(params["pane_id"].as_str());
+    let Some(target) = target.filter(|_| types) else {
+        return;
+    };
+    let mut typed = TYPED.lock().unwrap();
+    typed.push_back((target.to_string(), at));
+    if typed.len() > 512 {
+        typed.pop_front();
+    }
+}
+
+/// Whether the fleet typed into one of `targets` about `at`.
+pub(crate) fn fleet_typed(targets: &[&str], at: DateTime<Utc>) -> bool {
+    TYPED.lock().unwrap().iter().any(|(target, when)| {
+        targets.contains(&target.as_str()) && (at - *when).abs() <= FLEET_KEYS_SLACK
+    })
+}
+
+/// Per agent at a prompt, what the host saw of a person at its window (#2891). Host memory
+/// only: a restarted host watches anew, and counts the time from there.
+#[derive(Debug)]
+pub(crate) struct Keys {
+    seen: BTreeMap<String, Watched>,
+    /// Since when this host knows what it typed itself.
+    up: DateTime<Utc>,
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self {
+            seen: BTreeMap::new(),
+            up: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Watched {
+    first: DateTime<Utc>,
+    from: DateTime<Utc>,
+    person: Option<DateTime<Utc>>,
+    /// A key that was not the fleet's, or one that cannot be told, since the turn that ended at
+    /// the first question began.
+    began: bool,
+}
+
+impl Keys {
+    /// Since when `id`, whose first question was at `first`, is proven to have been left alone,
+    /// once its terminal is seen last read at `input` at `now`. `by_fleet`: that read was of the
+    /// fleet's own typing. A time that cannot be read is a person's, now. And whether a person
+    /// began the turn that began at `begun`: not known, as of a turn from before this host, is
+    /// a person.
+    pub(crate) fn alone_since(
+        &mut self,
+        id: &str,
+        first: DateTime<Utc>,
+        input: Option<DateTime<Utc>>,
+        by_fleet: bool,
+        now: DateTime<Utc>,
+        begun: Option<DateTime<Utc>>,
+    ) -> (DateTime<Utc>, bool) {
+        let new = || Watched {
+            first,
+            from: now,
+            person: None,
+            began: false,
+        };
+        let up = self.up;
+        let w = self.seen.entry(id.to_string()).or_insert_with(new);
+        if w.first != first {
+            *w = new();
+        }
+        match input {
+            None => w.person = Some(now),
+            Some(at) if at > first && !by_fleet => w.person = w.person.max(Some(at)),
+            Some(_) => {}
+        }
+        let watched = if w.from - first > WATCH_LATE {
+            w.from
+        } else {
+            first
+        };
+        w.began |= begun.is_none_or(|begun| {
+            begun < up || input.is_none_or(|at| !by_fleet && at >= begun - crate::state::TURN_SLACK)
+        });
+        (w.person.map_or(watched, |at| at.max(watched)), w.began)
+    }
+}
+
+#[cfg(test)]
+mod keys_tests {
+    use super::*;
+
+    /// #2891: a person's key starts the time anew, the fleet's ring does not, and a terminal
+    /// that cannot be read counts as a person.
+    #[test]
+    fn only_a_persons_key_or_an_unread_terminal_moves_the_clock() {
+        let first: DateTime<Utc> = "2026-12-29T23:00:00Z".parse().unwrap();
+        let at = |min| first + Duration::minutes(min);
+        let ring = serde_json::json!({ "target": "keys-test" });
+        note_typing("agent.prompt", &ring, at(5));
+        assert!(fleet_typed(&["keys-test"], at(5)));
+        assert!(!fleet_typed(&["keys-test"], at(7)));
+        assert!(!fleet_typed(&["other"], at(5)));
+        let mut keys = Keys {
+            seen: BTreeMap::new(),
+            up: at(-60),
+        };
+        let mut seen = |input, by_fleet, now| {
+            let begun = Some(at(-1));
+            keys.alone_since("a", first, input, by_fleet, now, begun).0
+        };
+        assert_eq!(seen(Some(first), false, at(0)), first);
+        assert_eq!(seen(Some(at(5)), true, at(5)), first, "the host's ring");
+        assert_eq!(seen(Some(at(8)), false, at(9)), at(8), "a person's key");
+        assert_eq!(seen(None, false, at(12)), at(12), "unreadable");
+        // A host that began to watch late, as after a restart, counts from there.
+        let began = |up, input, by_fleet| {
+            let mut keys = Keys {
+                seen: BTreeMap::new(),
+                up,
+            };
+            keys.alone_since("a", first, input, by_fleet, at(20), Some(at(-1)))
+        };
+        assert_eq!(began(at(-60), Some(first), false).0, at(20));
+        // Who began the turn: a person's key does, the fleet's does not, and a turn from
+        // before this host is not known.
+        assert!(began(at(-60), Some(at(-1)), false).1);
+        assert!(!began(at(-60), Some(at(-1)), true).1);
+        assert!(!began(at(-60), Some(at(-9)), false).1, "an older key");
+        assert!(
+            began(first, Some(at(-9)), false).1,
+            "a host that came later"
+        );
+    }
+}

@@ -4,6 +4,7 @@ title = "Oh My Pi"
 offered = "alone"
 # Shift+Enter types Ctrl+J: its `tui.input.newLine` binding has it.
 newline = "\n"
+levels = [["--approval-mode", "write"], ["--approval-mode", "yolo"]]
 
 [coordinator]
 args = ["--append-system-prompt", "{prompt}", "{opening}"]

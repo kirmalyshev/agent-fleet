@@ -468,7 +468,7 @@ impl Ctx {
 
     /// The hub's state, asked again after a pause while the hub is up but does not answer:
     /// folding the replica in its place costs a core and slows that hub further (#2030).
-    async fn state_waiting(&self) -> Result<State> {
+    pub(crate) async fn state_waiting(&self) -> Result<State> {
         let client = self.client()?;
         for pause in SLOW_HUB_PAUSES {
             match client.state_within(SLOW_HUB).await {

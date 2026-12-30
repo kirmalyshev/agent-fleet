@@ -22,6 +22,7 @@ const row = (slug: string, project: string, text: string, done: number, all: num
   id: `goal:${slug}`,
   project,
   text,
+  version: 3,
   mark: 'working',
   tasks: {done, all, blocked: 0},
   moved: ago(moved),
