@@ -89,6 +89,18 @@ pub struct PermissionAsks {
     /// A tell of this life went out.
     #[serde(default)]
     pub told: bool,
+    /// It asked for a sandbox it did not get, so it asks at each command (#2890).
+    #[serde(default)]
+    pub unsandboxed: bool,
+}
+
+/// The last start on a host that asked for a sandbox it did not get (#2890).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NoSandbox {
+    pub agent: String,
+    /// The program's own words.
+    pub why: String,
+    pub at: DateTime<Utc>,
 }
 
 /// What a tell of them starts its reference with.
@@ -207,6 +219,34 @@ impl State {
         let question = Program::of(program).is_some_and(|p| p.asking.questions.contains(&tool));
         if question && let Some(asks) = self.asks_of(agent) {
             keep(&mut asks.questions, ts);
+        }
+    }
+
+    /// The host read the start of `agent`'s log: `why` it has no sandbox, or `None` that it
+    /// has one, which clears what an earlier start of its host said.
+    pub(super) fn note_sandbox(&mut self, agent: &str, why: Option<&str>, at: DateTime<Utc>) {
+        let Some(a) = self.agents.get(agent) else {
+            return;
+        };
+        let (host, born) = (a.host.clone(), State::ulid_ts(&a.life));
+        match why {
+            Some(why) => {
+                let record = NoSandbox {
+                    agent: agent.to_string(),
+                    why: why.to_string(),
+                    at,
+                };
+                self.no_sandbox.insert(host, record);
+                if let Some(asks) = self.asks_of(agent) {
+                    asks.unsandboxed = true;
+                }
+            }
+            // One that started before the record says nothing of the host since.
+            None => {
+                if self.no_sandbox.get(&host).is_some_and(|n| born > n.at) {
+                    self.no_sandbox.remove(&host);
+                }
+            }
         }
     }
 
