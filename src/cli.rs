@@ -858,7 +858,7 @@ pub(crate) enum Cmd {
     },
     /// Hand an agent's issue, branch and existing worktree to a new agent of `--to`
     /// (default: its profile's fallback; a domain lead whose profile has none keeps its own),
-    /// then close the replaced agent's pane and workspace.
+    /// then close the replaced agent's pane and workspace. `--dry-run` only says what it would do.
     Handoff {
         /// The agent: a name or full id with a spawn record.
         agent: String,
@@ -883,6 +883,10 @@ pub(crate) enum Cmd {
         /// while the branch is checked out in a live tree.
         #[arg(long)]
         fresh: bool,
+        /// Print what would be asked for (profile, model, host, worktree and the brief) or why it
+        /// is refused; write nothing and ask for nothing. The host may still refuse the real one.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Close an agent and retire its worktree, locked: real uncommitted changes stop the
     /// retire and are shown to you and the agent's lead until `--decide` says stash (a patch
@@ -1500,14 +1504,15 @@ pub(crate) enum RepoCmd {
         /// `owner/repo` [default: every connected one].
         repo: Option<String>,
     },
-    /// Which of the scripts the fleet calls (`.agent-fleet/ready.sh`, `retire.sh`, `clean.sh`,
-    /// `left.sh`) a repository has, and why one is not usable. Runs none of them.
+    /// Which command of a repository the fleet uses to prepare a new worktree, clean up after a
+    /// worktree, clean leftovers and list what is left, and why one cannot be used. "Not known":
+    /// the fleet uses none, and the repository may still have one. Runs none of them.
     Check {
         /// `owner/repo` [default: every connected one, and the checkout you stand in].
         repo: Option<String>,
     },
     /// Have one of your agents analyse how a repository cleans up and propose changes to its own
-    /// tools: it builds only what the owner accepts, in a draft pull request. `--print` and `--write` give you their starting points instead.
+    /// tools: it is asked to build only what the owner accepts, in a draft pull request. `--print` and `--write` give you their starting points instead.
     #[command(group(clap::ArgGroup::new("what").args(["print", "write"])))]
     Sample {
         /// `owner/repo` [default: the checkout you stand in].
@@ -1873,8 +1878,12 @@ pub(crate) enum HookCmd {
     Bash {
         /// The call is Grok Build's: one whose tool or command this does not recognise is
         /// refused, not passed.
-        #[arg(long)]
+        #[arg(long, group = "payload")]
         grok: bool,
+        /// The call is Antigravity's: a refusal is JSON on stdout with exit 0, and a call that
+        /// passes prints nothing.
+        #[arg(long, group = "payload")]
+        agy: bool,
     },
     /// Claude Code status-line command: records the `rate_limits` it is fed for the host to
     /// publish as `agent.quota`, then runs an optional wrapped command on the same stdin and

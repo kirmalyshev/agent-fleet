@@ -27,14 +27,14 @@ pub(crate) mod view;
 pub(crate) use herdr::{
     HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
 };
-pub(crate) use joined::{Away, Joined, SEAT_PANE, chat_at_work, find_t3, times_shown};
+pub(crate) use joined::{Away, HeldUp, Joined, SEAT_PANE, chat_at_work, find_t3, times_shown};
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
 #[cfg(test)]
 pub(crate) use t3code::tests::{SIGNED_OUT, serve, signed_out};
 pub(crate) use t3code::{
     Chat, Chats, FirstRun, Ledger as T3Ledger, RunFailures, Settings as T3Settings, T3Code,
 };
-pub(crate) use tmux::{Tmux, server_gone as tmux_server_gone};
+pub(crate) use tmux::{Tmux, server_gone as tmux_server_gone, server_name as tmux_server_name};
 
 /// What a thread with no screen says of a question to the person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

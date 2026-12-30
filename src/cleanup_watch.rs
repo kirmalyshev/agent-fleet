@@ -165,7 +165,7 @@ pub fn card(reason: Reason, seen: &Seen, host: &str) -> Card {
         Reason::Fails => ("its cleanup fails", RAN),
         Reason::Leftovers => ("its cleanup leaves things behind", RAN),
         Reason::Missing => (
-            "it has no cleanup of its own, and things stay",
+            "the fleet uses no cleanup command there, and things stay",
             "The fleet looked at what stays behind.",
         ),
     };
@@ -184,7 +184,8 @@ pub fn card(reason: Reason, seen: &Seen, host: &str) -> Card {
     }
     context.push(format!(
         "On \"{WRITE}\": `agent-fleet repo sample {repo} --yes` starts one of your agents, which \
-         analyses read-only and proposes; it builds only what you accept, in a draft pull request."
+         is asked to read and propose first, and to build only what you accept, in a draft pull \
+         request."
     ));
     Card {
         question: format!("{repo} on {host}: {what}. Have an agent analyse it?"),
@@ -273,11 +274,11 @@ mod tests {
             context,
         } = card(Reason::Leftovers, &seen, "h");
         assert_eq!(why, RAN);
-        assert_ne!(
-            card(Reason::Missing, &seen, "h").why,
-            RAN,
-            "there is none to run"
-        );
+        let missing = card(Reason::Missing, &seen, "h");
+        assert_ne!(missing.why, RAN, "there is none to run");
+        // Not "knows of": it may have seen a `./dev clean` (#2895).
+        let said = "o/r on h: the fleet uses no cleanup command there, and things stay.";
+        assert!(missing.question.starts_with(said), "{}", missing.question);
         assert!(
             question.starts_with("o/r on h: its cleanup leaves"),
             "{question}"

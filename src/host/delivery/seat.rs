@@ -211,6 +211,7 @@ mod tests {
         let (now, lines) = (says.clone(), sent.clone());
         // While this file is there, the look before a send gives the taken chat back.
         let (give_back, taken) = (dir.join("give-back"), crate::mux::taken::path(dir));
+        let fail_read = dir.join("fail-read");
         let (url, _) = crate::mux::serve(move |tool, args| {
             let (listed, mut read) = now.lock().unwrap().clone();
             let text = std::fs::read_to_string(&lines).unwrap_or_default();
@@ -230,6 +231,8 @@ mod tests {
                     };
                     json!({"nextCursor": null, "threads": threads})
                 }
+                // One read of the thread fails.
+                _ if std::fs::remove_file(&fail_read).is_ok() => return None,
                 _ => {
                     if args["limit"] == json!(1) && give_back.exists() {
                         std::fs::write(&taken, r#"{"version":1,"chats":[]}"#).unwrap();
@@ -490,6 +493,49 @@ mod tests {
         *says.lock().unwrap() = idle();
         host.inventory().await.unwrap();
         assert_eq!(host.cfg.mux.coordinator_away(), None);
+    }
+
+    /// #2828: launched, and T3 Code has begun no run of it: slow, and nothing was refused.
+    #[tokio::test]
+    async fn a_new_chat_whose_first_turn_begins_late_is_not_called_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let says_of = |status: &str| {
+            (
+                json!({"status": status, "waitingForInput": false}),
+                json!({"status": status, "pendingRequestCount": 0}),
+            )
+        };
+        let (host, says) = seated(dir.path(), says_of("idle"), "").await;
+        let file = crate::seat::path(dir.path());
+        let mut seat: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        seat["state"] = "starting".into();
+        seat["word"] = "w".into();
+        seat.as_object_mut().unwrap().remove("thread");
+        std::fs::write(&file, seat.to_string()).unwrap();
+        crate::seat::launched(dir.path(), "a", "mcp:chat").unwrap();
+        // A read that failed says nothing: not that it began, and so not that it stopped.
+        std::fs::write(dir.path().join("fail-read"), "").unwrap();
+        host.inventory().await.unwrap();
+        assert!(!dir.path().join("fail-read").exists(), "the read was made");
+        assert_eq!(host.cfg.mux.coordinator_away(), None, "one read failed");
+        host.say_held_up();
+        for (status, away) in [
+            ("idle", None),
+            ("queued", None),
+            ("running", None),
+            ("interrupted", Some(crate::mux::Away::NewRefused)),
+        ] {
+            *says.lock().unwrap() = says_of(status);
+            host.inventory().await.unwrap();
+            assert_eq!(host.cfg.mux.coordinator_away(), away, "{status}");
+            host.say_held_up();
+            host.say_held_up();
+        }
+        // Each once, for the command that waits: it goes on at the first, and ends at the other.
+        let log = crate::seat_move::said(dir.path());
+        let want = [crate::seat_move::NOT_BEGUN, crate::state::AWAY_NEW_REFUSED];
+        assert_eq!(log.lines().collect::<Vec<_>>(), want);
     }
 
     /// T3 Code keeps a line it queued through a restart of the app and runs it with the next
