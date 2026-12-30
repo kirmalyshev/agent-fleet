@@ -11150,6 +11150,70 @@ console.log("ok");
         assert_eq!(at(ANSWER_SHOWN), json!([]));
     }
 
+    /// #2884: a chat's early report turns Failed with its own task, and with no later one.
+    #[test]
+    fn a_reported_chat_line_follows_its_own_tasks_alone() {
+        for own_fails in [true, false] {
+            let mut h = hub();
+            let root = "agent:h/s/root";
+            let a = "agent:h/s/a";
+            let chat = "agent:h/chat/1a2b";
+            let role = declares(root, Level::RootCoordinator, None);
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+            presence(&mut h, root, Some(AgentState::Idle));
+            presence(&mut h, a, Some(AgentState::Idle));
+            let tell = |h: &mut Hub, from: &str, to: &str, kind: &str, reference: &str| {
+                let body = Known::MsgSent(event::MsgSent {
+                    to: to.into(),
+                    kind: kind.into(),
+                    reference: reference.into(),
+                    text: "do it".into(),
+                    closes: Vec::new(),
+                    group: None,
+                    answer_by: None,
+                });
+                let e = Envelope::new(agent(from), "s", body);
+                let id = e.id.clone();
+                h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+                id
+            };
+            let assign = |h: &mut Hub, task: &str| {
+                let body = Known::TaskAssigned(event::TaskAssigned {
+                    agent: a.into(),
+                    lead: None,
+                    expect: None,
+                });
+                let e = Envelope::new(agent(a), "s", body).task(task);
+                let id = e.id.clone();
+                h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+                id
+            };
+            let end = |h: &mut Hub, task: &str, attempt: &str, state| {
+                let body = Known::TaskState(event::TaskStateChanged {
+                    state,
+                    reason: None,
+                });
+                let e = Envelope::new(agent(a), "s", body).task(task).re(attempt);
+                h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+            };
+            let task = tell(&mut h, chat, event::COORDINATOR, BOARD_TASK, "chat:1a2b");
+            tell(&mut h, root, a, "GO", &task);
+            let own = assign(&mut h, "task:o/r#1");
+            tell(&mut h, root, event::BOARD_ACTOR, "DONE", &task);
+            let later = assign(&mut h, "task:o/r#2");
+            let word =
+                |h: &Hub| h.given(chrono::Utc::now())["chats"]["tasks"][0]["outcome"].clone();
+            assert_eq!(word(&h), "answered");
+            let (own_end, later_end) = match own_fails {
+                true => (event::TaskState::Failed, event::TaskState::Completed),
+                false => (event::TaskState::Completed, event::TaskState::Failed),
+            };
+            end(&mut h, "task:o/r#1", &own, own_end);
+            end(&mut h, "task:o/r#2", &later, later_end);
+            assert_eq!(word(&h), if own_fails { "failed" } else { "answered" });
+        }
+    }
+
     /// #2884: the coordinator passes a board task on, the work ends, and it reports the result.
     #[test]
     fn a_board_task_takes_a_report_after_its_work_ended() {

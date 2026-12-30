@@ -9947,17 +9947,6 @@
                   "const": "answered",
                   "type": "string"
                 },
-                "word": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/Outcome"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "description": "The line's word as the report found its work: later work does not change it. None in\na report folded before #2884."
-                },
                 "words": {
                   "type": "string"
                 }
@@ -12852,17 +12841,6 @@
             "started"
           ],
           "type": "object"
-        },
-        "Outcome": {
-          "description": "What can be said of the work. `Unlinked` is not `Done`: nothing is known.",
-          "enum": [
-            "unlinked",
-            "working",
-            "done",
-            "failed",
-            "answered"
-          ],
-          "type": "string"
         },
         "Owed": {
           "description": "One question between two agents here, keyed by the id of its `msg.sent`.",

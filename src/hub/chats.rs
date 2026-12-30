@@ -61,14 +61,9 @@ impl Hub {
                     phase: GivenPhase::Open,
                     ..w.clone()
                 };
-                let outcome = match &w.phase {
-                    // Fixed at the report (#2884).
-                    GivenPhase::Answered { word: Some(_), .. } => self.state.line_outcome(w),
-                    // A report folded before that keeps no word.
-                    _ => match self.state.outcome_of(&without_report) {
-                        Outcome::Failed => Outcome::Failed,
-                        _ => self.state.outcome_of(w),
-                    },
+                let outcome = match self.state.outcome_of(&without_report) {
+                    Outcome::Failed => Outcome::Failed,
+                    _ => self.state.outcome_of(w),
                 };
                 let report = match &w.phase {
                     GivenPhase::Answered { words, .. } => Some(words),

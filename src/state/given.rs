@@ -69,10 +69,6 @@ pub enum GivenPhase {
         /// Who reported, kept for `setup`'s test alone: its card is that coordinator's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
-        /// The line's word as the report found its work: later work does not change it. None in
-        /// a report folded before #2884.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        word: Option<Outcome>,
     },
 }
 
@@ -82,7 +78,6 @@ enum Move {
         words: String,
         at: DateTime<Utc>,
         by: Option<String>,
-        word: Option<Outcome>,
     },
 }
 
@@ -94,20 +89,7 @@ impl GivenPhase {
     fn next(&self, m: Move) -> Option<Self> {
         match (self, m) {
             (Self::Open, Move::Link) => Some(Self::Open),
-            (
-                Self::Open,
-                Move::Answer {
-                    words,
-                    at,
-                    by,
-                    word,
-                },
-            ) => Some(Self::Answered {
-                words,
-                at,
-                by,
-                word,
-            }),
+            (Self::Open, Move::Answer { words, at, by }) => Some(Self::Answered { words, at, by }),
             (Self::Answered { .. }, _) => None,
         }
     }
@@ -173,7 +155,7 @@ pub struct Linked {
 }
 
 /// What can be said of the work. `Unlinked` is not `Done`: nothing is known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Outcome {
     Unlinked,
@@ -228,15 +210,9 @@ impl State {
                 let Some(id) = self.given_named(&m.reference).map(|(id, _)| id.clone()) else {
                     return;
                 };
-                let word = self.given_work.get(&id).map(|w| self.word_now(w));
                 if let Some(work) = self.given_work.get_mut(&id)
                     && let by = work.is_setup_test().then(|| e.actor.id.clone())
-                    && let Some(next) = work.phase.next(Move::Answer {
-                        words,
-                        at,
-                        by,
-                        word,
-                    })
+                    && let Some(next) = work.phase.next(Move::Answer { words, at, by })
                 {
                     work.phase = next;
                 }
@@ -295,7 +271,8 @@ impl State {
                     return;
                 }
                 for work in self.given_work.values_mut() {
-                    // The report closes the links, a board task's and a chat's alike.
+                    // The report closes the set of tasks, a board task's and a chat's alike;
+                    // those in it are followed on.
                     if work.waits_for_report() || !work.phase.is_open() {
                         continue;
                     }
@@ -493,30 +470,21 @@ impl State {
         }
     }
 
-    /// The word of a given task's line: the work's own until a report, then the one kept with it.
+    /// The word of a board task's line. A reported one says how its tasks ended, and answered
+    /// while one of them is open or where it has none (#2884). No task joins them after the
+    /// report, so later work does not change it.
     pub fn line_outcome(&self, work: &GivenWork) -> Outcome {
-        match work.phase {
-            GivenPhase::Answered {
-                word: Some(word), ..
-            } => word,
-            _ => self.outcome_of(work),
+        let outcome = self.outcome_of(work);
+        if outcome != Outcome::Answered {
+            return outcome;
         }
-    }
-
-    /// The word a report that comes now leaves on the line: the work's own once it has ended,
-    /// answered with a linked task still open or none at all (#2884). A chat's says of a failed
-    /// task also beside an open one (#2192).
-    fn word_now(&self, work: &GivenWork) -> Outcome {
         let states: Vec<TaskState> = work
             .agents
             .values()
             .flat_map(|l| &l.tasks)
             .filter_map(|t| self.tasks.get(t).map(|t| t.state()))
             .collect();
-        let failed = |s: &TaskState| matches!(s, TaskState::Failed | TaskState::Canceled);
-        if work.chat.is_some() && states.iter().any(failed) {
-            Outcome::Failed
-        } else if states.is_empty() || states.iter().any(|s| !s.is_terminal()) {
+        if states.is_empty() || states.iter().any(|s| !s.is_terminal()) {
             Outcome::Answered
         } else if states.iter().all(|s| *s == TaskState::Completed) {
             Outcome::Done
@@ -573,16 +541,25 @@ impl State {
             }
             !(w.waits_for_report() && w.waits_since.is_some_and(|at| now - at >= REPORT_KEPT))
         });
-        let rank = |w: &GivenWork| match reported_at(w) {
-            Some(at) if now - at >= ANSWER_SHOWN => 0,
-            Some(_) => 1,
-            None if w.waits_for_report() => 2,
-            None => 3,
-        };
         // Each kind has its own bound: a chat's never pushes a board task out.
         for chat in [false, true] {
             let of_kind = |w: &GivenWork| w.chat.is_some() == chat;
             while self.given_work.values().filter(|w| of_kind(w)).count() > MAX_GIVEN_WORK {
+                // A chat's report in its day outlives an open chat task at rest: its work
+                // ended, or none was started for it in a day.
+                let rank = |w: &GivenWork| match reported_at(w) {
+                    Some(at) if now - at >= ANSWER_SHOWN => 0,
+                    Some(_) if w.chat.is_none() => 1,
+                    Some(_) => 3,
+                    None if w.waits_for_report() => 2,
+                    None if w.chat.is_some()
+                        && !self.unfinished(w)
+                        && (!w.agents.is_empty() || now - w.since >= ANSWER_SHOWN) =>
+                    {
+                        2
+                    }
+                    None => 4,
+                };
                 let Some(id) = self
                     .given_work
                     .iter()
@@ -957,30 +934,44 @@ mod tests {
         );
     }
 
-    /// One rule for both: the report closes a chat's links and fixes its word.
+    /// One rule for both: the report closes a chat's set of tasks too.
     #[test]
-    fn a_reported_chat_task_takes_no_later_work_and_keeps_its_word() {
+    fn a_reported_chat_task_takes_no_later_task() {
         let (mut s, t) = chat_given();
         s.apply(&tell(ROOT, LEAD, "GO", &t));
-        let first = assign(&mut s, LEAD, "task:o/r#1");
-        finish(&mut s, LEAD, "task:o/r#1", &first, TaskState::Completed);
+        assign(&mut s, LEAD, "task:o/r#1");
         s.apply(&report(ROOT, &t, 5));
-        let later = assign(&mut s, LEAD, "task:o/r#2");
-        finish(&mut s, LEAD, "task:o/r#2", &later, TaskState::Failed);
-        assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Done);
+        assign(&mut s, LEAD, "task:o/r#2");
         assert_eq!(s.given_work[&t].agents[LEAD].tasks.len(), 1);
     }
 
+    /// Past the bound a chat's report of today outlives an open task at rest, and a task just
+    /// handed in outlives the report.
     #[test]
-    fn reported_chat_tasks_go_before_an_older_one_that_is_not() {
-        let (mut s, old) = chat_given();
-        for i in 1..=MAX_GIVEN_WORK {
+    fn a_fresh_chat_report_outlives_open_chat_tasks_at_rest() {
+        let (mut s, reported) = chat_given();
+        s.apply(&report(ROOT, &reported, 5));
+        let hand_in = |s: &mut State, i: usize| {
             let task = tell(CHAT, "coordinator", BOARD_TASK, &format!("chat:{i}"));
             s.apply(&task);
-            s.apply(&report(ROOT, &task.id, 5));
+            task.id
+        };
+        let idle: Vec<String> = (1..MAX_GIVEN_WORK).map(|i| hand_in(&mut s, i)).collect();
+        for id in &idle {
+            s.given_work.get_mut(id).unwrap().since -= ANSWER_SHOWN;
         }
-        assert!(s.given_work.contains_key(&old));
+        hand_in(&mut s, MAX_GIVEN_WORK);
+        assert!(s.given_work.contains_key(&reported));
         assert_eq!(s.given_work.len(), MAX_GIVEN_WORK);
+
+        let (mut s, first) = chat_given();
+        s.apply(&report(ROOT, &first, 5));
+        for i in 1..MAX_GIVEN_WORK {
+            let id = hand_in(&mut s, i);
+            s.apply(&report(ROOT, &id, 5));
+        }
+        let new = hand_in(&mut s, MAX_GIVEN_WORK);
+        assert!(s.given_work.contains_key(&new));
     }
 
     /// #2884: the report is taken whenever it comes; the word is the work's once it has ended.
@@ -996,9 +987,21 @@ mod tests {
         assert_eq!(s.refuses_board_answer(&said), None);
         s.apply(&said);
         assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Answered);
-        let held = s.tasks["task:o/r#2"].attempt().unwrap().to_string();
-        finish(&mut s, LEAD, "task:o/r#2", &held, TaskState::Failed);
+    }
+
+    /// A report that comes while its own work runs says how that work ends, once it has.
+    #[test]
+    fn an_early_report_follows_the_tasks_it_found_and_no_later_one() {
+        let (mut s, t) = given();
+        s.apply(&tell(ROOT, LEAD, "GO", &t));
+        let own = assign(&mut s, LEAD, "task:o/r#1");
+        s.apply(&report(ROOT, &t, 5));
         assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Answered);
+        let later = assign(&mut s, LEAD, "task:o/r#2");
+        finish(&mut s, LEAD, "task:o/r#1", &own, TaskState::Failed);
+        assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Failed);
+        finish(&mut s, LEAD, "task:o/r#2", &later, TaskState::Completed);
+        assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Failed);
     }
 
     #[test]
