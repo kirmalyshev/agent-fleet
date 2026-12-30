@@ -1287,6 +1287,7 @@ mod tests {
             .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        crate::wait_named(child.id(), "claude");
         let got = crate::platform::glance(child.id());
         let listed = names().map(|mut all| all.remove(&child.id()));
         child.kill().unwrap();

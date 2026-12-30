@@ -1329,6 +1329,8 @@ mod tests {
         };
         let mut agent = start(&claude);
         let mut plain = start(std::path::Path::new("/bin/bash"));
+        crate::wait_named(agent.id(), "claude");
+        crate::wait_named(plain.id(), "bash");
         let me = std::process::id();
         assert!(still_under(me, agent.id()));
         assert!(
