@@ -213,7 +213,11 @@ async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
         Err(_) if eyes.said(card) != Some(Said::Delete) => return None,
         Err(Idle::Waits { .. }) => "it was used since the card".into(),
         Err(Idle::Owned(why)) => why,
-        Err(Idle::Keep(why) | Idle::RanPast(why)) => why.to_string(),
+        Err(Idle::Keep(why) | Idle::RanPast(why)) => match why.to_string() {
+            // The rule's own word, said to a person.
+            w if w == "dirty" => "it has uncommitted changes".into(),
+            w => w,
+        },
         Err(Idle::Ready { .. }) => return None,
     };
     stays(why)
