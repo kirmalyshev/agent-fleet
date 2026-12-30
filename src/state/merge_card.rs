@@ -83,7 +83,23 @@ pub(crate) fn wants_note(option: &str) -> bool {
         && !has("без изменени", false)
 }
 
+/// How `ask` marks the yes of a merge card: the merge's refusal and the warning of a card without
+/// a mark both print it. `head` is `<owner/repo>#<n>@<full sha>`.
+pub(crate) fn mark_flags(option: &str, head: &str) -> String {
+    format!("--merge-yes \"{option}\" --head {head}")
+}
+
 impl MergeYes {
+    /// Whether both marks ask for the same merges at the same heads, in any order.
+    pub(crate) fn same_merges(&self, other: &MergeYes) -> bool {
+        let merges = |m: &MergeYes| -> BTreeSet<_> {
+            (m.merges.iter())
+                .map(|m| (m.repo.to_lowercase(), m.pr, m.head.to_lowercase()))
+                .collect()
+        };
+        merges(self) == merges(other)
+    }
+
     /// Whether `answer` is the marked option, to the letter: the press the page posts.
     pub(crate) fn is_yes(&self, answer: &str) -> bool {
         answer == self.option

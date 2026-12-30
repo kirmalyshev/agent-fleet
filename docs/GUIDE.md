@@ -2298,7 +2298,9 @@ merge approval, money, access, any other or no rule, and a host's escalation hav
 answer is marked as a question that should not have come (`avoidable` in `agent-fleet ask log`);
 no other answer says anything about that, so nothing adds to the "needed" count since #2881.
 Before it a tick that was on until taken off marked every answer, "avoidable" also when nobody
-touched it. When the answer came
+touched it. A card that asks for a merge
+marks the option that is your yes (`ask --merge-yes "<option>" --head <owner/repo>#<n>@<full sha>`):
+pressing it approves exactly those merges at those heads, any other answer none. When the answer came
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a merge, a

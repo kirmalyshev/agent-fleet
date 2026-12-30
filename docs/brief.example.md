@@ -34,6 +34,8 @@ Rules:
   - owner/repo#102 two-way sync: users edit fields, the other side gets the change
   All are green and need one approval. This only asks for reviews; nothing merges.
   ```
+  A merge card marks its yes, or a press on the board approves no merge:
+  `--merge-yes "<that option>" --head <owner/repo>#<n>@<full sha>`, one `--head` per merge.
   A command for the operator goes into `--run "<command>"` (repeatable), never into the
   question; the question says what it does in plain words.
 - A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the

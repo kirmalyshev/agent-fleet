@@ -160,8 +160,9 @@ async fn operators_yes(
     let (repo, n) = (a.repo, a.pr);
     let all = cards(state, repo, n);
     let name = state.pr_reference(repo, n);
+    let mark = crate::state::mark_flags("Merge it", &format!("{name}@{head}"));
     let card = format!(
-        "`agent-fleet ask <task> \"Merge {name} at {head}?\" --ref {name} --rule \"{RULE}\" --why \"...\"`"
+        "`agent-fleet ask <task> \"Merge {name}: <what it does>?\" --rule \"{RULE}\" --why \"...\" --option \"Merge it\" --option \"Do not merge\" {mark}`"
     );
     // What a user sees is the lead's to judge. A merge card says it is such a change, whatever
     // its head and answer: from then on it needs the yes at this head.
@@ -546,23 +547,40 @@ mod tests {
                 state.numbers_apart.insert("o/r".into());
             }
             let said = held(&state, "o/r", 7, HEAD).await.unwrap_err().to_string();
-            let question = said.split('"').nth(1).unwrap();
-            let reference = said
-                .split("--ref ")
-                .nth(1)
-                .unwrap()
-                .split(' ')
-                .next()
-                .unwrap();
+            let command = said.split('`').nth(1).unwrap();
+            // The odd parts between the quotes are one argument each.
+            let args = (command.split('"').enumerate()).flat_map(|(i, part)| match i % 2 {
+                1 => vec![part],
+                _ => part.split_whitespace().collect(),
+            });
+            let cli = crate::cli::Cli::try_parse_from(args).unwrap();
+            let crate::cli::Cmd::Ask {
+                question: Some(question),
+                options,
+                merge_yes: Some(option),
+                heads,
+                ..
+            } = cli.cmd
+            else {
+                panic!("{said}");
+            };
+            let [(reference, merge)] = &heads[..] else {
+                panic!("{said}");
+            };
             assert_eq!(reference, name, "{said}");
-            assert_eq!(question, format!("Merge {name} at {HEAD}?"));
             for e in a_card("a1", "this head", "yes", 0) {
                 let mut raw = serde_json::to_value(&e).unwrap();
                 if raw["type"] == "ask.raised" {
-                    raw["data"]["question"] = question.into();
-                    raw["data"]["reference"] = reference.into();
+                    let data = &mut raw["data"];
+                    data["question"] = question.as_str().into();
+                    data["reference"] = reference.as_str().into();
+                    data["options"] = serde_json::json!(options);
+                    data["merge_yes"] = serde_json::json!({"option": option, "merges": [merge]});
+                    let card = serde_json::from_value(data.clone()).unwrap();
+                    assert_eq!(state.refuses_merge_yes(&card), None, "{said}");
                 } else {
-                    raw["data"]["approves"] = question.into();
+                    raw["data"]["approves"] = question.as_str().into();
+                    raw["data"]["answer"] = option.as_str().into();
                 }
                 state.apply(&serde_json::from_value(raw).unwrap());
             }
