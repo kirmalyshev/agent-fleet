@@ -4,6 +4,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -115,7 +116,11 @@ fn colour() -> bool {
     std::io::stdout().is_terminal()
 }
 
+/// Whether this run has asked its person anything since it said the lines of [`chat::CLEANS`].
+static ASKED: AtomicBool = AtomicBool::new(false);
+
 fn ask(question: &str, default: &str) -> Result<String> {
+    ASKED.store(true, Relaxed);
     print!("{question} [{default}]: ");
     std::io::stdout().flush()?;
     let mut said = String::new();
@@ -1263,6 +1268,52 @@ fn next_command(typed: &[String], instance: &str, choice: &Choice) -> String {
     words.join(" ")
 }
 
+/// What decides whether `setup` waits after the lines of [`chat::CLEANS`] (#2957).
+struct Pause {
+    /// A person at a terminal, in and out.
+    person: bool,
+    /// They were asked something after the lines: there they could stop. A question before them,
+    /// as the one for the repository, is no such chance.
+    asked: bool,
+    /// `--agreed` was given.
+    agreed: bool,
+    /// A host of this fleet runs here.
+    host: bool,
+    /// An earlier run is on record: it waited, or had no need to.
+    again: bool,
+}
+
+impl Pause {
+    fn due(&self) -> bool {
+        self.person && !(self.asked || self.agreed || self.host || self.again)
+    }
+}
+
+/// Says what the fleet cleans up. Only a question from here on is a chance to stop.
+fn say_cleans() {
+    println!("{}\n", chat::CLEANS);
+    ASKED.store(false, Relaxed);
+}
+
+/// Waits for Enter alone: a typed "no" is no yes, and neither is the end of the input.
+fn wait_for_enter() -> Result<()> {
+    loop {
+        print!("Press Enter to go on, Ctrl-C to stop: ");
+        std::io::stdout().flush()?;
+        let mut said = String::new();
+        if std::io::stdin().read_line(&mut said)? == 0 {
+            println!();
+            return Err(Halt::person(
+                "setup has started nothing yet",
+                "press Enter where it asks, to go on",
+            ));
+        }
+        if said.trim().is_empty() {
+            return Ok(());
+        }
+    }
+}
+
 /// What a new fleet needs from its person before anything starts (#2227). `person` reads the
 /// output and is asked in place; anyone else is stopped once, with everything in it.
 #[allow(clippy::too_many_arguments)]
@@ -1328,6 +1379,7 @@ fn before_a_new_fleet(
         || start.is_some()
         || choice.open.is_some();
     if !open {
+        say_cleans();
         return Ok(());
     }
     let unasked = match unasked {
@@ -2417,8 +2469,8 @@ pub(crate) async fn run(
 /// Says once in a run that agents here get no memory or process limit, where they get none: among
 /// the marked lines, so each way through a run says it before its sentences.
 pub(super) fn say_limits(ctx: &Ctx) {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if SAID.swap(true, Relaxed) {
         return;
     }
     let config = fleet_config::machine_dir(&ctx.cli.instance);
@@ -2504,8 +2556,12 @@ async fn steps(
         }
         return Ok(());
     }
+    // As given on the command line: a yes typed at a question below is added to them.
+    let agreed = !answers.agreed.is_empty();
     let services = wants_services(ctx, &mut answers, kind, &before, running, person, new)?;
     let choice = choose(dir, &answers, &agents, person)?;
+    let registered = fleet_config::registered(dir).unwrap_or_default();
+    let connects = (choice.repo.as_ref()).is_some_and(|(slug, _)| !registered.contains_key(slug));
     // The session of this machine's coordinator, when the hub answers and knows one.
     let state = state(ctx).await;
     let running = state
@@ -2517,6 +2573,10 @@ async fn steps(
     let session = session_of(dir, &answers, &before, running, kind, &ctx.cli.instance);
     check_named(dir, answers.session.as_deref())?;
     check_session(ctx, kind, &session, &before).await?;
+    // A new fleet's agent gets them from `before_a_new_fleet`: inside its one stop, if it has one.
+    if connects && (person || !new) {
+        say_cleans();
+    }
     if new {
         let gh = rest
             .iter()
@@ -2551,6 +2611,16 @@ async fn steps(
             // Not written down: the end of the run says how the person moves it.
             answers.agreed.retain(|a| *a != Agreed::CoordinatorInT3Code);
         }
+    }
+    let pause = Pause {
+        person,
+        asked: ASKED.load(Relaxed),
+        agreed,
+        host: host_runs(&ctx.paths.dir)?,
+        again: run::earlier(&ctx.paths.dir)?,
+    };
+    if connects && pause.due() {
+        wait_for_enter()?;
     }
     let found: Vec<&str> = agents.iter().map(|a| a.kind).collect();
     std::fs::create_dir_all(&ctx.paths.dir)
@@ -3263,6 +3333,78 @@ mod tests {
             args.join(" "),
             "agent-fleet setup --agreed services --program claude"
         );
+    }
+
+    /// #2957: plain `agent-fleet setup` asks for the repository first, and still waits.
+    #[test]
+    fn a_question_before_the_cleanup_lines_is_no_chance_to_stop_and_one_after_them_is() {
+        let due = || {
+            Pause {
+                person: true,
+                asked: ASKED.load(Relaxed),
+                agreed: false,
+                host: false,
+                again: false,
+            }
+            .due()
+        };
+        ASKED.store(true, Relaxed);
+        say_cleans();
+        assert!(due(), "asked before the lines alone");
+        ASKED.store(true, Relaxed);
+        assert!(!due(), "asked after them");
+    }
+
+    /// #2957: no script, test or agent is held up, and nobody is asked twice.
+    #[test]
+    fn setup_waits_for_enter_only_where_a_person_had_no_chance_to_stop() {
+        let first = || Pause {
+            person: true,
+            asked: false,
+            agreed: false,
+            host: false,
+            again: false,
+        };
+        assert!(first().due());
+        for (why, pause) in [
+            (
+                "no terminal",
+                Pause {
+                    person: false,
+                    ..first()
+                },
+            ),
+            (
+                "asked",
+                Pause {
+                    asked: true,
+                    ..first()
+                },
+            ),
+            (
+                "--agreed",
+                Pause {
+                    agreed: true,
+                    ..first()
+                },
+            ),
+            (
+                "a host runs",
+                Pause {
+                    host: true,
+                    ..first()
+                },
+            ),
+            (
+                "a second run",
+                Pause {
+                    again: true,
+                    ..first()
+                },
+            ),
+        ] {
+            assert!(!pause.due(), "{why}");
+        }
     }
 
     #[test]
