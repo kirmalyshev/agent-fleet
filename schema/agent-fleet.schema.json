@@ -12486,6 +12486,13 @@
         "Owed": {
           "description": "One question between two agents here, keyed by the id of its `msg.sent`.",
           "properties": {
+            "about": {
+              "description": "The ask of somebody else that is its ref, open when it was written: with the end of that\none there is nothing left to answer.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "ask": {
               "description": "The `ask.raised` it carries: that one has reminders of its own.",
               "type": [

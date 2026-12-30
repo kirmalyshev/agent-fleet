@@ -2349,7 +2349,7 @@ full id, `re` its `agent.up` session) to the lead's own lead, and so on up the `
 to an up root-coordinator, never past it and never twice to the same lead in one episode. Each hop
 waits its own `--stall-min`, driven by the folded `state.stalls` ladder.
 
-A `BLOCKED` an agent sends is tracked (`State.waiting`; a `QUESTION` in it is from a state written before #2967 and ends by the same rule) until its lead sends that agent
+A `BLOCKED` an agent sends is tracked (`State.waiting`; a `QUESTION` in it is only what a state folded by a build before #2967 holds, and ends by the same rule; a new build folds the log anew and has it in `owed`) until its lead sends that agent
 any tell written after it, or the agent works again. Past `--waiting-min` (default 10) with the agent not working, the
 host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` = the ask), and
 `doctor` lists the agent as `unanswered` once that ring is out, until the lead answers. A `msg.read` ack is not an answer.
@@ -2358,8 +2358,11 @@ host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` 
 
 An `ASK` or `QUESTION` from one agent to another owes an answer, and "read" is none (#2967). The
 state keeps one record a question in `owed`, by the id of its `msg.sent`: `from`, `to`, `kind`,
-`ref`, `since`, `by?` (`answer_by`), `group?`, `ask?` (the `ask.raised` it carries), and two values
-with one table each (`src/state/chase.rs`):
+`ref`, `since`, `by?` (`answer_by`), `group?`, `ask?` (the `ask.raised` it carries), `about?`, and
+two values with one table each (`src/state/chase.rs`). It carries an ask, named by its ref or else in
+its text, only while that ask is open, was raised by this sender and is the recipient's to answer
+(its addressee, or whoever it waits on now). A question that only names another ask is one of its
+own: `about` is the ask that is its ref, if that was open then.
 
 | Value | Moves |
 |---|---|
@@ -2372,7 +2375,8 @@ kind but `ACK`. On another ref it answers the only question open between the two
 `INFO`, an `FYI` or a question itself; with several open it answers none, and `tell` prints the
 open ones and how to answer each. A tell to somebody else answers nothing; when its ref is that of
 an owed question, `tell` says who still waits. Names go through renames and handoffs on both sides.
-A question with an ask ends with that ask.
+A question ends with the ask it carries, and with the one it is `about`. Whoever was handed a
+question as a dead letter answers it on its ref or by its id, never as the only one open.
 
 The hub looks once a minute and writes both reminders, so they also come while a machine is away:
 
@@ -2382,15 +2386,23 @@ The hub looks once a minute and writes both reminders, so they also come while a
   ask, which its host reminds of (**Reminders of a question**).
 - `UNANSWERED` to the sender one such term after that ring, with what the log knows: working since,
   idle, at a prompt, out of quota, stopped on its account, ended, not read, never delivered. It
+  names the agent the question waits on now, and also the one asked where that is another. It
   comes without a ring where ringing makes no sense: the one who owes is stopped, limited, at a
-  prompt, outside the fleet tree, gone for 10 min, or has not read the tell (its own retransmits
-  ring it; while an `UNREAD` letter for it is in the log, nothing is added to that). A question
-  whose host never reminded of its ask is told of after 40 min.
+  prompt, outside the fleet tree or gone for 10 min.
+- An unread question is first the recipient's host's, which tells the sender `UNREAD`; its own
+  retransmits ring it. With an `UNREAD` in the log the hub writes nothing until it is read, and then
+  its 10 min begin. With none the hub writes `UNANSWERED` 5 min after the host should have: 15 min
+  after the delivery to an agent at rest, 65 min to one that works, 30 min after the send of one
+  never delivered. So a sender hears late when the reader's host dies in the middle of a turn.
+- A question whose host never reminded of its ask is told of after 40 min.
 - A broadcast gets one `UNANSWERED` for all its letters, once nothing more is due first for any.
 
 Each question has at most one ring by the hub and one `UNANSWERED`, ever: the fold reads them back
-from the log. A sender that is not up, or outside the fleet tree, is told nothing and nobody is rung
-for it. Nothing is written for an answer more than 6 h late. An answered record is kept 24 h, an
+from the log. So a successor is not rung again when the one before it was; the sender is told all
+the same. A sender that is not up, or outside the fleet tree, is told nothing and nobody is rung
+for it. Nothing is written once 6 h passed since the last thing that happened to the question itself (its
+send, delivery, read, ring, or `by`), whoever came up since, nor for one whose words the state no
+longer has. An answered record is kept 24 h, an
 open one 7 days, 1000 at most. `doctor` lists a `QUESTION` as `unanswered` once a reminder is out,
 for 6 h, while its sender does not work.
 

@@ -32,7 +32,8 @@ pub struct Msg {
 }
 
 /// An agent's last `BLOCKED`, open until the lead tells it anything or it works. A `QUESTION` in
-/// it is from a state written before #2967 and ends by the same rule; a new one is in `State::owed`.
+/// it is only what a state folded by a build before #2967 holds, and ends by the same rule; this
+/// build folds the log anew and has it in `State::owed`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Waiting {
     /// The id of the `msg.sent`.

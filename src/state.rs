@@ -2718,7 +2718,7 @@ impl State {
                         sp.handoff = next;
                     }
                 }
-                if let Some(ask) = self.ask_carried(d) {
+                if let Some(ask) = self.ask_carried(&e.actor.id, d) {
                     self.move_reminder(ask, &ReminderMove::Carried { tell: &e.id });
                 }
                 let to = self.recipient(&d.to).unwrap_or(&d.to).to_string();
@@ -3557,7 +3557,6 @@ impl State {
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.prune_mail(e.ts);
         self.prune_peer_tells(e.ts);
-        self.prune_owed(e.ts);
         self.prune_given();
         let mail = &self.mail;
         self.escalated

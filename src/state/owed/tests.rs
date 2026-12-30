@@ -187,7 +187,7 @@ fn a_question_read_and_not_answered_rings_once_then_its_sender_is_told_once() {
         assert_eq!((what.as_str(), to.as_str()), (STILL_WAITING, LEAD));
         assert!(text.contains("which way?"), "{text}");
         assert!(
-            text.contains("`agent-fleet tell asker ANSWER o/r#1 \"<text>\"`"),
+            text.contains("`agent-fleet tell asker ANSWER 'o/r#1' \"<text>\"`"),
             "{text}"
         );
         // The ring is never delivered here, so the second term is the longest one.
@@ -297,7 +297,7 @@ fn with_several_open_another_ref_closes_none_and_tell_names_them() {
     let said = hint(&l, ME, "ANSWER", "x").unwrap();
     assert!(said.contains("tell asker ANSWER r1 \"<text>\""), "{said}");
     assert!(
-        said.contains("tell asker ANSWER \"r 2\" \"<text>\""),
+        said.contains("tell asker ANSWER 'r 2' \"<text>\""),
         "{said}"
     );
     assert_eq!(hint(&l, ME, "ANSWER", "r1"), None);
@@ -372,7 +372,7 @@ fn a_question_withdrawn_or_answered_by_a_third_agent_is_bounded() {
 
 #[test]
 fn an_unread_question_is_not_rung_and_its_sender_is_told_unless_an_unread_letter_did() {
-    // The recipient's host is away: it wrote nothing.
+    // The recipient's host is away: it wrote nothing in the time it has for its letter.
     let mut l = Log::new();
     l.tell(1, ME, LEAD, "ASK", "r");
     let mut got = Vec::new();
@@ -388,9 +388,33 @@ fn an_unread_question_is_not_rung_and_its_sender_is_told_unless_an_unread_letter
     let mut l = Log::new();
     let id = l.tell(1, ME, LEAD, "ASK", "r");
     l.delivered(2, &id, LEAD);
-    assert_eq!(l.run(3, 11), []);
-    let told = l.hub(12);
+    assert_eq!(l.run(3, 16), []);
+    let told = l.hub(17);
     assert!(told[0].2.contains("not read, idle"), "{told:?}");
+
+    // At rest only since a moment ago: its host writes first.
+    let mut l = Log::new();
+    let id = l.tell(1, ME, LEAD, "ASK", "r");
+    l.delivered(2, &id, LEAD);
+    l.state(3, LEAD, AgentState::Working);
+    l.state(20, LEAD, AgentState::Idle);
+    assert_eq!(l.run(4, 30), [said(25, UNANSWERED, ME)]);
+
+    // A turn of 40 minutes: no letter of its host, none of the hub, and it is rung once read.
+    let mut l = Log::new();
+    l.state(1, LEAD, AgentState::Working);
+    let id = l.tell(1, ME, LEAD, "ASK", "r");
+    l.delivered(2, &id, LEAD);
+    l.state(41, LEAD, AgentState::Idle);
+    l.read(42, &id, LEAD);
+    assert_eq!(l.run(3, 60), [said(52, STILL_WAITING, LEAD)]);
+
+    // Its host died in the middle of the turn.
+    let mut l = Log::new();
+    l.state(1, LEAD, AgentState::Working);
+    let id = l.tell(1, ME, LEAD, "ASK", "r");
+    l.delivered(2, &id, LEAD);
+    assert_eq!(l.run(3, 200), [said(67, UNANSWERED, ME)]);
 
     // The letter is in the log: the sender knows. Once read, the terms run as ever.
     let mut l = Log::new();
@@ -617,7 +641,7 @@ fn a_restart_between_the_ring_and_the_word_to_the_sender_repeats_neither() {
 fn an_old_log_is_quiet_and_an_old_snapshot_loads() {
     let mut l = Log::new();
     l.asked(1, LEAD, "ASK", "r");
-    let late = 12 + 6 * 60 + 31;
+    let late = 2 + 6 * 60 + 1;
     assert_eq!(l.run(late, late + 600), []);
 
     let mut v = serde_json::to_value(State::default()).unwrap();
@@ -659,6 +683,224 @@ fn records_leave_in_their_time() {
     assert!(!l.s.owed.contains_key(&answered) && l.s.owed.contains_key(&open));
     l.s.prune_owed(t(1) + OWED_KEPT + chrono::Duration::minutes(1));
     assert!(l.s.owed.is_empty());
+}
+
+#[test]
+fn a_question_past_its_time_does_not_keep_an_answer_from_the_fresh_one() {
+    let mut l = Log::new();
+    let old = l.asked(1, LEAD, "ASK", "r1");
+    let week = OWED_KEPT.num_minutes();
+    let fresh = l.asked(week, LEAD, "ASK", "r2");
+    assert!(l.open(&old) && l.open(&fresh), "both within their time");
+    // Nor stands in what `tell` says, before the tell itself is folded.
+    let at = t(week + 5);
+    let said = l.s.owed_hint(LEAD, ME, "INFO", "elsewhere", at).unwrap();
+    assert!(said.contains("r2") && !said.contains("r1"), "{said}");
+    assert_eq!(l.s.owed_hint(LEAD, OTHER, "ANSWER", "r1", at), None);
+    l.tell(week + 5, LEAD, ME, "ANSWER", "elsewhere");
+    assert!(!l.s.owed.contains_key(&old));
+    assert!(!l.open(&fresh));
+}
+
+#[test]
+fn an_old_question_is_not_chased_when_the_one_who_owes_comes_up_again() {
+    let day = 24 * 60;
+    let mut l = Log::new();
+    for n in 0..5 {
+        l.asked(1, LEAD, "ASK", &format!("r{n}"));
+    }
+    l.down(3 * day, LEAD);
+    l.up(3 * day + 5, LEAD, Some(ROOT));
+    assert_eq!(l.run(3 * day, 3 * day + 120), []);
+
+    // Read long after its send: the hours count from the read.
+    let mut l = Log::new();
+    let id = l.tell(1, ME, LEAD, "ASK", "r");
+    l.delivered(2, &id, LEAD);
+    let letter = sent(ME, UNREAD, "r", None, None);
+    l.put(11, "host:h", Some(&id), letter);
+    l.read(420, &id, LEAD);
+    let got = l.run(12, 900);
+    assert_eq!(
+        got,
+        [said(430, STILL_WAITING, LEAD), said(460, UNANSWERED, ME)]
+    );
+
+    // Rung just before six hours are over: its sender is still told.
+    let mut l = Log::new();
+    l.asked(1, LEAD, "ASK", "r");
+    let ring = l.s.owed_reminders(t(350)).remove(0);
+    l.put(350, "hub", Some(&ring.0), Known::MsgSent(ring.1));
+    assert_eq!(l.run(351, 900), [said(380, UNANSWERED, ME)]);
+
+    // Within the hours, but its words are gone.
+    let mut l = Log::new();
+    let id = l.asked(1, LEAD, "ASK", "r");
+    l.s.mail.remove(&id);
+    assert_eq!(l.run(2, 120), []);
+}
+
+#[test]
+fn the_printed_command_is_one_a_shell_runs_as_it_was_meant() {
+    for reference in ["#12", "$(id)", "a;b", "a \"b\" $HOME", "it's", ""] {
+        let mut l = Log::new();
+        l.asked(1, LEAD, "ASK", reference);
+        let ring = l.hub(12).remove(0).2;
+        let command = ring.split('`').nth(1).unwrap();
+        let words = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(
+                format!("agent_fleet() {{ printf '%s\\n' \"$@\"; }}; {command}")
+                    .replace("; agent-fleet", "; agent_fleet"),
+            )
+            .output()
+            .unwrap();
+        let words = String::from_utf8(words.stdout).unwrap();
+        let want = ["tell", "asker", "ANSWER", reference, "<text>"];
+        assert_eq!(words.lines().collect::<Vec<_>>(), want, "{command}");
+    }
+}
+
+#[test]
+fn a_question_that_only_names_an_ask_is_one_of_its_own() {
+    let both = [said(12, STILL_WAITING, ROOT), said(42, UNANSWERED, LEAD)];
+    let put = |l: &mut Log, to: &str, reference: &str, text: &str| {
+        let Known::MsgSent(mut d) = sent(to, "ASK", reference, None, None) else {
+            unreachable!()
+        };
+        d.text = text.into();
+        let id = l.put(1, LEAD, None, Known::MsgSent(d));
+        l.delivered(1, &id, to);
+        l.read(2, &id, to);
+        id
+    };
+    // The reminders of the first question itself are the other tests'.
+    let of_lead = |l: &mut Log| -> Vec<_> {
+        let all = l.run(3, 100);
+        (all.into_iter())
+            .filter(|(_, k, to)| !(k == UNANSWERED && to == ME))
+            .collect()
+    };
+
+    // A lead passes its agent's open ask on, by its id.
+    let mut l = Log::new();
+    let (ask, first) = recorded(&mut l);
+    let id = put(&mut l, COORDINATOR, &ask, "yours?");
+    assert_eq!(l.s.owed[&first].ask.as_ref(), Some(&ask));
+    assert_eq!(l.s.owed[&id].ask, None);
+    assert_eq!(of_lead(&mut l), both);
+
+    // It quotes the ask in the text, to a third agent.
+    let mut l = Log::new();
+    let (ask, _) = recorded(&mut l);
+    let text = format!("see {}", how_to_answer(&ask));
+    let id = put(&mut l, OTHER, "r", &text);
+    assert_eq!(l.s.owed[&id].ask, None);
+    let got = of_lead(&mut l);
+    assert_eq!(got, [said(12, STILL_WAITING, OTHER), both[1].clone()]);
+
+    // It asks about one that was withdrawn.
+    let mut l = Log::new();
+    let (ask, _) = recorded(&mut l);
+    let gone = serde_json::from_value(serde_json::json!({"reason": "found it"})).unwrap();
+    l.put(1, ME, Some(&ask), Known::AskWithdrawn(gone));
+    let id = put(&mut l, COORDINATOR, &ask, "why was it withdrawn?");
+    assert_eq!(l.s.owed[&id].ask, None);
+    assert_eq!(of_lead(&mut l), both);
+}
+
+#[test]
+fn the_sender_is_told_whose_state_it_reads() {
+    let mut l = Log::new();
+    recorded(&mut l);
+    l.down(3, LEAD);
+    let mut got = Vec::new();
+    for m in 3..=100 {
+        got.extend(l.hub(m));
+    }
+    let [(_, to, text)] = got.as_slice() else {
+        panic!("{got:?}")
+    };
+    assert_eq!(to, ME);
+    assert!(
+        text.contains("lead has ended; it waits on root, idle"),
+        "{text}"
+    );
+}
+
+#[test]
+fn whoever_was_handed_the_dead_letter_can_answer() {
+    let mut l = Log::new();
+    let id = l.tell(1, ME, LEAD, "ASK", "r");
+    l.down(2, LEAD);
+    let letter = sent(COORDINATOR, DEADLETTER, "r", None, None);
+    l.put(13, "host:h", Some(&id), letter);
+    assert_eq!(l.s.owed[&id].phase, TellPhase::Failed { at: t(13) });
+    l.tell(14, OTHER, ME, "ANSWER", "r");
+    assert!(l.open(&id), "nobody handed it to that one");
+    for kind in ["DONE", "GO", "ANSWER"] {
+        l.tell(15, ROOT, ME, kind, "elsewhere");
+        assert!(l.open(&id), "{kind} about something else");
+    }
+    l.tell(16, ROOT, ME, "ANSWER", "r");
+    assert!(!l.open(&id));
+}
+
+#[test]
+fn a_question_about_an_ask_ends_with_it_only_if_that_was_open() {
+    let end = |l: &mut Log, ask: &str, answered: bool| {
+        let body = match answered {
+            true => Known::AskAnswered(
+                serde_json::from_value(
+                    serde_json::json!({"answer": "keep it", "approve": false, "msg": "m"}),
+                )
+                .unwrap(),
+            ),
+            false => Known::AskWithdrawn(
+                serde_json::from_value(serde_json::json!({"reason": "found it"})).unwrap(),
+            ),
+        };
+        l.put(5, if answered { LEAD } else { ME }, Some(ask), body);
+    };
+    for answered in [true, false] {
+        let mut l = Log::new();
+        let (ask, _) = recorded(&mut l);
+        let before = l.tell(3, LEAD, COORDINATOR, "ASK", &ask);
+        assert!(l.open(&before));
+        end(&mut l, &ask, answered);
+        assert!(!l.open(&before), "nothing is left to answer");
+        let after = l.tell(6, LEAD, COORDINATOR, "ASK", &ask);
+        assert!(l.open(&after), "it is about how that one ended");
+    }
+}
+
+#[test]
+fn an_ask_told_about_another_agents_ask_carries_its_own() {
+    let mut l = Log::new();
+    let (theirs, first) = recorded(&mut l);
+    let raised = serde_json::from_value(serde_json::json!({
+        "question": "yours?", "options": [], "addressee": COORDINATOR
+    }));
+    let own = l.put(2, LEAD, None, Known::AskRaised(raised.unwrap()));
+    let Known::MsgSent(mut d) = sent(COORDINATOR, "ASK", &theirs, None, None) else {
+        unreachable!()
+    };
+    d.text = format!("yours? {}", how_to_answer(&own));
+    let id = l.put(2, LEAD, None, Known::MsgSent(d));
+    assert_eq!(l.s.owed[&id].ask.as_ref(), Some(&own));
+    let carried = |l: &Log, ask: &str| match &l.s.asks[ask] {
+        AskState::Open(a) => a.reminder.clone(),
+        other => panic!("{other:?}"),
+    };
+    let tell = |id: &str| Reminder::Asked {
+        tell: Some(id.into()),
+    };
+    assert_eq!(carried(&l, &own), tell(&id));
+    assert_eq!(carried(&l, &theirs), tell(&first), "not moved by it");
+    l.delivered(2, &id, ROOT);
+    l.read(3, &id, ROOT);
+    let rung = l.run(4, 30);
+    assert_eq!(rung, [], "its host rings it, not the hub");
 }
 
 #[test]

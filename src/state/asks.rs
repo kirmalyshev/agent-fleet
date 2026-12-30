@@ -1096,17 +1096,33 @@ impl State {
         }
     }
 
-    /// The question that the tell `d` puts to somebody: `agent-fleet ask` names it as the ref,
-    /// `tell <x> ASK` only in the words of [`how_to_answer`].
-    pub(super) fn ask_carried<'a>(&self, d: &'a crate::event::MsgSent) -> Option<&'a str> {
+    /// The open question that the tell `d` of `by` puts to its recipient: `agent-fleet ask` names
+    /// it as the ref, `tell <x> ASK` only in the words of [`how_to_answer`]. One that `by` did not
+    /// raise, or that is not for the recipient, is only talked about (#2967): a lead that asks the
+    /// coordinator about its agent's ask names that one as the ref and its own in the words.
+    pub(super) fn ask_carried<'a>(
+        &self,
+        by: &str,
+        d: &'a crate::event::MsgSent,
+    ) -> Option<&'a str> {
         if d.kind != "ASK" {
             return None;
         }
-        if self.asks.contains_key(&d.reference) {
-            return Some(&d.reference);
-        }
-        let (_, tail) = d.text.rsplit_once("[ask ")?;
-        tail.split_once(':').map(|(id, _)| id)
+        let name = |id: &str| self.running_now(self.recipient(id).unwrap_or(id));
+        let to = name(&d.to);
+        let put = |id: &str| {
+            matches!(self.asks.get(id), Some(AskState::Open(a))
+                if name(&a.by) == name(by)
+                    && (self.asked_of(a).is_some_and(|x| name(x) == to)
+                        || self.answerer(a).as_ref() == Some(&to)))
+        };
+        let quoted = (d.text.rsplit_once("[ask "))
+            .and_then(|(_, tail)| tail.split_once(':'))
+            .map(|(id, _)| id);
+        [Some(d.reference.as_str()), quoted]
+            .into_iter()
+            .flatten()
+            .find(|id| put(id))
     }
 
     /// A host rang `to` about `ask` by the tell `tell`.

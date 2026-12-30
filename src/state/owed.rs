@@ -9,10 +9,13 @@
 
 use super::*;
 use crate::agent_id::short;
+use crate::cmdline::sh_quote;
 use crate::event::TellKind;
 use crate::presence::Life;
 
-/// An answer later than this is not chased any more, so the first start over an old log is quiet.
+/// A question to which nothing happened for this long (its send, delivery, read, ring or its
+/// `answer_by`) is not chased any more, whoever came up since: the first start over an old log is
+/// quiet.
 const CHASED: chrono::Duration = chrono::Duration::hours(6);
 /// An answered one is kept this long, for the count of a broadcast.
 const ANSWERED_KEPT: chrono::Duration = READ_KEPT;
@@ -20,6 +23,9 @@ const ANSWERED_KEPT: chrono::Duration = READ_KEPT;
 const OWED_KEPT: chrono::Duration = chrono::Duration::days(7);
 /// Most records kept: the oldest answered go first, then the oldest.
 const MAX_OWED: usize = 1000;
+/// How long the recipient's host has for its `UNREAD` letter before the hub speaks of an unread
+/// question: past this no letter is coming.
+const HOST_LATE: chrono::Duration = chrono::Duration::minutes(5);
 /// Most characters of a question that its reminder repeats.
 const QUESTION_SHOWN: usize = 8000;
 /// Most characters of a question that its own sender is shown again.
@@ -44,6 +50,10 @@ pub struct Owed {
     /// The `ask.raised` it carries: that one has reminders of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<String>,
+    /// The ask of somebody else that is its ref, open when it was written: with the end of that
+    /// one there is nothing left to answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
     pub phase: TellPhase,
     #[serde(default, skip_serializing_if = "Chase::is_quiet")]
     pub chase: Chase,
@@ -57,7 +67,7 @@ enum Step {
     Leave,
     /// Ring the agent that owes it.
     Ring(String),
-    /// Tell the sender; why no answer came.
+    /// Tell the sender; the agent it waits on now.
     Tell(String),
 }
 
@@ -85,10 +95,11 @@ impl State {
         self.running_now(self.recipient(id).unwrap_or(id))
     }
 
-    /// Whether nobody answered `o` yet. The end of its `ask.raised`, however it came, ends it.
+    /// Whether nobody answered `o` yet. The end of its `ask.raised`, or of the one it is about,
+    /// however it came, ends it.
     pub fn still_owed(&self, o: &Owed) -> bool {
         !matches!(o.phase, TellPhase::Answered { .. })
-            && o.ask.as_ref().is_none_or(|a| {
+            && (o.ask.iter().chain(&o.about)).all(|a| {
                 matches!(
                     self.asks.get(a),
                     Some(AskState::Open(_) | AskState::Passed(_))
@@ -96,9 +107,27 @@ impl State {
             })
     }
 
+    /// Who was handed the question `id` as a dead letter.
+    fn owed_letter(&self, id: &str, o: &Owed) -> Option<String> {
+        let TellPhase::Failed { .. } = o.phase else {
+            return None;
+        };
+        let Some(MailState::DeadLettered { letter, .. }) = self.mail.get(id).map(Mail::state)
+        else {
+            return None;
+        };
+        Some(self.owed_name(&self.mail.get(letter)?.msg.to))
+    }
+
+    /// Whether `who` can answer the question `id`: the one it was put to, or whoever was handed
+    /// it as a dead letter.
+    fn owes(&self, id: &str, o: &Owed, who: &str) -> bool {
+        self.owed_name(&o.to) == who || self.owed_letter(id, o).as_deref() == Some(who)
+    }
+
     /// The questions `to` put to `from` before `at`, and which of them a `kind` on `reference`
     /// answers: the one it names (`re`, or the ref is its id or its ask's), else each on that
-    /// ref, else the only one there is. An `ACK` says "read" and answers none. A word for
+    /// ref, else the only one put to `from`. An `ACK` says "read" and answers none. A word for
     /// information or a question of its own answers only on the ref.
     fn settles(
         &self,
@@ -110,11 +139,12 @@ impl State {
     ) -> Settles<'_> {
         let (owner, sender) = (self.owed_name(from), self.owed_name(to));
         let all: Vec<(&String, &Owed)> = (self.owed.iter())
-            .filter(|(_, o)| {
+            .filter(|(id, o)| {
                 o.since < at
+                    && at - o.since <= OWED_KEPT
                     && self.still_owed(o)
-                    && self.owed_name(&o.to) == owner
                     && self.owed_name(&o.from) == sender
+                    && self.owes(id, o, &owner)
             })
             .collect();
         let kind = TellKind::parse(kind);
@@ -127,6 +157,9 @@ impl State {
                 .map(|(id, _)| *id)
                 .collect()
         };
+        // Whoever has it as a dead letter answers it by name alone: most of what the coordinator
+        // tells the sender is about something else.
+        let put = ids(&|_, o| self.owed_name(&o.to) == owner);
         let mut closes = Vec::new();
         if kind != TellKind::Ack {
             closes = ids(&named);
@@ -134,11 +167,11 @@ impl State {
                 closes = ids(&|_, o| o.reference == reference);
             }
             if closes.is_empty()
-                && all.len() == 1
+                && put.len() == 1
                 && !matches!(kind, TellKind::Info | TellKind::Fyi)
                 && !kind.asks()
             {
-                closes = ids(&|_, _| true);
+                closes = put;
             }
         }
         let open = ids(&|id, _| !closes.iter().any(|c| *c == id));
@@ -190,6 +223,8 @@ impl State {
     }
 
     fn owed_told(&mut self, e: &Event, d: &MsgSent, ts: DateTime<Utc>) {
+        // Here, not at every event: only a tell reads the records as open or adds one.
+        self.prune_owed(ts);
         let way = (e.actor.id.as_str(), d.to.as_str());
         let answered: Vec<String> = self
             .settles(way, &d.kind, &d.reference, e.re.as_deref(), ts)
@@ -207,7 +242,13 @@ impl State {
         {
             return;
         }
-        let ask = self.ask_carried(d).map(str::to_string);
+        let ask = self.ask_carried(&e.actor.id, d).map(str::to_string);
+        let about = matches!(
+            self.asks.get(&d.reference),
+            Some(AskState::Open(_) | AskState::Passed(_))
+        )
+        .then(|| d.reference.clone())
+        .filter(|a| ask.as_ref() != Some(a));
         // The same question told again while its ask is open is no second one.
         if ask.is_some() && (self.owed.values()).any(|o| o.ask == ask && self.still_owed(o)) {
             return;
@@ -221,6 +262,7 @@ impl State {
             by: d.answer_by,
             group: d.group.clone(),
             ask,
+            about,
             phase: TellPhase::Sent,
             chase: Chase::Quiet,
         });
@@ -258,7 +300,7 @@ impl State {
     }
 
     /// Drops the records past their time by `now`, an event's `ts`, and the oldest over the cap.
-    pub(super) fn prune_owed(&mut self, now: DateTime<Utc>) {
+    fn prune_owed(&mut self, now: DateTime<Utc>) {
         self.owed.retain(|_, o| match o.phase {
             TellPhase::Answered { at } => now - at <= ANSWERED_KEPT,
             _ => now - o.since <= OWED_KEPT,
@@ -284,23 +326,20 @@ impl State {
     /// How `o` is answered: the exact command.
     fn owed_command(&self, o: &Owed) -> String {
         if let Some(ask) = &o.ask {
-            return format!("agent-fleet ask answer {ask} \"<text>\"");
+            return format!("agent-fleet ask answer {} \"<text>\"", sh_quote(ask));
         }
-        let reference = match o.reference.contains(char::is_whitespace) {
-            true => format!("\"{}\"", o.reference),
-            false => o.reference.clone(),
-        };
         let sender = self.owed_name(&o.from);
         format!(
-            "agent-fleet tell {} ANSWER {reference} \"<text>\"",
-            self.owed_address(&sender)
+            "agent-fleet tell {} ANSWER {} \"<text>\"",
+            sh_quote(self.owed_address(&sender)),
+            sh_quote(&o.reference)
         )
     }
 
-    /// Why `owner` has not answered, as far as the log knows.
+    /// Why `owner`, on whom `o` waits now, has not answered, as far as the log knows.
     fn owed_reason(&self, owner: &str, o: &Owed, now: DateTime<Utc>) -> String {
         let Some(a) = self.agents.get(owner) else {
-            return match o.to == COORDINATOR && owner == COORDINATOR {
+            return match owner == COORDINATOR {
                 true => "nobody holds the coordinator role".into(),
                 false => "ended".into(),
             };
@@ -323,6 +362,8 @@ impl State {
             }
         };
         match o.phase {
+            // How far the tell got says nothing of an agent it was not sent to.
+            _ if self.owed_name(&o.to) != owner => state,
             TellPhase::Sent => format!("never delivered, {state}"),
             TellPhase::Delivered { .. } => format!("not read, {state}"),
             TellPhase::Failed { .. } => format!("not read, handed on as a dead letter, {state}"),
@@ -360,19 +401,21 @@ impl State {
             owner = waits_on;
         }
         let up = self.agents.get(&owner);
-        let (rang, from) = match &o.chase {
+        let (rang, own) = match &o.chase {
             Chase::RungOwer { tell, at } => (Some(tell.as_str()), *at),
             Chase::Quiet => (None, o.phase.at().unwrap_or(o.since)),
             Chase::ToldSender => return Step::Leave,
         };
         // A successor never saw it: its time begins when it came up.
-        let from = up.map_or(from, |a| from.max(State::ulid_ts(&a.life)));
-        // `--answer-by` counts from the send, whatever the turn does.
-        let by = o.by.filter(|_| o.chase.is_quiet());
-        if now - by.unwrap_or(from) > CHASED + longest {
+        let from = up.map_or(own, |a| own.max(State::ulid_ts(&a.life)));
+        // Since the last thing that happened to the question itself, which no new life changes.
+        // Without its words nothing is written.
+        if now - o.by.map_or(own, |by| by.max(own)) > CHASED || self.owed_text(id).is_empty() {
             return Step::Leave;
         }
-        let tell = || Step::Tell(self.owed_reason(&owner, o, now));
+        // `--answer-by` counts from the send, whatever the turn does.
+        let by = o.by.filter(|_| o.chase.is_quiet());
+        let tell = || Step::Tell(owner.clone());
         let Some(a) = up else {
             return match self.life(&owner, now) {
                 Life::Gone { .. } | Life::Retired => tell(),
@@ -388,10 +431,34 @@ impl State {
                 false => Step::Wait,
             };
         }
-        let unrung = o.phase == TellPhase::Sent && o.chase.is_quiet();
+        let unread = match o.phase {
+            TellPhase::Sent | TellPhase::Delivered { .. } => true,
+            // A dead letter carries the whole question to whoever it went to.
+            TellPhase::Failed { .. } => self.owed_letter(id, o).as_ref() != Some(&owner),
+            TellPhase::Read { .. } | TellPhase::Answered { .. } => false,
+        };
+        if o.chase.is_quiet() && unread {
+            // The tell's own retransmits ring it, and its host's `UNREAD` tells the sender.
+            // Once it is read, the term begins.
+            if self.owed_unread_said(id) {
+                return Step::Leave;
+            }
+            let host = match (o.phase, a.state) {
+                // Never delivered, or a state no host judges.
+                (TellPhase::Sent, _) | (_, AgentState::Unknown) => from + longest,
+                // While a turn lasts its host writes only once the agent looks hung.
+                (_, AgentState::Working) => from.max(a.since) + WORKING_HUNG + HOST_LATE,
+                _ => from.max(a.since - UNREAD_ESCALATE) + UNREAD_ESCALATE + HOST_LATE,
+            };
+            let late = now >= host;
+            return match late && by.is_none_or(|by| now >= by) {
+                true => tell(),
+                false => Step::Wait,
+            };
+        }
         let over = match by {
             Some(by) => now >= by,
-            None if unrung || a.state == AgentState::Unknown => now - from >= longest,
+            None if a.state == AgentState::Unknown => now - from >= longest,
             None => self.term_over(rang, from, &owner, now, term),
         };
         if !over {
@@ -399,24 +466,6 @@ impl State {
         }
         if !o.chase.is_quiet() {
             return tell();
-        }
-        let read = match o.phase {
-            TellPhase::Read { .. } => true,
-            // A dead letter carries the whole question to whoever it went to.
-            TellPhase::Failed { .. } => match self.mail.get(id).map(Mail::state) {
-                Some(MailState::DeadLettered { letter, .. }) => {
-                    (self.mail.get(letter)).is_some_and(|l| self.owed_name(&l.msg.to) == owner)
-                }
-                _ => false,
-            },
-            _ => false,
-        };
-        // Unread: the tell's own retransmits ring it.
-        if !read {
-            return match self.owed_unread_said(id) {
-                true => Step::Leave,
-                false => tell(),
-            };
         }
         let deaf = self.outside_tree(&owner)
             || self.stopped_on_account(&owner)
@@ -445,14 +494,8 @@ impl State {
                 (Some(group), step) => {
                     (groups.entry((group, &o.from)).or_default()).push((id, step));
                 }
-                (None, Step::Tell(why)) => {
-                    let text = format!(
-                        "{} has not answered your {} after {}: {why}. You asked: \"{}\"",
-                        short(&self.owed_name(&o.to)),
-                        o.kind,
-                        mins(now - o.since),
-                        cut(self.owed_text(id), QUESTION_NAMED)
-                    );
+                (None, Step::Tell(owner)) => {
+                    let text = self.owed_no_answer(id, o, &owner, now);
                     out.push(self.owed_unanswered(vec![id], text));
                 }
                 (None, _) => {}
@@ -468,6 +511,34 @@ impl State {
 
     fn owed_text(&self, id: &str) -> &str {
         self.mail.get(id).map_or("", |m| &m.msg.text)
+    }
+
+    /// What the sender of `o` is told; `owner`: the one it waits on now.
+    fn owed_no_answer(&self, id: &str, o: &Owed, owner: &str, now: DateTime<Utc>) -> String {
+        let asked = self.owed_name(&o.to);
+        let why = self.owed_reason(owner, o, now);
+        let whom = match asked == owner {
+            true => format!("{}: {why}", short(owner)),
+            false => {
+                let gone = match self.life(&asked, now) {
+                    Life::Up | Life::Retiring => "no longer has it",
+                    Life::Gone { .. } | Life::Retired => "has ended",
+                    Life::Down { since } if now - since >= GONE_AFTER => "has ended",
+                    _ => "is not up",
+                };
+                format!(
+                    "{} {gone}; it waits on {}, {why}",
+                    short(&asked),
+                    short(owner)
+                )
+            }
+        };
+        format!(
+            "no answer to your {} after {}. {whom}. You asked: \"{}\"",
+            o.kind,
+            mins(now - o.since),
+            cut(self.owed_text(id), QUESTION_NAMED)
+        )
     }
 
     fn owed_unanswered(&self, ids: Vec<&String>, text: String) -> (String, MsgSent) {
@@ -574,10 +645,14 @@ impl State {
         let me = self.owed_name(from);
         let open: Vec<&Owed> = match settled.open.is_empty() {
             false => settled.open.iter().map(|id| &self.owed[*id]).collect(),
-            true => (self.owed.values())
-                .filter(|o| {
-                    o.reference == reference && self.still_owed(o) && self.owed_name(&o.to) == me
+            true => (self.owed.iter())
+                .filter(|(id, o)| {
+                    o.reference == reference
+                        && now - o.since <= OWED_KEPT
+                        && self.still_owed(o)
+                        && self.owes(id, o, &me)
                 })
+                .map(|(_, o)| o)
                 .collect(),
         };
         let lines: Vec<String> = (open.iter())
