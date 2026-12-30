@@ -15,15 +15,19 @@ pub(super) fn agents_in_order(s: &State) -> Vec<(&String, &crate::state::Agent)>
     v
 }
 
-/// Where a task that has not ended stands: `None` for one that has.
+/// Where a task stands: `None` for one that is done or cancelled.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Stands {
     Blocked,
+    Failed,
     InWork,
     NotStarted,
 }
 
 fn stands(s: &State, id: &str, t: &crate::state::Task) -> Option<Stands> {
+    if t.state() == TaskState::Failed {
+        return Some(Stands::Failed);
+    }
     if t.state().is_terminal() {
         return None;
     }
@@ -38,22 +42,53 @@ fn stands(s: &State, id: &str, t: &crate::state::Task) -> Option<Stands> {
     })
 }
 
-/// The tasks that have not ended: blocked, in work, not started; by name within each.
-pub(super) fn tasks_in_order(s: &State) -> Vec<(&String, &crate::state::Task)> {
+/// The tasks that have not ended: blocked, in work, not started; by name within each. Of the goal
+/// `of` alone its failed ones too, which its numbers count as blocked.
+pub(super) fn tasks_of<'a>(
+    app: &'a App,
+    of: Option<&str>,
+) -> Vec<(&'a String, &'a crate::state::Task)> {
+    let s = &app.state;
     let mut v: Vec<_> = (s.tasks.iter())
+        .filter(|(_, t)| of.is_none() || s.goal_of(t) == of)
         .filter_map(|(id, t)| Some((stands(s, id, t)?, id, t)))
+        .filter(|(stands, ..)| of.is_some() || *stands != Stands::Failed)
         .collect();
     v.sort_by_key(|(stands, id, _)| (*stands, *id));
     v.into_iter().map(|(_, id, t)| (id, t)).collect()
+}
+
+/// The rows of the Tasks tab.
+pub(super) fn tasks_shown(app: &App) -> Vec<(&String, &crate::state::Task)> {
+    tasks_of(app, app.of.as_deref())
 }
 
 /// From this width on a table shows its further columns.
 const WIDE: u16 = 120;
 
 /// The room of the last column beside `columns`, the space between them and the row's mark.
-fn left_of(width: u16, columns: &[u16]) -> usize {
+pub(super) fn left_of(width: u16, columns: &[u16]) -> usize {
     let taken = columns.iter().map(|c| c + 1).sum::<u16>() + 2;
     width.saturating_sub(taken) as usize
+}
+
+/// What an agent that does not work is held up by: its tasks, its open questions, the wait it
+/// declared; and at its program's own question, where to answer that.
+fn held_up(s: &State, id: &str, a: &crate::state::Agent) -> Vec<Line<'static>> {
+    let mut l = Vec::new();
+    if a.state == AgentState::Blocked {
+        l.push("Its program asks something: p goes to its pane.".to_string());
+    }
+    if a.state != AgentState::Working {
+        let own = (s.tasks.iter())
+            .filter(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
+            .filter_map(|(task, t)| Some(format!("Blocked: {}", s.why_blocked(task, t)?)));
+        l.extend(own);
+        let asked = (s.asks.values().filter_map(|q| q.open())).filter(|q| q.by == id);
+        l.extend(asked.map(|q| format!("Waits for an answer: {}", q.question)));
+        l.extend(s.wait_of(id).map(|b| format!("Waits for: {}", b.what)));
+    }
+    l.iter().map(|t| Line::styled(flat(t), waits())).collect()
 }
 
 pub(super) fn agents(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
@@ -114,6 +149,7 @@ pub(super) fn agents(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
                 Span::styled(id.clone(), Style::new().bold()),
                 Span::raw(said),
             ])];
+            l.extend(held_up(s, id, a));
             if let Some(st) = s.episodes.get(id) {
                 l.push(Line::raw(format!(
                     "stuck: {} — {}",
@@ -169,7 +205,7 @@ pub(super) fn outside_group(
     // The note on one line where it fits, else broken after its first clause.
     let note = crate::ui::OUTSIDE_NOTE;
     let parts = match note.split_once("; ") {
-        Some((a, b)) if note.len() > width as usize => vec![format!("{a};"), b.to_string()],
+        Some((a, b)) if cells_of(note) > width as usize => vec![format!("{a};"), b.to_string()],
         _ => vec![note.to_string()],
     };
     lines.extend(parts.into_iter().map(|p| Line::styled(p, dim())));
@@ -184,9 +220,9 @@ pub(super) fn outside_group(
     };
     lines.extend(all.iter().take(shown).map(|u| {
         Line::raw(format!(
-            "  {:<8} {:<16} {:>7}  {}",
-            u.program,
-            u.host,
+            "  {} {} {:>7}  {}",
+            pad(&u.program, 8),
+            pad(&u.host, 16),
             ago(now, u.running_since()),
             u.cwd.as_deref().map(home).unwrap_or_else(|| "?".into())
         ))
@@ -202,7 +238,7 @@ pub(super) fn outside_group(
 
 pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let s = &app.state;
-    let all = tasks_in_order(s);
+    let all = tasks_shown(app);
     // The short name says enough of the project where the room is small.
     let name = if width >= WIDE { 34 } else { 20 };
     let columns = [name as u16, 11, 5, 16];
@@ -211,6 +247,7 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
         .map(|(id, t)| {
             let (word, style) = match stands(s, id, t) {
                 Some(Stands::Blocked) => ("Blocked", waits()),
+                Some(Stands::Failed) => ("Failed", waits()),
                 Some(Stands::InWork) => ("In work", Style::new().fg(Color::Green)),
                 _ => ("Not started", dim()),
             };
@@ -236,11 +273,10 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             .filter(|b| b.task.as_deref() == Some(id))
         {
             l.push(Line::styled(
-                format!(
-                    "blocked: {} (owner {})",
-                    b.what,
-                    b.owner.as_deref().unwrap_or("-")
-                ),
+                match &b.owner {
+                    Some(owner) => format!("blocked: {} (owner {owner})", b.what),
+                    None => format!("blocked: {}", b.what),
+                },
                 waits(),
             ));
         }

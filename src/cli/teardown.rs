@@ -537,6 +537,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
             data_dir: &ctx.paths.dir,
             rule: false,
             given_up: None,
+            persons_yes: person().is_ok(),
             prs: &crate::retire::gh_prs,
         })
         .await;

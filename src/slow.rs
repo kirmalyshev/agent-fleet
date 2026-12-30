@@ -1243,6 +1243,7 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
             text: n.text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         })))
         .await;
     }
@@ -1407,6 +1408,7 @@ mod tests {
                 text: "slow".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
     }
@@ -1423,6 +1425,7 @@ mod tests {
                 text: "halfway".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         e.actor = Actor {
@@ -2151,6 +2154,7 @@ mod tests {
                 text: String::new(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(
@@ -2207,6 +2211,7 @@ mod tests {
                 text: "x".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(asks(&fold(&log), &log, "h", at(7), &SlowConfig::default()).is_empty());
@@ -2346,6 +2351,7 @@ mod tests {
                 text: String::new(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(
@@ -2926,6 +2932,7 @@ mod tests {
                 text: n.text.clone(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         assert!(wide(&s, &told, 90).is_empty(), "once per CHANGES");
@@ -3099,6 +3106,7 @@ mod tests {
             text: format!("{}1 open task(s)", crate::state::IDLE_WITH),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
         let body = serde_json::json!({ "to": ROOT, "observed": observed, "ack": true });
         let mut shown = event(
@@ -3124,6 +3132,7 @@ mod tests {
             text: "1 relayed tell".into(),
             closes: vec!["wake".into()],
             group: None,
+            answer_by: None,
         };
         log.push(event("digest", 0, "s", Known::MsgSent(digest)));
         let mut of_digest = shown;
@@ -3455,6 +3464,7 @@ mod tests {
                 text: "Claude Code would ask to trust o/r on h".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         ));
         let cfg = SlowConfig::default();
@@ -3492,6 +3502,7 @@ mod tests {
                 text: "Claude Code would ask to trust o/r on h".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         e.actor.id = from.into();
@@ -3769,6 +3780,7 @@ mod tests {
                 text: rung[0].text.clone(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         sent.re = None;
@@ -3810,6 +3822,22 @@ mod tests {
         let s = fold(&log);
         assert!(escalations(&s, "h", at(15), &cfg).is_empty());
         assert!(!s.ask_blocks(s.asks["c2"].ask()));
+        // So is the one for a `since` line the host cannot read (#2968), by its own cause.
+        let mut card = raised(
+            "c3",
+            0,
+            &Step::Raise {
+                to: ROOT.into(),
+                cause: String::new(),
+                question: String::new(),
+                action: String::new(),
+            },
+        );
+        card.body = Body::Known(Known::AskRaised(crate::host::unsure::card("h")));
+        log.push(card);
+        let s = fold(&log);
+        assert!(escalations(&s, "h", at(15), &cfg).is_empty());
+        assert!(!s.ask_blocks(s.asks["c3"].ask()));
     }
 
     #[test]

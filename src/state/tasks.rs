@@ -789,6 +789,21 @@ impl State {
         })
     }
 
+    /// What holds a blocked task up: its open blocker's words, the task it waits for, or that it
+    /// failed.
+    pub(crate) fn why_blocked(&self, id: &str, task: &Task) -> Option<String> {
+        if task.state() == TaskState::Failed {
+            return Some("failed".into());
+        }
+        if let Some((_, b)) = self.holding(id).next() {
+            return Some(b.what.clone());
+        }
+        task.blocked_by.iter().find_map(|on| {
+            let t = self.tasks.get(on)?;
+            (!t.state().is_terminal()).then(|| format!("waits for: {}", t.title))
+        })
+    }
+
     /// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the
     /// agent itself (a `BLOCKED` tell always has an owner). It lapses once the agent works again.
     pub(crate) fn wait_of(&self, id: &str) -> Option<&Blocker> {

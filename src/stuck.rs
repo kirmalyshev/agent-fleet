@@ -1074,6 +1074,7 @@ fn sandbox_tell(s: &State, id: &str, why: &str) -> MsgSent {
         ),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     }
 }
 
@@ -1094,6 +1095,7 @@ async fn agy_guard(host: &Host, state: &State, logs: &mut AgyLogs, id: &str, lif
             return;
         }
         let m = MsgSent {
+            answer_by: None,
             to: crate::doctor::escalate(state, id)
                 .unwrap_or(crate::event::COORDINATOR)
                 .to_string(),
@@ -1810,6 +1812,7 @@ async fn run(
                 text: "continue where you stopped".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })))
             .await
         }
@@ -1843,6 +1846,7 @@ async fn run(
                 text: text.clone(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }));
             if let Some(session) = s.session_of(id) {
                 env = env.re(session);
@@ -1977,6 +1981,7 @@ pub fn handoff_suggestion(s: &State, id: &str, cmd: Option<&str>, why: &str) -> 
         ),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     }
 }
 
@@ -2013,6 +2018,7 @@ fn asking_tell(s: &State, id: &str, asks: &crate::asking::Asks, level: &str) -> 
         ),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     }
 }
 
@@ -2034,6 +2040,7 @@ fn rotate_tell(s: &State, ask: &crate::rotate::LeadAsk) -> MsgSent {
         ),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     }
 }
 
@@ -2089,6 +2096,7 @@ pub fn account_resumes(
                     text: "the login works again: continue where you stopped".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }
             } else {
                 MsgSent {
@@ -2102,6 +2110,7 @@ pub fn account_resumes(
                     ),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }
             })
         })
@@ -2180,6 +2189,7 @@ pub fn account_notices(s: &State, events: &[Event], host: &str, prefix: &str) ->
                 ),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         })
         .collect()
@@ -2406,6 +2416,7 @@ pub(crate) async fn handoffs(
                 },
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }));
             if let Some(s) = &session {
                 env = env.re(s);
@@ -2455,6 +2466,7 @@ pub(crate) async fn tell_changed_windows(host: &Host, state: &State, told: &mut 
             ),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         }));
         env.id.clone_from(&id);
         if host.publish(env).await {
@@ -2494,6 +2506,7 @@ pub(crate) async fn tell_held_profiles(host: &Host, state: &State, told: &mut Ha
             ),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         }));
         env.id.clone_from(&id);
         if host.publish(env).await {
@@ -2718,6 +2731,7 @@ pub(crate) async fn stuck(
                     text,
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }));
                 if let Some(s) = &session {
                     env = env.re(s);
@@ -2733,6 +2747,7 @@ pub(crate) async fn stuck(
                         text: format!("{text}; its lead did not react"),
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     }));
                     if let Some(s) = &session {
                         env = env.re(s);
@@ -3390,6 +3405,7 @@ profile = "work"
                 text: "t".into(),
                 closes: vec![],
                 group: None,
+                answer_by: None,
             }),
         ));
         assert_eq!(worn(&ready), [a], "READY, not merged");
@@ -5270,6 +5286,7 @@ profile = "work"
                 text: "idle".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();
@@ -5667,6 +5684,7 @@ profile = "work"
                 text: "hung".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();
@@ -5935,6 +5953,7 @@ profile = "work"
                 text: "idle for 20m".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .re(&ses_a)
@@ -6041,6 +6060,7 @@ profile = "work"
                 text: "idle again".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .re(&ses_a)
@@ -7058,6 +7078,7 @@ profile = "work"
                 text: "idle for 25m".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();
@@ -7126,6 +7147,7 @@ profile = "work"
                 text: "a never reached working".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();
@@ -7198,6 +7220,7 @@ profile = "work"
                 text: "a never reached working within 5m".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();
@@ -7310,6 +7333,7 @@ profile = "work"
                 text: "a is out of quota".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();

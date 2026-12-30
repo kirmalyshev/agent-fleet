@@ -546,6 +546,7 @@ async fn tell_senders(ctx: &Ctx, agent: &str, name: &str) -> Result<()> {
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let sent = ctx.write(Envelope::new(me.clone(), &ctx.cli.project, told));
         if let Err(e) = sent.await {

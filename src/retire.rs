@@ -2272,6 +2272,9 @@ async fn take_extra(
     if found.is_empty() {
         hidden_refuses(x).map_err(|why| why.to_string())?;
     }
+    if let Some(why) = crate::sweep::before_fleet(&p) {
+        return Err(why.to_string());
+    }
     let _lock = crate::treelock::lift(x);
     git(&main, &["worktree", "remove", "--force", &p])
         .ok_or("`git worktree remove --force` refused it")?;
@@ -4644,6 +4647,7 @@ async fn try_here_asking(h: &Here<'_>, silent: &AtomicBool) -> Result<Done> {
                         data_dir: h.data_dir,
                         rule: h.rule,
                         given_up: None,
+                        persons_yes: false,
                         prs: &gh_prs,
                     };
                     try_path(&args, Some((&u, h.sock.as_ref())), h.recheck, h.names, None).await?
@@ -5062,7 +5066,74 @@ fn blocked(
         text: why.to_string(),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     }
+}
+
+/// Whether `s` made the tree at `real` on `host`: a path is one place on one host, so another
+/// host's spawn proves nothing here.
+pub(crate) fn made_here(s: &crate::state::Spawn, host: &str, real: &str) -> bool {
+    s.request.host == host && s.fleet_made().is_some_and(|w| crate::scan::real(w) == real)
+}
+
+/// Why the worktree at `wt` on `host` goes only on a person's yes, whatever agent asks (#2968): it is from
+/// before the fleet, and no spawn's answer names it as the fleet's.
+pub(crate) fn needs_yes(state: &crate::state::State, host: &str, wt: &str) -> Option<String> {
+    let real = crate::scan::real(wt);
+    let spawned = (state.spawns.values()).any(|s| made_here(s, host, &real));
+    let why = crate::sweep::before_fleet(wt).filter(|_| !spawned)?;
+    Some(format!(
+        "{wt} is {}: it goes only on a person's yes, \"give up\" on the card of worktrees nobody \
+         claimed or their own `git worktree remove`",
+        why.reason()
+    ))
+}
+
+/// The spawn whose record names the tree at `wt` on `host`, else the one its marker names: it is
+/// the reviewer's answer and the profile `[retire] transcripts` is read from.
+fn maker_of<'a>(
+    state: &'a crate::state::State,
+    host: &str,
+    wt: &str,
+    marked: Option<&str>,
+) -> Option<&'a crate::state::Spawn> {
+    (state.spawns.values())
+        .filter(|s| {
+            s.request.host == host
+                && !crate::state::borrowed(state, s)
+                && s.result()
+                    .and_then(|r| r.worktree.as_deref())
+                    .is_some_and(|w| crate::scan::real(w) == wt)
+        })
+        .max_by_key(|s| s.since)
+        .or_else(|| marked.and_then(|a| crate::state::find_spawn(state, a)))
+}
+
+/// The two events of a spawn on `host` whose answer names a tree it made at `wt`: a failed one,
+/// which proves the making and claims nothing.
+#[cfg(test)]
+pub(crate) fn spawned_at(host: &str, wt: &str) -> [crate::event::Event; 2] {
+    use crate::event::{Actor, ActorKind, Envelope, Known};
+    let agent = format!("agent:{host}/s/maker");
+    let by = || Actor {
+        kind: ActorKind::Host,
+        id: format!("host:{host}"),
+    };
+    let ask = serde_json::from_value(serde_json::json!({
+        "name": "maker", "agent": agent, "host": host, "session": "s", "repo": "o/r",
+        "branch": "feat", "profile": "p", "brief": "x", "why": "t",
+    }));
+    let ask = Envelope::new(by(), "p", Known::SpawnRequested(Box::new(ask.unwrap())));
+    let answer = Known::SpawnResult(crate::event::SpawnResult {
+        branch: None,
+        agent,
+        ok: false,
+        pane: None,
+        worktree: Some(wt.into()),
+        error: Some("its agent did not start".into()),
+    });
+    let answer = Envelope::new(by(), "p", answer).re(&ask.id);
+    [ask.into_event(), answer.into_event()]
 }
 
 /// `agent-fleet retire --worktree <path>`: the retire for the agent the fleet never spawned —
@@ -5102,6 +5173,9 @@ pub struct PathArgs<'a> {
     /// proof that the fleet made it (#1830). The pids are the idle shells outside every pane
     /// (`close_idle_shells`) the removal leaves running.
     pub given_up: Option<&'a [u32]>,
+    /// A person said yes to this tree: their own command at a terminal, or the operator's give
+    /// up on the card. Without it one from before the fleet stays (`needs_yes`).
+    pub persons_yes: bool,
     /// The repo's PRs `attributed`'s record proof checks the head branch on: `gh pr list`
     /// in the binary (empty when it cannot answer), a stub in tests (#903).
     pub prs: &'a (dyn Fn(&str) -> Vec<crate::worktree::Pr> + Sync),
@@ -5917,11 +5991,7 @@ async fn try_path_asking(
     // pane can start anywhere, while the rule is that the fleet cannot remove a tree it
     // cannot prove it made. On a worktree nobody spawned — the user's own — a retire would
     // still stop his reparented dev servers: refuse before any check that could clear the way.
-    let spawned = h
-        .state
-        .spawns
-        .values()
-        .any(|s| s.fleet_made().is_some_and(|w| crate::scan::real(w) == wt));
+    let spawned = h.state.spawns.values().any(|s| made_here(s, h.host, &wt));
     if !spawned
         && h.given_up.is_none()
         && !crate::scan::fleet_marked(&wt, Some(&repo.to_string_lossy()))
@@ -5939,7 +6009,7 @@ async fn try_path_asking(
             .state
             .spawns
             .values()
-            .filter(|s| s.fleet_made().is_some_and(|w| crate::scan::real(w) == wt))
+            .filter(|s| made_here(s, h.host, &wt))
             .map(|s| s.request.agent.clone())
             .chain(marked.clone())
             .chain(me.map(str::to_string))
@@ -5950,6 +6020,11 @@ async fn try_path_asking(
         if let Some(why) = not_theirs(h.state, &owners, &wt, orphaned) {
             left!(Some(&repo), "{wt}: {why}; nothing removed");
         }
+    }
+    if !h.persons_yes
+        && let Some(why) = needs_yes(h.state, h.host, &wt)
+    {
+        left!(Some(&repo), "{why}; nothing removed");
     }
     // A worktree of a plain repo (no fleet.toml anywhere) retires with the defaults:
     // `git worktree remove`, base origin/main, patches in the instance's data dir. A fleet.toml
@@ -5983,24 +6058,7 @@ async fn try_path_asking(
         .unwrap_or_default();
     let slug = crate::fleet_config::slug_of(&repo);
     let cmd = format!("agent-fleet retire --worktree {}", h.wt);
-    // The spawn whose record names the tree, else the one its marker names: it is the
-    // reviewer's answer and the profile `[retire] transcripts` is read from.
-    let maker = h
-        .state
-        .spawns
-        .values()
-        .filter(|s| {
-            !crate::state::borrowed(h.state, s)
-                && s.result()
-                    .and_then(|r| r.worktree.as_deref())
-                    .is_some_and(|w| crate::scan::real(w) == wt)
-        })
-        .max_by_key(|s| s.since)
-        .or_else(|| {
-            marked
-                .as_deref()
-                .and_then(|a| crate::state::find_spawn(h.state, a))
-        });
+    let maker = maker_of(h.state, h.host, &wt, marked.as_deref());
     let reviewer = maker.is_some_and(|m| h.state.reviewer_record(m));
     let who = owner.or(maker.map(|m| m.request.agent.as_str()));
     let in_reviewed = |t: &Path, sha: &str| {
@@ -8079,6 +8137,7 @@ mod tests {
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         };
         let d = run_unrecorded(&u, &path, Some(&sock)).await;
@@ -9071,6 +9130,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: true,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         };
         let d = run_unrecorded(&u, &path, Some(&sock)).await;
@@ -10793,6 +10853,11 @@ profile = "p"
         let mut plan = no_hook(&f);
         plan.extra = &trees;
         plan.merged = &is_merged;
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            let why = take_extra(&plan, &check, None).await.unwrap_err();
+            assert!(why.contains("before the fleet") && check.exists(), "{why}");
+        }
         let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
         let _ = sleeper.kill();
         let _ = sleeper.wait();
@@ -11397,6 +11462,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -11623,6 +11689,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: None,
+                persons_yes: false,
                 prs: &|_| vec![],
             },
             Some(sock),
@@ -11710,6 +11777,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: None,
+                persons_yes: false,
                 prs: &|_| vec![],
             },
             Some(&sock),
@@ -11814,6 +11882,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: None,
+                persons_yes: false,
                 prs: &|_| {
                     vec![crate::worktree::Pr {
                         branch: "feat".into(),
@@ -12058,6 +12127,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule,
                 given_up: None,
+                persons_yes: false,
                 prs: &|_| vec![],
             }
         }
@@ -12562,12 +12632,111 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: proof,
+                persons_yes: false,
                 prs: &|_| vec![],
             })
             .await;
             assert_eq!(done.ok, given_up, "{}", done.text);
             assert_eq!(f.wt.exists(), !given_up, "{}", done.text);
         }
+    }
+
+    /// #2968: a mark says only that an agent claimed the tree. By path one from before the fleet
+    /// goes on a person's yes alone, a later one as before.
+    #[tokio::test]
+    async fn a_claimed_tree_from_before_the_fleet_goes_by_path_only_on_a_persons_yes() {
+        use crate::since::tests::{pretend, sparing};
+        let s = crate::state::State::default();
+        let claimed = || {
+            let f = fx();
+            let gd = crate::scan::worktree_gitdir(f.wt()).unwrap();
+            std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-9").unwrap();
+            f
+        };
+        let retire = async |f: &Fx, persons_yes| {
+            run_path(&PathArgs {
+                state: &s,
+                wt: f.wt(),
+                host: "h",
+                decide: None,
+                machine: None,
+                data_dir: f.co.parent().unwrap(),
+                rule: false,
+                given_up: None,
+                persons_yes,
+                prs: &|_| vec![],
+            })
+            .await
+        };
+        for line in sparing() {
+            let _line = pretend(line);
+            let f = claimed();
+            let done = retire(&f, false).await;
+            assert!(
+                !done.ok && done.text.contains("person's yes"),
+                "{}",
+                done.text
+            );
+            assert!(f.wt.exists());
+            let done = retire(&f, true).await;
+            assert!(done.ok && !f.wt.exists(), "{}", done.text);
+        }
+        // `fx` makes its tree look long made.
+        let time = chrono::DateTime::UNIX_EPOCH;
+        let _line = pretend(crate::since::Line::Since { time });
+        let f = claimed();
+        let done = retire(&f, false).await;
+        assert!(done.ok && !f.wt.exists(), "{}", done.text);
+    }
+
+    /// #2968: a path is one place on one host. Another host's spawn at the same path says nothing
+    /// of the tree here, whoever marked it; this host's own does.
+    #[tokio::test]
+    async fn another_hosts_spawn_at_the_same_path_makes_no_tree_the_fleets() {
+        use crate::since::tests::{pretend, sparing};
+        let retire = async |f: &Fx, from: &str| {
+            let mut s = crate::state::State::default();
+            for e in super::spawned_at(from, f.wt()) {
+                s.apply(&e);
+            }
+            let maker = super::maker_of(&s, "h", &crate::scan::real(f.wt()), None);
+            assert_eq!(maker.is_some(), from == "h", "the maker, by {from}");
+            run_path(&PathArgs {
+                state: &s,
+                wt: f.wt(),
+                host: "h",
+                decide: None,
+                machine: None,
+                data_dir: f.co.parent().unwrap(),
+                rule: false,
+                given_up: None,
+                persons_yes: false,
+                prs: &|_| vec![],
+            })
+            .await
+        };
+        for line in sparing() {
+            let _line = pretend(line);
+            let f = fx();
+            let gd = crate::scan::worktree_gitdir(f.wt()).unwrap();
+            std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-9").unwrap();
+            let done = retire(&f, "other").await;
+            assert!(!done.ok && f.wt.exists(), "{}", done.text);
+            assert!(done.text.contains("person's yes"), "{}", done.text);
+            let done = retire(&f, "h").await;
+            assert!(done.ok && !f.wt.exists(), "{}", done.text);
+        }
+        // With no mark and no line there is nothing but the spawn to say the fleet made it.
+        let f = fx();
+        let done = retire(&f, "other").await;
+        assert!(!done.ok && f.wt.exists(), "{}", done.text);
+        assert!(
+            done.text.contains("no worktree the fleet made"),
+            "{}",
+            done.text
+        );
+        let done = retire(&f, "h").await;
+        assert!(done.ok && !f.wt.exists(), "{}", done.text);
     }
 
     /// #1830: before a give-up, only a pane whose idle shell nobody typed into for a day is
@@ -12665,6 +12834,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: Some(&left),
+                persons_yes: false,
                 prs: &|_| vec![],
             })
             .await;
@@ -12750,6 +12920,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -12815,6 +12986,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -12889,6 +13061,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: None,
+                persons_yes: false,
                 prs: &|_| vec![],
             })
             .await;
@@ -12975,6 +13148,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -13000,6 +13174,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -13032,6 +13207,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -13047,6 +13223,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -13097,6 +13274,7 @@ profile = "p"
                     data_dir: f.co.parent().unwrap(),
                     rule: false,
                     given_up: None,
+                    persons_yes: false,
                     prs: &|_| vec![],
                 })
                 .await
@@ -13222,6 +13400,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: None,
+                persons_yes: false,
                 prs: &|_| vec![],
             })
             .await;
@@ -13278,6 +13457,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -13297,6 +13477,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;

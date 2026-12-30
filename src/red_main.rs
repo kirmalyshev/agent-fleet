@@ -1027,6 +1027,7 @@ fn checks(to: &str, reference: &str, text: String) -> MsgSent {
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     }
 }
 

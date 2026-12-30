@@ -193,7 +193,7 @@ for line in "started the herdr server" "started the hub" "started the host" "con
   said "$line"
 done
 # What the fleet cleans up by itself is said before anything starts (#2957).
-cleans="The fleet cleans up your project by itself:"
+cleans="The fleet cleans up your project by itself"
 said "$cleans"
 awk -v c="$cleans" 'index($0, c) { said = 1 } /✓ started/ { exit !said }' "$t/out" ||
   { echo "setup-e2e: started before it said what is cleaned up" >&2; exit 1; }
@@ -357,6 +357,12 @@ take_away() {
   run herdr pane wait-output "$own_pane" --match "(yes/no)" --timeout 30000 >/dev/null
   run herdr pane run "$own_pane" yes >/dev/null
   run herdr pane wait-output "$own_pane" --match "every worktree" --timeout 60000 >/dev/null
+  run herdr pane read "$own_pane" --source recent-unwrapped --lines 200 >"$t/out"
+  said "closed the hub's pane"
+  # Nothing here took a pane over, so each still holds what setup started, and goes.
+  if grep -qF "left pane" "$t/out"; then
+    cat "$t/out"; echo "setup-e2e: --remove of $1 left a pane" >&2; exit 1
+  fi
   run herdr workspace close "$own_ws" >/dev/null
 }
 take_away garden

@@ -201,6 +201,30 @@ impl State {
         }
     }
 
+    /// Where an open goal stands in a list: what waits for the person first, then a new goal, then
+    /// one that needs a look. `waits` is its `goal_waits_for_operator`.
+    pub fn goal_rank(waits: usize, g: &Goal, marks: Marks) -> u8 {
+        if waits > 0 {
+            0
+        } else if g.phase == GoalPhase::Proposed {
+            1
+        } else if marks.does_not_move || marks.no_lead.is_some() {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// Who a goal can be given to: the leads that are up.
+    pub fn leads_up(&self, now: DateTime<Utc>) -> Vec<String> {
+        let up = |agent: &str| self.life(agent, now) == crate::presence::Life::Up;
+        let leads = self.roles.iter().filter(|(_, r)| is_lead_level(r.level));
+        leads
+            .filter(|(agent, _)| up(agent))
+            .map(|(agent, _)| agent.clone())
+            .collect()
+    }
+
     /// Whether `agent` is a lead that started `GONE_AFTER` ago or more and answers for no goal.
     pub fn lead_without_goal(&self, agent: &str, now: DateTime<Utc>) -> bool {
         let lead = (self.roles.get(agent)).is_some_and(|r| is_lead_level(r.level));
