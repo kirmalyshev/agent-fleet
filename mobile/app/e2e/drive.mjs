@@ -254,7 +254,9 @@ await step('01c-the-name-is-the-apps-own-strip-above-the-page', async () => {
         const now = await hasFocus();
         assert.fail(focus
           ? `no keyboard, and the field has the focus (${now}): a finding about the app, not the test`
-          : `no keyboard after a second tap; the field had no focus after the first, and has it now: ${now}`);
+          : now
+            ? `no keyboard after a second tap, and the field has the focus now (${now}): a finding about the app, not the test`
+            : `no keyboard after a second tap; the field has no focus (${now}): the tap does not reach it`);
       }
     }
     await driver.waitUntil(() => is(false, top), {timeout: 10000}).catch(async () => assert.fail(`the strip stayed with the keyboard up: ${dumped || (await seen())}`));
