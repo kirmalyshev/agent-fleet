@@ -52,6 +52,22 @@ pub(crate) fn unguarded(s: &State, id: &str) -> bool {
     asks.is_some_and(|p| p.unguarded && life == Some(&p.life))
 }
 
+/// Whether `screen` of `id` shows a question form its agent said it waits at (#3035): a declared
+/// wait (`agent-fleet wait`), a question's footer, and its program's word, since that wait, that
+/// the last prompt is a question. Where one of them is not certain the answer is no, so the
+/// alarm stays; a tmux pane has no word of its program.
+pub(crate) fn question_awaited(s: &State, id: &str, screen: &str) -> bool {
+    let (Some(wait), Some(a)) = (s.wait_of(id), s.agents.get(id)) else {
+        return false;
+    };
+    let Some(p) = s.permission_asks.get(id).filter(|p| p.life == a.life) else {
+        return false;
+    };
+    let question = p.questions.iter().max().filter(|q| **q >= wait.since);
+    question.is_some_and(|q| p.at.iter().all(|t| *t <= *q + SAME))
+        && crate::program::screen::question_footer(screen)
+}
+
 /// The prompts of `id`'s life within [`WINDOW`], questions left out.
 pub(crate) fn times(s: &State, id: &str, now: DateTime<Utc>) -> usize {
     let life = s.agents.get(id).map(|a| &a.life);
@@ -128,6 +144,51 @@ mod tests {
 
     fn after(secs: i64) -> DateTime<Utc> {
         t0() + Duration::seconds(secs)
+    }
+
+    /// #3035: each proof alone, or two of them, leave the alarm.
+    #[test]
+    fn a_question_is_awaited_only_with_the_wait_the_form_and_the_programs_word() {
+        let form = "Which?\n  1. A\n❯ Submit\n\nEnter to select · ↑/↓ to navigate · Esc to cancel";
+        let permission =
+            "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel · Tab to amend";
+        let wait = |secs: i64| {
+            at(
+                secs,
+                A,
+                Known::BlockerRaised(crate::event::BlockerRaised {
+                    what: "the person's answers".into(),
+                    owner: None,
+                    unblocks_when: None,
+                    wake_at: None,
+                    pid: None,
+                    started: None,
+                }),
+            )
+        };
+        let awaited = |events: &[Event], screen: &str| {
+            let (mut s, _) = case();
+            for e in events {
+                s.apply(e);
+            }
+            question_awaited(&s, A, screen)
+        };
+        let asked = signal(110, "asked", Some("AskUserQuestion"));
+        let prompt = signal(116, "permission", None);
+        let all = [wait(100), asked.clone(), prompt.clone()];
+        assert!(awaited(&all, form));
+        assert!(!awaited(&all, permission), "the screen");
+        assert!(!awaited(&[asked.clone(), prompt.clone()], form), "no wait");
+        assert!(
+            !awaited(&[wait(100), prompt], form),
+            "no word of a question"
+        );
+        assert!(!awaited(&[asked, wait(200)], form), "an earlier question");
+        let later = signal(300, "permission", None);
+        assert!(
+            !awaited(&[all[0].clone(), all[1].clone(), later], form),
+            "a later permission prompt"
+        );
     }
 
     /// An agent that worked and met `n` prompts, each answered, a minute apart.
