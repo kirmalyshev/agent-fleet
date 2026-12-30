@@ -1298,7 +1298,7 @@ async fn a_host_of_this_computer_under_another_name_opens_here_while_it_runs() {
     };
     let flags = Default::default();
     let soon = Duration::from_millis(20);
-    crate::fleet_config::hold_flags(&data, &flags, "another", soon).await;
+    crate::fleet_config::hold_flags(&data, &flags, "another", "http://127.0.0.1:1", soon).await;
     assert!(!far().await, "another name than the one said stays far");
 
     // Its own lock: the one above is held for as long as this process runs.
@@ -1307,7 +1307,7 @@ async fn a_host_of_this_computer_under_another_name_opens_here_while_it_runs() {
     let lock = crate::fleet_config::note_flags(&data, &flags)
         .await
         .unwrap();
-    crate::fleet_config::note_here(&data, "elsewhere").unwrap();
+    crate::fleet_config::note_here(&data, "elsewhere", "http://127.0.0.1:1").unwrap();
     let mut socket = rig.open(FAR, Some("shared"), None).await.unwrap();
     hello(&mut socket).await;
     say(&mut socket, json!({"type": "text", "text": "hi", "n": 1})).await;
