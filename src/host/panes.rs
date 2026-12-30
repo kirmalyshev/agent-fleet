@@ -26,7 +26,7 @@ use crate::pane_failures::Failures;
 use crate::pane_input::{
     self, Fate, Gate, Held, Input, Sent, Timely, Took, Typist, beat, refused_keys, wall_ms,
 };
-use crate::pane_keeper::{self, Joined, Names, Owner, Real, Says, Word, said_to};
+use crate::pane_keeper::{self, Joined, Names, Owner, Real, Says, Start, Word, said_to};
 use crate::remote_pane::{
     self, CONNECTED, LINK, MAX_MESSAGE, MAX_VIEWS, Muxes, Open, OrcaPanes, gone,
 };
@@ -350,6 +350,8 @@ impl Typing {
                 name,
                 sent,
                 ended,
+                beat,
+                after,
                 by: Some(by),
             }) if self.page.is_none() => {
                 let pane = &self.pane;
@@ -360,15 +362,12 @@ impl Typing {
                     life: pane.life.clone(),
                     target: pane.target.clone(),
                 };
-                let hand = Real {
-                    gate: pane.again(),
-                    target: pane.target.clone(),
-                };
+                let hand = Real::new(pane.again(), &pane.target);
                 let mut names = pane.offer.names.lock().unwrap_or_else(|e| e.into_inner());
                 if names.ends.is_ending() {
                     return Err("its host starts again".into());
                 }
-                self.page = names.join(owner, (sent, ended), hand);
+                self.page = names.join(owner, Start::now(sent, ended, beat, after), hand);
                 Ok(Some(pane_keeper::named(self.page.as_ref())))
             }
             Ok(Says::Heard { n }) => {
@@ -392,7 +391,7 @@ impl Typing {
                 break;
             }
         }
-        if let Some(why) = self.pane.forbids() {
+        if let Some(why) = self.pane.ended() {
             let _ = page.say(Word::Stop { why }).await;
         }
         let line = page.line;
@@ -427,15 +426,14 @@ impl Pane {
         }
     }
 
-    /// Why this machine lets nothing more be typed there, if so.
-    fn forbids(&self) -> Option<String> {
+    /// Why nothing is typed there ever again under this name, if so.
+    fn ended(&self) -> Option<String> {
         let dir = &self.offer.config_dir;
         if !remote_pane::typing(dir) || allowed(dir).as_deref() != Some(&self.token) {
             return Some("its owner turned typing off".into());
         }
-        let Ok(view) = self.offer.host.view() else {
-            return Some("this machine cannot read its fleet".into());
-        };
+        // One that cannot be read now may be the next moment.
+        let view = self.offer.host.view().ok()?;
         let same = view.state.board_seats().contains(&self.agent.as_str())
             && (view.state.agents.get(&self.agent)).is_some_and(|a| a.life == self.life);
         (!same).then(|| "the agent is down or was replaced".into())
@@ -444,9 +442,11 @@ impl Pane {
 
 impl Gate for Pane {
     async fn may(&self) -> Result<(), Fault> {
-        if let Some(why) = self.forbids() {
+        if let Some(why) = self.ended() {
             return Err(why.into());
         }
+        let read = self.offer.host.view();
+        read.map_err(|_| "this machine cannot read its fleet".to_string())?;
         // Last, right before the write: text must never reach a shell or a new occupant.
         self.target.occupied(Some(&self.name)).await
     }

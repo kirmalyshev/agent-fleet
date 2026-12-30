@@ -1355,6 +1355,8 @@ trait Io {
     /// the drain is for; the move is refused once the host already left `Serving`. False: a
     /// merge started since the last look and nothing changed; `over_merge` drains regardless.
     fn drain(&self, for_commit: String, until: tokio::time::Instant, over_merge: bool) -> bool;
+    /// To each page that types here, before the exit (#2879).
+    async fn last_word(&self);
     fn exit(&self, code: i32);
 }
 
@@ -1621,6 +1623,10 @@ impl Io for HostIo {
         }
         self.0.drain(for_commit, until);
         true
+    }
+
+    async fn last_word(&self) {
+        crate::pane_keeper::last_word().await;
     }
 
     fn exit(&self, code: i32) {
@@ -2387,6 +2393,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         eprintln!("agent-fleet host: binary replaced; exiting for the supervisor to restart");
         updates.apply(&p.id, StepEvent::Exit);
         io.updated();
+        io.last_word().await;
         io.exit(RESTART_STATUS);
         return;
     }
@@ -3747,6 +3754,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
     /// updates: `publish` is the fold's record of an answer.
     #[derive(Default)]
     struct Fake {
+        said_last: std::cell::Cell<bool>,
         requests: std::cell::RefCell<Vec<Pending>>,
         answered_ids: std::cell::RefCell<std::collections::HashSet<String>>,
         failed_ids: std::cell::RefCell<std::collections::HashSet<String>>,
@@ -3943,7 +3951,11 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             self.log.borrow_mut().push("drain".into());
             true
         }
+        async fn last_word(&self) {
+            self.said_last.set(true);
+        }
         fn exit(&self, code: i32) {
+            assert!(self.said_last.get(), "no last word before the exit");
             self.log.borrow_mut().push(format!("exit {code}"));
         }
     }

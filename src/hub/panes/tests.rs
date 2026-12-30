@@ -1136,7 +1136,7 @@ async fn words_reach_another_machine_only_when_its_host_says_it_types() {
     assert_eq!(next(&mut page).await, json!({"type": "typed", "n": 1}));
     // A name goes only to a host that said it remembers, and with it who opened the page, which
     // is not the page's to say.
-    let name = json!({"type": "name", "name": "p", "sent": 1, "ended": 1, "by": "a phone"});
+    let name = json!({"type": "name", "name": "p", "sent": 1, "ended": 1, "beat": 7, "after": 2, "by": "a phone"});
     say(&mut page, name.clone()).await;
     let no = next(&mut page).await;
     assert!(no["type"] == "refused" && no["n"].is_null(), "{no}");
@@ -1146,6 +1146,7 @@ async fn words_reach_another_machine_only_when_its_host_says_it_types() {
     say(&mut page, name).await;
     let got = next(&mut host).await;
     assert_eq!((&got["name"], &got["by"]), (&json!("p"), &json!("board")));
+    assert_eq!((&got["beat"], &got["after"]), (&json!(7), &json!(2)));
     let named = json!({"type": "named", "on": true, "known": false});
     say(&mut host, named.clone()).await;
     assert_eq!(next(&mut page).await, named);
@@ -1861,7 +1862,7 @@ impl Named {
     async fn on(rig: &Rig, agent: &str, name: &str, sent: u64, ended: u64) -> (Named, bool) {
         let mut socket = rig.open(agent, Some("shared"), None).await.unwrap();
         let beat = hubs_beat(&mut socket).await;
-        let hello = json!({"type": "name", "name": name, "sent": sent, "ended": ended});
+        let hello = json!({"type": "name", "name": name, "sent": sent, "ended": ended, "beat": beat, "after": 0});
         say(&mut socket, hello).await;
         loop {
             let v = next(&mut socket).await;
@@ -1952,6 +1953,25 @@ async fn an_unknown_name_with_something_unanswered_types_nothing_until_it_is_hea
     page.types(7, "y", false).await;
     while page.end().await != "typed 7" {}
     assert_eq!(rig.typed(), "y");
+}
+
+/// The page's socket broke before it heard that the name was not known. The name is known now, and
+/// what nobody knows the end of is still not called typed.
+#[tokio::test]
+async fn what_an_unknown_name_left_open_is_named_again_and_never_called_typed() {
+    let rig = rig().await;
+    drop(Named::on(&rig, LEAD, "p", 5, 3).await);
+    let (mut page, known) = Named::on(&rig, LEAD, "p", 5, 3).await;
+    assert!(known);
+    assert_eq!(page.end().await, "4-5 may_have_arrived");
+    assert_eq!(
+        page.end().await,
+        "typed 5",
+        "after it: all up to 5 is settled"
+    );
+    page.types(4, "x", true).await;
+    assert_eq!(page.end().await, "4-4 may_have_arrived");
+    assert_eq!(rig.typed(), "");
 }
 
 /// A name of one page does not stop the other ways to use its socket.

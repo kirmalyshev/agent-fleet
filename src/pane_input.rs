@@ -128,6 +128,8 @@ pub(crate) trait Gate: Sync {
     fn blocked(&self) -> bool {
         self.asks_since().is_some()
     }
+    /// The write begins: until here nothing of it was sent.
+    fn writes(&self) {}
     /// What is pasted for an uploaded file; `None` for one there is none of.
     fn file(&self, file: &str) -> Option<String>;
     /// Where the calls that failed are counted for the log.
@@ -464,6 +466,7 @@ async fn once(
         }
     }
     let write = async {
+        gate.writes();
         match call {
             Call::Text(text) => target.text(text).await,
             Call::Paste(text) => target.paste(text).await,

@@ -33,7 +33,7 @@ use crate::pane_failures::Failures;
 use crate::pane_input::{
     self, Gate, Held, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms,
 };
-use crate::pane_keeper::{self, Joined, Names, Owner, Real, Says, Word, said_to};
+use crate::pane_keeper::{self, Joined, Names, Owner, Real, Says, Start, Word, said_to};
 use crate::program::Program;
 use crate::remote_pane::{Muxes, OrcaPanes, WHO_READS, find, tty_size};
 use crate::state::State;
@@ -508,12 +508,23 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
                 let Ok(sent @ Sent { .. }) = serde_json::from_str::<Sent>(&text) else {
                     let went = match serde_json::from_str::<Says>(&text) {
                         Ok(Says::Name {
-                            name, sent, ended, ..
+                            name,
+                            sent,
+                            ended,
+                            beat,
+                            after,
+                            ..
                         }) if page.is_none() => {
                             if is_ending(&hub) {
                                 break 'read;
                             }
-                            page = join(&hub, &seat, &target, name, (sent, ended)).await;
+                            // Now, before the check of the pane: that is no part of its way.
+                            let start = Start::now(sent, ended, beat, after);
+                            page = join(&hub, &seat, &target, name, start).await;
+                            // It may have begun to end meanwhile.
+                            if page.is_none() && is_ending(&hub) {
+                                break 'read;
+                            }
                             *named.lock().unwrap_or_else(|e| e.into_inner()) = page
                                 .as_ref()
                                 .map(|p| (p.line, p.words.clone(), p.open.clone()));
@@ -629,7 +640,7 @@ async fn join(
     seat: &Seat,
     target: &View,
     name: String,
-    numbers: (u64, u64),
+    start: Start,
 ) -> Option<Joined> {
     // So that the terminal is known: a name is of one. A multiplexer that is away now is no
     // reason to refuse the page its name: that is when keys wait.
@@ -646,12 +657,9 @@ async fn join(
         life: seat.life.clone(),
         target: target.clone(),
     };
-    let hand = Real {
-        gate: Pane::new(hub, seat, target),
-        target: target.clone(),
-    };
+    let hand = Real::new(Pane::new(hub, seat, target), target);
     let mut hub = hub.lock().unwrap_or_else(|e| e.into_inner());
-    hub.pane_names.join(owner, numbers, hand)
+    hub.pane_names.join(owner, start, hand)
 }
 
 /// One of this machine's own panes, and what each write into it asks first.

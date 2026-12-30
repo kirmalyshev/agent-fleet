@@ -3,6 +3,7 @@
 //! two sockets of the page, so that what is sent again is not typed twice.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,7 @@ pub(crate) enum Word {
     Opened {
         line: u64,
         out: mpsc::UnboundedSender<String>,
+        way: u64,
     },
     Input {
         line: u64,
@@ -61,12 +63,35 @@ pub(crate) enum Says {
         name: String,
         sent: u64,
         ended: u64,
+        /// The newest beat it has and how many ms ago that came, as with an input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        beat: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<u64>,
         /// Who opened the page: the hub's word to a host, never the page's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
     },
     /// It knows the end of everything up to `n`, and has sent nothing newer.
     Heard { n: u64 },
+}
+
+/// What a page says of itself with its name.
+#[derive(Clone, Copy)]
+pub(crate) struct Start {
+    pub(crate) sent: u64,
+    pub(crate) ended: u64,
+    /// How long its name was on the way: what the first input's is measured by.
+    pub(crate) way: u64,
+}
+
+impl Start {
+    /// Of a name that came just now. With no beat no way is known, and none counts as long.
+    pub(crate) fn now(sent: u64, ended: u64, beat: Option<u64>, after: Option<u64>) -> Start {
+        let said = beat.map(|b| b.saturating_add(after.unwrap_or(0)));
+        let way = said.map_or(0, |said| wall_ms().saturating_sub(said));
+        Start { sent, ended, way }
+    }
 }
 
 /// The longest a name may be.
@@ -160,6 +185,15 @@ pub(crate) async fn last_word() {
     }
 }
 
+fn is_ignored(signal: i32) -> bool {
+    // SAFETY: with no new action it only writes the current one into `now`.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut now) == 0
+            && now.sa_sigaction == libc::SIG_IGN
+    }
+}
+
 /// Has a stop of the service and Ctrl+C say the last word first. Then the program ends by the
 /// same signal, as it did before. On a thread of its own: one that hangs elsewhere ends too.
 pub(crate) fn end_with_a_last_word() {
@@ -170,11 +204,18 @@ pub(crate) fn end_with_a_last_word() {
             return;
         };
         let got = runtime.block_on(async {
-            let mut term = signal(SignalKind::terminate()).ok()?;
-            let mut int = signal(SignalKind::interrupt()).ok()?;
+            // One that is ignored stays so, as in a program started with `&` from a script.
+            let caught = |kind: SignalKind| match is_ignored(kind.as_raw_value()) {
+                true => None,
+                false => signal(kind).ok(),
+            };
+            let mut term = caught(SignalKind::terminate());
+            let mut int = caught(SignalKind::interrupt());
             let got = tokio::select! {
-                _ = term.recv() => SignalKind::terminate(),
-                _ = int.recv() => SignalKind::interrupt(),
+                Some(()) = async { term.as_mut()?.recv().await } => SignalKind::terminate(),
+                Some(()) = async { int.as_mut()?.recv().await } => SignalKind::interrupt(),
+                // Neither is caught: each does what it did before.
+                else => return None,
             };
             last_word().await;
             Some(got.as_raw_value())
@@ -226,7 +267,7 @@ impl<O: PartialEq> Names<O> {
     pub(crate) fn join(
         &mut self,
         owner: Owner<O>,
-        (sent, ended): (u64, u64),
+        Start { sent, ended, way }: Start,
         hand: impl Hand + Send + 'static,
     ) -> Option<Joined> {
         if owner.name.is_empty() || owner.name.len() > NAME {
@@ -244,7 +285,7 @@ impl<O: PartialEq> Names<O> {
             let of = &self.kept[at];
             if of.owner.life == owner.life && of.owner.target.is_same(&owner.target) {
                 let words = of.words.clone();
-                words.try_send(Word::Opened { line, out }).ok()?;
+                words.try_send(Word::Opened { line, out, way }).ok()?;
                 let known = true;
                 return Some(Joined {
                     line,
@@ -274,7 +315,17 @@ impl<O: PartialEq> Names<O> {
             all.push(words.clone());
         }
         let page = Page::new(line, sent, ended);
+        // Nobody knows what became of them, and none may pass for typed later.
+        let unknown = (ended < sent).then(|| End {
+            span: Span {
+                first: ended + 1,
+                last: sent,
+            },
+            why: UNKNOWN.into(),
+            fate: Fate::MayHaveArrived,
+        });
         let (now, seen) = watch::channel(page.line());
+        let page = (page, unknown, way);
         tokio::spawn(keep(hand, Times::REAL, page, (line, out), heard, now));
         self.kept.push(Kept {
             owner,
@@ -330,8 +381,19 @@ impl Joined {
 
 /// The hand of a real pane.
 pub(crate) struct Real<G> {
-    pub(crate) gate: G,
-    pub(crate) target: View,
+    gate: G,
+    target: View,
+    has_begun: AtomicBool,
+}
+
+impl<G> Real<G> {
+    pub(crate) fn new(gate: G, target: &View) -> Real<G> {
+        Real {
+            gate,
+            target: target.clone(),
+            has_begun: AtomicBool::new(false),
+        }
+    }
 }
 
 impl<G: Gate> Hand for Real<G> {
@@ -345,8 +407,14 @@ impl<G: Gate> Hand for Real<G> {
         let gate = Awake {
             gate: &self.gate,
             began: (Instant::now(), wall_ms()),
+            has_begun: &self.has_begun,
         };
+        self.has_begun.store(false, Relaxed);
         pane_input::one_try(&gate, &self.target, input, part, until, free).await
+    }
+
+    fn has_begun(&self) -> bool {
+        self.has_begun.load(Relaxed)
     }
 
     fn new_call(&self) -> bool {
@@ -372,6 +440,7 @@ fn slept((then, wall): (Instant, u64), now: u64, slept: Duration) -> bool {
 struct Awake<'a, G> {
     gate: &'a G,
     began: (Instant, u64),
+    has_begun: &'a AtomicBool,
 }
 
 impl<G: Gate> Gate for Awake<'_, G> {
@@ -381,6 +450,10 @@ impl<G: Gate> Gate for Awake<'_, G> {
             true => Err(Fault::new(Proof::Late, TOO_LATE)),
             false => Ok(()),
         }
+    }
+
+    fn writes(&self) {
+        self.has_begun.store(true, Relaxed);
     }
 
     fn asks_since(&self) -> Option<u64> {
@@ -407,6 +480,8 @@ pub(crate) trait Hand: Sync {
         until: Instant,
         free: Option<Duration>,
     ) -> impl Future<Output = Result<(), Fault>> + Send;
+    /// Whether the last try came as far as its write.
+    fn has_begun(&self) -> bool;
     /// The next part is another call. Whether the multiplexer types a call only once.
     fn new_call(&self) -> bool;
     /// Since when the agent is known to ask something, by the clock of `now`.
@@ -453,12 +528,14 @@ enum Queued {
 }
 
 /// The end of some inputs that were not typed, for a page that sends them again.
-struct End {
+pub(crate) struct End {
     span: Span,
     why: String,
     fate: Fate,
 }
 
+/// Of a name that this program does not know, with something unanswered.
+const UNKNOWN: &str = "the program that had it ended";
 const TOO_LATE: &str = "it came too late";
 
 struct Keeper<'a, H> {
@@ -471,8 +548,8 @@ struct Keeper<'a, H> {
     queue: VecDeque<Queued>,
     /// The ends of the one gap that the page has not heard of.
     gap: Vec<End>,
-    /// The shortest way of an input on this socket, press to here.
-    way: Option<u64>,
+    /// The shortest way on this socket, of its name or of an input: from the press to here.
+    way: u64,
     /// What is queued came in behind a call that was held.
     is_behind: bool,
     /// A held call was typed after the pane was free for long enough, and the queue is not
@@ -489,7 +566,7 @@ struct Keeper<'a, H> {
 pub(crate) async fn keep(
     hand: impl Hand,
     times: Times,
-    page: Page,
+    (page, unknown, way): (Page, Option<End>, u64),
     out: (u64, mpsc::UnboundedSender<String>),
     mut words: mpsc::Receiver<Word>,
     seen: watch::Sender<Line>,
@@ -502,8 +579,8 @@ pub(crate) async fn keep(
         out: Some(out),
         seen,
         queue: VecDeque::new(),
-        gap: Vec::new(),
-        way: None,
+        gap: unknown.into_iter().collect(),
+        way,
         is_behind: false,
         is_proved: false,
         clocks,
@@ -521,6 +598,7 @@ pub(crate) async fn keep(
                 Some(word) => keeper.hear(word),
                 None => return,
             },
+            line = left(keeper.out.clone()) => keeper.closed(line),
             _ = tick.tick() => {
                 keeper.look_at_clocks();
                 if keeper.is_forgotten() {
@@ -528,6 +606,17 @@ pub(crate) async fn keep(
                 }
             }
         }
+    }
+}
+
+/// The socket nobody listens for any more: its task may be dropped before it can say so.
+async fn left(out: Option<(u64, mpsc::UnboundedSender<String>)>) -> u64 {
+    match out {
+        Some((line, out)) => {
+            out.closed().await;
+            line
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -572,12 +661,13 @@ impl<H: Hand> Keeper<'_, H> {
 
     fn heard(&mut self, word: Word) {
         match word {
-            Word::Opened { line, out } => {
+            Word::Opened { line, out, way } => {
                 let Ok(told) = self.page.line_step(LineEvent::Opened { line }) else {
                     return;
                 };
                 self.drop_line();
                 self.out = Some((line, out));
+                self.way = way;
                 if let Some((span, told)) = told {
                     self.told(span, told, GONE);
                 }
@@ -591,10 +681,15 @@ impl<H: Hand> Keeper<'_, H> {
                 }
             }
             Word::Input { line, .. } if self.queue.len() >= WAITING => self.closed(line),
-            Word::Input { line, input } if self.is_newest(line) => {
-                let way = self.hand.now().saturating_sub(input.pressed);
+            Word::Input { line, mut input } if self.is_newest(line) => {
+                // Two clocks, each rounded: a moment ahead of this one is now.
+                let now = self.hand.now();
+                if input.pressed.saturating_sub(now) <= self.times.slept.as_millis() as u64 {
+                    input.pressed = input.pressed.min(now);
+                }
+                let way = now.saturating_sub(input.pressed);
                 if !input.kept {
-                    self.way = Some(self.way.map_or(way, |least| least.min(way)));
+                    self.way = self.way.min(way);
                 }
                 self.queue.push_back(Queued::Input(input));
             }
@@ -626,6 +721,7 @@ impl<H: Hand> Keeper<'_, H> {
             }
             self.drop_line();
         }
+        let _ = self.seen.send_replace(self.page.line());
     }
 
     fn is_newest(&self, line: u64) -> bool {
@@ -636,7 +732,6 @@ impl<H: Hand> Keeper<'_, H> {
     fn drop_line(&mut self) {
         self.out = None;
         self.queue.clear();
-        self.way = None;
         (self.is_behind, self.is_proved) = (false, false);
     }
 
@@ -775,7 +870,7 @@ impl<H: Hand> Keeper<'_, H> {
     /// What the pane must be before `write` goes in, by how it waited.
     fn free(&self, write: &Write, tried: bool) -> Option<Duration> {
         let age = self.hand.now().saturating_sub(write.pressed);
-        let waited = age.saturating_sub(self.way.unwrap_or(0));
+        let waited = age.saturating_sub(self.way);
         let long = self.times.long.as_millis() as u64;
         if !(write.kept || tried || self.is_behind || waited >= long) {
             return None;
@@ -897,7 +992,7 @@ impl<H: Hand> Keeper<'_, H> {
         let mut trying = std::pin::pin!(hand.once(input, part, until, free));
         let mut end = None;
         loop {
-            // The program ends: the call has a moment, and then nobody knows.
+            // The program ends: the call has a moment.
             if self.last.is_some() && end.is_none() {
                 end = Some(Instant::now() + self.times.last);
             }
@@ -916,8 +1011,16 @@ impl<H: Hand> Keeper<'_, H> {
                         return None;
                     }
                 }
+                line = left(self.out.clone()) => self.closed(line),
                 _ = tick.tick() => self.look_at_clocks(),
-                () = over => return Some(Err(Fault::unanswered())),
+                () = over => {
+                    // It still asked or looked: nothing of it was sent.
+                    let fault = match hand.has_begun() {
+                        true => Fault::unanswered(),
+                        false => Fault::new(Proof::Unsent, GONE),
+                    };
+                    return Some(Err(fault));
+                }
             }
         }
     }
@@ -929,6 +1032,7 @@ impl<H: Hand> Keeper<'_, H> {
             tokio::select! {
                 () = tokio::time::sleep_until(end.into()) => return,
                 Some(word) = words.recv() => self.hear(word),
+                line = left(self.out.clone()) => self.closed(line),
                 _ = tick.tick() => self.look_at_clocks(),
             }
         }
@@ -981,6 +1085,8 @@ mod tests {
         /// Typed after this many ms.
         Slow(u64),
         Hangs,
+        /// It never comes as far as the write.
+        Looks,
         Refuses,
     }
 
@@ -992,6 +1098,7 @@ mod tests {
         asks: Mutex<Option<u64>>,
         started: Instant,
         jumped: AtomicU64,
+        begun: AtomicBool,
     }
 
     impl Hand for &'static Pane {
@@ -1005,6 +1112,7 @@ mod tests {
             self.free.lock().unwrap().push(free);
             tokio::time::sleep(free.unwrap_or_default()).await;
             let does = self.does.lock().unwrap().pop_front();
+            (self.begun).store(!matches!(does, Some(Does::Looks)), Relaxed);
             let types = || {
                 let text = match (input, part) {
                     (Input::Text { text } | Input::Send { text, .. }, 0) => text,
@@ -1024,9 +1132,12 @@ mod tests {
                 }
                 Does::Unsent => return Err(Fault::new(Proof::Unsent, "away")),
                 Does::Refuses => return Err("no".into()),
-                Does::Hangs => std::future::pending().await,
+                Does::Hangs | Does::Looks => std::future::pending().await,
             }
             Ok(())
+        }
+        fn has_begun(&self) -> bool {
+            self.begun.load(Relaxed)
         }
         fn new_call(&self) -> bool {
             false
@@ -1055,7 +1166,10 @@ mod tests {
         pane: &'static Pane,
         words: mpsc::Sender<Word>,
         line: u64,
+        /// Of the name on its next socket.
+        way: u64,
         said: mpsc::UnboundedReceiver<String>,
+        seen: watch::Receiver<Line>,
     }
 
     fn rig(does: &[Does]) -> Rig {
@@ -1070,17 +1184,20 @@ mod tests {
             asks: Mutex::default(),
             started: Instant::now(),
             jumped: AtomicU64::new(0),
+            begun: AtomicBool::new(false),
         }));
         let (words, heard) = mpsc::channel(2_000);
         let (out, said) = mpsc::unbounded_channel();
         let page = Page::new(1, 0, 0);
-        let (seen, _) = watch::channel(page.line());
-        tokio::spawn(keep(pane, times, page, (1, out), heard, seen));
+        let (seeing, seen) = watch::channel(page.line());
+        tokio::spawn(keep(pane, times, (page, None, 0), (1, out), heard, seeing));
         Rig {
             pane,
             words,
             line: 1,
+            way: 0,
             said,
+            seen,
         }
     }
 
@@ -1110,7 +1227,11 @@ mod tests {
             self.said = said;
             self.line += 1;
             let line = self.line;
-            self.words.send(Word::Opened { line, out }).await.unwrap();
+            let way = self.way;
+            self.words
+                .send(Word::Opened { line, out, way })
+                .await
+                .unwrap();
         }
 
         /// The next message as `typed 3`, `4-5 not_sent` or `last 3`; empty at the end.
@@ -1212,7 +1333,13 @@ mod tests {
     async fn a_hole_an_old_input_and_one_from_before_a_sleep_are_refused() {
         let mut rig1 = rig(&[]);
         rig1.say(2, "b").await;
-        assert_eq!(rig1.next().await, "2-2 not_sent");
+        assert_eq!(rig1.next().await, "1-2 not_sent");
+        // Back before it heard of that: none of them passes for typed.
+        rig1.comes_back().await;
+        assert_eq!(rig1.next().await, "1-2 not_sent");
+        rig1.pressed(1, "a", rig1.pane.now(), true).await;
+        assert_eq!(rig1.next().await, "typed 2", "after its refusal");
+        assert_eq!(rig1.next().await, "1-1 not_sent");
 
         let mut rig2 = rig(&[]);
         rig2.pressed(1, "a", rig2.pane.now() - 700, false).await;
@@ -1281,6 +1408,68 @@ mod tests {
         }
     }
 
+    /// Two clocks, each rounded to a ms, or one set back a little.
+    #[tokio::test]
+    async fn a_press_a_moment_ahead_of_the_clock_is_now_and_one_far_ahead_is_refused() {
+        let mut rig = rig(&[]);
+        rig.pressed(1, "a", rig.pane.now() + 400, false).await;
+        assert_eq!(rig.next().await, "typed 1");
+        rig.pressed(2, "b", rig.pane.now() + 2_000, false).await;
+        assert_eq!(rig.next().await, "2-2 too_late");
+        assert_eq!(rig.typed(), "a");
+    }
+
+    /// Its way is measured by the name's, so the first input of a socket is no exception.
+    #[tokio::test]
+    async fn a_first_input_that_hung_on_the_line_asks_for_a_pane_without_a_question() {
+        for (way, free) in [(20, Some(TIMES.free)), (300, None)] {
+            let mut rig = rig(&[]);
+            rig.way = way;
+            rig.comes_back().await;
+            assert_eq!(rig.next().await, "typed 0");
+            rig.pressed(1, "\r", rig.pane.now() - 300, false).await;
+            assert_eq!(rig.next().await, "typed 1");
+            assert_eq!(*rig.pane.free.lock().unwrap(), [free], "way {way}");
+        }
+    }
+
+    #[test]
+    fn a_signal_that_is_ignored_is_seen() {
+        let set = |how| {
+            // SAFETY: no test and no code of this program uses this signal.
+            unsafe { libc::signal(libc::SIGUSR2, how) };
+        };
+        set(libc::SIG_IGN);
+        assert!(is_ignored(libc::SIGUSR2));
+        set(libc::SIG_DFL);
+        assert!(!is_ignored(libc::SIGUSR2));
+    }
+
+    /// A view whose task is dropped, as when the host's line breaks: nobody says `Closed`.
+    #[tokio::test]
+    async fn a_socket_that_is_dropped_without_a_word_is_away_and_its_name_forgotten() {
+        for does in [&[][..], &[Does::Unsent; 1_000], &[Does::Slow(40)]] {
+            let mut rig = rig(does);
+            rig.say(1, "a").await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (_, nobody) = mpsc::unbounded_channel();
+            rig.said = nobody;
+            let is_away = |line: &Line| matches!(line, Line::Away { .. });
+            let away = rig.seen.wait_for(is_away);
+            let away = tokio::time::timeout(Duration::from_secs(10), away).await;
+            away.expect("its line stayed open").unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let tries = rig.pane.free.lock().unwrap().len();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(rig.pane.free.lock().unwrap().len(), tries, "{does:?}");
+            // Its time is over.
+            let over = FORGET.as_millis() as u64 + 1_000;
+            rig.pane.jumped.store(over, Ordering::Relaxed);
+            let gone = tokio::time::timeout(Duration::from_secs(10), rig.words.closed());
+            gone.await.expect("the name is kept for good");
+        }
+    }
+
     #[tokio::test]
     async fn stopped_ends_the_call_and_answers_what_still_comes() {
         let mut rig = rig(&[Does::Hangs]);
@@ -1315,6 +1504,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         rig2.ends().await;
         assert_eq!(rig2.next().await, "last 0");
+
+        // It only looked at the pane: nothing of it was sent either.
+        let mut rig4 = rig(&[Does::Looks]);
+        rig4.say(1, "\r").await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig4.ends().await;
+        assert_eq!(rig4.next().await, "last 0");
 
         // Nobody knows: a gap.
         let mut rig3 = rig(&[Does::Hangs]);

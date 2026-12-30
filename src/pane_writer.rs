@@ -137,6 +137,11 @@ impl Writer {
             let why = why.clone();
             Some((Writer::Stopped { settled, why }, told))
         };
+        // A hole before it was not typed either: what settles has its end said, whole.
+        let from = |settled: &u64, span: &Span| Span {
+            first: settled + 1,
+            last: span.last,
+        };
         // The page still has it, and sends it again.
         let given_back = |call: &Call| {
             let settled = call.span.first - 1;
@@ -146,9 +151,8 @@ impl Writer {
             (Writer::Idle { settled }, E::Take { span, line, late })
                 if counts(line) && span.first > *settled =>
             {
-                // A hole: what is missing in it was not typed.
                 if span.first != settled + 1 {
-                    return gave_up(*span, Told::NotSent);
+                    return gave_up(from(settled, span), Told::NotSent);
                 }
                 if *late {
                     return gave_up(*span, Told::TooLate);
@@ -165,7 +169,7 @@ impl Writer {
             (Writer::GivenUp { settled }, E::Take { span, line, .. })
                 if counts(line) && span.last > *settled =>
             {
-                gave_up(*span, Told::NotSent)
+                gave_up(from(settled, span), Told::NotSent)
             }
             (Writer::Idle { settled } | Writer::GivenUp { settled }, E::Heard { n, line })
                 if counts(line) && n >= settled =>
@@ -175,7 +179,7 @@ impl Writer {
             (Writer::Stopped { settled, why }, E::Take { span, line, .. })
                 if counts(line) && span.last > *settled =>
             {
-                stopped(span.last, why, Some((*span, Told::NotSent)))
+                stopped(span.last, why, Some((from(settled, span), Told::NotSent)))
             }
 
             (Writer::Writing { call, .. }, E::Typed { id }) if *id == call.id => {
@@ -479,7 +483,7 @@ mod tests {
     const LEGAL: &[(&str, &str, &str, &str)] = &[
         ("idle", "take", "writing 10", ""),
         ("idle", "take late", "given up 7", "5-7 too late"),
-        ("idle", "take hole", "given up 7", "6-7 not sent"),
+        ("idle", "take hole", "given up 7", "5-7 not sent"),
         ("idle", "heard", "idle 4", ""),
         ("idle", "heard more", "idle 8", ""),
         ("idle", "stop", "stopped 4", ""),
@@ -563,13 +567,13 @@ mod tests {
         ("held maybe", "stop", "stopped 7", "5-7 maybe"),
         ("given up", "take", "given up 7", "5-7 not sent"),
         ("given up", "take late", "given up 7", "5-7 not sent"),
-        ("given up", "take hole", "given up 7", "6-7 not sent"),
+        ("given up", "take hole", "given up 7", "5-7 not sent"),
         ("given up", "heard", "idle 4", ""),
         ("given up", "heard more", "idle 8", ""),
         ("given up", "stop", "stopped 4", ""),
         ("stopped", "take", "stopped 7", "5-7 not sent"),
         ("stopped", "take late", "stopped 7", "5-7 not sent"),
-        ("stopped", "take hole", "stopped 7", "6-7 not sent"),
+        ("stopped", "take hole", "stopped 7", "5-7 not sent"),
     ];
 
     fn named(writer: &Writer) -> String {

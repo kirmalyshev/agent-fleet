@@ -9,6 +9,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -354,6 +355,14 @@ impl Fleet {
         let mut hub = fleet.command("hub");
         hub.args(["hub", "--listen", &socket.addr]);
         hub.stdout(Stdio::null()).stderr(fleet.log("hub"));
+        // As one started with `&` from a script: it ignores Ctrl+C.
+        // SAFETY: `signal` is async-signal-safe, and it runs in the child alone.
+        unsafe {
+            hub.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+                Ok(())
+            });
+        }
         let hub = socket.spawn(&mut hub, &fleet.watch);
         std::fs::write(fleet.path("hub.pid"), hub.id().to_string()).unwrap();
         fleet.watch.keep(hub);
@@ -1003,7 +1012,7 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     // A page that gave its name: the line goes with its answer on the way, and what it sends
     // again on the next one is typed once, in order.
     let named = async |page: &mut Socket, sent: u64, ended: u64| {
-        let name = json!({"type": "name", "name": "tab", "sent": sent, "ended": ended});
+        let name = json!({"type": "name", "name": "tab", "sent": sent, "ended": ended, "after": 0});
         say(page, name).await;
         let said = message(page, "named").await;
         assert_eq!(said["on"], true);
@@ -1252,10 +1261,14 @@ async fn a_host_of_the_hubs_folder_under_another_name_opens_here() {
     assert_eq!(message(&mut page, "typed").await["n"], 1);
     let pid = std::fs::read_to_string(fleet.path("hub.pid")).unwrap();
     // SAFETY: a signal to the hub this test started and still holds as its child.
-    assert_eq!(
-        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGTERM) },
-        0
-    );
+    let signal = |s| assert_eq!(unsafe { libc::kill(pid.parse().unwrap(), s) }, 0);
+    // It ignored that one as it started, and does still.
+    signal(libc::SIGINT);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let probe = json!({"type": "probe", "n": 9}).to_string();
+    page.send(Message::Text(probe.into())).await.unwrap();
+    assert_eq!(message(&mut page, "probed").await["n"], 9);
+    signal(libc::SIGTERM);
     assert_eq!(message(&mut page, "last").await["n"], 1);
     while next(&mut page).await.is_some() {}
     fleet.until("the hub is gone", || {
