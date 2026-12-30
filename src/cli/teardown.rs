@@ -241,7 +241,7 @@ where
 }
 
 /// Whether this command is a person's own (#2674); `Err` says why it is taken for an agent's.
-fn person() -> Result<(), String> {
+pub(crate) fn person() -> Result<(), String> {
     use std::io::IsTerminal;
     let table = crate::kill::names().map_err(|e| format!("the processes cannot be read: {e:#}"))?;
     let terminal = std::io::stdin().is_terminal();

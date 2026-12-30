@@ -2256,6 +2256,7 @@ running in it, or whose `worktree.state` changed in the last hour. A tree from b
 of unknown age (#2968), is asked of no agent and is on no such card. An answer to a card that still
 lists one counts: given up there, an agent may remove it for a day, and `doctor` names one that still
 stands.
+Nobody is asked about a tree of a repository nobody connected (#3060), on this card or the next.
 A tree a person locked
 (`git worktree lock` with no reason or in free words), or one locked by a program that still runs
 or by a fleet for an agent that is up in any instance on this machine (one that cannot be read

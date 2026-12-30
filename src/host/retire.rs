@@ -1618,7 +1618,7 @@ impl Host {
         });
         for (tree, repo) in &made {
             let t = scan::real(&tree.to_string_lossy());
-            if !seen.insert(t.clone()) || !tree.exists() {
+            if !seen.insert(t.clone()) || !tree.exists() || self.not_ours(&t).is_some() {
                 continue;
             }
             let marked = scan::marked_agent(&t);
@@ -1890,7 +1890,7 @@ impl Host {
         for p in trees {
             let tree = std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
             let t = tree.to_string_lossy().into_owned();
-            if !tree.exists() {
+            if !tree.exists() || self.not_ours(&t).is_some() {
                 continue;
             }
             let marked = scan::marked_agent(&t);
@@ -5288,6 +5288,45 @@ mod tests {
                 .any(|(_, _, w)| *w == why),
             "{by_lead:?}"
         );
+    }
+
+    /// #3060: a guessed mark takes nothing in a repository nobody connected.
+    #[tokio::test]
+    async fn a_marked_tree_goes_with_its_agent_in_a_connected_repository_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        host.dead_probe
+            .set(crate::sweep::holders_only_probe)
+            .unwrap();
+        let dv = "agent:h/s/dv";
+        for (name, extra) in [("dead", false), ("extra", true)] {
+            let (co, wt) = repo_tree(&root, name);
+            let path = wt.to_string_lossy().into_owned();
+            crate::sweep::mark(&path, dv);
+            let sweep = async || {
+                let mut rep = crate::sweep::Report::default();
+                if extra {
+                    let attr = BTreeMap::from([(dv.to_string(), BTreeSet::from([path.clone()]))]);
+                    host.reap_extras(&mut rep, &attr, &BTreeSet::new(), dv)
+                        .await;
+                    return format!("{rep:?}");
+                }
+                let made = vec![(wt.clone(), co.to_string_lossy().into_owned())];
+                let mut by_lead = BTreeMap::new();
+                host.retire_dead(&mut by_lead, &made, Duration::ZERO, false, |_: &str| vec![])
+                    .await;
+                format!("{by_lead:?}")
+            };
+            let list = crate::connected::tests::pretend(Ok(vec![]));
+            let said = sweep().await;
+            assert!(wt.exists(), "{name}: {said}");
+            assert!(!said.contains(&path), "{name}: {said}");
+            drop(list);
+            let _list = crate::connected::tests::pretend(Ok(vec![co.clone()]));
+            let said = sweep().await;
+            assert!(!wt.exists(), "{name}: {said}");
+        }
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ use std::time::{Duration as Wait, Instant};
 use chrono::{DateTime, Utc};
 
 use super::Stage;
+use crate::connected::Ground;
 use crate::event::{AskRaised, Known, MsgSent};
 use crate::host::Host;
 use crate::old_trees::{self, Card, Move, Raised, Said, Script, Stayed, Tree};
@@ -48,6 +49,8 @@ struct Eyes<'a> {
     /// have said something else since. Nothing goes then.
     state: &'a (dyn Fn() -> Option<State> + Send + Sync),
     own: &'a (dyn Fn() -> Owned<'a> + Send + Sync),
+    /// Which trees are in a repository somebody connected, read now.
+    ground: &'a (dyn Fn(&State) -> Ground + Send + Sync),
 }
 
 impl Eyes<'_> {
@@ -74,6 +77,7 @@ async fn look(eyes: &Eyes<'_>) -> Result<Vec<Tree>, String> {
     let state = (eyes.state)().ok_or("the fleet state cannot be read")?;
     let answered = answered(eyes.dir)?;
     let own = (eyes.own)().await.ok_or("nobody can say who owns what")?;
+    let ground = (eyes.ground)(&state);
     let mut trees = Vec::new();
     let mut room = ROOM;
     let here: BTreeMap<&str, &str> = (state.worktrees.values())
@@ -86,6 +90,7 @@ async fn look(eyes: &Eyes<'_>) -> Result<Vec<Tree>, String> {
             || path.contains(char::is_control)
             || repo.contains(char::is_control)
             || crate::retire::old_here(&state, eyes.host, path).is_none()
+            || ground.keeps(path).is_some()
         {
             continue;
         }
@@ -251,6 +256,13 @@ async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
     }
     if let Some(why) = t.another() {
         return stays(why.into());
+    }
+    let ground = (eyes.ground)(&(eyes.state)()?);
+    if ground.unread() {
+        return None;
+    }
+    if let Some(why) = ground.keeps(&t.path) {
+        return stays(why.to_string());
     }
     let own = (eyes.own)().await?;
     let changed = AtomicBool::new(false);
@@ -544,6 +556,7 @@ async fn pass(host: &Host, may_look: bool) -> Result<(), String> {
         pr_head: crate::sweep::real_pr_head,
         state: &state,
         own: &own,
+        ground: &|state| host.ground(state),
     };
     let Some(before) = before else {
         if !may_look {
@@ -732,6 +745,10 @@ mod tests {
                 pr_head: no_pr,
                 state: &state,
                 own: &own,
+                ground: &|_| match crate::connected::tests::pretended() {
+                    Some(list) => Ground::new(list, BTreeSet::new()),
+                    None => Ground::every(),
+                },
             })
             .await
         }
@@ -838,6 +855,32 @@ mod tests {
         // Who answered for what cannot be told: nobody is asked again.
         std::fs::write(&file, "{").unwrap();
         assert!(w.look().await.is_err());
+    }
+
+    /// #3060: nobody is asked about a tree of a repository nobody connected, and one taken away
+    /// after the card keeps its trees.
+    #[tokio::test]
+    async fn a_tree_of_a_repository_nobody_connected_is_on_no_card_and_stays_on_a_yes() {
+        let _line = since::fleet_comes_later();
+        let w = World::new(&["a"]);
+        let connected = crate::connected::tests::pretend;
+        let list = connected(Ok(vec![]));
+        assert_eq!(w.look().await, Ok(vec![]));
+        drop(list);
+        let asked = w.asked().await;
+        w.say(&delete(1));
+        let list = connected(Err("torn".into()));
+        assert!(matches!(w.follow(&asked).await, Card::Deleting { .. }));
+        assert_eq!(w.stands(&["a"]), [true]);
+        drop(list);
+        let _list = connected(Ok(vec![]));
+        let done = w.follow(&asked).await;
+        assert_eq!(w.stands(&["a"]), [true]);
+        assert!(
+            done.judged().unwrap().stayed[0]
+                .why
+                .contains("not connected")
+        );
     }
 
     /// A new installation alone knows what was there before it, and asks after 3 days.

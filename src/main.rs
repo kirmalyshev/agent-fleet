@@ -30,6 +30,7 @@ mod cli;
 mod client;
 mod cmdline;
 mod comeback;
+mod connected;
 mod context_snapshot;
 mod daemon_log;
 mod decide;
@@ -1007,7 +1008,21 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             match cmd {
                 dev::Cmd::Ls { repo } | dev::Cmd::Clean { repo, .. } => {
                     let clean = matches!(cmd, dev::Cmd::Clean { .. });
-                    let repos = worktree::repos(registered, &s, &host, here, repo.as_deref())?;
+                    let mut repos =
+                        worktree::repos(registered, &s, &host, here.clone(), repo.as_deref())?;
+                    if clean {
+                        let list = Ok(cli::ctx::connected(&ctx.cli.instance)?);
+                        let ground = connected::Ground::new(list, Default::default());
+                        // A person may clean the one they are in; an agent only stands in it.
+                        let here = here.filter(|_| cli::teardown::person().is_ok());
+                        repos.retain(|(slug, dir)| {
+                            let may = ground.serves(dir) || here.as_ref() == Some(dir);
+                            if !may {
+                                eprintln!("agent-fleet: {slug} is not connected: left as it is");
+                            }
+                            may
+                        });
+                    }
                     let mut out = worktree::run(&ctx, &repos, read.as_ref(), clean).await;
                     if !clean {
                         // In the repository's own line, as `repo ls` says it (#1891).

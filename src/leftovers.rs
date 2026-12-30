@@ -1027,7 +1027,13 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     forget_gone(&mut ledger);
     // One limit for the whole pass: this loop also spawns and retires.
     let until = pass_limit();
-    let asked = asked_about(s, name);
+    let ground = host.ground(s);
+    // Or the record of who was asked would be lost.
+    if ground.unread() {
+        return eprintln!("agent-fleet host: the connected repositories are unreadable");
+    }
+    let mut asked = asked_about(s, name);
+    asked.retain(|w| ground.keeps(&w.state.path).is_none());
     let mut paths = asked.iter().map(|w| w.state.path.as_str());
     let others = match asks_other_fleets(s, &mut paths) {
         true => tokio::time::timeout_at(until, (host.others)(host.cfg.data_dir.clone()))
