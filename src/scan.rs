@@ -2644,6 +2644,32 @@ pub(crate) mod tests {
         assert_eq!(found, HashMap::from([(40, UNHELD_WHY)]));
     }
 
+    /// #2957: `setup` tells a person that a program in a terminal window that stays open is
+    /// kept, and one left in the background is not.
+    #[test]
+    fn a_server_in_an_open_terminal_is_kept_and_one_left_in_the_background_is_not() {
+        let now = Utc::now();
+        let at = |name: &str, ppid: u32, cwd: &str| {
+            let mut p = proc(ppid, 0, cwd, false);
+            p.name = name.into();
+            p.started = Some(now - chrono::Duration::hours(1));
+            p
+        };
+        let t = Procs(HashMap::from([
+            (1, at("systemd", 0, "/")),
+            (10, at("terminal", 1, "/home")),
+            // Its shell stands in the worktree, and the server runs under it.
+            (11, at("zsh", 10, "/wt/free")),
+            (12, at("npm", 11, "/wt/free")),
+            (13, at("node", 12, "/wt/free")),
+            // What started this one has ended.
+            (20, at("node", 1, "/wt/free")),
+        ]));
+        let trees = vec!["/wt/free".to_string()];
+        let found = unheld_strays(&t, &t, &trees, &HashSet::new(), now);
+        assert_eq!(found, HashMap::from([(20, UNHELD_WHY)]));
+    }
+
     #[test]
     fn an_unheld_busy_stray_waits_unheld_min_not_orphan_min() {
         // #366: a job someone may still be running over ssh, 3 min old: no verdict, busy or

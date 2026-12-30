@@ -151,7 +151,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the entry `Left` the queue; `dropped` only from its requester, the rest only from its host. `started` is normally the retry's own `spawn.requested` closing it (`re` = the entry); a `spawn.unqueued` `started` closes only an entry with no `spawn.retry` claim; `expired`/`failed` leave the requester a `SPAWN-FAILED` tell (`re` = the entry) that marks the entry `told` when it folds | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`, `idle.task_ended` or `review.recorded`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
-| | `restart.requested` | agent, host, mcp? (MCP servers to add, by exact name; #1271) — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell). Refused before anything closes when the multiplexer would not start the program under the agent's name (herdr and a pane-id name, #2512) | | agent, host |
+| | `restart.requested` | agent, host, mcp? (MCP servers to add, by exact name; #1271), widen? (`from`, `to`: permission levels, #2894; read now, written by nothing yet: a host that reads it refuses the restart and does nothing) — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell). Refused before anything closes when the multiplexer would not start the program under the agent's name (herdr and a pane-id name, #2512) | | agent, host |
 | | `restart.result` | agent, outcome (`restarted`; `refused`: the agent was left as it was; `failed`: it did not come back), text — folds only from the host the request names, once. A restart writes no `agent.down` or `agent.up`, so the agent's session, role, lead, tasks and keeps are untouched | re = the request | host |
 | | `giveup.requested` | host, path — a give-up of a tree with no owner, asked of the host the tree is on (#1830); that host checks the event's actor as for `retire --worktree --give-up` run there, and carries out a request up to 10 min old. Where a machine runs several host agents, one works at a time and a refusal is held 3 min, so that the one that can close the panes answers. `retire --worktree <path> --give-up --host <host>` writes it, as the agent of the pane it runs in, else as that machine's host; `--as` is not read. With `--card <id>` (#2797) the path is a scratch folder of a gone agent and the id goes in `re`: see below | re = the card, when one is given | agent, host |
 | | `giveup.result` | ok (the tree is gone), text — folds only from the host the request names, once | re = the request | host |
@@ -767,7 +767,7 @@ are of the project the goal is in now.
 - **One handoff state per incarnation (#640).** The state is on the replaced agent's own spawn:
   `none`, `requested`, `replaced` (`old_closed`), `failed`, `suggested`; the table is
   `handoff::next`. `replaces` is read as that spawn's request id or the agent id, and `handoff`
-  as who asked (`quota`, `worn`, `manual`; absent reads as `manual`). Writers still send the
+  as who asked (`quota`, `worn`, `manual`, `release`, and `wider`, which is read and written by nothing yet, #2894; absent reads as `manual`). Writers still send the
   agent id and no `handoff`, so an older peer takes the event; the new shape ships later.
   A pre-#640 handoff restored from a state snapshot has no per-incarnation `requested` state
   its result can complete; its proof is absent, so it fails closed with the replaced agent up.
@@ -5042,10 +5042,14 @@ Each key is taken from the first that has it: the machine's section for the repo
 (`[merge.repos."owner/repo"]`), the repository's `.agent-fleet/fleet.toml`, the machine's
 `fleet.toml`, the built-in default (#2823). Before, the repository's file and that section were
 each read whole. One key is: a scalar or `rules`; a key of `[orphan_pr]`, `[idle]`, `[slow]`,
-`[checks]`, `[review]`, `[retire]` or `[merge]`; one entry of `[profiles]` or `[vars]`, whole. A
+`[checks]`, `[review]`, `[widen]`, `[retire]` or `[merge]`; one entry of `[profiles]` or `[vars]`, whole. A
 `brief` or `review_brief` taken from the machine's file is read from the machine's config dir.
 Tables only the machine's file is read for are read as before, and so are `[sweep]`, `[heavy]`
 and `[coordinator]`.
+
+`[widen] limit`, also `[profiles.<name>.widen]`, is `off`, `auto` or `guarded` (#2894): read, and
+acted on by nothing yet. When it is, the narrowest of the machine's, the repository's and the
+profile's counts, which the layering above (the repository's over the machine's) does not give.
 
 A value that would loosen a gate or a protection is not taken, and `doctor` names it
 (`fleet-rules`):

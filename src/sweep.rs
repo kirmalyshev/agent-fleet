@@ -39,7 +39,7 @@ const FILE: &str = "agent-trees.json";
 const PRESSURE_EVERY: Duration = Duration::from_secs(30 * 60);
 pub(crate) const DAILY: Duration = Duration::from_secs(24 * 3600);
 /// An orphan tree must be untouched this long.
-const TREE_IDLE: Duration = Duration::from_secs(6 * 3600);
+pub(crate) const TREE_IDLE: Duration = Duration::from_secs(6 * 3600);
 /// An orphan cargo target must be older than this.
 const TARGET_IDLE: Duration = Duration::from_secs(3600);
 const UV_LIMIT: Duration = Duration::from_secs(120);
@@ -1180,7 +1180,33 @@ pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, Keep> {
     if submodules_pushed_blocking(tree).await == Some(false) {
         return Err(submodule_work());
     }
+    tree_hides_nothing(tree).await?;
     Ok(tip)
+}
+
+/// `Ok` when `dir` has no change that `git status` does not show (#2960). `Err` names the files,
+/// or says what could not be read.
+async fn nothing_hidden(dir: &Path) -> Result<(), Keep> {
+    let at = dir.to_path_buf();
+    let files = tokio::task::spawn_blocking(move || crate::hidden::changed(&at))
+        .await
+        .map_err(Keep::unproven)?
+        .map_err(Keep::unproven)?;
+    match files.is_empty() {
+        true => Ok(()),
+        false => Err(Keep::work(crate::hidden::sentence(&files))),
+    }
+}
+
+/// `nothing_hidden` for a worktree, with the way out: no `git status` there would show it.
+async fn tree_hides_nothing(tree: &Path) -> Result<(), Keep> {
+    nothing_hidden(tree).await.map_err(|why| match why.class() {
+        Class::Work => why.then(&format!(
+            "; `agent-fleet retire --worktree {} --decide=stash` saves it as a patch",
+            crate::cmdline::sh_quote(&tree.to_string_lossy())
+        )),
+        _ => why,
+    })
 }
 
 const STATUS: [&str; 4] = [
@@ -1232,11 +1258,13 @@ pub(crate) async fn unchanged(tree: &Path, vetted: &str) -> Result<bool, Keep> {
     tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&t))
         .await
         .map_err(Keep::unproven)??;
-    match submodules_pushed_blocking(tree).await {
-        None => Ok(false),
-        Some(true) => Ok(true),
-        Some(false) => Err(submodule_work()),
-    }
+    let submodules = match submodules_pushed_blocking(tree).await {
+        None => false,
+        Some(true) => true,
+        Some(false) => return Err(submodule_work()),
+    };
+    tree_hides_nothing(tree).await?;
+    Ok(submodules)
 }
 
 /// `retire::submodules_pushed` off the async executor: it shells out to git per submodule.
@@ -2207,7 +2235,7 @@ async fn only_build_output_ignored(dir: &Path, changed: Phrase) -> Result<(), Ke
             });
         }
     }
-    Ok(())
+    nothing_hidden(dir).await
 }
 
 /// A scratch merge: HEAD detached, and all it adds to the remotes is merge commits.
@@ -4011,6 +4039,59 @@ mod tests {
         names.iter().map(|s| s.to_string()).collect()
     }
 
+    /// A pushed tree with the files `a` and `d/b`.
+    fn tree_with_files(root: &Path, wt: &str) -> PathBuf {
+        let (_, tree) = repo_with_tree(root, wt, true);
+        std::fs::create_dir(tree.join("d")).unwrap();
+        for f in ["a", "d/b"] {
+            std::fs::write(tree.join(f), "x\n").unwrap();
+        }
+        sh(&tree, &["add", "."]);
+        sh(&tree, &["commit", "-qm", "files"]);
+        // A ref of its own: the trees' commits are one only when made in the same second.
+        let pushed = format!("refs/remotes/origin/{wt}");
+        sh(&tree, &["update-ref", &pushed, "HEAD"]);
+        tree
+    }
+
+    /// #2960: the 6-hour sweep keeps a temporary tree with a change git was told not to look at.
+    /// A sparse checkout with nothing changed goes, one with a change outside it stays.
+    #[tokio::test]
+    async fn hidden_changes_keep_a_temporary_tree_and_a_sparse_checkout_goes() {
+        let root = tmp("t2960");
+        let assumed = tree_with_files(&root, "assumed");
+        sh(&assumed, &["update-index", "--assume-unchanged", "a"]);
+        let skipped = tree_with_files(&root, "skipped");
+        sh(&skipped, &["update-index", "--skip-worktree", "a"]);
+        for t in [&assumed, &skipped] {
+            std::fs::write(t.join("a"), "y\n").unwrap();
+        }
+        let sparse = tree_with_files(&root, "sparse");
+        sh(&sparse, &["sparse-checkout", "set", "--cone", "e"]);
+        assert!(!sparse.join("d").exists());
+        let trees = [assumed.clone(), skipped.clone(), sparse.clone()];
+        for t in &trees {
+            old(t);
+        }
+        let rep = sweep_orphans(
+            &trees,
+            &Attribution::new(),
+            &set(&[]),
+            &set(&[]),
+            None,
+            idle_probe(),
+            no_pr,
+        )
+        .await;
+        assert!(assumed.exists() && skipped.exists(), "{rep:?}");
+        assert!(!sparse.exists(), "{rep:?}");
+        for (path, _, why) in &rep.kept {
+            assert_eq!(why.class(), Class::Work, "{path}: {why}");
+            assert!(why.contains("a, which git is told not to look at"), "{why}");
+        }
+        assert_eq!(rep.kept.len(), 2, "{rep:?}");
+    }
+
     #[tokio::test]
     async fn the_orphan_sweep_leaves_a_tree_in_a_kept_scratchpad() {
         let dir = tmp("keepwt");
@@ -5080,6 +5161,40 @@ mod tests {
         )
         .await;
         assert!(rep.removed.is_empty(), "{rep:?}");
+    }
+
+    /// #2957: `setup` tells a person that `git worktree lock` keeps a worktree. This sweep reads
+    /// no lock: git refuses the removal, and the fleet lifts only its own locks.
+    #[tokio::test]
+    async fn a_worktree_a_person_locked_outlives_the_orphan_sweep() {
+        let root = tmp("person-lock");
+        let scratch = root.join("claude-1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (_, tree) = repo_with_tree(&scratch, "mine", true);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&tree)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        let sweep = async || {
+            old(&tree);
+            let (none, trees) = (set(&[]), [tree.clone()]);
+            let a = Attribution::new();
+            sweep_orphans(&trees, &a, &none, &none, None, idle_probe(), no_pr).await
+        };
+        // On no branch, as the 6 hours hold for; the lock as the lines of `setup` write it.
+        git(&["checkout", "-q", "--detach"]);
+        git(&["worktree", "lock", "."]);
+        let rep = sweep().await;
+        assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
+        assert!(rep.kept[0].2.contains("locked"), "{rep:?}");
+        git(&["worktree", "unlock", "."]);
+        let rep = sweep().await;
+        assert!(!tree.exists(), "only the lock kept it: {rep:?}");
     }
 
     type Answer<'a> = Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;

@@ -103,6 +103,7 @@ mod tests {
             review: Vec::new(),
             review_ready: false,
             mcp: Vec::new(),
+            widen: Default::default(),
         };
         log_arg(&host, "ag-7", &mut prof).unwrap();
         assert_eq!(prof.args[0], "--log-file");
@@ -126,6 +127,7 @@ mod tests {
             review: Vec::new(),
             review_ready: false,
             mcp: Vec::new(),
+            widen: Default::default(),
         };
         log_arg(&host, "ag-7", &mut next).unwrap();
         assert_eq!(

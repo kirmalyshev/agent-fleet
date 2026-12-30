@@ -3951,6 +3951,17 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "widen": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Widen"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The permission level to restart it from and to (#2894). Read by every build before any\nwriter writes it: a host that reads it and cannot do it refuses the restart."
             }
           },
           "required": [
@@ -5550,8 +5561,30 @@
               "const": "release",
               "description": "The implementer was released at READY (#566) and a review of its PR found work: the fix\nagent continues in its tree. Read by every build before any writer writes it.",
               "type": "string"
+            },
+            {
+              "const": "wider",
+              "description": "It keeps asking for permissions and continues at a wider level (#2894). Read by every\nbuild before any writer writes it.",
+              "type": "string"
             }
           ]
+        },
+        "Widen": {
+          "additionalProperties": false,
+          "description": "Two permission levels of one program, each as `Asking::level` words it.",
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "from",
+            "to"
+          ],
+          "type": "object"
         },
         "WorktreeGone": {
           "additionalProperties": false,
@@ -14363,6 +14396,17 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "widen": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Widen"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The permission level to restart it from and to (#2894). Read by every build before any\nwriter writes it: a host that reads it and cannot do it refuses the restart."
             }
           },
           "required": [
@@ -16947,8 +16991,30 @@
               "const": "release",
               "description": "The implementer was released at READY (#566) and a review of its PR found work: the fix\nagent continues in its tree. Read by every build before any writer writes it.",
               "type": "string"
+            },
+            {
+              "const": "wider",
+              "description": "It keeps asking for permissions and continues at a wider level (#2894). Read by every\nbuild before any writer writes it.",
+              "type": "string"
             }
           ]
+        },
+        "Widen": {
+          "additionalProperties": false,
+          "description": "Two permission levels of one program, each as `Asking::level` words it.",
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "from",
+            "to"
+          ],
+          "type": "object"
         },
         "Windows": {
           "description": "The windows of one quota key (`<host>:<kind>`).",

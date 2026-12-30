@@ -3131,6 +3131,18 @@ pub struct RestartRequested {
     /// MCP servers the agent gets besides the ones it runs with, by exact name (#1271).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
+    /// The permission level to restart it from and to (#2894). Read by every build before any
+    /// writer writes it: a host that reads it and cannot do it refuses the restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widen: Option<Widen>,
+}
+
+/// Two permission levels of one program, each as `Asking::level` words it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Widen {
+    pub from: String,
+    pub to: String,
 }
 
 /// How a restart ended.

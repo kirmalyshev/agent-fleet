@@ -4555,6 +4555,57 @@ mod tests {
         assert_eq!(kept, ["unproven: 1 unreadable process of this uid"]);
     }
 
+    /// #2957: `setup` says that an ended agent's uncommitted changes are saved as a patch first.
+    /// New files are in it; with no patch written, or a person's own lock, the tree stays.
+    #[tokio::test]
+    async fn an_ended_agents_changes_are_saved_before_its_tree_goes_or_it_stays() {
+        // Not this machine's processes: one of them would keep the tree before the rule does.
+        fn nobody(
+            _: &Path,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<scan::Probe, String>> + Send + '_>>
+        {
+            Box::pin(async { Ok(scan::Probe::default()) })
+        }
+        for case in ["saved", "patch fails", "locked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let host = dead_host(dir.path(), crate::sweep::roomy_fs).await;
+            host.dead_probe.set(nobody).unwrap();
+            let (co, wt) = down_agents_tree(&host, &root, "ended", "pane closed", 7);
+            std::fs::write(wt.join("new.txt"), "never added\n").unwrap();
+            match case {
+                // A file stands where the folder of the patches is made.
+                "patch fails" => std::fs::write(root.join("retired-patches"), "").unwrap(),
+                "locked" => {
+                    let out = std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&wt)
+                        .args(["worktree", "lock", "."])
+                        .output()
+                        .unwrap();
+                    assert!(out.status.success(), "{out:?}");
+                }
+                _ => {}
+            }
+            let kept = dead_pass(&host, &[(co, wt.clone())], false).await;
+            let new = wt.join("new.txt");
+            let why = match case {
+                "saved" => {
+                    assert!(!wt.exists(), "{kept:?}");
+                    let saved = patches(&root);
+                    assert_eq!(saved.len(), 1, "{saved:?}");
+                    let text = std::fs::read_to_string(&saved[0]).unwrap();
+                    assert!(text.contains("+never added"), "{text}");
+                    continue;
+                }
+                "patch fails" => "could not stash",
+                _ => "locked",
+            };
+            assert_eq!(std::fs::read_to_string(new).unwrap(), "never added\n");
+            assert!(kept.iter().any(|w| w.contains(why)), "{case}: {kept:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_lost_agents_clean_tree_waits_a_day_and_then_goes() {
         for (down_h, goes) in [(2, false), (25, true)] {
@@ -4587,6 +4638,46 @@ mod tests {
             } else {
                 assert!(went(&t.1, &kept), "{kept:?}");
                 assert!(!t.1.exists() == !patches(&root).is_empty(), "{kept:?}");
+            }
+        }
+    }
+
+    /// #2960: the end of an agent takes its tree and leaves a hidden change as a patch, under
+    /// the disk floor too.
+    #[tokio::test]
+    async fn hidden_changes_of_an_ended_agent_leave_a_patch() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            for floor in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let host = dead_host(dir.path(), full_fs).await;
+                let t = down_agents_tree(&host, &root, "hid", "pane closed", 2);
+                std::fs::write(t.1.join("a"), "x\n").unwrap();
+                let run = |args: &[&str]| crate::worktree::git(&t.1, args).unwrap();
+                run(&["add", "a"]);
+                run(&[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-qm",
+                    "a",
+                ]);
+                run(&["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+                run(&["update-index", flag, "a"]);
+                std::fs::write(t.1.join("a"), "hidden\n").unwrap();
+                // The commit just made is no sign of life after the agent's end.
+                crate::sweep::made_long_ago(&t.1);
+                let kept = dead_pass(&host, std::slice::from_ref(&t), floor).await;
+                assert!(went(&t.1, &kept), "{flag} {floor}: {kept:?}");
+                if t.1.exists() {
+                    continue;
+                }
+                let saved = patches(&root);
+                assert_eq!(saved.len(), 1, "{flag} {floor}: {kept:?}");
+                let text = std::fs::read_to_string(&saved[0]).unwrap();
+                assert!(text.contains("+hidden"), "{text}");
             }
         }
     }
