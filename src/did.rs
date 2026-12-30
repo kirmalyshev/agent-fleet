@@ -13,11 +13,12 @@ use crate::event::{ActorKind, Body, COORDINATOR, Event, Known, Level, PrPhase, V
 use crate::stats::Dist;
 
 pub mod field;
+pub mod kinds;
 mod waiting;
 pub use waiting::{On, Wait};
 
 /// The event types a `Tally` reads: a reader of the log asks for these and no others.
-pub const TYPES: [&str; 18] = [
+pub const TYPES: [&str; 24] = [
     "agent.down",
     "agent.renamed",
     "agent.role",
@@ -29,13 +30,19 @@ pub const TYPES: [&str; 18] = [
     "merge.done",
     "msg.sent",
     "pr.state",
+    "proc.hung",
+    "proc.killed",
+    "retire.result",
     "review.posted",
     "review.verdict",
+    "spawn.requested",
+    "spawn.result",
     "task.assigned",
     "task.created",
     "task.renamed",
     "task.state",
     "task.unassigned",
+    "worktree.gone",
 ];
 
 /// `agent.renamed` of this rule gives a successor the name its predecessor had: the name stays
@@ -106,6 +113,7 @@ pub struct Tally {
     /// Who holds the root coordinator's role: what the role name `coordinator` means.
     root: Option<String>,
     waiting: waiting::Waiting,
+    kinds: kinds::Kinds,
 }
 
 impl Tally {
@@ -117,6 +125,7 @@ impl Tally {
     pub fn add(&mut self, e: &Event) {
         let Body::Known(k) = &e.body else { return };
         let person = e.actor.kind != ActorKind::Host;
+        self.kinds.add(e, k);
         match k {
             Known::MsgSent(m) if person => {
                 let agent = e.actor.kind == ActorKind::Agent;
@@ -164,8 +173,11 @@ impl Tally {
                         }
                     }
                 } else {
+                    // Its reference names the change: one that only speaks of a PR in its text, as
+                    // of a plan, sends none back, and nor does one after the merge.
+                    let named = crate::state::pr::pr_of(&m.reference, "").is_some();
                     let pr = self.pr(&repo, n);
-                    pr.sent_back = true;
+                    pr.sent_back |= named && pr.merged.is_none();
                     pr.saw(at);
                 }
             }
@@ -246,6 +258,7 @@ impl Tally {
                 if let (Some(task), Some(to)) = (&e.task, &t.to) {
                     self.waiting.renamed_task(task, to);
                     self.renamed_task(task, to);
+                    self.kinds.renamed_task(task, to);
                 }
             }
             Known::AgentRole(r) => {
@@ -272,6 +285,7 @@ impl Tally {
                 }
                 if let Some(from) = &r.from {
                     self.waiting.rename(from, &r.agent, e.ts);
+                    self.kinds.renamed_agent(from, &r.agent);
                     if r.rule != SUCCEED {
                         self.rename(from, &r.agent);
                     }
@@ -464,6 +478,7 @@ impl Tally {
                 })
                 .collect(),
             waits,
+            kinds: None,
         }
     }
 }
@@ -485,6 +500,9 @@ pub struct Report {
     /// `questions` for the operator are every card raised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<Answers>,
+    /// What the fleet did for the person, by kind. Absent from a hub from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<kinds::Report>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -637,6 +655,10 @@ pub fn render(r: &Report) -> String {
             (seconds / 3600).to_string()
         });
     }
+    // A hub from before counts none of these: no rows, not zeros.
+    if let Some(k) = &r.kinds {
+        kinds::rows(k, &mut out);
+    }
     let since = |label: &str, day: Option<NaiveDate>| {
         day.map_or_else(String::new, |d| format!("  {label} {d}\n"))
     };
@@ -649,6 +671,9 @@ pub fn render(r: &Report) -> String {
     out.push_str(&since("questions to you", r.since.asked_operator));
     out.push_str(&since("questions to a lead", r.since.asked_leads));
     out.push_str(&since("waiting", r.since.waiting));
+    for (label, day) in r.kinds.iter().flat_map(|k| k.since.days()) {
+        out.push_str(&since(label, day));
+    }
     out
 }
 

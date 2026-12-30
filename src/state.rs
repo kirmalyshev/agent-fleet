@@ -26,8 +26,8 @@ pub use crate::retire_state::Retire;
 pub use gates::GateRun;
 #[cfg(test)]
 pub use given::MAX_ANSWER;
-pub(crate) use given::SETUP_TEST_CHAT;
 pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
+pub(crate) use given::{PASSES, SETUP_TEST_CHAT};
 pub use given::{chat_task_head, chat_task_text};
 pub use giveups::{CardYes, Giveup};
 pub(crate) use goals::*;
