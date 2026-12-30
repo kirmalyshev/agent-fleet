@@ -1397,6 +1397,16 @@ impl Budget {
         left
     }
 
+    /// The end of a part of the time left, at most `most`, for a check that asks other machines.
+    pub fn share(&self, most: std::time::Duration) -> std::time::Instant {
+        self.until.min(std::time::Instant::now() + most)
+    }
+
+    /// `check` did not see all of it in its time.
+    pub fn left_out(&mut self, check: &'static str) {
+        self.skipped.push(check);
+    }
+
     /// `skipped`: what was not looked at, so a short list never reads as a clean one.
     pub fn finding(&self) -> Option<Finding> {
         (!self.skipped.is_empty()).then(|| {

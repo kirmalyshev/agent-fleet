@@ -2569,7 +2569,8 @@ the agent all the same. `doctor`'s `stale` recommendation reads the whole list, 
 so does a `seat` finding before it proposes a retire. For an agent of its own machine that has
 rested 15 minutes, `agent-fleet doctor` first asks of commits on no remote what the retire asks
 (#3010): a HEAD that a merged pull request or the repository it reviewed holds is not unpushed, also
-after a squash; no answer leaves the count, and so does the board's `doctor`, which has no tree to ask about. The `task.ended` rule leaves the tree's
+after a squash. All of it takes at most 20 seconds of `doctor`'s time, a repository that gave no
+answer is not asked again in that run, and what had no time is named under `skipped`; no answer leaves the count, and so does the board's `doctor`, which has no tree to ask about. The `task.ended` rule leaves the tree's
 counts to the retire, which reads the tree live. The `review.recorded` rule leaves out those and
 open tasks (the review task closes after the post), and takes any unanswered tell. It asks once
 per idle stretch, and a `retire` by hand that was refused does not stop it; a person's `--decide`
