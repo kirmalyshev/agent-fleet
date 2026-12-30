@@ -10,6 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::event::{Body, Event, Known, MsgSent, ProcessHung};
 use crate::host::Host;
+use crate::retire::reviewed::Look;
 use crate::scan::{Proc, Procs};
 use crate::short_cmd::ShortCmd;
 use crate::state::State;
@@ -1785,6 +1786,7 @@ async fn orphan_apply(
                         text,
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     })))
                     .await;
                 }
@@ -2207,9 +2209,79 @@ fn episode(procs: &Procs, pid: u32, fallback: DateTime<Utc>) -> DateTime<Utc> {
 /// Publishes `orphan_tells` for this host from the replica's view (#455).
 pub(crate) async fn tell_orphans(host: &Host, now: DateTime<Utc>) {
     let Ok(view) = host.view() else { return };
-    for m in orphan_tells(&view.state, &view.events, &host.cfg.host, now) {
-        host.publish(host.presence(Known::MsgSent(m))).await;
+    let s = &view.state;
+    let here = &host.cfg.host;
+    let tells: Vec<(MsgSent, &crate::state::Worktree)> = orphan_tells(s, &view.events, here, now)
+        .into_iter()
+        .filter_map(|m| {
+            let w = s.worktrees.get(&m.reference)?;
+            Some((m, w))
+        })
+        .collect();
+    let cards = settled_tells(orphan_cards(s, here), &view.events);
+    // #2882: with nothing unique in a tree there is nothing to ask. One wait for all of them.
+    let trees: Vec<(&str, &str)> = tells
+        .iter()
+        .chain(&cards)
+        .map(|(_, w)| (w.state.path.as_str(), w.state.head.as_str()))
+        .collect();
+    let looks = crate::leftovers::settles(s, here, &trees, crate::leftovers::pass_limit()).await;
+    let (of_tells, of_cards) = looks.split_at(tells.len());
+    let asks = (tells.iter().zip(of_tells)).filter(|(_, l)| **l == Look::Unsettled);
+    let settled = (cards.iter().zip(of_cards)).filter(|(_, l)| **l == Look::Settled);
+    for ((m, _), _) in asks.chain(settled) {
+        host.publish(host.presence(Known::MsgSent(m.clone()))).await;
     }
+}
+
+/// What the coordinator is told once of each open card, for when its tree is settled: the hub
+/// takes the withdrawal from the asker, its leads and the root, not from a host.
+fn settled_tells<'a>(
+    cards: Vec<(&str, &'a crate::state::Ask, &'a crate::state::Worktree)>,
+    events: &[Event],
+) -> Vec<(MsgSent, &'a crate::state::Worktree)> {
+    let mut out = Vec::new();
+    for (id, ask, w) in cards {
+        let key = crate::state::worktree_key(&w.state.host, &w.state.path);
+        let why = "nothing in the worktree is unique: the repository of the pull request reviewed \
+                   there has its commits, and the cleanup takes it";
+        let to = vec![crate::event::COORDINATOR.into()];
+        for to in untold(events, to, "INFO", &key, ask.since, Some(id)) {
+            let m = MsgSent {
+                answer_by: None,
+                to,
+                kind: "INFO".into(),
+                reference: key.clone(),
+                text: format!(
+                    "{key}: {why}. Its question needs no answer any more. Run: agent-fleet ask \
+                     withdraw {id} --reason {}",
+                    crate::cmdline::sh_quote(why)
+                ),
+                closes: Vec::new(),
+                group: None,
+            };
+            out.push((m, w));
+        }
+    }
+    out
+}
+
+/// The open cards an `ORPHAN` tell led to, each with the tree of `host` it names as its context.
+fn orphan_cards<'a>(
+    s: &'a State,
+    host: &str,
+) -> Vec<(&'a str, &'a crate::state::Ask, &'a crate::state::Worktree)> {
+    s.asks
+        .iter()
+        .filter(|(_, a)| matches!(a, crate::state::AskState::Open(_)))
+        .filter_map(|(id, a)| {
+            let ask = a.ask();
+            let task = ask.task.as_deref()?;
+            let name = task.rsplit(['/', ':']).next()?;
+            let w = s.worktrees.get(ask.context.as_deref()?.trim())?;
+            (name.starts_with("orphan-") && w.state.host == host).then_some((id.as_str(), ask, w))
+        })
+        .collect()
 }
 
 /// Publishes `seat_tells` for this host's agents, for each repository its checkouts name whose
@@ -2262,6 +2334,7 @@ pub fn seat_tells(
                     text: format!("seat: {}", x.text()),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 });
             }
         }
@@ -2322,6 +2395,7 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
                 text: text.clone(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
         }
     }
@@ -2357,6 +2431,7 @@ async fn tell(
             reference: key.into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         })))
         .await;
     }
@@ -2488,6 +2563,40 @@ mod tests {
         )
         .into_event();
         assert!(orphan_tells(&s, &[sent], "h", now).is_empty(), "told once");
+    }
+
+    /// #2882: the card an `ORPHAN` tell led to is found again by its task and its context, for
+    /// the host that has the tree; another question about the tree is not.
+    #[test]
+    fn the_open_card_of_an_orphan_is_found_by_its_task_and_context() {
+        use crate::event::{Actor, ActorKind, Envelope};
+        let by = |kind, id: &str| Actor {
+            kind,
+            id: id.into(),
+        };
+        let state = serde_json::json!({
+            "host": "h", "path": "/w/gone", "repo": "/r/main", "branch": "b", "head": "abc",
+            "unpushed": 3, "dirty": 0, "files": [], "last_commit": "2026-01-01T00:00:00Z", "in_main": false,
+            "herdr": true,
+        });
+        let tree = Known::WorktreeState(serde_json::from_value(state).unwrap());
+        let tree = Envelope::new(by(ActorKind::Host, "host:h"), "p", tree).into_event();
+        let ask = |task: &str, context: &str| {
+            let q =
+                serde_json::json!({"question": "q?", "options": ["a", "b"], "context": context});
+            let q = Known::AskRaised(serde_json::from_value(q).unwrap());
+            let mut e = Envelope::new(by(ActorKind::Agent, "agent:h/s/root"), "p", q);
+            e.task = Some(task.into());
+            e.into_event()
+        };
+        let card = ask("orphan-h-w-gone", "h:/w/gone");
+        let id = card.id.to_string();
+        let other = ask("task:o/r/12", "h:/w/gone");
+        let away = ask("orphan-h-w-else", "h:/w/else");
+        let s = State::fold(&[tree, card, other, away]);
+        let found: Vec<&str> = orphan_cards(&s, "h").iter().map(|c| c.0).collect();
+        assert_eq!(found, [id]);
+        assert!(orphan_cards(&s, "elsewhere").is_empty());
     }
 
     const AGENT: u32 = 10;
@@ -5038,6 +5147,7 @@ mod tests {
                 text: String::new(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();
@@ -5298,6 +5408,7 @@ mod tests {
                     text: String::new(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event();

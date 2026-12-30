@@ -6,8 +6,6 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Context as _;
-
 use super::*;
 use crate::fleet_config::FleetConfig;
 use crate::host::starts::{InPane, Silent};
@@ -564,6 +562,7 @@ impl Host {
                 text: AFTER.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             self.publish(self.presence(m)).await;
         }

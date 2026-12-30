@@ -128,6 +128,7 @@ end() {
   run herdr --session garden server stop >/dev/null 2>&1 || true
   run herdr --session spare server stop >/dev/null 2>&1 || true
   run herdr --session walk server stop >/dev/null 2>&1 || true
+  run herdr --session lane server stop >/dev/null 2>&1 || true
   rm -rf "$t"
   exit $status
 }
@@ -160,6 +161,8 @@ run git -C "$t/repo" push -q -u origin main
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 
 setup() { (cd "$t/repo" && run agent-fleet setup "$@" </dev/null); }
+# Whatever the line on the board says, the next one says where the coordinator is talked to.
+talk="Talk to the coordinator there, in the tab Panes."
 said() { grep -qF "$1" "$t/out" || { echo "setup-e2e: no \"$1\"" >&2; exit 1; }; }
 show() { echo "\$ agent-fleet setup $*"; setup "$@" >"$t/out" 2>&1 && code=0 || code=$?; cat "$t/out"; }
 exits() { [ "$code" -eq "$1" ] || { echo "setup-e2e: exit $code, not $1" >&2; exit 1; }; }
@@ -186,9 +189,14 @@ grep -q '"work-without-asking"' "$data/setup-record.json"
 grep -q '"coordinator_up"' "$data/setup-record.json"
 echo "setup-e2e: first run took $(($(date +%s) - start)) s"
 for line in "started the herdr server" "started the hub" "started the host" "connected o/r" \
-  "the host serves o/r" "the coordinator is up" "run \`agent-fleet ui\` in your own terminal"; do
+  "the coordinator is up" "run \`agent-fleet ui\` in your own terminal" "$talk"; do
   said "$line"
 done
+# What the fleet cleans up by itself is said before anything starts (#2957).
+cleans="The fleet cleans up your project by itself"
+said "$cleans"
+awk -v c="$cleans" 'index($0, c) { said = 1 } /✓ started/ { exit !said }' "$t/out" ||
+  { echo "setup-e2e: started before it said what is cleaned up" >&2; exit 1; }
 opens 0
 if grep -qF "I opened the board" "$t/out"; then echo "setup-e2e: claimed an open" >&2; exit 1; fi
 token=$(cat "$data/token")
@@ -216,6 +224,7 @@ chmod +x "$t/home/.local/bin/t3"
 # Over ssh the browser here is not the person's: it does not run.
 (cd "$t/repo" && run env SSH_CONNECTION="198.51.100.4 5000 203.0.113.7 22" agent-fleet setup </dev/null) >"$t/out" 2>&1
 said "in your own terminal"
+said "$talk"
 said "The coordinator is in herdr. For a chat in T3 Code"
 [ "$(grep -cF "agent-fleet coordinator move --to t3code" "$t/out")" -eq 1 ] ||
   { echo "setup-e2e: the move is not said once" >&2; exit 1; }
@@ -224,16 +233,20 @@ opens 0
 show
 exits 0
 said "kept the settings"
+if grep -qF "$cleans" "$t/out"; then echo "setup-e2e: a fleet that runs was told of the cleanup" >&2; exit 1; fi
 said "the hub answers"
 said "the coordinator is up"
 if grep -qF "✓ started" "$t/out"; then echo "setup-e2e: a second run started something" >&2; exit 1; fi
 # The browser works now: the board opens, signed in, and only this once.
 said "I opened the board in your browser"
+said "$talk"
 opens 1
 grep -qE "http://127.0.0.1:$port/#(token|code)=" "$t/opened"
 if grep -qF "$(cat "$data/token")" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
 show
 exits 0
+said "setup opened it in your browser before"
+said "$talk"
 opens 1
 [ "$(panes)" -eq "$before" ]
 
@@ -344,6 +357,12 @@ take_away() {
   run herdr pane wait-output "$own_pane" --match "(yes/no)" --timeout 30000 >/dev/null
   run herdr pane run "$own_pane" yes >/dev/null
   run herdr pane wait-output "$own_pane" --match "every worktree" --timeout 60000 >/dev/null
+  run herdr pane read "$own_pane" --source recent-unwrapped --lines 200 >"$t/out"
+  said "closed the hub's pane"
+  # Nothing here took a pane over, so each still holds what setup started, and goes.
+  if grep -qF "left pane" "$t/out"; then
+    cat "$t/out"; echo "setup-e2e: --remove of $1 left a pane" >&2; exit 1
+  fi
   run herdr workspace close "$own_ws" >/dev/null
 }
 take_away garden
@@ -364,6 +383,58 @@ take_away shed
 show --check
 exits 0
 said "Nothing to fix."
+[ "$(panes)" -eq "$before" ]
+
+# A person at a terminal is given the time to stop after the lines (#2957), whether they gave
+# everything or, as README has it, are asked for the repository before them. Ctrl-C there leaves
+# nothing, and the next run is as the first; Enter goes on.
+port5=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+theirs=$(run herdr workspace create --label theirs --no-focus)
+theirs_ws=$(echo "$theirs" | grep -o '"workspace_id":"[^"]*"' | head -1 | cut -d'"' -f4)
+theirs_pane=$(echo "$theirs" | grep -o '"pane_id":"[^"]*"' | head -1 | cut -d'"' -f4)
+by_person="agent-fleet --instance lane setup --session lane --port $port5 --repo o/r --checkout $t/repo --program claude"
+run herdr pane run "$theirs_pane" "$by_person" >/dev/null
+run herdr pane wait-output "$theirs_pane" --match "Press Enter to go on" --timeout 30000 >/dev/null
+run herdr pane read "$theirs_pane" | tee "$t/out"
+# The end of the lines: the pane may be too low for all of them.
+said "All the rules:"
+run herdr pane send-keys "$theirs_pane" ctrl+c >/dev/null
+nothing_yet() {
+  sleep 2
+  for left in "$data/instances/lane" "$config/instances/lane"; do
+    [ ! -e "$left" ] || { echo "setup-e2e: $1: there is $left" >&2; exit 1; }
+  done
+  if curl -s -o /dev/null -m 2 "http://127.0.0.1:$port5/"; then
+    echo "setup-e2e: $1: a hub runs" >&2; exit 1
+  fi
+}
+nothing_yet "after Ctrl-C"
+# `--program`: a machine with more programs than the stand-in is asked for that one first.
+run herdr pane run "$theirs_pane" \
+  "clear; cd $t/repo && agent-fleet --instance lane setup --session lane --port $port5 --program claude" >/dev/null
+run herdr pane wait-output "$theirs_pane" --match "Which repository" --timeout 30000 >/dev/null
+run herdr pane send-keys "$theirs_pane" enter >/dev/null
+run herdr pane wait-output "$theirs_pane" --match "Press Enter to go on" --timeout 30000 >/dev/null
+nothing_yet "at the pause after a question"
+run herdr pane send-keys "$theirs_pane" enter >/dev/null
+run herdr pane wait-output "$theirs_pane" --match "the coordinator is up" --timeout 180000 >/dev/null
+for _ in $(seq 60); do [ "$(wc -l <"$t/opened")" -eq 4 ] && break; sleep 1; done
+opens 4
+run herdr pane wait-output "$theirs_pane" --match "$talk" --timeout 30000 >/dev/null
+# Over ssh, with no browser to open, a person gets the ways to the board, and the same line.
+run herdr pane run "$theirs_pane" "clear; env -u BROWSER SSH_CONNECTION='198.51.100.4 5000 203.0.113.7 22' \
+agent-fleet --instance lane setup --program claude" >/dev/null
+run herdr pane wait-output "$theirs_pane" --match "ssh -" --timeout 60000 >/dev/null
+# The line below the ways, not the last run's. The pane holds the token: nothing of it is shown.
+below() {
+  run herdr pane read "$theirs_pane" |
+    awk -v t="$talk" '/ssh -/ { ways = 1 } ways && index($0, t) { ok = 1 } END { exit !ok }'
+}
+for _ in $(seq 60); do below && break; sleep 0.5; done
+below || { echo "setup-e2e: over ssh no \"$talk\"" >&2; exit 1; }
+opens 4
+take_away lane
+run herdr workspace close "$theirs_ws" >/dev/null
 [ "$(panes)" -eq "$before" ]
 
 # A session where an agent no fleet knows has the name: the start fails, and the reason is in

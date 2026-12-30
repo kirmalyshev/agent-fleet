@@ -23,8 +23,10 @@ use crate::run_mode::{HOLD_MAX, OrderEvent};
 use crate::state::{HostUpdate, State};
 
 mod download;
+mod hold;
 
 use download::{Download, Got, Source};
+use hold::Hold;
 
 /// The file beside the program that names its clone, for a program not built on this machine
 /// (#2374): written before a downloaded one takes its place.
@@ -335,6 +337,11 @@ impl Takes {
         }
     }
 
+    /// Whether the host follows `main`, commit by commit: only its own updates are bundled (#3019).
+    fn bundled(&self) -> bool {
+        matches!(self, Self::Head | Self::Published)
+    }
+
     /// Whether a hold keeps the host at `running`.
     fn holds(&self, running: Option<&str>) -> bool {
         matches!(self, Self::Held { hold, .. } if running == Some(hold.commit.as_str()))
@@ -389,6 +396,8 @@ pub(crate) const NOT_FETCHED: &str = "the program was not fetched";
 const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often a finished update looks for the work in flight to end.
 const DRAIN_POLL: Duration = Duration::from_secs(1);
+/// How often a waiting update looks through the checkouts for a merge.
+const MERGES_EVERY: chrono::Duration = chrono::Duration::seconds(30);
 
 /// How many times a fetch that lost a ref race is run, and the pause before each new try (times
 /// the tries so far).
@@ -1192,6 +1201,19 @@ pub(crate) fn merge_under_way(s: &State, host: &str, now: chrono::DateTime<Utc>)
         })
 }
 
+/// The tells `Io::unrung` counts.
+fn unrung_on(s: &State, host: &str) -> usize {
+    let here = |to: &str| {
+        s.recipient(to)
+            .and_then(|a| s.agents.get(a))
+            .is_some_and(|a| a.host == host)
+    };
+    s.msgs()
+        .values()
+        .filter(|m| !m.silent() && here(&m.to))
+        .count()
+}
+
 /// The messages that tell the root coordinator a restart cut work off.
 fn drain_warnings(s: &State, text: &str) -> Vec<MsgSent> {
     crate::watch::recipients(s, None)
@@ -1203,6 +1225,7 @@ fn drain_warnings(s: &State, text: &str) -> Vec<MsgSent> {
             text: text.to_string(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         })
         .collect()
 }
@@ -1287,10 +1310,27 @@ trait Io {
     fn busy_work(&self) -> Vec<String>;
     /// The merge this host runs or is asked for: no update starts over it (#1285).
     async fn merging(&self) -> Option<String>;
+    /// Any merge this host runs, a detached gate included.
+    fn merge_runs(&self) -> Option<String>;
+    /// `merge_runs`, or one asked of this host, or a gate or batch of another process here.
+    async fn any_merge(&self) -> Option<String>;
+    /// How many tells to agents of this host are not rung yet, without those that never ring by
+    /// themselves.
+    fn unrung(&self) -> usize;
+    /// When this host last restarted into an update; the error says why that cannot be told.
+    fn last_update(&self) -> Result<Option<chrono::DateTime<Utc>>, String>;
+    /// This host restarts into an update now.
+    fn updated(&self);
+    fn now(&self) -> chrono::DateTime<Utc> {
+        Utc::now()
+    }
     /// The commit the due update is for, for a merge that waits for it to name.
     fn due_for(&self, _target: Option<&str>) {}
     /// Says whether a due update goes before new merge gates (#1468).
     async fn order(&self, event: OrderEvent);
+    /// The new program at `exe` folds the log and saves its state while this host still serves
+    /// (#3019). Whatever goes wrong with it, the update goes on.
+    async fn fold_ahead(&self, exe: &Path);
     /// The new binary is in place: from here to the restart no new merge gate starts.
     async fn installed(&self);
     /// The merge this host runs now: a restart waits for it.
@@ -1317,6 +1357,44 @@ trait Io {
 
 struct HostIo(Arc<Host>);
 
+/// How long the new program may read the log ahead. What it had saved by then still counts.
+pub(crate) const FOLD_AHEAD_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// By the machine's own rule for heavy jobs, or without one by the fleet's floor.
+fn memory_short(m: &heavy::Measure, rule: Option<&heavy::Rule>) -> bool {
+    match rule {
+        Some(rule) => m.under_floor(rule),
+        None => m
+            .memory_free
+            .is_some_and(|f| f < crate::state::Limits::default().min_memory_free),
+    }
+}
+
+/// `exe` with the arguments of this host and `--check`: the same data dir, nothing started.
+fn check_command(
+    exe: &Path,
+    args: impl Iterator<Item = std::ffi::OsString>,
+    lower: bool,
+) -> tokio::process::Command {
+    let mut c = crate::platform::class_command(exe.as_os_str(), lower);
+    c.args(args).arg("--check");
+    c.into()
+}
+
+/// Runs `c` for at most `limit`, then ends its group; the line for the log. An older program does
+/// not know `--check` and says so here.
+async fn folded_ahead(c: tokio::process::Command, limit: Duration) -> String {
+    let begun = std::time::Instant::now();
+    let done = probe(c, limit).await;
+    let took = begun.elapsed().as_secs();
+    match done {
+        Ok(()) => format!("update: the new program read the log ahead in {took} s"),
+        Err(Refusal::Definite(why) | Refusal::Retry(why)) => format!(
+            "update: the new program did not read the log ahead ({took} s), so its start is slow: {why}"
+        ),
+    }
+}
+
 impl Io for HostIo {
     fn says(&self, line: Option<String>) {
         self.0.update_says(line);
@@ -1334,6 +1412,28 @@ impl Io for HostIo {
             return;
         }
         self.0.order(event).await;
+    }
+
+    async fn fold_ahead(&self, exe: &Path) {
+        let rule = self.queue().map(|q| q.rule);
+        let cfg = &self.0.cfg;
+        let short = crate::files::short_of_disk(crate::sweep::real_fs, &cfg.data_dir, 0);
+        let why = if short {
+            Some("the disk is short")
+        } else if memory_short(&heavy::measure(), rule.as_ref()) {
+            Some("memory is short")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.note(format!("update: the log is not read ahead: {why}"));
+            return;
+        }
+        let lower = crate::fleet_config::lowers();
+        let c = check_command(exe, std::env::args_os().skip(1), lower);
+        self.note(folded_ahead(c, FOLD_AHEAD_MAX).await);
+        // What a child that was ended left half written.
+        crate::checkpoint::host::sweep(&cfg.replica);
     }
 
     /// Also where builds go last, whose `order` held nothing while this one waited and built
@@ -1379,6 +1479,52 @@ impl Io for HostIo {
         }
         let v = self.0.view().ok()?;
         merge_under_way(&v.state, &self.0.cfg.host, Utc::now())
+    }
+
+    fn merge_runs(&self) -> Option<String> {
+        let mut work = self.0.busy_work().into_iter();
+        if let Some(w) = work.find(|w| w.starts_with(crate::run_mode::MERGE_WORK)) {
+            return Some(format!("the {w} is under way"));
+        }
+        // One that outlived a restart, before its merge is taken up again.
+        (!crate::job::surviving(&self.0.cfg.data_dir).is_empty())
+            .then(|| "a merge gate is running".to_string())
+    }
+
+    async fn any_merge(&self) -> Option<String> {
+        if let Some(running) = self.merge_runs() {
+            return Some(running);
+        }
+        if let Ok(v) = self.0.view()
+            && let Some(asked) = merge_under_way(&v.state, &self.0.cfg.host, Utc::now())
+        {
+            return Some(asked);
+        }
+        for (repo, checkout) in self.0.cfg.checkouts_now().ok()? {
+            if crate::merge::gate_running(&checkout).await {
+                return Some(format!("a merge gate of {repo} is running"));
+            }
+            if crate::merge::stack::batch_running(&checkout).await {
+                return Some(format!("a merge batch of {repo} is running"));
+            }
+        }
+        None
+    }
+
+    fn unrung(&self) -> usize {
+        self.0
+            .view()
+            .map_or(0, |v| unrung_on(&v.state, &self.0.cfg.host))
+    }
+
+    fn last_update(&self) -> Result<Option<chrono::DateTime<Utc>>, String> {
+        hold::read(&self.0.cfg.data_dir, Utc::now())
+    }
+
+    fn updated(&self) {
+        if let Err(e) = hold::write(&self.0.cfg.data_dir, Utc::now()) {
+            eprintln!("agent-fleet host: update: its time is not kept: {e}");
+        }
     }
 
     async fn gate_running(&self) -> Option<String> {
@@ -1589,8 +1735,16 @@ struct Timer {
     /// Since when there has been a commit to take. The same as `behind_since`, except on a host
     /// that takes only published ones.
     due_since: Option<chrono::DateTime<Utc>>,
-    /// The last look found an update held by a merge: look again as soon as it ends.
+    /// The last look found an update held by a merge or by tells: look again as soon as it ends.
     waiting: bool,
+    /// When `wait_over` last looked for a merge.
+    merges_at: Option<chrono::DateTime<Utc>>,
+    /// What held the last look's update, said once.
+    hold: Option<Hold>,
+    /// The last look that found an update held by tells: no fault, so `behind_since` starts after.
+    tells_at: Option<chrono::DateTime<Utc>>,
+    /// The time of the last update cannot be told: said once.
+    no_time: Option<String>,
     /// Since when nothing ahead is proved.
     held_since: Option<chrono::DateTime<Utc>>,
 }
@@ -1828,9 +1982,55 @@ fn swap(exe: &Path, new: &Path) -> Result<()> {
 impl Timer {
     /// What `host.health` reports: a wait for CI's build is no fault until `PUBLISH_WAIT`.
     fn reported(&self, now: chrono::DateTime<Utc>) -> Option<chrono::DateTime<Utc>> {
-        self.due_since.or(self
+        let due = self
+            .due_since
+            .map(|due| self.tells_at.map_or(due, |at| due.max(at)));
+        due.or(self
             .behind_since
             .filter(|since| now - *since >= PUBLISH_WAIT))
+    }
+}
+
+impl Timer {
+    /// Whether `hold` keeps back the update due since `due`. The same one is said once.
+    fn held_by<I: Io>(&mut self, io: &I, c: &Ctx<'_>, hold: Option<Hold>, target: &str) -> bool {
+        let Some(hold) = hold else {
+            self.hold = None;
+            return false;
+        };
+        if !self.hold.as_ref().is_some_and(|h| h.like(&hold)) {
+            io.note(format!(
+                "update: {} is {}; not asking yet: {}",
+                c.takes.newest(),
+                short(Some(target)),
+                hold.says(self.due_since.unwrap_or_else(|| io.now()))
+            ));
+        }
+        self.hold = Some(hold);
+        true
+    }
+
+    /// Whether what the last look waited for is over. Asked every few seconds, so what costs
+    /// nothing goes first: the tells are in memory, a merge is looked for in every checkout.
+    async fn wait_over<I: Io>(&mut self, io: &I, c: &Ctx<'_>) -> bool {
+        if c.takes.bundled()
+            && let Some(due) = self.due_since
+        {
+            let now = io.now();
+            if Hold::work(due, now, None, io.unrung()).is_some() {
+                return false;
+            }
+            // A clock set back counts as time gone by.
+            let since = self.merges_at.map(|at| now - at);
+            if since.is_some_and(|s| s >= chrono::Duration::zero() && s < MERGES_EVERY) {
+                return false;
+            }
+            self.merges_at = Some(now);
+            if Hold::work(due, now, io.any_merge().await, 0).is_some() {
+                return false;
+            }
+        }
+        io.merging().await.is_none()
     }
 }
 
@@ -1843,9 +2043,9 @@ async fn send_again<I: Io>(io: &I, answer: Option<(&str, &UpdateResult)>, writte
 }
 
 /// Before a restart into another binary: waits out a merge this host runs, and after a build
-/// (`built`) a gate of another process too, stops new work, and
-/// waits for the spawns and handoffs in flight. Each wait has its bound. Meanwhile `answer` is
-/// sent until written; whether it is.
+/// (`built`) a gate of another process too, before an update it asked itself for (`own`) a detached
+/// one too, stops new work, and waits for the spawns and handoffs in flight. Each wait has its
+/// bound. Meanwhile `answer` is sent until written; whether it is.
 async fn let_work_end<I: Io>(
     io: &I,
     c: &Ctx<'_>,
@@ -1853,6 +2053,7 @@ async fn let_work_end<I: Io>(
     answer: Option<(&str, &UpdateResult)>,
     mut written: bool,
     built: bool,
+    own: bool,
 ) -> bool {
     io.installed().await;
     // A running gate is waited out while the host still serves, up to a bound in hours
@@ -1864,6 +2065,7 @@ async fn let_work_end<I: Io>(
             None if built => io.outside_gate().await,
             running => running,
         };
+        let running = running.or_else(|| own.then(|| io.merge_runs()).flatten());
         if !over && let Some(why) = running {
             if tokio::time::Instant::now() >= bound {
                 let text = format!(
@@ -1977,7 +2179,19 @@ async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
         takes: Takes::here(UpdateConfig::default()),
         program: None,
     };
-    let_work_end(&io, &c, "a Homebrew upgrade".into(), None, false, true).await;
+    if let Ok(exe) = &exe {
+        io.fold_ahead(exe).await;
+    }
+    let_work_end(
+        &io,
+        &c,
+        "a Homebrew upgrade".into(),
+        None,
+        false,
+        true,
+        false,
+    )
+    .await;
     restart(&host, exe)
 }
 
@@ -2142,6 +2356,11 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         }
         // A spawn cut off by the exit is answered "host restarted" and not run again.
         let for_commit = result.commit().unwrap_or_default().to_string();
+        // Merge gates may start meanwhile: `let_work_end` holds them again and waits for one.
+        if let Ok(exe) = c.exe {
+            io.order(OrderEvent::Clear).await;
+            io.fold_ahead(exe).await;
+        }
         let answer = Some((p.id.as_str(), &result));
         let written = let_work_end(
             io,
@@ -2150,6 +2369,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             answer,
             written,
             built.load(Ordering::SeqCst),
+            c.takes.bundled() && p.target.is_some(),
         )
         .await;
         // The last try: a request older than `REQUEST_MAX_AGE` is not answered after the restart.
@@ -2158,6 +2378,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         }
         eprintln!("agent-fleet host: binary replaced; exiting for the supervisor to restart");
         updates.apply(&p.id, StepEvent::Exit);
+        io.updated();
         io.exit(RESTART_STATUS);
         return;
     }
@@ -2308,14 +2529,14 @@ async fn behind(clone: &Path, running: Option<&str>, takes: &Takes) -> Result<Op
 }
 
 /// Every `check_every`: when this host's commit is behind `origin/main`, ask this host (and no
-/// other) to update, once per target the fold still owes an answer for. The request is run by
-/// `tick` like any other. While a merge holds it, no new merge gate starts and it is asked for as
-/// soon as the running ones end (#1468).
+/// other) to update, once per target the fold still owes an answer for. A host that follows `main`
+/// asks at most once an hour, and not over its merges or tells for a while (`hold`, #3019). The
+/// request is run by `tick` like any other. While a merge holds the update of another host, or one
+/// past those limits, no new merge gate starts and it is asked for as soon as the running ones end
+/// (#1468).
 async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
     let now = tokio::time::Instant::now();
-    if t.last.is_some_and(|l| now - l < c.check_every)
-        && !(t.waiting && io.merging().await.is_none())
-    {
+    if t.last.is_some_and(|l| now - l < c.check_every) && !(t.waiting && t.wait_over(io, c).await) {
         return;
     }
     t.last = Some(now);
@@ -2363,8 +2584,26 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
             } else {
                 target
             };
+            // At most one an hour (#3019). Until then none is due, so nothing is behind either.
+            if c.takes.bundled() {
+                // There is one to take now, so the line that says there is none goes.
+                if t.held_since.take().is_some() {
+                    io.says(None);
+                }
+                let last = io.last_update();
+                let no_time = last.as_ref().err().cloned();
+                if let Some(why) = no_time.as_ref().filter(|_| t.no_time != no_time) {
+                    io.note(format!("update: the last one holds nothing: {why}"));
+                }
+                t.no_time = no_time;
+                if let Some(hour) = Hold::hour(last.unwrap_or_default(), io.now()) {
+                    t.held_by(io, c, Some(hour), &target);
+                    t.due_since = None;
+                    return io.order(OrderEvent::Clear).await;
+                }
+            }
             // Not started again when `origin/main` moves: since when there was one to take.
-            let due = *t.due_since.get_or_insert_with(Utc::now);
+            let due = *t.due_since.get_or_insert_with(|| io.now());
             // A target this host is done with (it answered ok, or failed `UPDATE_TRIES` times) is
             // not asked for again until `origin/main` moves, and holds no merge. A failed one is
             // asked again, and so is one never answered. A replica read error asks nothing.
@@ -2372,6 +2611,18 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
                 Some(false) => {}
                 Some(true) => return io.order(OrderEvent::Clear).await,
                 None => return,
+            }
+            // Until it is asked for only the update waits, and takes no lock: a merge that waited
+            // for it meanwhile would hold it for good.
+            if c.takes.bundled() {
+                let hold = Hold::work(due, io.now(), io.any_merge().await, io.unrung());
+                if matches!(hold, Some(Hold::Tells(_))) {
+                    t.tells_at = Some(io.now());
+                }
+                if t.held_by(io, c, hold, &target) {
+                    t.waiting = true;
+                    return io.order(OrderEvent::Clear).await;
+                }
             }
             if let Some(why) = io.merging().await {
                 // Held by a merge: it goes before the next one (#1468).
@@ -2404,7 +2655,7 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
             };
             io.says(line.map(String::from));
             if let Some(why) = io.overloaded() {
-                if io.queue().is_none() || Utc::now() - due < DUE_OVER_LOAD {
+                if io.queue().is_none() || io.now() - due < DUE_OVER_LOAD {
                     // Nothing is asked for, so merges have nothing to wait for.
                     io.order(OrderEvent::Clear).await;
                     io.note(format!(
@@ -2434,6 +2685,8 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
             }
             t.behind_since = None;
             t.due_since = None;
+            t.hold = None;
+            t.tells_at = None;
             t.waiting = false;
             io.order(OrderEvent::Clear).await;
         }
@@ -3500,14 +3753,29 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         overloaded: std::cell::RefCell<Option<String>>,
         merging: std::cell::RefCell<Option<String>>,
         gate: std::cell::RefCell<Option<String>>,
+        /// A merge gate that starts while the new program reads the log.
+        gate_in_fold: std::cell::RefCell<Option<String>>,
         outside: std::cell::RefCell<Option<String>>,
         notes: std::cell::RefCell<Vec<String>>,
         results: std::cell::RefCell<Vec<UpdateResult>>,
         order: std::cell::RefCell<Vec<&'static str>>,
         queue: std::cell::RefCell<Option<Queue>>,
+        any_merge: std::cell::RefCell<Option<String>>,
+        /// How often `any_merge` was asked.
+        merge_looks: std::cell::Cell<usize>,
+        /// A detached gate: it holds back only the host's own update.
+        detached: std::cell::RefCell<Option<String>>,
+        tells: std::cell::Cell<usize>,
+        last_update: std::cell::RefCell<Option<Result<chrono::DateTime<Utc>, String>>>,
+        /// The clock, when the test sets it.
+        clock: std::cell::Cell<Option<chrono::DateTime<Utc>>>,
     }
 
     impl Fake {
+        fn passes(&self, minutes: i64) {
+            let now = self.now() + chrono::Duration::minutes(minutes);
+            self.clock.set(Some(now));
+        }
         /// Every request answered, as if the fold had seen each one's `update.result`.
         fn answer_all(&self) {
             let ids: Vec<String> = self
@@ -3530,12 +3798,38 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         async fn merging(&self) -> Option<String> {
             self.merging.borrow().clone()
         }
+        fn merge_runs(&self) -> Option<String> {
+            self.detached.borrow().clone()
+        }
+        async fn any_merge(&self) -> Option<String> {
+            self.merge_looks.set(self.merge_looks.get() + 1);
+            self.any_merge.borrow().clone()
+        }
+        fn unrung(&self) -> usize {
+            self.tells.get()
+        }
+        fn last_update(&self) -> Result<Option<chrono::DateTime<Utc>>, String> {
+            self.last_update.borrow().clone().transpose()
+        }
+        fn updated(&self) {
+            *self.last_update.borrow_mut() = Some(Ok(self.now()));
+        }
+        fn now(&self) -> chrono::DateTime<Utc> {
+            self.clock.get().unwrap_or_else(Utc::now)
+        }
         async fn order(&self, event: OrderEvent) {
             self.order.borrow_mut().push(match event {
                 OrderEvent::Due { .. } => "due",
                 OrderEvent::Clear => "clear",
                 OrderEvent::Expire { .. } => "expire",
             });
+        }
+        async fn fold_ahead(&self, _exe: &Path) {
+            assert!(!self.log.borrow().iter().any(|l| l.contains("drain")));
+            self.order.borrow_mut().push("fold");
+            if let Some(gate) = self.gate_in_fold.borrow_mut().take() {
+                *self.gate.borrow_mut() = Some(gate);
+            }
         }
         async fn installed(&self) {
             self.order.borrow_mut().push("installed");
@@ -4841,6 +5135,115 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         *io.merging.borrow_mut() = None;
         tick(&io, &c, &mut seen).await;
         assert_eq!(*io.log.borrow(), ["publish r1 ok=true", "drain", "exit 75"]);
+        // #3019: merge gates may start while the new program reads the log, and none after it.
+        let order = io.order.borrow();
+        assert_eq!(order[order.len() - 3..], ["clear", "fold", "installed"]);
+    }
+
+    /// #3019: the hold over merges and tells (three hours, 15 min) ends when the host asks for the
+    /// update. A gate that starts while the log is read is waited for once, by the restart's own
+    /// bound, and starts no hold anew.
+    #[tokio::test]
+    async fn a_gate_begun_while_the_log_is_read_is_waited_for_once() {
+        for ends in [true, false] {
+            let (_t, origin, clone, exe) = fixture();
+            let first = sh(&clone, &["rev-parse", "HEAD"]);
+            newer(&origin);
+            let exe = Ok(exe);
+            let io = Fake::default();
+            io.passes(0);
+            // Held by a merge until its limit is over.
+            *io.any_merge.borrow_mut() = Some("a merge".into());
+            let long = Duration::from_secs(3600);
+            let c = Ctx {
+                gate_drain_max: if ends {
+                    long
+                } else {
+                    Duration::from_millis(300)
+                },
+                ..ctx(&clone, &exe, Some(&first))
+            };
+            let mut t = Timer::default();
+            timer(&io, &c, &mut t).await;
+            assert_eq!(io.asked.get(), 0);
+            io.passes(180);
+            t.last = None;
+            timer(&io, &c, &mut t).await;
+            assert_eq!(io.asked.get(), 1);
+
+            *io.gate_in_fold.borrow_mut() = Some("a merge gate is running".into());
+            let waits = |n: &String| n.contains("the restart waits because");
+            let mut seen = HostUpdates::default();
+            tokio::join!(tick(&io, &c, &mut seen), async {
+                while !io.notes.borrow().iter().any(waits) {
+                    tokio::time::sleep(POLL).await;
+                }
+                assert!(!io.log.borrow().iter().any(|l| l.starts_with("exit")));
+                if ends {
+                    *io.gate.borrow_mut() = None;
+                }
+            });
+            assert_eq!(io.log.borrow().last().unwrap(), "exit 75", "ends: {ends}");
+            assert_eq!(io.notes.borrow().iter().filter(|n| waits(n)).count(), 1);
+            let order = io.order.borrow();
+            assert_eq!(order[order.len() - 3..], ["clear", "fold", "installed"]);
+            assert_eq!(io.asked.get(), 1);
+        }
+    }
+
+    /// #3019: whatever the new program does with `--check`, there is a line and the update goes on.
+    #[tokio::test]
+    async fn a_program_that_fails_or_hangs_at_reading_ahead_is_ended_and_said() {
+        let t = tempfile::tempdir().unwrap();
+        let (exe, seen) = (t.path().join("new"), t.path().join("seen"));
+        let run = async |body: &str, limit| {
+            crate::write_script(&exe, &format!("#!/bin/sh\n{body}\n"));
+            let args = ["host", "--session", "s"].map(std::ffi::OsString::from);
+            folded_ahead(check_command(&exe, args.into_iter(), false), limit).await
+        };
+        let long = Duration::from_secs(30);
+        let said = run(&format!("echo \"$@\" > '{}'", seen.display()), long).await;
+        assert!(said.contains("read the log ahead in"), "{said}");
+        let args = std::fs::read_to_string(&seen).unwrap();
+        assert_eq!(args.trim(), "host --session s --check");
+
+        let said = run("echo \"unexpected argument '--check'\" >&2; exit 2", long).await;
+        assert!(
+            said.contains("did not read") && said.contains("unexpected argument"),
+            "{said}"
+        );
+
+        let child = t.path().join("child");
+        let hang = format!("sleep 600 & echo $! > '{}'; wait", child.display());
+        let said = run(&hang, Duration::from_secs(1)).await;
+        assert!(said.contains("did not read"), "{said}");
+        let pid = std::fs::read_to_string(&child).unwrap();
+        let pid: u32 = pid.trim().parse().unwrap();
+        let ended = async {
+            while crate::scan::alive(pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(long, ended)
+            .await
+            .expect("its group is ended");
+    }
+
+    #[test]
+    fn the_log_is_not_read_ahead_while_memory_is_short() {
+        let floor = crate::state::Limits::default().min_memory_free;
+        let t = tempfile::tempdir().unwrap();
+        let (q, _) = queue(t.path(), Duration::ZERO);
+        let mut m = (q.measure)();
+        for (free, short) in [(floor - 1, true), (floor, false)] {
+            m.memory_free = Some(free);
+            assert_eq!(memory_short(&m, None), short);
+            let rule = heavy::Rule {
+                min_memory_free: floor,
+                ..q.rule
+            };
+            assert_eq!(memory_short(&m, Some(&rule)), short);
+        }
     }
 
     /// #1468, gates back to back: the update starts after the first gate, not after the last.
@@ -4911,8 +5314,11 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             *fake.outside.borrow_mut() = None;
         });
         assert_eq!(fake.log.borrow().last().unwrap(), "exit 75");
-        assert!(!fake.order.borrow().contains(&"clear"), "held to the exit");
-        assert_eq!(fake.order.borrow().last(), Some(&"installed"));
+        // Let go only while the new program reads the log ahead (#3019), then held to the exit.
+        let order = fake.order.borrow().clone();
+        let (before, last) = order.split_at(order.len() - 3);
+        assert!(!before.contains(&"clear"), "{order:?}");
+        assert_eq!(last, ["clear", "fold", "installed"]);
         // The bound passes: let go. The same once the host is gone.
         tokio::time::pause();
         tokio::time::advance(HOLD_MAX).await;
@@ -4963,7 +5369,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         *io.outside.borrow_mut() = Some("a merge gate of o/r is running".into());
         let c = ctx(&clone, &exe, None);
         tokio::join!(
-            let_work_end(&io, &c, "abc".into(), None, false, true),
+            let_work_end(&io, &c, "abc".into(), None, false, true, false),
             async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 assert!(io.log.borrow().is_empty(), "no drain over it");
@@ -5639,6 +6045,311 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             let said = io.notes.borrow().last().cloned().unwrap_or_default();
             assert_eq!(said.contains("over the load limit"), queued, "{said}");
         }
+    }
+
+    /// #3019: what a host on `main` does by itself, on a clock the test sets.
+    #[tokio::test]
+    async fn a_host_on_main_asks_itself_once_an_hour_for_the_newest_commit_then() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        io.passes(0);
+        let c = ctx(&clone, &exe, Some(&first));
+        io.updated();
+        // A restart: nothing but the time is left.
+        let mut t = Timer::default();
+        io.passes(59);
+        timer(&io, &c, &mut t).await;
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 0);
+        assert_eq!(io.notes.borrow().len(), 1, "said once: {:?}", io.notes);
+        assert!(io.notes.borrow()[0].contains("once an hour"));
+        assert!(t.reported(io.now()).is_none(), "nothing is wrong");
+        commit_file(&origin, "src/other.rs", "\n", "three");
+        let newest = sh(&origin, &["rev-parse", "HEAD"]);
+        io.passes(1);
+        timer(&io, &c, &mut t).await;
+        assert_eq!(*io.asked_targets.borrow(), [newest]);
+        assert_eq!(
+            t.reported(io.now()),
+            Some(io.now()),
+            "from now on it is due"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_time_that_cannot_be_told_holds_no_update() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        *io.last_update.borrow_mut() = Some(Err("damaged".into()));
+        let c = ctx(&clone, &exe, Some(&first));
+        timer(&io, &c, &mut Timer::default()).await;
+        assert_eq!(io.asked.get(), 1);
+        assert!(io.notes.borrow()[0].contains("damaged"), "{:?}", io.notes);
+    }
+
+    #[tokio::test]
+    async fn a_failed_update_starts_no_hour_and_one_asked_by_hand_goes_at_once_and_does() {
+        let (_f, origin, clone, exe) = fixture_with("echo 'error: boom' >&2; exit 1\n");
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        let c = ctx(&clone, &exe, Some(&first));
+        timer(&io, &c, &mut Timer::default()).await;
+        tick(&io, &c, &mut HostUpdates::default()).await;
+        assert!(!io.results.borrow()[0].ok());
+        assert!(io.last_update.borrow().is_none());
+
+        let (_f, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        io.passes(0);
+        io.updated();
+        io.passes(1);
+        // Tells and a detached gate hold only what the host asks for itself.
+        io.tells.set(3);
+        *io.any_merge.borrow_mut() = Some("a merge".into());
+        *io.detached.borrow_mut() = Some("a merge".into());
+        *io.requests.borrow_mut() = pendings(&["hand"]);
+        let c = ctx(&clone, &exe, Some(&first));
+        tick(&io, &c, &mut HostUpdates::default()).await;
+        assert!(io.log.borrow().iter().any(|l| l.starts_with("exit")));
+        assert_eq!(*io.last_update.borrow(), Some(Ok(io.now())), "it counts");
+    }
+
+    #[test]
+    fn a_tell_counts_until_it_is_rung_when_it_rings_by_itself_and_its_agent_is_here() {
+        use crate::event::{Actor, ActorKind, Envelope};
+        let mut s = State::default();
+        let mut n = 0;
+        let mut apply = |kind, from: &str, re: Option<&str>, body: serde_json::Value| {
+            n += 1;
+            let actor = Actor {
+                kind,
+                id: from.into(),
+            };
+            let body: Known = serde_json::from_value(body).unwrap();
+            let mut e = Envelope::new(actor, "p", body);
+            e.id = format!("{n:026}");
+            e.re = re.map(String::from);
+            let e = e.into_event();
+            s.apply(&e);
+            (e.id, unrung_on(&s, "h"))
+        };
+        let up = |host: &str, id: &str| {
+            serde_json::json!({"type": "agent.up", "data": {"host": host, "agent": id,
+                "pane": "p1", "state": "idle"}})
+        };
+        let tell = |to: &str, kind: &str| {
+            serde_json::json!({"type": "msg.sent", "data": {"to": to, "kind": kind,
+                "ref": "r", "text": "t"}})
+        };
+        let (host, agent) = (ActorKind::Host, ActorKind::Agent);
+        let (here, there) = ("agent:h/s/a", "agent:o/s/b");
+        apply(host, "host:h", None, up("h", here));
+        apply(host, "host:o", None, up("o", there));
+        assert_eq!(
+            apply(agent, here, None, tell(there, "ASK")).1,
+            0,
+            "another host"
+        );
+        assert_eq!(
+            apply(host, "host:h", None, tell(here, "IDLE")).1,
+            0,
+            "a status line"
+        );
+        let (id, count) = apply(agent, there, None, tell(here, "ASK"));
+        assert_eq!(count, 1);
+        let rung = serde_json::json!({"type": "msg.delivered", "data": {"to": here,
+            "observed": "idle", "attempts": 1, "ack": true}});
+        assert_eq!(apply(host, "host:h", Some(&id), rung).1, 0, "rung");
+    }
+
+    #[tokio::test]
+    async fn a_release_is_taken_at_once() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        tag(&origin, "0.1.2");
+        let exe = Ok(exe);
+        let io = Fake::default();
+        io.updated();
+        io.tells.set(3);
+        *io.any_merge.borrow_mut() = Some("a merge".into());
+        let c = Ctx {
+            takes: RELEASE,
+            ..ctx(&clone, &exe, Some(&first))
+        };
+        timer(&io, &c, &mut Timer::default()).await;
+        assert_eq!(io.asked.get(), 1);
+    }
+
+    /// A merge waits for the lock that "due" takes, so an update that waits for merges never
+    /// takes it; past the limit the order of #1468 applies again.
+    #[tokio::test]
+    async fn merges_hold_an_update_that_takes_no_lock_for_three_hours_at_most() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        io.passes(0);
+        *io.any_merge.borrow_mut() = Some("a merge of o/r#7 is under way".into());
+        *io.merging.borrow_mut() = Some("the merge of o/r#7 is under way".into());
+        let c = Ctx {
+            check_every: Duration::from_secs(3600),
+            ..ctx(&clone, &exe, Some(&first))
+        };
+        let mut t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        io.passes(179);
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 0);
+        assert_eq!(*io.order.borrow(), ["clear"], "and no second look");
+        assert!(t.reported(io.now()).is_some(), "doctor names the merge");
+        io.passes(1);
+        t.last = None;
+        timer(&io, &c, &mut t).await;
+        assert_eq!(*io.order.borrow(), ["clear", "due"]);
+        assert_eq!(io.asked.get(), 0, "the running one ends first");
+        *io.merging.borrow_mut() = None;
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 1, "at once, though another merge waits");
+
+        // Without the limit in play: as soon as the merges are over.
+        let io = Fake::default();
+        *io.any_merge.borrow_mut() = Some("a merge".into());
+        let mut t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        *io.any_merge.borrow_mut() = None;
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn tells_hold_an_update_for_fifteen_minutes_at_most() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let c = Ctx {
+            check_every: Duration::from_secs(3600),
+            ..ctx(&clone, &exe, Some(&first))
+        };
+        for rung in [true, false] {
+            let io = Fake::default();
+            io.passes(0);
+            io.tells.set(2);
+            let mut t = Timer::default();
+            timer(&io, &c, &mut t).await;
+            io.passes(14);
+            timer(&io, &c, &mut t).await;
+            assert_eq!(io.asked.get(), 0);
+            if rung {
+                io.tells.set(0);
+            } else {
+                io.passes(1);
+            }
+            timer(&io, &c, &mut t).await;
+            assert_eq!(io.asked.get(), 1, "rung: {rung}");
+        }
+    }
+
+    /// #3019: every 5 s, as `update_loop` asks.
+    #[tokio::test]
+    async fn a_waiting_update_looks_for_merges_every_30_s_and_not_while_tells_hold_it() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let c = Ctx {
+            check_every: Duration::from_secs(3600),
+            ..ctx(&clone, &exe, Some(&first))
+        };
+        let io = Fake::default();
+        let start = io.now();
+        let at = |s: i64| io.clock.set(Some(start + chrono::Duration::seconds(s)));
+        io.tells.set(1);
+        let mut t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        io.merge_looks.set(0);
+        for s in (5..=60).step_by(5) {
+            at(s);
+            timer(&io, &c, &mut t).await;
+        }
+        assert_eq!(io.merge_looks.get(), 0, "the tells answer it");
+
+        io.tells.set(0);
+        *io.any_merge.borrow_mut() = Some("a merge".into());
+        for s in (65..=125).step_by(5) {
+            at(s);
+            timer(&io, &c, &mut t).await;
+        }
+        assert_eq!(io.merge_looks.get(), 3, "at 65, 95 and 125 s");
+        *io.any_merge.borrow_mut() = None;
+        at(150);
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 0);
+        at(155);
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 1, "30 s after the last look at most");
+    }
+
+    /// Each limit alone does not prove this: the one must not start the other anew.
+    #[tokio::test]
+    async fn a_host_held_by_tells_and_merges_in_turn_updates_within_the_longer_limit() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        io.passes(0);
+        let (start, c) = (io.now(), ctx(&clone, &exe, Some(&first)));
+        let mut t = Timer::default();
+        // Never both gone at once while the tells still count, then one merge after another.
+        for look in 0..100 {
+            let merge = look % 2 == 0 || io.now() - start >= hold::TELLS_MAX;
+            io.tells.set(usize::from(!merge));
+            *io.any_merge.borrow_mut() = merge.then(|| "a merge".to_string());
+            timer(&io, &c, &mut t).await;
+            if io.asked.get() > 0 {
+                break;
+            }
+            io.passes(5);
+        }
+        assert_eq!(io.asked.get(), 1);
+        assert_eq!(io.now() - start, hold::MERGES_MAX);
+    }
+
+    #[tokio::test]
+    async fn the_restart_of_an_own_update_waits_for_a_detached_gate() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        let c = ctx(&clone, &exe, Some(&first));
+        timer(&io, &c, &mut Timer::default()).await;
+        *io.detached.borrow_mut() = Some("the merge of o/r#7 is under way".into());
+        let mut seen = HostUpdates::default();
+        let ends = async {
+            while !io.order.borrow().contains(&"installed") {
+                tokio::time::sleep(POLL).await;
+            }
+            tokio::time::sleep(POLL * 5).await;
+            assert!(!io.log.borrow().contains(&"drain".to_string()));
+            *io.detached.borrow_mut() = None;
+        };
+        tokio::join!(tick(&io, &c, &mut seen), ends);
+        assert!(io.log.borrow().iter().any(|l| l.starts_with("exit")));
     }
 
     #[tokio::test]

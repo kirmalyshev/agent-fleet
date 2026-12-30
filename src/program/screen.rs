@@ -470,7 +470,11 @@ pub(crate) fn dialog_open(screen: &str) -> bool {
         .is_some_and(|rest| {
             let rest = rest.trim_start();
             let n = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-            n > 0 && rest[n..].starts_with(['.', ')'])
+            // A space or the line's end closes the number: `0.1.14` in the input box is none (#3045).
+            n > 0
+                && rest[n..]
+                    .strip_prefix(['.', ')'])
+                    .is_some_and(|after| after.is_empty() || after.starts_with(char::is_whitespace))
         });
     footer || cursor || question_footer(screen)
 }
@@ -764,6 +768,36 @@ mod tests {
         // At the very end, but not a whole footer.
         assert!(!dialog_open("⏺ Press esc to cancel"));
         assert!(!dialog_open("↑/↓ to navigate · and more"));
+    }
+
+    /// #3045: a number is a choice only with a space or the line's end after its `.` or `)`.
+    #[test]
+    fn dialog_open_does_not_take_a_version_in_the_box_for_a_choice() {
+        let boxed = |said: &str| {
+            format!(
+                "⏺ Waiting for the release.\n\n────────────\n❯\u{a0}{said}\n────────────\n  ? for shortcuts"
+            )
+        };
+        for said in [
+            "0.1.14 is cut, push PR 1 of #7",
+            "2.0 is live",
+            "1.5 GB",
+            "1)2",
+        ] {
+            assert!(!dialog_open(&boxed(said)), "{said}");
+        }
+        for choice in [
+            "❯ 1. Yes",
+            "❯ 12) Yes",
+            "❯ 1.",
+            "❯ 2)",
+            "› 1.\tYes",
+            "❯ 1.\u{a0}Yes",
+        ] {
+            assert!(dialog_open(choice), "{choice}");
+        }
+        // Not told from a menu without doubt, so still held.
+        assert!(dialog_open(&boxed("1. push it")));
     }
 
     #[test]

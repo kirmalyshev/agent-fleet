@@ -98,6 +98,11 @@ pub struct FleetConfig {
     /// finished one.
     #[serde(default)]
     pub idle: IdleConfig,
+    /// `[widen]`: how far the fleet may let an agent go that keeps asking for permissions
+    /// (#2894). Read now; nothing acts on it yet, and no writer writes it.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub widen: WidenConfig,
     /// `[slow]`: when an open task outlives its expected duration.
     #[serde(default)]
     // lint-allow(wire): an old key; only the path of its type changed.
@@ -222,8 +227,8 @@ pub struct FleetConfig {
     #[allow(dead_code)]
     pub t3code: Option<T3Config>,
     /// `[decide]`: `user_sees`, `deploy`, `test_server`, `code` = `"you"` or `"lead"` (#2823).
-    /// Read, with no effect yet: any word and any other key load.
-    #[allow(dead_code)] // nothing decides by it in this release
+    /// Any word and any other key load. [`crate::decide::answers`] alone says what they do.
+    #[allow(dead_code)] // read from the file's own text there
     #[serde(default)]
     pub decide: BTreeMap<String, toml::Value>,
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
@@ -700,6 +705,24 @@ pub fn disk_floor_bytes(gb: f64) -> u64 {
     (gb * 1e9).max(0.0) as u64
 }
 
+/// The `[widen]` table of a fleet.toml, or of one profile.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WidenConfig {
+    #[serde(default)]
+    pub limit: Option<WidenLimit>,
+}
+
+/// Narrowest first, so the narrowest of several is their minimum. `guarded`: as far as the
+/// fleet's guard is proved to hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WidenLimit {
+    Off,
+    Auto,
+    Guarded,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -750,6 +773,10 @@ pub struct Profile {
     /// local scopes of the worktree and the main checkout; the rest stay dropped (#1271).
     #[serde(default)]
     pub mcp: Vec<String>,
+    /// `[profiles.<name>.widen]`: this profile's own limit (#2894).
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub widen: WidenConfig,
     /// For a worker that cannot run review subagents: at its `READY <slug>#<pr> ... <sha>` the
     /// host spawns one reviewer of this profile for that PR and sha (`review::due`). A list names
     /// candidates in order: the first that is not the author's profile and has a seat, quota and
@@ -1677,6 +1704,20 @@ pub(crate) mod tests {
     fn a_title_with_the_pr_form_of_a_forge_that_numbers_apart_names_that_pr() {
         let why = uncounted_review("team/app", "review team/app#pr2", "opus").unwrap();
         assert!(why.contains("reviews team/app#2,"), "{why}");
+    }
+
+    #[test]
+    fn a_widen_limit_is_read_of_a_repository_and_of_a_profile() {
+        let base = "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n";
+        let old: FleetConfig = toml::from_str(base).unwrap();
+        assert_eq!(old.widen.limit, None);
+        assert_eq!(old.profiles["p"].widen.limit, None);
+        let text = format!("{base}widen = {{ limit = \"auto\" }}\n[widen]\nlimit = \"guarded\"\n");
+        let new: FleetConfig = toml::from_str(&text).unwrap();
+        assert_eq!(new.widen.limit, Some(WidenLimit::Guarded));
+        assert_eq!(new.profiles["p"].widen.limit, Some(WidenLimit::Auto));
+        // The narrowest is the least.
+        assert!(WidenLimit::Off < WidenLimit::Auto && WidenLimit::Auto < WidenLimit::Guarded);
     }
 
     #[test]

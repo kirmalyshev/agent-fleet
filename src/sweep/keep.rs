@@ -182,6 +182,17 @@ impl Keep {
         }
     }
 
+    /// Two reasons that both hold: the graver class, both texts, and an episode of their reasons
+    /// without the evidence.
+    pub fn and(self, other: Self) -> Self {
+        let class = match self.class {
+            Class::Work => Class::Work,
+            _ => other.class,
+        };
+        let stable = format!("{}; {}", self.reason(), other.reason());
+        Self::new(class, format!("{self}; {other}")).stable(stable)
+    }
+
     /// The same reason with `end` after it, e.g. what was not done.
     pub fn then(self, end: &str) -> Self {
         Keep {

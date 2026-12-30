@@ -579,6 +579,7 @@ impl Host {
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let notice = self.presence(m);
         let id = notice.id.clone();
@@ -702,6 +703,7 @@ impl Host {
             .filter_map(|s| s.result()?.worktree.as_deref().map(scan::real))
             .collect();
         let now = Utc::now();
+        let ground = self.ground(state);
         for (agent, tops) in tops {
             let own = crate::state::find_spawn(state, agent)
                 .and_then(|s| s.result()?.worktree.as_deref().map(scan::real));
@@ -720,6 +722,7 @@ impl Host {
                 if scan::marked_agent(t).is_none()
                     && sw.attr.get(agent).is_some_and(|s| s.contains(t))
                     && crate::sweep::markable(state, agent, t, now)
+                    && ground.keeps(t).is_none()
                 {
                     crate::sweep::mark(t, agent);
                 }
@@ -734,6 +737,7 @@ impl Host {
             if is_herdr_tree(t, herdr_root.as_deref(), &spawned_trees)
                 || sw.attr.values().any(|s| s.contains(t))
                 || scan::marked_agent(t).is_some()
+                || ground.keeps(t).is_some()
             {
                 continue;
             }
@@ -802,7 +806,7 @@ impl Host {
                 PathBuf::from("/var/tmp"),
                 self.cfg.data_dir.clone(),
             ])
-            .chain(repos.iter().map(PathBuf::from))
+            .chain(repos.iter().map(PathBuf::from).filter(|r| ground.serves(r)))
             .chain(herdr_root.iter().map(PathBuf::from))
             .collect();
         let short = crate::sweep::short_filesystems(
@@ -1196,6 +1200,9 @@ impl Host {
                 job.not_orphans.as_deref(),
                 &job.spawn_trees,
             );
+            let trees: Vec<PathBuf> = (trees.into_iter())
+                .filter(|t| self.not_ours(&t.to_string_lossy()).is_none())
+                .collect();
             let mut rep = crate::sweep::sweep_orphans(
                 &trees,
                 &job.attr,
@@ -1257,7 +1264,15 @@ impl Host {
             .await;
             // What a cut-off fetch left in a connected repository's pack folder (#2650).
             let now = std::time::SystemTime::now();
-            crate::sweep::fetch_left::sweep(&job.repos, probe, now, &mut trep).await;
+            let connected: Vec<String> = match self.view() {
+                Ok(view) => {
+                    let ground = self.ground(&view.state);
+                    let repos = job.repos.iter().cloned();
+                    repos.filter(|r| ground.serves(Path::new(r))).collect()
+                }
+                Err(_) => Vec::new(),
+            };
+            crate::sweep::fetch_left::sweep(&connected, probe, now, &mut trep).await;
             if let Some(cli) = crate::devin::cli_dir() {
                 let short = !job.floor_short.is_empty();
                 crate::devin::sweep_sessions(&cli, short, &mut trep).await;
@@ -1540,6 +1555,10 @@ impl Host {
             if !seen.insert(path.clone()) || listed.contains(&path) || !tree.exists() {
                 continue;
             }
+            // Somebody else's: nobody hears of it.
+            if self.not_ours(&path).is_some() {
+                continue;
+            }
             // Judged first, so only a tree with no owner is measured; a ready one is judged
             // again, on a fresh read, once its size is known.
             let Some(own) = self.ownership(seen_here).await else {
@@ -1605,7 +1624,7 @@ impl Host {
 
     /// Who owns what, read now: this instance's view, the others' and the attributed trees,
     /// with those `seen_here` that may not be saved yet. `None` when there is no view.
-    async fn ownership(
+    pub(crate) async fn ownership(
         &self,
         seen_here: &crate::sweep::Attribution,
     ) -> Option<crate::worktree::Ownership> {
@@ -1807,6 +1826,7 @@ impl Host {
                             .publish(self.presence(Known::AskRaised(crate::event::AskRaised {
                                 addressee: None,
                                 passes: vec![],
+                                merge_yes: None,
                                 note_options: vec![],
                                 not_urgent: true,
                                 rule: Some("only a person decides to add a cleanup".into()),
@@ -1854,6 +1874,7 @@ mod tests {
         let (origin, co) = (root.join("origin"), root.join("co"));
         std::fs::create_dir_all(origin.join(".agent-fleet")).unwrap();
         git_in(&origin, &["init", "-q", "-b", "main"]);
+        git_in(&origin, &["config", "maintenance.auto", "false"]);
         std::fs::write(origin.join(".agent-fleet/a"), "a").unwrap();
         push_one(&origin);
         git_in(root, &["clone", "-q", "origin", "co"]);
@@ -2051,6 +2072,88 @@ mod tests {
         };
         assert_eq!(path, &new.display().to_string());
         assert!(why.class() == crate::sweep::Class::Quiet, "{why}");
+    }
+
+    /// The clean, pushed tree of a new repository, with a `.env` git ignores, idle for 4 days:
+    /// (checkout, tree).
+    fn a_persons_tree(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+        let (co, tree) = repo_tree(root, name);
+        std::fs::write(co.join(".git/info/exclude"), ".env\n").unwrap();
+        std::fs::write(tree.join(".env"), "KEY=1").unwrap();
+        let gitdir = scan::worktree_gitdir(&tree.to_string_lossy()).unwrap();
+        std::fs::write(gitdir.join("logs/HEAD"), "").unwrap();
+        let then = std::time::SystemTime::now() - Duration::from_secs(4 * 86400);
+        for file in [gitdir.join("commondir"), gitdir.join("HEAD"), tree.clone()] {
+            let file = std::fs::File::open(file).unwrap();
+            file.set_modified(then).unwrap();
+        }
+        (co, tree)
+    }
+
+    /// #3060: an agent only stood in the one, the other was taken away with `repo rm`.
+    #[tokio::test]
+    async fn the_idle_pass_takes_a_tree_of_a_connected_repository_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = root.join("config");
+        std::fs::create_dir(&config).unwrap();
+        let made: Vec<(PathBuf, String)> = ["never", "marked", "taken-away", "born", "connected"]
+            .map(|name| {
+                let (co, tree) = a_persons_tree(&root, name);
+                (tree, co.display().to_string())
+            })
+            .into();
+        let [never, marked, away, born, connected] = [0, 1, 2, 3, 4].map(|i| made[i].0.clone());
+        // Written by guess, for an agent nobody knows any more.
+        crate::sweep::mark(&marked.to_string_lossy(), "agent:h/s/gone");
+        let gitdir = scan::worktree_gitdir(&born.to_string_lossy()).unwrap();
+        std::fs::write(
+            gitdir.join("agent-fleet-birth"),
+            json!({ "path": born, "agent": "agent:h/s/gone", "at": Utc::now() }).to_string(),
+        )
+        .unwrap();
+        let toml = |repos: &[usize]| {
+            let line = |i: &usize| format!("\"o/r{i}\" = \"{}\"\n", made[*i].1);
+            let lines: String = repos.iter().map(line).collect();
+            std::fs::write(config.join("fleet.toml"), format!("[repos]\n{lines}")).unwrap();
+        };
+        let _list = crate::connected::tests::pretend(Ok(vec![]));
+        toml(&[2, 3, 4]);
+        let (host, _fake, _) =
+            fake_host_cfg(&root, "idle", "claude", ("", false), Some(config.clone())).await;
+        crate::setup::rm(&config, "o/r2").unwrap();
+        crate::setup::rm(&config, "o/r3").unwrap();
+        let sweep = async || {
+            let mut rep = crate::sweep::Report::default();
+            host.reap_idle_trees(&made, &HashSet::new(), &Default::default(), &mut rep)
+                .await;
+            rep
+        };
+        let rep = sweep().await;
+        for tree in [&never, &marked, &away] {
+            assert!(tree.join(".env").exists(), "{tree:?}: {rep:?}");
+        }
+        assert!(!born.exists() && !connected.exists(), "{rep:?}");
+        assert!(rep.kept.is_empty(), "nobody hears of them: {rep:?}");
+        // Connected again it is as before.
+        toml(&[2]);
+        sweep().await;
+        assert!(never.exists() && marked.exists() && !away.exists());
+    }
+
+    /// Who is connected cannot be told: not even what the fleet made goes.
+    #[tokio::test]
+    async fn no_pass_removes_a_tree_while_the_connected_repositories_are_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = fake_host_cfg(&root, "idle", "claude", ("", false), None).await;
+        let (co, tree) = a_persons_tree(&root, "a");
+        let made = vec![(tree.clone(), co.display().to_string())];
+        let _list = crate::connected::tests::pretend(Err("torn".into()));
+        let mut rep = crate::sweep::Report::default();
+        host.reap_idle_trees(&made, &HashSet::new(), &Default::default(), &mut rep)
+            .await;
+        assert!(tree.exists(), "{rep:?}");
     }
 
     /// #2034: a hook past its limit is not met again on the next tree of its repository.
@@ -2296,6 +2399,7 @@ mod tests {
         script("left.sh", "#!/bin/sh\necho '- db_of_a_gone_tree'\n");
         for args in [
             &["init", "-q", "-b", "main"][..],
+            &["config", "maintenance.auto", "false"],
             &["add", "-A"],
             &["commit", "-q", "-m", "c"],
             &["update-ref", "refs/remotes/origin/main", "HEAD"],
@@ -2391,6 +2495,7 @@ mod tests {
             assert!(ok, "{args:?}");
         };
         git(&["init", "-q", "-b", "main"]);
+        git(&["config", "maintenance.auto", "false"]);
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "c"]);
         git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -3150,6 +3255,14 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        // #3060: no guess is written into a tree of a repository nobody connected.
+        let list = crate::connected::tests::pretend(Ok(vec![]));
+        host.sweep_once(&mut sw, &tops, &repos, &named, &state)
+            .await;
+        for t in [&wt, &wt2] {
+            assert_eq!(scan::marked_agent(&t.to_string_lossy()), None, "{t:?}");
+        }
+        drop(list);
         host.sweep_once(&mut sw, &tops, &repos, &named, &state)
             .await;
         for (a, t) in [

@@ -789,6 +789,21 @@ impl State {
         })
     }
 
+    /// What holds a blocked task up: its open blocker's words, the task it waits for, or that it
+    /// failed.
+    pub(crate) fn why_blocked(&self, id: &str, task: &Task) -> Option<String> {
+        if task.state() == TaskState::Failed {
+            return Some("failed".into());
+        }
+        if let Some((_, b)) = self.holding(id).next() {
+            return Some(b.what.clone());
+        }
+        task.blocked_by.iter().find_map(|on| {
+            let t = self.tasks.get(on)?;
+            (!t.state().is_terminal()).then(|| format!("waits for: {}", t.title))
+        })
+    }
+
     /// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the
     /// agent itself (a `BLOCKED` tell always has an owner). It lapses once the agent works again.
     pub(crate) fn wait_of(&self, id: &str) -> Option<&Blocker> {
@@ -1529,6 +1544,12 @@ impl State {
                         && (next != current || existed)
                     {
                         let given = self.gives_tasks(&e.actor, &d.agent);
+                        if let Some(back) = self.given_back.get_mut(&d.agent) {
+                            back.remove(id);
+                            if back.is_empty() {
+                                self.given_back.remove(&d.agent);
+                            }
+                        }
                         let t = self.task_mut(id, &e.project, ts);
                         let last = t.last_held().map(str::to_string);
                         t.before = match (last, t.before.take()) {
@@ -1568,6 +1589,16 @@ impl State {
                     if let Some(Ok(next)) = self.checked_task_move(e)
                         && (next != current || existed)
                     {
+                        if let (Known::TaskUnassigned(_), TaskPhase::Owned { owner, .. }) =
+                            (k, &current)
+                            && self.agents.contains_key(owner)
+                        {
+                            let by_lead =
+                                e.actor.kind == ActorKind::Agent && self.above(&e.actor.id, owner);
+                            let back = super::GivenBack { by_lead, at: ts };
+                            let of = self.given_back.entry(owner.clone()).or_default();
+                            of.insert(id.to_string(), back);
+                        }
                         let t = self.task_mut(id, &e.project, ts);
                         let before_state = t.state();
                         // #2576: given back, it still says whom it is taken over from.

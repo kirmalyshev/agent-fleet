@@ -191,7 +191,7 @@ fn fetch_pr_head(tree: &Path, number: u64) {
 pub(crate) struct Ownership {
     pub state: State,
     /// Each other instance that has a fleet, by name; an `Err` could not be read.
-    others: Result<Vec<(String, Result<State>)>>,
+    others: Others,
     /// The extra trees any instance attributes to an agent.
     attribution: Result<crate::sweep::Attribution>,
     /// The checkout of every connected repository, of any instance.
@@ -201,7 +201,7 @@ pub(crate) struct Ownership {
 impl Ownership {
     pub(crate) fn new(
         state: State,
-        others: Result<Vec<(String, Result<State>)>>,
+        others: Others,
         attribution: Result<crate::sweep::Attribution>,
         checkouts: Result<Vec<PathBuf>>,
     ) -> Self {
@@ -382,13 +382,54 @@ fn lock_yields(own: &Ownership, reason: &str) -> bool {
     let Some(agent) = crate::treelock::agent_of(reason) else {
         return false;
     };
-    !own.state.agents.contains_key(agent)
-        && (knows(&own.state, agent)
-            || own.others.as_ref().is_ok_and(|others| {
+    !up_in_any_fleet(&own.state, &own.others, agent)
+}
+
+/// The state of each other fleet on this machine, by name; an `Err` could not be read.
+pub(crate) type Others = Result<Vec<(String, Result<State>)>>;
+
+/// Whether `agent` is up in this fleet or another on this machine. One that this fleet knows and
+/// that is down is not; for any other a fleet that cannot be read counts as one it is up in.
+pub(crate) fn up_in_any_fleet(own: &State, others: &Others, agent: &str) -> bool {
+    own.agents.contains_key(agent)
+        || !knows(own, agent)
+            && !others.as_ref().is_ok_and(|others| {
                 others
                     .iter()
                     .all(|(_, s)| s.as_ref().is_ok_and(|s| !s.agents.contains_key(agent)))
-            }))
+            })
+}
+
+/// Whether the lock on one of `trees` is for an agent that only another fleet's state can tell
+/// of: then `up_in_any_fleet` needs the `others`, which take a while to read.
+pub(crate) fn asks_other_fleets<'a>(own: &State, trees: impl Iterator<Item = &'a str>) -> bool {
+    let of = |tree: &str| crate::lockowner::owner_of(Path::new(tree), |a| knows(own, a));
+    let mut trees = trees;
+    trees.any(|t| {
+        matches!(
+            of(t),
+            Some(crate::lockowner::Owner::Fleet { up: false, .. })
+        )
+    })
+}
+
+/// What the lock on the tree from before the fleet at `path` says against a person's yes (#2968).
+/// Only the fleet's own, of an agent that is up nowhere here, says nothing: the removal lifts it.
+/// git refuses a tree with any other, and nobody lifts that but the person.
+fn keeps_an_old_one(own: &Ownership, repo: &Path, path: &str) -> Option<String> {
+    use crate::lockowner::Owner;
+    let up = |agent: &str| up_in_any_fleet(&own.state, &own.others, agent);
+    let owner = crate::lockowner::owner_of(Path::new(path), up)?;
+    match owner {
+        Owner::Fleet { up: false, .. } => None,
+        Owner::Gone { .. } => Some(format!(
+            "{}: `git -C {} worktree unlock {}` takes the lock off",
+            owner.said(),
+            crate::cmdline::sh_quote(&repo.to_string_lossy()),
+            crate::cmdline::sh_quote(&crate::scan::real(path))
+        )),
+        _ => Some(owner.said()),
+    }
 }
 
 /// What keeps a locked worktree. A lock whose reason names a pid that is gone (Claude Code locks
@@ -583,6 +624,22 @@ pub(crate) async fn idle_tree(
     probe: crate::sweep::Prober,
     pr_head: crate::sweep::PrHead,
 ) -> Idle {
+    idle_by(repo, path, own, host, now, probe, pr_head, false).await
+}
+
+/// `idle_tree`; with `old_too` also for one from before the fleet: what a person is asked about,
+/// and what only their yes lets go (#2968).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn idle_by(
+    repo: &Path,
+    path: &str,
+    own: &Ownership,
+    host: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    probe: crate::sweep::Prober,
+    pr_head: crate::sweep::PrHead,
+    old_too: bool,
+) -> Idle {
     let Some(list) = git(repo, &["worktree", "list", "--porcelain"]) else {
         return Idle::Keep(Keep::unproven("worktrees unreadable"));
     };
@@ -608,16 +665,20 @@ pub(crate) async fn idle_tree(
     {
         return Idle::Keep(Keep::plain(format!("worktree {inner} lies below it")));
     }
-    if let Some(reason) = locks(&list).get(path).filter(|r| !lock_yields(own, r)) {
-        return Idle::Keep(Keep::plain(lock_note(
-            reason,
-            repo,
-            path,
-            crate::scan::alive,
-        )));
+    let kept = match old_too {
+        true => keeps_an_old_one(own, repo, path),
+        false => (locks(&list).get(path))
+            .filter(|r| !lock_yields(own, r))
+            .map(|r| lock_note(r, repo, path, crate::scan::alive)),
+    };
+    if let Some(why) = kept {
+        return Idle::Keep(Keep::plain(why));
     }
     if let Err(kept) = unowned(own, host, path, now) {
         return kept;
+    }
+    if let Some(why) = crate::sweep::before_fleet(path).filter(|_| !old_too) {
+        return Idle::Keep(why);
     }
     let seen = match probe(tree).await {
         Ok(seen) => seen,
@@ -628,24 +689,12 @@ pub(crate) async fn idle_tree(
             .map_or_else(String::new, |g| format!(" ({})", g.name.trim()));
         return Idle::Keep(Keep::in_use_by(pid, &name));
     }
-    let tip = match crate::sweep::vet(tree, pr_head).await {
+    let marked = crate::scan::marked_agent(path);
+    let reviewed = |sha: &str| own.state.reviewed_prs(marked.as_deref(), sha);
+    let tip = match crate::sweep::vet_reviewed(tree, pr_head, reviewed).await {
         Ok(tip) => tip,
         Err(why) => return Idle::Keep(why),
     };
-    // `status` says nothing of a file the index is told not to look at.
-    match git(tree, &["ls-files", "-v"]) {
-        Some(files)
-            if files
-                .lines()
-                .any(|l| l.starts_with(|c: char| c == 'S' || c.is_ascii_lowercase())) =>
-        {
-            return Idle::Keep(Keep::unproven(
-                "the index hides changes (assume-unchanged or skip-worktree)",
-            ));
-        }
-        Some(_) => {}
-        None => return Idle::Keep(Keep::unproven("index unreadable")),
-    }
     // Nested repositories in ignored directories, and the HEAD reflog that goes with the tree.
     let t = tree.to_path_buf();
     match tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&t)).await {
@@ -753,7 +802,7 @@ fn unowned(
 /// written in the last HEAD reflog entry (commit, reset, merge, rebase, stash). Never the index,
 /// which a `git status` rewrites, nor the reflog's mtime, which `git gc` renews; a fetch writes
 /// none of these. `None` when one cannot be read.
-fn last_used(path: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn last_used(path: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let gitdir = crate::scan::worktree_gitdir(path)?;
     let mtime = |p: PathBuf| std::fs::metadata(p).ok()?.modified().ok();
     let files = [
@@ -1143,6 +1192,8 @@ async fn scan(
             stops,
         } = judge(dir, &list, &path, own, host, here, procs);
         let reason = branch.as_deref().and_then(|b| why(b, &tip));
+        let before = || crate::sweep::before_fleet(&path).filter(|_| i > 0);
+        let block = block.or_else(|| before().map(|why| why.to_string()));
         let mut verdict = verdict(reason, block, stops);
         // A finished PR's tree goes by the rule above; any other by `idle_tree` (#1229).
         let asked = reason != Some("pr") && i > 0 && procs.is_some() && !here.starts_with(&path);
@@ -1269,16 +1320,41 @@ pub(crate) async fn reap_idle(
     pr_head: crate::sweep::PrHead,
     machine: Option<&Path>,
 ) -> Result<(Vec<u32>, Option<String>), Idle> {
+    reap_by(repo, path, own, host, now, probe, pr_head, machine, None).await
+}
+
+/// Asked with the tree's tip, and the repository's own script that is about to remove it, once
+/// every proof holds: does the person's yes still stand for this tree as it is now?
+pub(crate) type Yes<'a> = &'a (dyn Fn(&str, Option<&str>) -> Result<(), Keep> + Sync);
+
+/// `reap_idle`; with `yes` also for a tree from before the fleet.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reap_by(
+    repo: &Path,
+    path: &str,
+    own: &Ownership,
+    host: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    probe: crate::sweep::Prober,
+    pr_head: crate::sweep::PrHead,
+    machine: Option<&Path>,
+    yes: Option<Yes<'_>>,
+) -> Result<(Vec<u32>, Option<String>), Idle> {
     let script = crate::retire::caller_script(repo, machine)
         .map_err(|why| Idle::Keep(Keep::problem(why)))?;
     let wait = std::time::Duration::from_secs(30);
     let held = crate::retire::locks(repo, Path::new(path), wait)
         .await
         .map_err(|e| Idle::Keep(Keep::plain(format!("{e:#}; nothing removed"))))?;
-    let (tip, unseen) = match idle_tree(repo, path, own, host, now, probe, pr_head).await {
+    let old_too = yes.is_some();
+    let judged = idle_by(repo, path, own, host, now, probe, pr_head, old_too).await;
+    let (tip, unseen) = match judged {
         Idle::Ready { tip, unseen } => (tip, unseen),
         kept => return Err(kept),
     };
+    if let Some(yes) = yes {
+        yes(&tip, script.as_deref()).map_err(Idle::Keep)?;
+    }
     if let Some(script) = script {
         let note = crate::retire::run_caller_script(repo, path, &script, &held)
             .await
@@ -1361,6 +1437,8 @@ pub async fn run(
             }
             continue;
         }
+        let before = crate::sweep::Phrase::BeforeFleet.text();
+        let old = |r: &&Row| matches!(&r.verdict, Verdict::Blocked { why } if why.contains(before));
         let retire: Vec<&Row> = sc.rows.iter().filter(|r| r.verdict.retires()).collect();
         for r in &sc.rows {
             match &r.verdict {
@@ -1383,11 +1461,25 @@ pub async fn run(
                         out += &format!("      processes nothing could be read of: {unseen:?}\n");
                     }
                 }
-                Verdict::Blocked { why } if r.stale.is_some() => {
+                Verdict::Blocked { why } if r.stale.is_some() && !old(&r) => {
                     out += &format!("  keep worktree {}: {why}\n", r.path);
                 }
                 _ => {}
             }
+        }
+        let old: Vec<&Row> = sc.rows.iter().filter(old).collect();
+        if !old.is_empty() {
+            out += &match old.len() {
+                1 => format!("  1 worktree stays, it is {before}:\n"),
+                n => format!("  {n} worktrees stay, each {before}:\n"),
+            };
+            for r in old {
+                out += &format!("      {}\n", r.path);
+            }
+            out += &format!(
+                "      to remove one yourself: git -C {} worktree remove <path>\n      (git keeps a worktree with uncommitted work, but deletes ignored files such as .env)\n",
+                dir.display()
+            );
         }
         for (b, _, why) in &sc.delete {
             out += &format!("  delete {b} ({why})\n");
@@ -1407,7 +1499,7 @@ pub async fn run(
             continue;
         }
         let repo = dir.to_string_lossy();
-        git(dir, &["worktree", "prune"]);
+        crate::treelock::forget_all_gone(dir);
         let machine = crate::fleet_config::machine_dir(fleet.instance());
         let script = crate::retire::caller_script(dir, machine.as_deref());
         // One script past its limit, and this repository's other trees wait for the next run.
@@ -1425,6 +1517,10 @@ pub async fn run(
             }
             let was = (r.branch.as_deref(), r.tip.as_str());
             let kept = |why: String| format!("  keep worktree {}: {why}\n", r.path);
+            if let Some(why) = crate::sweep::before_fleet(&r.path) {
+                out += &kept(why.to_string());
+                continue;
+            }
             // Read again before each step that destroys: the fetches and `gh` calls took long.
             let (mut s, mut leftover) = match recheck(fleet, dir, &r.path, was, &here).await {
                 Ok(now) => now,
@@ -1713,6 +1809,7 @@ mod tests {
             assert!(ok.success(), "{args:?}");
         };
         run(&["init", "-q", "-b", "master"]);
+        run(&["config", "maintenance.auto", "false"]);
         run(&[
             "-c",
             "user.name=t",
@@ -2393,7 +2490,7 @@ mod tests {
         fn instance(&self) -> &str {
             "no-such-instance"
         }
-        fn hub(&self) -> String {
+        async fn hub(&self) -> String {
             unimplemented!()
         }
         fn host(&self) -> String {
@@ -2422,6 +2519,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
+            &["config", "maintenance.auto", "false"],
             &["config", "user.name", "t"],
             &["config", "user.email", "t@example.com"],
             &["config", "commit.gpgsign", "false"],
@@ -2678,6 +2776,56 @@ mod tests {
         assert!(git(&repo, &["rev-parse", "-q", "--verify", "refs/heads/done"]).is_some());
     }
 
+    /// #2882: a tree whose HEAD the repository of a reviewed pull request holds is idle work of
+    /// nobody; with that repository silent it stays, and says so.
+    #[tokio::test]
+    async fn an_idle_tree_on_a_reviewed_head_goes_once_its_repository_shows_it() {
+        let (dir, repo, tree, _) = pushed();
+        let at = Path::new(&tree);
+        let run = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            c.args(["-c", "user.email=t@t", "-c", "user.name=t", "-C", &tree]);
+            assert!(c.args(args).status().unwrap().success(), "{args:?}");
+        };
+        run(&["checkout", "-q", "--detach"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "the PR"]);
+        let head = git(at, &["rev-parse", "HEAD"]).unwrap();
+        let other = dir.path().join("other.git");
+        let to = other.to_str().unwrap();
+        run(&["init", "-q", "--bare", to]);
+        run(&["push", "-q", to, "HEAD:refs/pull/7/head"]);
+        let key = format!("url.{to}.insteadOf");
+        run(&["config", &key, "https://github.com/other/lib.git"]);
+        let ended = serde_json::json!({"ended": {
+            "sha": head.trim(), "at": "2026-01-01T00:00:00Z", "recorded_reviews": [{
+                "sha": head.trim(), "findings": 0, "by": "agent:h/s/gone",
+                "at": "2026-01-01T00:00:00Z",
+            }],
+        }});
+        let mut s = State::default();
+        s.prs
+            .insert("other/lib#7".into(), serde_json::from_value(ended).unwrap());
+        let (own, now) = (alone(s), Utc::now() + chrono::Duration::days(4));
+        let hidden = dir.path().join("hidden.git");
+        std::fs::rename(&other, &hidden).unwrap();
+        match idle_tree(&repo, &tree, &own, "h", now, nobody, no_pr).await {
+            Idle::Keep(why) => assert!(why.contains("did not answer"), "{why}"),
+            got => panic!("{got:?}"),
+        }
+        std::fs::rename(&hidden, &other).unwrap();
+        {
+            // #2968: its work is saved, and it still goes only on a person's yes.
+            let _line = crate::since::tests::fleet_comes_later();
+            let got = reap_idle(&repo, &tree, &own, "h", now, nobody, no_pr, None).await;
+            let Err(Idle::Keep(why)) = got else {
+                panic!("{got:?}")
+            };
+            assert!(why.contains("before the fleet") && at.exists(), "{why}");
+        }
+        let got = reap_idle(&repo, &tree, &own, "h", now, nobody, no_pr, None).await;
+        assert!(got.is_ok() && !at.exists(), "{got:?}");
+    }
+
     /// A second linked tree beside `done`, pushed as it is.
     fn another(repo: &Path, tree: &str) -> String {
         let next = Path::new(tree).with_file_name("next");
@@ -2790,6 +2938,32 @@ mod tests {
         assert!(!Path::new(&tree).exists());
         assert_eq!(std::fs::read_to_string(ran).unwrap(), format!("{tree}\n"));
         assert!(!hook.exists(), "the hook ran too");
+    }
+
+    /// #2997: the records of trees deleted by hand go, one by one. A locked one stays, and so
+    /// does that of a tree another git is adding.
+    #[tokio::test]
+    async fn dev_clean_takes_the_records_of_deleted_trees_and_no_other() {
+        let (dir, repo, tree, _) = checkout();
+        let locked = dir.path().canonicalize().unwrap().join("locked");
+        let locked = locked.to_str().unwrap();
+        git(
+            &repo,
+            &["worktree", "add", "-q", "--lock", "-b", "l", locked],
+        )
+        .unwrap();
+        for gone in [tree.as_str(), locked] {
+            std::fs::remove_dir_all(gone).unwrap();
+        }
+        let begun = crate::treelock::unfinished_add(&repo);
+        let fleet = Stub(std::sync::Mutex::new(Some(State::default())), false);
+        let repos = vec![("r".to_string(), repo.clone())];
+        run(&fleet, &repos, Some(&no_owner()), true).await;
+        let list = git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        let listed = |tree: &str| list.contains(&format!("worktree {tree}\n"));
+        assert!(!listed(&tree), "deleted by hand: {list}");
+        assert!(listed(locked), "locked: {list}");
+        assert!(begun.exists(), "another add under way");
     }
 
     /// `dev clean` leaves a repository's other trees for the next run once its script ran past
@@ -3063,7 +3237,7 @@ mod tests {
         git(at, &["update-ref", "refs/remotes/origin/done", "HEAD"]).unwrap();
         git(at, &["update-index", "--assume-unchanged", "new"]).unwrap();
         std::fs::write(at.join("new"), "y").unwrap();
-        keeps(ruled().await, "the index hides changes");
+        keeps(ruled().await, "new, which git is told not to look at");
         git(at, &["update-index", "--no-assume-unchanged", "new"]).unwrap();
         git(at, &["checkout", "-q", "new"]).unwrap();
         // A repository of its own under an ignored dir, its commit nowhere else.
@@ -3086,6 +3260,69 @@ mod tests {
         assert!(matches!(ruled().await, Idle::Keep(_)), "{tip}");
         std::fs::remove_dir_all(at.join("ign")).unwrap();
         assert!(matches!(ruled().await, Idle::Ready { .. }));
+    }
+
+    /// `pushed`, with the files `a` and `d/b`.
+    fn pushed_files() -> (tempfile::TempDir, PathBuf, String) {
+        let (dir, repo, tree, _) = pushed();
+        let at = Path::new(&tree);
+        std::fs::create_dir(at.join("d")).unwrap();
+        for f in ["a", "d/b"] {
+            std::fs::write(at.join(f), "x\n").unwrap();
+        }
+        git(at, &["add", "."]).unwrap();
+        git(at, &["commit", "-q", "-m", "files"]).unwrap();
+        git(at, &["update-ref", "refs/remotes/origin/done", "HEAD"]).unwrap();
+        (dir, repo, tree)
+    }
+
+    /// #2960: a sparse checkout marks every file it leaves out. With only pushed work it goes;
+    /// with a changed file on disk it stays, and so does a tree with either mark on one.
+    #[tokio::test]
+    async fn hidden_changes_keep_an_idle_tree_and_a_sparse_checkout_alone_does_not() {
+        let (_dir, repo, tree) = pushed_files();
+        let at = Path::new(&tree);
+        git(at, &["sparse-checkout", "set", "--cone", "e"]).unwrap();
+        assert!(!at.join("d").exists());
+        let ruled = async || ruled(&repo, &tree, &no_owner(), 4).await;
+        let got = ruled().await;
+        assert!(matches!(got, Idle::Ready { .. }), "{got:?}");
+        std::fs::create_dir(at.join("d")).unwrap();
+        std::fs::write(at.join("d/b"), "y\n").unwrap();
+        keeps(ruled().await, "dirty");
+        std::fs::remove_dir_all(at.join("d")).unwrap();
+        // In a sparse checkout git takes the mark off a file that is on disk by itself.
+        git(at, &["sparse-checkout", "disable"]).unwrap();
+        std::fs::write(at.join("a"), "y\n").unwrap();
+        for flag in ["assume-unchanged", "skip-worktree"] {
+            git(at, &["update-index", &format!("--{flag}"), "a"]).unwrap();
+            keeps(ruled().await, "a, which git is told not to look at");
+            git(at, &["update-index", &format!("--no-{flag}"), "a"]).unwrap();
+        }
+        git(at, &["checkout", "-q", "a"]).unwrap();
+        assert!(matches!(ruled().await, Idle::Ready { .. }));
+        assert!(reaped(&repo, &tree).await.is_ok());
+        assert!(!at.exists());
+    }
+
+    /// #2960: what `dev clean` and the TUI's `x` remove a tree with, by git and by a script.
+    #[tokio::test]
+    async fn hidden_changes_stop_dev_clean() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            for script in [false, true] {
+                let (_dir, repo, tree) = pushed_files();
+                if script {
+                    stand_in(&repo, "git worktree remove --force \"$2\"");
+                }
+                let at = Path::new(&tree);
+                git(at, &["update-index", flag, "a"]).unwrap();
+                std::fs::write(at.join("a"), "y\n").unwrap();
+                let got = crate::tui::retire(&repo.to_string_lossy(), &tree, None).await;
+                let why = got.err().map(|n| n.to_string()).unwrap_or_default();
+                assert!(why.contains(" a "), "{flag}, script {script}: {why:?}");
+                assert!(at.join("a").exists(), "{flag}, script {script}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -3185,5 +3422,109 @@ mod tests {
                 other => panic!("named {named}: {other:?}"),
             }
         }
+    }
+
+    use crate::since::{Line, tests as since};
+
+    /// The host's sweep and `dev clean` both ask `idle_tree`.
+    #[tokio::test]
+    async fn an_idle_tree_from_before_the_fleet_stays_and_a_later_one_goes() {
+        let (_dir, repo, tree, _) = pushed();
+        const STAYS: &str = "from before the fleet";
+        for line in since::sparing() {
+            let _line = since::pretend(line);
+            keeps(ruled(&repo, &tree, &no_owner(), 4).await, STAYS);
+            // An agent may claim a person's tree: its mark alone proves nothing.
+            let gd = crate::scan::worktree_gitdir(&tree).unwrap();
+            std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/gone").unwrap();
+            assert!(crate::sweep::before_fleet(&tree).is_some());
+            std::fs::remove_file(gd.join(crate::scan::SPAWN_MARK)).unwrap();
+        }
+        for line in [Line::NoFile, Line::Unknown("x".into())] {
+            let _line = since::pretend(line);
+            keeps(ruled(&repo, &tree, &no_owner(), 4).await, STAYS);
+        }
+        let ready = async || {
+            matches!(
+                ruled(&repo, &tree, &no_owner(), 4).await,
+                Idle::Ready { .. }
+            )
+        };
+        assert!(ready().await, "`existing`: as before there was the line");
+        let _line = since::fleet_was_first();
+        assert!(ready().await);
+        reaped(&repo, &tree).await.unwrap();
+        assert!(!Path::new(&tree).exists());
+    }
+
+    /// Put back from a backup a tree is born anew; its first reflog entry still tells.
+    #[test]
+    fn a_tree_put_back_from_a_backup_keeps_its_age() {
+        let (_dir, _repo, tree, _) = pushed();
+        let _line = since::fleet_was_first();
+        assert!(crate::sweep::before_fleet(&tree).is_none());
+        let log = crate::scan::worktree_gitdir(&tree)
+            .unwrap()
+            .join("logs/HEAD");
+        let zero = "0".repeat(40);
+        let old = format!("{zero} {zero} A <a@b> 1700000000 +0000\tcheckout\n");
+        let now = std::fs::read_to_string(&log).unwrap();
+        std::fs::write(&log, old + &now).unwrap();
+        assert!(crate::sweep::before_fleet(&tree).is_some());
+    }
+
+    /// Whatever the line says, also when it was unknown and `setup` began anew.
+    #[test]
+    fn the_fleets_own_tree_is_known_by_its_birth_record() {
+        let (_dir, _repo, tree, _) = pushed();
+        assert!(crate::born::record(&crate::born::Birth {
+            path: tree.clone(),
+            agent: "agent:h/s/dv-1".into(),
+            session: None,
+            task: None,
+            at: Utc::now(),
+            command: None,
+        }));
+        for line in [Line::Unknown("x".into()), Line::SetUp { time: Utc::now() }] {
+            let _line = since::pretend(line);
+            assert!(crate::sweep::before_fleet(&tree).is_none());
+        }
+        let _line = since::fleet_comes_later();
+        assert!(crate::sweep::before_fleet(&tree).is_none());
+        // Nor by old dates in git's folder for it, which on a Mac move its birth back too.
+        let gd = crate::scan::worktree_gitdir(&tree).unwrap();
+        let old = std::time::SystemTime::now() - 30 * IDLE;
+        for file in [gd.join("commondir"), gd.clone()] {
+            std::fs::File::open(file)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let _line = since::fleet_was_first();
+        assert!(crate::sweep::before_fleet(&tree).is_none());
+        std::fs::remove_file(gd.join("agent-fleet-birth")).unwrap();
+        assert!(crate::sweep::before_fleet(&tree).is_some());
+    }
+
+    #[tokio::test]
+    async fn dev_clean_names_a_tree_from_before_the_fleet_and_how_to_remove_it() {
+        let (_dir, repo, tree, _) = pushed();
+        let _line = since::fleet_comes_later();
+        let repos = [("o/r".to_string(), repo.clone())];
+        let fleet = Stub(std::sync::Mutex::new(Some(State::default())), true);
+        let said = run(&fleet, &repos, Some(&no_owner()), true).await;
+        assert!(
+            said.contains("1 worktree stays, it is from before the fleet"),
+            "{said}"
+        );
+        assert!(
+            said.contains(&tree) && said.contains("worktree remove <path>"),
+            "{said}"
+        );
+        assert!(
+            said.contains("such as .env") && !said.contains("--force"),
+            "{said}"
+        );
+        assert!(Path::new(&tree).exists());
     }
 }

@@ -39,7 +39,7 @@ const FILE: &str = "agent-trees.json";
 const PRESSURE_EVERY: Duration = Duration::from_secs(30 * 60);
 pub(crate) const DAILY: Duration = Duration::from_secs(24 * 3600);
 /// An orphan tree must be untouched this long.
-const TREE_IDLE: Duration = Duration::from_secs(6 * 3600);
+pub(crate) const TREE_IDLE: Duration = Duration::from_secs(6 * 3600);
 /// An orphan cargo target must be older than this.
 const TARGET_IDLE: Duration = Duration::from_secs(3600);
 const UV_LIMIT: Duration = Duration::from_secs(120);
@@ -152,39 +152,28 @@ pub fn record(a: &mut Attribution, agent: &str, own: Option<&str>, toplevels: &[
     new
 }
 
-/// When `tree`'s git admin dir says it was made: its birth time, else the mtime of
-/// `commondir` — a file git writes once at creation and never touches again; the dir's own
-/// mtime shifts as files land beside it and proves nothing. `None` when neither reads.
-pub fn made_at(tree: &str) -> Option<SystemTime> {
-    let gd = crate::scan::worktree_gitdir(tree)?;
-    #[cfg(test)]
-    if let Ok(m) = std::fs::metadata(gd.join(MADE_LONG_AGO)) {
-        return m.modified().ok();
-    }
-    std::fs::metadata(&gd).ok()?.created().ok().or_else(|| {
-        std::fs::metadata(gd.join("commondir"))
-            .ok()?
-            .modified()
-            .ok()
-    })
+pub(crate) use crate::scan::made_at;
+#[cfg(test)]
+pub(crate) use crate::scan::{made_long_ago, made_then};
+
+/// Why the fleet by itself leaves the worktree at `tree` alone (#2968): it was here before the
+/// fleet, or nobody can tell. One the fleet or its agent made is known by its birth record,
+/// whatever its times say; a bare mark proves nothing, as an agent may claim a person's tree.
+pub(crate) fn before_fleet(tree: &str) -> Option<Keep> {
+    let line = crate::since::here();
+    let old = line.older(crate::scan::first_made(tree).map(Into::into))
+        && crate::born::read(tree).is_none();
+    old.then(|| Keep::quiet(Phrase::BeforeFleet.text()))
 }
 
-#[cfg(test)]
-const MADE_LONG_AGO: &str = "made-long-ago";
-
-/// For a fixture that writes its history in the past: a directory's birth cannot be set.
-#[cfg(test)]
-pub(crate) fn made_long_ago(tree: &std::path::Path) {
-    let days = Duration::from_secs(30 * 24 * 3600);
-    made_then(tree, SystemTime::now() - days);
-}
-
-/// The same for a tree made at `at`: the time of the mark's file.
-#[cfg(test)]
-pub(crate) fn made_then(tree: &std::path::Path, at: SystemTime) {
-    let gd = crate::scan::worktree_gitdir(&tree.to_string_lossy()).unwrap();
-    let mark = std::fs::File::create(gd.join(MADE_LONG_AGO)).unwrap();
-    mark.set_modified(at).unwrap();
+/// The same for a folder or file that is no linked worktree, by its birth: a program may give
+/// what it unpacks an older time of change. On a Mac a folder that got an old date (unpacked,
+/// copied with its dates) counts as the person's and stays; never the other way round.
+pub(crate) fn folder_before_fleet(path: &Path) -> Option<Keep> {
+    let born = std::fs::symlink_metadata(path).and_then(|m| m.created());
+    crate::since::here()
+        .older(born.ok().map(Into::into))
+        .then(|| Keep::quiet(Phrase::BeforeFleet.text()))
 }
 
 /// The stretch `agent` was last up: from its latest answered spawn's landing to `now` while it
@@ -908,6 +897,8 @@ pub(crate) enum Phrase {
     SessionLive,
     FreshLeftovers,
     KeptByName,
+    BeforeFleet,
+    NotConnected,
 }
 
 impl Phrase {
@@ -935,6 +926,8 @@ impl Phrase {
             Self::SessionLive => "its session is live",
             Self::FreshLeftovers => "files git cannot judge, written under 24 h ago",
             Self::KeptByName => "a person keeps it: it holds a `keep`",
+            Self::BeforeFleet => "from before the fleet, or of unknown age",
+            Self::NotConnected => "its repository is not connected",
         }
     }
 }
@@ -1114,6 +1107,19 @@ pub(crate) fn newest_touch(tree: &Path) -> Option<SystemTime> {
         .max()
 }
 
+/// Why a locked tree stays (#2965). Not for the fleet's own lock: a removal lifts it.
+fn locked(tree: &Path) -> Option<Keep> {
+    use crate::lockowner::{Owner, owner_of};
+    owner_of(tree, |_| false)
+        .filter(|o| !matches!(o, Owner::Fleet { .. }))
+        .map(|o| Keep::plain(o.said()))
+}
+
+/// Why `tree` stays after a removal of it that failed with `why`. A lock is no failure.
+fn not_removed(tree: &Path, why: Keep) -> Keep {
+    locked(tree).unwrap_or_else(|| why.remove_failed())
+}
+
 /// `judge`'s word for a tree not yet old enough.
 const TOO_NEW: &str = "too new";
 
@@ -1131,11 +1137,74 @@ pub async fn judge(
             return Err(Keep::quiet(TOO_NEW));
         }
     }
+    if let Some(why) = locked(tree) {
+        return Err(why);
+    }
     let p = probe(tree).await.map_err(Keep::unproven)?;
     if !p.holders.is_empty() {
         return Err(Keep::plain("in use"));
     }
     vet(tree, pr_head).await
+}
+
+/// What `named_changes` says of a submodule.
+#[derive(Clone, Copy)]
+enum Submodules {
+    /// One on another commit than the one recorded is a change.
+    Moved,
+    /// Nothing: a reason beside this one names it.
+    Judged,
+}
+
+/// The uncommitted files of `dir` for a reason that keeps it: the changed tracked ones first, a
+/// submodule's own work left to that submodule. `None`: there are none.
+async fn named_changes(dir: &Path, submodules: Submodules) -> Result<Option<String>, Keep> {
+    const FILES: usize = 5;
+    let status = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--no-renames",
+        match submodules {
+            Submodules::Moved => "--ignore-submodules=dirty",
+            Submodules::Judged => "--ignore-submodules=all",
+        },
+        "--untracked-files=normal",
+    ];
+    let out = ask(dir, &status).await?;
+    let (new, tracked): (Vec<&str>, Vec<&str>) = out
+        .split('\0')
+        .filter(|l| !l.is_empty())
+        .partition(|l| l.starts_with("?? "));
+    let said = |lines: &[&str], what: &str| {
+        let n = lines.len();
+        let shown: Vec<&str> = lines
+            .iter()
+            .take(FILES)
+            .filter_map(|l| l.get(3..))
+            .collect();
+        let more = match n.saturating_sub(FILES) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let s = if n == 1 { "" } else { "s" };
+        (n > 0).then(|| format!("{n} {what} file{s}: {}{more}", shown.join(", ")))
+    };
+    let both = [said(&tracked, "changed tracked"), said(&new, "untracked")];
+    let both: Vec<String> = both.into_iter().flatten().collect();
+    Ok((!both.is_empty()).then(|| both.join("; ")))
+}
+
+/// One reason of the several that keep a clone, each with its evidence. One where only ignored
+/// files stand in the way comes last: `judge_or_prove` may still prove those.
+fn all_reasons(mut whys: Vec<Keep>) -> Option<Keep> {
+    let ignored = |k: &Keep| k.to_string().ends_with(IGNORED);
+    if whys.iter().any(|k| !ignored(k)) {
+        whys.retain(|k| !ignored(k));
+    }
+    let mut whys = whys.into_iter();
+    let first = whys.next()?;
+    Some(whys.fold(first, Keep::and))
 }
 
 fn submodule_work() -> Keep {
@@ -1147,6 +1216,16 @@ fn submodule_work() -> Keep {
 
 /// `judge`'s git half: the HEAD of a tree that holds no unique work, or why it stays.
 pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, Keep> {
+    vet_reviewed(tree, pr_head, |_| Vec::new()).await
+}
+
+/// `vet`, where the HEAD may also be saved in the repository of a pull request that was reviewed
+/// (#2882): `reviewed` names those on record for a commit.
+pub(crate) async fn vet_reviewed(
+    tree: &Path,
+    pr_head: PrHead,
+    reviewed: impl Fn(&str) -> crate::retire::reviewed::Prs,
+) -> Result<String, Keep> {
     if kept_by_name(tree) {
         return Err(Keep::quiet(Phrase::KeptByName.text()));
     }
@@ -1161,7 +1240,11 @@ pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, Keep> {
     }
     // Named flags: a `status.showUntrackedFiles=no` must not hide work.
     if !ask(tree, &STATUS).await?.trim().is_empty() {
-        return Err(Keep::work(Phrase::Dirty.text()));
+        let why = Keep::work(Phrase::Dirty.text());
+        return Err(match named_changes(tree, Submodules::Moved).await? {
+            Some(files) => why.seen_now(&files),
+            None => why,
+        });
     }
     let tip = ask(tree, &["rev-parse", "HEAD"]).await?.trim().to_string();
     if ask(tree, &["branch", "-r", "--contains", &tip])
@@ -1171,16 +1254,52 @@ pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, Keep> {
     {
         // A squash-merged PR's head is on no remote branch once its branch is deleted, but
         // GitHub keeps it under the PR: no work is lost.
-        match pr_head(tree, &tip).await {
-            Ok(true) => {}
-            Ok(false) => return Err(Keep::work(Phrase::Unpushed.text())),
-            Err(e) => return Err(Keep::pr_lookup_failed(&e)),
+        let of = crate::fleet_config::slug_of(tree).unwrap_or_default();
+        let asked = crate::retire::reviewed::proves(tree, &of, reviewed(&tip), &tip).await;
+        if asked != Ok(true) {
+            let why = match pr_head(tree, &tip).await {
+                Ok(true) => None,
+                Ok(false) => Some(Keep::work(Phrase::Unpushed.text())),
+                Err(e) => Some(Keep::pr_lookup_failed(&e)),
+            };
+            if let Some(why) = why {
+                return Err(match asked {
+                    Err(silent) => why.seen_now(silent),
+                    Ok(_) => why,
+                });
+            }
         }
     }
     if submodules_pushed_blocking(tree).await == Some(false) {
         return Err(submodule_work());
     }
+    tree_hides_nothing(tree).await?;
     Ok(tip)
+}
+
+/// `Ok` when `dir` has no change that `git status` does not show (#2960). `Err` names the files,
+/// or says what could not be read.
+async fn nothing_hidden(dir: &Path) -> Result<(), Keep> {
+    let at = dir.to_path_buf();
+    let files = tokio::task::spawn_blocking(move || crate::hidden::changed(&at))
+        .await
+        .map_err(Keep::unproven)?
+        .map_err(Keep::unproven)?;
+    match files.is_empty() {
+        true => Ok(()),
+        false => Err(Keep::work(crate::hidden::sentence(&files))),
+    }
+}
+
+/// `nothing_hidden` for a worktree, with the way out: no `git status` there would show it.
+async fn tree_hides_nothing(tree: &Path) -> Result<(), Keep> {
+    nothing_hidden(tree).await.map_err(|why| match why.class() {
+        Class::Work => why.then(&format!(
+            "; `agent-fleet retire --worktree {} --decide=stash` saves it as a patch",
+            crate::cmdline::sh_quote(&tree.to_string_lossy())
+        )),
+        _ => why,
+    })
 }
 
 const STATUS: [&str; 4] = [
@@ -1212,6 +1331,10 @@ pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), Keep> {
     } else {
         &["worktree", "remove", &t]
     };
+    // Git's own refusal tells the reader how to override the lock.
+    if let Some(why) = locked(tree) {
+        return Err(why);
+    }
     let _lock = crate::treelock::lift(tree);
     ask(&main, args).await.map(|_| ())
 }
@@ -1232,11 +1355,13 @@ pub(crate) async fn unchanged(tree: &Path, vetted: &str) -> Result<bool, Keep> {
     tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&t))
         .await
         .map_err(Keep::unproven)??;
-    match submodules_pushed_blocking(tree).await {
-        None => Ok(false),
-        Some(true) => Ok(true),
-        Some(false) => Err(submodule_work()),
-    }
+    let submodules = match submodules_pushed_blocking(tree).await {
+        None => false,
+        Some(true) => true,
+        Some(false) => return Err(submodule_work()),
+    };
+    tree_hides_nothing(tree).await?;
+    Ok(submodules)
 }
 
 /// `retire::submodules_pushed` off the async executor: it shells out to git per submodule.
@@ -1314,7 +1439,12 @@ async fn reap_tree(
     let repo = crate::retire::repo_name(tree);
     let path = tree.display().to_string();
     let verdict = match judge(tree, probe, idle, pr_head).await {
-        Ok(tip) => remove_tree(tree, &tip).await.map_err(Keep::remove_failed),
+        Ok(tip) => match before_fleet(&path) {
+            None => remove_tree(tree, &tip)
+                .await
+                .map_err(|why| not_removed(tree, why)),
+            Some(why) => Err(why),
+        },
         Err(e) => Err(e),
     };
     match verdict {
@@ -2207,7 +2337,7 @@ async fn only_build_output_ignored(dir: &Path, changed: Phrase) -> Result<(), Ke
             });
         }
     }
-    Ok(())
+    nothing_hidden(dir).await
 }
 
 /// A scratch merge: HEAD detached, and all it adds to the remotes is merge commits.
@@ -2323,7 +2453,7 @@ async fn judge_submodule(
         "--remotes",
     ];
     if ask(sub, &ahead).await?.trim() != "0" {
-        return Err(Keep::work(Phrase::Reflog.text()));
+        return Err(logged_only(sub).await);
     }
     if ignored {
         let same = theirs.and_then(|(theirs, clone)| {
@@ -2340,6 +2470,17 @@ async fn judge_submodule(
         }
     }
     Ok(gitdir)
+}
+
+/// The reason that keeps `dir` for commits only its logs hold: this machine's own work, or what a
+/// remote had before it was rewritten.
+async fn logged_only(dir: &Path) -> Keep {
+    let at = dir.to_path_buf();
+    let of_remote = tokio::task::spawn_blocking(move || crate::retire::rewritten_on_remote(&at));
+    match of_remote.await {
+        Ok(Some(why)) => why,
+        _ => Keep::work(Phrase::Reflog.text()),
+    }
 }
 
 /// Every git dir under `modules`, nested ones too. Anything else in there is unknown.
@@ -2383,11 +2524,26 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
             "a rebase, merge, cherry-pick, revert or bisect in progress",
         ));
     }
-    // Before the clone's own status, which would call a submodule's work the clone's.
-    judge_submodules(dir, None).await?;
-    only_build_output_ignored(dir, Phrase::Dirty).await?;
-    if !ask(dir, &["stash", "list"]).await?.trim().is_empty() {
-        return Err(Keep::work("has a stash"));
+    // All of them: the first one found may be the least of what a person would lose (#2882).
+    let submodules = judge_submodules(dir, None).await.err();
+    let own = match only_build_output_ignored(dir, Phrase::Dirty).await {
+        Err(why) if why.reason() == Phrase::Dirty.text() => {
+            let of = match submodules {
+                Some(_) => Submodules::Judged,
+                None => Submodules::Moved,
+            };
+            match named_changes(dir, of).await? {
+                Some(files) => Some(why.seen_now(&files)),
+                // All of it is in a submodule, which says so itself.
+                None => submodules.is_none().then_some(why),
+            }
+        }
+        other => other.err(),
+    };
+    let stash = !ask(dir, &["stash", "list"]).await?.trim().is_empty();
+    let stash = stash.then(|| Keep::work("has a stash"));
+    if let Some(why) = all_reasons([own, stash, submodules].into_iter().flatten().collect()) {
+        return Err(why);
     }
     let wt = ask(dir, &["worktree", "list", "--porcelain"]).await?;
     // The first one listed is the clone itself.
@@ -2410,7 +2566,7 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
             "--all",
         ];
         if ask(dir, &lost).await?.trim() != "0" {
-            return Err(Keep::work(Phrase::Reflog.text()));
+            return Err(logged_only(dir).await);
         }
     }
     let scratch = pad.is_some() && scratch_merge(dir).await?;
@@ -2547,7 +2703,7 @@ pub async fn sweep_scratch_clones(
             rep.keep(path, measured_size(&c).await, Keep::unproven("no mtime"));
             continue;
         };
-        if touched.elapsed().unwrap_or_default() < TREE_IDLE {
+        if touched.elapsed().unwrap_or_default() < TREE_IDLE || folder_before_fleet(&c).is_some() {
             continue;
         }
         let verdict = match probe(&c).await {
@@ -3890,6 +4046,7 @@ mod tests {
         if !repo.exists() {
             std::fs::create_dir_all(&repo).unwrap();
             sh(&repo, &["init", "-q", "-b", "main"]);
+            sh(&repo, &["config", "maintenance.auto", "false"]);
             sh(&repo, &["commit", "-q", "--allow-empty", "-m", "c"]);
             sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         }
@@ -3940,6 +4097,7 @@ mod tests {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["config", "maintenance.auto", "false"]);
         for n in names {
             let up = root.join(format!("up-{n}"));
             std::fs::create_dir_all(&up).unwrap();
@@ -4009,6 +4167,59 @@ mod tests {
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A pushed tree with the files `a` and `d/b`.
+    fn tree_with_files(root: &Path, wt: &str) -> PathBuf {
+        let (_, tree) = repo_with_tree(root, wt, true);
+        std::fs::create_dir(tree.join("d")).unwrap();
+        for f in ["a", "d/b"] {
+            std::fs::write(tree.join(f), "x\n").unwrap();
+        }
+        sh(&tree, &["add", "."]);
+        sh(&tree, &["commit", "-qm", "files"]);
+        // A ref of its own: the trees' commits are one only when made in the same second.
+        let pushed = format!("refs/remotes/origin/{wt}");
+        sh(&tree, &["update-ref", &pushed, "HEAD"]);
+        tree
+    }
+
+    /// #2960: the 6-hour sweep keeps a temporary tree with a change git was told not to look at.
+    /// A sparse checkout with nothing changed goes, one with a change outside it stays.
+    #[tokio::test]
+    async fn hidden_changes_keep_a_temporary_tree_and_a_sparse_checkout_goes() {
+        let root = tmp("t2960");
+        let assumed = tree_with_files(&root, "assumed");
+        sh(&assumed, &["update-index", "--assume-unchanged", "a"]);
+        let skipped = tree_with_files(&root, "skipped");
+        sh(&skipped, &["update-index", "--skip-worktree", "a"]);
+        for t in [&assumed, &skipped] {
+            std::fs::write(t.join("a"), "y\n").unwrap();
+        }
+        let sparse = tree_with_files(&root, "sparse");
+        sh(&sparse, &["sparse-checkout", "set", "--cone", "e"]);
+        assert!(!sparse.join("d").exists());
+        let trees = [assumed.clone(), skipped.clone(), sparse.clone()];
+        for t in &trees {
+            old(t);
+        }
+        let rep = sweep_orphans(
+            &trees,
+            &Attribution::new(),
+            &set(&[]),
+            &set(&[]),
+            None,
+            idle_probe(),
+            no_pr,
+        )
+        .await;
+        assert!(assumed.exists() && skipped.exists(), "{rep:?}");
+        assert!(!sparse.exists(), "{rep:?}");
+        for (path, _, why) in &rep.kept {
+            assert_eq!(why.class(), Class::Work, "{path}: {why}");
+            assert!(why.contains("a, which git is told not to look at"), "{why}");
+        }
+        assert_eq!(rep.kept.len(), 2, "{rep:?}");
     }
 
     #[tokio::test]
@@ -4498,7 +4709,7 @@ mod tests {
                 "/w has 2 uncommitted changes; nothing removed.\n  M src/x.rs — edited\ndecide: agent-fleet retire --worktree /w --decide=delete|keep|stash",
             ),
             Keep::hook_said(
-                "/w has a submodule with uncommitted or unpushed work, which `git worktree remove --force` would delete; push it, or add a `retire` hook; nothing removed",
+                "/w has a submodule with uncommitted or unpushed work, which `git worktree remove --force` would delete; commit and push it; nothing removed",
             ),
             Keep::hook_said(
                 "2 commits of /w only a reflog holds (made on a detached HEAD, or reset away): abc work; check them",
@@ -5014,6 +5225,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_orphan_from_before_the_fleet_stays_and_a_later_one_goes() {
+        let root = tmp("orphan-before");
+        let (_, tree) = repo_with_tree(&root, "t", true);
+        old(&tree);
+        let sweep = async || {
+            let none = (Attribution::new(), set(&[]));
+            let trees = [tree.clone()];
+            sweep_orphans(&trees, &none.0, &none.1, &none.1, None, idle_probe(), no_pr).await
+        };
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            let rep = sweep().await;
+            assert!(tree.exists(), "{rep:?}");
+            assert_eq!(rep.kept[0].2, Phrase::BeforeFleet.text());
+        }
+        let _line = crate::since::tests::pretend(crate::since::Line::Since {
+            time: chrono::DateTime::UNIX_EPOCH,
+        });
+        let rep = sweep().await;
+        assert!(!tree.exists(), "{rep:?}");
+    }
+
+    /// #2965, #2968: each keeps it alone, so neither goes with the other.
+    #[tokio::test]
+    async fn a_locked_tree_from_before_the_fleet_stays_by_either_reason() {
+        use crate::since::tests::{fleet_comes_later, fleet_was_first};
+        let root = tmp("locked-before");
+        let (_, tree) = repo_with_tree(&root, "t", true);
+        let sweep = async || {
+            old(&tree);
+            let mut rep = Report::default();
+            reap_tree(&tree, idle_probe(), Some(TREE_IDLE), no_pr, &mut rep).await;
+            rep
+        };
+        let kept = |rep: &Report, why: &str| {
+            assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
+            assert_eq!(&*rep.kept[0].2, why, "{rep:?}");
+        };
+        sh(&tree, &["worktree", "lock", "--reason", "mine", "."]);
+        {
+            let _line = fleet_comes_later();
+            kept(&sweep().await, "locked: mine");
+            sh(&tree, &["worktree", "unlock", "."]);
+            kept(&sweep().await, Phrase::BeforeFleet.text());
+        }
+        let _line = fleet_was_first();
+        sh(&tree, &["worktree", "lock", "--reason", "mine", "."]);
+        kept(&sweep().await, "locked: mine");
+        sh(&tree, &["worktree", "unlock", "."]);
+        let rep = sweep().await;
+        assert!(!tree.exists(), "{rep:?}");
+    }
+
+    #[tokio::test]
     async fn the_orphan_sweep_honours_age_use_live_agents_and_the_shared_target() {
         let root = tmp("orphan");
         let scratch = root.join("claude-1");
@@ -5082,6 +5347,73 @@ mod tests {
         assert!(rep.removed.is_empty(), "{rep:?}");
     }
 
+    /// #2957: `setup` tells a person that `git worktree lock` keeps a worktree. #2965: that is no
+    /// failed removal, and git's advice to override the lock is not passed on.
+    #[tokio::test]
+    async fn a_worktree_a_person_locked_outlives_the_orphan_sweep() {
+        let root = tmp("person-lock");
+        let scratch = root.join("claude-1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (_, tree) = repo_with_tree(&scratch, "mine", true);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&tree)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        let sweep = async || {
+            old(&tree);
+            let (none, trees) = (set(&[]), [tree.clone()]);
+            let a = Attribution::new();
+            sweep_orphans(&trees, &a, &none, &none, None, idle_probe(), no_pr).await
+        };
+        // On no branch, as the 6 hours hold for; the lock as the lines of `setup` write it.
+        git(&["checkout", "-q", "--detach"]);
+        git(&["worktree", "lock", "."]);
+        let rep = sweep().await;
+        assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
+        assert_eq!(&*rep.kept[0].2, "locked", "{rep:?}");
+        git(&["worktree", "unlock", "."]);
+        git(&["worktree", "lock", "--reason", "my notes", "."]);
+        let rep = sweep().await;
+        assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
+        assert_eq!(&*rep.kept[0].2, "locked: my notes", "{rep:?}");
+        git(&["worktree", "unlock", "."]);
+        let rep = sweep().await;
+        assert!(!tree.exists(), "only the lock kept it: {rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lock_made_between_the_proof_and_the_removal_keeps_the_tree() {
+        fn locks<'a>(tree: &'a Path, _: &'a str) -> Answer<'a> {
+            sh(tree, &["worktree", "lock", "."]);
+            Box::pin(async { Ok(true) })
+        }
+        let root = tmp("late-lock");
+        let (_, tree) = repo_with_tree(&root, "wt", false);
+        old(&tree);
+        let mut rep = Report::default();
+        reap_tree(&tree, idle_probe(), Some(TREE_IDLE), locks, &mut rep).await;
+        assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
+        assert_eq!(&*rep.kept[0].2, "locked", "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn the_fleets_own_lock_of_a_gone_agent_still_yields_to_the_sweep() {
+        let root = tmp("fleet-lock");
+        let (repo, tree) = repo_with_tree(&root, "wt", true);
+        let reason = crate::treelock::reason("agent:h/s/gone");
+        let path = tree.to_string_lossy();
+        sh(&repo, &["worktree", "lock", "--reason", &reason, &path]);
+        old(&tree);
+        let mut rep = Report::default();
+        reap_tree(&tree, idle_probe(), Some(TREE_IDLE), no_pr, &mut rep).await;
+        assert!(!tree.exists(), "{rep:?}");
+    }
+
     type Answer<'a> = Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
 
     fn no_pr<'a>(_: &'a Path, _: &'a str) -> Answer<'a> {
@@ -5133,7 +5465,8 @@ mod tests {
                 .find(|(p, ..)| Path::new(p) == t)
                 .map(|(_, _, w)| w.clone())
         };
-        assert_eq!(why(&dirty).as_deref(), Some("dirty"), "{rep:?}");
+        let new = "dirty. Seen now: 1 untracked file: new";
+        assert_eq!(why(&dirty).as_deref(), Some(new), "{rep:?}");
         assert_eq!(why(&local).as_deref(), Some("unpushed"), "{rep:?}");
         assert_eq!(why(&marked), None, "a live agent's tree is not news");
     }
@@ -5165,7 +5498,7 @@ mod tests {
             "a PR head is no excuse for uncommitted work"
         );
         assert_eq!(rep.kept.len(), 1, "{rep:?}");
-        assert_eq!(rep.kept[0].2, "dirty");
+        assert_eq!(rep.kept[0].2.reason(), "dirty");
         let (_, local) = repo_with_tree(&root, "x-3-check", false);
         old(&local);
         let rep = sweep_orphans(
@@ -6329,6 +6662,76 @@ mod tests {
         );
     }
 
+    /// #2882: every reason that keeps a clone is said, a person's changed files first and by
+    /// name, not the submodule that was looked at first.
+    #[tokio::test]
+    async fn a_kept_clone_names_its_changed_files_before_its_submodules_log() {
+        let root = tmp("t2882");
+        let tree = tree_with_submodule(&root);
+        let clone = root.join("clone");
+        let file = ["-c", "protocol.file.allow=always"];
+        let (from, to) = (root.join("repo"), clone.to_string_lossy().into_owned());
+        for f in ["a.jpg", "b.png"] {
+            std::fs::write(from.join(f), "theirs").unwrap();
+        }
+        sh(&from, &["add", "."]);
+        sh(&from, &["commit", "-qm", "pictures"]);
+        let args = [
+            "clone",
+            "-q",
+            "--recurse-submodules",
+            &from.to_string_lossy(),
+            &to,
+        ];
+        sh(&tree, &[&file[..], &args].concat());
+        assert!(judge_clone(&clone, None, no_pr).await.is_ok());
+        // The submodule's remote branch is rewritten, and fetched.
+        let up = root.join("up-s");
+        sh(&up, &["commit", "-q", "--allow-empty", "-m", "old"]);
+        sh(&clone.join("s"), &[&file[..], &["fetch", "-q"]].concat());
+        sh(
+            &up,
+            &["commit", "-q", "--amend", "--allow-empty", "-m", "new"],
+        );
+        sh(&clone.join("s"), &[&file[..], &["fetch", "-q"]].concat());
+        let why = judge_clone(&clone, None, no_pr).await.unwrap_err();
+        assert!(
+            why.starts_with("submodule s: 1 commit only the log of"),
+            "{why}"
+        );
+        for f in ["a.jpg", "b.png"] {
+            std::fs::write(clone.join(f), "mine").unwrap();
+        }
+        let why = judge_clone(&clone, None, no_pr).await.unwrap_err();
+        let said = "dirty. Seen now: 2 changed tracked files: a.jpg, b.png; submodule s: 1 commit";
+        assert!(why.starts_with(said), "{why}");
+        assert_eq!(why.class(), Class::Work);
+        assert!(!why.reason().contains("a.jpg"), "{}", why.reason());
+    }
+
+    /// #2968: an old time of change, as an unpacked file has, makes nothing older than the fleet.
+    /// Where the file system moves the birth back with it (macOS), the file must count as older
+    /// and stay.
+    #[test]
+    fn a_folder_counts_by_its_birth_and_not_by_its_time_of_change() {
+        let _line = crate::since::tests::fleet_was_first();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        assert!(folder_before_fleet(&file).is_none());
+        ancient(&file);
+        let born = std::fs::metadata(&file).and_then(|m| m.created()).unwrap();
+        let moved = born.elapsed().unwrap() > Duration::from_secs(3600);
+        let stays = folder_before_fleet(&file).is_some();
+        match moved {
+            true => assert!(stays, "born {born:?}: older than the fleet"),
+            false => assert!(!stays, "born {born:?}: later than the fleet"),
+        }
+        // The fleet of a later day finds it older, whatever its dates.
+        let _line = crate::since::tests::fleet_comes_later();
+        assert!(folder_before_fleet(&file).is_some());
+    }
+
     /// #511: a full clone in a scratchpad goes only when idle and every commit, change and ref
     /// in it is safe elsewhere.
     #[tokio::test]
@@ -6414,6 +6817,13 @@ mod tests {
         let mut rep = Report::default();
         sweep_scratch_clones(&root, &[], busy_probe(), no_pr, &mut rep).await;
         assert!(good.exists() && busy.exists(), "in use: {rep:?}");
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            let mut rep = Report::default();
+            sweep_scratch_clones(&root, &[], idle_probe(), no_pr, &mut rep).await;
+            assert!(good.exists(), "from before the fleet: {rep:?}");
+        }
+        let _line = crate::since::tests::fleet_of_ten_days();
         sweep_scratch_clones(&root, &[], idle_probe(), no_pr, &mut rep).await;
         assert!(!good.exists() && !busy.exists(), "{rep:?}");
         for d in [
@@ -6669,6 +7079,7 @@ mod tests {
         )
         .unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["config", "maintenance.auto", "false"]);
         sh(&repo, &["add", "-A"]);
         sh(&repo, &["commit", "-q", "-m", "c"]);
         sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -7827,6 +8238,26 @@ mod tests {
         };
         let free = |_: &crate::scan::Procs, _: u32| false;
         let grace = Duration::from_secs(1);
+        // It ran before the fleet: every stop of the fleet's asks, whatever proof it brings.
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            stop_leaked(vec![pid], since, &free).await;
+            let it = crate::scan::Leftover {
+                pid,
+                started: table.0[&pid].started,
+                command: "sh".into(),
+            };
+            let cwd = std::env::current_dir().unwrap();
+            let cwd = cwd.to_str().unwrap();
+            let them = [it];
+            for said in [
+                crate::scan::stop_identified_guarded(&them, grace, &free).await,
+                crate::scan::stop_guarded(&them, cwd, grace, &free).await,
+            ] {
+                assert!(said.unwrap_err().contains("before the fleet"));
+            }
+            assert!(crate::scan::alive(pid) && crate::scan::alive(child));
+        }
         assert!(
             crate::scan::stop_identified_guarded(&[other], grace, &free)
                 .await

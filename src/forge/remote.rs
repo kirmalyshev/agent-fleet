@@ -108,6 +108,11 @@ impl Remote {
         either!(self, s => s.open_prs(mine).await)
     }
 
+    /// The open pull request whose source is `branch` of the repository itself.
+    pub async fn open_of_branch(&self, branch: &str) -> Result<Option<Opened>> {
+        either!(self, s => s.open_of_branch(branch).await)
+    }
+
     pub async fn open(
         &self,
         branch: &str,

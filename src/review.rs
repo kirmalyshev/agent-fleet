@@ -470,11 +470,11 @@ pub fn due(
         else {
             continue;
         };
-        if let Some(named) = named_reviewer(s, open) {
+        if let Some(named) = named_reviewer(s, open, Utc::now()) {
             let at = (slug.as_str(), pr, ready.sha.as_str());
             let lead = lead_of(s, worker, ready_lead.clone());
             out.push(Err(named_word(at, named, lead)));
-            if named.1.is_none() {
+            if named.1.holds() {
                 continue;
             }
         }
@@ -562,38 +562,74 @@ pub(crate) struct Handoff {
     pub event: crate::event::ReviewHandoff,
 }
 
-/// The PR's named reviewer, and what keeps it from reviewing now. `None`: none is named, or the
-/// named one may not review this PR. While it can, the host starts no reviewer of its own and
-/// hands none the new head (#2830).
+/// Whether a PR's named reviewer sees to the review.
+#[derive(Clone, Copy, PartialEq)]
+enum NamedIs {
+    Up,
+    /// Not up yet: it is asked once it is, for a tell before that may be lost.
+    Starting,
+    /// Why it cannot review now.
+    Cannot(&'static str),
+}
+
+impl NamedIs {
+    /// While it holds, the host starts no reviewer of its own and hands none the new head (#2830).
+    fn holds(self) -> bool {
+        matches!(self, Self::Up | Self::Starting)
+    }
+}
+
+/// The PR's named reviewer and how it stands. `None`: none is named, or the named one may not
+/// review this PR.
 fn named_reviewer<'a>(
     s: &State,
     open: &'a crate::pr_lifecycle::OpenPr,
-) -> Option<(&'a str, Option<&'static str>)> {
+    now: DateTime<Utc>,
+) -> Option<(&'a str, NamedIs)> {
     use crate::event::AgentState;
+    use crate::state::Coming;
     let n = open.named_reviewer.as_ref()?;
     if crate::pr_lifecycle::naming_refused(open, &n.reviewer, &n.by).is_some() {
         return None;
     }
     let state = s.agents.get(&n.reviewer).map(|a| a.state);
-    let why = match state {
-        _ if s.retire_open(&n.reviewer) => Some("is being retired"),
-        None => Some("is gone"),
-        Some(AgentState::Idle | AgentState::Working | AgentState::Done) => None,
-        Some(AgentState::Blocked) => Some("is blocked"),
-        Some(AgentState::Unknown) => Some("cannot be read"),
+    let is = match state {
+        _ if s.retire_open(&n.reviewer) => NamedIs::Cannot("is being retired"),
+        None => match s.coming(&n.reviewer, now) {
+            Coming::Starting => NamedIs::Starting,
+            Coming::Overdue => NamedIs::Cannot("did not come up"),
+            Coming::Failed => NamedIs::Cannot("could not be started"),
+            Coming::HostDown => NamedIs::Cannot("is not up, and its host is down"),
+            Coming::Gone => NamedIs::Cannot("is gone"),
+        },
+        Some(AgentState::Idle | AgentState::Working | AgentState::Done) => NamedIs::Up,
+        Some(AgentState::Blocked) => NamedIs::Cannot("is blocked"),
+        Some(AgentState::Unknown) => NamedIs::Cannot("cannot be read"),
     };
-    Some((&n.reviewer, why))
+    Some((&n.reviewer, is))
 }
 
 /// What the host says instead of, or beside, its own reviewer of `slug#pr` at `sha`: the named
-/// one is asked, or the lead hears why it cannot be.
+/// one is asked, or the lead hears why it cannot be. Of one that is starting only the log says it.
 fn named_word(
     (slug, pr, sha): (&str, u64, &str),
-    (name, why): (&str, Option<&str>),
+    (name, is): (&str, NamedIs),
     lead: String,
 ) -> Skip {
-    let (to, kind, key, text) = match why {
-        None => (
+    let (to, kind, key, text) = match is {
+        NamedIs::Starting => {
+            return Skip {
+                why: format!(
+                    "{name}, named to review {slug}#{pr}, is starting: it is asked once it is up, and the host starts none"
+                ),
+                tell: None,
+                pr: Some((slug.to_string(), pr)),
+                trust: None,
+                key: Some(format!("named starts {name} {slug}#{pr} {sha}").into()),
+                ask: None,
+            };
+        }
+        NamedIs::Up => (
             name.to_string(),
             crate::event::TellKind::Review.wire(),
             format!("named {name} {slug}#{pr} {sha}"),
@@ -604,7 +640,7 @@ fn named_word(
                  `agent-fleet review-posted {slug}#{pr} {sha} <n>`."
             ),
         ),
-        Some(why) => (
+        NamedIs::Cannot(why) => (
             lead,
             "INFO",
             format!("named cannot {name} {slug}#{pr} {sha}"),
@@ -621,6 +657,7 @@ fn named_word(
         text: text.clone(),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     };
     Skip {
         why: text,
@@ -667,7 +704,7 @@ pub(crate) fn handoffs(s: &State, host: &str, session: &str) -> Vec<Handoff> {
         {
             continue;
         }
-        if named_reviewer(s, open).is_some_and(|(_, why)| why.is_none()) {
+        if named_reviewer(s, open, Utc::now()).is_some_and(|(_, is)| is.holds()) {
             continue;
         }
         let Some((slug, pr)) = pr_of(key, "") else {
@@ -719,6 +756,7 @@ pub(crate) fn handoffs(s: &State, host: &str, session: &str) -> Vec<Handoff> {
                 text,
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             },
             event: crate::event::ReviewHandoff {
                 repo: slug,
@@ -1264,7 +1302,8 @@ After posting the review comment and before closing the task, record its evidenc
         request: SpawnRequested {
             class: None,
             estimate: None,
-            role: None,
+            // The host's reviewer reads (#2823).
+            role: crate::writers::WRITERS_ON.then(|| "reader".into()),
             branch,
             name,
             agent,
@@ -1492,6 +1531,7 @@ fn foreign_tell(
         ),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     })
 }
 
@@ -1801,6 +1841,7 @@ async fn serve_with(
                         text,
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     });
                     if !host.publish(host.presence(m)).await {
                         eprintln!(
@@ -1855,6 +1896,7 @@ async fn serve_with(
                 text: format!("the reviewer that waited is being started now: {agent}"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             if !host.publish(host.presence(started)).await {
                 eprintln!("agent-fleet host: review: the lead was not told that {agent} starts");
@@ -2192,6 +2234,7 @@ mod tests {
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
     }
@@ -2467,20 +2510,181 @@ mod tests {
         }
     }
 
-    /// The reviewer the host made last gets no new head beside a named one.
+    /// The spawn of the named reviewer, asked `asked` minutes ago, begun and answered as given.
+    fn spawn_named(s: &mut State, asked: i64, begun: Option<i64>, answer: Option<(bool, i64)>) {
+        let ago = |m| Utc::now() - Duration::minutes(m);
+        let request = serde_json::json!({ "name": "named", "agent": NAMED, "host": "h",
+            "session": "s", "repo": "o/r", "branch": "named", "profile": "sonnet", "brief": "x",
+            "why": "t" });
+        let request = Box::new(serde_json::from_value(request).unwrap());
+        let actor = |kind, id: &str| Actor {
+            kind,
+            id: id.into(),
+        };
+        let lead = actor(ActorKind::Agent, "agent:h/s/lead");
+        let mut e = Envelope::new(lead, "p", Known::SpawnRequested(request));
+        e.ts = ago(asked);
+        let id = e.id.clone();
+        s.apply(&e.into_event());
+        let mut by_host = |body, at| {
+            let mut e = Envelope::new(actor(ActorKind::Host, "host:h"), "p", body).re(&id);
+            e.ts = ago(at);
+            s.apply(&e.into_event());
+        };
+        if let Some(at) = begun {
+            let body = crate::event::SpawnStarted {
+                agent: NAMED.into(),
+                run: "run1".into(),
+            };
+            by_host(Known::SpawnStarted(body), at);
+        }
+        if let Some((ok, at)) = answer {
+            let body =
+                serde_json::json!({ "agent": NAMED, "ok": ok, "error": (!ok).then_some("boom") });
+            by_host(
+                Known::SpawnResult(serde_json::from_value(body).unwrap()),
+                at,
+            );
+        }
+    }
+
+    /// #2830: a named reviewer on its way holds the host's own back unsaid, and is asked once when
+    /// it is up.
+    #[tokio::test]
+    async fn a_named_reviewer_that_is_starting_is_waited_for_and_then_asked_once() {
+        for (asked, begun, answer) in [
+            (0, None, None),
+            (14, None, None),
+            (40, Some(34), None),
+            (40, Some(30), Some((true, 1))),
+        ] {
+            let mut s = worker("devin");
+            tell(&mut s, "READY", "o/r#12", SHA);
+            named(&mut s, NAMED);
+            spawn_named(&mut s, asked, begun, answer);
+            let mut t = Ticks::new();
+            t.holds(SHA);
+            assert_eq!(kinds(&t.tick(&s, 0).await), [], "asked {asked} min ago");
+            let logged = |t: &Ticks| t.warned.iter().any(|k| k.starts_with("named starts"));
+            assert!(logged(&t), "{:?}", t.warned);
+            apply(
+                &mut s,
+                ActorKind::Host,
+                "host:h",
+                up(NAMED, AgentState::Idle),
+            );
+            assert_eq!(kinds(&t.tick(&s, 2).await), [("tell", "REVIEW")]);
+            assert_eq!(kinds(&t.tick(&s, 4).await), []);
+        }
+    }
+
+    /// #2830: past the time a start takes, or once its spawn failed, the host's own starts.
+    #[tokio::test]
+    async fn a_named_reviewer_that_does_not_come_up_is_not_waited_for() {
+        for (asked, begun, answer, why) in [
+            (16, None, None, "did not come up"),
+            (40, Some(36), None, "did not come up"),
+            (1, Some(1), Some((false, 0)), "could not be started"),
+            (40, Some(30), Some((true, 6)), "is gone"),
+        ] {
+            let mut s = worker("devin");
+            tell(&mut s, "READY", "o/r#12", SHA);
+            named(&mut s, NAMED);
+            spawn_named(&mut s, asked, begun, answer);
+            let mut t = Ticks::new();
+            t.holds(SHA);
+            let wrote = t.tick(&s, 0).await;
+            assert_eq!(
+                kinds(&wrote)[..2],
+                [("tell", "INFO"), ("spawn", "")],
+                "{why}"
+            );
+            assert!(wrote[0].2.contains(why), "{wrote:?}");
+        }
+    }
+
+    /// #2830, in the order of the commands: a READY, then `spawn --reviews`, which names its
+    /// reviewer once the request is written and again once it is up. A pass runs after each step.
+    #[tokio::test]
+    async fn a_reviewer_spawned_after_the_ready_is_the_only_one() {
+        let mut s = worker("devin");
+        let lead = "agent:h/s/lead";
+        let role = serde_json::json!({ "agent": lead, "level": "domain-lead" });
+        let role = Known::AgentRole(serde_json::from_value(role).unwrap());
+        apply(&mut s, ActorKind::Host, "host:h", role);
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let name = |s: &mut State, who: &str| {
+            let body = serde_json::json!({ "repo": "o/r", "pr": 12, "reviewer": who });
+            let body = Known::ReviewerNamed(serde_json::from_value(body).unwrap());
+            apply(s, ActorKind::Agent, lead, body);
+        };
+        let mut t = Ticks::new();
+        t.holds(SHA);
+        spawn_named(&mut s, 0, None, None);
+        name(&mut s, NAMED);
+        assert_eq!(kinds(&t.tick(&s, 0).await), [], "asked");
+        s.spawns.retain(|_, sp| sp.request.agent != NAMED);
+        spawn_named(&mut s, 1, Some(0), None);
+        assert_eq!(kinds(&t.tick(&s, 1).await), [], "begun");
+        s.spawns.retain(|_, sp| sp.request.agent != NAMED);
+        spawn_named(&mut s, 1, Some(1), Some((true, 0)));
+        name(&mut s, NAMED);
+        assert_eq!(kinds(&t.tick(&s, 2).await), [], "answered");
+        let idle = up(NAMED, AgentState::Idle);
+        apply(&mut s, ActorKind::Host, "host:h", idle);
+        assert_eq!(kinds(&t.tick(&s, 3).await), [("tell", "REVIEW")]);
+        assert_eq!(kinds(&t.tick(&s, 4).await), []);
+    }
+
+    /// #2830: the one who wrote the change is no reviewer by being named before it is up, nor
+    /// before its READY.
+    #[tokio::test]
+    async fn an_author_named_while_it_is_not_up_holds_no_review_back() {
+        let author = "agent:h/s/dv-7";
+        for before_ready in [true, false] {
+            let mut s = worker("devin");
+            let lead = "agent:h/s/lead";
+            let role = serde_json::json!({ "agent": lead, "level": "domain-lead" });
+            let role = Known::AgentRole(serde_json::from_value(role).unwrap());
+            apply(&mut s, ActorKind::Host, "host:h", role);
+            let body = serde_json::json!({ "repo": "o/r", "pr": 12, "reviewer": author });
+            let body = Known::ReviewerNamed(serde_json::from_value(body).unwrap());
+            if before_ready {
+                apply(&mut s, ActorKind::Agent, lead, body.clone());
+            }
+            tell(&mut s, "READY", "o/r#12", SHA);
+            if !before_ready {
+                apply(&mut s, ActorKind::Agent, lead, body);
+            }
+            let down = serde_json::json!({ "agent": author });
+            let down = Known::AgentDown(serde_json::from_value(down).unwrap());
+            apply(&mut s, ActorKind::Host, "host:h", down);
+            assert!(!s.agents.contains_key(author));
+            // Its spawn was answered this minute, so it would count as starting.
+            assert_eq!(s.coming(author, Utc::now()), crate::state::Coming::Starting);
+            let mut t = Ticks::new();
+            t.holds(SHA);
+            assert_eq!(kinds(&t.tick(&s, 0).await)[..1], [("spawn", "")]);
+        }
+    }
+
+    /// The reviewer the host made last gets no new head beside a named one, up or starting.
     #[test]
     fn a_named_reviewer_keeps_the_new_head_from_the_last_one() {
         let (mut s, _, _) = standing();
         let new = "89abcdef0123456789abcdef0123456789abcdef";
         tell(&mut s, "READY", "o/r#12", new);
         assert_eq!(handoffs(&s, "h", "s").len(), 1);
+        named(&mut s, NAMED);
+        assert_eq!(handoffs(&s, "h", "s").len(), 1, "gone");
+        spawn_named(&mut s, 0, None, None);
+        assert!(handoffs(&s, "h", "s").is_empty(), "starting");
         apply(
             &mut s,
             ActorKind::Host,
             "host:h",
             up(NAMED, AgentState::Idle),
         );
-        named(&mut s, NAMED);
         assert!(handoffs(&s, "h", "s").is_empty());
     }
 
@@ -2782,6 +2986,7 @@ mod tests {
                 text: format!("HEAD is 0123456789abcdef, not {sha8}: not reviewed"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         let retry = oks(&s, &repos(TOML, None)).remove(0);
@@ -2864,6 +3069,7 @@ mod tests {
                 text: format!("HEAD is 0123456789abcdef, not {sha8}: not reviewed"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         (s, first, sha)

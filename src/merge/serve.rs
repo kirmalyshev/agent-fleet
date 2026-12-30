@@ -10,7 +10,7 @@ use super::{
     Ask, Config, Detach, Merged, NotOpen, Pr, checkout, head_matches, machine_config, merged_line,
     pr_view, run_detaching, terminal_done,
 };
-use super::{GateStep, UpdateFirst, merge_work};
+use super::{GateStep, Place, StillRead, UpdateFirst, merge_work};
 use crate::event::{Envelope, Known, MergeStarted, MergeWait, MergeWaiting};
 
 /// The `merge.requested` ids this host should act on, each once: (to run, to answer
@@ -84,6 +84,7 @@ fn terminal_watch_done(
             head: p.head.clone(),
             commit: p.commit.clone(),
             already: true,
+            title: None,
         };
         let skip = matching.then_some(skip_review).flatten();
         return terminal_done(repo, pr, merged, skip);
@@ -119,6 +120,7 @@ async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state
         checkout: &none,
         tick: Duration::from_secs(1),
         gh_limit: crate::forge::LIMIT,
+        place: Place::now(),
     };
     follow_terminal(
         (&r.repo, r.pr, &r.sha, r.skip_review.as_deref()),
@@ -173,6 +175,19 @@ async fn follow_terminal<V, P>(
                 "{repo}#{pr}: merge.done not written; tried again on the next read"
             ));
         }
+    }
+}
+
+/// The `pr.state` of a merge, one try: a refusal is logged and the PR is merged all the same.
+async fn publish_seen(
+    host: &crate::host::Host,
+    project: &str,
+    seen: Option<crate::event::PrState>,
+) {
+    if let Some(seen) = seen {
+        let body = crate::event::Known::PrState(seen);
+        host.publish(Envelope::new(host.actor(), project, body))
+            .await;
     }
 }
 
@@ -297,6 +312,7 @@ pub fn serve(
                 checkout: &none,
                 tick: Duration::from_secs(1),
                 gh_limit: crate::forge::LIMIT,
+                place: Place::now(),
             };
             let (ok, text, terminal) = match pr_view(&ask).await {
                 Ok(p) if p.state == "MERGED" && head_matches(&p.head, &r.sha).is_ok() => {
@@ -304,6 +320,7 @@ pub fn serve(
                         head: p.head,
                         commit: p.commit,
                         already: true,
+                        title: None,
                     };
                     let text = merged_line(&r.repo, r.pr, &merged);
                     let terminal = terminal_done(&r.repo, r.pr, merged, r.skip_review.as_deref());
@@ -355,6 +372,9 @@ pub fn serve(
                 Err(e) => return answer(&host, &id, false, format!("#{}: {e:#}", r.pr)).await,
             };
             let co = || checkout(&r.repo, machine.as_deref(), here.clone());
+            // The time a job of this request was given stands: a restart does not cut it anew.
+            let asked = crate::job::asked(&host.cfg.data_dir, &id).unwrap_or(m.since);
+            let place = Place::asked(asked, &id);
             let said = std::sync::Mutex::new(Vec::<String>::new());
             let hub_now = {
                 let client = host.client.clone();
@@ -381,8 +401,9 @@ pub fn serve(
                 hub_now: Some(&hub_now),
                 machine: &machine_merge,
                 checkout: &co,
-                tick: Duration::from_secs(1),
+                tick: super::tick(),
                 gh_limit: crate::forge::LIMIT,
+                place,
             };
             // Published in the order they happen, and all of them before the answer.
             let (step, mut steps) = tokio::sync::mpsc::unbounded_channel::<GateStep>();
@@ -414,7 +435,13 @@ pub fn serve(
                 request: &id,
                 on: &on,
             };
+            // The hub as read after a wait for reviewers.
+            let mut fresh: Option<crate::state::State> = None;
             let out = loop {
+                let ask = Ask {
+                    hub: Some(fresh.as_ref().unwrap_or(&view.state)),
+                    ..ask.clone()
+                };
                 let say = |l| said.lock().unwrap().push(l);
                 let out = run_detaching(&ask, Some(&detach), None, &say).await;
                 match out {
@@ -436,7 +463,22 @@ pub fn serve(
                                 None => return,
                             }
                         }
-                        Err(e) => break Err(e),
+                        Err(e) => match e.downcast::<StillRead>() {
+                            // With no guard either: a restart meanwhile finds the request again.
+                            Ok(read) if read.waits() => {
+                                let Some((again, now)) =
+                                    wait_unguarded(&host, busy, work(), read, &ask, &on).await
+                                else {
+                                    return;
+                                };
+                                busy = again;
+                                if now.is_some() {
+                                    fresh = now;
+                                }
+                            }
+                            Ok(read) => break Err(read.into()),
+                            Err(e) => break Err(e),
+                        },
                     },
                     out => break out,
                 }
@@ -454,6 +496,7 @@ pub fn serve(
                 }
                 Ok(merged) => {
                     text.push(merged_line(&r.repo, r.pr, &merged));
+                    let seen = merged.seen(&r.repo, r.pr);
                     if let Some(done) =
                         terminal_done(&r.repo, r.pr, merged, r.skip_review.as_deref())
                     {
@@ -463,6 +506,7 @@ pub fn serve(
                             crate::event::Known::MergeDone(done),
                         ))
                         .await;
+                        publish_seen(&host, &m.project, seen).await;
                     }
                     true
                 }
@@ -476,6 +520,7 @@ pub fn serve(
                             crate::event::Known::MergeDone(gone.done(&r.repo, &r.sha)),
                         ))
                         .await;
+                        publish_seen(&host, &m.project, gone.seen(&r.repo)).await;
                     }
                     text.push(format!("{e:#}"));
                     false
@@ -495,6 +540,34 @@ pub fn serve(
             answer(&host, &id, ok, text).await;
             drop(busy);
         });
+    }
+}
+
+/// `read.wait` with no guard of the host held, so its self-update need not wait (#2830). `on` is
+/// told each second for whom: a wait is said once it is long, and `Told` learns that only from the
+/// next step. The guard for `work` again and the hub's state as last read, or `None` once the host
+/// drains.
+pub(super) async fn wait_unguarded<'h>(
+    host: &'h crate::host::Host,
+    busy: crate::host::Busy<'h>,
+    work: String,
+    read: StillRead,
+    ask: &Ask<'_>,
+    on: &(dyn Fn(GateStep) + Sync),
+) -> Option<(crate::host::Busy<'h>, Option<crate::state::State>)> {
+    drop(busy);
+    let why = std::sync::Mutex::new(None);
+    let tell = |text| *why.lock().unwrap() = Some(MergeWait::Other { text });
+    let mut wait = std::pin::pin!(read.wait(ask, &tell));
+    loop {
+        let ended = tokio::time::timeout(Duration::from_secs(1), &mut wait).await;
+        let said = why.lock().unwrap().clone();
+        if let Some(why) = said {
+            on(GateStep::Waits(why));
+        }
+        if let Ok(state) = ended {
+            return host.busy_guard(work).map(|busy| (busy, state));
+        }
     }
 }
 
@@ -522,13 +595,13 @@ mod tests {
         let mut told = Told::Nothing;
         let t0 = tokio::time::Instant::now();
         let mut at = |step: GateStep, s: u64| told.step(step, t0 + Duration::from_secs(s));
-        let gate = |pr| GateStep::Waits(MergeWait::Gate { pr });
+        let gate = |pr| GateStep::Waits(MergeWait::gate(pr));
         let waits = |why| Some(Known::MergeWaiting(MergeWaiting { why }));
         assert_eq!(at(gate(6), 0), None);
         assert_eq!(at(gate(6), 9), None, "a short wait is not said");
-        assert_eq!(at(gate(6), 10), waits(MergeWait::Gate { pr: 6 }));
+        assert_eq!(at(gate(6), 10), waits(MergeWait::gate(6)));
         assert_eq!(at(gate(6), 40), None, "never per poll");
-        assert_eq!(at(gate(8), 41), waits(MergeWait::Gate { pr: 8 }));
+        assert_eq!(at(gate(8), 41), waits(MergeWait::gate(8)));
         let update = update_wait(Some("abc".into()));
         let said = at(GateStep::Waits(update.clone()), 42);
         assert_eq!(
@@ -573,6 +646,7 @@ mod tests {
                 checkout: &none,
                 tick: Duration::from_secs(1),
                 gh_limit: crate::forge::LIMIT,
+                place: Place::now(),
             };
             assert_eq!(queued_answer(&ask).await.is_some(), want, "{queued} {head}");
         }
@@ -687,6 +761,10 @@ mod tests {
                 recorded_reviews: Vec::new(),
                 closed: false,
                 at: Utc::now(),
+                ready_by: None,
+                lead: None,
+                merged_by: None,
+                late: Vec::new(),
             }),
         );
         assert_eq!(terminal_watch_due(&state, "box"), vec!["watch".to_string()]);
@@ -702,6 +780,7 @@ mod tests {
             base: "main".into(),
             mergeable: "MERGEABLE".into(),
             commit: (state == "MERGED").then(|| "m1".into()),
+            title: None,
         };
         let views = std::sync::Mutex::new(vec![
             Ok(pr("MERGED")),
@@ -749,6 +828,7 @@ mod tests {
             base: "main".into(),
             mergeable: "MERGEABLE".into(),
             commit: (state == "MERGED").then(|| "m1".into()),
+            title: None,
         };
         let done = terminal_watch_done("o/r", 7, H, Some("manually reviewed"), &view("MERGED", H))
             .expect("merged at the requested head");

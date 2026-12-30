@@ -1,10 +1,8 @@
-import {waitsHere, type PeerLink, type PeerTell} from './across.ts';
+import type {PeerLink, PeerTell} from './across.ts';
 import type {HeavyQueue} from './fleet.ts';
 import type {OnBoard} from './tokens.ts';
-import type {Tab} from './address.ts';
 import {hasGoals, type GivenGoal, type GoalsBoard} from './goals.ts';
 import type {Item} from './inbox.ts';
-import {kanbanCards, type Fleet} from './kanban.ts';
 
 /** The parts of the hub's `/board` answer the page reads. */
 export type Task = {phase?: {kind: string; outcome?: string; sub?: string}; state?: string};
@@ -92,29 +90,9 @@ export function taskState({phase, state}: Task): string | undefined {
   return phase.kind === 'finished' ? phase.outcome : phase.sub;
 }
 
-/** The number beside each tab. A tab without one has nothing to count. */
-export function tabCounts({state: s, findings, inbox, under = {}, goals}: Board): Partial<Record<Tab, number>> {
-  const count = <T>(of: Record<string, T>, keep: (item: T) => unknown) => Object.values(of).filter(keep).length;
-  return {
-    // No badge for none.
-    ...(goals?.counts.goals ? {goals: goals.counts.goals} : {}),
-    // With goals the hub counts it: every question, and what else waits on them (`goals.ts`).
-    inbox: (goals && hasGoals(goals) ? goals.inbox : undefined) ?? (inbox ?? []).filter(item => !item.answer).length,
-    kanban: kanbanCards(s as unknown as Fleet, Date.now()).filter(card => card.col !== 'done' && card.col !== 'owner').length,
-    tree: new Set(Object.values(s.worktrees).map(w => `${w.state.host}:${w.state.repo}`)).size,
-    agents: Object.keys(s.agents).filter(id => !under[id]).length,
-    worktrees: Object.keys(s.worktrees).length,
-    tasks: count(s.tasks, task => !TERMINAL.includes(taskState(task) ?? '')),
-    resources: count(s.resources, resource => resource.holder),
-    findings: findings.length,
-    // Undelivered here, and what another fleet asked somebody here, each once.
-    doorbells: new Set([
-      ...Object.keys(s.mail).filter(id => s.mail[id].mail.state === 'sent'),
-      ...Object.keys(s.peer_tells ?? {}).filter(id => waitsHere(s.peer_tells![id])),
-    ]).size,
-    hosts: Object.keys(s.hosts).length,
-  };
-}
+/** The number beside Inbox, the one tab that has one. With goals the hub counts it: every
+ * question, and what else waits on them (`goals.ts`). */
+export const inboxCount = ({inbox, goals}: Board): number => (goals && hasGoals(goals) ? goals.inbox : undefined) ?? (inbox ?? []).filter(item => !item.answer).length;
 
 export function age(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));

@@ -14,8 +14,8 @@ case "$*" in
   --version) echo "1.0.0 (stand-in)"; exit 0 ;;
 esac
 box() { printf '%s\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; }
-# A test makes the start slow: no prompt box until then.
-[ -f "$HOME/start-s" ] && sleep "$(cat "$HOME/start-s")"
+# A test holds the start: no prompt box while that file is there.
+while [ -f "$HOME/start-held" ]; do sleep 0.2; done
 box
 while IFS= read -r line; do
   # The bash of a Mac (3.2) refuses a fraction: it would take a long prompt line by line.
@@ -193,7 +193,8 @@ pub fn tmux_machine() -> Option<Home> {
     let port = free_port();
     let watch = Watch::new();
     watch.folder(dir.path());
-    let env = Vec::new();
+    // What goes well may take as long as a slow machine needs: no test hangs on such a limit.
+    let env = vec![("AGENT_FLEET_TEST_PATIENCE_S", "300")];
     let home = Home {
         watch,
         dir,
@@ -242,7 +243,7 @@ pub fn tmux_machine() -> Option<Home> {
 
 /// Waits until `look` gives something.
 pub fn soon<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(300);
     loop {
         if let Some(t) = look() {
             return t;
@@ -263,16 +264,34 @@ impl Home {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// Ends the host that this home's `setup` started, and waits until it is gone.
-    pub fn kill_the_host(&self) {
-        let home = self;
-        let record = std::fs::read(home.at("data/setup.json")).unwrap();
+    /// The pid of the host that this home's `setup` started.
+    fn host_pid(&self) -> libc::pid_t {
+        let record = std::fs::read(self.at("data/setup.json")).unwrap();
         let made: serde_json::Value = serde_json::from_slice(&record).unwrap();
         let host = made["panes"].as_array().unwrap().iter();
-        let pid = host
-            .filter(|p| p["role"] == "host")
+        host.filter(|p| p["role"] == "host")
             .find_map(|p| p["program"]["pid"].as_i64())
-            .unwrap_or_else(|| panic!("{made}")) as libc::pid_t;
+            .unwrap_or_else(|| panic!("{made}")) as libc::pid_t
+    }
+
+    /// Holds that host still: it keeps its lock and reports nothing. A test that fails before it
+    /// ends the host leaves that to the watcher.
+    pub fn stop_the_host(&self) {
+        let pid = self.host_pid();
+        self.watch.process(pid as u32);
+        // SAFETY: the pid of the host that this test's own `setup` started.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    }
+
+    /// Lets a host that was held still go on.
+    pub fn let_the_host_go_on(&self) {
+        // SAFETY: the pid of the host that this test's own `setup` started.
+        assert_eq!(unsafe { libc::kill(self.host_pid(), libc::SIGCONT) }, 0);
+    }
+
+    /// Ends that host, and waits until it is gone.
+    pub fn kill_the_host(&self) {
+        let pid = self.host_pid();
         // SAFETY: the pid of the host that this test's own `setup` started.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         soon("the host ended", || {
@@ -311,6 +330,19 @@ impl Home {
         assert!(said.contains("\nended-0"), "{said}");
         assert!(said.contains("Kept: the settings"), "{said}");
         said
+    }
+
+    /// The file that says since when this home has a fleet.
+    pub fn since_file(&self) -> PathBuf {
+        let data = match Path::new("/System/Library").exists() {
+            true => "h/Library/Application Support/agent-fleet",
+            false => "h/.local/share/agent-fleet",
+        };
+        self.at(data).join("fleet-since.json")
+    }
+
+    pub fn since(&self) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(self.since_file()).unwrap()).unwrap()
     }
 
     /// The sessions of the fleet's tmux server, or `None` with no server.

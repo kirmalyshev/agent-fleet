@@ -261,7 +261,7 @@ impl Prover {
             return Verdict::failing("a worktree of no connected checkout");
         };
         let (env, ignored) = compare_ignored(dir, &checkout).await;
-        let fails = clean(dir).await.err().or_else(|| {
+        let fails = clean(dir, false).await.err().or_else(|| {
             scratch_in_progress(dir).then(|| "a rebase or merge in progress".to_string())
         });
         let on_a_ref = say(dir, &["for-each-ref", "--count=1", "--contains", "HEAD"]).await;
@@ -285,10 +285,14 @@ impl Prover {
         if scratch_in_progress(dir) {
             return Err("a rebase, merge, cherry-pick, revert or bisect in progress".into());
         }
-        judge_submodules(dir, Some(checkout))
-            .await
-            .map_err(|k: Keep| k.to_string())?;
-        clean(dir).await?;
+        // Both, the clone's own files first: they are what a person would decide about (#2882).
+        let submodules = judge_submodules(dir, Some(checkout)).await.err();
+        let own = clean(dir, submodules.is_some()).await.err();
+        let both = own.into_iter().chain(submodules.map(|k| k.to_string()));
+        let both: Vec<String> = both.collect();
+        if !both.is_empty() {
+            return Err(both.join("; "));
+        }
         if !say(dir, &["stash", "list"]).await?.trim().is_empty() {
             return Err("has a stash".into());
         }
@@ -433,32 +437,25 @@ async fn nothing_in_it(dir: &Path) -> bool {
 }
 
 /// Nothing uncommitted: what `status` shows, and the files git was told not to look at.
-async fn clean(dir: &Path) -> Result<(), String> {
+/// `judged`: a submodule's own reason is said beside this one.
+async fn clean(dir: &Path, judged: bool) -> Result<(), String> {
     let status = ["status", "--porcelain", "--untracked-files=normal"];
     if !say(dir, &status).await?.trim().is_empty() {
-        return Err("has uncommitted or untracked files".into());
-    }
-    let marked = say(dir, &["ls-files", "-v", "-z"]).await?;
-    for entry in marked.split('\0') {
-        let Some((tag, path)) = entry.split_once(' ') else {
-            continue;
+        const CHANGED: &str = "has uncommitted or untracked files";
+        let of = match judged {
+            true => super::Submodules::Judged,
+            false => super::Submodules::Moved,
         };
-        if tag != "S" && !tag.starts_with(|c: char| c.is_ascii_lowercase()) {
-            continue;
-        }
-        // One left out by a sparse checkout is not there to differ.
-        if std::fs::symlink_metadata(dir.join(path)).is_err() {
-            continue;
-        }
-        let index = say(dir, &["ls-files", "-s", "--", path]).await?;
-        let file = say(dir, &["hash-object", "--no-filters", "--", path]).await?;
-        if index.split_whitespace().nth(1) != Some(file.trim()) {
-            return Err(format!(
-                "{path}, which git is told not to look at, is changed"
-            ));
-        }
+        let files = super::named_changes(dir, of)
+            .await
+            .map_err(|k| k.to_string())?;
+        return Err(match files {
+            Some(files) => format!("{CHANGED}: {files}"),
+            None if judged => return Ok(()),
+            None => format!("{CHANGED} in a submodule"),
+        });
     }
-    Ok(())
+    super::nothing_hidden(dir).await.map_err(|k| k.to_string())
 }
 
 /// The hooks and settings of the clone at `dir` that the checkout does not have. A value is never
@@ -1225,6 +1222,7 @@ mod tests {
             let origin = at.join("origin");
             std::fs::create_dir(&origin).unwrap();
             git(&origin, &["init", "-q", "-b", "main"]);
+            git(&origin, &["config", "maintenance.auto", "false"]);
             put(&origin.join(".gitignore"), ".env\nout/\ntarget/\n");
             git(&origin, &["add", ".gitignore"]);
             git(&origin, &["commit", "-q", "-m", "i"]);
@@ -1323,13 +1321,52 @@ mod tests {
         assert!(why.contains("submodule s: has ignored files"), "{why}");
     }
 
+    /// #2960: the floor pass moves a retired agent's scratch aside and this judges it: a hidden
+    /// change in the repository or in its submodule keeps it.
+    #[tokio::test]
+    async fn hidden_changes_keep_a_scratch_repository_and_its_submodule() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let f = Fixture::new();
+            let lib = f.origin.parent().unwrap().join("lib");
+            std::fs::create_dir(&lib).unwrap();
+            git(&lib, &["init", "-q", "-b", "main"]);
+            put(&lib.join("a"), "x\n");
+            git(&lib, &["add", "a"]);
+            git(&lib, &["commit", "-qm", "lib"]);
+            let allow = ["-c", "protocol.file.allow=always"];
+            let add = ["submodule", "add", "-q", lib.to_str().unwrap(), "s"];
+            git(&f.origin, &[&allow[..], &add].concat());
+            git(&f.origin, &["commit", "-qm", "with a submodule"]);
+            git(&f.checkout, &["pull", "-q", "origin", "main"]);
+            let copy = f.clone_of("copy");
+            let update = [&allow[..], &["submodule", "update", "-q", "--init"]].concat();
+            git(&copy, &update);
+            assert_eq!(f.judge(&copy).await.fails, None);
+            for (repo, file) in [(copy.clone(), ".gitignore"), (copy.join("s"), "a")] {
+                let was = std::fs::read(repo.join(file)).unwrap();
+                git(&repo, &["update-index", flag, file]);
+                put(&repo.join(file), "hidden\n");
+                let why = f.judge(&copy).await.fails.unwrap_or_default();
+                assert!(
+                    why.contains("which git is told not to look at"),
+                    "{flag} {file}: {why}"
+                );
+                std::fs::write(repo.join(file), was).unwrap();
+                assert_eq!(f.judge(&copy).await.fails, None, "{flag} {file}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn each_proof_keeps_the_copy_and_says_which_it_is() {
         let f = Fixture::new();
         let why = async |repo: &Path| f.judge(repo).await.fails.unwrap_or_default();
         let dirty = f.clone_of("dirty");
         put(&dirty.join("new"), "x");
-        assert_eq!(why(&dirty).await, "has uncommitted or untracked files");
+        assert_eq!(
+            why(&dirty).await,
+            "has uncommitted or untracked files: 1 untracked file: new"
+        );
         let hidden = f.clone_of("hidden");
         git(
             &hidden,
@@ -1384,7 +1421,10 @@ mod tests {
         );
         put(&tree.join("new"), "x");
         let why = f.judge(&tree).await.fails;
-        assert_eq!(why.as_deref(), Some("has uncommitted or untracked files"));
+        assert_eq!(
+            why.as_deref(),
+            Some("has uncommitted or untracked files: 1 untracked file: new")
+        );
         let mut other = Prover::new(&[], no_pr);
         let why = other.judge(&tree, &BTreeSet::new()).await.fails;
         assert_eq!(why.as_deref(), Some("a worktree of no connected checkout"));

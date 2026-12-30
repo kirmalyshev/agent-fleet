@@ -27,6 +27,26 @@ pub struct Paths {
 
 pub const DEFAULT_INSTANCE: &str = "default";
 
+/// `text` with every command in it naming the fleet `instance`: typed as printed, one without the
+/// name acts on another fleet (#2180). The default fleet's commands stay as they are.
+pub(crate) fn in_fleet(text: &str, instance: &str) -> String {
+    if instance == DEFAULT_INSTANCE {
+        return text.to_string();
+    }
+    // What stands before a command in the texts; prose says "the agent-fleet repository".
+    ["`", ": ", "; ", "TMUX "]
+        .iter()
+        .fold(text.to_string(), |out, before| {
+            let named = format!("{before}agent-fleet --instance {instance} ");
+            // A command that names a fleet already keeps that name alone.
+            out.replace(&format!("{before}agent-fleet "), &named)
+                .replace(
+                    &format!("{named}--instance "),
+                    &format!("{before}agent-fleet --instance "),
+                )
+        })
+}
+
 pub(crate) fn valid_instance_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -365,6 +385,26 @@ impl Hubs {
     }
 }
 
+/// The hubs of a command and the one it uses, for every client it makes: one that stays open
+/// (`agent-fleet tui`) neither asks a dead address at each read nor says the same change again.
+#[derive(Default)]
+pub(crate) struct KeptHubs(std::sync::Mutex<Option<(String, std::sync::Arc<Hubs>)>>);
+
+impl KeptHubs {
+    /// Those of `list`, chosen anew once the list is another one.
+    fn of(&self, list: &str) -> std::sync::Arc<Hubs> {
+        let mut kept = self.0.lock().unwrap();
+        match &*kept {
+            Some((of, hubs)) if of == list => hubs.clone(),
+            _ => {
+                let hubs = std::sync::Arc::new(Hubs::parse(list));
+                *kept = Some((list.to_string(), hubs.clone()));
+                hubs
+            }
+        }
+    }
+}
+
 /// A hub writes its log at least this often: each host reports every minute.
 const LOG_FRESH: Duration = Duration::from_secs(10 * 60);
 
@@ -635,12 +675,32 @@ pub(crate) fn stalled_replay(spool: &Path) -> Option<String> {
     crate::lock::is_held(&spool.with_extension("flush")).then_some(said)
 }
 
+/// What a look for one event in the hub's log came to (`Client::find_event`).
+#[derive(Debug)]
+pub enum Found {
+    Event(Box<Event>),
+    Not,
+}
+
 /// The hub's verdict on one replayed event, as `spool.verdicts.jsonl` keeps it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Verdict {
     pub id: String,
     pub status: u16,
     pub why: String,
+}
+
+/// `Client::verdicts` of the spool at `spool`, for a program that never asks the hub.
+pub(crate) fn verdicts_of(spool: &Path) -> Result<Vec<Verdict>> {
+    let path = spool.with_extension("verdicts.jsonl");
+    match std::fs::read(&path) {
+        Ok(t) => Ok(t
+            .split(|&b| b == b'\n')
+            .filter_map(|l| serde_json::from_slice(l).ok())
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
 }
 
 /// What a hub's address gave ([`Client::hub_says`]).
@@ -755,6 +815,14 @@ impl Client {
             before_spool_append: None,
             #[cfg(test)]
             dies_at: None,
+        }
+    }
+
+    /// `new`, with the hub in use taken from `kept` and left there.
+    pub(crate) fn keeping(kept: &KeptHubs, base: &str, token: String, spool: PathBuf) -> Self {
+        Self {
+            hubs: kept.of(base),
+            ..Self::new(base, token, spool)
         }
     }
 
@@ -1181,15 +1249,7 @@ impl Client {
     /// Every refusal recorded so far. A line torn by a full disk or a kill is skipped: its event
     /// was still spooled, so a later replay recorded it again on a fresh line.
     pub fn verdicts(&self) -> Result<Vec<Verdict>> {
-        let path = self.spool.with_extension("verdicts.jsonl");
-        match std::fs::read(&path) {
-            Ok(t) => Ok(t
-                .split(|&b| b == b'\n')
-                .filter_map(|l| serde_json::from_slice(l).ok())
-                .collect()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-        }
+        verdicts_of(&self.spool)
     }
 
     /// Marks every refused event in `replica`, whichever process replayed it. Returns the ones
@@ -1713,6 +1773,35 @@ impl Client {
                 matches!(&e.body, crate::event::Body::Known(k) if types.contains(&k.type_name()))
             }));
         }
+    }
+
+    /// Looks for the event `id` of type `ty` after the event `after`, in at most `pages` pages.
+    /// A hub that does not know `after` does not have it either; one that gives no answer is an
+    /// error.
+    pub async fn find_event(&self, id: &str, ty: &str, after: &str, pages: usize) -> Result<Found> {
+        let mut cursor = after.to_string();
+        for _ in 0..pages {
+            let path = format!("/events?types={ty}&after={cursor}");
+            let page: Vec<Event> = match self.get(&path).await {
+                Ok(res) => res.json().await?,
+                Err(err)
+                    if err
+                        .downcast_ref::<Refused>()
+                        .is_some_and(|r| r.status == StatusCode::GONE) =>
+                {
+                    return Ok(Found::Not);
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(last) = page.last() else {
+                return Ok(Found::Not);
+            };
+            cursor = last.id.clone();
+            if let Some(e) = page.into_iter().find(|e| e.id == id) {
+                return Ok(Found::Event(Box::new(e)));
+            }
+        }
+        Ok(Found::Not)
     }
 
     /// Follows `GET /events/stream` from `after`, calling `f` for each event until the stream ends.
@@ -2620,6 +2709,7 @@ mod tests {
                 text: "old news".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         tell.ts -= chrono::Duration::days(6);

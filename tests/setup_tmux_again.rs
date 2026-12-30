@@ -98,13 +98,21 @@ fn setup_at_once_after_remove_starts_a_host_and_a_left_empty_server_ends() {
     let Some(home) = tmux_machine() else { return };
     let out = home.setup(&[]);
     assert!(out.status.success(), "{out:?}");
-    home.remove_in_a_terminal();
+    // #2968: a host started, the fleet was taken away, and the next one is a new one.
+    let first = home.since();
+    assert_eq!(first["state"], "since", "{first}");
+    let removed = home.remove_in_a_terminal();
+    assert!(!removed.contains("still counts"), "{removed}");
+    assert_eq!(home.since()["state"], "taken_away");
     let out = home.setup(&[]);
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && said.contains("started the host"),
         "{said}"
     );
+    let second = home.since();
+    assert_eq!(second["state"], "since", "{second}");
+    assert!(second["time"].as_str() > first["time"].as_str());
     assert!(said.contains("the coordinator is up"), "{said}");
     assert!(!said.contains("for its next report"), "{said}");
 
@@ -149,11 +157,9 @@ fn setup_waits_for_a_coordinator_already_asked_for_and_asks_no_second() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     tmux(&["kill-window", "-t", "fleet:coordinator"]);
-    let gone = (0..60).any(|_| {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        !home.agent_fleet(&["ps"]).1.contains(&id)
+    soon("it is gone", || {
+        (!home.agent_fleet(&["ps"]).1.contains(&id)).then_some(())
     });
-    assert!(gone, "{}", home.agent_fleet(&["ps"]).1);
     // The host is suspended in its pane: it runs, and answers nothing yet.
     tmux(&["send-keys", "-t", "fleet:host", "C-z"]);
     let me = id.replace("/coordinator", "/me");
@@ -252,16 +258,13 @@ fn remove_takes_a_coordinator_that_came_out_of_the_queue() {
     home.limit_load("0.000001");
     let out = std::thread::scope(|scope| {
         let setup = scope.spawn(|| home.setup(&[]));
-        let queued = (0..60).any(|_| {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        soon("queued", || {
             let state = home.agent_fleet(&["state", "--json"]).1;
-            serde_json::from_str::<serde_json::Value>(&state)
-                .is_ok_and(|s| s["queued"].as_object().is_some_and(|q| !q.is_empty()))
+            let state = serde_json::from_str::<serde_json::Value>(&state).ok()?;
+            state["queued"].as_object()?.keys().next().map(drop)
         });
         home.limit_load("100000.0");
-        let out = setup.join().unwrap();
-        assert!(queued, "never queued");
-        out
+        setup.join().unwrap()
     });
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -280,29 +283,36 @@ fn a_coordinator_that_leaves_the_queue_late_has_time_to_start() {
         return;
     };
     home.env.push(("AGENT_FLEET_TEST_QUEUE_S", "3"));
-    home.env.push(("AGENT_FLEET_TEST_ROLE_WAIT_S", "20"));
-    // The wait for the start itself is long: only the first one has to be too short for it.
-    home.env.push(("AGENT_FLEET_TEST_LEFT_QUEUE_WAIT_S", "90"));
-    std::fs::write(home.at("h/start-s"), "15").unwrap();
+    // Two lengths, so that the line says which of the waits it gives; neither is to run out.
+    home.env.push(("AGENT_FLEET_TEST_ROLE_WAIT_S", "290"));
+    home.env.push(("AGENT_FLEET_TEST_LEFT_QUEUE_WAIT_S", "310"));
+    let held = home.at("h/start-held");
+    std::fs::write(&held, "").unwrap();
     home.limit_load("0.000001");
-    let out = std::thread::scope(|scope| {
-        let setup = scope.spawn(|| home.setup(&[]));
-        soon("queued", || {
-            let state = home.agent_fleet(&["state", "--json"]).1;
-            let state = serde_json::from_str::<serde_json::Value>(&state).ok()?;
-            state["queued"].as_object()?.keys().next().map(drop)
-        });
-        // 6 of the 20 s are gone: the 15 s start does not fit in the rest, and the turn comes
-        // well inside them (a pass every 3 s, on a host that looks every 5 s).
-        std::thread::sleep(std::time::Duration::from_secs(6));
-        home.limit_load("100000.0");
-        setup.join().unwrap()
-    });
-    let said = String::from_utf8_lossy(&out.stdout);
+    let (at, port) = (home.at("said"), home.port.to_string());
+    let mut setup = home
+        .command(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["setup", "--program", "claude", "--port", &port])
+        .args(["--agreed", "work-without-asking"])
+        .stdout(std::fs::File::create(&at).unwrap())
+        .spawn()
+        .unwrap();
+    home.watch.process(setup.id());
+    let said = || std::fs::read_to_string(&at).unwrap();
+    let shows = |line: &str| soon(line, || said().contains(line).then_some(()));
+    shows("waiting up to 290 s in case it can start");
+    home.limit_load("100000.0");
+    // The start is held until then, so it is this line that ends the first wait, not the clock.
+    shows("the coordinator left the queue: ");
+    std::fs::remove_file(&held).unwrap();
+    let ended = setup.wait().unwrap();
+    let said = said();
     assert!(
-        out.status.success() && said.contains("the coordinator left the queue"),
+        ended.success() && said.contains("the coordinator is up"),
         "{said}"
     );
+    let own = said.lines().find(|l| l.contains("left the queue: "));
+    assert!(own.unwrap().contains("310 s"), "{said}");
 }
 
 /// The port `port` bound and not listening: taken between the choice and the hub's start.
@@ -551,12 +561,13 @@ fn another_port_is_refused_while_the_host_still_talks_to_the_old_one() {
         "'{}' hub --listen 127.0.0.1:{new}",
         env!("CARGO_BIN_EXE_agent-fleet")
     );
+    // Its port opens before it writes the file: the file is waited for, and so is gone first.
+    std::fs::remove_file(home.at("data/hub")).unwrap();
     tmux(&home, &["new-window", "-d", "-t", "fleet:", "-n", "second"]);
     tmux(&home, &["send-keys", "-t", "fleet:second", &line, "Enter"]);
-    soon("the second hub", || {
-        std::net::TcpStream::connect(("127.0.0.1", new))
-            .ok()
-            .map(drop)
+    soon("the second hub's address", || {
+        let said = std::fs::read_to_string(home.at("data/hub")).ok()?;
+        (said == format!("http://127.0.0.1:{new}\n")).then_some(())
     });
     home.port = old;
     let second = format!("Another hub of this fleet runs at http://127.0.0.1:{new}. End it first");
@@ -596,4 +607,26 @@ fn a_host_just_ended_is_not_said_to_run() {
         "{said}"
     );
     assert!(!said.contains("runs on this computer"), "{said}");
+}
+
+/// #2968: a host that finds no line and cannot write one does not start, so `setup` says it first,
+/// with the way out, and starts nothing.
+#[test]
+fn a_full_disk_stops_setup_before_anything_starts() {
+    if !std::path::Path::new("/dev/full").exists() {
+        return;
+    }
+    let Some(home) = tmux_machine() else { return };
+    let tmp = home.since_file().with_extension("json.tmp");
+    std::fs::create_dir_all(tmp.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/dev/full", tmp).unwrap();
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(!out.status.success(), "{said}");
+    for part in ["fleet-since.json", "free some space on that disk"] {
+        assert!(said.contains(part), "no {part:?} in:\n{said}");
+    }
+    assert!(!said.contains("started the"), "{said}");
+    assert_eq!(home.sessions(), None);
+    assert!(!home.at("data/hub.db").exists());
 }

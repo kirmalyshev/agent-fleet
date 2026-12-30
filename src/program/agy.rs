@@ -9,8 +9,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use super::account::{Account, Floor, Floors, Gate, Quota, QuotaProbe, Run, Sessions, ts, ts_str};
-use super::screen::{ProgramScreen, StateReader, USUAL, last_said, plain};
-use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
+use super::screen::{ProgramScreen, StateReader, USUAL, plain};
+use super::start::{At, BeforeBrief, Coordinator, SCRATCH, Setup, Start, TREE, WIDE};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
@@ -117,10 +117,39 @@ pub(super) const AGY: Program = Program {
     sign_in: None,
 };
 
-/// Its box is a bare `>` row that stays drawn while it works, so the `esc to cancel` footer
-/// refuses it; a `> text` line reads as its own submitted echo.
+/// What agy itself writes in its empty box, as version 1.6.6 shows it when started with
+/// `--mode accept-edits` (#3055). Matched whole: with a word more it is typed text.
+const HINT: &str = "Accept-edits mode: file edits auto-approved (shift+tab to cycle)";
+
+fn is_rule(line: &str) -> bool {
+    line.starts_with(&"─".repeat(10))
+}
+
+/// The row of agy's box in `lines`: the lowest `>` row with a rule right above and right below
+/// it. A draft of more lines has none.
+fn box_row(lines: &[&str]) -> Option<usize> {
+    (1..lines.len().saturating_sub(1)).rev().find(|&i| {
+        lines[i].trim_start().starts_with('>') && is_rule(lines[i - 1]) && is_rule(lines[i + 1])
+    })
+}
+
+/// What was typed in the box at `row`, empty where only agy's own hint stands in it. `None`: it
+/// looks empty with one more rule further down, so it may be a line of a longer draft.
+fn box_text<'a>(lines: &[&'a str], row: usize) -> Option<&'a str> {
+    let text = lines[row].trim().strip_prefix('>')?.trim();
+    if !text.is_empty() && text != HINT {
+        return Some(text);
+    }
+    let lowest = !lines[row + 2..].iter().any(|l| is_rule(l));
+    lowest.then_some("")
+}
+
+/// Its box stays drawn while it works, so the `esc to cancel` footer refuses it. Only an empty
+/// one is meant: a box with text in it takes no brief.
 fn input_box(screen: &str) -> bool {
-    !screen.contains("esc to cancel") && last_said(screen).iter().any(|l| l.trim() == ">")
+    let lines: Vec<&str> = screen.lines().collect();
+    let empty = |row| box_text(&lines, row) == Some("");
+    !screen.contains("esc to cancel") && box_row(&lines).is_some_and(empty)
 }
 
 /// What an agy screen says: its input box (`>` between two rules) with `esc to cancel` in the
@@ -131,13 +160,10 @@ pub(crate) fn agy_screen(screen: &str) -> Option<AgentState> {
         return Some(AgentState::Blocked);
     }
     let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let top = (1..lines.len().saturating_sub(1)).rev().find(|&i| {
-        lines[i].trim_start().starts_with('>') && rule(lines[i - 1]) && rule(lines[i + 1])
-    })?;
-    if lines[top + 2..].iter().any(|l| l.contains("esc to cancel")) {
+    let row = box_row(&lines)?;
+    if lines[row + 2..].iter().any(|l| l.contains("esc to cancel")) {
         Some(AgentState::Working)
-    } else if lines[top].trim() == ">" {
+    } else if box_text(&lines, row) == Some("") {
         Some(AgentState::Idle)
     } else {
         None
@@ -164,18 +190,14 @@ fn asks_permission(screen: &str) -> bool {
         && below
             .iter()
             .any(|l| l.contains("esc to cancel") || l.contains("↑/↓ Navigate"))
-        && !below.iter().any(|l| l.starts_with(&"─".repeat(10)))
+        && !below.iter().any(|l| is_rule(l))
 }
 
-/// agy's box: `>` between two rules, empty or holding what was typed.
+/// What agy's box holds typed, white space dropped.
 fn typed(ansi: &str) -> Option<String> {
     let plain = plain(ansi);
     let lines: Vec<&str> = plain.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let at = (1..lines.len().saturating_sub(1)).rev().find(|&i| {
-        lines[i].trim_start().starts_with('>') && rule(lines[i - 1]) && rule(lines[i + 1])
-    })?;
-    let text = lines[at].trim().trim_start_matches('>');
+    let text = box_text(&lines, box_row(&lines)?)?;
     Some(text.split_whitespace().collect())
 }
 
@@ -190,7 +212,10 @@ fn args(at: &At<'_>) -> Result<Vec<String>> {
         std::env::var_os("PATH")
     };
     let config = home.join(".gemini/config/config.json");
-    guard(Path::new(at.tree), &config, &path.unwrap_or_default())
+    let wide = AGY.asking.widest(at.args).then_some(Wide {
+        scratch: at.scratch,
+    });
+    guard(Path::new(at.tree), &config, &path.unwrap_or_default(), wide)
         .context("the fleet's guard for agy")?;
     Ok(Vec::new())
 }
@@ -210,10 +235,27 @@ const SEEN: &str = "1.6.5";
 const NOT_RUN: &str =
     r#"{"decision":"deny","reason":"agent-fleet guard: the guard did not run, so nothing passes"}"#;
 
-fn hook_body(program: &Path) -> String {
+/// An agy that asks nothing: its hook judges as for a widened claude (`kill::wide`).
+#[derive(Clone, Copy)]
+struct Wide<'a> {
+    /// The agent's own scratch folder.
+    scratch: Option<&'a Path>,
+}
+
+fn hook_body(program: &Path, tree: &Path, wide: Option<Wide<'_>>) -> String {
     let program = crate::cmdline::sh_quote(&program.to_string_lossy());
     let deny = crate::cmdline::sh_quote(NOT_RUN);
-    let command = format!("{program} hook bash --agy || printf '%s\\n' {deny}");
+    // In the hook's own line, not in the pane: agy may run its hooks from a server it shares
+    // with other agents, and nothing else the pane starts has the mark.
+    let mut marks = String::new();
+    if let Some(wide) = wide {
+        let quoted = |p: &Path| crate::cmdline::sh_quote(&p.to_string_lossy());
+        marks = format!("{WIDE}=1 {TREE}={} ", quoted(tree));
+        if let Some(scratch) = wide.scratch {
+            marks.push_str(&format!("{SCRATCH}={} ", quoted(scratch)));
+        }
+    }
+    let command = format!("{marks}{program} hook bash --agy || printf '%s\\n' {deny}");
     // Every tool: the one that sends keys to a running command is not `run_command`.
     let body = json!({HOOK_NAME: {"PreToolUse": [{"matcher": "*", "hooks": [
         {"type": "command", "command": command, "timeout": 30}]}]}});
@@ -316,7 +358,7 @@ fn switched_on(config: &Path) -> Result<()> {
 /// Writes the fleet's guard plugin into the agent's `tree`. An `Err` keeps agy from starting:
 /// it has no other guard. A person's own checkout (an agent in place) gets no file of the
 /// fleet's, so it runs unguarded there, as before.
-fn guard(tree: &Path, config: &Path, path: &std::ffi::OsStr) -> Result<()> {
+fn guard(tree: &Path, config: &Path, path: &std::ffi::OsStr, wide: Option<Wide<'_>>) -> Result<()> {
     let git = tree.join(".git");
     if git.is_dir() {
         eprintln!(
@@ -418,7 +460,7 @@ fn guard(tree: &Path, config: &Path, path: &std::ffi::OsStr) -> Result<()> {
             .with_context(|| format!("add {PLUGIN_DIR} to {}", exclude.display()))?;
     }
     crate::tree_hook::place(&manifest, &manifest_body, ours_manifest)?;
-    crate::tree_hook::place(&hooks, &hook_body(&program), ours_hooks)
+    crate::tree_hook::place(&hooks, &hook_body(&program, tree, wide), ours_hooks)
 }
 
 /// agy asks "Do you trust this folder?" in every folder its settings do not list (#628), and the
@@ -619,6 +661,67 @@ mod tests {
         assert_eq!(agy_screen(&said), Some(AgentState::Idle));
     }
 
+    /// The screen of agy 1.6.6 at rest (#3055), its account and tree taken out, its rules cut
+    /// short and its footer closed up.
+    const AT_REST: &str = include_str!("agy_at_rest.txt");
+
+    #[test]
+    fn agy_reads_its_own_hint_as_an_empty_box() {
+        assert_eq!(AT_REST.matches(HINT).count(), 1);
+        let bare = AT_REST.replace(&format!("> {HINT}"), ">");
+        for screen in [AT_REST, &bare] {
+            assert_eq!(agy_screen(screen), Some(AgentState::Idle), "{screen}");
+            assert!(input_box(screen), "{screen}");
+            assert_eq!(typed(screen).as_deref(), Some(""), "{screen}");
+        }
+        let working = AT_REST.replace("? for shortcuts", "esc to cancel");
+        assert_eq!(agy_screen(&working), Some(AgentState::Working));
+        assert!(!input_box(&working));
+    }
+
+    /// #3055: a person's draft is never an empty box, whatever of the hint is in it and on
+    /// however many lines it stands.
+    #[test]
+    fn a_draft_in_agys_box_never_counts_as_empty() {
+        let row = format!("> {HINT}");
+        let one_line = [
+            format!("> {HINT} and more"),
+            format!("> {HINT}."),
+            format!("> see {HINT}"),
+            format!("> > {HINT}"),
+            format!("> {}", HINT.strip_suffix(" (shift+tab to cycle)").unwrap()),
+            format!("> {}", HINT.to_lowercase()),
+            "> a word".into(),
+        ];
+        let rule = "─".repeat(40);
+        let more_lines = [
+            format!("> {HINT}\n  and a second line"),
+            format!("> a first line\n  {HINT}"),
+            format!("> a first line\n> {HINT}"),
+            ">\n  the first line left empty".into(),
+            // Pasted: a box inside the box.
+            format!("> look\n{rule}\n>\n{rule}\n  at this"),
+            format!("> look\n{rule}\n> {HINT}\n{rule}\n  at this"),
+        ];
+        // An older box, still on the screen above the draft.
+        let older = format!("{rule}\n{row}\n{rule}\n{AT_REST}");
+        for draft in one_line.iter().chain(&more_lines) {
+            let above = older.rsplit_once(&row).unwrap();
+            for screen in [
+                AT_REST.replace(&row, draft),
+                format!("{}{draft}{}", above.0, above.1),
+            ] {
+                assert_eq!(agy_screen(&screen), None, "{screen}");
+                assert!(!input_box(&screen), "{screen}");
+                assert_ne!(typed(&screen).as_deref(), Some(""), "{screen}");
+            }
+        }
+        for draft in &one_line {
+            let held: String = draft[1..].split_whitespace().collect();
+            assert_eq!(typed(&AT_REST.replace(&row, draft)), Some(held), "{draft}");
+        }
+    }
+
     #[test]
     fn agy_trusts_its_worktree_and_keeps_the_rest_of_its_settings() {
         let d = tempfile::tempdir().unwrap();
@@ -808,6 +911,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         let tree = d.path().join("tree");
         git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "maintenance.auto", "false"]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
         git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap()]);
         (d, tree)
@@ -839,9 +943,9 @@ mod tests {
     #[test]
     fn a_spawns_tree_gets_the_guard_plugin_and_stays_clean() {
         let (d, tree) = worktree();
-        guard(&tree, &unset(&d), &seen(&d)).unwrap();
+        guard(&tree, &unset(&d), &seen(&d), None).unwrap();
         // A second agent in the same tree.
-        guard(&tree, &unset(&d), &seen(&d)).unwrap();
+        guard(&tree, &unset(&d), &seen(&d), None).unwrap();
         let dir = tree.join(PLUGIN_DIR);
         let manifest = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
         let manifest: Value = serde_json::from_str(&manifest).unwrap();
@@ -855,11 +959,86 @@ mod tests {
         assert_eq!(git(&tree, &["status", "--porcelain"]), "");
     }
 
+    fn command(tree: &Path) -> String {
+        let said = std::fs::read_to_string(tree.join(PLUGIN_DIR).join(HOOKS)).unwrap();
+        let v: Value = serde_json::from_str(&said).unwrap();
+        let command = &v[HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"];
+        command.as_str().unwrap().to_string()
+    }
+
+    /// Each start writes the body of its own level over the last one's, an older program's too.
+    #[test]
+    fn a_tree_gets_the_body_of_the_level_it_is_started_at() {
+        let (d, tree) = worktree();
+        let scratch = d.path().join("s");
+        let wide = Some(Wide {
+            scratch: Some(&scratch),
+        });
+        let start = |wide| guard(&tree, &unset(&d), &seen(&d), wide).unwrap();
+        start(None);
+        let plain = command(&tree);
+        assert!(!plain.contains("AGENT_FLEET_"), "{plain}");
+        start(wide);
+        let marked = command(&tree);
+        let marks = format!(
+            "AGENT_FLEET_WIDE=1 AGENT_FLEET_TREE={} AGENT_FLEET_SCRATCH={} ",
+            tree.display(),
+            scratch.display()
+        );
+        assert_eq!(marked, format!("{marks}{plain}"));
+        start(None);
+        assert_eq!(command(&tree), plain);
+        let old = json!({HOOK_NAME: {"PreToolUse": [{"matcher": "*", "hooks": [
+            {"type": "command", "command": "/old/agent-fleet hook bash --agy"}]}]}});
+        std::fs::write(tree.join(PLUGIN_DIR).join(HOOKS), old.to_string()).unwrap();
+        start(wide);
+        assert_eq!(command(&tree), marked);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wide_body_that_cannot_be_written_keeps_agy_from_starting() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, tree) = worktree();
+        guard(&tree, &unset(&d), &seen(&d), None).unwrap();
+        let file = tree.join(PLUGIN_DIR).join(HOOKS);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::write(&file, "x").is_ok() {
+            return; // root writes anything
+        }
+        let wide = Some(Wide { scratch: None });
+        assert!(guard(&tree, &unset(&d), &seen(&d), wide).is_err());
+    }
+
+    /// A path of any name is one word to the shell that runs the hook.
+    #[cfg(unix)]
+    #[test]
+    fn the_marks_keep_a_path_whole() {
+        let tree = Path::new("/a b/it's");
+        let wide = Some(Wide {
+            scratch: Some(Path::new("/s d/x'y")),
+        });
+        let print = r#"-c 'printf "%s|%s|%s" "$AGENT_FLEET_WIDE" "$AGENT_FLEET_TREE" "$AGENT_FLEET_SCRATCH"'"#;
+        let v: Value = serde_json::from_str(&hook_body(Path::new("PROGRAM"), tree, wide)).unwrap();
+        let command = v[HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .replace("PROGRAM", &format!("sh {print}"));
+        let out = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .output()
+            .unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(said, "1|/a b/it's|/s d/x'y");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_guard_that_cannot_run_is_answered_with_a_deny() {
         for program in ["/nonexistent/agent-fleet", "false"] {
-            let v: Value = serde_json::from_str(&hook_body(Path::new(program))).unwrap();
+            let v: Value =
+                serde_json::from_str(&hook_body(Path::new(program), Path::new("/t"), None))
+                    .unwrap();
             let command = v[HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"]
                 .as_str()
                 .unwrap()
@@ -881,7 +1060,7 @@ mod tests {
         let file = tree.join(".agents/hooks.json");
         std::fs::create_dir(tree.join(".agents")).unwrap();
         std::fs::write(&file, r#"{"lint":{}}"#).unwrap();
-        guard(&tree, &unset(&d), &seen(&d)).unwrap();
+        guard(&tree, &unset(&d), &seen(&d), None).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"lint":{}}"#);
         let seen = git(&tree, &["status", "--porcelain", "-uall"]);
         assert_eq!(seen, "?? .agents/hooks.json\n");
@@ -902,7 +1081,10 @@ mod tests {
             if tracked {
                 git(&tree, &["add", "-f", PLUGIN_DIR]);
             }
-            let e = format!("{:#}", guard(&tree, &unset(&d), &seen(&d)).unwrap_err());
+            let e = format!(
+                "{:#}",
+                guard(&tree, &unset(&d), &seen(&d), None).unwrap_err()
+            );
             assert!(e.contains("is not the fleet's"), "{name}: {e}");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), body);
         }
@@ -940,7 +1122,7 @@ mod tests {
         // An agent in place gets no plugin, so no version is asked of it.
         let own = tempfile::tempdir().unwrap();
         std::fs::create_dir(own.path().join(".git")).unwrap();
-        guard(own.path(), &own.path().join("config.json"), path).unwrap();
+        guard(own.path(), &own.path().join("config.json"), path, None).unwrap();
     }
 
     #[test]
@@ -954,12 +1136,12 @@ mod tests {
             "not json",
         ] {
             std::fs::write(&file, body).unwrap();
-            assert!(guard(&tree, &unset(&d), &seen(&d)).is_err(), "{body}");
+            assert!(guard(&tree, &unset(&d), &seen(&d), None).is_err(), "{body}");
         }
         std::fs::write(&file, r#"{"entries":[{"path":"p","exclude":["other"]}]}"#).unwrap();
-        guard(&tree, &unset(&d), &seen(&d)).unwrap();
+        guard(&tree, &unset(&d), &seen(&d), None).unwrap();
         std::fs::create_dir_all(tree.join("_agents/plugins/agent-fleet")).unwrap();
-        assert!(guard(&tree, &unset(&d), &seen(&d)).is_err());
+        assert!(guard(&tree, &unset(&d), &seen(&d), None).is_err());
     }
 
     #[test]
@@ -972,7 +1154,7 @@ mod tests {
             "not json",
         ] {
             std::fs::write(&config, body).unwrap();
-            let e = format!("{:#}", guard(&tree, &config, &seen(&d)).unwrap_err());
+            let e = format!("{:#}", guard(&tree, &config, &seen(&d), None).unwrap_err());
             assert!(e.contains("agy plugin enable agent-fleet"), "{body}: {e}");
         }
         for body in [
@@ -980,12 +1162,12 @@ mod tests {
             r#"{"plugins":{"agent-fleet":{"enabled":true},"other":{"enabled":false}}}"#,
         ] {
             std::fs::write(&config, body).unwrap();
-            guard(&tree, &config, &seen(&d)).unwrap();
+            guard(&tree, &config, &seen(&d), None).unwrap();
         }
         // There, and no file to read.
         std::fs::remove_file(&config).unwrap();
         std::fs::create_dir(&config).unwrap();
-        assert!(guard(&tree, &config, &seen(&d)).is_err());
+        assert!(guard(&tree, &config, &seen(&d), None).is_err());
     }
 
     #[cfg(unix)]
@@ -993,10 +1175,12 @@ mod tests {
     fn a_hook_that_cannot_be_written_keeps_agy_from_starting() {
         let (d, tree) = worktree();
         std::fs::write(tree.join(".agents"), "a file").unwrap();
-        assert!(guard(&tree, &unset(&d), &seen(&d)).is_err());
+        assert!(guard(&tree, &unset(&d), &seen(&d), None).is_err());
         std::fs::remove_file(tree.join(".agents")).unwrap();
         std::os::unix::fs::symlink(d.path(), tree.join(".agents")).unwrap();
-        let e = guard(&tree, &unset(&d), &seen(&d)).unwrap_err().to_string();
+        let e = guard(&tree, &unset(&d), &seen(&d), None)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("symlink"), "{e}");
     }
 
@@ -1004,7 +1188,8 @@ mod tests {
     fn a_persons_own_checkout_gets_no_hook() {
         let d = tempfile::tempdir().unwrap();
         git(d.path(), &["init", "-q"]);
-        guard(d.path(), &unset(&d), &seen(&d)).unwrap();
+        git(d.path(), &["config", "maintenance.auto", "false"]);
+        guard(d.path(), &unset(&d), &seen(&d), None).unwrap();
         assert!(!d.path().join(".agents").exists());
     }
 }

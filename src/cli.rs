@@ -27,6 +27,7 @@ pub(crate) mod spawns;
 pub(crate) mod tasks;
 pub(crate) mod teardown;
 pub(crate) mod tells;
+pub(crate) mod writes;
 
 use crate::*;
 
@@ -66,6 +67,9 @@ pub(crate) struct Cli {
     /// `--project` was typed: `default` and the variable are not the writer's word for one.
     #[arg(skip)]
     pub(crate) project_given: bool,
+    /// The hub in use, kept between the command's clients.
+    #[arg(skip)]
+    pub(crate) hubs: client::KeptHubs,
     /// This machine's name in agent and host ids; `agent-fleet host` and the CLI must agree on it
     /// [default: the system hostname].
     #[arg(long, global = true, env = "AGENT_FLEET_HOST")]
@@ -211,6 +215,10 @@ pub(crate) enum Cmd {
         /// host only classifies, records `agent.stuck`, and tells the lead.
         #[arg(long)]
         stuck_act: bool,
+        /// Start nothing: read this host's log and save the state beside it, so that the next
+        /// start of this very program is short. An update runs it while the old host still serves.
+        #[arg(long)]
+        check: bool,
     },
     /// Linux, run as root once per host: keep the host's token where its agents cannot read
     /// it (#547). Needs `--token-file` (the host's own minted `host:<name>` token) and `--hub`
@@ -242,7 +250,8 @@ pub(crate) enum Cmd {
     JobRun { dir: PathBuf },
     /// Report a release gate run to the hub: `started` (prints `gate.started <run>`), one `lane`
     /// per lane, `finished` with the verdict, so a release is a state the board shows. A red
-    /// `finished` also opens one unowned root-cause task for the run.
+    /// `finished` also opens one unowned root-cause task for the run, which the fleet ends once
+    /// the same gate is green at that commit or a newer one, unless an agent has taken it.
     Gate {
         #[command(subcommand)]
         cmd: GateCmd,
@@ -341,6 +350,13 @@ pub(crate) enum Cmd {
     /// overwrites an existing file. Lists the user-level Claude and Codex skills that drive
     /// terminals (herdr, tmux, cmux).
     Init,
+    /// Before going back to an older release: what to do on this machine, in order. `--apply`
+    /// takes the settings that release refuses out of fleet.toml; only a person may.
+    PrepareDowngrade {
+        /// Take those settings out; the file as it was is kept beside it.
+        #[arg(long)]
+        apply: bool,
+    },
     /// From the installed program to a working board: writes the settings, starts the hub and
     /// the host in panes, connects a repository, starts the coordinator and opens the board.
     /// Does only what is not done yet, so run it again after a restart. Never installs or signs
@@ -761,6 +777,15 @@ pub(crate) enum Cmd {
         /// Remove the agent's role.
         #[arg(long, conflicts_with = "level")]
         clear: bool,
+        /// Name the agent the lead of this project, above the leads of its goals. The
+        /// coordinator.
+        #[arg(long, value_name = "PROJECT", hide = !crate::writers::WRITERS_ON,
+              conflicts_with_all = ["level", "lead", "domain", "clear", "no_longer_leads"])]
+        leads: Option<String>,
+        /// The agent leads this project no more. The coordinator.
+        #[arg(long, value_name = "PROJECT", hide = !crate::writers::WRITERS_ON,
+              conflicts_with_all = ["level", "lead", "domain", "clear"])]
+        no_longer_leads: Option<String>,
     },
     /// Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile
     /// and host, the host agent runs it (worktree, env scrub, agent start, the brief) and
@@ -1045,7 +1070,8 @@ pub(crate) enum Cmd {
     /// Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` READY at the
     /// head sha (a READY at an ancestor sha carries across clean merges of the base) written by
     /// the PR's reviewer, a lead or a root — never by the PR's own implementer — its head is
-    /// still `sha`, a due independent reviewer has written `review.posted` (unless
+    /// still `sha`, a due independent reviewer has written `review.posted` and everybody else asked
+    /// to review that sha has answered or had 30 minutes, which the merge waits for (unless
     /// `--skip-review <reason>` overrides), no submodule pin moves backwards, and the
     /// repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required
     /// checks pass (a required check cancelled before any step of its job ran is re-run once per
@@ -1266,11 +1292,20 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 8)]
         concurrency: usize,
     },
+    /// Work an agent proposes, and what becomes of it.
+    #[command(hide = !crate::writers::WRITERS_ON)]
+    Proposal {
+        #[command(subcommand)]
+        cmd: ProposalCmd,
+    },
     /// The one order the queues go by: the open tasks of goals, the first first, and what
     /// waits now. Changed with `goal before` and `task before`.
+    #[command(disable_help_subcommand = true)]
     Priority {
         #[arg(long)]
         json: bool,
+        #[command(subcommand)]
+        cmd: Option<PriorityCmd>,
     },
     /// The folded state.
     State {
@@ -1565,6 +1600,68 @@ pub(crate) enum PrCmd {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum PriorityCmd {
+    /// Put a project before another one; with no other, last of the placed ones. The
+    /// coordinator. What the person placed, only the person moves.
+    #[command(hide = !crate::writers::WRITERS_ON)]
+    Before {
+        project: String,
+        before: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ProposalCmd {
+    /// The proposals that wait: not decided, and accepted with no outcome yet. `--project`
+    /// shows one project's.
+    Ls {
+        /// Declined and ended ones too.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Propose work: any agent.
+    Add {
+        /// Its name from here on, taken once (at most 100 characters).
+        name: String,
+        /// The work (at most 500 characters).
+        text: String,
+        /// What it brings (at most 500 characters).
+        #[arg(long)]
+        gain: Option<String>,
+        /// What it costs (at most 500 characters).
+        #[arg(long)]
+        cost: Option<String>,
+        /// Take a typed --project that no connected repository, task or goal has yet.
+        #[arg(long)]
+        new_project: bool,
+    },
+    /// Take a proposal: the coordinator or a lead. It starts nothing.
+    Accept {
+        name: String,
+        /// The goal it became.
+        #[arg(long)]
+        goal: Option<String>,
+        /// The task it became.
+        #[arg(long)]
+        task: Option<String>,
+    },
+    /// Turn a proposal down: the coordinator or a lead.
+    Decline {
+        name: String,
+        /// At most 500 characters.
+        why: Option<String>,
+    },
+    /// Say what came of an accepted proposal: the coordinator or a lead.
+    End {
+        name: String,
+        /// At most 500 characters.
+        outcome: String,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum GoalCmd {
     /// Write down what the person said in a chat: `<goal> ["<question>"] "<answer>"`. The
     /// coordinator, or a lead for its own goals and projects. It is no approval.
@@ -1624,6 +1721,30 @@ pub(crate) enum GoalCmd {
     },
     /// Say you work to this version of the goal's words: its lead.
     Confirm { goal: String, version: u32 },
+    /// Add a link to a goal, or with --remove take one away. Any agent.
+    #[command(hide = !crate::writers::WRITERS_ON)]
+    Link {
+        goal: String,
+        url: String,
+        /// What it is (at most 100 characters).
+        #[arg(long)]
+        title: Option<String>,
+        /// Where the work came from; without it the link is only related. Given again, a
+        /// link takes this title and role.
+        #[arg(long)]
+        source: bool,
+        /// Take the link away.
+        #[arg(long, conflicts_with_all = ["title", "source"])]
+        remove: bool,
+    },
+    /// Say a proposed goal is fit for the person's yes: the lead of its project, not its own.
+    #[command(hide = !crate::writers::WRITERS_ON)]
+    Check {
+        goal: String,
+        version: u32,
+        /// What you saw (at most 500 characters).
+        seen: Option<String>,
+    },
     /// One line on where the goal stands: its lead.
     Said {
         goal: String,
@@ -1727,6 +1848,22 @@ pub(crate) enum TaskCmd {
         task: String,
         before: Option<String>,
     },
+    /// Add a link to a task, or with --remove take one away. Any agent.
+    #[command(hide = !crate::writers::WRITERS_ON)]
+    Link {
+        task: String,
+        url: String,
+        /// What it is (at most 100 characters).
+        #[arg(long)]
+        title: Option<String>,
+        /// Where the work came from; without it the link is only related. Given again, a
+        /// link takes this title and role.
+        #[arg(long)]
+        source: bool,
+        /// Take the link away.
+        #[arg(long, conflicts_with_all = ["title", "source"])]
+        remove: bool,
+    },
     /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
     Done {
         task: String,
@@ -1809,7 +1946,16 @@ pub(crate) enum AskCmd {
     },
     /// Answer a question that is for you: an implementer's to its lead, or any such question as
     /// the root coordinator. The asker is told it is yours, not the operator's.
-    Answer { ask: String, text: String },
+    Answer {
+        ask: String,
+        text: String,
+        /// The row of who decides what by which you decided, with --why.
+        #[arg(long, hide = !crate::writers::WRITERS_ON)]
+        rule: Option<String>,
+        /// One sentence: why that row applies here.
+        #[arg(long, hide = !crate::writers::WRITERS_ON)]
+        why: Option<String>,
+    },
     /// Ask the person to let you retire an agent: a card with `yes` and `no` that serves one
     /// `retire <agent> --card <id>`. Prefer closing the agent's task: the cleanup takes it.
     Retire {

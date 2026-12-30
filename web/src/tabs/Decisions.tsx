@@ -146,19 +146,24 @@ function More({says, isShown, onClick}: {says: string; isShown: boolean; onClick
   );
 }
 
-export function DecisionsPage({project, board, token, skew, askedAt, paneOf}: {project: string; board: Board; token: string; skew: number; askedAt: number; paneOf: (agent: string) => string | null}) {
+export function DecisionsPage({project, isByLeads, board, token, skew, askedAt, paneOf}: {project: string; isByLeads?: boolean; board: Board; token: string; skew: number; askedAt: number; paneOf: (agent: string) => string | null}) {
   const {isMobile} = useAppShellMobile();
   const path = GOAL_PATHS.decisions(project);
   const page = useAsked<Decisions>(path, token, 3000);
   const [filter, setFilter] = useState('');
   const [hasComments, setComments] = useState(false);
-  const [hasLeads, setLeads] = useState(false);
+  const [hasLeads, setLeads] = useState(!!isByLeads);
   const leads = useAsked<Decisions>(GOAL_PATHS.byLeads(project), token, 3000, hasLeads);
   const top = useRef<HTMLDivElement>(null);
   const isDrawn = page !== null;
   useEffect(() => {
     if (isDrawn) top.current?.focus();
   }, [isDrawn]);
+  const byLeadsAt = useRef<HTMLDivElement>(null);
+  const isThere = leads !== null;
+  useEffect(() => {
+    if (isByLeads && isThere) byLeadsAt.current?.scrollIntoView({block: 'start'});
+  }, [isByLeads, isThere]);
 
   /** What is said where the hub did not give what was asked. */
   const refused = (asked: string) => `The hub says: ${askError(asked, token) ?? 'no answer'}. Asking again.`;
@@ -236,7 +241,7 @@ export function DecisionsPage({project, board, token, skew, askedAt, paneOf}: {p
             </VStack>
           )}
           {page.byLeads > 0 && (
-            <VStack gap={4}>
+            <VStack gap={4} ref={byLeadsAt}>
               <More says={`${plural(page.byLeads, 'more question was', 'more questions were')} answered by leads, without you.`} isShown={hasLeads} onClick={() => setLeads(!hasLeads)} />
               {hasLeads && (leads ? groupsOf(leads).map(group)
                 : isSettled(GOAL_PATHS.byLeads(project), token) ? <Dim>{refused(GOAL_PATHS.byLeads(project))}</Dim>

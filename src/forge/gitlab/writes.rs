@@ -79,6 +79,12 @@ impl Server {
         .transpose()
     }
 
+    /// The open merge request whose source is `branch` of the repository itself.
+    pub async fn open_of_branch(&self, branch: &str) -> Result<Option<Opened>> {
+        let (project, _) = self.project().await?;
+        self.open_of(project, branch).await
+    }
+
     /// The open merge request of `branch`, made if there is none. The server's `branch` must be
     /// at `head`. `base` is the default branch unless said.
     pub async fn open(

@@ -71,9 +71,19 @@ fn wake_of<'a>(s: &'a State, id: &str) -> Option<(DateTime<Utc>, &'a str)> {
 
 /// Whether its lead told it something it has not reported on since.
 pub fn told_unanswered(s: &State, id: &str, a: &crate::state::Agent) -> bool {
-    s.told
-        .get(id)
-        .is_some_and(|t| *t > s.reports.get(id).map_or(a.since, |r| r.since))
+    unanswered(s, id, a, s.told.get(id).copied())
+}
+
+/// Whether the tell of `told` came after the last report of `id`.
+fn unanswered(s: &State, id: &str, a: &crate::state::Agent, told: Option<DateTime<Utc>>) -> bool {
+    told.is_some_and(|t| t > s.reports.get(id).map_or(a.since, |r| r.since))
+}
+
+/// Whether `id` holds no task that is still open; it may never have had one.
+fn no_open_task(s: &State, id: &str) -> bool {
+    !s.tasks
+        .values()
+        .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
 }
 
 /// An open task assigned to the agent after this idle stretch began.
@@ -105,20 +115,23 @@ pub(crate) fn rests_reviewed(s: &State, id: &str) -> bool {
 /// The `task.ended` rule's view of waiting work (#913), judged the same when the ask is
 /// decided (`due`) and when it is re-judged before it runs (`retire::serve::stale`). A
 /// task assigned in the stretch always counts; a lead's unanswered tell stops counting
-/// once left past `STALE_TELL` while the pane is idle and every task it owns ended.
+/// once left past `STALE_TELL` while the pane is idle and every task it owns ended, and its
+/// lead's closing word once it is read and those tasks ended (#3004).
 pub(crate) fn waiting_ended(
     s: &State,
     id: &str,
     a: &crate::state::Agent,
     now: DateTime<Utc>,
 ) -> bool {
+    let ended = no_open_task(s, id);
+    let told = match ended {
+        true => s.told_beside_closing(id),
+        false => s.told.get(id).copied(),
+    };
     let stale_tell = matches!(a.state, AgentState::Idle | AgentState::Done)
-        && !s
-            .tasks
-            .values()
-            .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
+        && ended
         && s.told.get(id).is_some_and(|t| now - *t >= STALE_TELL);
-    (told_unanswered(s, id, a) && !stale_tell) || assigned_in_stretch(s, id, a)
+    (unanswered(s, id, a, told) && !stale_tell) || assigned_in_stretch(s, id, a)
 }
 
 /// Whether `a`'s background job still holds back what would close its pane. A job that never
@@ -203,12 +216,12 @@ pub(crate) fn lead_may_go(s: &State, id: &str, now: DateTime<Utc>) -> bool {
 pub(crate) fn moved_since(
     s: &State,
     id: &str,
+    by_lead: bool,
     asked: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Option<&'static str> {
     let a = s.agents.get(id)?;
-    let tasked =
-        s.superseded(id).is_some() || s.tasks.values().any(|t| t.owner_or_finisher() == Some(id));
+    let tasked = crate::work_ended::ended(s, id, by_lead).is_ok();
     match a.state {
         AgentState::Blocked if !stood(s, id, now) => {
             Some("it has not stood at a prompt long enough")
@@ -229,53 +242,212 @@ pub(crate) const NOT_RESTED: &str = "it has not rested for 5 minutes";
 
 /// The proofs of the `task.ended` cleanup that the fleet state shows and `id` lacks (#2674);
 /// none: a lead's `retire` of it needs no card. The host proves the rest before the pane
-/// closes: its settings, the screen, the tree and the open PRs.
-pub(crate) fn cleanup_missing(s: &State, id: &str, now: DateTime<Utc>) -> Vec<String> {
+/// closes: its settings, the screen, the tree and the PRs. `by`: the lead that asks.
+pub(crate) fn cleanup_missing(s: &State, id: &str, by: &str, now: DateTime<Utc>) -> Vec<String> {
     let Some(a) = s.agents.get(id) else {
         return vec!["it is not up".into()];
     };
-    let mut out = Vec::new();
     let prompt = at_prompt(s, id, now);
     // What still stands once the time at the prompt is up: its own entry says the time.
     let then = now + prompt.map_or_else(Duration::zero, |p| p.left);
-    match a.state {
-        _ if prompt.is_some_and(|p| p.left.is_zero()) => {}
-        _ if prompt.is_some() => {
-            let p = prompt.expect("checked");
-            out.push(format!(
-                "{PROMPT_SHORT} since its first question at {} UTC: {} min to go",
-                p.first.format("%H:%M"),
-                (p.left.num_seconds() + 59) / 60,
-            ));
-        }
-        AgentState::Idle | AgentState::Done if now - a.since < QUIET_BEFORE_RETIRE => {
-            out.push(NOT_RESTED.into());
-        }
-        // `ended_keeps` says that it works.
-        AgentState::Idle | AgentState::Done | AgentState::Working => {}
-        AgentState::Blocked => out.push("it is stopped, and at no prompt of its program".into()),
-        AgentState::Unknown => out.push("its screen is not read".into()),
-    }
+    let mut out: Vec<String> = not_at_rest(a, prompt, now).into_iter().collect();
     if !crate::state::find_spawn(s, id).is_some_and(|sp| !sp.adopted) {
         out.push("the fleet did not start it".into());
     }
     if prompt.is_none()
-        && s.superseded(id).is_none()
-        && !s.tasks.values().any(|t| t.owner_or_finisher() == Some(id))
+        && let Err(why) = crate::work_ended::ended(s, id, true)
     {
-        out.push("it has no task that ended".into());
+        out.push(why);
     }
     out.extend(
-        ended_keeps(s, id, a, then, true)
+        ended_keeps(s, id, a, then, Some(by))
             .iter()
             .map(ToString::to_string),
     );
     out
 }
 
+/// What the state of `a` shows against its close: it neither rests nor stood at a prompt long
+/// enough. `Keep::Working` says that it works.
+fn not_at_rest(
+    a: &crate::state::Agent,
+    prompt: Option<AtPrompt>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    if let Some(p) = prompt {
+        return (!p.left.is_zero()).then(|| {
+            format!(
+                "{PROMPT_SHORT} since its first question at {} UTC: {} min to go",
+                p.first.format("%H:%M"),
+                (p.left.num_seconds() + 59) / 60,
+            )
+        });
+    }
+    match a.state {
+        AgentState::Idle | AgentState::Done => {
+            (now - a.since < QUIET_BEFORE_RETIRE).then(|| NOT_RESTED.into())
+        }
+        AgentState::Working => None,
+        AgentState::Blocked => Some("it is stopped, and at no prompt of its program".into()),
+        AgentState::Unknown => Some("its screen is not read".into()),
+    }
+}
+
+/// At most three of `all`, and how many more there are: an `IDLE` stays one line.
+fn few(all: &[String]) -> String {
+    let named = all[..all.len().min(3)].join(", ");
+    match all.len().saturating_sub(3) {
+        0 => named,
+        n => format!("{named} and {n} more"),
+    }
+}
+
+/// That tasks `id` held are nobody's now, by name.
+pub(crate) fn given_up(s: &State, id: &str) -> String {
+    let tasks: Vec<String> = crate::work_ended::nobodys(s, id)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    match tasks.len() {
+        0 => "the task it held ended with nobody on it".into(),
+        1 => format!("{}, which it held, is nobody's now", tasks[0]),
+        _ => format!("{}, which it held, are nobody's now", few(&tasks)),
+    }
+}
+
+/// Whether the cleanup by itself leaves `id` for good, as it stands: the fleet did not start it,
+/// a person began the turn that ended at its prompt, or nothing ended its work.
+pub(crate) fn cleanup_leaves(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+    let blocked = s
+        .agents
+        .get(id)
+        .is_some_and(|a| a.state == AgentState::Blocked);
+    !find_spawn(s, id).is_some_and(|sp| !sp.adopted)
+        || match at_prompt(s, id, now) {
+            Some(_) if !s.person_began(id) => false,
+            Some(_) if blocked => true,
+            _ => crate::work_ended::ended(s, id, false).is_err(),
+        }
+}
+
+/// What the `IDLE` of `id` tells `to`: what keeps it, by the list the cleanup judges by, and what
+/// ends it (#3004). `on`: the cleanup may take it, by its repository's settings and its program.
+fn what_keeps(
+    s: &State,
+    id: &str,
+    a: &crate::state::Agent,
+    to: &str,
+    on: bool,
+    now: DateTime<Utc>,
+) -> String {
+    use crate::recommend::Keep;
+    if !on || !find_spawn(s, id).is_some_and(|sp| !sp.adopted) {
+        return s.how_it_closes(id, Some(false));
+    }
+    let owed: Vec<_> = s
+        .tasks
+        .iter()
+        .filter(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
+        .map(|(tid, _)| tid.as_str())
+        .collect();
+    let prompt = at_prompt(s, id, now);
+    let mut keeps: Vec<String> = not_at_rest(a, prompt, now).into_iter().collect();
+    if prompt.is_some() && s.person_began(id) {
+        keeps.push("a person began the turn that ended at its prompt".into());
+    }
+    let resting = matches!(a.state, AgentState::Idle | AgentState::Done);
+    let mut until = None;
+    for k in ended_keeps(s, id, a, now, None) {
+        keeps.push(match k {
+            Keep::OpenTasks(_) => continue,
+            // A task assigned while it rests: `owed` names it.
+            Keep::UnansweredTell if !told_unanswered(s, id, a) => continue,
+            Keep::UnansweredTell => {
+                until = s.told.get(id).filter(|_| resting && no_open_task(s, id));
+                let until = until.map(|t| (*t + STALE_TELL).format(", until %H:%M UTC"));
+                let until = until.map(|t| t.to_string()).unwrap_or_default();
+                format!("a tell it has not answered{until}")
+            }
+            k => k.to_string(),
+        });
+    }
+    let kept = match keeps.is_empty() {
+        true => String::new(),
+        false => format!("; kept by: {}", few(&keeps)),
+    };
+    if let Some(first) = owed.first() {
+        let more = match owed.len() - 1 {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let all = match owed.len() + keeps.len() {
+            1 => "that has",
+            2 => "both have",
+            _ => "all have",
+        };
+        return format!("still owed: {first}{more}{kept}; the cleanup takes it once {all} ended");
+    }
+    let done = match crate::work_ended::ended(s, id, false) {
+        Ok(crate::work_ended::Ended::Task) => match s.superseded(id) {
+            Some(by) => format!("{} replaced it", short(by)),
+            None => "task done".into(),
+        },
+        Ok(_) => "its work has ended".into(),
+        // At a prompt long enough it needs no task that ended.
+        Err(_) if stood(s, id, now) && !s.person_began(id) => "it has no task".into(),
+        Err(why) => {
+            // Its lead ends it by itself where a lead's ask is all that lacks (#2981).
+            if !s.chain(id).contains(&to) || crate::work_ended::ended(s, id, true).is_err() {
+                return s.how_it_closes(id, Some(true));
+            }
+            let (what, then) = if why.ends_with(crate::work_ended::MORE) {
+                (
+                    "its work has ended, but its lead gave it more by a tell".into(),
+                    "if that is done too",
+                )
+            } else {
+                (given_up(s, id), "if its part is done")
+            };
+            let missing = cleanup_missing(s, id, to, now);
+            return if missing.is_empty() {
+                format!(
+                    "{what}, so the cleanup leaves it; {then}, retire it, no card needed: \
+                     agent-fleet retire {}",
+                    short(id)
+                )
+            } else {
+                format!(
+                    "{what}, so the cleanup leaves it; a retire with no card still lacks: {}",
+                    few(&missing)
+                )
+            };
+        }
+    };
+    if !keeps.is_empty() {
+        let then = match (keeps.len(), until) {
+            (1, Some(_)) => "then",
+            (1, None) => "once that has ended",
+            (2, _) => "once both have ended",
+            _ => "once all have ended",
+        };
+        return format!("{done}{kept}; the cleanup takes it {then}");
+    }
+    if let Some((_, _, why)) = s.rule_refused().into_iter().find(|(who, ..)| *who == id) {
+        let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cut = why.char_indices().nth(200).map_or(why.len(), |(i, _)| i);
+        let dots = if cut < why.len() { "…" } else { "" };
+        return format!("{done}; the cleanup was refused: {}{dots}", &why[..cut]);
+    }
+    // What is left only its host sees: text in the input box, a screen that changes.
+    format!(
+        "{done}; nothing on record keeps it: the cleanup takes it once its screen stood still \
+         for 5 minutes with an empty input box"
+    )
+}
+
 /// Whether the time at its prompt is all that `id` lacks.
-pub(crate) fn only_waits(s: &State, id: &str, now: DateTime<Utc>) -> bool {
-    matches!(cleanup_missing(s, id, now).as_slice(), [one] if one.starts_with(PROMPT_SHORT))
+pub(crate) fn only_waits(s: &State, id: &str, by: &str, now: DateTime<Utc>) -> bool {
+    matches!(cleanup_missing(s, id, by, now).as_slice(), [one] if one.starts_with(PROMPT_SHORT))
 }
 
 /// Looks at the terminal of each agent of this host at a prompt, so that a person's keys
@@ -396,18 +568,37 @@ fn tasks_ended(s: &State, id: &str) -> bool {
     mine.peek().is_some() && mine.all(|t| t.state().is_terminal())
 }
 
+/// The unread messages of `id` that may want something of it. A host's status line (`Msg::silent`)
+/// wants nothing and rings nobody, so an agent at rest never reads it.
+fn unread_work<'a>(s: &'a State, id: &str, now: DateTime<Utc>) -> Vec<&'a crate::state::Msg> {
+    let unread = s.unread_for(id, now).into_iter().map(|(_, m)| m);
+    unread.filter(|m| !m.silent()).collect()
+}
+
+/// Whether `by` is the direct lead of `id`, and each of `unread` is an `INFO` of that lead, or of
+/// the one it followed.
+fn only_its_word(s: &State, id: &str, by: &str, unread: &[&crate::state::Msg]) -> bool {
+    let recorded = s.roles.get(id).and_then(|r| r.lead.as_deref());
+    let Some(lead) = recorded.or_else(|| s.coordinator()).map(|l| s.current(l)) else {
+        return false;
+    };
+    let own = |from: &str| s.current(from) == lead || s.superseded(from) == Some(lead);
+    s.current(by) == lead && unread.iter().all(|m| m.kind == "INFO" && own(&m.from))
+}
+
 /// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, which
 /// are the tick's and may be old. The host's retire reads the tree live, and refuses a rule's
 /// ask over uncommitted files or commits on no remote (`retire`, `unpushed`).
-/// `by_lead`: a lead above asks for the retire, not the cleanup by itself.
+/// `by`: the lead above that asks for the retire; `None`: the cleanup by itself.
 pub(crate) fn ended_keeps(
     s: &State,
     id: &str,
     a: &crate::state::Agent,
     now: DateTime<Utc>,
-    by_lead: bool,
+    by: Option<&str>,
 ) -> Vec<crate::recommend::Keep> {
     use crate::recommend::Keep;
+    let by_lead = by.is_some();
     let mut keeps = crate::recommend::keeps(s, id, a, now);
     keeps.retain(|k| !matches!(k, Keep::Unpushed(_) | Keep::Dirty(_)));
     // A replaced agent's PR is its successor's, which works on in the same tree (#2698).
@@ -426,6 +617,12 @@ pub(crate) fn ended_keeps(
             _ => true,
         });
     }
+    // #2797: a host's status line holds nothing, and what its own lead told it for information
+    // holds no retire of that same lead.
+    let unread = unread_work(s, id, now);
+    if unread.is_empty() || by.is_some_and(|by| only_its_word(s, id, by, &unread)) {
+        keeps.retain(|k| *k != Keep::Unread);
+    }
     // #2891: at a prompt it reads nothing and answers nothing, so what only waits for that,
     // from the fleet or from its own leads, keeps it no longer; nor does a level that leads
     // nobody.
@@ -436,7 +633,7 @@ pub(crate) fn ended_keeps(
         let level = s.roles.get(id).map(|r| r.level);
         let leads = level == Some(Level::RootCoordinator) || !s.leads_nobody(id, now);
         keeps.retain(|k| match k {
-            Keep::Unread => !s.unread_for(id, now).iter().all(|(_, m)| own(&m.from)),
+            Keep::Unread => !unread.iter().all(|m| own(&m.from)),
             Keep::UnansweredTell => s.told.get(id) != s.lead_told.get(id),
             Keep::Lead => false,
             _ => true,
@@ -526,13 +723,14 @@ pub fn due(
             let waiting = waiting_work(s, id, a)
                 || crate::recommend::keeps(s, id, a, now).iter().any(|k| {
                     use crate::recommend::Keep;
-                    !matches!(
-                        k,
+                    match k {
                         Keep::OpenTasks(_)
-                            | Keep::Unpushed(_)
-                            | Keep::Dirty(_)
-                            | Keep::UnansweredTell
-                    )
+                        | Keep::Unpushed(_)
+                        | Keep::Dirty(_)
+                        | Keep::UnansweredTell => false,
+                        Keep::Unread => !unread_work(s, id, now).is_empty(),
+                        _ => true,
+                    }
                 });
             if !waiting && !open && !asked {
                 out.push((id.clone(), Act::RetireReviewed));
@@ -582,7 +780,11 @@ pub fn due(
         // At a prompt long enough (#2891) it needs no task to have ended, only none open. Where
         // the words of a file say the state, they close nothing.
         let at_prompt = stood(s, id, now) && !unproven(a.kind.as_deref()) && !s.person_began(id);
-        let finished = (at_prompt || replaced || !mine.is_empty())
+        // #2797: so may one that gave its task back, or never had one.
+        let finished = (at_prompt
+            || replaced
+            || !mine.is_empty()
+            || crate::work_ended::ended(s, id, false).is_ok())
             && mine.iter().all(|t| t.state().is_terminal());
         // #903: with `auto_retire` on, a task that ended is the retire ask, the way a
         // recorded review is for its reviewer above (#712) — once per idle stretch. Here it is
@@ -598,7 +800,7 @@ pub fn due(
             // Somebody started an adopted agent by hand: only a retire by name closes it (#1382).
             && sp.is_some_and(|sp| !sp.adopted)
             && c.auto_retire
-            && ended_keeps(s, id, a, now, false).is_empty()
+            && ended_keeps(s, id, a, now, None).is_empty()
         {
             let asks: Vec<_> = s.retires_of(id).collect();
             // #913: only this rule's own asks count — a manual `retire` refused in the same
@@ -740,7 +942,14 @@ pub fn due(
                         format!(
                             "{name} {}: {what} — {}",
                             ago(now, a.since),
-                            s.how_it_closes(id, Some(c.auto_retire))
+                            what_keeps(
+                                s,
+                                id,
+                                a,
+                                &to,
+                                c.auto_retire && !unproven(a.kind.as_deref()),
+                                now
+                            )
                         )
                     },
                 )
@@ -791,6 +1000,7 @@ pub(crate) async fn still_waiting(host: &Host, state: &State) {
                 text: w.text.clone(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }))
             .re(&w.id),
         )
@@ -812,6 +1022,7 @@ pub(crate) async fn still_waiting(host: &Host, state: &State) {
                 ),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }))
             .re(id),
         )
@@ -866,6 +1077,7 @@ fn unblocked(s: &State, prefix: &str) -> Vec<(String, MsgSent)> {
                 text: format!("what it waited for has ended: {}", ended.join(", ")),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             },
         ));
     }
@@ -893,6 +1105,14 @@ pub(crate) async fn tell_whose(host: &Host, state: &State, told: &mut HashSet<St
         if told.contains(&id) {
             continue;
         }
+        let mut msg = msg;
+        let machine = host.cfg.config_dir.as_deref();
+        let repos = machine.map(crate::fleet_config::registered);
+        let repos = repos.and_then(Result::ok).unwrap_or_default();
+        let at = crate::broadcast::checkout_of(state, &msg.to, &repos);
+        let on = crate::writers::WRITERS_ON;
+        let answers = crate::decide::asked(&host.client, machine, at, on).await;
+        msg.text = crate::decide::whose_it_is(state.is_root(&msg.to), &answers);
         let mut env = host.presence(Known::MsgSent(msg));
         env.id.clone_from(&id);
         if host.publish(env).await {
@@ -925,9 +1145,11 @@ fn whose_unsaid(s: &State, prefix: &str) -> Vec<(String, MsgSent)> {
                     to: id.clone(),
                     kind: TellKind::Card.wire().into(),
                     reference: "who-decides".into(),
-                    text: crate::decide::whose_it_is(s.is_root(id)),
+                    // `tell_whose` words it for the agent's repository.
+                    text: String::new(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 },
             )
         })
@@ -1156,6 +1378,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
                     text,
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }));
                 host.publish(ring.re(stretch)).await;
             }
@@ -1207,6 +1430,7 @@ async fn look_up(host: &Host, state: &State, ripe: Vec<(String, String)>) {
             .min_by_key(|(agent, _)| looked.get(agent).map(|l| l.0))?;
         let open = host.open_heads.lock().unwrap().clone();
         let repo = find_spawn(state, &agent).map(|sp| sp.request.repo.clone());
+        let merged = host.merged_prs.lock().unwrap().clone();
         let (state, id) = (state.clone(), agent.clone());
         let why = tokio::task::spawn_blocking(move || {
             let listed = repo.map(|r| open(&r));
@@ -1216,6 +1440,7 @@ async fn look_up(host: &Host, state: &State, ripe: Vec<(String, String)>) {
                 None => Err(anyhow::anyhow!("no repository")),
             };
             crate::retire::open_pr_keeps(&state, &id, &answer)
+                .or_else(|| crate::retire::merged_pr_keeps(&state, &id, false, merged.as_ref()))
         });
         Some(crate::quiet::PrAsking {
             agent,
@@ -1346,6 +1571,7 @@ mod tests {
                 text: format!("gates green at {sha}"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
     }
@@ -1633,6 +1859,7 @@ mod tests {
             text: "one more".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         fold(&mut unread, ev("agent:h/s/lead", tell));
         assert!(!retires(&unread, now + hour), "an unread tell");
@@ -1706,6 +1933,7 @@ mod tests {
                     ),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ),
         );
@@ -1744,6 +1972,7 @@ mod tests {
                     ),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ),
         );
@@ -1972,6 +2201,39 @@ mod tests {
             got.is_empty(),
             "the unanswered lead message still retired the reviewer: {got:?}"
         );
+    }
+
+    /// #2797: a host's unread status line asks nothing of a finished reviewer; its call to act
+    /// and its lead's word do.
+    #[test]
+    fn an_unread_status_line_of_a_host_holds_no_finished_reviewer() {
+        const BOSS: &str = "agent:h/s/boss";
+        for (unread, goes) in [
+            (vec![], true),
+            (vec![("host:h", "FYI")], true),
+            (vec![("host:h", "STILL-WAITING")], false),
+            (vec![("host:h", "FYI"), ("host:h", "STILL-WAITING")], false),
+            (vec![(BOSS, "INFO")], false),
+        ] {
+            let (mut s, reviewer) = reviewed_reviewer();
+            for (from, kind) in &unread {
+                let told = Known::MsgSent(MsgSent {
+                    answer_by: None,
+                    to: reviewer.clone(),
+                    kind: (*kind).into(),
+                    reference: "x".into(),
+                    text: "t".into(),
+                    closes: Vec::new(),
+                    group: None,
+                });
+                fold(&mut s, ev(from, told));
+            }
+            assert_eq!(s.unread_for(&reviewer, Utc::now()).len(), unread.len());
+            let asked = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+                .into_iter()
+                .any(|(id, act)| id == reviewer && act == Act::RetireReviewed);
+            assert_eq!(asked, goes, "{unread:?}");
+        }
     }
 
     /// #712: an open task assigned in this idle stretch is new work even before the reviewer
@@ -3584,6 +3846,7 @@ mod tests {
                         text: "done".into(),
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     }),
                     None,
                 ),
@@ -4451,7 +4714,10 @@ mod tests {
         on_screen(&mut done, A);
         merged(&mut done);
         let at = t0() + Duration::minutes(10);
-        assert_eq!(cleanup_missing(&done, A, at), Vec::<String>::new());
+        assert_eq!(
+            cleanup_missing(&done, A, "agent:h/s/lead", at),
+            Vec::<String>::new()
+        );
         type Change = fn(&mut State);
         let cases: [(&str, Change); 6] = [
             ("working", |s| {
@@ -4482,10 +4748,11 @@ mod tests {
         for (want, change) in cases {
             let mut s = done.clone();
             change(&mut s);
-            let missing = cleanup_missing(&s, A, at).join("; ");
+            let missing = cleanup_missing(&s, A, "agent:h/s/lead", at).join("; ");
             assert!(missing.contains(want), "{want}: {missing}");
         }
-        let soon = cleanup_missing(&done, A, t0() + Duration::minutes(2)).join("; ");
+        let soon =
+            cleanup_missing(&done, A, "agent:h/s/lead", t0() + Duration::minutes(2)).join("; ");
         assert!(soon.contains("5 minutes"), "{soon}");
     }
 
@@ -4666,7 +4933,8 @@ mod tests {
         assert_eq!(retire_asks(&host).len(), 1, "none while one is open");
     }
 
-    /// #1390: a message it has not read keeps a finished agent.
+    /// #1390: a message it has not read keeps a finished agent. Here a host's call to act: its
+    /// status line keeps nobody (`an_unread_status_line_of_a_host_holds_no_cleanup`).
     #[tokio::test]
     async fn an_unread_message_keeps_a_finished_agent() {
         let dir = tempfile::tempdir().unwrap();
@@ -4680,11 +4948,12 @@ mod tests {
                 "host:h",
                 Known::MsgSent(MsgSent {
                     to: id,
-                    kind: "FYI".into(),
+                    kind: "STILL-WAITING".into(),
                     reference: "x".into(),
                     text: "read me".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ),
         );
@@ -5140,7 +5409,7 @@ mod prompt_tests {
     }
 
     fn missing(s: &State, secs: i64) -> String {
-        cleanup_missing(s, A, after(secs)).join("; ")
+        cleanup_missing(s, A, "agent:h/s/lead", after(secs)).join("; ")
     }
 
     fn taken(s: &State, secs: i64) -> bool {
@@ -5156,6 +5425,38 @@ mod prompt_tests {
         let s = blocked();
         assert_eq!(missing(&s, 60 + 700), "");
         assert!(taken(&s, 60 + 700));
+    }
+
+    /// #2981: with no task that ended, the prompt alone still lets it go at the close.
+    #[test]
+    fn one_that_stands_at_a_prompt_needs_no_ended_work_at_the_close() {
+        let s = blocked();
+        assert!(crate::work_ended::ended(&s, A, true).is_err());
+        let ask = serde_json::json!({ "agent": A, "host": "h",
+            "rule": crate::state::TASK_ENDED_RULE });
+        let ask = crate::retire_state::Retire::requested(
+            serde_json::from_value(ask).unwrap(),
+            LEAD.into(),
+            "p".into(),
+            after(60 + 700),
+            Some(s.agents[A].life.clone()),
+        );
+        assert_eq!(crate::retire::stale(&s, &ask), None);
+        let not_asked = |_: &str, _: &str| Err(anyhow::anyhow!("not asked"));
+        let kept = crate::retire::merged_pr_keeps(&s, A, true, &not_asked);
+        assert_eq!(kept, None);
+        // Nor once its pane is closed, when a host that restarted looks again.
+        let mut down = s;
+        let gone = serde_json::json!({ "type": "agent.down", "data": { "agent": A } });
+        down.apply(&crate::state::prompts_tests::at(
+            800,
+            "host:h",
+            serde_json::from_value(gone).unwrap(),
+        ));
+        assert!(!down.agents.contains_key(A));
+        assert_eq!(crate::retire::stale(&down, &ask), None);
+        let kept = crate::retire::merged_pr_keeps(&down, A, true, &not_asked);
+        assert_eq!(kept, None);
     }
 
     /// #2891, the second case: at rest at no prompt, finished, leads nobody, its lead's word
@@ -5304,6 +5605,844 @@ mod prompt_tests {
             let got = missing(&s, secs);
             assert!(got.contains(want), "{want}: {got}");
             assert!(!taken(&s, secs), "{want}");
+        }
+    }
+}
+
+/// #2797: what ends the work of an agent that no task of its own ended for, and whose word
+/// does not hold a retire. Folded from events.
+#[cfg(test)]
+mod work_ended_tests {
+    use super::*;
+    use crate::event::{Actor, ActorKind, Event};
+    use serde_json::{Value, json};
+
+    const A: &str = "agent:h/s/a";
+    const B: &str = "agent:h/s/b";
+    const LEAD: &str = "agent:h/s/lead";
+    const ROOT: &str = "agent:h/s/root";
+    const T: &str = "task:r/1";
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+    const LATER: &str = "2222222222222222222222222222222222222222";
+
+    /// Long past: the last look before the close reads the real clock.
+    fn at(min: i64) -> DateTime<Utc> {
+        "2026-12-01T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
+    }
+
+    fn ev(min: i64, by: &str, kind: &str, data: Value) -> Event {
+        let body: Known = serde_json::from_value(json!({ "type": kind, "data": data })).unwrap();
+        let kind = match by.starts_with("host:") {
+            true => ActorKind::Host,
+            false => ActorKind::Agent,
+        };
+        let mut e = Envelope::new(
+            Actor {
+                kind,
+                id: by.into(),
+            },
+            "r",
+            body,
+        )
+        .into_event();
+        e.ts = at(min);
+        // A life begins at the time in the id of its `agent.up`.
+        e.id = ulid::Ulid::from_datetime(e.ts.into()).to_string();
+        e
+    }
+
+    /// `a`, spawned by the fleet, led by `lead`, at rest from minute 60 on.
+    fn fleet() -> State {
+        let mut s = State::default();
+        let req = json!({ "name": "a", "agent": A, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "a", "profile": "p", "brief": "do", "why": "t", "lead": LEAD });
+        let asked = ev(0, LEAD, "spawn.requested", req);
+        let id = asked.id.clone();
+        s.apply(&asked);
+        let mut answer = ev(
+            1,
+            "host:h",
+            "spawn.result",
+            json!({ "ok": true, "agent": A, "worktree": "/w/a", "branch": "a" }),
+        );
+        answer.re = Some(id);
+        s.apply(&answer);
+        for (id, level, lead) in [
+            (ROOT, "root-coordinator", None),
+            (LEAD, "domain-lead", Some(ROOT)),
+            (A, "implementer", Some(LEAD)),
+            (B, "implementer", Some(LEAD)),
+        ] {
+            let up = json!({ "agent": id, "host": "h", "kind": "claude", "pane": format!("w:{id}"),
+                "state": "working" });
+            s.apply(&ev(1, "host:h", "agent.up", up));
+            let mut role = json!({ "agent": id, "level": level });
+            if let Some(lead) = lead {
+                role["lead"] = lead.into();
+            }
+            s.apply(&ev(1, ROOT, "agent.role", role));
+        }
+        s
+    }
+
+    fn rest(s: &mut State) {
+        let idle = json!({ "agent": A, "state": "idle" });
+        s.apply(&ev(60, "host:h", "agent.state", idle));
+    }
+
+    fn missing(s: &State) -> String {
+        cleanup_missing(s, A, LEAD, at(90)).join("; ")
+    }
+
+    fn taken(s: &State) -> bool {
+        let cfg = |_: &str| Config::default();
+        due(s, "h", at(90), &cfg, &|_| false)
+            .iter()
+            .any(|(id, a)| id == A && *a == Act::RetireEnded)
+    }
+
+    fn tree(s: &mut State, head: &str) {
+        tree_at(s, "/w/a", head);
+    }
+
+    fn tree_at(s: &mut State, path: &str, head: &str) {
+        let tree = json!({ "host": "h", "path": path, "repo": "/r", "branch": "a", "head": head,
+            "unpushed": 0, "dirty": 0, "files": [], "last_commit": at(5), "herdr": true });
+        s.apply(&ev(58, "host:h", "worktree.state", tree));
+        s.agents.get_mut(A).unwrap().usage = Some(crate::state::Usage {
+            rss_kb: None,
+            cpu_pct: None,
+            procs: None,
+            cwd: Some(path.into()),
+            ts: at(58),
+            behind: None,
+        });
+    }
+
+    fn ready(s: &mut State) {
+        let text = format!("done {HEAD}");
+        let tell = json!({ "to": LEAD, "kind": "READY", "ref": "o/r#7", "text": text });
+        s.apply(&ev(20, A, "msg.sent", tell));
+    }
+
+    fn ended(s: &mut State, commit: Option<&str>) {
+        let mut done = json!({ "repo": "o/r", "pr": 7, "sha": HEAD });
+        if let Some(c) = commit {
+            done["commit"] = c.into();
+        }
+        s.apply(&ev(30, LEAD, "merge.done", done));
+    }
+
+    fn assign(s: &mut State, min: i64, by: &str, to: &str) {
+        let mut e = ev(min, by, "task.assigned", json!({ "agent": to }));
+        e.task = Some(T.into());
+        e.re = s.tasks.get(T).and_then(|t| t.attempt()).map(str::to_string);
+        s.apply(&e);
+        assert_eq!(s.owner_of(T), Some(to));
+    }
+
+    fn release(s: &mut State, min: i64, by: &str) {
+        let mut e = ev(min, by, "task.unassigned", json!({}));
+        e.task = Some(T.into());
+        e.re = s.tasks[T].attempt().map(str::to_string);
+        s.apply(&e);
+        assert_eq!(s.owner_of(T), None);
+    }
+
+    #[test]
+    fn its_own_merged_pull_request_ends_the_work_of_an_agent_with_no_task() {
+        let mut s = fleet();
+        ready(&mut s);
+        ended(&mut s, Some(LATER));
+        tree(&mut s, HEAD);
+        rest(&mut s);
+        assert_eq!(missing(&s), "");
+        assert!(taken(&s));
+    }
+
+    #[test]
+    fn with_no_task_only_its_own_merged_pull_request_ends_its_work() {
+        type Change = fn(&mut State);
+        let cases: [(&str, Change); 4] = [
+            ("no pull request", |s| tree(s, HEAD)),
+            ("still open", |s| {
+                ready(s);
+                tree(s, HEAD);
+            }),
+            ("closed, not merged", |s| {
+                ready(s);
+                ended(s, None);
+                tree(s, HEAD);
+            }),
+            ("a commit after the merge", |s| {
+                ready(s);
+                ended(s, Some(LATER));
+                tree(s, LATER);
+            }),
+        ];
+        for (what, change) in cases {
+            let mut s = fleet();
+            change(&mut s);
+            rest(&mut s);
+            assert_ne!(missing(&s), "", "{what}");
+            assert!(!taken(&s), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_task_given_back_and_held_by_another_ends_its_work() {
+        let mut s = fleet();
+        assign(&mut s, 2, LEAD, A);
+        release(&mut s, 20, A);
+        assign(&mut s, 21, LEAD, LEAD);
+        rest(&mut s);
+        assert_eq!(missing(&s), "");
+        assert!(taken(&s));
+    }
+
+    #[test]
+    fn a_task_its_lead_took_from_it_ends_its_work() {
+        let mut s = fleet();
+        assign(&mut s, 2, LEAD, A);
+        release(&mut s, 20, LEAD);
+        rest(&mut s);
+        assert_eq!(missing(&s), "");
+        assert!(!taken(&s), "its lead may be about to give it other work");
+        s.apply(&ev(80, LEAD, "msg.sent", tell("INFO")));
+        assert_eq!(missing(&s), "", "the same lead's word");
+    }
+
+    fn tell(kind: &str) -> Value {
+        json!({ "to": A, "kind": kind, "ref": "x", "text": "t" })
+    }
+
+    /// The word of a host, of a person or of another agent says nothing of its work.
+    #[test]
+    fn a_task_nobody_holds_keeps_it_from_the_cleanup_and_not_from_its_lead() {
+        for by in ["host:h", "human:board", B] {
+            let mut s = fleet();
+            assign(&mut s, 2, LEAD, A);
+            let mut e = ev(20, by, "task.unassigned", json!({}));
+            if by.starts_with("human:") {
+                e.actor.kind = ActorKind::Human;
+            }
+            e.task = Some(T.into());
+            e.re = s.tasks[T].attempt().map(str::to_string);
+            s.apply(&e);
+            rest(&mut s);
+            assert!(!taken(&s), "{by}");
+            if s.owner_of(T).is_none() {
+                assert_eq!(missing(&s), "", "{by}: its lead says that its part is done");
+                let why = crate::work_ended::ended(&s, A, false).unwrap_err();
+                assert!(
+                    why.contains("task:r/1, which it held, is nobody's"),
+                    "{why}"
+                );
+            } else {
+                assert_ne!(missing(&s), "", "{by}");
+            }
+        }
+    }
+
+    /// An agent with no task may get its next work by a tell alone.
+    #[test]
+    fn work_its_lead_gave_it_by_a_tell_holds_the_cleanup_and_not_that_lead() {
+        for (kind, min, holds) in [
+            ("GO", 40, true),
+            ("FIX", 40, true),
+            ("REVIEW", 40, true),
+            ("INFO", 40, false),
+            ("GO", 25, false),
+        ] {
+            let mut merged = fleet();
+            ready(&mut merged);
+            tree(&mut merged, HEAD);
+            let mut given = fleet();
+            assign(&mut given, 2, LEAD, A);
+            for (mut s, handed) in [(merged, false), (given, true)] {
+                let told = ev(min, LEAD, "msg.sent", tell(kind));
+                if min < 30 {
+                    s.apply(&told);
+                }
+                if handed {
+                    release(&mut s, 30, A);
+                    assign(&mut s, 31, LEAD, B);
+                } else {
+                    ended(&mut s, Some(LATER));
+                }
+                if min >= 30 {
+                    s.apply(&told);
+                }
+                let mut read = ev(min + 1, A, "msg.read", json!({}));
+                read.re = Some(told.id.clone());
+                s.apply(&read);
+                rest(&mut s);
+                assert_eq!(missing(&s), "", "{kind} {min} {handed}");
+                let by_itself = crate::work_ended::ended(&s, A, false);
+                assert_eq!(by_itself.is_err(), holds, "{kind} {min} {handed}");
+                assert!(!holds || !taken(&s), "{kind} {min} {handed}");
+            }
+        }
+    }
+
+    /// `a` finished `T` at minute 50, or still has it, and rests from 60 on.
+    fn finished(done: bool) -> State {
+        let mut s = fleet();
+        assign(&mut s, 2, LEAD, A);
+        if done {
+            let mut e = ev(50, A, "task.state", json!({ "state": "completed" }));
+            e.task = Some(T.into());
+            e.re = s.tasks[T].attempt().map(str::to_string);
+            s.apply(&e);
+        }
+        rest(&mut s);
+        s
+    }
+
+    fn says(s: &mut State, min: i64, by: &str, kind: &str, read: bool) {
+        let told = ev(min, by, "msg.sent", tell(kind));
+        s.apply(&told);
+        if read {
+            let mut e = ev(min + 1, A, "msg.read", json!({}));
+            e.re = Some(told.id);
+            s.apply(&e);
+        }
+    }
+
+    fn held(s: &State) -> bool {
+        waiting_ended(s, A, &s.agents[A], at(90))
+    }
+
+    /// The end of the `IDLE` its lead gets at minute 90.
+    fn line(s: &State) -> String {
+        what_keeps(s, A, &s.agents[A], LEAD, true, at(90))
+    }
+
+    /// #3004: its lead's thanks holds no agent that has finished; work and what is unread do.
+    #[test]
+    fn a_read_closing_word_of_its_lead_holds_no_finished_agent() {
+        for kind in ["DONE", "MERGED", "INFO", "GO", "FIX", "ASK", "REVIEW"] {
+            let closing = ["DONE", "MERGED", "INFO"].contains(&kind);
+            for (read, done) in [(true, true), (true, false), (false, true), (false, false)] {
+                let mut s = finished(done);
+                says(&mut s, 70, LEAD, kind, read);
+                let goes = closing && read && done;
+                assert_eq!(held(&s), !goes, "{kind} read {read} done {done}");
+                assert_eq!(taken(&s), goes, "{kind} read {read} done {done}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_closing_word_ends_no_earlier_tell_and_only_a_lead_has_one() {
+        let mut s = finished(true);
+        says(&mut s, 70, LEAD, "GO", true);
+        says(&mut s, 75, LEAD, "DONE", true);
+        says(&mut s, 76, LEAD, "INFO", true);
+        assert!(held(&s) && !taken(&s), "the GO before them");
+        s.apply(&ev(
+            80,
+            A,
+            "msg.sent",
+            json!({ "to": LEAD, "kind": "DONE", "ref": "x", "text": "t" }),
+        ));
+        says(&mut s, 85, LEAD, "INFO", true);
+        assert!(!held(&s), "it reported on the GO");
+        says(&mut s, 86, LEAD, "FIX", true);
+        assert!(held(&s), "work after it");
+
+        let mut peer = finished(true);
+        says(&mut peer, 70, B, "DONE", true);
+        assert!(held(&peer), "of a peer");
+        let mut root = finished(true);
+        says(&mut root, 70, ROOT, "DONE", true);
+        assert!(!held(&root), "of the coordinator");
+
+        // One of two is still unread, also once it has expired.
+        let mut two = finished(true);
+        says(&mut two, 70, LEAD, "DONE", false);
+        says(&mut two, 71, LEAD, "INFO", true);
+        assert!(held(&two));
+        two.mail.clear();
+        assert!(held(&two) && !taken(&two));
+    }
+
+    /// A state written before the field, or by a program that did not know it, holds as before.
+    #[test]
+    fn a_state_with_no_closing_word_on_record_holds_as_before() {
+        let mut s = finished(true);
+        assert!(serde_json::to_value(&s).unwrap().get("closing").is_none());
+        says(&mut s, 70, LEAD, "DONE", true);
+        let mut json = serde_json::to_value(&s).unwrap();
+        let back: State = serde_json::from_value(json.clone()).unwrap();
+        assert!(!held(&back) && back.closing == s.closing);
+        json.as_object_mut().unwrap().remove("closing");
+        let old: State = serde_json::from_value(json.clone()).unwrap();
+        assert!(held(&old));
+        // The older program folded a later tell and left the field as it was.
+        json["closing"] = serde_json::to_value(&s.closing).unwrap();
+        json["told"][A] = json!(at(75));
+        let mixed: State = serde_json::from_value(json).unwrap();
+        assert!(held(&mixed));
+        let mut down = s;
+        down.apply(&ev(80, "host:h", "agent.down", json!({ "agent": A })));
+        assert!(down.closing.is_empty());
+    }
+
+    /// #3004: the `IDLE` names what keeps the agent.
+    #[test]
+    fn the_idle_line_names_what_keeps_the_agent() {
+        let s = finished(true);
+        assert_eq!(
+            line(&s),
+            "task done; nothing on record keeps it: the cleanup takes it once its screen stood \
+             still for 5 minutes with an empty input box"
+        );
+        let mut go = finished(true);
+        says(&mut go, 70, LEAD, "GO", true);
+        assert_eq!(
+            line(&go),
+            "task done; kept by: a tell it has not answered, until 13:10 UTC; the cleanup takes \
+             it then"
+        );
+        let mut pr = finished(true);
+        ready(&mut pr);
+        let kept = "kept by: its PR o/r#7 is open";
+        assert_eq!(
+            line(&pr),
+            format!("task done; {kept}; the cleanup takes it once that has ended")
+        );
+        says(&mut pr, 70, LEAD, "INFO", false);
+        assert_eq!(
+            line(&pr),
+            format!(
+                "task done; {kept}, a tell it has not answered, until 13:10 UTC, a message to it \
+                 is unread; the cleanup takes it once all have ended"
+            )
+        );
+        pr.agents.get_mut(A).unwrap().bg_job = true;
+        let four = line(&pr);
+        assert!(
+            four.contains("until 13:10 UTC and 1 more; the cleanup"),
+            "{four}"
+        );
+
+        let mut open = finished(false);
+        assert_eq!(
+            line(&open),
+            "still owed: task:r/1; the cleanup takes it once that has ended"
+        );
+        open.agents.get_mut(A).unwrap().bg_job = true;
+        assert_eq!(
+            line(&open),
+            "still owed: task:r/1; kept by: its background job runs; the cleanup takes it once \
+             both have ended"
+        );
+        let off = what_keeps(&s, A, &s.agents[A], LEAD, false, at(90));
+        assert!(off.starts_with("the cleanup does not take it"), "{off}");
+    }
+
+    /// #2981: where the cleanup leaves it by itself, its lead reads that it can end it, but only
+    /// when that retire would pass.
+    #[test]
+    fn the_idle_line_says_when_its_lead_can_retire_it_with_no_card() {
+        let mut s = fleet();
+        ready(&mut s);
+        ended(&mut s, Some(LATER));
+        tree(&mut s, HEAD);
+        rest(&mut s);
+        assert!(line(&s).starts_with("its work has ended; nothing on record"));
+        says(&mut s, 70, LEAD, "GO", true);
+        assert_eq!(missing(&s), "");
+        assert_eq!(
+            line(&s),
+            "its work has ended, but its lead gave it more by a tell, so the cleanup leaves it; \
+             if that is done too, retire it, no card needed: agent-fleet retire a"
+        );
+        let other = what_keeps(&s, A, &s.agents[A], B, true, at(90));
+        assert!(!other.contains("no card needed"), "{other}");
+        s.agents.get_mut(A).unwrap().bg_job = true;
+        let lacks = line(&s);
+        assert!(
+            lacks.ends_with("a retire with no card still lacks: its background job runs"),
+            "{lacks}"
+        );
+
+        let mut took = fleet();
+        assign(&mut took, 2, LEAD, A);
+        release(&mut took, 20, LEAD);
+        rest(&mut took);
+        let mut gave = fleet();
+        assign(&mut gave, 2, LEAD, A);
+        release(&mut gave, 20, A);
+        rest(&mut gave);
+        for s in [&took, &gave] {
+            assert_eq!(
+                line(s),
+                "task:r/1, which it held, is nobody's now, so the cleanup leaves it; if its part \
+                 is done, retire it, no card needed: agent-fleet retire a"
+            );
+        }
+    }
+
+    #[test]
+    fn the_idle_line_says_why_the_cleanup_was_refused() {
+        let mut s = finished(true);
+        let ask = json!({ "agent": A, "host": "h", "rule": crate::state::TASK_ENDED_RULE });
+        let ask = ev(75, "host:h", "retire.requested", ask);
+        s.apply(&ask);
+        let no = json!({ "agent": A, "ok": false, "outcome": "refused", "text": "2 files\nare not committed" });
+        let mut no = ev(76, "host:h", "retire.result", no);
+        no.re = Some(ask.id);
+        s.apply(&no);
+        assert_eq!(
+            line(&s),
+            "task done; the cleanup was refused: 2 files are not committed"
+        );
+    }
+
+    /// What the state keeps of it ends with the task's return, the life and the snapshot.
+    #[test]
+    fn what_it_gave_back_is_kept_for_this_life_and_until_it_has_it_again() {
+        let mut s = fleet();
+        assign(&mut s, 2, LEAD, A);
+        release(&mut s, 20, A);
+        assert!(!s.given_back[A][T].by_lead);
+        let mut json = serde_json::to_value(&s).unwrap();
+        let back: State = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.given_back, s.given_back);
+        for new in ["given_back", "lead_work"] {
+            json.as_object_mut().unwrap().remove(new);
+        }
+        let old: State = serde_json::from_value(json).unwrap();
+        assert!(old.given_back.is_empty() && old.lead_work.is_empty());
+        let mut down = s.clone();
+        down.apply(&ev(30, "host:h", "agent.down", json!({ "agent": A })));
+        assert!(down.given_back.is_empty());
+        assign(&mut s, 31, LEAD, A);
+        assert!(s.given_back.is_empty());
+    }
+
+    /// The last look before the close: the one that took the task over gave it up meanwhile.
+    #[test]
+    fn a_task_that_is_nobodys_again_before_the_close_stops_it() {
+        let mut s = fleet();
+        assign(&mut s, 2, LEAD, A);
+        release(&mut s, 20, A);
+        assign(&mut s, 21, LEAD, B);
+        rest(&mut s);
+        for by_lead in [true, false] {
+            assert!(crate::work_ended::ended(&s, A, by_lead).is_ok());
+        }
+        release(&mut s, 70, B);
+        assert!(crate::work_ended::ended(&s, A, false).is_err());
+        assert!(crate::work_ended::ended(&s, A, true).is_ok(), "its lead's");
+    }
+
+    /// #3010: it gave its task up itself. Its lead's retire goes, the cleanup keeps it; what else
+    /// keeps an agent still does.
+    #[test]
+    fn a_task_it_gave_up_itself_does_not_hold_its_leads_retire() {
+        let gave = || {
+            let mut s = fleet();
+            assign(&mut s, 2, LEAD, A);
+            release(&mut s, 20, A);
+            tree(&mut s, HEAD);
+            rest(&mut s);
+            s
+        };
+        let mut s = gave();
+        assert_eq!(missing(&s), "");
+        assert!(!taken(&s) && cleanup_leaves(&s, A, at(90)));
+        assert_eq!(crate::work_ended::nobodys(&s, A), [T]);
+        // The host's looks before the close.
+        assert_eq!(crate::retire::stale(&s, &asked_by(&s, LEAD)), None);
+        assert!(crate::retire::stale(&s, &asked_by(&s, "host:h")).is_some());
+        // Ended with nobody on it: nothing is left to give on.
+        let mut e = ev(70, "host:h", "task.state", json!({ "state": "completed" }));
+        e.task = Some(T.into());
+        s.apply(&e);
+        assert_eq!(missing(&s), "");
+        assert!(crate::work_ended::nobodys(&s, A).is_empty());
+
+        let mut holds = gave();
+        let mut e = ev(21, LEAD, "task.assigned", json!({ "agent": A }));
+        e.task = Some("task:r/2".into());
+        holds.apply(&e);
+        assert!(
+            missing(&holds).contains("1 open task"),
+            "{}",
+            missing(&holds)
+        );
+        let mut pr = gave();
+        ready(&mut pr);
+        assert!(missing(&pr).contains("is open"), "{}", missing(&pr));
+        let mut job = gave();
+        job.agents.get_mut(A).unwrap().bg_job = true;
+        assert!(missing(&job).contains("job"), "{}", missing(&job));
+        let mut asked = gave();
+        says(&mut asked, 70, LEAD, "ASK", true);
+        assert!(missing(&asked).contains("not answered"));
+        let mut unread = gave();
+        says(&mut unread, 70, B, "ASK", false);
+        assert!(missing(&unread).contains("unread"));
+    }
+
+    /// The rule's ask of `a`, written at minute 90 by `by`.
+    fn asked_by(s: &State, by: &str) -> crate::retire_state::Retire {
+        let ask = json!({ "agent": A, "host": "h", "rule": crate::state::TASK_ENDED_RULE });
+        crate::retire_state::Retire::requested(
+            serde_json::from_value(ask).unwrap(),
+            by.into(),
+            "r".into(),
+            at(90),
+            Some(s.agents[A].life.clone()),
+        )
+    }
+
+    /// #2981: let go for its merge, which the state stops to prove between the ask and the
+    /// close: both last looks keep it, whatever GitHub says.
+    #[test]
+    fn a_merge_the_state_no_longer_proves_stops_the_close() {
+        let mut s = fleet();
+        ready(&mut s);
+        ended(&mut s, Some(LATER));
+        tree(&mut s, HEAD);
+        rest(&mut s);
+        let mut moved = s.clone();
+        tree(&mut moved, LATER);
+        let mut gone = s.clone();
+        gone.prs.clear();
+        for by in [LEAD, "host:h"] {
+            let stale = |s: &State| crate::retire::stale(s, &asked_by(s, by));
+            assert_eq!(stale(&s), None, "{by}: it goes for its merge");
+            for (what, s) in [("another head", &moved), ("no pull request", &gone)] {
+                let why = stale(s).unwrap_or_else(|| panic!("{by}, {what}: not stale"));
+                assert!(why.contains("no task that ended"), "{by}, {what}: {why}");
+                let by_lead = by == LEAD;
+                let kept = crate::retire::merged_pr_keeps(s, A, by_lead, &|_, _| {
+                    Ok(vec![crate::forge::Pr {
+                        branch: "a".into(),
+                        state: "MERGED".into(),
+                        tip: HEAD.into(),
+                        number: 7,
+                    }])
+                });
+                let why = kept.unwrap_or_else(|| panic!("{by}, {what}: it may go"));
+                assert!(why.contains("no task that ended"), "{by}, {what}: {why}");
+            }
+        }
+    }
+
+    /// A host that restarts after the pane closed takes the open retire up again: the agent is
+    /// down, what the state kept of its life is gone, and the tree's own proofs decide.
+    #[test]
+    fn one_whose_pane_closed_is_asked_for_no_ended_work_again() {
+        let mut merged = fleet();
+        ready(&mut merged);
+        ended(&mut merged, Some(LATER));
+        tree(&mut merged, HEAD);
+        let mut given = fleet();
+        assign(&mut given, 2, LEAD, A);
+        release(&mut given, 20, A);
+        assign(&mut given, 21, LEAD, B);
+        // It has nothing that ended: only a prompt lets it go, and that ends with its life.
+        let prompt = fleet();
+        for (what, mut s) in [("merged", merged), ("given", given), ("prompt", prompt)] {
+            rest(&mut s);
+            for by in [LEAD, "host:h"] {
+                let ask = asked_by(&s, by);
+                let mut down = s.clone();
+                down.apply(&ev(91, "host:h", "agent.down", json!({ "agent": A })));
+                assert!(!down.agents.contains_key(A));
+                let not_asked = |_: &str, _: &str| Err(anyhow::anyhow!("not asked"));
+                let looks = (
+                    crate::retire::stale(&down, &ask),
+                    crate::retire::merged_pr_keeps(&down, A, by == LEAD, &not_asked),
+                );
+                assert_eq!(looks, (None, None), "{what}, {by}");
+            }
+        }
+    }
+
+    /// A status line of a host asks for nothing and rings nobody: unread, it is no waiting work,
+    /// alone or beside what else is let through. Its calls to act and an agent's FYI are.
+    #[test]
+    fn an_unread_status_line_of_a_host_holds_no_cleanup() {
+        let host = |kind| ("host:h", kind);
+        let lead = |kind| (LEAD, kind);
+        // Who may still take it: its lead, and the cleanup by itself.
+        for (unread, by_lead, by_itself) in [
+            (vec![], true, true),
+            (vec![host("FYI")], true, true),
+            (vec![host("FYI"), lead("QUESTION")], false, false),
+            (vec![host("FYI"), lead("FIX")], false, false),
+            (vec![host("FYI"), lead("INFO")], true, false),
+            (vec![host("STILL-WAITING")], false, false),
+            (vec![host("DECISION")], false, false),
+            (vec![(B, "FYI")], false, false),
+            (vec![lead("FYI")], false, false),
+        ] {
+            let mut s = fleet();
+            assign(&mut s, 2, LEAD, A);
+            let mut done = ev(20, A, "task.state", json!({ "state": "completed" }));
+            done.task = Some(T.into());
+            done.re = s.tasks[T].attempt().map(str::to_string);
+            s.apply(&done);
+            rest(&mut s);
+            for (n, (from, kind)) in unread.iter().enumerate() {
+                s.apply(&ev(70 + n as i64, from, "msg.sent", tell(kind)));
+            }
+            assert_eq!(s.unread_for(A, at(90)).len(), unread.len());
+            assert_eq!(
+                missing(&s).is_empty(),
+                by_lead,
+                "{unread:?}: {}",
+                missing(&s)
+            );
+            assert_eq!(taken(&s), by_itself, "{unread:?}");
+            // The last look before the close judges the same. It reads the real clock, so what
+            // is unread is sent anew, now.
+            let (now, mut s) = (Utc::now(), s);
+            s.mail.clear();
+            for (from, kind) in &unread {
+                let mut e = ev(70, from, "msg.sent", tell(kind));
+                e.ts = now;
+                e.id = ulid::Ulid::new().to_string();
+                s.apply(&e);
+            }
+            for (by, goes) in [(LEAD, by_lead), ("host:h", by_itself)] {
+                let mut ask = asked_by(&s, by);
+                ask.since = now;
+                let why = crate::retire::stale(&s, &ask);
+                assert_eq!(why.is_none(), goes, "{unread:?}, {by}: {why:?}");
+            }
+        }
+    }
+
+    /// Those let go for a task that ended, or as replaced, ask nothing more.
+    #[test]
+    fn a_task_that_ended_or_a_replacement_needs_no_merge_at_the_close() {
+        let mut s = fleet();
+        assign(&mut s, 2, LEAD, A);
+        let mut done = ev(20, A, "task.state", json!({ "state": "completed" }));
+        done.task = Some(T.into());
+        done.re = s.tasks[T].attempt().map(str::to_string);
+        s.apply(&done);
+        let mut replaced = fleet();
+        for sp in replaced.spawns.values_mut() {
+            sp.handoff = crate::handoff::Handoff::Replaced {
+                by: B.into(),
+                old_closed: false,
+                name: Default::default(),
+            };
+        }
+        for mut s in [s, replaced] {
+            rest(&mut s);
+            for by in [LEAD, "host:h"] {
+                assert_eq!(crate::retire::stale(&s, &asked_by(&s, by)), None, "{by}");
+                let not_asked = |_: &str, _: &str| Err(anyhow::anyhow!("not asked"));
+                let kept = crate::retire::merged_pr_keeps(&s, A, by == LEAD, &not_asked);
+                assert_eq!(kept, None, "{by}");
+            }
+        }
+    }
+
+    /// GitHub says the same as the fold, or it stays and the answer says why.
+    #[test]
+    fn its_merged_pull_request_is_proved_at_github_before_the_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-C", path, "-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "a"]);
+        git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let mut s = fleet();
+        ready(&mut s);
+        let done = json!({ "repo": "o/r", "pr": 7, "sha": head, "commit": LATER });
+        s.apply(&ev(30, LEAD, "merge.done", done));
+        tree_at(&mut s, path, &head);
+        rest(&mut s);
+        assert_eq!(missing(&s), "");
+        let pr = |number: u64, tip: &str| crate::forge::Pr {
+            branch: "a".into(),
+            state: "MERGED".into(),
+            tip: tip.into(),
+            number,
+        };
+        let keeps = |s: &State, said: Result<Vec<crate::forge::Pr>, &'static str>| {
+            let said = move |repo: &str, branch: &str| {
+                assert_eq!((repo, branch), ("o/r", "a"));
+                said.clone().map_err(|e| anyhow::anyhow!(e))
+            };
+            crate::retire::merged_pr_keeps(s, A, true, &said)
+        };
+        assert_eq!(keeps(&s, Ok(vec![pr(7, &head)])), None);
+        let why = |said| keeps(&s, said).expect("it stays");
+        assert!(why(Ok(vec![])).contains("GitHub shows no o/r#7 merged"));
+        assert!(why(Ok(vec![pr(8, &head), pr(7, LATER)])).contains("shows no"));
+        assert!(why(Err("no answer")).contains("did not say whether o/r#7 merged: no answer"));
+        git(&["commit", "-q", "--allow-empty", "-m", "y"]);
+        assert!(why(Ok(vec![pr(7, &head)])).contains("moved on"));
+        // One let go for a task asks nothing.
+        assign(&mut s, 70, LEAD, A);
+        assert_eq!(keeps(&s, Err("not asked")), None);
+    }
+
+    #[test]
+    fn a_task_given_back_that_nobody_holds_keeps_it_from_the_cleanup() {
+        let mut dropped = fleet();
+        assign(&mut dropped, 2, LEAD, A);
+        release(&mut dropped, 20, A);
+        // The next owner gives it up too.
+        let mut twice = dropped.clone();
+        assign(&mut twice, 21, LEAD, B);
+        release(&mut twice, 25, B);
+        for mut s in [dropped, twice] {
+            rest(&mut s);
+            assert_eq!(missing(&s), "", "its lead's retire goes (#3010)");
+            assert!(!taken(&s));
+        }
+    }
+
+    fn finished_with(from: &str, kind: &str) -> State {
+        let mut s = fleet();
+        assign(&mut s, 2, LEAD, A);
+        let mut done = ev(20, A, "task.state", json!({ "state": "completed" }));
+        done.task = Some(T.into());
+        done.re = s.tasks[T].attempt().map(str::to_string);
+        s.apply(&done);
+        rest(&mut s);
+        let tell = json!({ "to": A, "kind": kind, "ref": "x", "text": "thanks" });
+        s.apply(&ev(70, from, "msg.sent", tell));
+        s
+    }
+
+    #[test]
+    fn an_unread_info_of_its_lead_holds_no_retire_of_that_lead() {
+        assert_eq!(missing(&finished_with(LEAD, "INFO")), "");
+    }
+
+    #[test]
+    fn any_other_unread_message_holds_it() {
+        for (from, kind) in [
+            (LEAD, "ASK"),
+            (LEAD, "GO"),
+            (LEAD, "FIX"),
+            (B, "INFO"),
+            (ROOT, "INFO"),
+        ] {
+            let got = missing(&finished_with(from, kind));
+            assert!(got.contains("is unread"), "{from} {kind}: {got}");
         }
     }
 }

@@ -1,5 +1,6 @@
 // What a goal's page says about its way and its leads (#2823): the steps, the questions the leads
 // answer among themselves, and what they decided.
+import {Failed, usePress} from './GoalActs.tsx';
 import {useRef, useLayoutEffect, useState, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
@@ -7,13 +8,15 @@ import {Card} from '@astryxdesign/core/Card';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Text} from '@astryxdesign/core/Text';
+import {Link} from '@astryxdesign/core/Link';
+import {TextArea} from '@astryxdesign/core/TextArea';
 import {Token} from '@astryxdesign/core/Token';
 import {folded} from '../answers.ts';
 import {Composer} from '../Attach.tsx';
 import {composed, isUploading} from '../attach.ts';
 import type {Board} from '../board.ts';
 import type {GoalPage} from '../goals.ts';
-import {ago, day, short, spelled} from '../goalsView.ts';
+import {ago, brief, day, rulesAddress, short, spelled} from '../goalsView.ts';
 import type {Item} from '../inbox.ts';
 import {answers, setCard, useAnswers, useKept} from '../inboxStore.ts';
 import {Name} from '../Name.tsx';
@@ -21,7 +24,7 @@ import {Dim, Section, Words} from './goalParts.tsx';
 import {Answered, FailedPress, OnTheWay, sendFromField, useActions, useBoardTruth} from './Inbox.tsx';
 
 type Step = NonNullable<GoalPage['steps']>[number];
-const NAMES: Record<Step['is'], string> = {proposed: 'Proposed', checked: 'Checked', yes: 'Your yes', open: 'Open', close: 'Your yes to close'};
+const NAMES: Record<Step['is'], string> = {proposed: 'New goal', checked: 'Checked', yes: 'Your yes', open: 'Open', close: 'Your yes to close'};
 const HUES: Record<Step['mark'], string> = {done: 'var(--color-success)', now: 'var(--color-text-primary)', later: 'var(--color-border)'};
 
 /** What stands under a step's name. */
@@ -84,8 +87,9 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
   const actions = useActions();
   const [isOpen, setOpen] = useState(false);
   const {draft = '', files = []} = kept;
-  // Words and files stay only on a card that says `beside`, and a new board may have dropped the
-  // one the press made: every change sets it again, before the next board is read.
+  // Words and files stay only on a card that says `beside`, and a new board may have dropped the one
+  // the press made: what is typed or added here sets it in the same step (#3001), as a board drawn
+  // just before is read before this effect runs. The effect is for words another tab wrote.
   const hasWords = !!draft || files.length > 0;
   useLayoutEffect(() => {
     if (isOpen && hasWords && !kept.beside) setCard(ask.id, {beside: true});
@@ -107,7 +111,7 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
         {isOpen ? (
           <VStack gap={2} onKeyDown={sendFromField(send)}>
             <Text type="supporting" color="secondary" display="block" aria-hidden="true">Your answer</Text>
-            <Composer field={ask.id} hasNoSend onSend={send} text={{'aria-label': 'Your answer', rows: 2, onChange: event => setCard(ask.id, {draft: event.target.value})}} />
+            <Composer field={ask.id} isBeside hasNoSend onSend={send} text={{'aria-label': 'Your answer', rows: 2, onChange: event => setCard(ask.id, {beside: true, draft: event.target.value})}} />
             <Dim>{`Goes to ${short(ask.by)}, who asked. ${short(ask.to)} is told, so the question is closed for it.`}</Dim>
             <HStack gap={2} wrap="wrap">
               <Button size={size} variant="primary" label="Send" isDisabled={!composed(draft, files) || isUploading(files)} onClick={send} />
@@ -178,8 +182,70 @@ export function BetweenLeads({between, board, skew, askedAt}: {between: GoalPage
   );
 }
 
-export function DecidedByLeads({decided, writes, now}: {decided: GoalPage['decided']; writes?: boolean; now: number}) {
+/**
+ * "This was mine to decide" opens the field for what it should be. Each of its two presses says
+ * so to the lead; the field goes with the next reading of the page.
+ */
+function Claim({ask, token}: {ask: string; token: string}) {
   const {isMobile} = useAppShellMobile();
+  const size = isMobile ? ('lg' as const) : ('sm' as const);
+  const press = usePress(token);
+  const [isOpen, setOpen] = useState(false);
+  const [words, setWords] = useState('');
+  if (!isOpen) return <Button size={size} variant="secondary" label="This was mine to decide" onClick={() => setOpen(true)} />;
+  const send = (said?: string) => void press.send({do: 'claim', ask, ...(said && {words: said})});
+  return (
+    <VStack gap={1.5} width="100%" onKeyDown={e => e.key === 'Escape' && !words && setOpen(false)}>
+      <TextArea label="What should it be?" value={words} onChange={setWords} rows={2} maxLength={500} hasAutoFocus />
+      <HStack gap={2} wrap="wrap">
+        <Button size={size} variant="primary" label="Send" isDisabled={press.isOff || !words.trim()} onClick={() => send(words.trim())} />
+        <Button size={size} variant="secondary" label="Leave it, but ask me next time" isDisabled={press.isOff} onClick={() => send()} />
+      </HStack>
+      <Failed press={press} typed={words.trim()} resend={body => void press.send(body)} />
+    </VStack>
+  );
+}
+
+type Decided = NonNullable<GoalPage['decided']>[number];
+
+/** A time in a sentence: "just now" in place of "0m ago". */
+const when = (at: string, now: number) => (brief(at, now) === '0m' ? 'just now' : ago(at, now));
+
+/** Who decided, when, and by which of a lead's rows, each rule a link to the project's Rules. */
+function DecidedBy({d, project, now}: {d: Decided; project: string; now: number}) {
+  const by = `${short(d.by)}, ${when(d.at, now)}`;
+  if (!d.rule) return <Dim>{`${by}.${d.why ? ` ${d.why}` : ''}`}</Dim>;
+  return (
+    <Dim>
+      {`${by}, by the rule “`}
+      <Link href={rulesAddress(project)} type="supporting" hasUnderline>{d.rule}</Link>
+      {`”${d.why ? `: ${d.why}` : '.'}`}
+    </Dim>
+  );
+}
+
+/** What the person said of a decision, and who heard it. */
+function Claimed({d, project, now}: {d: Decided; project: string; now: number}) {
+  if (!d.claimedAt) return null;
+  const names = (d.told ?? []).map(a => (a === 'coordinator' ? 'the coordinator' : short(a)));
+  const at = when(d.claimedAt, now);
+  // Under the person's own words the time of it goes unsaid while it is now.
+  const since = at !== 'just now' ? `, ${at}` : d.claimedWords ? '' : ` ${at}`;
+  const told = names.length ? `Told ${names.join(' and ')}${since}.` : undefined;
+  return (
+    <Dim>
+      <span aria-hidden="true" style={{color: 'var(--color-success)'}}>● </span>
+      {!told
+        ? `You said this was yours, ${at}. Passed on.`
+        : d.claimedWords
+          ? `${told} The old decision holds until the lead changes it.`
+          : `You left it as it is. ${told} Next time it comes to you.`}{' '}
+      <Link href={rulesAddress(project)} type="supporting" hasUnderline>Change the rule</Link>
+    </Dim>
+  );
+}
+
+export function DecidedByLeads({decided, project, writes, token, now}: {decided: GoalPage['decided']; project: string; writes?: boolean; token: string; now: number}) {
   if (!decided?.length) return null;
   const rows: ReactNode = decided.map(d => (
     <ListItem
@@ -188,9 +254,9 @@ export function DecidedByLeads({decided, writes, now}: {decided: GoalPage['decid
       label={<Words>{d.words}</Words>}
       description={
         <VStack gap={1.5} hAlign="start">
-          <Dim>{`${short(d.by)}, ${ago(d.at, now)}.${d.why ? ` ${d.why}` : ''}`}</Dim>
-          {/* TODO(second pull request): the press that writes it. */}
-          {writes && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="This was mine to decide" />}
+          <DecidedBy d={d} project={project} now={now} />
+          {writes && d.claimable && <Claim ask={d.id} token={token} />}
+          <Claimed d={d} project={project} now={now} />
         </VStack>
       }
     />

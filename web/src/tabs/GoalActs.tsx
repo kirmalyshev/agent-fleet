@@ -8,6 +8,7 @@ import {Card} from '@astryxdesign/core/Card';
 import {Dialog} from '@astryxdesign/core/Dialog';
 import {DropdownMenu} from '@astryxdesign/core/DropdownMenu';
 import {Icon} from '@astryxdesign/core/Icon';
+import {Link} from '@astryxdesign/core/Link';
 import {HStack, Layout, LayoutContent, LayoutFooter, LayoutHeader, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Selector} from '@astryxdesign/core/Selector';
@@ -17,6 +18,8 @@ import {useToast} from '@astryxdesign/core/Toast';
 import {Ellipsis} from 'lucide-react';
 import {pressId} from '../answers.ts';
 import {ExtLink} from '../ExtLink.tsx';
+import {TextInput} from '@astryxdesign/core/TextInput';
+import {RadioList, RadioListItem} from '@astryxdesign/core/RadioList';
 import {cardOf, keepWords, useKept, wordsArrived, wordsPlace} from '../inboxStore.ts';
 import {MAX_CHARS, type Compare, type GoalPage, type GoalPress, type Run} from '../goals.ts';
 import {answered, postPress, pressed, type Answered, type PressBody, type Pressing} from '../goalsPress.ts';
@@ -61,7 +64,7 @@ export function usePress(token: string) {
 export type Press = ReturnType<typeof usePress>;
 
 /** A press the hub did not take. `again`: a button to repeat it, where the first one is gone or moved. */
-export function Failed({press, again = true, onClose}: {press: Press; again?: boolean; onClose?: () => void}) {
+export function Failed({press, again = true, lead, onClose, typed, resend}: {press: Press; again?: boolean; lead?: string; onClose?: () => void; /** The words in the field now, and how a press with them is sent: “Try again” never sends older ones. */ typed?: string; resend?: (body: PressBody) => void}) {
   const {isMobile} = useAppShellMobile();
   if (press.state.at !== 'failed') return null;
   const {error, newest} = press.state;
@@ -70,12 +73,38 @@ export function Failed({press, again = true, onClose}: {press: Press; again?: bo
   if (has && onClose) {
     return <Banner status="error" title={`Not given: ${short(has[1]!)} leads this goal already.`} endContent={<Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Close" onClick={onClose} />} />;
   }
+  const {body} = press.state;
+  const words = 'words' in body && body.words && resend ? typed : undefined;
+  // With the field emptied there is nothing to send again: the buttons beside it say the rest.
+  const retry = !again || words === '' ? undefined : words === undefined ? press.retry : () => resend!({...body, words} as PressBody);
+  return <NotSaved lead={lead} error={error} words={newest && `The words now, version ${newest.version}: “${newest.text}”`} onRetry={retry} />;
+}
+
+/** The hub's reasons that a person cannot act on as they are worded. Any other stays as it says it.
+ *  `isFinal`: the same press cannot succeed, so it is not offered again. */
+function plain(error: string): {title: string; at?: string; isFinal?: true; isHosts?: true} | undefined {
+  if (error === 'this release does not write that yet') return {title: 'Not sent: this version of agent-fleet cannot do it yet.', isFinal: true};
+  const older = /^update agent-fleet on (.+) first: it runs another build than the hub$/.exec(error)?.[1]?.split(', ');
+  if (older) {
+    const names = older.map(n => `“${n}”`).join(', ');
+    return {title: `Not saved: the ${older.length > 1 ? `computers ${names} run` : `computer ${names} runs`} another version of agent-fleet. Update ${older.length > 1 ? 'them' : 'it'} first.`, isHosts: true};
+  }
+  // Of a mistake only its place is shown: other words of it may be the file's, which may hold a secret.
+  if (error.startsWith('fleet.toml cannot be read') || error === 'your settings file has a mistake') {
+    const [, line, column] = / at line (\d+), column (\d+)$/.exec(error) ?? [];
+    return {title: 'Not saved: your settings file has a mistake.', at: line && `Line ${line}, column ${column}.`};
+  }
+}
+
+export function NotSaved({error, words, onRetry, lead = 'Not saved:'}: {error: string; words?: string; onRetry?: () => void; /** What did not happen. */ lead?: string}) {
+  const {isMobile} = useAppShellMobile();
+  const said = plain(error);
   return (
     <Banner
       status="error"
-      title={`Not saved: ${error}`}
-      description={newest && `The words now, version ${newest.version}: “${newest.text}”`}
-      endContent={again ? <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Try again" onClick={press.retry} /> : undefined}
+      title={said?.title ?? `${lead} ${error}`}
+      description={said?.isHosts ? <Link href="#hosts" type="supporting" hasUnderline>Hosts</Link> : said?.at ?? words}
+      endContent={onRetry && !said?.isFinal ? <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Try again" onClick={onRetry} /> : undefined}
     />
   );
 }
@@ -110,6 +139,25 @@ export const hasLead = (goal: Pick<GoalPage, 'lead'>) => !!goal.lead && !goal.le
 type WindowProps = {goal: GoalPage; token: string; onClose: () => void};
 /** What rewording and accepting read of a goal: a goal's page has it, and so can a line of the Inbox. */
 export type Wording = Pick<GoalPage, 'id' | 'phase' | 'lead'> & {words: {version: number; text: string; known?: string}};
+
+/** "Add a link" on a goal's page. */
+export function AddLink({goal, token, onClose}: {goal: string; token: string; onClose: () => void}) {
+  const [url, setUrl] = useState('');
+  const [title, setTitle] = useState('');
+  const [role, setRole] = useState('related');
+  const press = usePress(token);
+  const add = () => void press.send({do: 'link', goal, url: url.trim(), title: title.trim() || undefined, source: role === 'source' || undefined}, onClose);
+  return (
+    <Window title="Add a link" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Add" isOff={!url.trim()} onPress={add} /></>}>
+      <TextInput label="Link" value={url} onChange={setUrl} />
+      <TextInput label="Name" placeholder="Shown instead of the address" value={title} onChange={setTitle} />
+      <RadioList label="What it is" value={role} onChange={setRole}>
+        <RadioListItem value="source" label="Source" description="Where the goal comes from" />
+        <RadioListItem value="related" label="Related" description="Worth reading beside it" />
+      </RadioList>
+    </Window>
+  );
+}
 
 /** It stands on the words it was opened with: what somebody else writes meanwhile is shown here,
  *  and only a refusal that showed the newest words moves it on to them. */
@@ -368,7 +416,7 @@ export function ChangeAsked({goal, change, token, now}: {goal: GoalPage; change:
         </VStack>
         <Text display="block" wordBreak="break-word" style={{maxWidth: '75ch'}}><b>Why: </b>{change.why}</Text>
         <CompareWords diff={change.diff} labels={[`Now, version ${change.on}`, `After your yes, version ${change.on + 1}`]} />
-        <Failed press={press} />
+        <Failed press={press} typed={words.trim()} resend={send} />
         {isNo ? (
           <VStack gap={2}>
             <TextArea label="Why not?" value={words} onChange={draft => keepWords(place, draft ? {draft} : null)} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays as it is.' : 'The goal stays as it is.'} />
@@ -429,7 +477,7 @@ export function CloseAsked({goal, closing, token, now}: {goal: GoalPage; closing
           </VStack>
         )}
         {closing.why && <Dim>{`The lead: “${closing.why}”`}</Dim>}
-        <Failed press={press} />
+        <Failed press={press} typed={words.trim()} resend={send} />
         {isNo ? (
           <VStack gap={2}>
             <TextArea label="What is missing?" value={words} onChange={draft => keepWords(place, draft ? {draft} : null)} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays open.' : 'The goal stays open.'} />

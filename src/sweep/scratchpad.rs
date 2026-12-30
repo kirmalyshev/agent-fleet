@@ -200,12 +200,19 @@ pub(super) async fn remove_trees(
     for t in trees {
         let sizes = super::measured_sizes(t).await;
         let (size, repo) = (sizes.disk, crate::retire::repo_name(t));
-        let gone = match judge_scratch_tree(t, pr_head).await {
-            Ok(head) => super::remove_tree(t, &head).await,
+        let judged = match super::locked(t) {
+            None => judge_scratch_tree(t, pr_head).await,
+            Some(why) => Err(why),
+        };
+        let gone = match judged {
+            Ok(head) => match super::before_fleet(&t.to_string_lossy()) {
+                None => super::remove_tree(t, &head).await,
+                Some(why) => Err(why),
+            },
             Err(e) => Err(e),
         };
         if let Err(e) = gone {
-            return Err((t.clone(), e.remove_failed()));
+            return Err((t.clone(), super::not_removed(t, e)));
         }
         if rep.took(t, size) {
             rep.measured += sizes.measured();
@@ -276,6 +283,10 @@ pub async fn sweep_scratchpads(
         };
         if kept_by_name(&pad) {
             keep(rep, &pad, Keep::quiet(Phrase::KeptByName.text()));
+            continue;
+        }
+        if let Some(why) = super::folder_before_fleet(&pad) {
+            keep(rep, &pad, why);
             continue;
         }
         match &live {
@@ -416,6 +427,7 @@ pub(super) mod tests {
     fn clone_at(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         sh(dir, &["init", "-q", "-b", "main"]);
+        sh(dir, &["config", "maintenance.auto", "false"]);
         sh(dir, &["commit", "-q", "--allow-empty", "-m", "c"]);
         sh(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     }
@@ -542,6 +554,7 @@ pub(super) mod tests {
         std::fs::create_dir_all(repo.join("src")).unwrap();
         let put = |f: &str, s: &str| std::fs::write(repo.join(f), s).unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["config", "maintenance.auto", "false"]);
         put("README.md", "readme");
         put("src/lib.rs", "one");
         put("run.sh", "#!/bin/sh\n");
@@ -737,6 +750,12 @@ pub(super) mod tests {
         let r = rig();
         clone_at(&r.pad.join("a"));
         clone_at(&r.pad.join("b"));
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            run(&r, idle()).await;
+            assert!(r.pad.join("a").exists() && r.pad.join("b").exists());
+        }
+        let _line = crate::since::tests::fleet_was_first();
         let rep = run(&r, idle()).await;
         assert!(!r.pad.join("a").exists() && !r.pad.join("b").exists());
         assert!(rep.kept.is_empty(), "{rep:?}");
@@ -797,7 +816,7 @@ pub(super) mod tests {
             } else {
                 Phrase::Unpushed
             };
-            assert_eq!(rep.kept[0].2, why.text(), "{rep:?}");
+            assert_eq!(rep.kept[0].2.reason(), why.text(), "{rep:?}");
             assert!(
                 rep.kept[0].2.class() == super::super::Class::Work,
                 "{rep:?}"
@@ -834,9 +853,42 @@ pub(super) mod tests {
             &main,
             &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
         );
+        sh(&tree, &["worktree", "lock", "--reason", "mine", "."]);
+        let rep = run(&r, idle()).await;
+        assert!(tree.exists(), "{rep:?}");
+        assert_eq!(&*rep.kept[0].2, "locked: mine", "{rep:?}");
+        sh(&tree, &["worktree", "unlock", "."]);
         let rep = run(&r, idle()).await;
         assert!(!tree.exists(), "{rep:?}");
         assert!(!main.join(".git/worktrees/wt").exists(), "{rep:?}");
+    }
+
+    /// #2965, #2968: each keeps it alone.
+    #[tokio::test]
+    async fn a_locked_worktree_from_before_the_fleet_stays_by_either_reason() {
+        let r = rig();
+        let main = r.root.parent().unwrap().join("main");
+        clone_at(&main);
+        let tree = r.pad.join("wt");
+        let path = tree.to_str().unwrap();
+        sh(&main, &["worktree", "add", "-q", "--detach", path]);
+        sh(&tree, &["worktree", "lock", "--reason", "mine", "."]);
+        let remove = async || {
+            let mut rep = Report::default();
+            let trees = [tree.clone()];
+            remove_trees(&trees, no_pr, &mut rep).await.map_err(|e| e.1)
+        };
+        {
+            let _line = crate::since::tests::fleet_comes_later();
+            assert_eq!(&*remove().await.unwrap_err(), "locked: mine");
+            sh(&tree, &["worktree", "unlock", "."]);
+            let why = remove().await.unwrap_err();
+            assert!(why.contains(Phrase::BeforeFleet.text()), "{why:?}");
+        }
+        assert!(tree.exists());
+        let _line = crate::since::tests::fleet_was_first();
+        remove().await.unwrap();
+        assert!(!tree.exists());
     }
 
     #[tokio::test]

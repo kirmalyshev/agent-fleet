@@ -141,6 +141,34 @@ fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
 }
 
 #[test]
+fn the_board_sends_who_leads_a_project_and_says_when_that_one_is_gone() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "Faster", false);
+    let b = l.board();
+    assert!(b["projects"][0].get("lead").is_none());
+    assert!(
+        b.get("writes").is_none(),
+        "the switch is off: no page offers the new"
+    );
+    let named = Known::ProjectLead(ProjectLead {
+        project: "p".into(),
+        lead: Some(IDLE.into()),
+    });
+    l.say(ROOT, named, None);
+    assert_eq!(l.board()["projects"][0]["lead"], json!({"agent": IDLE}));
+    // Named, and no such agent here: as gone as a lead of a goal.
+    let named = Known::ProjectLead(ProjectLead {
+        project: "p".into(),
+        lead: Some("agent:h/s/ghost".into()),
+    });
+    l.say(ROOT, named, None);
+    // Everywhere it is nobody, as the questions go.
+    assert!(l.board()["projects"][0].get("lead").is_none());
+    assert!(l.page("goal:a").get("projectLead").is_none());
+    assert!(project_lead(&l.s, "p", l.at).is_none());
+}
+
+#[test]
 fn a_question_between_the_leads_shows_until_the_coordinator_is_rung_and_after() {
     let mut l = Log::new();
     l.goal(LEAD, "goal:a", "Faster", false);
@@ -162,6 +190,27 @@ fn a_question_between_the_leads_shows_until_the_coordinator_is_rung_and_after() 
         .map(|s| s["is"].clone())
         .collect();
     assert_eq!(marks, ["proposed", "yes", "open", "close"]);
+}
+
+#[test]
+fn a_leads_decision_the_person_claimed_says_when() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "Faster", false);
+    l.task("task:p/1", Some("goal:a"));
+    let q = json!({"question": "keep it?", "addressee": LEAD});
+    let q = Known::AskRaised(serde_json::from_value(q).unwrap());
+    let ask = l.say(IDLE, q, Some("task:p/1"));
+    let a = json!({"answer": "yes", "msg": "m"});
+    let a = Known::AskAnswered(serde_json::from_value(a).unwrap());
+    let answer = l.say_re(LEAD, a, Some(ask));
+    let page = l.page("goal:a");
+    assert_eq!(page["decided"][0]["claimable"], true);
+    assert!(page["decided"][0].get("claimedAt").is_none());
+    let claim = Known::DecisionClaimed(Default::default());
+    l.say_re(crate::event::BOARD_ACTOR, claim, Some(answer));
+    let page = l.page("goal:a");
+    assert!(page["decided"][0].get("claimable").is_none());
+    assert!(page["decided"][0]["claimedAt"].is_string(), "{page}");
 }
 
 #[test]
@@ -326,6 +375,7 @@ impl Log {
             why: None,
             addressee: None,
             passes: vec![],
+            merge_yes: None,
         });
         self.say(LEAD, ask, Some(task));
     }
@@ -546,4 +596,78 @@ fn a_dropped_proposals_tasks_stay_as_work_with_no_goal() {
     });
     l.say(BOARD_ACTOR, closed, None);
     assert_eq!(l.board()["projects"][0]["noGoal"]["open"], 1);
+}
+
+#[test]
+fn a_lead_handed_over_without_its_name_is_not_gone_and_its_successor_is_named() {
+    const OLD: &str = "agent:h/s/old";
+    const NEW: &str = "agent:h/s/new";
+    let mut l = Log::new();
+    let spawn = |l: &mut Log, agent: &str, replaces: Option<&str>| {
+        let r = json!({"name": crate::agent_id::short(agent), "agent": agent, "host": "h",
+            "session": "s", "repo": "o/r", "branch": "b", "profile": "p", "brief": "x",
+            "why": "t", "level": "domain-lead", "replaces": replaces});
+        let r = Known::SpawnRequested(Box::new(serde_json::from_value(r).unwrap()));
+        l.say("host:h", r, None)
+    };
+    let answer = |l: &mut Log, agent: &str, request: String, ok: bool| {
+        let r = json!({"agent": agent, "ok": ok, "pane": "w"});
+        let r = Known::SpawnResult(serde_json::from_value(r).unwrap());
+        l.say_re("host:h", r, Some(request));
+    };
+    let up = |l: &mut Log, agent: &str| {
+        let up = json!({"agent": agent, "host": "h", "state": "idle"});
+        let up = Known::AgentUp(serde_json::from_value(up).unwrap());
+        l.say("host:h", up, None);
+        let role = json!({"agent": agent, "level": "domain-lead", "lead": ROOT});
+        let role = Known::AgentRole(serde_json::from_value(role).unwrap());
+        l.say("host:h", role, None);
+    };
+    let asked = spawn(&mut l, OLD, None);
+    answer(&mut l, OLD, asked, true);
+    up(&mut l, OLD);
+    l.goal(BOARD_ACTOR, "goal:a", "A", false);
+    l.given("goal:a", OLD);
+    let named = Known::ProjectLead(ProjectLead {
+        project: "p".into(),
+        lead: Some(OLD.into()),
+    });
+    l.say(ROOT, named, None);
+    let gone = |l: &Log| crate::lead_advice::gone_leads(&l.s, l.at);
+
+    // Asked, and the replacement is not up yet: the old one down is no lead lost.
+    let asked = spawn(&mut l, NEW, Some(OLD));
+    let started = json!({"agent": NEW, "run": "r1"});
+    let started = Known::SpawnStarted(serde_json::from_value(started).unwrap());
+    l.say_re("host:h", started, Some(asked.clone()));
+    l.down(OLD);
+    l.at += Duration::hours(2);
+    let mut waiting = Log {
+        s: l.s.clone(),
+        at: l.at,
+    };
+    assert!(gone(&l).is_empty(), "{:?}", gone(&l));
+    // A handover that failed is under way no more.
+    answer(&mut waiting, NEW, asked.clone(), false);
+    waiting.at += Duration::hours(2);
+    assert_eq!(gone(&waiting).keys().collect::<Vec<_>>(), [OLD]);
+
+    answer(&mut l, NEW, asked, true);
+    up(&mut l, NEW);
+    l.at += Duration::hours(2);
+    assert!(gone(&l).is_empty(), "{:?}", gone(&l));
+    let page = l.page("goal:a");
+    assert_eq!(page["projectLead"], json!({"agent": NEW}));
+    assert_eq!(page["lead"]["agent"], NEW);
+    assert!(page["lead"].get("gone").is_none());
+    assert_eq!(project_lead(&l.s, "p", l.at).unwrap().agent, NEW);
+    let found = crate::doctor::findings(&l.s, l.at);
+    let text = format!("{found:?}");
+    assert!(!text.contains("still leads"), "{text}");
+
+    // The successor gone too: one ring, and it is the one named.
+    l.down(NEW);
+    l.at += Duration::hours(2);
+    assert_eq!(gone(&l).keys().collect::<Vec<_>>(), [NEW]);
+    assert_eq!(gone(&l)[NEW].len(), 2);
 }

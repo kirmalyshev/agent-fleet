@@ -285,9 +285,14 @@ impl Cost {
         self.off_list_why.extend(o.off_list_why.iter().cloned());
     }
 
+    /// Whether every token of it has a list price.
+    pub fn is_whole(&self) -> bool {
+        self.short.is_empty() && self.off_list == 0
+    }
+
     /// The figure as it is shown. `partial` says that counts are missing from the sum.
     pub fn words(&self, partial: bool) -> String {
-        let whole = !partial && self.short.is_empty() && self.off_list == 0;
+        let whole = !partial && self.is_whole();
         if whole {
             return dollars(self.usd);
         }

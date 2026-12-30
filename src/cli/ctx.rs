@@ -51,6 +51,7 @@ impl tui::Fleet for Ctx {
             text: text.to_string(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
         self.write(Envelope::new(
             self.me().await?,
@@ -62,6 +63,19 @@ impl tui::Fleet for Ctx {
 
     async fn answer(&self, ask: &str, text: &str, approve: bool) -> Result<String> {
         self.client()?.answer(ask, text, approve).await
+    }
+
+    fn open_page(&self, address: &str) -> Option<std::sync::mpsc::Receiver<bool>> {
+        // An editor's Remote SSH sets `$BROWSER` to a helper that opens it on the person's side.
+        let helper = std::env::var("BROWSER").is_ok_and(|b| !b.trim().is_empty());
+        if !helper && !super::remote_board::screen_here() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let address = address.to_string();
+        // Some openers end only with the browser.
+        std::thread::spawn(move || tx.send(ui::open_in_browser(&address).is_ok()));
+        Some(rx)
     }
 
     fn cli(&self) -> Vec<String> {
@@ -82,8 +96,14 @@ impl tui::Fleet for Ctx {
         &self.cli.instance
     }
 
-    fn hub(&self) -> String {
-        self.cli.hub.clone().unwrap_or_else(|| self.paths.hub_url())
+    async fn hub(&self) -> String {
+        match self.hub_in_use().await {
+            Ok(hub) => hub,
+            Err(_) => {
+                let all = self.hubs();
+                all.split(',').next().unwrap_or_default().trim().into()
+            }
+        }
     }
 
     fn host(&self) -> String {
@@ -118,6 +138,42 @@ impl tui::Fleet for Ctx {
                 dirs.push(self.paths.dir.clone());
                 worktree::no_fleet_files(&dirs)
             })
+    }
+}
+
+/// The terminal app over `fleets` (`tui::run`), alone on its screen: a line this process writes to
+/// stderr meanwhile would scroll it away (#2982).
+pub(crate) async fn screen(fleets: &[Ctx], on: usize) -> Result<()> {
+    let _quiet = Quiet::new()?;
+    tui::run(fleets, on).await
+}
+
+/// Stderr leads nowhere while this lives, if it is a terminal: one sent to a file still gets
+/// every line. A panic is still shown.
+struct Quiet(std::sync::Arc<std::os::fd::OwnedFd>);
+
+impl Quiet {
+    fn new() -> Result<Option<Self>> {
+        use std::io::IsTerminal as _;
+        let stderr = std::io::stderr();
+        if !stderr.is_terminal() {
+            return Ok(None);
+        }
+        let kept = std::sync::Arc::new(rustix::io::fcntl_dupfd_cloexec(&stderr, 3)?);
+        let nowhere = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+        let (before, back) = (std::panic::take_hook(), kept.clone());
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = rustix::stdio::dup2_stderr(&back);
+            before(info);
+        }));
+        rustix::stdio::dup2_stderr(&nowhere)?;
+        Ok(Some(Self(kept)))
+    }
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        let _ = rustix::stdio::dup2_stderr(&self.0);
     }
 }
 
@@ -219,6 +275,20 @@ impl Ctx {
         host_name(&self.cli)
     }
 
+    /// The hub's address as it was given: one, or a list.
+    fn hubs(&self) -> String {
+        self.cli.hub.clone().unwrap_or_else(|| self.paths.hub_url())
+    }
+
+    /// The address a browser takes: of a list, the one that answers.
+    pub(crate) async fn hub_in_use(&self) -> Result<String> {
+        let hub = self.hubs();
+        if !hub.contains(',') {
+            return Ok(hub);
+        }
+        Ok(self.client()?.hub_url().await.to_string())
+    }
+
     pub(crate) fn client(&self) -> Result<Client> {
         let token_file = self
             .cli
@@ -228,8 +298,9 @@ impl Ctx {
         // A sealed host's token is its own hub's: a token file named for this dir is read
         // instead (`other_instances`).
         let named = self.cli.token_file.as_ref() == Some(&self.paths.token());
-        Ok(Client::new(
-            &self.cli.hub.clone().unwrap_or_else(|| self.paths.hub_url()),
+        Ok(Client::keeping(
+            &self.cli.hubs,
+            &self.hubs(),
             match crate::hostseal::held().filter(|_| !named) {
                 Some(t) => t.to_string(),
                 None => client::read_token(&token_file)?,
@@ -512,29 +583,36 @@ impl Ctx {
         })
     }
 
+    /// Prints what became of a write; the terminal app says it in its own line.
+    fn wrote(&self, line: &str) {
+        if !matches!(self.cli.cmd, Cmd::Tui { .. }) {
+            println!("{line}");
+        }
+    }
+
     pub(crate) async fn write(&self, e: Envelope<Known>) -> Result<String> {
         let (ty, id) = (e.body.type_name(), e.id.clone());
         // A handoff request is a state-machine move: it is decided against the hub's present
         // and never spooled into a future the table may already have moved on (#640).
         if matches!(&e.body, Known::SpawnRequested(r) if r.replaces.is_some()) {
             let duplicate = self.client()?.write_exclusive(&e).await?;
-            println!(
+            self.wrote(&format!(
                 "{ty} {id}{}",
                 if duplicate {
                     " (already in the log)"
                 } else {
                     ""
                 }
-            );
+            ));
             return Ok(id);
         }
-        match self.client()?.write(&e).await? {
-            Sent::Accepted { duplicate: false } => println!("{ty} {id}"),
-            Sent::Accepted { duplicate: true } => println!("{ty} {id} (already in the log)"),
+        self.wrote(&match self.client()?.write(&e).await? {
+            Sent::Accepted { duplicate: false } => format!("{ty} {id}"),
+            Sent::Accepted { duplicate: true } => format!("{ty} {id} (already in the log)"),
             Sent::Spooled(why) => {
-                println!("{ty} {id} spooled ({why}); replays on the next write")
+                format!("{ty} {id} spooled ({why}); replays on the next write")
             }
-        }
+        });
         Ok(id)
     }
 
@@ -614,7 +692,7 @@ impl Ctx {
     pub(crate) async fn write_unspooled(&self, e: &Envelope<Known>) -> Result<String> {
         let (ty, id) = (e.body.type_name(), e.id.clone());
         self.client()?.write_unspooled(e).await?;
-        println!("{ty} {id}");
+        self.wrote(&format!("{ty} {id}"));
         Ok(id)
     }
 
@@ -675,14 +753,27 @@ pub(crate) fn attributions(own: &std::path::Path) -> Result<crate::sweep::Attrib
 }
 
 /// The checkout of every repository connected on this machine: the `[repos]` of `own`'s
-/// fleet.toml and of every other instance's.
+/// fleet.toml and of every other instance's, and the `--repo` flags of their hosts.
 pub(crate) fn connected(own: &str) -> Result<Vec<std::path::PathBuf>> {
     let dirs = Paths::instance_dirs().context("the instances cannot be listed")?;
+    let instances = dirs.into_iter().map(|(name, data)| {
+        let config = crate::fleet_config::machine_dir(&name);
+        (std::path::PathBuf::from(data), config)
+    });
+    let mut all = served_by(instances)?;
+    if let Some(dir) = crate::fleet_config::machine_dir(own) {
+        all.extend(fleet_config::registered(&dir)?.into_values());
+    }
+    Ok(all)
+}
+
+/// What the instances with these data and config folders serve.
+fn served_by(
+    instances: impl Iterator<Item = (std::path::PathBuf, Option<std::path::PathBuf>)>,
+) -> Result<Vec<std::path::PathBuf>> {
     let mut all = Vec::new();
-    for name in dirs.iter().map(|(name, _)| name.as_str()).chain([own]) {
-        if let Some(dir) = crate::fleet_config::machine_dir(name) {
-            all.extend(crate::fleet_config::registered(&dir)?.into_values());
-        }
+    for (data, config) in instances {
+        all.extend(crate::fleet_config::served(&data, config.as_deref())?.into_values());
     }
     Ok(all)
 }
@@ -739,6 +830,51 @@ mod tests {
             files.push(read);
             assert!(!not_an_instance(dir(&files).path()), "{read:?}");
         }
+    }
+
+    /// #3060: `--repo` connects as `[repos]` does, for the hosts of the other instances too.
+    #[tokio::test]
+    async fn a_repository_served_by_a_flag_alone_is_connected_for_every_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let [flags, toml] = ["flags", "toml"].map(|n| dir.path().join(n));
+        let flag = [("o/flag".to_string(), "/co/flag".into())].into();
+        let _held = fleet_config::note_flags(&flags, &flag).await.unwrap();
+        std::fs::create_dir(&toml).unwrap();
+        let file = toml.join("fleet.toml");
+        std::fs::write(&file, "[repos]\n\"o/toml\" = \"/co/toml\"\n").unwrap();
+        let all = || {
+            let own = (toml.clone(), Some(toml.clone()));
+            served_by([(flags.clone(), None), own].into_iter())
+        };
+        let want: Vec<std::path::PathBuf> = vec!["/co/flag".into(), "/co/toml".into()];
+        assert_eq!(all().unwrap(), want);
+        std::fs::write(&file, "[repos").unwrap();
+        assert!(all().is_err(), "one that cannot be read is no empty one");
+    }
+
+    #[tokio::test]
+    async fn the_board_opens_at_the_hub_in_use_and_not_at_the_list() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = format!("http://{}", listener.local_addr().unwrap());
+        let answers = tokio::spawn(async move {
+            while let Ok((mut one, _)) = listener.accept().await {
+                let _ = one.read(&mut [0; 2048]).await;
+                let _ = (one.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")).await;
+            }
+        });
+        let down = "http://127.0.0.1:1";
+        for (list, used) in [
+            (format!("{down}, {up}/"), &*up),
+            (up.clone(), &up),
+            // None answers: one address all the same.
+            (format!("{down},http://127.0.0.1:2"), down),
+        ] {
+            let ctx = ctx_with_replica(dir.path(), &list, &["tui"]);
+            assert_eq!(tui::Fleet::hub(&ctx).await, used, "{list}");
+        }
+        answers.abort();
     }
 
     #[tokio::test]

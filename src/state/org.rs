@@ -11,8 +11,9 @@ pub const RENAME: &str = "rename";
 
 /// The state fields that hold what a session said, was told and left of its presence: all that a
 /// herdr pane renamed for a while leaves under the other name (#1533).
-const SESSION_RECORDS: [&str; 14] = [
+const SESSION_RECORDS: [&str; 15] = [
     "mail",
+    "owed",
     "recent_tells",
     "escalated",
     "reports",
@@ -38,6 +39,14 @@ impl State {
     /// host that follows renames; written by the agent itself, its lead chain, its own domain's
     /// lead or the root coordinator.
     pub fn refuses_rename(&self, e: &Event) -> Option<String> {
+        let is_one = matches!(&e.body, Body::Known(Known::AgentRenamed(r)) if r.rule == RENAME);
+        self.against_rename(e)
+            .or_else(|| is_one.then(|| self.unreadable()).flatten())
+    }
+
+    /// `refuses_rename` but for a state that does not read back: the fold learns that from
+    /// `rename`, and does not write and read the whole state twice.
+    fn against_rename(&self, e: &Event) -> Option<String> {
         let Body::Known(Known::AgentRenamed(r)) = &e.body else {
             return None;
         };
@@ -51,7 +60,6 @@ impl State {
             return Some(why);
         }
         self.refuses_renamer(&e.actor.id, from)
-            .or_else(|| self.unreadable())
     }
 
     /// Why no rename can be folded now: `rename` rewrites the state through its wire shape, and
@@ -445,7 +453,7 @@ impl State {
         // agent's last session; an idle episode's `#unmanaged` key; `HostUpdate::Current`).
         let mut agents = std::mem::take(&mut self.agents);
         let mut idle = std::mem::take(&mut self.idle);
-        let updates = std::mem::take(&mut self.updates);
+        let mut updates = std::mem::take(&mut self.updates);
         let mut tokens = std::mem::take(&mut self.tokens);
         let restore = |s: &mut State, agents, idle, updates, tokens| {
             s.tokens = tokens;
@@ -453,6 +461,26 @@ impl State {
             s.idle = idle;
             s.updates = updates;
         };
+        // They are no part of the trip below, and have to read back too.
+        let apart = State {
+            agents,
+            idle,
+            updates,
+            tokens,
+            ..State::default()
+        };
+        let unread = apart.unreadable();
+        State {
+            agents,
+            idle,
+            updates,
+            tokens,
+            ..
+        } = apart;
+        if let Some(why) = unread {
+            restore(self, agents, idle, updates, tokens);
+            return Err(why);
+        }
         // ponytail: a whole-state round trip per rename; renames are rare.
         let back = serde_json::to_value(&*self).and_then(|mut v| {
             swap(&mut v, from, to);
@@ -887,6 +915,12 @@ impl State {
         out
     }
 
+    /// Whether `from` is a lead above `agent`, or the coordinator.
+    pub(crate) fn above(&self, from: &str, agent: &str) -> bool {
+        let from = self.current(from);
+        from != agent && (self.chain(agent).contains(&from) || self.coordinator() == Some(from))
+    }
+
     /// `from` is `agent`'s recorded lead, or the coordinator when it has none.
     pub(crate) fn is_lead_of(&self, from: &str, agent: &str) -> bool {
         let lead = self.roles.get(agent).and_then(|r| r.lead.as_deref());
@@ -907,10 +941,10 @@ impl State {
             // `agent-fleet rename`: the live agent and everything that names it move to the new
             // id, in its incarnation (#711).
             Known::AgentRenamed(d) if d.rule == RENAME => {
-                if self.refuses_rename(e).is_none()
+                if self.against_rename(e).is_none()
                     && let Some(from) = &d.from
                 {
-                    // Refused above when the state does not read back.
+                    // Changes nothing when the state does not read back.
                     let _ = self.rename(from, &d.agent);
                 }
             }
@@ -1031,6 +1065,7 @@ mod tests {
             text: "t".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let mut s = State::default();
         s.apply(&at(0, sent));
@@ -1326,6 +1361,21 @@ mod tests {
             .into_event(),
         );
         assert_eq!(s.roles["agent:h/s/x"].level, Level::DomainLead);
+    }
+
+    /// #2797: what an agent gave back, and its lead's last work for it, follow its new name.
+    #[test]
+    fn a_rename_takes_along_what_an_agent_gave_back() {
+        let mut s = State::default();
+        let (at, by_lead) = (chrono::Utc::now(), true);
+        let back = crate::state::GivenBack { by_lead, at };
+        let of = std::collections::BTreeMap::from([("task:p/1".to_string(), back)]);
+        s.given_back.insert("agent:h/s/x".into(), of.clone());
+        s.lead_work.insert("agent:h/s/x".into(), at);
+        s.rename("agent:h/s/x", "agent:h/s/y").unwrap();
+        assert_eq!(s.given_back.get("agent:h/s/y"), Some(&of));
+        assert_eq!(s.lead_work.get("agent:h/s/y"), Some(&at));
+        assert!(!s.given_back.contains_key("agent:h/s/x"));
     }
 
     /// `agent-fleet rename` as `by` writes it.

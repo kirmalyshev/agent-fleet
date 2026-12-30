@@ -95,7 +95,8 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
         );
     }
     out.extend(mode_findings(checkouts, machine));
-    out.extend(decide_findings(checkouts, machine));
+    let on = crate::writers::WRITERS_ON;
+    out.extend(decide_findings(checkouts, machine, on));
     out
 }
 
@@ -115,6 +116,8 @@ pub(crate) struct Modes {
     pub theirs: Option<String>,
     /// The machine's own section for this repository has a `mode`: the person has said which.
     pub own: bool,
+    /// `[merge] host` as it counts for this repository: the computer its merges run on.
+    pub host: Option<String>,
     /// Why the repository's file is not read; `held` is then `yours`.
     pub unread: Option<anyhow::Error>,
 }
@@ -124,13 +127,18 @@ pub(crate) fn modes(repo: &str, checkout: &Path, machine: &Path) -> anyhow::Resu
     let yours = under.mode.clone();
     let section = under.under.section.as_ref();
     let own = section.is_some_and(|s| s.contains_key("mode"));
+    let mut host = under.host.clone();
     let read = on_base(checkout).map(|src| {
         let table = super::merge_table(&src)?;
         let theirs = table.get("mode").and_then(toml::Value::as_str);
-        anyhow::Ok((super::of_base(&src, &under)?.mode, theirs.map(String::from)))
+        let base = super::of_base(&src, &under)?;
+        anyhow::Ok((base.mode, base.host, theirs.map(String::from)))
     });
     let (held, theirs, unread) = match read {
-        Some(Ok((held, theirs))) => (held, theirs, None),
+        Some(Ok((held, there, theirs))) => {
+            host = there;
+            (held, theirs, None)
+        }
         Some(Err(e)) => (yours.clone(), None, Some(e)),
         None => (yours.clone(), None, None),
     };
@@ -139,25 +147,38 @@ pub(crate) fn modes(repo: &str, checkout: &Path, machine: &Path) -> anyhow::Resu
         yours,
         theirs,
         own,
+        host,
         unread,
     })
 }
 
-/// `[decide]` is read and nothing acts on it yet (#2823): who sets it is told so.
-fn decide_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<Finding> {
-    let sets = |src: String| {
-        src.parse::<toml::Table>()
-            .is_ok_and(|t| t.contains_key("decide"))
+/// `[decide]` (#2823). Until the release turns it on, nothing acts on it and who sets it is
+/// told so; after, a word or key that no row reads is named.
+fn decide_findings(
+    checkouts: &BTreeMap<String, PathBuf>,
+    machine: &Path,
+    on: bool,
+) -> Vec<Finding> {
+    let said = |src: String| match on {
+        true => crate::decide::unknown_words(&src),
+        false => {
+            let sets = src
+                .parse::<toml::Table>()
+                .is_ok_and(|t| t.contains_key("decide"));
+            let why =
+                "[decide] has no effect in this release: who decides what stays as it is today";
+            sets.then(|| why.to_string())
+        }
     };
-    let said = "[decide] has no effect in this release: who decides what stays as it is today";
-    let wide = std::fs::read_to_string(machine.join("fleet.toml")).is_ok_and(sets);
-    let mut out: Vec<Finding> = (wide.then(|| finding("fleet-rules", "decide", said.into())))
+    let wide = std::fs::read_to_string(machine.join("fleet.toml")).ok();
+    let mut out: Vec<Finding> = (wide.and_then(said))
+        .map(|why| finding("fleet-rules", "decide", why))
         .into_iter()
         .collect();
-    let theirs = checkouts
-        .iter()
-        .filter(|(_, dir)| on_base(dir).is_some_and(sets));
-    out.extend(theirs.map(|(repo, _)| finding("fleet-rules", repo, said.into())));
+    out.extend(checkouts.iter().filter_map(|(repo, dir)| {
+        let why = on_base(dir).and_then(said)?;
+        Some(finding("fleet-rules", repo, why))
+    }));
     out
 }
 
@@ -210,13 +231,46 @@ mod tests {
     #[test]
     fn a_decide_table_is_said_to_have_no_effect() {
         let d = tempfile::tempdir().unwrap();
-        assert!(super::decide_findings(&Default::default(), d.path()).is_empty());
+        let of = |on| super::decide_findings(&Default::default(), d.path(), on);
+        assert!(of(false).is_empty() && of(true).is_empty());
         std::fs::write(d.path().join("fleet.toml"), "[decide]\ndeploy = 7\n").unwrap();
-        let found = super::decide_findings(&Default::default(), d.path());
-        assert!(found[0].detail.contains("has no effect"), "{found:?}");
+        assert!(of(false)[0].detail.contains("has no effect"));
+        assert!(of(true)[0].detail.contains("neither"));
+        std::fs::write(d.path().join("fleet.toml"), "[decide]\ndeploy = \"lead\"\n").unwrap();
+        assert!(of(true).is_empty());
     }
 
     use super::*;
+
+    #[test]
+    fn the_merge_host_the_screen_reads_is_the_one_a_merge_runs_on() {
+        let git = |dir: &Path, args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            git.current_dir(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+            assert!(git.args(args).output().unwrap().status.success());
+        };
+        let theirs = "[merge]\nhost = \"theirs\"\n";
+        for (yours, host) in [
+            ("[merge]\nhost = \"wide\"\n", "theirs"),
+            ("[merge.repos.\"o/r\"]\nhost = \"section\"\n", "section"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (origin, co) = (dir.path().join("origin"), dir.path().join("co"));
+            std::fs::create_dir_all(origin.join(".agent-fleet")).unwrap();
+            git(&origin, &["init", "-q", "-b", "main"]);
+            std::fs::write(origin.join(".agent-fleet/fleet.toml"), theirs).unwrap();
+            git(&origin, &["add", "-A"]);
+            git(&origin, &["commit", "-q", "-m", "rules"]);
+            git(dir.path(), &["clone", "-q", "origin", "co"]);
+            std::fs::write(dir.path().join("fleet.toml"), yours).unwrap();
+            let read = modes("o/r", &co, dir.path()).unwrap();
+            let under = super::super::machine_config(Some(dir.path()), "o/r").unwrap();
+            let merged = super::super::of_base(theirs, &under).unwrap();
+            assert_eq!(read.host.as_deref(), Some(host));
+            assert_eq!(read.host, merged.host);
+        }
+    }
 
     #[test]
     fn a_held_decide_key_is_said_once_as_without_effect() {

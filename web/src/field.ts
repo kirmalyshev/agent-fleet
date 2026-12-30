@@ -114,6 +114,15 @@ export function groupsOf(items: Item[], by: By, colors: Map<string, string>): Gr
   ].filter(g => g.total > 0);
 }
 
+/** What of the page shows only the last `days`: the squares and as many tiles as are drawn. */
+export const partSaid = (tiles: number, days: number): string => {
+  const boxes = tiles === 0 ? '' : tiles === 1 ? ' and the box under them' : ` and the ${tiles === 3 ? 'three' : 'two'} boxes under them`;
+  return `The squares${boxes} show the last ${days} days.`;
+};
+
+/** The days of the period a kind is held for: one before its first day is not a day with nothing. */
+export const heldDays = (field: Field, since?: string | null): string[] => daysOf(field.from, field.to).filter(day => !since || day >= since);
+
 export function daysOf(from: string, to: string): string[] {
   const days = [];
   for (let at = Date.parse(from); at <= Date.parse(to); at += 86_400_000) days.push(new Date(at).toISOString().slice(0, 10));
@@ -153,7 +162,10 @@ function cheaperOf(splits: Split[], rates: Record<string, number>): {share: (s: 
   const output = splits.reduce((n, s) => n + s.output, 0);
   return {share: s => (s.output ? cheap(s.models) / s.output : 0), all: output ? splits.reduce((n, s) => n + cheap(s.models), 0) / output : 0};
 }
-const inTen = (share: number) => `${Math.round(10 * share)} in 10`;
+/** Never "100%" while something is left. */
+const percent = (share: number) => (share >= 0.995 && share < 1 ? 'over 99%' : `${Math.round(100 * share)}%`);
+/** Above nine in ten it is a percentage: "10 in 10" would say that nothing is left. */
+const inTen = (share: number): [big: string, of: string] => (share > 0.9 ? [percent(share), 'of the tokens'] : [`${Math.round(10 * share)} in 10`, 'tokens']);
 
 /** What the three tiles say. One with nothing to count is left out. */
 export function tilesOf(field: Field): Tile[] {
@@ -164,8 +176,8 @@ export function tilesOf(field: Field): Tile[] {
     for (const c of back) if (c.team) teams.set(c.team, (teams.get(c.team) ?? 0) + 1);
     const [most] = [...teams].sort((a, b) => b[1] - a[1]);
     tiles.push({
-      title: 'Your attention', big: back.length.toLocaleString('en'),
-      said: `${back.length === 1 ? 'change was' : 'changes were'} sent back by a second agent and corrected before ${back.length === 1 ? 'it' : 'they'} went into your software.`,
+      title: 'Sent back', big: back.length.toLocaleString('en'),
+      said: `${back.length === 1 ? 'change was' : 'changes were'} sent back by a second agent and corrected before ${back.length === 1 ? 'it was' : 'they were'} merged.`,
       better: most && `${most[0]} had the most sent back: ${most[1]} of its ${field.changes.filter(c => c.team === most[0]).length} changes.`,
     });
   }
@@ -175,7 +187,7 @@ export function tilesOf(field: Field): Tile[] {
     const slow = sorted.filter(f => f.minutes >= 1440).length;
     tiles.push({
       title: 'Time', big: duration(sorted[Math.floor(sorted.length / 2)].minutes),
-      said: 'Half of the tasks had their first change in your software within this time of being written down.',
+      said: 'Half of the tasks had their first change merged within this time of being written down.',
       better: slow ? `${slow} ${slow === 1 ? 'task' : 'tasks'} took a day or more; the longest, ${duration(sorted[0].minutes)}.` : undefined,
     });
   }
@@ -183,9 +195,10 @@ export function tilesOf(field: Field): Tile[] {
   const cheaper = rates && cheaperOf(teams, rates);
   if (cheaper) {
     const least = teams.filter(t => t.name !== undefined).sort((a, b) => b.output * (1 - cheaper.share(b)) - a.output * (1 - cheaper.share(a)))[0];
+    const [big, of] = inTen(cheaper.all);
     tiles.push({
-      title: 'Tokens', big: inTen(cheaper.all),
-      said: 'tokens were written by a cheaper model than the dearest one used.',
+      title: 'Tokens', big,
+      said: `${of} were written by a cheaper model than the dearest one used.`,
       better: least && `${least.name} wrote the most with the dearest model: ${count(Math.round(least.output * (1 - cheaper.share(least))))} tokens.`,
     });
   }

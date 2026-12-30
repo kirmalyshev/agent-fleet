@@ -23,11 +23,12 @@ use crate::event::{
 };
 use crate::presence::{Agents, Move, Went};
 pub use crate::retire_state::Retire;
-pub use gates::GateRun;
+pub use gates::{GateRun, Green, RedAgain};
+pub(crate) use gates::{red_task, red_title};
 #[cfg(test)]
 pub use given::MAX_ANSWER;
-pub(crate) use given::SETUP_TEST_CHAT;
 pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
+pub(crate) use given::{PASSES, SETUP_TEST_CHAT};
 pub use given::{chat_task_head, chat_task_text};
 pub use giveups::{CardYes, Giveup};
 pub(crate) use goals::*;
@@ -48,7 +49,9 @@ pub(crate) use retire_hand::{YES, retire_question};
 mod asks;
 mod batches;
 mod cards;
+mod chase;
 mod ci;
+mod closing;
 pub(crate) mod decisions;
 pub use ci::CI_TELL;
 mod episodes;
@@ -61,7 +64,9 @@ mod jobs;
 mod leads;
 mod load;
 mod mail;
+mod merge_card;
 mod org;
+mod owed;
 mod peers;
 pub(crate) mod pr;
 mod prompts;
@@ -81,9 +86,12 @@ mod tasks;
 mod tokens;
 mod windows;
 pub(crate) use asks::*;
+pub(crate) use chase::*;
 pub(crate) use episodes::*;
 pub(crate) use mail::*;
+pub(crate) use merge_card::*;
 pub(crate) use org::*;
+pub(crate) use owed::*;
 pub(crate) use peers::*;
 pub(crate) use pr::*;
 #[cfg(test)]
@@ -160,6 +168,9 @@ pub struct State {
     /// Tells to and from agents of another hub, by the id of their `msg.sent` (#2570).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_tells: BTreeMap<String, PeerTell>,
+    /// The questions between agents here, by the id of their `msg.sent` (#2967).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owed: BTreeMap<String, Owed>,
     /// Which session of the coordinator (`Agent::life`) each card was shown to, by ask id
     /// (#2173): folded from `CARD` tells, which outlive neither their reading nor a rotation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -167,7 +178,7 @@ pub struct State {
     /// Spares the reducer a scan of `mail` after every event; no part of the state.
     #[serde(skip)]
     pub(crate) mail_due: MailDue,
-    /// Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).
+    /// Each agent's open `BLOCKED` to its lead, until answered (see `Waiting`).
     #[serde(default)]
     pub waiting: BTreeMap<String, Waiting>,
     /// Each up agent's last `msg.sent`, what `IDLE` quotes and `auto_retire` reads (`MERGED`).
@@ -185,6 +196,17 @@ pub struct State {
     /// once its lead asks to retire it (#2891).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub asked: BTreeMap<String, DateTime<Utc>>,
+    /// When a lead above each up agent, or the coordinator, last gave it work by a tell: a `GO`,
+    /// `FIX`, `ASK` or `REVIEW`, read or not (#2797). Gone when its life ends.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lead_work: BTreeMap<String, DateTime<Utc>>,
+    /// The closing words each up agent's lead told it last (#3004). Gone when its life ends.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub closing: BTreeMap<String, closing::ClosingWords>,
+    /// The tasks each up agent held and does not any more, by agent and task: `task.unassigned`
+    /// (#2797). One goes when the agent is given the task again, all when its life ends.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub given_back: BTreeMap<String, BTreeMap<String, GivenBack>>,
     /// The first `READY` each up agent sent in this incarnation: what it delivered. One
     /// implementer, one PR: the hub assigns an implementer that delivered no other task (#457).
     /// Gone when its life ends.
@@ -1565,6 +1587,15 @@ impl Merge {
     }
 }
 
+/// How an agent lost a task it held (#2797).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GivenBack {
+    /// A lead above it or the coordinator took it. Not so for the agent itself, a host, the hub
+    /// or a person: their word says nothing of what the agent is to do next.
+    pub by_lead: bool,
+    pub at: DateTime<Utc>,
+}
+
 /// What an implementer delivered (#457).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Delivered {
@@ -1733,6 +1764,9 @@ impl State {
         self.told.remove(agent);
         self.lead_told.remove(agent);
         self.asked.remove(agent);
+        self.lead_work.remove(agent);
+        self.closing.remove(agent);
+        self.given_back.remove(agent);
         self.delivered.remove(agent);
         self.compactions.remove(agent);
         self.resets.remove(agent);
@@ -2472,6 +2506,7 @@ impl State {
             Known::AgentSignal(d) if d.signal == "sandbox" => {
                 self.note_sandbox(&d.agent, d.detail.as_deref(), ts);
             }
+            Known::AgentSignal(d) if d.signal == "unguarded" => self.note_unguarded(&d.agent),
             Known::AgentSignal(d) => {
                 if d.signal == "permission" {
                     self.note_prompt(&d.agent, ts);
@@ -2688,7 +2723,8 @@ impl State {
             | Known::AskAnswered(_)
             | Known::AskWithdrawn(_)
             | Known::AnswerHeld(_)
-            | Known::AnswerUndone(_) => self.fold_asks(e, k),
+            | Known::AnswerUndone(_)
+            | Known::DecisionClaimed(_) => self.fold_asks(e, k),
             Known::MsgSent(d) => {
                 if e.actor.kind == ActorKind::Hub
                     && d.kind == STILL_WAITING
@@ -2701,6 +2737,12 @@ impl State {
                     self.note_cards(d);
                     self.note_asks_told(&d.reference);
                 }
+                if e.actor.kind == ActorKind::Human
+                    && d.kind == "DECIDE"
+                    && let Some(re) = &e.re
+                {
+                    self.note_claim_told(re, &d.to);
+                }
                 if d.kind == "HANDOFF?"
                     && let Some((target, _)) = self.spawn_entry_of(&d.reference)
                 {
@@ -2712,7 +2754,7 @@ impl State {
                         sp.handoff = next;
                     }
                 }
-                if let Some(ask) = self.ask_carried(d) {
+                if let Some(ask) = self.ask_carried(&e.actor.id, d) {
                     self.move_reminder(ask, &ReminderMove::Carried { tell: &e.id });
                 }
                 let to = self.recipient(&d.to).unwrap_or(&d.to).to_string();
@@ -2727,9 +2769,21 @@ impl State {
                     {
                         self.lead_told.insert(to.clone(), ts);
                     }
+                    if self.above(&e.actor.id, &to)
+                        && matches!(
+                            crate::event::TellKind::parse(&d.kind),
+                            crate::event::TellKind::Go
+                                | crate::event::TellKind::Fix
+                                | crate::event::TellKind::Ask
+                                | crate::event::TellKind::Review
+                        )
+                    {
+                        self.lead_work.insert(to.clone(), ts);
+                    }
                     if crate::event::TellKind::parse(&d.kind).asks() {
                         self.asked.insert(to.clone(), ts);
                     }
+                    self.note_closing(&e.id, &e.actor.id, &to, &d.kind, ts);
                     self.told.insert(to, ts);
                 }
                 // A queue's `SPAWN-FAILED` tell (`re` = the entry, from its host) is what marks
@@ -2789,7 +2843,7 @@ impl State {
                             );
                         }
                         // One asked of another hub waits in `peer_tells`, not on a lead here.
-                        if ["BLOCKED", "QUESTION"].contains(&d.kind.as_str())
+                        if d.kind == "BLOCKED"
                             && self.agents.contains_key(&e.actor.id)
                             && crate::agent_id::peer_of(&d.to).is_none()
                         {
@@ -2922,6 +2976,7 @@ impl State {
                     self.escalated.extend(queued);
                 }
                 self.peer_sent(e, d, ts);
+                self.owed_sent(e, d, ts);
                 // A tell to the board answers a task there (#1902), and one to another hub is
                 // that hub's to ring (#2570); no host here rings either.
                 if d.to != crate::event::BOARD_ACTOR && crate::agent_id::peer_of(&d.to).is_none() {
@@ -3206,8 +3261,7 @@ impl State {
             | Known::AnswerMarked(_)
             | Known::DecisionNoted(_)
             | Known::DecisionStruck(_)
-            | Known::DecisionRestored(_)
-            | Known::DecisionClaimed(_) => {}
+            | Known::DecisionRestored(_) => {}
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
             // holds is never stolen. Only its host clears it (the leader is gone or its
@@ -3530,20 +3584,7 @@ impl State {
             .retain(|id, u| e.ts - u.since <= UPDATE_KEPT || keep.contains(id));
         self.disk_sweeps
             .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
-        let gone: Vec<String> = (self.asks.iter())
-            .filter(|(_, a)| {
-                let (ask, since) = match a {
-                    AskState::Answered(a) => (&a.ask, a.acked.unwrap_or(a.at)),
-                    AskState::Withdrawn(w) if w.answer.is_some() => (&w.ask, w.at),
-                    AskState::Withdrawn(w) => return e.ts - w.at > ANSWER_KEPT,
-                    _ => return false,
-                };
-                // The age first: this runs on every event.
-                let age = e.ts - since;
-                age > ANSWER_KEPT && (self.answer_kept_for(ask)).is_some_and(|kept| age > kept)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
+        let gone = self.asks_to_forget(e.ts);
         for id in &gone {
             self.asks.remove(id);
         }
@@ -4450,6 +4491,7 @@ mod tests {
                     text: "stuck".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event(),
@@ -5082,6 +5124,7 @@ mod tests {
             text: "ready".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         }))
         .into_event();
         ready.actor.id = a.into();
@@ -5816,6 +5859,7 @@ mod tests {
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         };
         let state = |st| {
@@ -5912,6 +5956,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         };
         let state = |st| {
@@ -5976,6 +6021,7 @@ mod tests {
             text: "t".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let e = Envelope::new(
             Actor {
@@ -6013,6 +6059,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         };
         let st = |state| {
@@ -6864,7 +6911,7 @@ mod tests {
         let update = MergeWait::SelfUpdate {
             target: "a".repeat(40),
         };
-        let gate = MergeWait::Gate { pr: 6 };
+        let gate = MergeWait::gate(6);
         let starts = |id: &str| {
             by(
                 "host:box",
@@ -8075,6 +8122,7 @@ mod tests {
                 text: format!("gates green at {sha}"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         e.actor.id = agent.into();

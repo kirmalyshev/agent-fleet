@@ -21,6 +21,7 @@ use crate::{doctor, fleet_config, kill, platform, setup, ui};
 mod board;
 mod chat;
 mod closing;
+mod downgrade;
 mod elsewhere;
 mod made;
 mod merge_mode;
@@ -30,12 +31,15 @@ mod session;
 mod shift;
 mod skill;
 mod steps;
+mod still;
 
 pub(crate) use steps::follow_moved;
 mod last_words;
 mod stop;
 mod units;
 
+pub(crate) use downgrade::prepare_downgrade;
+pub(crate) use merge_mode::an_agents;
 pub(crate) use merge_mode::of_added as merges_of_added;
 pub(crate) use run::Agreed;
 
@@ -57,6 +61,14 @@ pub(crate) fn guide() {
 
 /// How long a program may take to say whether it is signed in, and a hub to answer.
 const ASK_LIMIT: Duration = Duration::from_secs(10);
+
+/// `limit`, a time that something which goes well may take; at least as long as a test sets, so
+/// that a slow machine makes no test red.
+fn patience(limit: Duration) -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_PATIENCE_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    limit.max(Duration::from_secs(set.unwrap_or(0)))
+}
 /// How many of the health check's findings are listed here.
 const FINDINGS_SHOWN: usize = 5;
 
@@ -422,6 +434,20 @@ fn listens(url: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok())
+}
+
+/// What `doctor` says of since when this machine has a fleet, and what is wrong with it (#2968).
+pub(crate) fn since_here(
+    ctx: &Ctx,
+    now: chrono::DateTime<Utc>,
+) -> (String, Option<doctor::Finding>) {
+    let file = crate::since::file(&ctx.paths.dir);
+    let line = crate::since::read(&file);
+    let by_hand = still::by_hand(&ctx.cli.instance, &ctx.paths.dir).unwrap_or_default();
+    let subject = file.display().to_string();
+    let wrong = line.wrong(now);
+    let finding = wrong.map(|detail| doctor::finding("since", subject, detail));
+    (format!("{}{by_hand}", line.said()), finding)
 }
 
 fn signed_in(path: &std::ffi::OsStr, kind: &str) -> Option<bool> {

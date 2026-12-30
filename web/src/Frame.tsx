@@ -28,6 +28,7 @@ import {
   ListTree,
   LogOut,
   Moon,
+  Scale,
   Server,
   Ship,
   SquareTerminal,
@@ -35,21 +36,23 @@ import {
   Target,
   type LucideIcon,
 } from 'lucide-react';
-import {TABS, type Address, type Tab} from './address.ts';
+import type {Address, Tab} from './address.ts';
 import {Loading} from './Late.tsx';
 import {useLate, type Late, type State as LateState} from './loadLate.ts';
 import {Alerts} from './Alerts.tsx';
 import {BoardKeys} from './BoardKeys.tsx';
 import {Hinted} from './KeyHint.tsx';
 import {keyFor} from './keys.ts';
-import {age, tabCounts} from './board.ts';
+import {age, inboxCount, type Board} from './board.ts';
+import {kanbanCards, type Fleet} from './kanban.ts';
 import {hasGoals} from './goals.ts';
+import {findingPlain} from './findings.ts';
 import {useTaskTruth} from './GiveTask.tsx';
 import {HasStart, StartButton, StartNew} from './StartNew.tsx';
 import {folded} from './answers.ts';
 import {isEmptyInbox} from './inbox.ts';
 import {setFilter, useAnswers, useKept} from './inboxStore.ts';
-import {More, TabBar, useCoordinator, type Coordinator} from './Phone.tsx';
+import {GROUPS, More, TabBar, useCoordinator, type Coordinator} from './Phone.tsx';
 import {QuestionScreen} from './PhoneInbox.tsx';
 import {useTabScroll} from './scroll.ts';
 import {InboxTab} from './tabs/Inbox.tsx';
@@ -65,6 +68,7 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   kanban: {label: 'Kanban', icon: KanbanSquare},
   tree: {label: 'Tree', icon: ListTree},
   agents: {label: 'Agents', icon: Bot},
+  rules: {label: 'Rules', icon: Scale},
   worktrees: {label: 'Worktrees', icon: FolderGit2},
   tasks: {label: 'Tasks', icon: ListChecks},
   resources: {label: 'Resources', icon: Boxes},
@@ -78,9 +82,10 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
 };
 
 /** Each tab but Inbox, Goals, Panes, Kanban and More, which take other props, with the width of its column. */
-const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'goals' | 'panes' | 'kanban' | 'more'>, {View: Exclude<keyof Late, 'PanesTab' | 'KanbanTab' | 'GoalsTab' | 'GoalsInbox' | 'NewGoals' | 'GivenGoalLine' | 'Lightbox' | 'CommandMenu'>; width?: number}> = {
+const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'goals' | 'panes' | 'kanban' | 'more'>, {View: Exclude<keyof Late, 'PanesTab' | 'KanbanTab' | 'GoalsTab' | 'GoalsInbox' | 'NewGoals' | 'GivenGoalLine' | 'Suggested' | 'Lightbox' | 'CommandMenu'>; width?: number}> = {
   tree: {View: 'TreeTab'},
   agents: {View: 'Agents'},
+  rules: {View: 'RulesTab', width: 1080},
   worktrees: {View: 'WorktreesTab'},
   tasks: {View: 'Tasks'},
   findings: {View: 'Findings', width: 1000},
@@ -90,6 +95,26 @@ const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'goals' | 'panes' | 'kanban' | 'm
   doorbells: {View: 'DoorbellsTab'},
   hosts: {View: 'HostsTab'},
 };
+
+/** The menu's rows in sight; the rest stand folded under the groups the phone's More page has. */
+const SIDE: Tab[] = ['inbox', 'goals', 'panes', 'agents', 'rules'];
+const FOLDED = GROUPS.map(g => ({...g, tabs: g.tabs.filter(t => !SIDE.includes(t))}));
+const GROUP_ICON: Record<string, LucideIcon> = {Work: ListChecks, Health: CircleAlert};
+
+/** Said in place of a number: there is something to look at. */
+const Look = () => <StatusDot variant="error" label="something needs a look" />;
+
+/** Which tabs have something that needs a look. */
+function looksOf(board: Board): Partial<Record<Tab, boolean>> {
+  const {goals, findings, state} = board;
+  const blocked = kanbanCards(state as unknown as Fleet, Date.now()).filter(card => card.col === 'blocked');
+  return {
+    goals: !!goals && goals.counts.still + goals.counts.nobody > 0,
+    agents: blocked.some(card => card.agent !== undefined),
+    kanban: blocked.length > 0,
+    findings: findings.some(f => findingPlain(f.kind).you),
+  };
+}
 
 /** Puts an orange dot on the tab's icon, and gives back what takes it off. */
 function marked() {
@@ -330,10 +355,10 @@ export function Frame({
   const all = {isAsked: isAllAsked, isShown: live.path === '/board?all=1', toggle: () => setAllAsked(was => !was)};
   const mine = useAnswers();
   useTaskTruth(live.data, live.askedAt);
-  const counts = live.data ? tabCounts(live.data) : {};
+  let count = live.data ? inboxCount(live.data) : undefined;
   // A question with an answer on its way no longer waits for the person.
   const open = (live.data?.inbox ?? []).filter(i => !i.answer);
-  if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
+  if (count !== undefined) count -= open.filter(i => folded(i, mine[i.id])).length;
   const item = tab === 'inbox' && address.card ? live.data?.inbox?.find(i => i.id === address.card) : undefined;
   const {filter, cards} = useKept();
   // What stands in the Inbox for goals fills it too: then there is no prompt, and Start new stays.
@@ -351,8 +376,23 @@ export function Frame({
     setFolded(next);
     save(MENU, next ? 'folded' : null);
   };
+  const looks = live.data ? looksOf(live.data) : {};
+  // Which folded groups the person opened; the one with the tab shown is always open.
+  const [opened, setOpened] = useState<Record<string, boolean>>({});
+  const sideItem = (id: Tab) => (
+    <Hinted key={id} label={VIEWS[id].label} of={keyFor('go', id)}>
+      <SideNavItem
+        label={VIEWS[id].label}
+        icon={VIEWS[id].icon}
+        href={`#${tabAddress(id)}`}
+        isSelected={id === tab}
+        // Only the Inbox has a number.
+        endContent={id === 'inbox' ? (count === undefined ? undefined : <Badge label={count} variant={count > 0 ? 'error' : 'neutral'} />) : looks[id] ? <Look /> : undefined}
+      />
+    </Hinted>
+  );
   // How many wait, in the tab's title and on its icon: seen with another tab in front.
-  const waiting = counts.inbox ?? 0;
+  const waiting = count ?? 0;
   const coordinator = useCoordinator(live.data, token, address.card, tab);
   useEffect(() => {
     document.title = `${waiting ? `(${waiting}) ` : ''}${label} · agent-fleet board`;
@@ -382,19 +422,24 @@ export function Frame({
             </>
           }>
           <SideNavSection title="Views" isHeaderHidden>
-            {TABS.filter(id => id !== 'more').map(id => {
-              const count = counts[id];
-              return (
-                <Hinted key={id} label={VIEWS[id].label} of={keyFor('go', id)}>
-                  <SideNavItem
-                    label={VIEWS[id].label}
-                    icon={VIEWS[id].icon}
-                    href={`#${tabAddress(id)}`}
-                    isSelected={id === tab}
-                    endContent={count === undefined ? undefined : <Badge label={count} variant={id === 'inbox' && count > 0 ? 'error' : 'neutral'} />}
-                  />
-                </Hinted>
-              );
+            {SIDE.map(sideItem)}
+          </SideNavSection>
+          <SideNavSection title="Folded" isHeaderHidden>
+            {FOLDED.map(group => {
+              const isOpen = opened[group.title] || group.tabs.includes(tab);
+              return [
+                // The folded menu draws a group as one icon: the tab one stands on has its own.
+                ...(isFolded && group.tabs.includes(tab) ? [sideItem(tab)] : []),
+                <SideNavItem
+                  key={group.title}
+                  label={group.title}
+                  // The folded menu draws a row by its icon alone.
+                  icon={isFolded ? GROUP_ICON[group.title] : undefined}
+                  collapsible={{isCollapsed: !isOpen, onCollapsedChange: next => setOpened(was => ({...was, [group.title]: !next}))}}
+                  endContent={!isOpen && group.tabs.some(id => looks[id]) ? <Look /> : undefined}>
+                  {group.tabs.map(sideItem)}
+                </SideNavItem>,
+              ];
             })}
           </SideNavSection>
         </SideNav>
@@ -427,7 +472,7 @@ export function Frame({
               />
           )
         }
-        waiting={counts.inbox ?? 0}
+        waiting={waiting}
         coordinator={coordinator}
         onAppearance={onAppearance}
         version={calm}
@@ -441,7 +486,7 @@ export function Frame({
           )
         }>
         {tab === 'more' ? (
-          <More views={VIEWS} counts={counts} status={<LiveStatus live={live} />} onSignOut={onSignOut} />
+          <More views={VIEWS} looks={looks} status={<LiveStatus live={live} />} onSignOut={onSignOut} />
         ) : (
           <VStack gap={6} height={tab === 'panes' ? '100%' : undefined}>
             {/* A tab draws its own header, once there is a board to draw. */}

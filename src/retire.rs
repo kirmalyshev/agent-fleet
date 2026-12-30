@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::event::RetireOutcome;
@@ -29,9 +30,10 @@ pub(crate) mod bare;
 use bare::{BarePane, Proof, close_bare, open_window};
 mod kept;
 pub(crate) mod mux_left;
+pub(crate) mod reviewed;
 mod serve;
 #[cfg(test)]
-pub(crate) use serve::unproven_here;
+pub(crate) use serve::{stale, unproven_here};
 
 pub(crate) use kept::DIR as KEPT_DIR;
 
@@ -143,11 +145,21 @@ fn git_bytes(dir: &Path, args: &[&str], index: Option<&Path>) -> Option<Vec<u8>>
     out.status.success().then_some(out.stdout)
 }
 
-/// `git status` pinned so config cannot hide work: untracked files shown, submodules not ignored.
+/// git's answer about the files of `wt`, those git was told not to look at among them (#2960).
+fn git_seeing(wt: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    match crate::hidden::copy(wt).ok()? {
+        Some(copy) => copy.git(wt, args).ok(),
+        None => git_bytes(wt, args, None),
+    }
+}
+
+/// `git status` pinned so config cannot hide work: untracked files shown, submodules not ignored,
+/// and no mark on a file (`hidden`).
 fn status(wt: &Path) -> Option<String> {
     let shown = ["-c", "status.showUntrackedFiles=normal"];
     let args = ["status", "--porcelain", "--ignore-submodules=none"];
-    git(wt, &[&shown[..], &args].concat())
+    let out = git_seeing(wt, &[&shown[..], &args].concat())?;
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn is_gitlink(wt: &Path, p: &str) -> bool {
@@ -193,7 +205,7 @@ fn head_advertised(inner: &Path) -> bool {
 fn own_remotes_list(inner: &Path, head: &str) -> Option<bool> {
     let mut all = Some(false);
     for remote in git(inner, &["remote"])?.lines() {
-        match advertises(inner, remote, &[], head) {
+        match advertises(inner, remote, head) {
             Some(true) => return Some(true),
             Some(false) => {}
             None => all = None,
@@ -207,28 +219,45 @@ fn own_remotes_list(inner: &Path, head: &str) -> Option<bool> {
 const LS_REMOTE_LIMIT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 5 } else { 20 });
 
-/// Whether `remote` lists `head` under one of `refs`, or under any ref when `refs` is empty.
-/// `None`: it did not answer.
-fn advertises(inner: &Path, remote: &str, refs: &[&str], head: &str) -> Option<bool> {
+/// Whether `remote` lists `head` under any ref. `None`: it did not answer.
+fn advertises(inner: &Path, remote: &str, head: &str) -> Option<bool> {
+    Some(
+        listed(inner, remote, &[])?
+            .iter()
+            .any(|(sha, _)| sha == head),
+    )
+}
+
+/// No question of git or ssh waits for somebody to answer it.
+fn never_prompt(inner: &Path, c: &mut std::process::Command) {
+    c.env("GIT_TERMINAL_PROMPT", "0");
     let own_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
         || git(inner, &["config", "core.sshCommand"]).is_some();
-    let mut c = crate::git::untrusted(inner, &["ls-remote", "--", remote]);
-    c.args(refs).env("GIT_TERMINAL_PROMPT", "0");
     if !own_ssh {
         c.env(
             "GIT_SSH_COMMAND",
             "ssh -o BatchMode=yes -o ConnectTimeout=15",
         );
     }
+}
+
+/// What `remote` lists under `refs`, or under any ref when `refs` is empty, as commit and name.
+/// `None`: it did not answer.
+fn listed(inner: &Path, remote: &str, refs: &[&str]) -> Option<Vec<(String, String)>> {
+    let mut c = crate::git::untrusted(inner, &["ls-remote", "--", remote]);
+    c.args(refs);
+    never_prompt(inner, &mut c);
     match crate::kill::limited_sync(c, LS_REMOTE_LIMIT) {
         Ok(o) if o.status.success() => Some(
             String::from_utf8_lossy(&o.stdout)
                 .lines()
-                .any(|l| l.split('\t').next() == Some(head)),
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(sha, name)| (sha.to_string(), name.to_string()))
+                .collect(),
         ),
         Ok(o) => {
             eprintln!(
-                "agent-fleet: retire: {} could not ask its remote {remote} for {head}: {}",
+                "agent-fleet: retire: {} could not ask its remote {remote}: {}",
                 inner.display(),
                 crate::cmdline::without_userinfo(String::from_utf8_lossy(&o.stderr).trim())
             );
@@ -240,25 +269,6 @@ fn advertises(inner: &Path, remote: &str, refs: &[&str], head: &str) -> Option<b
             None
         }
     }
-}
-
-/// #2830: whether `sha` is the head of the pull request `sp` was made to review, where that one
-/// is of another repository than its tree. The repository and the number are the spawn's
-/// record's, never the tree's. A caller asks the tree's own remote first, and this only when
-/// that one does not list the HEAD. `None`: the repository did not answer.
-fn heads_reviewed_elsewhere(sp: &crate::state::Spawn, tree: &Path, sha: &str) -> Option<bool> {
-    if !crate::state::made(sp) {
-        return Some(false);
-    }
-    let Some((_, slug, pr, _)) = crate::state::made_parts(&sp.request.why) else {
-        return Some(false);
-    };
-    if slug.eq_ignore_ascii_case(&sp.request.repo) {
-        return Some(false);
-    }
-    let origin = git(tree, &["remote", "get-url", "origin"]).unwrap_or_default();
-    let remote = crate::forge::pr_remote(&origin, &sp.request.repo, &slug);
-    advertises(tree, &remote, &[&crate::forge::pr_ref(&slug, pr)], sha)
 }
 
 /// Whose detached tree [`detached_tree`] proves, which says what its HEAD reflog may hold.
@@ -274,7 +284,7 @@ enum Holder<'a> {
 
 /// #2830, #2838: what a detached tree of an agent's own proves to hold nothing of its own. `Err`
 /// names the part that is missing; no answer from git or from the remote is a missing part.
-/// `elsewhere` asks another repository ([`heads_reviewed_elsewhere`]), after the tree's own
+/// `elsewhere` asks the repository of a reviewed PR ([`reviewed::saved`]), after the tree's own
 /// remote.
 fn detached_tree(
     tree: &Path,
@@ -370,8 +380,8 @@ fn implementers_reflog(tree: &Path, heads: MergedHeads<'_>) -> Result<(), String
         Err(e) => format!("; GitHub did not say whether a merged PR has it: {e}"),
     };
     Err(format!(
-        "only its HEAD reflog or refs/worktree holds commit {}{silent}; a `retire` of the agent \
-         by name writes it to a bundle first",
+        "only its HEAD reflog or refs/worktree holds commit {}{silent}; if it is needed, put it \
+         on a branch and push that",
         one.unwrap_or("?")
     ))
 }
@@ -531,6 +541,94 @@ fn own_only(tree: &Path, merged: MergedHeads) -> Result<Option<OwnOnly>, Keep> {
     Ok(None)
 }
 
+/// The files under `dir`, none when it is not there.
+fn walkdir_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(at) = dirs.pop() {
+        for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(e.path()),
+                Ok(t) if t.is_file() => out.push(e.path()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// The reason that keeps the repository at `dir` when all its logs hold beyond its remotes are
+/// commits a remote had before it was rewritten: no work of this machine, but maybe nowhere else
+/// any more (#2882). `None`: a log of its own holds some, or git cannot say.
+pub(crate) fn rewritten_on_remote(dir: &Path) -> Option<Keep> {
+    // Both sides of an entry: `git log -g` shows the new one alone, and what a rewrite dropped
+    // is the old one.
+    let common = git(dir, &["rev-parse", "--git-common-dir"])?;
+    let common = dir.join(common.trim());
+    let mut own = Vec::new();
+    let mut theirs = Vec::new();
+    for log in walkdir_files(&common.join("logs")) {
+        let to = match log.strip_prefix(common.join("logs/refs/remotes")) {
+            Ok(name) => Some(name.display().to_string()),
+            Err(_) => None,
+        };
+        let text = std::fs::read_to_string(&log).ok()?;
+        for sha in text.lines().flat_map(|l| l.split(' ').take(2)) {
+            match &to {
+                Some(name) => theirs.push((sha.to_string(), name.clone())),
+                None => own.push(sha.to_string()),
+            }
+        }
+    }
+    for log in walkdir_files(&common.join("worktrees")) {
+        if log.components().any(|c| c.as_os_str() == "logs") {
+            let text = std::fs::read_to_string(&log).ok()?;
+            let shas = text.lines().flat_map(|l| l.split(' ').take(2));
+            own.extend(shas.map(String::from));
+        }
+    }
+    let beyond = |shas: &[String]| {
+        let input: String = here(dir, shas)
+            .ok()?
+            .iter()
+            .map(|s| format!("{s}\n"))
+            .collect();
+        // Nothing asked is nothing found: with no commit named `rev-list` would fail.
+        match input.is_empty() {
+            true => Some(String::new()),
+            false => git_fed(dir, &["rev-list", "--stdin", "--not", "--remotes"], &input),
+        }
+    };
+    let refs = git(dir, &["rev-list", "--all", "--not", "--remotes"])?;
+    if !refs.trim().is_empty() || !beyond(&own)?.trim().is_empty() {
+        return None;
+    }
+    let shas: Vec<String> = theirs.iter().map(|(sha, _)| sha.clone()).collect();
+    let lost = beyond(&shas)?;
+    let lost: std::collections::HashSet<&str> = lost.lines().collect();
+    let all = git(
+        dir,
+        &[
+            "rev-list",
+            "--count",
+            "--all",
+            "--reflog",
+            "--not",
+            "--remotes",
+        ],
+    )?;
+    let (_, of) = theirs.iter().find(|(sha, _)| lost.contains(sha.as_str()))?;
+    // Something else holds the rest.
+    (all.trim() == lost.len().to_string()).then(|| {
+        let s = if lost.len() == 1 { "" } else { "s" };
+        Keep::work(format!(
+            "{} commit{s} only the log of {of} holds: the remote had them and was rewritten",
+            lost.len()
+        ))
+        .stable("only the log of a remote branch holds commits")
+    })
+}
+
 fn repos_pushed_by(tree: &Path, reviewer: bool, merged: MergedHeads) -> Result<(), Keep> {
     let at = [
         "rev-parse",
@@ -679,6 +777,12 @@ fn repos_pushed_by(tree: &Path, reviewer: bool, merged: MergedHeads) -> Result<(
         .map(|l| l.lines().collect::<Vec<_>>().join("; "))
         .unwrap_or_default();
         let s = |n: u64| if n == 1 { "" } else { "s" };
+        if let Some(why) = rewritten_on_remote(g) {
+            return Err(why.within(&format!("{}: ", g.display())).then(&format!(
+                " ({shown}); put what is needed on a branch and push it; the rest may exist \
+                 nowhere else, so what becomes of it is the lead's question"
+            )));
+        }
         return Err(Keep::work(if on_refs == 0 {
             format!(
                 "{all} commit{} of {} {} (made on a detached HEAD, or reset \
@@ -930,6 +1034,65 @@ fn is_own_branch(name: &str) -> bool {
         || name.contains(['~', '^', '@']))
 }
 
+/// Lists the merged PRs of a repository with a head branch, anyone's.
+pub(crate) type MergedPrs = dyn Fn(&str, &str) -> Result<Vec<crate::forge::Pr>> + Send + Sync;
+
+/// `MergedPrs` as the forge says it.
+pub(crate) fn merged_prs(repo: &str, branch: &str) -> Result<Vec<crate::forge::Pr>> {
+    crate::forge::merged_prs_of(
+        &crate::forge::program(),
+        repo,
+        branch,
+        Duration::from_secs(15),
+    )
+}
+
+/// Why `agent`, let go for its own merged pull request alone (#2797), must stay: GitHub does not
+/// show that one merged from its branch at the head its tree has now, or cannot be read; or
+/// nothing ended its work any more. `None` for one let go for anything else that still stands.
+pub(crate) fn merged_pr_keeps(
+    state: &crate::state::State,
+    agent: &str,
+    by_lead: bool,
+    merged: &MergedPrs,
+) -> Option<String> {
+    // One that is down has no pane to keep, and what the state knew of its life is gone.
+    if !state.agents.contains_key(agent) || crate::idle::stood(state, agent, chrono::Utc::now()) {
+        return None;
+    }
+    let own = match crate::work_ended::ended(state, agent, by_lead) {
+        Ok(crate::work_ended::Ended::Merged(own)) => own,
+        Ok(_) => return None,
+        // What let it go no longer stands: GitHub has nothing left to prove.
+        Err(why) => return Some(why),
+    };
+    let (repo, pr) = (&own.repo, own.pr);
+    let tree = Path::new(&own.tree);
+    let keeps = |why: String| Some(format!("it has no task, and {why}"));
+    if crate::forge::for_proof(repo, tree) != crate::forge::Forge::GitHub {
+        return keeps(format!("{repo} is not on GitHub to show that #{pr} merged"));
+    }
+    match git(tree, &["rev-parse", "HEAD"]) {
+        Some(head) if head.trim() == own.sha => {}
+        Some(_) => {
+            return keeps(format!(
+                "its tree has moved on from the head of {repo}#{pr}"
+            ));
+        }
+        None => return keeps("the head of its tree cannot be read".into()),
+    }
+    match merged(repo, &own.branch) {
+        Ok(prs) if prs.iter().any(|p| p.number == pr && p.tip == own.sha) => None,
+        Ok(_) => keeps(format!(
+            "GitHub shows no {repo}#{pr} merged from {} at the head of its tree",
+            own.branch
+        )),
+        Err(e) => keeps(format!(
+            "GitHub did not say whether {repo}#{pr} merged: {e:#}"
+        )),
+    }
+}
+
 /// Why a rule may not retire `agent`: an open or draft PR in the repository of its spawn has a
 /// head branch the agent worked on (its tree's current one, or one its HEAD reflog names), or
 /// that cannot be told (#1444). The hub's `State.prs` binds an implementer only on `READY`, so
@@ -990,7 +1153,7 @@ pub(crate) fn open_pr_keeps(
     {
         let repo = &sp.request.repo;
         let merged = |t: &Path, sha: &str| merged_head(t, repo, sha);
-        let elsewhere = |sha: &str| heads_reviewed_elsewhere(sp, t, sha);
+        let elsewhere = |sha: &str| reviewed::saved(state, Some(agent), repo, t, sha);
         let heads = |t: &Path| merged_heads(t, ONE_RETIRE);
         let (holder, whose) = match own_reviewer {
             true => (Holder::Reviewer, "a reviewer's"),
@@ -1097,13 +1260,16 @@ pub fn report(wt: &Path, changes: &[Change], decide_cmd: &str) -> String {
         crate::sweep::Phrase::Uncommitted,
         if changes.len() == 1 { "" } else { "s" }
     );
+    let hidden = crate::hidden::changed(wt).unwrap_or_default();
     for c in changes {
-        s += &format!("  {} {} — {}\n", c.status, c.path, c.kind);
+        let hidden = match hidden.contains(&c.path) {
+            true => ", which `git status` does not show",
+            false => "",
+        };
+        s += &format!("  {} {} — {}{hidden}\n", c.status, c.path, c.kind);
     }
-    for l in git(wt, &["diff", "--no-ext-diff", "HEAD", "--stat"])
-        .unwrap_or_default()
-        .lines()
-    {
+    let stat = git_seeing(wt, &["diff", "--no-ext-diff", "HEAD", "--stat"]).unwrap_or_default();
+    for l in String::from_utf8_lossy(&stat).lines() {
         s += &format!("  {l}\n");
     }
     // By name, an agent's retire needs the person's card too (#2674).
@@ -1140,18 +1306,10 @@ fn save_patch_at(
         let what = format!("{} holds work inside the submodule", c.path);
         return Err(Keep::work(format!("{what}, which a {}", Phrase::CannotPatch)).into());
     }
-    const PIN: [&str; 6] = [
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--binary",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-    ];
     let mut args = vec!["diff"];
     args.extend(PIN);
     args.push("HEAD");
-    let mut patch = git_bytes(wt, &args, None).context("git diff HEAD failed")?;
+    let mut patch = git_seeing(wt, &args).context("git diff HEAD failed")?;
     let others = git(wt, &["ls-files", "--others", "--exclude-standard", "-z"])
         .context("git ls-files failed")?;
     for f in others.split('\0').filter(|f| !f.is_empty()) {
@@ -1169,6 +1327,52 @@ fn save_patch_at(
         }
         patch.extend_from_slice(&o.stdout);
     }
+    write_proved(wt, dir, name, patch, now)
+}
+
+/// How a diff that is to be applied again is asked for: no config changes its bytes.
+const PIN: [&str; 6] = [
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--binary",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// Before a person's `delete` (#2960): what `git status` did not show them, as a patch of its own,
+/// and those files. `None`: it showed all there is. The rest goes, as they decided.
+fn save_hidden(wt: &Path, dir: &Path, name: &str) -> Result<Option<(PathBuf, Vec<String>)>> {
+    if !wt.join(".git").exists() {
+        return Ok(None);
+    }
+    let unread = |why| Keep::unproven(format!("what git was told not to look at: {why}"));
+    let files = crate::hidden::changed(wt).map_err(unread)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    if let Some(f) = files.iter().find(|f| is_gitlink(wt, f)) {
+        let what = format!("{f} holds work inside the submodule");
+        return Err(Keep::work(format!("{what}, which a {}", Phrase::CannotPatch)).into());
+    }
+    let mut args = vec!["--literal-pathspecs", "diff"];
+    args.extend(PIN);
+    args.extend(["HEAD", "--"]);
+    args.extend(files.iter().map(String::as_str));
+    let patch = git_seeing(wt, &args).context("git diff HEAD failed")?;
+    let file = write_proved(wt, dir, name, patch, chrono::Local::now)?;
+    Ok(Some((file, files)))
+}
+
+/// Writes `patch`, a diff of `wt` against HEAD, to a file in `dir`, and proves it: it applies to
+/// HEAD, and gives back every change of `wt` that `git status` does not show as it is on disk.
+fn write_proved(
+    wt: &Path,
+    dir: &Path,
+    name: &str,
+    mut patch: Vec<u8>,
+    now: impl FnOnce() -> chrono::DateTime<chrono::Local>,
+) -> Result<PathBuf> {
     if patch.iter().all(u8::is_ascii_whitespace) {
         bail!("the patch came out empty");
     }
@@ -1184,16 +1388,24 @@ fn save_patch_at(
     let applies = git_bytes(wt, &["read-tree", "HEAD"], Some(&index)).is_some()
         && git_bytes(
             wt,
-            &["apply", "--cached", "--check", &file.to_string_lossy()],
+            &["apply", "--cached", &file.to_string_lossy()],
             Some(&index),
         )
         .is_some();
+    let wrong = match applies {
+        false => Some("the patch does not apply back to HEAD".to_string()),
+        true => match crate::hidden::missing_in(wt, &index) {
+            Ok(lost) if lost.is_empty() => None,
+            Ok(lost) => Some(format!("the patch does not hold {}", lost.join(", "))),
+            Err(why) => Some(format!("what the patch holds cannot be read: {why}")),
+        },
+    };
     let _ = std::fs::remove_file(&index);
-    if !applies {
+    if let Some(wrong) = wrong {
         if made {
             let _ = std::fs::remove_file(&file);
         }
-        bail!("the patch does not apply back to HEAD");
+        bail!(wrong);
     }
     Ok(file)
 }
@@ -1416,6 +1628,19 @@ pub async fn locks(checkout: &Path, wt: &Path, wait: Duration) -> Result<(Held, 
     Ok((a, b))
 }
 
+/// `Err`: `tree` has a change `git status` does not show, or that cannot be read.
+fn hidden_refuses(tree: &Path) -> std::result::Result<(), Keep> {
+    match crate::hidden::changed(tree) {
+        Ok(files) if files.is_empty() => Ok(()),
+        Ok(files) => Err(Keep::work(format!(
+            "{}: {}",
+            tree.display(),
+            crate::hidden::sentence(&files)
+        ))),
+        Err(why) => Err(Keep::unproven(format!("{}: {why}", tree.display()))),
+    }
+}
+
 /// The `retire` hook with the worktree as $1 and B's open file inherited by THIS child only:
 /// close-on-exec is cleared between fork and exec, so no other process the caller starts holds
 /// the lock. Err carries the script's own words. No hook: `git worktree remove`, run inside the
@@ -1467,7 +1692,7 @@ pub async fn run_hook(
                 None => accepted,
                 Some(false) => {
                     return Err(Keep::work(format!(
-                        "{wt} has a submodule with uncommitted or {} work, which `git worktree remove --force` would delete; push it, or add a `retire` hook; nothing removed",
+                        "{wt} has a submodule with uncommitted or {} work, which `git worktree remove --force` would delete; commit and push it; nothing removed",
                         Phrase::Unpushed
                     ))
                     .into());
@@ -1480,6 +1705,11 @@ pub async fn run_hook(
             (cmd, "`git worktree remove` (no `retire` hook)".to_string())
         }
     };
+    // The last look (#2960): git's own refusal does not see these, and nor may the script. With a
+    // decision `finish` has saved them.
+    if !extra.contains(&"--decide=delete") && Path::new(wt).join(".git").exists() {
+        hidden_refuses(Path::new(wt)).map_err(|why| why.then("; nothing removed"))?;
+    }
     // The retire's proofs have run: the fleet's own lock is no refusal (#1544).
     let _lock = crate::treelock::lift(Path::new(wt));
     let fd = held.as_raw_fd();
@@ -1978,14 +2208,14 @@ pub(crate) fn repo_name(tree: &Path) -> Option<String> {
     Some(main.file_name()?.to_str()?.to_string())
 }
 
-/// Take one extra tree: Ok(what it freed, its repository, the patch a stash wrote), Err(why it stays). A process inside, commits on no
+/// Take one extra tree: Ok(what it freed, its repository, what was saved of it), Err(why it stays). A process inside, commits on no
 /// remote (unless HEAD is in a merged PR), dirt written since `assess` without a decision, or
-/// a submodule with work keep it. `git worktree remove --force` then `prune`: never a bare delete.
+/// a submodule with work keep it. `git worktree remove --force` takes its record too: never a bare delete.
 async fn take_extra(
     plan: &Plan<'_>,
     x: &Path,
     decide: Option<Decide>,
-) -> std::result::Result<(crate::tmpdir::Sizes, Option<String>, Option<PathBuf>), String> {
+) -> std::result::Result<(crate::tmpdir::Sizes, Option<String>, Option<String>), String> {
     if !x.exists() {
         return Ok((Default::default(), None, None));
     }
@@ -2007,18 +2237,23 @@ async fn take_extra(
     }
     let found =
         changes(x, plan.base, &branch_of(x), plan.reviewer).map_err(|e| format!("{e:#}"))?;
-    let mut stashed = None;
+    let mut saved = None;
+    let name = x.file_name().unwrap_or_default().to_string_lossy();
     if !found.is_empty() {
         match decide {
             None | Some(Decide::Keep) => {
                 return Err(format!("{}s", crate::sweep::Phrase::Uncommitted));
             }
             Some(Decide::Stash) => {
-                let name = x.file_name().unwrap_or_default().to_string_lossy();
-                stashed =
-                    Some(save_patch(x, plan.patches, &name, &found).map_err(|e| format!("{e:#}"))?);
+                let patch =
+                    save_patch(x, plan.patches, &name, &found).map_err(|e| format!("{e:#}"))?;
+                saved = Some(format!("changes stashed in {}", patch.display()));
             }
-            Some(Decide::Delete) => {}
+            Some(Decide::Delete) => {
+                saved = save_hidden(x, plan.patches, &name)
+                    .map_err(|e| format!("{e:#}"))?
+                    .map(|(patch, files)| crate::hidden::saved(&files, &patch));
+            }
         }
     }
     if submodules_pushed(x, plan.reviewer) == Some(false) {
@@ -2034,11 +2269,16 @@ async fn take_extra(
     let p = x.to_string_lossy();
     // Its own repository's: the tree may be a second clone's.
     let main = main_of(x).unwrap_or_else(|| plan.checkout.to_path_buf());
+    if found.is_empty() {
+        hidden_refuses(x).map_err(|why| why.to_string())?;
+    }
+    if let Some(why) = crate::sweep::before_fleet(&p) {
+        return Err(why.to_string());
+    }
     let _lock = crate::treelock::lift(x);
     git(&main, &["worktree", "remove", "--force", &p])
         .ok_or("`git worktree remove --force` refused it")?;
-    let _ = git(&main, &["worktree", "prune"]);
-    Ok((size, repo, stashed))
+    Ok((size, repo, saved))
 }
 
 /// Writes what only `tree`'s own reflog holds to a bundle, before the retire judges it. Where
@@ -2099,16 +2339,44 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
             // pull request's.
             && !proved_detached(plan, tree)
         {
+            // #2882: a saved HEAD is not what a person has to decide about: its files are.
+            let head = git(tree, &["rev-parse", "HEAD"]).unwrap_or_default();
+            let own = changes(tree, plan.base, "", plan.reviewer)?;
+            if !own.is_empty() && (plan.merged)(tree, head.trim()) {
+                let n = own.len();
+                let s = if n == 1 { "" } else { "s" };
+                let files: Vec<&str> = own.iter().take(5).map(|c| c.path.as_str()).collect();
+                let more = if n > 5 { ", ..." } else { "" };
+                return Err(Keep::work(format!(
+                    "{} has {n} uncommitted change{s}: {}{more}; commit and push what you need, \
+                     and discard the rest",
+                    tree.display(),
+                    files.join(", ")
+                ))
+                .into());
+            }
             return Err(Keep::work(format!(
-                "{} has commits {} (a detached HEAD or a rebase in progress), which `git worktree remove` would lose; branch them, or add a `retire` hook",
+                "{} has commits {} (a detached HEAD or a rebase in progress), which `git worktree remove` would lose; {}",
                 tree.display(),
-                Phrase::NoBranch
+                Phrase::NoBranch,
+                way_out(tree)
             ))
             .into());
         }
         changes(tree, plan.base, &branch_of(tree), plan.reviewer)
     } else {
         Ok(vec![])
+    }
+}
+
+/// What ends a refusal over commits on no branch for every way a retire is asked (#2882): a local
+/// branch alone would be refused next as on no remote.
+fn way_out(tree: &Path) -> &'static str {
+    match git(tree, &["remote"]) {
+        Some(remotes) if remotes.trim().is_empty() => {
+            "merge them into the branch of the main checkout"
+        }
+        _ => "put them on a branch and push it",
     }
 }
 
@@ -2776,6 +3044,8 @@ pub struct Clean {
     pub stopped: String,
     /// The patch of what was written in the tree after its stash.
     pub stashed_later: Option<PathBuf>,
+    /// The patch of what `git status` did not show whoever said `delete`, and its files (#2960).
+    pub hidden: Option<(PathBuf, Vec<String>)>,
     /// Bytes removing the tree freed: measured before, reported only once it is gone.
     pub freed: Option<u64>,
     /// Of `freed`, `cache_freed`, `extra_freed` and `transcripts_freed`, what was measured.
@@ -2832,6 +3102,12 @@ impl Clean {
                 "written after the stash, saved in {} (on this host)",
                 f.display()
             );
+        }
+        if let Some((patch, files)) = &self.hidden {
+            if !out.is_empty() {
+                out += "; ";
+            }
+            out += &crate::hidden::saved(files, patch);
         }
         if let Some(b) = self.freed {
             if !out.is_empty() {
@@ -2908,6 +3184,7 @@ impl Clean {
     pub fn empty(&self) -> bool {
         self.stopped.is_empty()
             && self.stashed_later.is_none()
+            && self.hidden.is_none()
             && self.freed.is_none()
             && self.left.is_none()
             && self.slot.is_none()
@@ -2986,6 +3263,13 @@ async fn finish_leaving(
     };
     let mut extra: Vec<&str> = vec![];
     let mut stashed = None;
+    let name = match branch_of(tree) {
+        b if b.is_empty() => {
+            let dir = tree.file_name().unwrap_or_default();
+            dir.to_string_lossy().into_owned()
+        }
+        b => b,
+    };
     if !found.is_empty() {
         match decide {
             None => {
@@ -2995,27 +3279,16 @@ async fn finish_leaving(
                 ));
             }
             Some(Decide::Keep) => return Ok((Outcome::Kept, Clean::default())),
-            Some(Decide::Stash) => {
-                let b = branch_of(tree);
-                let name = if b.is_empty() {
-                    tree.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                } else {
-                    b
-                };
-                match save_patch(tree, plan.patches, &name, &found) {
-                    Ok(f) => stashed = Some((f, name)),
-                    Err(e) => {
-                        let why = Keep::of_error(&e).within(&format!("could not stash {wt}: "));
-                        return Ok((
-                            Outcome::Refused(why.then("; nothing removed")),
-                            Clean::default(),
-                        ));
-                    }
+            Some(Decide::Stash) => match save_patch(tree, plan.patches, &name, &found) {
+                Ok(f) => stashed = Some(f),
+                Err(e) => {
+                    let why = Keep::of_error(&e).within(&format!("could not stash {wt}: "));
+                    return Ok((
+                        Outcome::Refused(why.then("; nothing removed")),
+                        Clean::default(),
+                    ));
                 }
-            }
+            },
             Some(Decide::Delete) => {}
         }
         extra.push("--decide=delete");
@@ -3098,14 +3371,24 @@ async fn finish_leaving(
     }
     // Read again now the last process ended: one may have written after the stash, and the
     // hook is told to delete what is uncommitted (#2851).
-    if let Some((first, name)) = &stashed {
-        match saved_since(plan, tree, name, first) {
+    if let Some(first) = &stashed {
+        match saved_since(plan, tree, &name, first) {
             Ok(later) => clean.stashed_later = later,
             Err(e) => {
                 let why = Keep::of_error(&e).within(&format!(
                     "could not stash what {wt} holds since {} was written: ",
                     first.display()
                 ));
+                return Ok((Outcome::Refused(why.then("; nothing removed")), clean));
+            }
+        }
+    }
+    if !found.is_empty() && decide == Some(Decide::Delete) {
+        match save_hidden(tree, plan.patches, &name) {
+            Ok(saved) => clean.hidden = saved,
+            Err(e) => {
+                let step = format!("could not save what `git status` does not show in {wt}: ");
+                let why = Keep::of_error(&e).within(&step);
                 return Ok((Outcome::Refused(why.then("; nothing removed")), clean));
             }
         }
@@ -3154,14 +3437,14 @@ async fn finish_leaving(
         .collect();
     for x in plan.extra {
         match take_extra(plan, x, decide).await {
-            Ok((size, repo, stashed)) => {
+            Ok((size, repo, saved)) => {
                 if clean.on_disk(x, size.disk) {
                     clean.extra_freed += size.disk;
                     clean.extra_measured += size.measured();
                     clean.cleared.tree_freed(repo.as_deref(), &size);
                 }
-                clean.extra_taken.push(match stashed {
-                    Some(f) => format!("{} (changes stashed in {})", x.display(), f.display()),
+                clean.extra_taken.push(match saved {
+                    Some(saved) => format!("{} ({saved})", x.display()),
                     None => x.display().to_string(),
                 });
             }
@@ -3201,7 +3484,7 @@ async fn finish_leaving(
             clean.transcripts_measured += b.measured();
         }
     }
-    let outcome = stashed.map_or(Outcome::Retired, |(f, _)| Outcome::Stashed(f));
+    let outcome = stashed.map_or(Outcome::Retired, Outcome::Stashed);
     Ok((outcome, clean))
 }
 
@@ -4110,7 +4393,28 @@ pub(crate) async fn pane_quiet(
     Ok(())
 }
 
+/// A refusal says too that the repository of a reviewed pull request did not answer (#2882).
+fn with_silence(got: Result<Done>, silent: &AtomicBool) -> Result<Done> {
+    let why = reviewed::SILENT;
+    match got {
+        got if !silent.load(Ordering::Relaxed) => got,
+        Ok(mut d) => {
+            if d.outcome == RetireOutcome::Refused {
+                d.text.push_str(&format!("; {why}"));
+            }
+            Ok(d)
+        }
+        Err(e) => Ok(done(RetireOutcome::Refused, format!("{e:#}; {why}"))),
+    }
+}
+
 async fn try_here(h: &Here<'_>) -> Result<Done> {
+    let silent = AtomicBool::new(false);
+    with_silence(try_here_asking(h, &silent).await, &silent)
+}
+
+/// `silent`: set once a reviewed repository did not answer.
+async fn try_here_asking(h: &Here<'_>, silent: &AtomicBool) -> Result<Done> {
     let sp = h.sp;
     let agent = crate::agent_id::short(&sp.request.agent);
     // A replaced incarnation owns no tree and no role: the handoff moved both to the
@@ -4342,6 +4646,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                         data_dir: h.data_dir,
                         rule: h.rule,
                         given_up: None,
+                        persons_yes: false,
                         prs: &gh_prs,
                     };
                     try_path(&args, Some((&u, h.sock.as_ref())), h.recheck, h.names, None).await?
@@ -4482,7 +4787,11 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         &sp.request.agent,
     );
     let merged = |t: &Path, sha: &str| {
-        merged_head(t, &repo, sha) || heads_reviewed_elsewhere(sp, t, sha) == Some(true)
+        merged_head(t, &repo, sha)
+            || heard(
+                reviewed::saved(h.state, Some(&sp.request.agent), &repo, t, sha),
+                silent,
+            )
     };
     let cmd = format!("agent-fleet retire {agent}");
     let transcripts =
@@ -4756,7 +5065,85 @@ fn blocked(
         text: why.to_string(),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     }
+}
+
+/// Whether `s` made the tree at `real` on `host`: a path is one place on one host, so another
+/// host's spawn proves nothing here.
+pub(crate) fn made_here(s: &crate::state::Spawn, host: &str, real: &str) -> bool {
+    s.request.host == host && s.fleet_made().is_some_and(|w| crate::scan::real(w) == real)
+}
+
+/// Why the worktree at `wt` on `host` goes only on a person's yes, whatever agent asks (#2968): it is from
+/// before the fleet, and no spawn's answer names it as the fleet's.
+pub(crate) fn needs_yes(state: &crate::state::State, host: &str, wt: &str) -> Option<String> {
+    let why = old_here(state, host, wt)?;
+    Some(format!(
+        "{wt} is {}: no agent removes it. It goes only on a person's yes: \"Delete\" on the one \
+         card about such worktrees, which the host carries out itself, or their own `git worktree \
+         remove`",
+        why.reason()
+    ))
+}
+
+/// The worktree at `wt` on `host` is from before the fleet, and no spawn's answer names it as the
+/// fleet's: why it stays.
+pub(crate) fn old_here(
+    state: &crate::state::State,
+    host: &str,
+    wt: &str,
+) -> Option<crate::sweep::Keep> {
+    let real = crate::scan::real(wt);
+    let spawned = (state.spawns.values()).any(|s| made_here(s, host, &real));
+    crate::sweep::before_fleet(wt).filter(|_| !spawned)
+}
+
+/// The spawn whose record names the tree at `wt` on `host`, else the one its marker names: it is
+/// the reviewer's answer and the profile `[retire] transcripts` is read from.
+fn maker_of<'a>(
+    state: &'a crate::state::State,
+    host: &str,
+    wt: &str,
+    marked: Option<&str>,
+) -> Option<&'a crate::state::Spawn> {
+    (state.spawns.values())
+        .filter(|s| {
+            s.request.host == host
+                && !crate::state::borrowed(state, s)
+                && s.result()
+                    .and_then(|r| r.worktree.as_deref())
+                    .is_some_and(|w| crate::scan::real(w) == wt)
+        })
+        .max_by_key(|s| s.since)
+        .or_else(|| marked.and_then(|a| crate::state::find_spawn(state, a)))
+}
+
+/// The two events of a spawn on `host` whose answer names a tree it made at `wt`: a failed one,
+/// which proves the making and claims nothing.
+#[cfg(test)]
+pub(crate) fn spawned_at(host: &str, wt: &str) -> [crate::event::Event; 2] {
+    use crate::event::{Actor, ActorKind, Envelope, Known};
+    let agent = format!("agent:{host}/s/maker");
+    let by = || Actor {
+        kind: ActorKind::Host,
+        id: format!("host:{host}"),
+    };
+    let ask = serde_json::from_value(serde_json::json!({
+        "name": "maker", "agent": agent, "host": host, "session": "s", "repo": "o/r",
+        "branch": "feat", "profile": "p", "brief": "x", "why": "t",
+    }));
+    let ask = Envelope::new(by(), "p", Known::SpawnRequested(Box::new(ask.unwrap())));
+    let answer = Known::SpawnResult(crate::event::SpawnResult {
+        branch: None,
+        agent,
+        ok: false,
+        pane: None,
+        worktree: Some(wt.into()),
+        error: Some("its agent did not start".into()),
+    });
+    let answer = Envelope::new(by(), "p", answer).re(&ask.id);
+    [ask.into_event(), answer.into_event()]
 }
 
 /// `agent-fleet retire --worktree <path>`: the retire for the agent the fleet never spawned —
@@ -4796,6 +5183,9 @@ pub struct PathArgs<'a> {
     /// proof that the fleet made it (#1830). The pids are the idle shells outside every pane
     /// (`close_idle_shells`) the removal leaves running.
     pub given_up: Option<&'a [u32]>,
+    /// A person said yes to this tree: their own command at a terminal, or the operator's give
+    /// up on the card. Without it one from before the fleet stays (`needs_yes`).
+    pub persons_yes: bool,
     /// The repo's PRs `attributed`'s record proof checks the head branch on: `gh pr list`
     /// in the binary (empty when it cannot answer), a stub in tests (#903).
     pub prs: &'a (dyn Fn(&str) -> Vec<crate::worktree::Pr> + Sync),
@@ -5079,9 +5469,8 @@ async fn close_unrecorded(
 fn rule_refuses(tree: &Path, merged: &MergedHead<'_>, reviewer: bool) -> Option<String> {
     match git(tree, &["remote"]) {
         Some(remotes) if remotes.trim().is_empty() => not_in_checkout(tree),
-        Some(_) => {
-            unpushed(tree, merged, reviewer).map(|why| format!("{why}: push, or merge the PR"))
-        }
+        Some(_) => unpushed(tree, merged, reviewer)
+            .map(|why| format!("{why}: push them, or merge their pull request")),
         None => Some("remotes git could not read".into()),
     }
 }
@@ -5141,9 +5530,7 @@ fn not_in_checkout(tree: &Path) -> Option<String> {
 
 /// What a rule's retire says when `rule_refuses` stops it.
 fn rule_leaves(wt: &str, why: &str) -> String {
-    format!(
-        "{wt} is left, and its pane: the rule takes no tree with {why}, or `retire` the agent by name"
-    )
+    format!("{wt} is left, and its pane: the rule takes no tree with {why}")
 }
 
 /// The tree a retire leaves behind, and the merged-PR-head test its unpushed commits are
@@ -5406,6 +5793,25 @@ async fn try_path(
     names: Option<Names<'_>>,
     before: Option<Before<'_>>,
 ) -> Result<Done> {
+    let silent = AtomicBool::new(false);
+    let got = try_path_asking(h, up, recheck, names, before, &silent).await;
+    with_silence(got, &silent)
+}
+
+/// Whether a reviewed repository showed the commit; no answer is noted in `silent`.
+fn heard(answer: Option<bool>, silent: &AtomicBool) -> bool {
+    silent.fetch_or(answer.is_none(), Ordering::Relaxed);
+    answer == Some(true)
+}
+
+async fn try_path_asking(
+    h: &PathArgs<'_>,
+    up: Option<(&Unrecorded, Option<&Mux>)>,
+    recheck: Option<Recheck<'_>>,
+    names: Option<Names<'_>>,
+    before: Option<Before<'_>>,
+    silent: &AtomicBool,
+) -> Result<Done> {
     let me = up.map(|(u, _)| u.agent.as_str());
     if h.wt.trim().is_empty() {
         bail!("--worktree needs a path");
@@ -5595,11 +6001,7 @@ async fn try_path(
     // pane can start anywhere, while the rule is that the fleet cannot remove a tree it
     // cannot prove it made. On a worktree nobody spawned — the user's own — a retire would
     // still stop his reparented dev servers: refuse before any check that could clear the way.
-    let spawned = h
-        .state
-        .spawns
-        .values()
-        .any(|s| s.fleet_made().is_some_and(|w| crate::scan::real(w) == wt));
+    let spawned = h.state.spawns.values().any(|s| made_here(s, h.host, &wt));
     if !spawned
         && h.given_up.is_none()
         && !crate::scan::fleet_marked(&wt, Some(&repo.to_string_lossy()))
@@ -5617,7 +6019,7 @@ async fn try_path(
             .state
             .spawns
             .values()
-            .filter(|s| s.fleet_made().is_some_and(|w| crate::scan::real(w) == wt))
+            .filter(|s| made_here(s, h.host, &wt))
             .map(|s| s.request.agent.clone())
             .chain(marked.clone())
             .chain(me.map(str::to_string))
@@ -5628,6 +6030,11 @@ async fn try_path(
         if let Some(why) = not_theirs(h.state, &owners, &wt, orphaned) {
             left!(Some(&repo), "{wt}: {why}; nothing removed");
         }
+    }
+    if !h.persons_yes
+        && let Some(why) = needs_yes(h.state, h.host, &wt)
+    {
+        left!(Some(&repo), "{why}; nothing removed");
     }
     // A worktree of a plain repo (no fleet.toml anywhere) retires with the defaults:
     // `git worktree remove`, base origin/main, patches in the instance's data dir. A fleet.toml
@@ -5661,28 +6068,17 @@ async fn try_path(
         .unwrap_or_default();
     let slug = crate::fleet_config::slug_of(&repo);
     let cmd = format!("agent-fleet retire --worktree {}", h.wt);
-    // The spawn whose record names the tree, else the one its marker names: it is the
-    // reviewer's answer and the profile `[retire] transcripts` is read from.
-    let maker = h
-        .state
-        .spawns
-        .values()
-        .filter(|s| {
-            !crate::state::borrowed(h.state, s)
-                && s.result()
-                    .and_then(|r| r.worktree.as_deref())
-                    .is_some_and(|w| crate::scan::real(w) == wt)
-        })
-        .max_by_key(|s| s.since)
-        .or_else(|| {
-            marked
-                .as_deref()
-                .and_then(|a| crate::state::find_spawn(h.state, a))
-        });
+    let maker = maker_of(h.state, h.host, &wt, marked.as_deref());
     let reviewer = maker.is_some_and(|m| h.state.reviewer_record(m));
+    let who = owner.or(maker.map(|m| m.request.agent.as_str()));
+    let in_reviewed = |t: &Path, sha: &str| {
+        let of = slug.as_deref().unwrap_or_default();
+        heard(reviewed::saved(h.state, who, of, t, sha), silent)
+    };
+    // The record of a reviewer ends a day after it; the proof of its HEAD does not.
+    let reviewer = reviewer || reviewed::stands_on(Path::new(&wt), &in_reviewed);
     let merged = |t: &Path, sha: &str| {
-        slug.as_deref().is_some_and(|r| merged_head(t, r, sha))
-            || maker.is_some_and(|m| heads_reviewed_elsewhere(m, t, sha) == Some(true))
+        slug.as_deref().is_some_and(|r| merged_head(t, r, sha)) || in_reviewed(t, sha)
     };
     let transcripts = cfg
         .as_ref()
@@ -6250,6 +6646,7 @@ mod tests {
     fn an_unreadable_path_in_repos_pushed_names_the_path_and_owner() {
         let d = tempfile::tempdir().unwrap();
         sh(d.path(), &["init", "-q", "-b", "main"]);
+        sh(d.path(), &["config", "maintenance.auto", "false"]);
         std::fs::write(d.path().join("a"), "a").unwrap();
         sh(d.path(), &["add", "a"]);
         sh(d.path(), &["commit", "-q", "-m", "a"]);
@@ -6292,6 +6689,7 @@ mod tests {
         let (co, wt) = (root.join("co"), root.join("wt"));
         std::fs::create_dir(&co).unwrap();
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         std::fs::write(co.join("a.txt"), "a\n").unwrap();
         sh(&co, &["add", "a.txt"]);
         sh(&co, &["commit", "-qm", "init"]);
@@ -7000,6 +7398,10 @@ mod tests {
             recorded_reviews: vec![post],
             closed: false,
             at: chrono::Utc::now(),
+            ready_by: None,
+            lead: None,
+            merged_by: None,
+            late: Vec::new(),
         };
         let pr = crate::pr_lifecycle::PrLifecycle::Ended(ended);
         s.prs.insert("o/r#1".into(), pr);
@@ -7751,6 +8153,7 @@ mod tests {
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         };
         let d = run_unrecorded(&u, &path, Some(&sock)).await;
@@ -8602,9 +9005,17 @@ profile = "p"
     /// is on another branch than its spawn's, clean, as an agent leaves it for a second PR.
     #[tokio::test]
     async fn a_rules_retire_refuses_a_tree_with_commits_on_no_remote() {
-        let retire = async |rule: bool, pushed: bool| {
+        let retire = async |rule: bool, pushed: bool, gave: bool| {
             let f = fx();
-            let (s, sp) = no_hook_spawn(&f);
+            let (mut s, sp) = no_hook_spawn(&f);
+            if gave {
+                let back = crate::state::GivenBack {
+                    by_lead: false,
+                    at: chrono::Utc::now(),
+                };
+                let back = [("task:p/t".to_string(), back)].into();
+                s.given_back.insert(sp.request.agent.clone(), back);
+            }
             sh(&f.wt, &["checkout", "-qb", "late"]);
             std::fs::write(f.wt.join("new.txt"), "committed, pushed nowhere\n").unwrap();
             sh(&f.wt, &["add", "new.txt"]);
@@ -8620,13 +9031,16 @@ profile = "p"
             let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close");
             (d, closed, f.wt.exists())
         };
-        let (d, closed, there) = retire(true, false).await;
-        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
-        assert!(d.text.contains("on no remote"), "{}", d.text);
-        assert!(d.blocked.is_some(), "the lead is told");
-        assert!(!closed && there, "pane and tree stay: {}", d.text);
+        // #3010: also of an agent that gave its task up, whose lead asks with no card.
+        for gave in [false, true] {
+            let (d, closed, there) = retire(true, false, gave).await;
+            assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+            assert!(d.text.contains("on no remote"), "{}", d.text);
+            assert!(d.blocked.is_some(), "the lead is told");
+            assert!(!closed && there, "pane and tree stay: {}", d.text);
+        }
         for (rule, pushed) in [(true, true), (false, false)] {
-            let (d, closed, there) = retire(rule, pushed).await;
+            let (d, closed, there) = retire(rule, pushed, false).await;
             assert_eq!(d.outcome, RetireOutcome::Retired, "{rule}: {}", d.text);
             assert!(closed && !there, "{rule}: {}", d.text);
         }
@@ -8743,6 +9157,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: true,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         };
         let d = run_unrecorded(&u, &path, Some(&sock)).await;
@@ -9115,15 +9530,19 @@ profile = "p"
             "git@github.com:other/lib.git"
         );
         let f = fx();
-        let (_, sp, head) = reviewer_in(&f, "other/lib");
-        assert_eq!(heads_reviewed_elsewhere(&sp, &f.wt, &head), Some(true));
+        let (s, _, head) = reviewer_in(&f, "other/lib");
+        let me = Some("agent:h/s/t-1");
+        let saved = |s: &crate::state::State| reviewed::saved(s, me, "o/r", &f.wt, &head);
+        assert_eq!(saved(&s), Some(true));
         let recorded = |pr: &str| {
-            let mut other = sp.clone();
-            other.request.why = sp.request.why.replace("other/lib#7", pr);
-            other
+            let mut s = s.clone();
+            for sp in s.spawns.values_mut() {
+                sp.request.why = sp.request.why.replace("other/lib#7", pr);
+            }
+            s
         };
         for pr in ["other/lib#8", "third/lib#7"] {
-            let answer = heads_reviewed_elsewhere(&recorded(pr), &f.wt, &head);
+            let answer = saved(&recorded(pr));
             assert_ne!(answer, Some(true), "{pr}");
         }
         // The tree's own remote lists it: the other repository is not the one to ask.
@@ -9152,11 +9571,18 @@ profile = "p"
     /// `--reviews` one.
     #[tokio::test]
     async fn a_reviewers_detached_tree_is_retired() {
-        let cases = [(false, "o/r"), (true, "o/r"), (false, "other/lib")];
+        let cases = [
+            (false, "o/r"),
+            (true, "o/r"),
+            (false, "other/lib"),
+            (true, "other/lib"),
+        ];
         for ((by_hand, of), rule) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
             let f = fx();
-            let (mut s, mut sp, _) = reviewer_in(&f, of);
+            let (mut s, mut sp, head) = reviewer_in(&f, of);
             if by_hand {
+                // #2882: its spawn names no pull request; the review it posted does.
+                posted(&mut s, of, &head);
                 sp.by = "agent:h/s/lead".into();
                 sp.request.profile = "reviewer".into();
                 sp.request.why = "asked".into();
@@ -9192,6 +9618,284 @@ profile = "p"
                 d.text
             );
             assert!(!f.wt.exists(), "{by_hand} {of} {rule}: {}", d.text);
+        }
+    }
+
+    /// The merged `of`#7, with the review `agent:h/s/t-1` posted at `sha`.
+    fn posted(s: &mut crate::state::State, of: &str, sha: &str) {
+        use crate::pr_lifecycle::{PrEnded, PrLifecycle, ReviewPost};
+        let at = chrono::Utc::now();
+        let post = ReviewPost {
+            sha: sha.into(),
+            findings: 0,
+            by: "agent:h/s/t-1".into(),
+            at,
+        };
+        let ended = PrEnded {
+            sha: sha.into(),
+            commit: Some("m".into()),
+            skip_review: None,
+            recorded_reviews: vec![post],
+            closed: false,
+            at,
+            ready_by: None,
+            lead: None,
+            merged_by: None,
+            late: Vec::new(),
+        };
+        s.prs.insert(format!("{of}#7"), PrLifecycle::Ended(ended));
+    }
+
+    /// The retire a rule asks of `reviewer_in`'s agent, as its host serves it.
+    async fn retired_by_rule(
+        f: &Fx,
+        s: &mut crate::state::State,
+        sp: &crate::state::Spawn,
+    ) -> Done {
+        unstoppable(s, "agent:h/s/t-1");
+        crate::spawn::tests::fleet_toml(&f.co);
+        // One socket for each retire.
+        let at = tempfile::tempdir_in(f.co.parent().unwrap()).unwrap();
+        let (sock, _) = herdr(at.path());
+        let machine = f.co.parent().unwrap().join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        let repos = format!("[repos]\n\"o/r\" = \"{}\"\n", f.co.display());
+        std::fs::write(machine.join("fleet.toml"), repos).unwrap();
+        let recheck = || None;
+        let mut here = here_with(f, s, sp, sock, &recheck);
+        here.machine = Some(machine);
+        here.rule = true;
+        run_here(&here).await
+    }
+
+    /// #2882: what the reviewed repository holds is saved, and only that: each thing beside it
+    /// keeps the tree, and so does a repository that has the commit no more or does not answer.
+    #[tokio::test]
+    async fn beside_a_reviewed_head_everything_else_still_keeps_the_tree() {
+        type Spoil = fn(&Fx);
+        let cases: [(&str, Spoil, &str); 9] = [
+            ("nothing", |_| {}, ""),
+            // #2882: the first refusal's own advice, followed.
+            (
+                "a local branch on it",
+                |f| sh(&f.wt, &["switch", "-qc", "mine"]),
+                "",
+            ),
+            (
+                "a new file",
+                |f| f.dirty(),
+                "2 uncommitted changes: a.txt, new.txt",
+            ),
+            (
+                "a changed file",
+                |f| std::fs::write(f.wt.join("a.txt"), "mine").unwrap(),
+                "a.txt",
+            ),
+            (
+                "a hidden change",
+                |f| {
+                    sh(&f.wt, &["update-index", "--assume-unchanged", "a.txt"]);
+                    std::fs::write(f.wt.join("a.txt"), "mine").unwrap();
+                },
+                "a.txt",
+            ),
+            (
+                "a commit on top",
+                |f| sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "mine"]),
+                "put them on a branch and push it",
+            ),
+            (
+                "the head rewritten since",
+                |f| {
+                    let other = f.co.parent().unwrap().join("other.git");
+                    let to = other.to_str().unwrap();
+                    sh(&f.co, &["push", "-qf", to, "main:refs/pull/7/head"]);
+                    // A ref here of the same name proves nothing.
+                    sh(&f.wt, &["update-ref", "refs/pull/7/head", "HEAD"]);
+                },
+                "put them on a branch and push it",
+            ),
+            (
+                "no answer",
+                |f| std::fs::remove_dir_all(f.co.parent().unwrap().join("other.git")).unwrap(),
+                "did not answer",
+            ),
+            (
+                "a person's lock",
+                |f| sh(&f.co, &["worktree", "lock", "--reason", "mine", f.wt()]),
+                "locked",
+            ),
+        ];
+        for (what, spoil, says) in cases {
+            let f = fx();
+            std::fs::write(f.co.join("a.txt"), "a").unwrap();
+            sh(&f.co, &["add", "a.txt"]);
+            sh(&f.co, &["commit", "-qm", "a"]);
+            let (mut s, sp, _) = reviewer_in(&f, "other/lib");
+            spoil(&f);
+            let d = retired_by_rule(&f, &mut s, &sp).await;
+            let text = &d.text;
+            assert_eq!(f.wt.exists(), !says.is_empty(), "{what}: {text}");
+            assert!(text.contains(says), "{what}: {text}");
+        }
+    }
+
+    /// #2882: an older head of the pull request is under the one it has now, which is fetched
+    /// from there; a branch the repository lists proves as well.
+    #[test]
+    fn an_older_reviewed_head_is_saved_under_what_its_repository_lists_now() {
+        let f = fx();
+        let (_, _, head) = reviewer_in(&f, "other/lib");
+        let dir = f.co.parent().unwrap();
+        let (other, clone) = (dir.join("other.git"), dir.join("theirs"));
+        let to = other.to_str().unwrap();
+        sh(dir, &["clone", "-q", to, "theirs"]);
+        sh(&clone, &["fetch", "-q", "origin", "refs/pull/7/head"]);
+        sh(&clone, &["switch", "-q", "--detach", "FETCH_HEAD"]);
+        sh(&clone, &["commit", "-q", "--allow-empty", "-m", "later"]);
+        sh(&clone, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+        let refs = || git(&f.co, &["for-each-ref"]).unwrap();
+        let before = refs();
+        let saved =
+            |pr: u64| reviewed::on_forge(&f.wt, "o/r", &vec![("other/lib".into(), pr)], &head);
+        assert_eq!(saved(7), Some(true));
+        assert_eq!(refs(), before, "no ref is written");
+        assert!(git(&f.co, &["rev-parse", "-q", "--verify", "FETCH_HEAD"]).is_none());
+        assert_eq!(saved(8), Some(false), "no such pull request");
+        sh(
+            &f.co,
+            &["push", "-q", to, &format!("{head}:refs/heads/kept")],
+        );
+        assert_eq!(saved(8), Some(true), "a branch there");
+    }
+
+    /// #2882: a folder of this machine is no forge, whatever branch it has.
+    #[test]
+    fn an_origin_that_is_a_folder_proves_no_reviewed_head() {
+        let f = fx();
+        let (_, _, head) = reviewer_in(&f, "o/r");
+        sh(
+            &f.co,
+            &["push", "-q", "origin", &format!("{head}:refs/heads/x")],
+        );
+        let own = vec![("o/r".to_string(), 7)];
+        assert_eq!(reviewed::on_forge(&f.wt, "o/r", &own, &head), Some(false));
+    }
+
+    /// #2882: each way out a refusal names is taken as written, and the next retire, asked the
+    /// same way, takes the tree.
+    #[tokio::test]
+    async fn what_a_refusal_tells_to_do_ends_it() {
+        let me = "agent:h/s/t-1";
+        for detached in [true, false] {
+            let f = fx();
+            let (s, sp, _) = implementer_on(&f);
+            let mut s = s;
+            if !detached {
+                sh(&f.wt, &["switch", "-qc", "work"]);
+            }
+            sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+            let d = retired_by_rule(&f, &mut s, &sp).await;
+            assert!(f.wt.exists(), "{}", d.text);
+            let way = if detached {
+                "on a branch and push it"
+            } else {
+                "push them, or merge"
+            };
+            assert!(d.text.contains(way), "{}", d.text);
+            assert!(!d.text.contains("by name"), "{}", d.text);
+            sh(&f.wt, &["push", "-q", "origin", "HEAD:refs/heads/saved"]);
+            sh(&f.wt, &["fetch", "-q", "origin"]);
+            let d = retired_by_rule(&f, &mut s, &sp).await;
+            assert!(!f.wt.exists(), "{detached} {me}: {}", d.text);
+        }
+        // Commits on no branch, with no rule: a branch that is pushed ends it, and with no
+        // remote the branch of the main checkout does.
+        for remote in [true, false] {
+            let f = fx();
+            if remote {
+                let dir = f.co.parent().unwrap();
+                sh(dir, &["init", "-q", "--bare", "remote.git"]);
+                let url = dir.join("remote.git");
+                sh(&f.co, &["remote", "add", "origin", url.to_str().unwrap()]);
+            }
+            sh(&f.wt, &["switch", "-q", "--detach"]);
+            sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+            let asked = async || guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap().0;
+            let Outcome::Refused(why) = asked().await else {
+                panic!("not refused")
+            };
+            let head = git(&f.wt, &["rev-parse", "HEAD"]).unwrap();
+            if remote {
+                assert!(why.contains("put them on a branch and push it"), "{why}");
+                sh(&f.wt, &["branch", "saved"]);
+                sh(&f.wt, &["push", "-q", "origin", "saved"]);
+            } else {
+                assert!(why.contains("the branch of the main checkout"), "{why}");
+                sh(&f.co, &["merge", "-q", "--ff-only", head.trim()]);
+                assert_eq!(not_in_checkout(&f.wt), None, "nor does a rule refuse it");
+            }
+            assert_eq!(asked().await, Outcome::Retired, "{remote}");
+        }
+    }
+
+    /// #2882: commits a remote had before its branch was rewritten are kept, and are not called
+    /// work of this machine; with some of its own, those are said. The way out ends it.
+    #[test]
+    fn what_a_rewritten_remote_branch_had_is_said_as_that() {
+        for push in [true, false] {
+            let f = fx();
+            let dir = f.co.parent().unwrap();
+            sh(dir, &["init", "-q", "--bare", "up.git"]);
+            let up = dir.join("up.git");
+            sh(&f.co, &["push", "-q", up.to_str().unwrap(), "main"]);
+            let old = ["commit", "-q", "--allow-empty", "-m", "old"];
+            sh(&f.co, &["switch", "-qc", "f"]);
+            sh(&f.co, &old);
+            sh(&f.co, &["push", "-q", up.to_str().unwrap(), "f"]);
+            let inner = f.wt.join("inner");
+            sh(
+                &f.wt,
+                &["clone", "-q", "-b", "main", up.to_str().unwrap(), "inner"],
+            );
+            assert_eq!(rewritten_on_remote(&inner), None);
+            sh(
+                &f.co,
+                &["commit", "-q", "--amend", "--allow-empty", "-m", "new"],
+            );
+            sh(&f.co, &["push", "-qf", up.to_str().unwrap(), "f"]);
+            sh(&inner, &["fetch", "-q"]);
+            let why = rewritten_on_remote(&inner).expect("said").to_string();
+            assert!(why.starts_with("1 commit only the log of "), "{why}");
+            assert!(why.contains("origin/f holds: the remote had them"), "{why}");
+            let kept = repos_pushed(&f.wt, false).unwrap_err().to_string();
+            assert!(
+                kept.contains(&why) && !kept.contains("only a reflog"),
+                "{kept}"
+            );
+            // Whether the rest may be lost is not the reader's to decide.
+            assert!(!kept.contains("expire"), "{kept}");
+            assert!(kept.contains("the lead's question"), "{kept}");
+            if push {
+                let old = git(&inner, &["rev-parse", "origin/f@{1}"]);
+                let old = old.or_else(|| {
+                    let log =
+                        std::fs::read_to_string(inner.join(".git/logs/refs/remotes/origin/f"));
+                    log.ok()?.split(' ').next().map(String::from)
+                });
+                sh(&inner, &["branch", "kept", old.unwrap().trim()]);
+                sh(&inner, &["push", "-q", "origin", "kept"]);
+                assert_eq!(repos_pushed(&f.wt, false), Ok(()));
+                continue;
+            }
+            sh(&inner, &["switch", "-q", "--detach"]);
+            sh(&inner, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+            sh(&inner, &["switch", "-q", "main"]);
+            let kept = repos_pushed(&f.wt, false).unwrap_err().to_string();
+            assert!(kept.contains("only a reflog holds"), "{kept}");
+            let drop = ["reflog", "expire", "--expire-unreachable=now", "--all"];
+            sh(&inner, &drop);
+            assert_eq!(repos_pushed(&f.wt, false), Ok(()));
         }
     }
 
@@ -10180,6 +10884,12 @@ profile = "p"
         let mut plan = no_hook(&f);
         plan.extra = &trees;
         plan.merged = &is_merged;
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            let why = take_extra(&plan, &check, None).await.unwrap_err();
+            assert!(why.contains("before the fleet") && check.exists(), "{why}");
+        }
+        let begun = crate::treelock::unfinished_add(&f.co);
         let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
         let _ = sleeper.kill();
         let _ = sleeper.wait();
@@ -10188,6 +10898,7 @@ profile = "p"
             assert!(!t.exists(), "{} taken", t.display());
             assert!(!listed(&f, t), "{} unregistered too", t.display());
         }
+        assert!(begun.exists(), "another add under way");
         assert!(held.exists(), "{}", clean.text());
         assert!(unpushed.exists(), "{}", clean.text());
         let text = clean.text();
@@ -10784,6 +11495,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -11010,6 +11722,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: None,
+                persons_yes: false,
                 prs: &|_| vec![],
             },
             Some(sock),
@@ -11097,6 +11810,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: None,
+                persons_yes: false,
                 prs: &|_| vec![],
             },
             Some(&sock),
@@ -11177,6 +11891,10 @@ profile = "p"
                     recorded_reviews: Vec::new(),
                     closed: false,
                     at: now,
+                    ready_by: None,
+                    lead: None,
+                    merged_by: None,
+                    late: Vec::new(),
                 }),
             );
             assert_eq!(
@@ -11201,6 +11919,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: None,
+                persons_yes: false,
                 prs: &|_| {
                     vec![crate::worktree::Pr {
                         branch: "feat".into(),
@@ -11258,6 +11977,10 @@ profile = "p"
                 recorded_reviews: Vec::new(),
                 closed: false,
                 at: now,
+                ready_by: None,
+                lead: None,
+                merged_by: None,
+                late: Vec::new(),
             })
         };
         let wt = crate::scan::real(f.wt());
@@ -11445,6 +12168,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule,
                 given_up: None,
+                persons_yes: false,
                 prs: &|_| vec![],
             }
         }
@@ -11949,12 +12673,111 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: proof,
+                persons_yes: false,
                 prs: &|_| vec![],
             })
             .await;
             assert_eq!(done.ok, given_up, "{}", done.text);
             assert_eq!(f.wt.exists(), !given_up, "{}", done.text);
         }
+    }
+
+    /// #2968: a mark says only that an agent claimed the tree. By path one from before the fleet
+    /// goes on a person's yes alone, a later one as before.
+    #[tokio::test]
+    async fn a_claimed_tree_from_before_the_fleet_goes_by_path_only_on_a_persons_yes() {
+        use crate::since::tests::{pretend, sparing};
+        let s = crate::state::State::default();
+        let claimed = || {
+            let f = fx();
+            let gd = crate::scan::worktree_gitdir(f.wt()).unwrap();
+            std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-9").unwrap();
+            f
+        };
+        let retire = async |f: &Fx, persons_yes| {
+            run_path(&PathArgs {
+                state: &s,
+                wt: f.wt(),
+                host: "h",
+                decide: None,
+                machine: None,
+                data_dir: f.co.parent().unwrap(),
+                rule: false,
+                given_up: None,
+                persons_yes,
+                prs: &|_| vec![],
+            })
+            .await
+        };
+        for line in sparing() {
+            let _line = pretend(line);
+            let f = claimed();
+            let done = retire(&f, false).await;
+            assert!(
+                !done.ok && done.text.contains("person's yes"),
+                "{}",
+                done.text
+            );
+            assert!(f.wt.exists());
+            let done = retire(&f, true).await;
+            assert!(done.ok && !f.wt.exists(), "{}", done.text);
+        }
+        // `fx` makes its tree look long made.
+        let time = chrono::DateTime::UNIX_EPOCH;
+        let _line = pretend(crate::since::Line::Since { time });
+        let f = claimed();
+        let done = retire(&f, false).await;
+        assert!(done.ok && !f.wt.exists(), "{}", done.text);
+    }
+
+    /// #2968: a path is one place on one host. Another host's spawn at the same path says nothing
+    /// of the tree here, whoever marked it; this host's own does.
+    #[tokio::test]
+    async fn another_hosts_spawn_at_the_same_path_makes_no_tree_the_fleets() {
+        use crate::since::tests::{pretend, sparing};
+        let retire = async |f: &Fx, from: &str| {
+            let mut s = crate::state::State::default();
+            for e in super::spawned_at(from, f.wt()) {
+                s.apply(&e);
+            }
+            let maker = super::maker_of(&s, "h", &crate::scan::real(f.wt()), None);
+            assert_eq!(maker.is_some(), from == "h", "the maker, by {from}");
+            run_path(&PathArgs {
+                state: &s,
+                wt: f.wt(),
+                host: "h",
+                decide: None,
+                machine: None,
+                data_dir: f.co.parent().unwrap(),
+                rule: false,
+                given_up: None,
+                persons_yes: false,
+                prs: &|_| vec![],
+            })
+            .await
+        };
+        for line in sparing() {
+            let _line = pretend(line);
+            let f = fx();
+            let gd = crate::scan::worktree_gitdir(f.wt()).unwrap();
+            std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-9").unwrap();
+            let done = retire(&f, "other").await;
+            assert!(!done.ok && f.wt.exists(), "{}", done.text);
+            assert!(done.text.contains("person's yes"), "{}", done.text);
+            let done = retire(&f, "h").await;
+            assert!(done.ok && !f.wt.exists(), "{}", done.text);
+        }
+        // With no mark and no line there is nothing but the spawn to say the fleet made it.
+        let f = fx();
+        let done = retire(&f, "other").await;
+        assert!(!done.ok && f.wt.exists(), "{}", done.text);
+        assert!(
+            done.text.contains("no worktree the fleet made"),
+            "{}",
+            done.text
+        );
+        let done = retire(&f, "h").await;
+        assert!(done.ok && !f.wt.exists(), "{}", done.text);
     }
 
     /// #1830: before a give-up, only a pane whose idle shell nobody typed into for a day is
@@ -12052,6 +12875,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: Some(&left),
+                persons_yes: false,
                 prs: &|_| vec![],
             })
             .await;
@@ -12137,6 +12961,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -12202,6 +13027,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -12276,6 +13102,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: None,
+                persons_yes: false,
                 prs: &|_| vec![],
             })
             .await;
@@ -12362,6 +13189,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -12387,6 +13215,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -12419,6 +13248,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -12434,6 +13264,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -12484,6 +13315,7 @@ profile = "p"
                     data_dir: f.co.parent().unwrap(),
                     rule: false,
                     given_up: None,
+                    persons_yes: false,
                     prs: &|_| vec![],
                 })
                 .await
@@ -12609,6 +13441,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
                 given_up: None,
+                persons_yes: false,
                 prs: &|_| vec![],
             })
             .await;
@@ -12665,6 +13498,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -12684,6 +13518,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             rule: false,
             given_up: None,
+            persons_yes: false,
             prs: &|_| vec![],
         })
         .await;
@@ -13721,6 +14556,146 @@ profile = "p"
             std::fs::read(f.co.join("bin.dat")).unwrap(),
             vec![0u8, 1, 0, 255]
         );
+    }
+
+    /// #2960: what git was told not to look at is a change like any other: shown without a
+    /// decision, in the patch with one, by a script and without.
+    #[tokio::test]
+    async fn hidden_changes_are_shown_and_go_into_the_patch() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            for script in [true, false] {
+                let f = fx();
+                sh(&f.wt, &["update-index", flag, "a.txt"]);
+                std::fs::write(f.wt.join("a.txt"), "hidden\n").unwrap();
+                let plan = if script { f.plan() } else { no_hook(&f) };
+                let got = guarded(&plan, f.wt(), None, WAIT).await.unwrap().0;
+                let Outcome::Refused(why) = got else {
+                    panic!("{flag}: {got:?}")
+                };
+                assert!(why.contains("a.txt"), "{why}");
+                assert!(f.wt.exists(), "{flag}");
+                let got = guarded(&plan, f.wt(), Some(Decide::Stash), WAIT)
+                    .await
+                    .unwrap()
+                    .0;
+                let Outcome::Stashed(patch) = got else {
+                    panic!("{flag}: {got:?}")
+                };
+                assert!(!f.wt.exists(), "{flag}");
+                sh(&f.co, &["switch", "-q", "feat"]);
+                sh(&f.co, &["apply", patch.to_str().unwrap()]);
+                let back = std::fs::read_to_string(f.co.join("a.txt")).unwrap();
+                assert_eq!(back, "hidden\n", "{flag}");
+            }
+        }
+    }
+
+    /// #2960: a person's delete goes on, and what `git status` hid from them is saved first and
+    /// named; the plain change they could see is not.
+    #[tokio::test]
+    async fn hidden_changes_are_saved_before_a_persons_delete() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let f = fx();
+            sh(&f.wt, &["update-index", flag, "a.txt"]);
+            std::fs::write(f.wt.join("a.txt"), "hidden\n").unwrap();
+            std::fs::write(f.wt.join("new.txt"), "seen\n").unwrap();
+            let (outcome, clean) = guarded(&f.plan(), f.wt(), Some(Decide::Delete), WAIT)
+                .await
+                .unwrap();
+            assert_eq!(outcome, Outcome::Retired);
+            let patches: Vec<PathBuf> = std::fs::read_dir(&f.patches)
+                .map(|d| d.map(|e| e.unwrap().path()).collect())
+                .unwrap_or_default();
+            assert_eq!(patches.len(), 1, "{flag}");
+            let said = clean.text();
+            assert!(said.contains("a.txt"), "{said}");
+            assert!(said.contains(patches[0].to_str().unwrap()), "{said}");
+            let patch = std::fs::read_to_string(&patches[0]).unwrap();
+            assert!(
+                patch.contains("+hidden") && !patch.contains("seen"),
+                "{patch}"
+            );
+        }
+    }
+
+    /// #2960: a delete whose hidden change cannot be saved takes nothing.
+    #[tokio::test]
+    async fn hidden_changes_that_cannot_be_saved_keep_the_tree_from_a_delete() {
+        let f = fx();
+        sh(&f.wt, &["update-index", "--assume-unchanged", "a.txt"]);
+        std::fs::write(f.wt.join("a.txt"), "hidden\n").unwrap();
+        std::fs::write(&f.patches, "a file where the folder goes").unwrap();
+        let got = guarded(&f.plan(), f.wt(), Some(Decide::Delete), WAIT)
+            .await
+            .unwrap()
+            .0;
+        assert!(matches!(got, Outcome::Refused(_)), "{got:?}");
+        assert!(f.wt.exists());
+        assert_eq!(f.read("hook-args"), "");
+    }
+
+    /// #2960: an agent's extra tree goes by the same rule.
+    #[tokio::test]
+    async fn hidden_changes_of_an_extra_tree_are_stashed() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let f = fx();
+            with_origin(&f);
+            let check = extra_tree(&f, "dv-1-check");
+            sh(&check, &["update-index", flag, "a.txt"]);
+            std::fs::write(check.join("a.txt"), "hidden\n").unwrap();
+            let trees = [check.clone()];
+            let mut plan = no_hook(&f);
+            plan.extra = &trees;
+            let (_, clean) = guarded(&plan, f.wt(), Some(Decide::Stash), WAIT)
+                .await
+                .unwrap();
+            assert!(!check.exists(), "{clean:?}");
+            let patch = std::fs::read_dir(&f.patches)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with("dv-1-check"))
+                .unwrap_or_else(|| panic!("{flag}: no patch, {clean:?}"));
+            let text = std::fs::read_to_string(patch.path()).unwrap();
+            assert!(text.contains("+hidden"), "{text}");
+        }
+    }
+
+    /// #2960: a file marked assume-unchanged and gone is a deletion; one left out by a sparse
+    /// checkout is none, and that tree goes.
+    #[tokio::test]
+    async fn hidden_deletion_is_a_change_and_a_sparse_checkout_is_none() {
+        let f = fx();
+        sh(&f.wt, &["update-index", "--assume-unchanged", "a.txt"]);
+        std::fs::remove_file(f.wt.join("a.txt")).unwrap();
+        let got = guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap().0;
+        assert!(matches!(got, Outcome::Refused(_)), "{got:?}");
+
+        let f = fx();
+        sh(&f.wt, &["sparse-checkout", "set", "--no-cone", "/nothing"]);
+        assert!(!f.wt.join("a.txt").exists());
+        let got = guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap().0;
+        assert_eq!(got, Outcome::Retired);
+    }
+
+    /// #2960: the repositories inside a tree are asked themselves; their parent says nothing.
+    #[test]
+    fn hidden_changes_in_a_repository_inside_keep_the_tree() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let f = fx();
+            with_origin(&f);
+            let origin = f.co.parent().unwrap().join("o.git");
+            std::fs::write(f.co.join(".git/info/exclude"), "in/\n").unwrap();
+            sh(
+                &f.wt,
+                &["clone", "-q", "-b", "main", origin.to_str().unwrap(), "in"],
+            );
+            let inner = f.wt.join("in");
+            assert!(repos_pushed(&f.wt, false).is_ok());
+            sh(&inner, &["update-index", flag, "a.txt"]);
+            std::fs::write(inner.join("a.txt"), "hidden\n").unwrap();
+            assert!(repos_pushed(&f.wt, false).is_err(), "{flag}");
+        }
     }
 
     #[tokio::test]

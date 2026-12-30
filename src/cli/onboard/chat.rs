@@ -76,6 +76,37 @@ pub(super) fn say_later(data: &Path, kind: MuxKind, program: Option<&str>, said_
     }
 }
 
+/// What the fleet removes and stops by itself, and how a person keeps one of each (#2957). A
+/// `setup` that connects a repository says it before anything starts, and `setup --guide` in the
+/// same words. Short: a person reads it. All of it stands in docs/GUIDE.md, where the last line
+/// leads, and in `setup --guide` for the agent. The rules:
+/// `worktree::idle_tree`, `sweep::sweep_orphans`, `scan::unheld_strays`.
+pub(super) const CLEANS: &str = "\
+The fleet cleans up your project by itself. What was here before the fleet
+stays until you say yes. What comes later:
+  - Worktrees with no commit or checkout for 3 days are deleted, ignored files
+    (.env) too, once the rest is pushed. Temporary ones and those of ended
+    agents go sooner; an agent's uncommitted changes are saved first.
+      To keep one:  git -C <its folder> worktree lock .
+  - Programs left in the background in herdr's and the fleet's worktrees are
+    stopped once no agent uses them.
+Your main project folder is never deleted.
+All the rules: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#what-the-fleet-cleans-up-by-itself";
+
+/// `CLEANS` for this machine: a fleet from before there was a line does not know what was there
+/// before it, so it promises nothing.
+pub(super) fn cleans() -> String {
+    cleans_of(&crate::since::here())
+}
+
+fn cleans_of(line: &crate::since::Line) -> String {
+    let promise = ". What was here before the fleet\nstays until you say yes. What comes later:";
+    match line {
+        crate::since::Line::Existing => CLEANS.replace(promise, ":"),
+        _ => CLEANS.to_string(),
+    }
+}
+
 fn choice(herdr: &str) -> String {
     format!(
         "  Your choice: where you talk to the coordinator, who takes your wishes.
@@ -211,7 +242,8 @@ impl Stop {
         };
         format!(
             "\nShow this to the person and ask. Do not answer for them.\nsetup has started \
-             nothing yet.\n\nWhat needs you:\n{}\n\n{next}\n    {}\n",
+             nothing yet.\n\n{}\n\nWhat needs you:\n{}\n\n{next}\n    {}\n",
+            cleans(),
             parts.join("\n\n"),
             self.command
         )
@@ -250,7 +282,8 @@ fn earlier_runs(what: &str) -> String {
     )
 }
 
-fn home(data: &Path) -> bool {
+/// Whether the coordinator sits where the host started it: in no chat, and on its way to none.
+pub(super) fn home(data: &Path) -> bool {
     matches!(
         crate::seat::read(data),
         Read::Missing | Read::Seat(Seat { at: At::Home, .. })
@@ -426,6 +459,7 @@ mod tests {
 
     #[test]
     fn the_shortest_stop_asks_for_the_yes_and_the_test() {
+        let _line = crate::since::tests::pretend(crate::since::Line::NoFile);
         let said = Stop {
             unasked: vec!["Claude Code"],
             test: true,
@@ -433,6 +467,7 @@ mod tests {
             ..Stop::default()
         }
         .said();
+        let said = said.replace(&format!("{CLEANS}\n\n"), "");
         assert_eq!(
             said,
             "\nShow this to the person and ask. Do not answer for them.\n\
@@ -444,6 +479,76 @@ mod tests {
              What to do next, after their yes, with the words of each yes added:\n\
              \x20   agent-fleet setup --program claude --agreed work-without-asking\n"
         );
+    }
+
+    /// #2957: the person reads what goes by itself before what they are asked for.
+    #[test]
+    fn the_stop_says_what_the_fleet_cleans_up_before_it_asks() {
+        let _line = crate::since::tests::pretend(crate::since::Line::NoFile);
+        let said = Stop {
+            command: command(),
+            ..Stop::default()
+        }
+        .said();
+        let at = |part: &str| said.find(part).unwrap_or_else(|| panic!("{part}: {said}"));
+        assert!(at("setup has started nothing yet.") < at(CLEANS));
+        assert!(at(CLEANS) < at("What needs you:"));
+    }
+
+    /// The agent shows it as the program prints it.
+    #[test]
+    fn the_setup_guide_says_what_the_fleet_cleans_up_in_the_same_words() {
+        assert!(super::super::GUIDE.contains(&format!("```text\n{CLEANS}\n```")));
+    }
+
+    #[test]
+    fn the_guide_has_the_section_the_cleanup_lines_lead_to() {
+        let (_, anchor) = CLEANS.split_once('#').unwrap();
+        assert_eq!(anchor, "what-the-fleet-cleans-up-by-itself");
+        assert!(!all_the_rules().is_empty());
+    }
+
+    #[test]
+    fn only_a_fleet_that_knows_what_was_there_promises_to_leave_it() {
+        use crate::since::Line;
+        assert_eq!(cleans_of(&Line::NoFile), CLEANS);
+        let old = cleans_of(&Line::Existing);
+        assert!(old.starts_with("The fleet cleans up your project by itself:\n  - Worktrees"));
+        assert_eq!(old.lines().count() + 1, CLEANS.lines().count());
+    }
+
+    /// The list in the section of docs/GUIDE.md that [`CLEANS`] leads to.
+    fn all_the_rules() -> &'static str {
+        let guide = include_str!("../../../docs/GUIDE.md");
+        let (_, section) = guide
+            .split_once("\n### What the fleet cleans up by itself\n")
+            .unwrap();
+        let (section, _) = section.split_once("\n### ").unwrap();
+        let from = section.find("\n- ").unwrap() + 1;
+        let end = section[from..].find("\n\n").unwrap();
+        &section[from..from + end]
+    }
+
+    /// The agent answers questions from the same rules, and does not read them out.
+    #[test]
+    fn the_setup_guide_gives_the_agent_all_the_rules_after_the_lines_it_shows() {
+        let guide = super::super::GUIDE;
+        let at = |part: &str| guide.find(part).unwrap_or_else(|| panic!("{part}"));
+        assert!(at(CLEANS) < at("For you, not to read out"));
+        assert!(at("For you, not to read out") < at(all_the_rules()));
+    }
+
+    /// The times it names are those the rules go by.
+    #[test]
+    fn the_cleanup_lines_name_the_rules_own_times() {
+        let hours = |n: u64| std::time::Duration::from_secs(n * 3600);
+        assert_eq!(crate::worktree::IDLE, hours(3 * 24));
+        assert_eq!(crate::sweep::TREE_IDLE, hours(6));
+        assert_eq!(crate::scan::UNHELD_MIN, chrono::Duration::minutes(10));
+        assert!(CLEANS.contains("for 3 days"));
+        for said in ["after\n  3 days", "after 6 hours", "after 10 minutes"] {
+            assert!(all_the_rules().contains(said), "{said}");
+        }
     }
 
     #[test]

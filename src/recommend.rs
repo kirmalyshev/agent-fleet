@@ -345,7 +345,7 @@ mod tests {
         s.agents.insert(ID.into(), a.clone());
         assert_eq!(keeps(&s, ID, &a, now), [Keep::BgJob]);
         assert_eq!(
-            crate::idle::ended_keeps(&s, ID, &a, now, false),
+            crate::idle::ended_keeps(&s, ID, &a, now, None),
             [Keep::BgJob]
         );
         a.bg_job = false;
@@ -394,7 +394,7 @@ mod tests {
             let a = &s.agents[ID];
             let both = (
                 keeps(s, ID, a, now),
-                crate::idle::ended_keeps(s, ID, a, now, false),
+                crate::idle::ended_keeps(s, ID, a, now, None),
             );
             assert_eq!(both.0, both.1);
             both.0

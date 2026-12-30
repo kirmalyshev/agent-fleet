@@ -231,7 +231,7 @@ pub(super) async fn listed(script: &str, co: &Path) -> anyhow::Result<Vec<String
 }
 
 /// Builds in a scratch worktree of `commit`, like a gate: under the gate's lock, in its own
-/// process group, and named so the next run removes it if this one dies. Ok is the built tree.
+/// process group, in the line at its merge's own place, and named so the next run removes it if this one dies. Ok is the built tree.
 async fn build(
     a: &Ask<'_>,
     co: &Path,
@@ -249,7 +249,7 @@ async fn build(
     )
     .await?;
     let lock = PathBuf::from(common).join(GATE_LOCK);
-    let _held = crate::lock::lock_file(&lock, GATE_MAX, "another merge gate")
+    let _held = super::line::take(&lock, a.pr, &a.place, GATE_MAX, say)
         .await
         .map_err(|e| format!("{e:#}"))?;
     reap_scratch(&co).await.map_err(|e| format!("{e:#}"))?;
@@ -462,6 +462,7 @@ mod tests {
         sh(&dir, &["init", "-q", "--bare", "origin"]);
         std::fs::create_dir(&co).unwrap();
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         std::fs::create_dir(co.join(".agent-fleet")).unwrap();
         std::fs::write(
@@ -571,6 +572,7 @@ esac
         let dir = tempfile::tempdir().unwrap();
         let co = dir.path();
         sh(co, &["init", "-q", "-b", "main"]);
+        sh(co, &["config", "maintenance.auto", "false"]);
         let base = commit(co, "a", "a\n");
         let with = |bytes: &[u8]| {
             sh(co, &["checkout", "-q", &base]);

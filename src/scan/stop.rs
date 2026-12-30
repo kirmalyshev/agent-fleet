@@ -1,11 +1,12 @@
 //! Stopping what a retire, a clean or an orphan proof found: one proved process attempt, or a
-//! recorded group while its leader stands, each refused for a protected pid.
+//! recorded group while its leader stands, each refused for a protected pid and for one that ran
+//! before the fleet (#2968).
 
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
-use super::{Procs, descendants, fleet_pids, inside, real, table_wait};
+use super::{Procs, before_fleet, descendants, fleet_pids, inside, real, table_wait};
 
 /// What a stopper asks before signalling: whether outside proof protects this pid in this table.
 pub type Protect<'a> = dyn Fn(&Procs, u32) -> bool + Send + Sync + 'a;
@@ -92,6 +93,8 @@ pub async fn stop_guarded(
     grace: std::time::Duration,
     protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
 ) -> Result<String, String> {
+    let asked = |procs: &Procs, pid: u32| protected(procs, pid) || before_fleet(procs, pid);
+    let protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync) = &asked;
     let dir = &real(dir);
     let still = |procs: &Procs, l: &Leftover| {
         procs.0.get(&l.pid).is_some_and(|p| {
@@ -121,7 +124,7 @@ pub async fn stop_guarded(
     let them: Vec<&Leftover> = them.iter().filter(|l| still(&now, l)).collect();
     if let Some(l) = them.iter().find(|l| protected(&now, l.pid)) {
         return Err(format!(
-            "pid {} is covered by a keep; stopped nothing",
+            "pid {} is covered by a keep or ran before the fleet; stopped nothing",
             l.pid
         ));
     }
@@ -243,6 +246,8 @@ async fn stop_proved(
     proven: &HashSet<u32>,
     lifted: &HashSet<u32>,
 ) -> Result<String, String> {
+    let asked = |procs: &Procs, pid: u32| protected(procs, pid) || before_fleet(procs, pid);
+    let protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync) = &asked;
     if them.is_empty() {
         return Err("no processes named".into());
     }
@@ -276,7 +281,7 @@ async fn stop_proved(
         .find(|l| same(&now, l) && protected(&now, l.pid))
     {
         return Err(format!(
-            "pid {} is covered by a keep; stopped nothing",
+            "pid {} is covered by a keep or ran before the fleet; stopped nothing",
             l.pid
         ));
     }
@@ -373,6 +378,8 @@ pub async fn stop_group_guarded(
             .await
             .ok_or_else(|| "processes unknown: no cwd readable".to_string())
     };
+    let asked = |procs: &Procs, pid: u32| protected(procs, pid) || before_fleet(procs, pid);
+    let protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync) = &asked;
     // The members standing at signal time, identity-pinned: while a member of a process
     // group lives the group exists and no new group can take its id, so a surviving member
     // — not the leader, which a TERM may take first — is what proves the group below. The
@@ -395,7 +402,7 @@ pub async fn stop_group_guarded(
         .collect();
     if let Some((pid, _)) = members.iter().find(|(pid, _)| protected(&first, *pid)) {
         return Err(format!(
-            "group {pgid}: pid {pid} is covered by a keep; stopped nothing"
+            "group {pgid}: pid {pid} is covered by a keep or ran before the fleet; stopped nothing"
         ));
     }
     // SAFETY: kill only sends a signal; the negative pid is the group itself.

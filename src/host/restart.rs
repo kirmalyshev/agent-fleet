@@ -332,6 +332,7 @@ impl Host {
                 text,
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })))
             .await;
         }
@@ -501,11 +502,19 @@ impl Host {
         if right == Some(true) {
             return self.right_steps(id, agent, pane).await;
         }
-        let mcp = match self.view() {
-            Ok(v) => v.state.restarts.get(id).map(|r| r.request.mcp.clone()),
+        let (mcp, widen) = match self.view() {
+            Ok(v) => v
+                .state
+                .restarts
+                .get(id)
+                .map(|r| (r.request.mcp.clone(), r.request.widen.clone())),
             Err(e) => return refuse(format!("the request cannot be read: {e:#}")),
         }
         .unwrap_or_default();
+        // A plain restart would answer a request to widen with a success it is not (#2894).
+        if widen.is_some() {
+            return refuse("this host does not widen a permission level; nothing was done");
+        }
         // What can never work is said at once, not after the wait.
         self.restart_plan(agent, pane, &mcp).await?;
         let deadline = tokio::time::Instant::now() + WAITS.idle;
@@ -1334,6 +1343,7 @@ mod tests {
                 id: "host:h".into(),
             };
             let body = Known::RestartRequested(RestartRequested {
+                widen: None,
                 agent: agent.into(),
                 host: "h".into(),
                 mcp: mcp.iter().map(|n| n.to_string()).collect(),
@@ -2528,6 +2538,7 @@ mod tests {
             agent: "agent:h/s/mine".into(),
             host: "h".into(),
             mcp: Vec::new(),
+            widen: None,
         });
         let e = Envelope::new(by, "p", body).into_event();
         let id = e.id.clone();
@@ -3013,6 +3024,32 @@ mod tests {
         let r = f.restart().await;
         assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
         assert!(r.text.contains("no session id"), "{}", r.text);
+    }
+
+    /// #2894: the shape is read before anything writes it, and nothing is restarted for it.
+    #[tokio::test]
+    async fn a_request_to_widen_is_refused_and_the_old_shape_still_reads() {
+        let f = fx(|_| {}).await;
+        let old: RestartRequested =
+            serde_json::from_value(json!({ "agent": AGENT, "host": "h" })).unwrap();
+        assert_eq!(old.widen, None);
+        let widen = Some(crate::event::Widen {
+            from: "none".into(),
+            to: "--permission-mode auto".into(),
+        });
+        let body = Known::RestartRequested(RestartRequested { widen, ..old });
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let e = Envelope::new(by, "p", body).into_event();
+        let id = e.id.clone();
+        f.append(e);
+        f.host.restarts_serve().await;
+        let got = f.answer(&id).await;
+        assert_eq!(got.outcome, RestartOutcome::Refused, "{}", got.text);
+        assert!(got.text.contains("does not widen"), "{}", got.text);
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
     }
 
     #[tokio::test]

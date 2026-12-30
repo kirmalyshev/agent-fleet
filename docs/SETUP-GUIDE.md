@@ -114,6 +114,47 @@ Where does it run, and who pays?
 If the project is not on GitHub, say where it is kept instead: the last item of the drawing is for
 GitHub.
 
+Show them this too, as it stands. A worktree or a program that is there before you run setup stays.
+
+```text
+The fleet cleans up your project by itself. What was here before the fleet
+stays until you say yes. What comes later:
+  - Worktrees with no commit or checkout for 3 days are deleted, ignored files
+    (.env) too, once the rest is pushed. Temporary ones and those of ended
+    agents go sooner; an agent's uncommitted changes are saved first.
+      To keep one:  git -C <its folder> worktree lock .
+  - Programs left in the background in herdr's and the fleet's worktrees are
+    stopped once no agent uses them.
+Your main project folder is never deleted.
+All the rules: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#what-the-fleet-cleans-up-by-itself
+```
+
+For you, not to read out: answer their questions about it from these rules.
+
+- What was on the computer before the fleet stays until the person says yes: worktrees, by when they
+  were made, and running programs, by when they started. After 3 days one card asks, once, about the
+  old worktrees nobody used; programs are left alone. The rules below are for what comes later. A
+  fleet from before there was this rule does not know what was there before it: there the 3 days hold
+  for every worktree, and `agent-fleet doctor` says "no record of when the fleet started here".
+- Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
+  3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
+  program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
+  with the files git ignores, such as `.env`. The branch stays. To keep one:
+  `git -C <its folder> worktree lock .`
+- The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
+  as a patch first; the files git ignores are not. With commits that are not pushed it stays. So do
+  not keep your own work there.
+- The fleet's own copies of a git index, `agent-fleet-index-*` in the temporary folder, which a host
+  that was stopped in the middle of a look left there: when a host starts, those over an hour old.
+- Programs left running in the background, such as a preview server whose terminal was closed, in a
+  worktree that no agent uses: one in herdr's worktree folder, also one you made there, or one the
+  fleet made for an agent that has ended. They can be stopped after 10 minutes, in an ended agent's
+  worktree sooner. In your own worktrees elsewhere and in the project's main folder they are left
+  alone. To keep one: run it in a terminal window that stays open, not in the background.
+- When the disk is nearly full: build caches, which fill again by themselves.
+
+Where the patches are: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#where-saved-changes-are
+
 Then ask the person for a yes. Tell them, in your own plain words:
 
 - setup starts programs on this computer that keep running after you are done;
@@ -295,21 +336,32 @@ Then tell the person:
 5. What you installed and started, and in which herdr workspaces: `fleet hub`, `fleet host` and
    `coordinator`. With services, the hub and the host have no workspace: only `coordinator` is
    there. Settings are in the folder that setup named; `fleet.toml` there
-   says which agents run without asking. Rules of their own for the agents go into `rules.md` there.
-   The fleet's rules come with the program and are renewed with it.
+   says which agents run without asking.
 6. After the computer restarts, the fleet does not come back by itself. Ask your agent to run
    `agent-fleet setup` again. With services, the hub and the host do come back, the coordinator does
    not: the same command brings it.
 7. "Agents already running here? Ask your coordinator: which agents already run on this computer?"
-8. Once, after the first setup: "The fleet can also look through your repository and propose
-   improvements. Nothing starts by itself: when you want it, ask the coordinator. The look changes
-   nothing in your project. It is paid by your own subscription to Claude, Codex or another AI
-   program."
+8. Once, after the first setup: "You can ask the coordinator to look through your repository for
+   improvements. It uses your own AI subscription, nothing starts by itself, and the look changes
+   nothing."
 
 Say what you saw, not only that a command ended well.
 
 If they want the fleet to start by itself, ask, then follow
 [the guide for services](https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#run-the-hub-and-host-as-services).
+
+### If they ask
+
+For you, not to read out. `<settings>` is the folder that setup named.
+
+- Rules of their own for the agents: they go into `<settings>/rules.md`. The fleet's rules come with
+  the program and are renewed with it.
+- Which model the coordinator runs on: `model` under `[coordinator]` in `<settings>/fleet.toml`. Where
+  it is not set, nobody chose one. Then Claude in herdr runs on its own default model. With tmux, or
+  another program, it runs on that program's strongest profile in the same file; the profile's `args`
+  name the model. To change it, set that `model`: it counts from the coordinator's next start.
+- Limits on the agents' memory and processes: `agent-fleet setup --check` says whether there are any
+  and how to switch them on.
 
 ## Offer to watch for questions
 
