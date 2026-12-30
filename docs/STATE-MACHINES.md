@@ -70,6 +70,7 @@ The reference example is not product code. These are:
 | Whether an answer is a decision (#2130) | `Mark` in `src/state/decisions.rs`: `Decision`, `Comment`, `Settled` | `Mark::next`, called by `Book::apply` | `the_mark_table_lists_every_legal_move_and_no_other` |
 | One run of `setup` (#2165) | `Run` in `src/cli/onboard/run.rs`: an attempt and a `State`: `At` one of `Step`'s `Looking` to `Proven`, `NeedsPerson`, `Failed` | `run::next`, called by `Record::apply` on the record read again under its lock | `the_setup_table_lists_every_legal_move_and_no_other` |
 | Since when this machine has a fleet (#2968) | `Line` in `src/since.rs`: `SetUp`, `Since`, `Existing`, `TakenAway`; `NoFile` and `Unknown` are read, never written; from `Unknown` only `setup` leads out | `next`, called by `send` on the file read again under its lock | `the_table_lists_every_legal_move_and_no_other` |
+| The one card about the worktrees from before the fleet (#2968) | `Card` in `src/old_trees.rs`, in `old-trees.json`: `Asked`, `Deleting`, `Kept`, `Withdrawn`, `Done`; no file: none raised yet; a file nobody can read is refused, not taken for none | `next`, called by the host's pass (`src/leftovers/old.rs`) under its lock | `the_table_lists_every_legal_move_and_no_other` |
 
 The attempt is the sha. A READY at a new sha starts the next attempt from any state (`Due`), and
 `OpenPr.rounds` counts them. A late event of an older attempt does not move the state: a spawn,

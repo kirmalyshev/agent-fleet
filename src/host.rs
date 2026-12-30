@@ -1007,6 +1007,12 @@ impl Host {
         self.stream.lock().unwrap().is_some()
     }
 
+    /// A test's hub, there or away.
+    #[cfg(test)]
+    pub(crate) fn pretend_hub(&self, there: bool) {
+        *self.stream.lock().unwrap() = there.then(Instant::now);
+    }
+
     /// The replica as one (events, state) snapshot. The first call folds the whole log; each
     /// later call reads only the rows that arrived since — the loops never scan the table again.
     pub(crate) fn view(&self) -> Result<Arc<View>> {

@@ -6707,8 +6707,6 @@ mod tests {
         assert!(!why.reason().contains("a.jpg"), "{}", why.reason());
     }
 
-    /// #511: a full clone in a scratchpad goes only when idle and every commit, change and ref
-    /// in it is safe elsewhere.
     /// #2968: an old time of change, as an unpacked file has, makes nothing older than the fleet.
     /// Where the file system moves the birth back with it (macOS), the file must count as older
     /// and stay.
@@ -6732,6 +6730,8 @@ mod tests {
         assert!(folder_before_fleet(&file).is_some());
     }
 
+    /// #511: a full clone in a scratchpad goes only when idle and every commit, change and ref
+    /// in it is safe elsewhere.
     #[tokio::test]
     async fn the_scratch_sweep_takes_idle_clean_clones_with_nothing_unpushed() {
         let root = tmp("t511");

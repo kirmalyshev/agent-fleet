@@ -413,6 +413,25 @@ pub(crate) fn asks_other_fleets<'a>(own: &State, trees: impl Iterator<Item = &'a
     })
 }
 
+/// What the lock on the tree from before the fleet at `path` says against a person's yes (#2968).
+/// Only the fleet's own, of an agent that is up nowhere here, says nothing: the removal lifts it.
+/// git refuses a tree with any other, and nobody lifts that but the person.
+fn keeps_an_old_one(own: &Ownership, repo: &Path, path: &str) -> Option<String> {
+    use crate::lockowner::Owner;
+    let up = |agent: &str| up_in_any_fleet(&own.state, &own.others, agent);
+    let owner = crate::lockowner::owner_of(Path::new(path), up)?;
+    match owner {
+        Owner::Fleet { up: false, .. } => None,
+        Owner::Gone { .. } => Some(format!(
+            "{}: `git -C {} worktree unlock {}` takes the lock off",
+            owner.said(),
+            crate::cmdline::sh_quote(&repo.to_string_lossy()),
+            crate::cmdline::sh_quote(&crate::scan::real(path))
+        )),
+        _ => Some(owner.said()),
+    }
+}
+
 /// What keeps a locked worktree. A lock whose reason names a pid that is gone (Claude Code locks
 /// a subagent's as `claude agent <id> (pid N start S)`) is stale: the note gives the unlock
 /// command, and clean never unlocks or forces by itself.
@@ -605,6 +624,22 @@ pub(crate) async fn idle_tree(
     probe: crate::sweep::Prober,
     pr_head: crate::sweep::PrHead,
 ) -> Idle {
+    idle_by(repo, path, own, host, now, probe, pr_head, false).await
+}
+
+/// `idle_tree`; with `old_too` also for one from before the fleet: what a person is asked about,
+/// and what only their yes lets go (#2968).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn idle_by(
+    repo: &Path,
+    path: &str,
+    own: &Ownership,
+    host: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    probe: crate::sweep::Prober,
+    pr_head: crate::sweep::PrHead,
+    old_too: bool,
+) -> Idle {
     let Some(list) = git(repo, &["worktree", "list", "--porcelain"]) else {
         return Idle::Keep(Keep::unproven("worktrees unreadable"));
     };
@@ -630,18 +665,19 @@ pub(crate) async fn idle_tree(
     {
         return Idle::Keep(Keep::plain(format!("worktree {inner} lies below it")));
     }
-    if let Some(reason) = locks(&list).get(path).filter(|r| !lock_yields(own, r)) {
-        return Idle::Keep(Keep::plain(lock_note(
-            reason,
-            repo,
-            path,
-            crate::scan::alive,
-        )));
+    let kept = match old_too {
+        true => keeps_an_old_one(own, repo, path),
+        false => (locks(&list).get(path))
+            .filter(|r| !lock_yields(own, r))
+            .map(|r| lock_note(r, repo, path, crate::scan::alive)),
+    };
+    if let Some(why) = kept {
+        return Idle::Keep(Keep::plain(why));
     }
     if let Err(kept) = unowned(own, host, path, now) {
         return kept;
     }
-    if let Some(why) = crate::sweep::before_fleet(path) {
+    if let Some(why) = crate::sweep::before_fleet(path).filter(|_| !old_too) {
         return Idle::Keep(why);
     }
     let seen = match probe(tree).await {
@@ -766,7 +802,7 @@ fn unowned(
 /// written in the last HEAD reflog entry (commit, reset, merge, rebase, stash). Never the index,
 /// which a `git status` rewrites, nor the reflog's mtime, which `git gc` renews; a fetch writes
 /// none of these. `None` when one cannot be read.
-fn last_used(path: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn last_used(path: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let gitdir = crate::scan::worktree_gitdir(path)?;
     let mtime = |p: PathBuf| std::fs::metadata(p).ok()?.modified().ok();
     let files = [
@@ -1284,16 +1320,41 @@ pub(crate) async fn reap_idle(
     pr_head: crate::sweep::PrHead,
     machine: Option<&Path>,
 ) -> Result<(Vec<u32>, Option<String>), Idle> {
+    reap_by(repo, path, own, host, now, probe, pr_head, machine, None).await
+}
+
+/// Asked with the tree's tip, and the repository's own script that is about to remove it, once
+/// every proof holds: does the person's yes still stand for this tree as it is now?
+pub(crate) type Yes<'a> = &'a (dyn Fn(&str, Option<&str>) -> Result<(), Keep> + Sync);
+
+/// `reap_idle`; with `yes` also for a tree from before the fleet.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reap_by(
+    repo: &Path,
+    path: &str,
+    own: &Ownership,
+    host: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    probe: crate::sweep::Prober,
+    pr_head: crate::sweep::PrHead,
+    machine: Option<&Path>,
+    yes: Option<Yes<'_>>,
+) -> Result<(Vec<u32>, Option<String>), Idle> {
     let script = crate::retire::caller_script(repo, machine)
         .map_err(|why| Idle::Keep(Keep::problem(why)))?;
     let wait = std::time::Duration::from_secs(30);
     let held = crate::retire::locks(repo, Path::new(path), wait)
         .await
         .map_err(|e| Idle::Keep(Keep::plain(format!("{e:#}; nothing removed"))))?;
-    let (tip, unseen) = match idle_tree(repo, path, own, host, now, probe, pr_head).await {
+    let old_too = yes.is_some();
+    let judged = idle_by(repo, path, own, host, now, probe, pr_head, old_too).await;
+    let (tip, unseen) = match judged {
         Idle::Ready { tip, unseen } => (tip, unseen),
         kept => return Err(kept),
     };
+    if let Some(yes) = yes {
+        yes(&tip, script.as_deref()).map_err(Idle::Keep)?;
+    }
     if let Some(script) = script {
         let note = crate::retire::run_caller_script(repo, path, &script, &held)
             .await

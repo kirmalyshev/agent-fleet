@@ -1606,7 +1606,7 @@ impl Host {
 
     /// Who owns what, read now: this instance's view, the others' and the attributed trees,
     /// with those `seen_here` that may not be saved yet. `None` when there is no view.
-    async fn ownership(
+    pub(crate) async fn ownership(
         &self,
         seen_here: &crate::sweep::Attribution,
     ) -> Option<crate::worktree::Ownership> {
