@@ -720,17 +720,24 @@ uncommitted or untracked, no stash but one whose words name another branch (git 
 list for all worktrees of a repository), no commit ahead, no rebase, merge or bisect stopped, and
 no process working in it. Else it leaves the checkout and tells the repository's lead once a head.
 
-`agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
-usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
+`agent-fleet repo check [owner/repo]` says what is known of four jobs: prepare a new worktree,
+clean up after a worktree, clean leftovers, list what is left. For each it names the command the
+fleet uses (a key of `fleet.toml` or the script), or says why it cannot be used (the line has a
+`!`), or that it is still the unedited sample. "Not known" means that the fleet
+uses no command for the job, and what it does without: the repository may have one all the same,
+in a Makefile or its package scripts, and `repo sample` has an agent look. A `clean` of `./dev` is
+the one command it looks for itself, and names as not used. `repo ls` says it in a
+word, and `repo add` prints the same lines. It runs none of them.
 It also takes the checkout you stand in, so a repository a host serves through `--repo` alone is
 checked from its checkout.
 Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines
-with no `# agent-fleet:accepted <where>` line: such a script likely repeats that tool. The scripts only wrap the repository's own tools.
+with no `# agent-fleet:accepted <where>` line: such a script may repeat that tool. The scripts only wrap the repository's own tools.
 `agent-fleet repo sample [owner/repo]` has one of your agents work on them, in two steps. First it
-analyses, read-only: what the repository already has for a worktree, what is particular there, what
-it tried on a throwaway tree, and what is missing, measured. Then it proposes changes to the
+reads and reports: what the repository already has for a worktree, what is particular there, and
+what is missing; a command it found says "found, not tried". Then it proposes changes to the
 repository's own tools and waits: it builds only what the owner accepts, in one draft pull request
-it never merges. A new file is the last resort and needs a yes for exactly that file; `repo check`
+it never merges. It is an ordinary agent: its brief asks this of it, and nothing holds it to that.
+Its new worktree is prepared like any other, so the repository's own `ready` runs first. A new file is the last resort and needs a yes for exactly that file; `repo check`
 reports a `.agent-fleet/*.sh` that the default branch lacks and that carries no
 `# agent-fleet:accepted <where>` line. The command says which program and profile it starts and asks
 once (`--yes` without a terminal); a second call names the agent that is at it.
