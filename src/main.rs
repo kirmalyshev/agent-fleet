@@ -596,7 +596,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         // then be listed. It starts on that instance when it is listed, else on the first.
         let fleets = every_instance(&matches, &Paths::base()?)?;
         let on = fleets.iter().position(|c| c.cli.instance == cli.instance);
-        return tui::run(&fleets, on.unwrap_or(0)).await;
+        return cli::ctx::screen(&fleets, on.unwrap_or(0)).await;
     }
     // Before the context, as `setup --check`: it only looks.
     if let Cmd::Repo {
@@ -967,7 +967,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let (client, hub_db) = (ctx.client()?, ctx.paths.hub_db());
             host_loops::run(cfg, settled, client, hub_db, tick, instance).await?;
         }
-        Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
+        Cmd::Tui { all: false } => cli::ctx::screen(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
         Cmd::Dev { cmd } => {
             let read = match worktree::ownership(&ctx).await {
