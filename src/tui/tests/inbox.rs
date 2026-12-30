@@ -589,6 +589,10 @@ async fn esc_after_an_answer_lands_on_the_next_open_question() {
     refresh(&mut app, &hub).await;
     keys(&mut app, &hub, "⎋").await;
     assert_eq!(app.chosen(), Some(id(&app, PLAN)));
+    // The answered one is still listed, and the page says that nothing waits.
+    let shown = drawn(&app, &hub, 80, 24);
+    let said = shown.matches("No question waits for you.").count();
+    assert_eq!((said, shown.contains("Answered")), (1, true), "{shown}");
 }
 
 #[tokio::test]

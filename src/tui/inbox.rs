@@ -289,6 +289,11 @@ pub(super) fn reading(
 /// The list and, below it, the chosen question.
 pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let items = app.state.inbox_ordered();
+    // Answered ones stay on the list for a while: with only those, nothing waits.
+    let heading = match items.iter().any(is_open) {
+        true => "Questions",
+        false => NOTHING_WAITS,
+    };
     // Between the columns, and the mark of the chosen row.
     let room = (width as usize).saturating_sub(16 + 5 + BLOCKS.len() + 3 + 2);
     let rows = items
@@ -315,7 +320,7 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
         l
     });
     (
-        vec!["Questions", "", "", ""],
+        vec![heading, "", "", ""],
         vec![
             Constraint::Min(20),
             Constraint::Length(16),
