@@ -107,6 +107,7 @@ mod roles;
 mod room;
 mod rotate;
 mod run_mode;
+mod saved;
 mod scan;
 mod scan_held;
 mod scorecard;
@@ -1943,11 +1944,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::State { .. } => println!("{}", serde_json::to_string_pretty(&ctx.state().await?)?),
         Cmd::Ui { text: true, .. } => print!("{}", ui::board(&ctx.state().await?, now)),
         Cmd::Ui { url, link, .. } => {
-            let mut hub = tui::Fleet::hub(&ctx);
-            // A browser takes one address: of a list, the one that answers.
-            if hub.contains(',') {
-                hub = ctx.client()?.hub_url().await.to_string();
-            }
+            let hub = ctx.hub_in_use().await?;
             if *url {
                 println!("{hub}/");
             } else if *link {
@@ -2332,6 +2329,7 @@ async fn tell_root(ctx: &Ctx, s: &state::State, key: &str, text: &str) -> String
             text: format!("{key} has no live agent: {text}"),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
         ctx.write(Envelope::new(
             ctx.me().await?,
@@ -2547,8 +2545,8 @@ mod tests {
         let fleets = every_instance(&matches, base.path()).unwrap();
         let names: Vec<&str> = fleets.iter().map(|c| c.cli.instance.as_str()).collect();
         assert_eq!(names, ["default", "side"]);
-        assert_eq!(tui::Fleet::hub(&fleets[0]), "http://127.0.0.1:9");
-        assert_eq!(tui::Fleet::hub(&fleets[1]), "http://127.0.0.1:19");
+        assert_eq!(fleets[0].hub_in_use().await.unwrap(), "http://127.0.0.1:9");
+        assert_eq!(fleets[1].hub_in_use().await.unwrap(), "http://127.0.0.1:19");
         // A command from the screen names its instance and no other instance's hub or token.
         let argv = tui::Fleet::cli(&fleets[1]);
         assert!(

@@ -209,6 +209,7 @@ mod tests {
             ),
             ("timeout 600 cargo t", "cargo t"),
             ("sh -c 'cargo build'", "cargo build"),
+            ("env -S 'cargo build' --release", "cargo build --release"),
             (
                 "xcodebuild -scheme 'My App' build",
                 "xcodebuild -scheme 'My App' build",

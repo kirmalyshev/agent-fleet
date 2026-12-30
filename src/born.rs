@@ -247,7 +247,7 @@ fn made_by(input: &Value, home: Option<&Path>, now: SystemTime) -> Vec<String> {
         .flatten()
     {
         let path = crate::scan::real(&path.to_string_lossy());
-        let fresh = crate::sweep::made_at(&path)
+        let fresh = crate::scan::made_at(&path)
             .and_then(|made| now.duration_since(made).ok())
             .is_some_and(|age| age <= FRESH);
         if fresh && crate::scan::marked_agent(&path).is_none() && !out.contains(&path) {
@@ -382,7 +382,7 @@ pub async fn claim(
         .context("no Claude config dir")?;
     let transcript = transcript_of(&config, &session)
         .with_context(|| format!("no transcript of session {session}"))?;
-    let made = crate::sweep::made_at(&tree).context("when the tree was made cannot be read")?;
+    let made = crate::scan::made_at(&tree).context("when the tree was made cannot be read")?;
     let Some(command) = proof(&transcript, &tree, made, home.as_deref()) else {
         bail!(
             "your session's transcript has no `git worktree add` or `herdr worktree create` \
@@ -562,7 +562,7 @@ mod tests {
     #[test]
     fn a_claim_holds_only_for_the_command_that_made_the_tree() {
         let (tmp, repo, tree) = fixture();
-        let made = crate::sweep::made_at(&tree).unwrap();
+        let made = crate::scan::made_at(&tree).unwrap();
         let line = |command: &str, before: i64| {
             let at = DateTime::<Utc>::from(made) - chrono::Duration::seconds(before);
             serde_json::json!({

@@ -133,7 +133,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::tests::{ERROR_WORDS, fake_host, refusing_hub, tell};
+    use crate::host::tests::{ERROR_WORDS, fake_host, fake_host_at, refusing_hub, tell};
 
     async fn until(what: impl Fn() -> bool) {
         for _ in 0..400 {
@@ -273,6 +273,79 @@ mod tests {
         assert_eq!(stats.recent[0].subject, "msg.sent");
         let report = serde_json::to_string(&stats).unwrap();
         assert!(!report.contains("tightened"), "{report}");
+    }
+
+    /// #2898: a card in its Undo time is not withdrawn yet. That is no fault of the host, and the
+    /// pass over ownerless trees raises no second card beside it and forgets no turn.
+    #[tokio::test]
+    async fn a_withdrawal_that_comes_too_early_is_later_and_no_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("a").display().to_string();
+        std::fs::create_dir_all(dir.path().join("a/.git")).unwrap();
+        let posted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = posted.clone();
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post(async move |axum::Json(e): axum::Json<serde_json::Value>| {
+                let kind = e["type"].as_str().unwrap_or_default().to_string();
+                let early = kind == "ask.withdrawn";
+                seen.lock().unwrap().push(kind);
+                let (status, said) = match early {
+                    true => (
+                        409,
+                        json!({"error": format!("c1 {}", crate::state::BEING_ANSWERED)}),
+                    ),
+                    false => (200, json!({"id": e["id"], "duplicate": false})),
+                };
+                let status = axum::http::StatusCode::from_u16(status).unwrap();
+                (status, axum::Json(said))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let at = (dir.path(), url.as_str());
+        let roomy = crate::sweep::roomy_fs;
+        let (host, _herdr, _) = fake_host_at(at, "idle", "claude", ("> ", true), None, roomy).await;
+        let faults = host.stats().write_failures;
+
+        let event = |id: &str, kind: &str, data: serde_json::Value| {
+            serde_json::from_value::<crate::event::Event>(json!({
+                "id": id, "v": 1, "project": "p", "type": kind, "data": data,
+                "actor": {"kind": "host", "id": "host:h"}, "ts": "2026-01-01T00:00:00Z",
+            }))
+            .unwrap()
+        };
+        let state = crate::state::State::fold(&[
+            event(
+                "t1",
+                "worktree.state",
+                json!({
+                    "host": "h", "path": tree, "repo": "/co", "head": "a", "unpushed": 0,
+                    "dirty": 0, "files": [], "last_commit": "2026-01-01T00:00:00Z",
+                }),
+            ),
+            event(
+                "c1",
+                "ask.raised",
+                json!({
+                    "question": "Who owns these?\n1. /w/b | 1 MB", "cause": "ownerless@h",
+                }),
+            ),
+        ]);
+        let ledger = dir.path().join("ownerless.json");
+        let card = json!({"trees": {&tree: {"stage": "card", "asked": true}}});
+        std::fs::write(&ledger, card.to_string()).unwrap();
+        crate::leftovers::serve(&host, &state, &mut Default::default()).await;
+
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        assert!(written["raised"].is_null(), "the turn is kept: {written}");
+        assert_eq!(written["trees"][&tree]["stage"], "card");
+        let posted = posted.lock().unwrap().clone();
+        let asks: Vec<_> = posted.iter().filter(|k| k.starts_with("ask.")).collect();
+        assert_eq!(asks, ["ask.withdrawn"], "no second card");
+        assert_eq!(host.stats().write_failures, faults);
     }
 
     /// #1644: the entry the hub refuses spawns by stays listed among others, each try of the

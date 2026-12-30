@@ -526,6 +526,7 @@ pub(crate) mod tests {
                 text: "do it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
     }

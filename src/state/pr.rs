@@ -152,6 +152,14 @@ impl State {
         (n.bytes().all(|c| c.is_ascii_digit()) && !n.starts_with('0')).then_some((repo, number))
     }
 
+    /// The reference [`State::referred_pr`] reads as the pull request `n` of `repo`.
+    pub(crate) fn pr_reference(&self, repo: &str, n: u64) -> String {
+        match self.numbers_apart(repo) {
+            true => format!("{repo}#pr{n}"),
+            false => format!("{repo}#{n}"),
+        }
+    }
+
     /// Whether `reference` is the pull request `<repo>#<pr>`.
     pub(crate) fn refers_to_pr(&self, reference: &str, repo: &str, pr: u64) -> bool {
         self.referred_pr(reference)
@@ -1509,7 +1517,7 @@ impl State {
 
 /// Whether `text` names the PR `key` (`<owner>/<repo>#<n>`, or `#<n>` of any repository) as a
 /// whole: `o/r#12` is named neither by `o/r#123` nor by `foo/r#12`'s tail.
-fn names_pr(text: &str, key: &str) -> bool {
+pub(super) fn names_pr(text: &str, key: &str) -> bool {
     let slug = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
     text.match_indices(key).any(|(i, m)| {
         !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit())
@@ -4424,6 +4432,7 @@ mod tests {
                 text: format!("gates green at {sha}"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         e.actor.id = "agent:h/s/dv-7".into();
@@ -4612,6 +4621,7 @@ mod tests {
                     text: text.into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event()

@@ -186,6 +186,7 @@ pub(crate) async fn run(
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         host.publish(host.presence(m)).await;
     }
@@ -377,6 +378,7 @@ pub(crate) async fn run_fixes(
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         host.publish(host.presence(m)).await;
     }
@@ -470,6 +472,7 @@ pub(crate) async fn run_clean(
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         host.publish(host.presence(m)).await;
     }

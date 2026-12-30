@@ -12,6 +12,9 @@ pub(super) struct Hub {
     pub(super) state: std::sync::Mutex<State>,
     pub(super) got: std::sync::Mutex<Vec<(String, String, bool)>>,
     pub(super) refuses: std::sync::Mutex<Option<anyhow::Error>>,
+    /// The pages handed to a browser, and whether there is one and it takes them.
+    pub(super) pages: std::sync::Mutex<Vec<String>>,
+    pub(super) browser: std::sync::Mutex<Option<bool>>,
 }
 
 impl Hub {
@@ -20,6 +23,8 @@ impl Hub {
             state: std::sync::Mutex::new(state),
             got: Default::default(),
             refuses: Default::default(),
+            pages: Default::default(),
+            browser: Default::default(),
         }]
     }
 
@@ -51,6 +56,13 @@ impl Fleet for Hub {
             None => Ok("e1".into()),
         }
     }
+    fn open_page(&self, address: &str) -> Option<mpsc::Receiver<bool>> {
+        self.pages.lock().unwrap().push(address.into());
+        let takes = (*self.browser.lock().unwrap())?;
+        let (tx, rx) = mpsc::channel();
+        tx.send(takes).unwrap();
+        Some(rx)
+    }
     fn cli(&self) -> Vec<String> {
         ["sh", "-c", "echo one; echo two", "agent-fleet"]
             .map(str::to_string)
@@ -59,8 +71,8 @@ impl Fleet for Hub {
     fn instance(&self) -> &str {
         "demo"
     }
-    fn hub(&self) -> String {
-        String::new()
+    async fn hub(&self) -> String {
+        "http://127.0.0.1:7710".into()
     }
     fn host(&self) -> String {
         "studio".into()
@@ -86,6 +98,7 @@ pub(super) fn ask(question: &str, options: &[&str]) -> AskRaised {
     AskRaised {
         addressee: None,
         passes: vec![],
+        merge_yes: None,
         note_options: vec![],
         not_urgent: false,
         rule: None,
@@ -101,8 +114,8 @@ pub(super) fn ask(question: &str, options: &[&str]) -> AskRaised {
 }
 
 const GOAL: &str = "Visitors see what a plan costs in a year";
-const PLAN: &str = "Which plan should the pricing page show first?";
-const BUTTON: &str = "What should the order button say?";
+pub(super) const PLAN: &str = "Which plan should the pricing page show first?";
+pub(super) const BUTTON: &str = "What should the order button say?";
 const MERGE: &str = "Merge the new price table at 1f2e3d4c?";
 
 /// Four open questions; the one about the plan blocks another task and is not the oldest.
@@ -230,7 +243,7 @@ pub(super) fn with_agents(mut s: State) -> State {
     s
 }
 
-fn id_of(s: &State, question: &str) -> String {
+pub(super) fn id_of(s: &State, question: &str) -> String {
     let found = s.asks.iter().find(|(_, a)| a.ask().question == question);
     found.unwrap().0.clone()
 }
@@ -262,7 +275,7 @@ pub(super) async fn started() -> (App, [Hub; 1]) {
     (app, hub)
 }
 
-fn drawn(app: &App, hub: &[Hub; 1], w: u16, h: u16) -> String {
+pub(super) fn drawn(app: &App, hub: &[Hub; 1], w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| draw(f, app, hub, Utc::now())).unwrap();
     let cells = term.backend().buffer().content();
@@ -271,11 +284,11 @@ fn drawn(app: &App, hub: &[Hub; 1], w: u16, h: u16) -> String {
     lines.map(|l| l.trim_end().to_string() + "\n").collect()
 }
 
-fn step(app: &App) -> &At {
+pub(super) fn step(app: &App) -> &At {
     &app.open.as_ref().expect("a question open").step
 }
 
-const SIZES: [(u16, u16); 2] = [(80, 24), (120, 40)];
+pub(super) const SIZES: [(u16, u16); 2] = [(80, 24), (120, 40)];
 
 #[tokio::test]
 async fn it_opens_on_what_waits_and_says_how_much() {
@@ -283,9 +296,9 @@ async fn it_opens_on_what_waits_and_says_how_much() {
     for (w, h) in SIZES {
         let shown = drawn(&app, &hub, w, h);
         for want in [
-            "4 questions wait for you",
+            "4 wait for you",
             " 1 Inbox 4 ",
-            " 9 Usage",
+            " 7 Health",
             "› Which plan should the pricing page show",
             "Blocks work",
             "Not urgent",
@@ -293,7 +306,8 @@ async fn it_opens_on_what_waits_and_says_how_much() {
             "1  Yearly first · the saving is shown next to the price   recommended",
             "For: Visitors see what a plan costs in a year",
             "Enter open and answer",
-            "? all keys",
+            "A approve",
+            "? keys",
             "q quit",
         ] {
             assert!(shown.contains(want), "{w}x{h} lacks {want:?}\n{shown}");
@@ -329,7 +343,7 @@ async fn nothing_is_promised_before_the_fleet_was_read() {
     // Said once, on the page: the line above leaves a zero out.
     let shown = drawn(&app, &hub, 80, 24);
     assert_eq!(
-        shown.matches("No question waits for you.").count(),
+        shown.matches("Nothing waits for you.").count(),
         1,
         "{shown}"
     );
@@ -468,7 +482,8 @@ async fn a_lost_reply_is_not_called_a_refusal() {
     assert!(shown.contains(want), "{shown}");
 }
 
-/// What a client says when nothing listens where the hub was.
+/// What a client says when nothing listens where the hub was. Port 1, not a port just freed: a
+/// test beside this one may take that.
 pub(super) async fn away() -> anyhow::Error {
     reqwest::Client::new()
         .get("http://127.0.0.1:1")
@@ -547,13 +562,16 @@ async fn an_approval_reads_approved_and_any_other_answer_answered() {
         assert!(app.choose(Tab::Inbox, &plan));
         let list = drawn(&app, &hub, 80, 24);
         let row = list.lines().find(|l| l.starts_with('›')).unwrap();
-        assert!(row.ends_with(says), "{row}");
+        // It stands under "Answered", so only an approval has a word of its own.
+        assert!(list.contains("\n  Answered\n"), "{list}");
+        assert_eq!(row.ends_with("Approved"), says == "Approved", "{row}");
+        assert!(!row.contains("Answered"), "{row}");
         keys(&mut app, &hub, "⏎").await;
         let open = drawn(&app, &hub, 80, 24);
         let head = format!("ago · {}\n", says.to_lowercase());
         assert!(open.contains(&head), "{open}");
         assert!(open.contains(&format!("\n{says} ")), "{open}");
-        assert!(!(list + &open).contains(not), "{open}");
+        assert!(!open.contains(not), "{open}");
     }
 }
 
@@ -837,7 +855,7 @@ async fn esc_after_an_answer_lands_on_the_next_open_question() {
     assert_eq!(app.chosen(), Some(id(&app, PLAN)));
     // The answered one is still listed, and the page says that nothing waits.
     let shown = drawn(&app, &hub, 80, 24);
-    let said = shown.matches("No question waits for you.").count();
+    let said = shown.matches("Nothing waits for you.").count();
     assert_eq!((said, shown.contains("Answered")), (1, true), "{shown}");
 }
 
@@ -869,21 +887,21 @@ async fn findings_offer_only_the_keys_that_work_on_the_row() {
         (
             "hung",
             "studio:4121",
-            "run `agent-fleet kill 4121",
+            "no output — kill: agent-fleet kill 4121",
             false,
             true,
         ),
         (
             "hung",
             "mini:4121",
-            "run `agent-fleet kill 4121",
+            "no output — kill: agent-fleet kill 4121",
             false,
             false,
         ),
     ] {
         app.found = vec![crate::doctor::finding(kind, subject, detail.into())];
         app.tables[Tab::Findings as usize].select(Some(0));
-        let line = footer(&app, "studio").to_string();
+        let line = footer(&app, "studio", 80).to_string();
         assert_eq!(line.contains("Enter go to it"), go, "{subject}: {line}");
         assert_eq!(line.contains("K kill"), kill, "{subject}: {line}");
     }
@@ -894,8 +912,8 @@ async fn a_long_kind_of_finding_is_whole_or_marked() {
     let (mut app, hub) = started().await;
     app.tab = Tab::Findings;
     let long = |kind| crate::doctor::finding(kind, "mini", "detail ".repeat(20));
-    app.found = crate::doctor::ONLY_YOU.map(long).to_vec();
-    for kind in crate::doctor::ONLY_YOU {
+    app.found = crate::doctor::ONLY_YOU.map(|(kind, _)| long(kind)).to_vec();
+    for (kind, _) in crate::doctor::ONLY_YOU {
         app.found = vec![long(kind)];
         let shown = drawn(&app, &hub, 80, 24);
         let row = shown.lines().find(|l| l.contains("mini")).unwrap();
@@ -1179,7 +1197,29 @@ async fn red_is_only_what_the_person_alone_can_fix() {
     }
     app.tab = Tab::Inbox;
     app.found.push(found("battery"));
-    assert_eq!(red(&app), "1 alarm only you can fix: see 5 Findings");
+    assert_eq!(red(&app), "1 alarm only you can fix: see 7 Health");
+}
+
+#[tokio::test]
+async fn an_alarm_only_you_can_fix_says_what_to_do() {
+    let (mut app, hub) = started().await;
+    let found = |kind| crate::doctor::finding(kind, "mini", "14%, not charging".into());
+    app.found = vec![found("battery"), found("hung")];
+    app.tab = Tab::Findings;
+    for (at, says) in [(0, true), (1, false)] {
+        app.tables[Tab::Findings as usize].select(Some(at));
+        let shown = drawn(&app, &hub, 80, 24);
+        assert_eq!(shown.contains("What to do: "), says, "{shown}");
+        assert_eq!(shown.contains("Plug it in: at 0%"), says);
+        assert!(shown.contains("14%, not charging"));
+    }
+    // A command in the words has no quotes and is heavier.
+    let line = what_to_do("Run `agent-fleet doctor` there.");
+    assert_eq!(
+        line.to_string(),
+        "What to do: Run agent-fleet doctor there."
+    );
+    assert!(line.spans[2].style.add_modifier.contains(Modifier::BOLD));
 }
 
 /// Reads on a light and on a dark ground: no cell has a fixed colour, and only the chosen row
@@ -1240,7 +1280,7 @@ async fn agents_and_tasks_begin_with_what_is_blocked_and_a_refresh_keeps_the_cho
     refresh(&mut app, &hub).await;
     assert_eq!(order(&app, Tab::Agents)[0], "prices-lead");
     assert_eq!(app.chosen(), Some(agent("prices-lead")));
-    keys(&mut app, &hub, "t").await;
+    keys(&mut app, &hub, "m").await;
     assert!(matches!(&app.mode, Mode::Input(Input::Tell(a), _) if *a == agent("prices-lead")));
     app.mode = Mode::Normal;
     for (w, wide) in [(80, false), (120, true)] {
@@ -1273,7 +1313,7 @@ async fn what_is_cut_has_a_mark_and_what_is_not_known_is_left_out() {
         "{shown}"
     );
     assert!(shown.contains("prices-lead  working for 0s\n"), "{shown}");
-    keys(&mut app, &hub, "t").await;
+    keys(&mut app, &hub, "m").await;
     let shown = drawn(&app, &hub, 80, 24);
     assert!(
         shown.contains("Enter check and send   Esc cancel"),
@@ -1312,29 +1352,130 @@ fn the_help_fits_the_smallest_screen_and_names_every_tab() {
         assert!(line.chars().count() <= 76, "{line}");
         assert!(shown.contains(line.trim_end()), "cut: {line}\n{shown}");
     }
-    for (i, (_, name)) in TABS.iter().enumerate() {
-        assert!(HELP.contains(&format!("\n{} {name}", i + 1)), "{name}");
+    for page in &PAGES {
+        let named = format!("\n{} {}", page.number, page.name);
+        assert!(HELP.contains(&named), "{named}");
+        for list in page.lists.iter().filter(|_| page.lists.len() > 1) {
+            assert!(HELP.contains(&format!("{}: ", list.name())));
+        }
+    }
+}
+
+/// Every list is in one tab, and `TABS` stands in the order of `Tab`: a table is found by it.
+#[test]
+fn every_list_has_its_place() {
+    for (i, (tab, name)) in TABS.iter().enumerate() {
+        assert_eq!((*tab as usize, tab.name()), (i, *name));
+        assert_eq!(PAGES.iter().filter(|p| p.lists.contains(tab)).count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn the_tabs_are_one_line_and_a_tab_of_three_names_them() {
+    let (mut app, hub) = started().await;
+    for (tab, _) in TABS {
+        app.tab = tab;
+        let lines: Vec<String> = tab_lines(&app, 80).iter().map(Line::to_string).collect();
+        assert!(
+            lines[0].starts_with(" 1 Inbox 4 ") && lines[0].contains(" 7 Health "),
+            "{lines:?}"
+        );
+        let three = PAGES[tab.page()].lists.len() == 3;
+        assert_eq!(lines.len(), 1 + usize::from(three), "{lines:?}");
+    }
+    let press = async |app: &mut App, code| {
+        assert!(press(app, &hub, code).await);
+        app.tab
+    };
+    app.tab = Tab::Inbox;
+    let one = |c| KeyCode::Char(c);
+    assert!(press(&mut app, one('6')).await == Tab::Worktrees);
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(
+        shown.contains("Worktrees   Resources   Flow   Tab next"),
+        "{shown}"
+    );
+    assert!(press(&mut app, KeyCode::Tab).await == Tab::Resources);
+    assert!(press(&mut app, KeyCode::Tab).await == Tab::Flow);
+    assert!(press(&mut app, KeyCode::Tab).await == Tab::Worktrees);
+    assert!(press(&mut app, KeyCode::BackTab).await == Tab::Flow);
+    assert!(press(&mut app, KeyCode::Right).await == Tab::Findings);
+    assert!(press(&mut app, KeyCode::Right).await == Tab::Inbox);
+    assert!(press(&mut app, KeyCode::Left).await == Tab::Findings);
+    assert!(press(&mut app, KeyCode::Tab).await == Tab::Machines);
+    assert!(press(&mut app, one('7')).await == Tab::Findings);
+    // Kept for a tab to come: nothing happens, and nothing speaks of it.
+    assert!(press(&mut app, one('5')).await == Tab::Findings);
+    assert_eq!(app.fresh_note(), None);
+    assert!(!tab_lines(&app, 80)[0].to_string().contains('5'));
+}
+
+#[tokio::test]
+async fn a_machines_numbers_are_whole_at_80_columns() {
+    let (mut app, hub) = started().await;
+    let host = serde_json::json!({
+        "ts": Utc::now(), "agents": 3,
+        "disk_free": 1_210_400_000_000u64, "disk_total": 3_994_700_000_000u64,
+        "machine": {
+            "load1": 112.4, "load5": 101.5, "load15": 100.2, "cores": 128,
+            "memory_used": 128_100_000_000u64, "memory_total": 274_900_000_000u64,
+            "swap_used": 0, "swap_total": 0,
+        },
+    });
+    let host: crate::state::Host = serde_json::from_value(host).unwrap();
+    app.state
+        .hosts
+        .insert("a-machine-with-a-long-name".into(), host);
+    app.tab = Tab::Machines;
+    let shown = drawn(&app, &hub, 80, 24);
+    for whole in [
+        "112.4/101.5/100.2 · 128",
+        "128.1/274.9 GB",
+        "1210.4/3994.7 GB",
+        " 0s",
+        "…",
+    ] {
+        assert!(shown.contains(whole), "lacks {whole}\n{shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_limit_is_removed_only_where_one_is_chosen() {
+    let (mut app, hub) = started().await;
+    let hold = serde_json::json!({
+        "host": "studio", "resource": "sim", "holder": null, "waiting": [],
+    });
+    let limit = serde_json::json!({
+        "host": "studio", "name": "native", "resources": ["sim"], "max": 1,
+    });
+    let held = serde_json::from_value(hold).unwrap();
+    app.state.resources.insert("studio:sim".into(), held);
+    let limit = serde_json::from_value(limit).unwrap();
+    app.state.limits.insert("studio:native".into(), limit);
+    app.tab = Tab::Resources;
+    for (at, offered) in [(0, false), (1, true)] {
+        app.tables[Tab::Resources as usize].select(Some(at));
+        assert_eq!(drawn(&app, &hub, 80, 24).contains("U remove it"), offered);
+        keys(&mut app, &hub, "U").await;
+        assert_eq!(matches!(app.mode, Mode::Confirm(..)), offered);
     }
 }
 
 #[tokio::test]
 async fn every_footer_is_whole_and_short_at_80_columns() {
-    let (mut app, _) = started().await;
+    let (mut app, _) = super::goals::with_goals().await;
     for (tab, name) in TABS {
         app.tab = tab;
-        let line = footer(&app, "studio");
+        let line = footer(&app, "studio", 80);
         assert!(line.width() <= 80, "{name}");
         let text = line.to_string();
-        assert!(
-            text.contains("? all keys") && text.contains("q quit"),
-            "{name}"
-        );
+        assert!(text.contains("? ") && text.contains("q quit"), "{name}");
         assert!(
             line.spans
                 .iter()
                 .filter(|s| s.style.add_modifier.contains(Modifier::BOLD))
                 .count()
-                <= 5
+                <= 6
         );
     }
 }
@@ -1370,4 +1511,153 @@ fn text_is_wrapped_at_words_and_cut_with_a_mark() {
         (cut("prices-lead", 7), cut("short", 7)),
         ("prices…".into(), "short".into())
     );
+}
+
+/// What does not fit in a list is counted under it, its names apart, and so is a lower part cut.
+#[tokio::test]
+async fn a_cut_list_says_how_many_more() {
+    let (mut app, hub) = super::goals::with_goals().await;
+    let count = |rule: &str, word: &str| -> usize {
+        let before = rule.split_once(word).map(|(b, _)| b);
+        let n = before.and_then(|b| b.split(' ').next_back());
+        n.map_or(0, |n| n.parse().unwrap())
+    };
+    for tab in [Tab::Inbox, Tab::Goals, Tab::Agents, Tab::Tasks] {
+        app.turn(tab);
+        for h in [14, 16, 24, 40] {
+            let mut heights = std::collections::HashSet::new();
+            for at in 0..app.rows() {
+                app.tables[tab as usize].select(Some(at));
+                let shown = drawn(&app, &hub, 80, h);
+                let lines: Vec<&str> = shown.lines().collect();
+                let under = lines.iter().position(|l| l.starts_with('─')).unwrap();
+                heights.insert(under);
+                let names: Vec<_> = groups(&app).into_iter().map(|(_, n)| n).collect();
+                let rows = lines[..under].iter().skip(3).filter(|l| {
+                    let is_name = names.iter().any(|n| l.trim() == n);
+                    !l.is_empty()
+                        && !is_name
+                        && !l.starts_with("  GOAL")
+                        && !l.starts_with("  AGENT")
+                        && !l.starts_with("  TASK")
+                });
+                let all = rows.count()
+                    + count(lines[under], " more above ↑")
+                    + count(lines[under], " more below ↓");
+                assert_eq!(all, app.rows(), "{h} {at}\n{shown}");
+            }
+            assert_eq!(heights.len(), 1, "the list is as high for every row");
+        }
+    }
+    app.turn(Tab::Inbox);
+    app.tables[0].select(Some(0));
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("─ 1 more below ↓\n"), "{shown}");
+    // The lower part ends after the first of three choices.
+    assert!(shown.contains("─ more below ↓\n"), "{shown}");
+    assert!(!drawn(&app, &hub, 120, 40).contains("more below"));
+}
+
+/// A key stands in the last line only on a row where it does something.
+#[tokio::test]
+async fn the_keys_go_by_the_row() {
+    let (mut app, hub) = super::goals::with_goals().await;
+    let foot = |app: &App| footer(app, "studio", 80).to_string();
+    app.turn(Tab::Tasks);
+    app.choose(Tab::Tasks, "task:shop/12");
+    assert!(
+        foot(&app).starts_with("B unblock   a assign   g its goal   ?"),
+        "{}",
+        foot(&app)
+    );
+    app.choose(Tab::Tasks, "task:shop/10");
+    let work = "a assign   d done   p its pane   g its goal   ?";
+    assert!(foot(&app).starts_with(work), "{}", foot(&app));
+
+    let folder = tempfile::tempdir().unwrap();
+    for (path, host, left) in [
+        (folder.path().join("gone"), "studio", true),
+        (folder.path().join("gone"), "mini", false),
+        (folder.path().to_path_buf(), "studio", false),
+    ] {
+        let procs = serde_json::json!({"procs": {
+            "host": host, "path": path, "procs": 1, "rss_kb": 1, "cpu_pct": 0,
+            "names": ["node"], "pids": [41], "orphaned": true,
+        }, "ts": Utc::now()});
+        app.state.worktree_procs.clear();
+        let procs = serde_json::from_value(procs).unwrap();
+        app.state.worktree_procs.insert("studio:left".into(), procs);
+        app.turn(Tab::Worktrees);
+        assert!(app.choose(Tab::Worktrees, "studio:left"));
+        assert_eq!(foot(&app).contains("K kill what it left"), left);
+        assert!(!foot(&app).contains("x remove"));
+        keys(&mut app, &hub, "K").await;
+        assert_eq!(matches!(app.mode, Mode::Confirm(..)), left);
+        app.mode = Mode::Normal;
+    }
+}
+
+#[tokio::test]
+async fn a_process_of_another_machine_says_where_its_command_is_run() {
+    let (mut app, hub) = started().await;
+    app.turn(Tab::Findings);
+    let here = hub[0].host();
+    for (subject, detail, there) in [
+        (
+            "far:41",
+            "node (pid 41) hung 9m: no output — kill: agent-fleet kill 41 42",
+            true,
+        ),
+        (
+            "far:/w/gone",
+            "2 processes (node) still running, 9 MB: kill 41 42",
+            true,
+        ),
+        (
+            &*format!("{here}:41"),
+            "hung 9m — kill: agent-fleet kill 41 42",
+            false,
+        ),
+    ] {
+        app.found = vec![crate::doctor::finding("hung", subject, detail.into())];
+        app.tables[Tab::Findings as usize].select(Some(0));
+        let shown = drawn(&app, &hub, 120, 40);
+        let line = "\nOn far, run agent-fleet --instance demo kill 41 42\n";
+        assert_eq!(shown.contains(line), there, "{shown}");
+        let end = detail.split([':', '—']).next().unwrap().trim_end();
+        assert!(shown.contains(&format!("\n{end}")), "{shown}");
+    }
+}
+
+/// One the fleet only reports: `agent-fleet kill` refuses it, so no key offers it and no line
+/// names that command.
+#[tokio::test]
+async fn a_process_the_fleet_only_reports_is_a_persons_to_end() {
+    let (mut app, hub) = started().await;
+    app.turn(Tab::Findings);
+    let here = hub[0].host();
+    let detail = "reparented 42, its folders still exist; started 3h ago — a person can: kill 42";
+    for on in ["far", &here] {
+        app.found = vec![crate::doctor::finding(
+            "orphan",
+            format!("{on}:42"),
+            detail.into(),
+        )];
+        app.tables[Tab::Findings as usize].select(Some(0));
+        let shown = drawn(&app, &hub, 120, 40);
+        assert!(shown.contains(&format!("\n{detail}\n")), "{shown}");
+        assert_eq!(
+            shown.contains("\nOn far, run kill 42\n"),
+            on == "far",
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("agent-fleet kill") && !shown.contains("K kill"),
+            "{shown}"
+        );
+        keys(&mut app, &hub, "K").await;
+        assert!(matches!(app.mode, Mode::Normal));
+        let why = format!("The fleet may not stop it. A person can, on {on}: kill 42");
+        assert_eq!(app.fresh_note(), Some(&*why));
+    }
 }

@@ -34,9 +34,54 @@ pub(super) fn is_open(i: &InboxItem) -> bool {
     i.answer.is_none() && i.pending.is_none()
 }
 
-/// How many questions wait for the person.
-pub(super) fn waiting(s: &State) -> usize {
-    s.inbox().iter().filter(|i| is_open(i)).count()
+/// One row of the Inbox.
+pub(super) enum Entry<'a> {
+    Question(Box<InboxItem>),
+    Goal(&'a GoalAsk),
+}
+
+impl Entry<'_> {
+    pub(super) fn id(&self) -> &str {
+        match self {
+            Entry::Question(i) => &i.id,
+            Entry::Goal(g) => &g.id,
+        }
+    }
+
+    /// The name it stands under.
+    pub(super) fn group(&self) -> &'static str {
+        match self {
+            Entry::Question(i) if is_open(i) => "Questions",
+            Entry::Question(_) => ANSWERED,
+            Entry::Goal(_) => "Goals",
+        }
+    }
+}
+
+/// The questions that wait, what the goals ask, and what is answered: that last, so that it
+/// never moves a goal off the screen. All of one goal alone where one came for them.
+pub(super) fn entries(app: &App) -> Vec<Entry<'_>> {
+    entries_of(app, app.of.as_deref())
+}
+
+/// The same for the goal `of`, or for none in particular.
+pub(super) fn entries_of<'a>(app: &'a App, of: Option<&str>) -> Vec<Entry<'a>> {
+    let items = app.state.inbox_ordered().into_iter();
+    let (open, answered): (Vec<_>, Vec<_>) = items.partition(is_open);
+    let question = |i| Entry::Question(Box::new(i));
+    let all = (open.into_iter().map(question))
+        .chain(app.goals.asks.iter().map(Entry::Goal))
+        .chain(answered.into_iter().map(question));
+    let Some(of) = of else {
+        return all.collect();
+    };
+    all.filter(|e| match e {
+        Entry::Question(i) => {
+            goal_of_task(&app.state, i.ask.task.as_deref()).as_deref() == Some(of)
+        }
+        Entry::Goal(g) => g.goal == of,
+    })
+    .collect()
 }
 
 /// The board's word for where a question stands; an open one that blocks nothing has none.
@@ -67,80 +112,10 @@ fn recommended(ask: &Ask) -> Option<usize> {
     })
 }
 
-/// Whether `option` asks the person to write something, so it is never sent bare. The rule of
-/// `needsNote` in `web/src/inbox.ts`; a test holds the two to the same examples.
+/// Whether `option` asks the person to write something, so it is never sent bare: the asker says
+/// so, or its words do (`wants_note`), as on the board.
 pub(super) fn needs_words(ask: &Ask, option: &str) -> bool {
-    /// Begins a word.
-    const STEMS: [&str; 26] = [
-        "заметк",
-        "правк",
-        "поправк",
-        "другой вариант",
-        "переделат",
-        "доработ",
-        "изменения",
-        "изменений",
-        "напиш",
-        "впиш",
-        "допиш",
-        "свой вариант",
-        "свою версию",
-        "свои слова",
-        "change requested",
-        "changes requested",
-        "change needed",
-        "changes needed",
-        "request changes",
-        "requesting changes",
-        "need changes",
-        "needs changes",
-        "something else",
-        "your own",
-        "in the note",
-        "with a note",
-    ];
-    /// Begins a word, any ending.
-    const MORE: [&str; 4] = ["write it", "write them", "write your", "add a note"];
-    /// Whole words.
-    const WORDS: [&str; 9] = [
-        "другое",
-        "иначе",
-        "edit first",
-        "edits first",
-        "edit needed",
-        "edits needed",
-        "edit requested",
-        "edits requested",
-        "edit it",
-    ];
-    /// Whole words at the very start.
-    const FIRST: [&str; 3] = ["other", "changes", "edit first"];
-    if ask.note_options.iter().any(|o| o == option) {
-        return true;
-    }
-    let label = parts(option).0.trim();
-    if label.ends_with('…') || label.ends_with("...") {
-        return true;
-    }
-    let text = option.to_lowercase();
-    let begins = |w: &str| {
-        let mut found = text.match_indices(w);
-        found.any(|(at, _)| !text[..at].ends_with(char::is_alphabetic))
-    };
-    let whole = |text: &str, w: &str| {
-        text.match_indices(w).any(|(at, _)| {
-            !text[..at].ends_with(char::is_alphabetic)
-                && !text[at + w.len()..].starts_with(char::is_alphabetic)
-        })
-    };
-    let first = |w: &&str| {
-        let t = text.trim_start();
-        t.starts_with(*w) && !t[w.len()..].starts_with(char::is_alphabetic)
-    };
-    !begins("без изменени")
-        && (STEMS.iter().chain(&MORE).any(|w| begins(w))
-            || WORDS.iter().any(|w| whole(&text, w))
-            || FIRST.iter().any(first))
+    ask.note_options.iter().any(|o| o == option) || crate::state::wants_note(option)
 }
 
 /// Who gets the answer, as the hub sends it: the asker, or who stands in for one that is gone;
@@ -195,13 +170,15 @@ fn gap(l: &mut Vec<Line<'static>>) {
 }
 
 /// A question for reading, in lines of at most `width`. `whole`: on its own screen, with who
-/// asks and the keys that answer; else as the lower part of the list has it.
+/// asks and the keys that answer; else as the lower part of the list has it. `named`: its goal
+/// stands on the screen already.
 pub(super) fn reading(
     s: &State,
     i: &InboxItem,
     now: DateTime<Utc>,
     width: usize,
     whole: bool,
+    named: bool,
 ) -> Vec<Line<'static>> {
     let mut l: Vec<Line> = Vec::new();
     let add = |l: &mut Vec<Line>, line: Line, indent| l.extend(wrap(&line, width, indent));
@@ -230,7 +207,7 @@ pub(super) fn reading(
             add(&mut l, Line::raw("The agent that asked is gone."), 0);
         }
     }
-    if let Some(goal) = for_goal(s, &i.ask) {
+    if let Some(goal) = for_goal(s, &i.ask).filter(|_| !named) {
         add(&mut l, Line::raw(flat(&goal)), 0);
     }
     if whole {
@@ -293,18 +270,23 @@ pub(super) fn reading(
 
 /// The list and, below it, the chosen question.
 pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
-    let items = app.state.inbox_ordered();
+    let items = entries(app);
     // Answered ones stay on the list for a while: with only those, nothing waits.
-    let heading = match items.iter().any(is_open) {
-        true => "Questions",
-        false => NOTHING_WAITS,
+    let heading = match items.iter().all(|e| e.group() == ANSWERED) {
+        true => nothing(app),
+        false => "",
     };
     // Between the columns, and the mark of the chosen row.
     let room = (width as usize).saturating_sub(16 + 5 + BLOCKS.len() + 3 + 2);
     let rows = items
         .iter()
-        .map(|i| {
-            let word = word(i);
+        .map(|e| {
+            let i = match e {
+                Entry::Question(i) => i,
+                Entry::Goal(g) => return g.cells(now, room),
+            };
+            // The name over the answered ones says it.
+            let word = Some(word(i)).filter(|w| *w != ANSWERED).unwrap_or("");
             let style = if word == BLOCKS { waits() } else { dim() };
             Row::new(vec![
                 Cell::from(cut(&i.ask.question, room)),
@@ -314,7 +296,18 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             ])
         })
         .collect();
-    let about = (items.get(app.at())).map_or(vec![], |i| {
+    let below = || match app.of {
+        None => goals_below(app, now, width as usize),
+        Some(_) => vec![],
+    };
+    let about = (items.get(app.at())).map_or_else(below, |e| {
+        let i = match e {
+            Entry::Question(i) => i,
+            // Whole, as new words for it are judged by it.
+            Entry::Goal(g) => {
+                return g.reading(width as usize, is_named_above(app, width as usize));
+            }
+        };
         let mut l = Vec::new();
         // The row has cut it, so it is whole here.
         let question = flat(&i.ask.question);
@@ -322,7 +315,14 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             let whole = Line::styled(question, Style::new().bold());
             l.extend(wrap(&whole, width as usize, 0));
         }
-        l.extend(reading(&app.state, i, now, width as usize, false));
+        l.extend(reading(
+            &app.state,
+            i,
+            now,
+            width as usize,
+            false,
+            app.of.is_some(),
+        ));
         l
     });
     (

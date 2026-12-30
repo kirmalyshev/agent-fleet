@@ -123,7 +123,7 @@ pub fn heavy(s: &State, now: DateTime<Utc>) -> String {
 
 /// One tell across hubs (#2570), as `sent`, `read` and `ps` show it.
 pub fn peer_line(id: &str, p: &crate::state::PeerTell, now: DateTime<Utc>) -> String {
-    let reminded = if p.reminded { "  no answer" } else { "" };
+    let reminded = if p.chase.told() { "  no answer" } else { "" };
     format!(
         "{id}  {:>7}  {} → {}  {} {}  {}{reminded}\n",
         ago(now, p.since),
@@ -1452,6 +1452,8 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
     let status = std::process::Command::new(&opener)
         .args(words)
         .arg(url)
+        // The keys typed here are this program's.
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
@@ -1464,6 +1466,38 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run by the test below, in a process of its own: `$BROWSER` and the keys are the process's.
+    #[test]
+    #[ignore = "a part of the_browser_gets_no_key_typed_here"]
+    fn opens_a_page() {
+        open_in_browser("http://page").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_browser_gets_no_key_typed_here() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (browser, got) = (dir.path().join("browser"), dir.path().join("got"));
+        let script = format!(
+            "#!/bin/sh\nread -r key\necho \"$1 [$key]\" > {}\n",
+            got.display()
+        );
+        std::fs::write(&browser, script).unwrap();
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ui::tests::opens_a_page", "--ignored"])
+            .env("BROWSER", &browser)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        run.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        assert!(run.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(got).unwrap(), "http://page []\n");
+    }
 
     /// #2581: what was not checked, then what may need an act (an unknown kind with it), then
     /// what informs, then the counts; what guards work is named in its line.
@@ -1599,6 +1633,7 @@ mod tests {
                 reference: None,
                 addressee: None,
                 passes: Vec::new(),
+                merge_yes: None,
             })
         };
         let mut s = State::default();
@@ -2084,8 +2119,8 @@ mod tests {
             reference: "o/r#1".into(),
             text: "?".into(),
             since: now,
-            phase: crate::state::PeerPhase::Read { at: now },
-            reminded: true,
+            phase: crate::state::TellPhase::Read { at: now },
+            chase: crate::state::Chase::ToldSender,
         };
         s.peer_tells.insert("E".into(), p);
         let line = "agent:h/s/lead → peer:b/lead  ASK o/r#1  read  no answer";
@@ -2271,6 +2306,7 @@ mod tests {
             crate::state::AskState::Open(Ask {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2315,6 +2351,7 @@ mod tests {
                 crate::state::AskState::Open(crate::state::Ask {
                     addressee: None,
                     passes: vec![],
+                    merge_yes: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,
@@ -2343,6 +2380,7 @@ mod tests {
                 ask: crate::state::Ask {
                     addressee: None,
                     passes: vec![],
+                    merge_yes: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,

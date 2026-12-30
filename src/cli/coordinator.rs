@@ -531,6 +531,7 @@ async fn report_recovered_rotation(
             text: text.clone(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         if let Err(w) = ctx
             .write(Envelope::new(me.clone(), &ctx.cli.project, body))
@@ -716,6 +717,7 @@ async fn report_rotation_start_failure(
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     });
     if let Err(w) = ctx
         .write(Envelope::new(me.clone(), &ctx.cli.project, body))
@@ -1081,6 +1083,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                     .join("\n\n"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
             if let Err(e) = crate::shipped::mark_told(&dir, &stale) {
@@ -1245,6 +1248,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     text: text.clone(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 });
                 if let Err(w) = ctx
                     .write(Envelope::new(me.clone(), &ctx.cli.project, body))
@@ -1411,6 +1415,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                         text: said,
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     });
                     if let Err(w) = ctx
                         .write(Envelope::new(me.clone(), &ctx.cli.project, body))
@@ -2264,6 +2269,7 @@ mod tests {
                     text: id.into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
         };

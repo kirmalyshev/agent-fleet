@@ -53,6 +53,7 @@ mod succession;
 pub(crate) use succession::FINISH_HOLDS;
 mod tokens;
 mod typing;
+pub(crate) mod unsure;
 
 pub(crate) use delivery::*;
 use disk::*;
@@ -1181,6 +1182,13 @@ impl Host {
             Ok(Sent::Accepted { .. }) => false,
             Err(err) => {
                 let refused = err.downcast_ref::<Refused>().is_some();
+                // No fault: the operator has just pressed, and each pass asks again.
+                if let Some(r) = err.downcast_ref::<Refused>()
+                    && r.message.contains(crate::state::BEING_ANSWERED)
+                {
+                    eprintln!("agent-fleet host: {ty} {}: later: {}", e.id, r.message);
+                    return PublishOutcome::Unwritten(r.message.clone());
+                }
                 // Never `recovered`: a later event of this type is not this one sent again.
                 let what = if refused {
                     "The hub refused this event, so it is not in the record."
@@ -1317,6 +1325,7 @@ impl Host {
             text: text.into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         if !self
             .publish(Envelope::new(
@@ -1345,6 +1354,7 @@ impl Host {
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let sent = self.publish(self.presence(m)).await;
         if !sent {
@@ -4884,6 +4894,7 @@ pub(crate) mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
     }
@@ -4953,7 +4964,7 @@ pub(crate) mod tests {
         fake_host_at(nobody, status, program, screen_echo, config_dir, fs).await
     }
 
-    async fn fake_host_at(
+    pub(super) async fn fake_host_at(
         (dir, hub): (&Path, &str),
         status: &str,
         program: &str,
@@ -6322,6 +6333,7 @@ pub(crate) mod tests {
             text: "hi".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         }));
         let id = tell.id.clone();
         assert!(host.publish(tell).await);
@@ -6335,6 +6347,7 @@ pub(crate) mod tests {
             text: "landed".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         }));
         let landed = echoed.id.clone();
         assert!(host.publish(echoed.clone()).await);
@@ -6410,6 +6423,7 @@ pub(crate) mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();
@@ -6502,6 +6516,7 @@ pub(crate) mod tests {
                     text: "x".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event();

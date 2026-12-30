@@ -19,7 +19,8 @@ pub(super) fn alarm() -> Style {
     Style::new().fg(Color::Red).bold()
 }
 
-fn width(s: &str) -> usize {
+/// How many cells `s` takes; a Chinese or Japanese letter takes two.
+pub(super) fn cells_of(s: &str) -> usize {
     Span::raw(s).width()
 }
 
@@ -32,18 +33,23 @@ pub(super) fn flat(s: &str) -> String {
 /// `s` on one line in at most `room` cells, "…" where it was cut.
 pub(super) fn cut(s: &str, room: usize) -> String {
     let s = &*flat(s);
-    if width(s) <= room {
+    if cells_of(s) <= room {
         return s.to_string();
     }
     let mut out = String::new();
     for c in s.chars() {
         let next = format!("{out}{c}");
-        if width(&next) + 1 > room {
+        if cells_of(&next) + 1 > room {
             break;
         }
         out = next;
     }
     out + "…"
+}
+
+/// `s` and spaces up to `room` cells.
+pub(super) fn pad(s: &str, room: usize) -> String {
+    format!("{s}{}", " ".repeat(room.saturating_sub(cells_of(s))))
 }
 
 /// `line` in lines of at most `room` cells, broken at spaces; a longer word is broken where the
@@ -56,7 +62,7 @@ pub(super) fn wrap(line: &Line<'_>, room: usize, indent: usize) -> Vec<Line<'sta
             s.content.chars().map(move |c| (c, style))
         })
         .collect();
-    let wide = |c: char| width(c.encode_utf8(&mut [0; 4]));
+    let wide = |c: char| cells_of(c.encode_utf8(&mut [0; 4]));
     let mut out = Vec::new();
     let (mut from, mut at, mut used, mut space) = (0, 0, 0, None);
     while at < cells.len() {

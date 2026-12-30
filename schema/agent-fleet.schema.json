@@ -679,6 +679,17 @@
                 "null"
               ]
             },
+            "merge_yes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MergeYes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The one option that is a yes to merges, and to which (#2898). `State::refuses_merge_yes`\nsays which mark the hub takes. Read now, written once every host reads it."
+            },
             "not_urgent": {
               "description": "The asker's mark that the answer can wait (#1239): the card sits under \"Not urgent\".\nRead now, written once every host reads it.",
               "type": "boolean"
@@ -2688,6 +2699,31 @@
           ],
           "type": "object"
         },
+        "MergeAsked": {
+          "additionalProperties": false,
+          "description": "One merge the operator is asked for.",
+          "properties": {
+            "head": {
+              "description": "The full head, 40 hex: the yes is of this one.",
+              "type": "string"
+            },
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "head"
+          ],
+          "type": "object"
+        },
         "MergeDone": {
           "additionalProperties": false,
           "description": "A PR's merge lifecycle ended — `agent-fleet merge` merged it or found it no longer open.",
@@ -2885,6 +2921,27 @@
           ],
           "type": "object"
         },
+        "MergeYes": {
+          "additionalProperties": false,
+          "description": "What a merge card's yes is: `option`, pressed as it is written, approves each of `merges` at\nexactly its head. Any other answer, the option with a note included, approves none.",
+          "properties": {
+            "merges": {
+              "items": {
+                "$ref": "#/$defs/MergeAsked"
+              },
+              "type": "array"
+            },
+            "option": {
+              "description": "The text of one of the card's options.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "option",
+            "merges"
+          ],
+          "type": "object"
+        },
         "ModelTokens": {
           "additionalProperties": false,
           "description": "One model's share of a `tokens.used`, at one effort. An absent count is unknown: the program\ndoes not tell it.",
@@ -3007,6 +3064,14 @@
           "additionalProperties": false,
           "description": "A doorbell: a short prompt pointing at an event or a task.",
           "properties": {
+            "answer_by": {
+              "description": "By when its sender needs the answer (#2967). Read, not written yet: an older binary\nrefuses the field.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "closes": {
               "description": "A host's `DEADLETTER` digest: the tells it hands over, each taken off its recipient's\nqueue by this one event. A host's `UNREAD` letter: the further tells it hands back (marked,\nstill queued).",
               "items": {
@@ -8402,6 +8467,17 @@
                 "null"
               ]
             },
+            "merge_yes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MergeYes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`ask.raised`'s `merge_yes` (#2898)."
+            },
             "not_urgent": {
               "description": "`ask.raised`'s `not_urgent` (#1239).",
               "type": "boolean"
@@ -8929,6 +9005,57 @@
             "at"
           ],
           "type": "object"
+        },
+        "Chase": {
+          "description": "How far the reminding of an unanswered tell got: the one who owes is rung at most once, then\nthe sender is told at most once.",
+          "oneOf": [
+            {
+              "properties": {
+                "at_step": {
+                  "const": "quiet",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at_step"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`tell`: the `STILL-WAITING` that rang.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "at_step": {
+                  "const": "rung-ower",
+                  "type": "string"
+                },
+                "tell": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at_step",
+                "tell",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at_step": {
+                  "const": "told-sender",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at_step"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "Checked": {
           "properties": {
@@ -11830,6 +11957,31 @@
           ],
           "type": "object"
         },
+        "MergeAsked": {
+          "additionalProperties": false,
+          "description": "One merge the operator is asked for.",
+          "properties": {
+            "head": {
+              "description": "The full head, 40 hex: the yes is of this one.",
+              "type": "string"
+            },
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "head"
+          ],
+          "type": "object"
+        },
         "MergeRequested": {
           "additionalProperties": false,
           "description": "`agent-fleet merge` for a repository whose fleet.toml `[merge] host` names another host asks\nthat host to run the whole merge: the verdict, pin and head checks, its gate, `gh pr merge`.",
@@ -12094,6 +12246,27 @@
               "type": "object"
             }
           ]
+        },
+        "MergeYes": {
+          "additionalProperties": false,
+          "description": "What a merge card's yes is: `option`, pressed as it is written, approves each of `merges` at\nexactly its head. Any other answer, the option with a note included, approves none.",
+          "properties": {
+            "merges": {
+              "items": {
+                "$ref": "#/$defs/MergeAsked"
+              },
+              "type": "array"
+            },
+            "option": {
+              "description": "The text of one of the card's options.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "option",
+            "merges"
+          ],
+          "type": "object"
         },
         "NameMove": {
           "description": "Whose name the replacement runs under (#1356).",
@@ -12509,6 +12682,72 @@
           ],
           "type": "object"
         },
+        "Owed": {
+          "description": "One question between two agents here, keyed by the id of its `msg.sent`.",
+          "properties": {
+            "about": {
+              "description": "The ask of somebody else that is its ref, open when it was written: with the end of that\none there is nothing left to answer.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ask": {
+              "description": "The `ask.raised` it carries: that one has reminders of its own.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "by": {
+              "description": "`msg.sent`'s `answer_by`.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "chase": {
+              "$ref": "#/$defs/Chase"
+            },
+            "from": {
+              "type": "string"
+            },
+            "group": {
+              "description": "The broadcast it is a letter of.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            },
+            "phase": {
+              "$ref": "#/$defs/TellPhase"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "to": {
+              "description": "As it was addressed: an agent, or `coordinator`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "from",
+            "to",
+            "kind",
+            "ref",
+            "since",
+            "phase"
+          ],
+          "type": "object"
+        },
         "OwnedBefore": {
           "description": "The owner directly before the newest one (#1586), a release in between or not.",
           "properties": {
@@ -12526,91 +12765,6 @@
           ],
           "type": "object"
         },
-        "PeerPhase": {
-          "description": "How far a tell across hubs got. `Answered` is final; a `Failed` one (dead-lettered or\ndropped on the far side) can still be answered by whoever was handed it.",
-          "oneOf": [
-            {
-              "properties": {
-                "state": {
-                  "const": "sent",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "state"
-              ],
-              "type": "object"
-            },
-            {
-              "properties": {
-                "at": {
-                  "format": "date-time",
-                  "type": "string"
-                },
-                "state": {
-                  "const": "delivered",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "state",
-                "at"
-              ],
-              "type": "object"
-            },
-            {
-              "properties": {
-                "at": {
-                  "format": "date-time",
-                  "type": "string"
-                },
-                "state": {
-                  "const": "read",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "state",
-                "at"
-              ],
-              "type": "object"
-            },
-            {
-              "properties": {
-                "at": {
-                  "format": "date-time",
-                  "type": "string"
-                },
-                "state": {
-                  "const": "answered",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "state",
-                "at"
-              ],
-              "type": "object"
-            },
-            {
-              "properties": {
-                "at": {
-                  "format": "date-time",
-                  "type": "string"
-                },
-                "state": {
-                  "const": "failed",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "state",
-                "at"
-              ],
-              "type": "object"
-            }
-          ]
-        },
         "PeerTell": {
           "description": "One tell across hubs, keyed by the id of its `msg.sent`, which both hubs log. One of `from`\nand `to` is a `peer:` address: `to` for one asked from here.",
           "properties": {
@@ -12621,7 +12775,7 @@
               "type": "string"
             },
             "phase": {
-              "$ref": "#/$defs/PeerPhase"
+              "$ref": "#/$defs/TellPhase"
             },
             "ref": {
               "type": "string"
@@ -16233,6 +16387,91 @@
           ],
           "type": "object"
         },
+        "TellPhase": {
+          "description": "How far a tell got. `Answered` is final; a `Failed` one (dead-lettered or dropped) can still\nbe answered by whoever was handed it.",
+          "oneOf": [
+            {
+              "properties": {
+                "state": {
+                  "const": "sent",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "delivered",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "read",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "answered",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "failed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "TokenCount": {
           "description": "One model's counts at one effort. A count that is absent is unknown, never zero.",
           "properties": {
@@ -16862,7 +17101,7 @@
           "type": "object"
         },
         "Waiting": {
-          "description": "An agent's last `BLOCKED` or `QUESTION`, open until the lead tells it anything or it works.",
+          "description": "An agent's last `BLOCKED`, open until the lead tells it anything or it works. A `QUESTION` in\nit is only what a state folded by a build before #2967 holds, and ends by the same rule; this\nbuild folds the log anew and has it in `State::owed`.",
           "properties": {
             "id": {
               "description": "The id of the `msg.sent`.",
@@ -17907,6 +18146,13 @@
           "type": "array",
           "uniqueItems": true
         },
+        "owed": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Owed"
+          },
+          "description": "The questions between agents here, by the id of their `msg.sent` (#2967).",
+          "type": "object"
+        },
         "passed": {
           "additionalProperties": {
             "type": "string"
@@ -18266,7 +18512,7 @@
             "$ref": "#/$defs/Waiting"
           },
           "default": {},
-          "description": "Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).",
+          "description": "Each agent's open `BLOCKED` to its lead, until answered (see `Waiting`).",
           "type": "object"
         },
         "watches": {
