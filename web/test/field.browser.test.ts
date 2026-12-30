@@ -1,19 +1,19 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {didOf, diskOf, fieldOf, TODAY} from './fieldFixture.ts';
+import {didOf, diskOf, fieldOf, namesOf, TODAY} from './fieldFixture.ts';
 import {BOARD} from './fixture.ts';
 import {fakeHub, overflow} from './harness.ts';
 
-const hub = fakeHub(path => ({'/board': BOARD, '/did': didOf(), '/did/field': fieldOf(), '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
+const hub = fakeHub(path => ({'/board': BOARD, '/did': didOf(), '/did/names': namesOf(), '/did/field': fieldOf(), '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
 // A disk measured from the fifth day on.
 const measuredFrom = (day: string) => {
   const told = diskOf();
   return {...told, measured: {...told.measured!, since: `${day}T09:00:00Z`, cuts: told.measured!.cuts!.filter(c => c.day >= day)}};
 };
-const late = fakeHub(path => ({'/board': BOARD, '/did': didOf(), '/did/field': fieldOf(), '/disk': measuredFrom('2026-03-20')})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
+const late = fakeHub(path => ({'/board': BOARD, '/did': didOf(), '/did/names': namesOf(), '/did/field': fieldOf(), '/disk': measuredFrom('2026-03-20')})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
 // A hub from before the route.
 const older = fakeHub(path => ({'/board': BOARD, '/did': {}, '/disk': diskOf()})[path]);
-const bare = fakeHub(path => ({'/board': BOARD, '/did': didOf(), '/did/field': {...fieldOf(), changes: []}, '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
+const bare = fakeHub(path => ({'/board': BOARD, '/did': didOf(), '/did/names': namesOf(), '/did/field': {...fieldOf(), changes: []}, '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
 
 for (const width of [390, 1440]) {
   test(`Stats: every view and tile fits, at ${width} px`, () =>
@@ -94,18 +94,18 @@ test('Stats: with no squares nothing says to point at one', () =>
   }));
 
 // A hub that has the squares and not yet the counts, and one on its first day.
-const uncounted = fakeHub(path => ({'/board': BOARD, '/did': {}, '/did/field': fieldOf(), '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
+const uncounted = fakeHub(path => ({'/board': BOARD, '/did': {}, '/did/names': namesOf(), '/did/field': fieldOf(), '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
 
 for (const width of [390, 1440]) {
   for (const colorScheme of ['light', 'dark'] as const) {
-    test(`Stats: six boxes, none a link, and nothing is cut, at ${width} px, ${colorScheme}`, () =>
+    test(`Stats: six boxes, each a link to its list, and nothing is cut, at ${width} px, ${colorScheme}`, () =>
       hub.open('#tab=stats&token=good', {viewport: {width, height: 900}, colorScheme}, async tab => {
         await tab.getByRole('group', {name: 'Time saved'}).waitFor();
         for (const [name, said] of [['Time saved', /about\s*3\s*hours/], ['Attention saved', /21\s*questions settled without you/], ['Space freed', /GB/],
           ['Work done', /84\s*tasks finished/], ['Your decisions', /12\s*about the product/], ['Goals', /1\s*closed\s*2 open/]] as const) {
           const box = tab.getByRole('group', {name, exact: true});
           assert.match(await box.innerText(), said);
-          assert.equal(await box.getByRole('link').count(), 0);
+          assert.equal(await box.getByRole('link').count(), 1);
         }
         assert.deepEqual(await overflow(tab), []);
       }));

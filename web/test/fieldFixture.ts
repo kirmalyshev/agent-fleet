@@ -2,6 +2,7 @@
 // of the tests and of the README's picture (`statsPicture.ts`). Every name and number is made up.
 import type {Field, Split} from '../src/field.ts';
 import type {Told} from '../src/freed.ts';
+import type {List, NameRow, Names, SentBack} from '../src/names.ts';
 import type {Did} from '../src/overview.ts';
 
 export const TODAY = '2026-03-22';
@@ -66,3 +67,28 @@ export const didOf = (): Did => ({kinds: {goals_open: 2, periods: [{
   handed: 11, closed: 38, folders: 35, goals_reached: 1, decisions: {product: 12, unnamed: 7},
   saved: {lines: [{what: 'task', n: 76, each: 2}, {what: 'question', n: 13, each: 2}, {what: 'sent_back', n: 6, each: 2}, {what: 'hung', n: 4, each: 1}], minutes: 194},
 }]}});
+
+const TITLES = ['Scale the servings of a recipe', 'Offline recipes', 'Print a recipe on one page', 'The grocery list by aisle', 'Import a recipe from a photo'];
+const LONG = 'The two importers read the same file twice, and the second one wins. Three ways to mend it, cheapest first: keep the first, compare the dates, or ask the cook which of the two to keep, once for each recipe.';
+/** The rows of each list, as many as `didOf` counts. */
+const ROWS: Record<List, NameRow[]> = {
+  goals_reached: [{id: 'goal:p-1', at: at('2026-03-20', 3), project: 'recipes-app', by: 'app-lead', text: 'A cook can use every recipe without a connection'}],
+  goals_open: ['Nobody types a recipe twice', LONG].map((text, i) => ({id: `goal:o-${i}`, at: at('2026-03-12', i), project: 'recipes-app', by: TEAMS[i], text})),
+  decisions: many(12, i => ({id: `d-${i}`, text: i ? 'Ship the grocery list before the meal planner?' : `Two pictures of the grocery list. ${LONG}`, said: i ? 'Yes, as shown' : LONG})),
+  tasks: many(84, i => ({id: `task:recipes-app/${i + 1}`, text: `${TITLES[i % 5]}, part ${i + 1}`, url: `https://github.com/ladle/recipes-app/issues/${i + 1}`, ...(i % 10 === 9 ? {asked_you: true} : {})})),
+  reports: many(5, i => ({id: `task:recipes-app/look-${i}`, text: `${TITLES[i]}: a look at how others do it`, said: LONG})),
+  folders: many(35, i => ({id: `recipes-${i + 1}`, ...(i % 4 === 3 ? {} : {bytes: (1 + (i % 5)) * 7e8})})),
+  settled: many(21, i => ({id: `s-${i}`, text: i ? 'Which of the two importers stays?' : LONG, said: i % 2 ? 'The newer one.' : LONG, by: 'importer', answered_by: 'app-lead'})),
+};
+function many(n: number, row: (i: number) => Partial<NameRow> & {id: string}): NameRow[] {
+  return Array.from({length: n}, (_, i) => ({at: at(DAYS[6 - (i % 7)], i), project: 'recipes-app', ...row(i)})).sort((a, b) => b.at.localeCompare(a.at));
+}
+/** `GET /did/names`: the newest three of each list, or `list` alone, whole. */
+export function namesOf(list?: string | null): Names {
+  const lists = Object.entries(ROWS).filter(([name]) => !list || name === list);
+  return {from: DAYS[0], lists: Object.fromEntries(lists.map(([name, rows]) => [name, {n: rows.length, rows: list ? rows : rows.slice(0, 3)}]))};
+}
+export const sentBackOf = (): SentBack => [
+  {at: `${TODAY}T08:10:00Z`, by: 'app-lead', text: '1. A recipe for 0 people divides by zero.\n2. Half an egg is shown as 0.5.'},
+  {at: `${TODAY}T09:20:00Z`, by: 'app-lead', text: 'The egg is right now, the zero is not.'},
+];

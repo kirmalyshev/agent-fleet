@@ -10,7 +10,7 @@ import {lineOf, NEWEST, type Kind, type Line, type Names, type SentBack} from '.
 import {askError, isSettled, useAsked} from '../useAsked.ts';
 import {BARE} from './chart.tsx';
 
-const ONE_LINE: CSSProperties = {overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0};
+const ONE_LINE: CSSProperties = {display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 1, overflow: 'hidden', overflowWrap: 'anywhere', minWidth: 0};
 const WHOLE: CSSProperties = {overflowWrap: 'anywhere', minWidth: 0};
 const finger = (narrow: boolean): CSSProperties => (narrow ? {minHeight: 44} : {});
 
@@ -53,12 +53,12 @@ function Row({line, token, narrow}: {line: Line; token: string; narrow: boolean}
   const cut = isOpen ? WHOLE : ONE_LINE;
   const toggle = () => setOpen(!isOpen);
   // A cut text of its own unfolds where it stands; a name with an address is a link.
-  const unfold = (style: CSSProperties, child: ReactNode) => (
-    <button type="button" aria-expanded={isOpen} onClick={toggle} style={{...BARE, ...cut, ...style, display: 'block', maxWidth: '100%', textAlign: 'start', cursor: 'pointer'}}>{child}</button>
+  const unfold = (child: ReactNode) => (
+    <button type="button" aria-expanded={isOpen} onClick={toggle} style={{...BARE, display: 'block', maxWidth: '100%', textAlign: 'start', cursor: 'pointer'}}><span style={{...cut, ...(isOpen && {display: 'block'})}}>{child}</span></button>
   );
   const name = line.href
     ? <div style={narrow ? WHOLE : cut}><Link href={line.href} hasUnderline {...(line.href.startsWith('#') ? null : {target: '_blank', rel: 'noreferrer'})}>{line.name}</Link></div>
-    : line.said ? unfold({}, <Text>{line.name}</Text>) : <div style={WHOLE}><Text>{line.name}</Text></div>;
+    : line.said ? unfold(<Text>{line.name}</Text>) : <div style={WHOLE}><Text>{line.name}</Text></div>;
   return (
     <li>
       <VStack gap={0.5}>
@@ -68,7 +68,7 @@ function Row({line, token, narrow}: {line: Line; token: string; narrow: boolean}
             <Text type="supporting" color="secondary" hasTabularNumbers>{line.mark ? `${line.mark} · ${line.about}` : line.about}</Text>
           </div>
         </div>
-        {line.said && unfold({}, <Text color="secondary">{line.said}</Text>)}
+        {line.said && unfold(<Text color="secondary">{line.said}</Text>)}
         {line.why && <HStack><Press label={isOpen ? 'Hide why' : 'Why it was sent back'} isOpen={isOpen} onPress={toggle} narrow={narrow} /></HStack>}
         {line.why && isOpen && <Why path={line.why} token={token} />}
       </VStack>

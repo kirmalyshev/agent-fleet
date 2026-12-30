@@ -12,16 +12,16 @@ test('six boxes, in the agreed order, and the row', () => {
   const {boxes, row} = overviewOf(didOf(), fieldOf(), diskOf())!;
   assert.deepEqual(boxes.map(b => b.name), ['Time saved', 'Attention saved', 'Space freed', 'Work done', 'Your decisions', 'Goals']);
   assert.equal(boxes[3].small, '76 without a question to you, 299 changes merged');
-  assert.deepEqual(row.slice(1), ['38 agents closed', '9 hung commands ended', '52 changes sent back', '11 handovers to a new agent']);
-  assert.match(row[0], /tokens written$/);
+  assert.deepEqual(row.slice(1).map(small => small.text), ['38 agents closed', '9 hung commands ended', '52 changes sent back', '11 handovers to a new agent']);
+  assert.match(row[0].text, /tokens written$/);
 });
 
 test('what has not happened has no box, and nothing is a zero', () => {
   assert.deepEqual(overviewOf(did({}), empty(), null), {boxes: [], row: []});
   assert.deepEqual(boxes({decisions: {product: 0, unnamed: 3}}), []);
-  assert.deepEqual(boxes({tasks: 1}), [{name: 'Work done', big: '1', unit: 'task finished', small: ''}]);
+  assert.deepEqual(boxes({tasks: 1}), [{name: 'Work done', big: '1', unit: 'task finished', small: '', to: 'tasks'}]);
   assert.equal(boxes({tasks: 2, without_card: 2})[0].small, 'without a question to you');
-  assert.deepEqual(boxes({}, 5), [{name: 'Goals', big: '5', unit: 'open', small: 'none closed in these days'}]);
+  assert.deepEqual(boxes({}, 5), [{name: 'Goals', big: '5', unit: 'open', small: 'none closed in these days', to: 'goals'}]);
 });
 
 test('the days counted are said, over the end of a month too', () => {
