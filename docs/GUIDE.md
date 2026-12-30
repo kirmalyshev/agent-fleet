@@ -901,6 +901,25 @@ no live path still encodes to it, so a checkout's own folder is never taken. In 
 `fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
 roots; each reports the count and bytes freed.
 
+### Where saved changes are
+
+When the fleet removes the worktree of an agent that has ended, it saves uncommitted changes there
+as a patch first: one file that holds the changes, new files too, but not the files git ignores.
+Nothing removes these files: they stay until you delete them. They lie in the folder
+`retired-patches`:
+
+- on Linux in `~/.local/share/agent-fleet/`,
+- on a Mac in `~/Library/Application Support/agent-fleet/`,
+- for a fleet with a name in `instances/<name>/` below that,
+- or where `retire_patches` in the machine's `fleet.toml` says.
+
+A file is named after the branch and the time, and its first line names the worktree it came from.
+To put the changes back, in a checkout of that branch:
+
+```sh
+git apply <the file>.patch
+```
+
 ### What the fleet did
 
 The Stats tab of the board draws the last 7 days (UTC), a square each, day by day, in one of four

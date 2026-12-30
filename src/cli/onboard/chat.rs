@@ -98,7 +98,8 @@ What the fleet will clean up by itself in your project:
     left alone.
       To keep one: run it in a terminal window that stays open, not in the
       background.
-  - When the disk is nearly full: build caches, which fill again by themselves.";
+  - When the disk is nearly full: build caches, which fill again by themselves.
+Where the patches are: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#where-saved-changes-are";
 
 fn choice(herdr: &str) -> String {
     format!(
@@ -488,6 +489,14 @@ mod tests {
     #[test]
     fn the_setup_guide_says_what_the_fleet_cleans_up_in_the_same_words() {
         assert!(super::super::GUIDE.contains(&format!("```text\n{CLEANS}\n```")));
+    }
+
+    #[test]
+    fn the_guide_has_the_section_the_cleanup_lines_lead_to() {
+        let guide = include_str!("../../../docs/GUIDE.md");
+        let (_, anchor) = CLEANS.split_once('#').unwrap();
+        assert_eq!(anchor, "where-saved-changes-are");
+        assert!(guide.contains("\n### Where saved changes are\n"));
     }
 
     /// The times it names are those the rules go by.

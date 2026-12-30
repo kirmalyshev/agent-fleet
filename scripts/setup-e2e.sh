@@ -371,7 +371,8 @@ by_person="agent-fleet --instance lane setup --session lane --port $port5 --repo
 run herdr pane run "$theirs_pane" "$by_person" >/dev/null
 run herdr pane wait-output "$theirs_pane" --match "Press Enter to go on" --timeout 30000 >/dev/null
 run herdr pane read "$theirs_pane" | tee "$t/out"
-said "$cleans"
+# The end of the lines: the pane may be too low for all of them.
+said "Where the patches are:"
 run herdr pane send-keys "$theirs_pane" ctrl+c >/dev/null
 sleep 2
 for left in "$data/instances/lane" "$config/instances/lane"; do

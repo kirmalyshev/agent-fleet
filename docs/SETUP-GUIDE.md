@@ -136,6 +136,7 @@ What the fleet will clean up by itself in your project:
       To keep one: run it in a terminal window that stays open, not in the
       background.
   - When the disk is nearly full: build caches, which fill again by themselves.
+Where the patches are: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#where-saved-changes-are
 ```
 
 Then ask the person for a yes. Tell them, in your own plain words:
