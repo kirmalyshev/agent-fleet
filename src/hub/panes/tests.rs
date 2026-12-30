@@ -137,6 +137,7 @@ fn remove_rig_folder(dir: &Path) {
     let mut gone = dir.as_os_str().to_owned();
     gone.push(".gone");
     let gone = std::path::PathBuf::from(gone);
+    // lint-allow(proof): only the temp folder the rig made, renamed just before, in a test
     let removed = std::fs::rename(dir, &gone).and_then(|()| std::fs::remove_dir_all(&gone));
     if let Err(e) = removed
         && !std::thread::panicking()
