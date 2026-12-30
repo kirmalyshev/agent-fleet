@@ -2031,7 +2031,7 @@ computes it from the log and the state, so it asks nothing new of the hub. Merge
 `ACK`; `to leads` the share sent to `coordinator` or to an agent declared a lead by then; tokens are
 cache read and output of `tokens.used`. It changes no number of the other views.
 
-`agent-fleet stats --flow` (`GET /flow`, the board's Flow tab, the tui's `8 Flow`) is the flow
+`agent-fleet stats --flow` (`GET /flow`, the board's Flow tab, the tui's `6 Work`, Flow) is the flow
 per project (`src/flow.rs`, pure over the log and the folded PR lifecycles): the lead time from a
 PR's first READY tell to its `merge.done` (p50, p90 and fix rounds, i.e. later READYs at another
 sha, over merges of the last 7 days); two lists of PRs, oldest first; and the seconds
@@ -6019,7 +6019,7 @@ profiles of fleet.toml. A command that only reads (`stats`, `doctor`, `proc`, `p
 ls|show`, `role <agent>`, `api schema`, `help`, `dev ls`
 and any `--help`) runs at once; any other asks first. `spawn` runs its `--dry-run` first
 and spawns on `y`, following until `spawn.result` as the CLI does. A failure, or an output longer
-than one line, opens over the screen; `o` opens the last one again. The services (`hub`, `host`)
+than one line, opens over the screen; `O` opens the last one again. The services (`hub`, `host`)
 and the hooks are refused there. Keys fill the command line from the selected row: role and
 handoff for an agent; task add, assign, block, unblock, dep add and rm for a task; kill for a hung
 or orphaned process finding (on this host); a capacity rule; spawn; a tell to the coordinator.
@@ -6041,8 +6041,14 @@ only while its instance is on screen. A worktree is not removed while an agent o
 works in it. With one instance listed, `--all` is the single screen. Without `--all`, the screen
 is the single instance's, as above.
 
-`f` focuses an agent's pane only from inside its herdr session: a pane id names a pane of one
+`p` focuses an agent's pane only from inside its herdr session: a pane id names a pane of one
 session.
+
+**Goals.** Numbers, marks and order are those of `state::goals::marks`, the board's too; the number
+of the Inbox is `State::waits_for_operator` less the questions whose pressed answer still has its
+Undo. What a goal itself asks is read here and answered on the board. `o` hands a browser the plain
+address of the row (`#inbox/<ask>`, `#goals/<goal>`, `#panes/<agent>`, `#tasks/q=<task>`, else its
+tab), never a token or a sign-in code.
 
 **Inbox.** The first tab is the board's Inbox. An open question is answered through
 `POST /board/answer`, so it needs the shared token, as the board does. The answer is a step at a

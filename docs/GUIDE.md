@@ -42,7 +42,7 @@ Start more, then see the fleet:
 
 ```sh
 agent-fleet ps                         # every agent: working, idle or blocked, and for how long
-agent-fleet tui                        # one screen: agents, worktrees, tasks, findings, questions
+agent-fleet tui                        # one screen: questions, goals, agents, tasks, work, health
 agent-fleet doctor                     # what needs a look: stuck or hung agents, duplicate work,
                                        # runaway process groups, forgotten worktrees, unpushed commits
 agent-fleet doctor --comeback          # if the multiplexer's server ended now, who would come back
@@ -2056,11 +2056,20 @@ first:** an older version does not see the chat and may start a second coordinat
 
 ## Watch and steer the fleet: `agent-fleet tui`
 
-`agent-fleet tui` opens on what waits for you and refreshes every 2 s. The top line says how many
-questions wait for you and, in red, how many alarms only you can fix; everything else the fleet or
-a lead handles, and it stands under Findings. Pick a tab with `1`–`9` or `←`/`→`, move with `↑`/`↓`
-or `j`/`k`, and read the selected row's details below the list. The footer has the first keys of
-the tab; `?` shows them all, `q` quits. `Esc` goes back and never ends the screen.
+`agent-fleet tui` opens on what waits for you and refreshes every 2 s. The top line says how much
+waits for you (the number on the board's Inbox), how many goals do not move and, in red, how many
+alarms only you can fix; everything else the fleet or a lead handles, and it stands under Health.
+Pick a tab with its number or `←`/`→`, move with `↑`/`↓` or `j`/`k`, and read the selected row's
+details below the list; where a list is longer than its room, the line under it says how many more
+there are. Work and Health hold three lists each: `Tab` shows the next one. The last line has the
+keys that lead somewhere from the selected row; `?` shows them all, `q` quits.
+
+Four keys do the same on every row and in an open question: `g` goes to its goal, `p` to its
+herdr pane, `t` to its task, `o` opens it on the board. `Esc` goes back, one step for each, to the
+row you came from; a question you left is open again with your words in it. Where there is nothing
+to go to, the screen says so. `Esc` never ends the screen. Where no browser can be opened, as over
+ssh, `o` shows the address; it has no sign-in in it, so a new browser asks for one
+(`agent-fleet ui`).
 
 To answer a question: `Enter` opens it on the whole screen, `1` to `9` pick an option, `y` sends it.
 Before the `y` nothing goes out, and the line says what goes to whom; any other key sends nothing.
@@ -2081,21 +2090,26 @@ others.
 
 | Tab | Shows | Keys |
 |---|---|---|
-| 1 Inbox | The board's questions for you, in its order and words: "Blocks work" first, then the oldest, "Not urgent", "Answered", or "Approved" for an approval | `Enter` open; then `1`–`9` pick, `w` your own words, `A` approve with your words, `n` the next one, `Esc` back |
-| 2 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch | `t` send a message (`tell`), `f` focus its herdr pane, `R` set or clear its role, `H` hand it off (`handoff --to`) |
-| 3 Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
-| 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title | `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `p` / `P` add / remove a dependency |
-| 5 Findings | What `doctor` found, what only you can fix first and in red; what `proc` says of each process | `Enter` go to the agent, worktree or resource, `K` kill a hung or orphaned process (`kill`, with its own checks); the last line offers each only where it works |
-| 6 Resources | Locks the hosts report, who holds and who waits, limits, quotas | `L` add a limit, `U` remove the selected one |
-| 7 Hosts | Each machine's load, memory, free disk, and whether it is over a limit | |
-| 8 Flow | The pull requests that wait for a reviewer, oldest first, and why; each project's time from ready to merged | |
-| 9 Usage | What each agent's process tree holds, heaviest first: memory, CPU, processes, sample age; the selected row's host load, memory, swap and disk | |
-| Everywhere | | `:` run any CLI command (Tab completes), `S` spawn, `c` tell the coordinator, `o` the last command's output |
+| 1 Inbox | What waits for you, in the board's words: the questions, "Blocks work" first, then the oldest; what a goal asks (reached? new words? a wait on you, a new goal to start); the answered questions, "Approved" for an approval | `Enter` open a question; then `1`–`9` pick, `w` your own words, `A` approve with your words, `n` the next one, `Esc` back. What a goal asks is answered on the board: `o` |
+| 2 Goals | By project, in the board's order: who leads it, tasks done, when it last moved; below, when it is reached, what waits, what is blocked, the lead's last words | `Enter` its questions, `t` its tasks, `p` its lead's pane, `L` give it to a lead (`goal give`; the leads who are up stand there and `Tab` completes them) |
+| 3 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch; below, what holds the chosen one up | `Enter` or `p` its pane, `m` send a message (`tell`), `R` set or clear its role, `H` hand it off (`handoff --to`) |
+| 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title; a goal's own list (`t` on Goals) has its failed tasks too | `Enter` or `p` its owner's pane, `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `w` / `W` add / remove a task it waits for |
+| 6 Work: Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
+| 6 Work: Resources | Locks the hosts report, who holds and who waits, limits, quotas | `L` add a limit, `U` remove the selected one |
+| 6 Work: Flow | The pull requests that wait for a reviewer, oldest first, and why; each project's time from ready to merged | |
+| 7 Health: Findings | What `doctor` found, what only you can fix first and in red, with what to do about it; what `proc` says of each process | `Enter` go to the agent, worktree or resource, `K` kill a hung or orphaned process (`kill`, with its own checks); the last line offers each only where it works |
+| 7 Health: Machines | Each machine's load, memory, free disk, and whether it is over a limit | |
+| 7 Health: Usage | What each agent's process tree holds, heaviest first: memory, CPU, processes, sample age; the selected row's host load, memory, swap and disk | |
+| Everywhere | | `g` goal, `p` pane, `t` task, `o` on the board, `Esc` back, `:` run any CLI command (Tab completes), `S` spawn, `c` tell the coordinator, `O` the last command's output |
+
+The number 5 is kept for the rules of the projects.
 
 `:` runs the CLI itself, with the screen's flags, so every action writes the same events as the
 CLI, with the same checks and refusals. A command that only reads (`stats`, `doctor`, `proc`,
 `ui` …) runs at once; every other asks first, and `spawn` shows its dry run first. The keys fill
 the command line from the selected row, for you to finish and run.
+
+![The Goals tab: who leads each goal, how far it is and when it last moved](images/tui-goals.png)
 
 ![The Agents tab: what is blocked first, then who works on what](images/tui-agents.png)
 
