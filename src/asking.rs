@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::event::{AgentState, Level};
 use crate::program::Program;
-use crate::state::{EpisodeCause, State};
+use crate::state::{ASKS_REF, EpisodeCause, State};
 
 /// The prompts of one agent life that are too many when they fall within [`WINDOW`].
 pub(crate) const TIMES: usize = 3;
@@ -15,8 +15,6 @@ pub(crate) const TIMES: usize = 3;
 pub(crate) const WINDOW: Duration = Duration::minutes(15);
 /// How far apart a program's word of a question and the prompt it made can arrive.
 const SAME: Duration = Duration::minutes(1);
-/// What a tell of this starts its reference with.
-pub(crate) const REF: &str = "asks:";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Asks {
@@ -185,7 +183,7 @@ mod tests {
     fn a_tell_of_it_is_marked() {
         let mut s = asked(3, "Bash");
         let tell = serde_json::json!({ "to": LEAD, "kind": "INFO",
-            "ref": format!("{REF}{A}"), "text": "x" });
+            "ref": format!("{ASKS_REF}{A}"), "text": "x" });
         let tell = Known::MsgSent(serde_json::from_value(tell).unwrap());
         s.apply(&at(400, "host:h", tell));
         assert!(s.permission_asks[A].told);

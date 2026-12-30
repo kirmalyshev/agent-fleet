@@ -63,6 +63,9 @@ pub struct PermissionAsks {
     pub told: bool,
 }
 
+/// What a tell of them starts its reference with.
+pub(crate) const ASKS_REF: &str = "asks:";
+
 /// How many times are kept: more than the rule counts to.
 const KEPT: usize = 8;
 
@@ -176,7 +179,7 @@ impl State {
 
     /// The tell with `reference` went out.
     pub(super) fn note_asks_told(&mut self, reference: &str) {
-        if let Some(id) = reference.strip_prefix(crate::asking::REF)
+        if let Some(id) = reference.strip_prefix(ASKS_REF)
             && let Some(asks) = self.asks_of(id)
         {
             asks.told = true;

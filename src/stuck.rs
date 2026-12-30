@@ -1872,7 +1872,7 @@ fn asking_tell(s: &State, id: &str, asks: &crate::asking::Asks, level: &str) -> 
             .unwrap_or(crate::event::COORDINATOR)
             .to_string(),
         kind: "INFO".into(),
-        reference: format!("{}{id}", crate::asking::REF),
+        reference: format!("{}{id}", crate::state::ASKS_REF),
         text: format!(
             "{} {}; its permission level is {level}. Nothing was changed: look in its pane",
             crate::agent_id::short(id),
