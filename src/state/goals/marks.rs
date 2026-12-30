@@ -220,6 +220,30 @@ impl State {
         }
     }
 
+    /// The projects of the goals page and of the Rules: those of `open`, the projects of the open
+    /// goals in the order these stand in, then by name those with work under no goal, a goal that
+    /// ended or a proposal. One whose only news is an open question has nothing to show there.
+    pub fn projects_shown<'a>(&'a self, open: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut out: Vec<&str> = Vec::new();
+        for project in open {
+            if !out.contains(&project) {
+                out.push(project);
+            }
+        }
+        let ended = (self.goals.values()).filter(|g| g.phase.ended());
+        let made = (self.proposals.values()).filter(|p| p.state == WorkProposalState::Made);
+        let no_goal =
+            (self.tasks.values()).filter(|t| !t.state().is_terminal() && self.goal_of(t).is_none());
+        let rest: BTreeSet<&str> = (ended.map(|g| &*g.project))
+            .chain(made.map(|p| &*p.project))
+            .chain(no_goal.map(|t| &*t.project))
+            .collect();
+        let rest = rest.into_iter().filter(|p| !out.contains(p));
+        let rest: Vec<&str> = rest.collect();
+        out.extend(rest);
+        out
+    }
+
     /// Who a goal can be given to: the leads that are up.
     pub fn leads_up(&self, now: DateTime<Utc>) -> Vec<String> {
         let up = |agent: &str| self.life(agent, now) == crate::presence::Life::Up;

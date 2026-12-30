@@ -132,6 +132,13 @@ fn of_row(app: &App, tab: Tab, id: &str) -> Option<Belongs> {
                 board: format!("tasks/q={}", encoded(id)),
             }
         }
+        Tab::Rules => Belongs {
+            what: "project",
+            goal: None,
+            agents: app.rules.lead_of(id).into_iter().collect(),
+            task: None,
+            board: format!("rules/{}", encoded(id)),
+        },
         Tab::Worktrees => {
             let agents = match s.worktrees.get(id) {
                 Some(w) => agents_in(s, &w.state.host, &w.state.path),
@@ -261,6 +268,8 @@ pub(super) async fn going(app: &mut App, c: char, fleet: &impl Fleet) {
         // The four lead to other things, never to the row itself.
         'g' if app.tab == Tab::Goals => app.say("This is the goal."),
         't' if app.tab == Tab::Tasks => app.say("This is the task."),
+        'g' if what == "project" => app.say("The goals of a project are in 2 Goals."),
+        't' if what == "project" => app.say("The tasks of a project are in 4 Tasks."),
         'o' => open_on_board(
             app,
             &format!("{}/#{}", fleet.hub().await.trim_end_matches('/'), b.board),

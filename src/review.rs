@@ -62,8 +62,8 @@ You are @@NAME@@, an independent reviewer: you review pull request @@SLUG@@#@@PR
 
 @@TREE@@
 
-1. `git rev-parse HEAD` should print @@SHA@@. If it prints another commit, the tree has moved: go on, and do what steps 3 and 4 say of a moved tree. Stop only when the commit itself cannot be read (`git cat-file -e '@@SHA@@^{commit}'` fails): post one PR comment saying `not reviewed: HEAD of the tree is <what it printed>, not @@SHA8@@` (no `REVIEW:` line), `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, and stop with your task left open: the host closes it and re-asks the review in a fresh worktree; the lead decides only what the re-ask cannot fix.
-2. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist).
+1. `git rev-parse HEAD` should print @@SHA@@. If it prints another commit, the tree has moved: go on, and do what steps 2, 3 and 4 say of a moved tree. Stop only when the commit itself cannot be read (`git cat-file -e '@@SHA@@^{commit}'` fails): post one PR comment saying `not reviewed: HEAD of the tree is <what it printed>, not @@SHA8@@` (no `REVIEW:` line), `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, and stop with your task left open: the host closes it and re-asks the review in a fresh worktree; the lead decides only what the re-ask cannot fix.
+2. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist). In a moved tree read the rules at the commit too (`git show @@SHA@@:AGENTS.md`): the ones in the tree, also those your program loaded at its start, may be another commit's.
 3. Review the commit, not the working files: `git diff <base>...@@SHA@@`, and every file with `git show @@SHA@@:<path>`, never from the tree. Check correctness, tests, what the issue asks, the repository's rules. Build and run tests only while HEAD is @@SHA@@ and `git status --porcelain` prints nothing (they reuse the tree's own build output); with uncommitted changes, say in your comment that they were not run because of them. In a moved tree build and run nothing, check nothing out and stash nothing.
 4. Right before you post, run `git rev-parse HEAD` again: the tree can move during the review too, and tests you ran in it then do not count. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. If HEAD was another commit at either look, the comment also says that you read @@SHA@@, `the tree moved to <what it printed>: tests not run`, and how the checks stand at that commit (`gh api repos/@@SLUG@@/commits/@@SHA@@/check-runs`, and `/status` in place of `/check-runs`), or, where it has none, that nobody ran the tests. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
 5. Never write a `VERDICT`, never push, never merge: the lead decides.
@@ -4587,9 +4587,18 @@ mod tests {
             &b[from..from + to]
         };
         for (n, words) in [
-            (1, "the tree has moved: go on"),
+            (
+                1,
+                "the tree has moved: go on, and do what steps 2, 3 and 4 say",
+            ),
             (1, "Stop only when the commit itself cannot be read"),
             (1, &format!("git cat-file -e '{SHA}^{{commit}}'")),
+            (
+                2,
+                &format!(
+                    "In a moved tree read the rules at the commit too (`git show {SHA}:AGENTS.md`)"
+                ),
+            ),
             (3, &format!("git diff <base>...{SHA}")),
             (3, &format!("git show {SHA}:<path>`, never from the tree")),
             (3, &format!("only while HEAD is {SHA} and")),
