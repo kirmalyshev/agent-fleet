@@ -24,10 +24,10 @@ const RESULT: &str = "result.json";
 const STEP: &str = "step.json";
 const LOG: &str = "log";
 
-/// What a job runs, written by the host before it starts it.
+/// What a job runs, written by the host before it starts it; only `joined` changes after that.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Spec {
-    /// The `merge.requested` it serves now.
+    /// The `merge.requested` it was started for.
     pub request: String,
     pub checkout: PathBuf,
     pub repo: String,
@@ -44,6 +44,31 @@ pub(crate) struct Spec {
     /// Whether the job lives on when the host's service stops.
     #[serde(default)]
     pub survives: bool,
+    /// The requests that asked for the same gate while it ran: its result answers them too
+    /// (#3019). None from an older binary, and an older one ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined: Vec<Joined>,
+}
+
+/// A request that a running job answers beside the one it was started for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Joined {
+    request: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<DateTime<Utc>>,
+}
+
+impl Spec {
+    /// Whether the job answers `request`.
+    fn serves(&self, request: &str) -> bool {
+        self.request == request || self.joined.iter().any(|j| j.request == request)
+    }
+
+    /// Whether a job of `other` runs what this one would. Repository, PR, head and base are in
+    /// the name of its directory.
+    fn runs_as(&self, other: &Self) -> bool {
+        self.gate == other.gate && self.allow_pin_rewind == other.allow_pin_rewind
+    }
 }
 
 /// The job's process, written by the job itself. A pid alone proves nothing: a reused one
@@ -151,7 +176,8 @@ pub(crate) fn dir(data_dir: &Path, s: &Spec) -> PathBuf {
 /// `Some(None)` where it names none. None: `run` takes no kept green result.
 pub(crate) fn kept_green(data_dir: &Path, spec: &Spec) -> Option<Option<String>> {
     let dir = dir(data_dir, spec);
-    if read::<Spec>(&dir.join(SPEC))?.request != spec.request {
+    let ran = read::<Spec>(&dir.join(SPEC))?;
+    if !ran.serves(&spec.request) || !ran.runs_as(spec) {
         return None;
     }
     match look(&dir) {
@@ -177,16 +203,19 @@ fn dirs(data_dir: &Path) -> Vec<PathBuf> {
 pub(crate) fn has(data_dir: &Path, request: &str) -> bool {
     dirs(data_dir)
         .iter()
-        .any(|d| read::<Spec>(&d.join(SPEC)).is_some_and(|s| s.request == request))
+        .any(|d| read::<Spec>(&d.join(SPEC)).is_some_and(|s| s.serves(request)))
 }
 
-/// When the merge of `request` was asked for, as its job was told.
+/// When the merge of `request` was asked for, as its job's directory says.
 pub(crate) fn asked(data_dir: &Path, request: &str) -> Option<DateTime<Utc>> {
-    dirs(data_dir)
+    let spec = dirs(data_dir)
         .iter()
         .filter_map(|d| read::<Spec>(&d.join(SPEC)))
-        .find(|s| s.request == request)?
-        .asked
+        .find(|s| s.serves(request))?;
+    if spec.request == request {
+        return spec.asked;
+    }
+    spec.joined.iter().find(|j| j.request == request)?.asked
 }
 
 /// The checkouts whose gate is a running job that a restart of the host does not stop.
@@ -231,12 +260,28 @@ pub(crate) async fn run(
 ) -> Result<()> {
     prune(data_dir);
     let dir = dir(data_dir, spec);
-    let mine = read::<Spec>(&dir.join(SPEC)).is_some_and(|s| s.request == spec.request);
+    let there = read::<Spec>(&dir.join(SPEC));
+    let mine = there.as_ref().is_some_and(|s| s.serves(&spec.request));
+    let same = there.as_ref().is_some_and(|s| s.runs_as(spec));
     let mut child = None;
-    match look(&dir) {
-        // Another request's running job judges the same head: it answers this one too.
-        Seen::Running => write(&dir.join(SPEC), spec)?,
-        Seen::Done(_) | Seen::Lost if mine => {}
+    match (look(&dir), there) {
+        (Seen::Running, _) if mine => {}
+        // Another request's running job judges the same head: it answers this one too, and the
+        // one it was started for still finds it.
+        (Seen::Running, Some(mut there)) if same => {
+            there.joined.push(Joined {
+                request: spec.request.clone(),
+                asked: spec.asked,
+            });
+            write(&dir.join(SPEC), &there)?;
+        }
+        (Seen::Running, _) => bail!(
+            "#{}: a merge gate of this head runs that was asked for with another gate or another --allow-pin-rewind: ask again once it ended",
+            spec.pr
+        ),
+        (Seen::Lost, _) if mine => {}
+        // Red stays the answer; green counts only for what ran.
+        (Seen::Done(done), _) if mine && (same || done.error.is_some()) => {}
         _ => {
             // lint-allow(proof): this gate's own directory, with no job running in it.
             let _ = std::fs::remove_dir_all(&dir);
@@ -263,7 +308,17 @@ pub(crate) async fn run(
                     let _ = std::fs::remove_dir_all(&dir);
                     return Err(crate::merge::UpdateFirst(lock).into());
                 }
-                return done.error.map_or(Ok(()), |e| Err(anyhow!(e)));
+                if let Some(e) = done.error {
+                    bail!(e);
+                }
+                // The gate can be set anew while a job of this request runs.
+                if !read::<Spec>(&dir.join(SPEC)).is_some_and(|s| s.runs_as(spec)) {
+                    bail!(
+                        "#{}: the merge gate that passed is not the one asked for now: ask again",
+                        spec.pr
+                    );
+                }
+                return Ok(());
             }
             Seen::Lost => bail!(
                 "#{}: the merge gate's process ended without a result; it is not run again on its own: {}",
@@ -378,6 +433,7 @@ mod tests {
             allow_pin_rewind: None,
             asked: None,
             survives: true,
+            joined: Vec::new(),
         }
     }
 
@@ -504,6 +560,131 @@ mod tests {
         let ok = |d: &Path| sh(d, r#"echo '{}' > "$0/result.json""#);
         follow(data.path(), "r2", &ok).await.unwrap();
         follow(data.path(), "r2", &never).await.unwrap();
+    }
+
+    /// A gate that runs for a second and then says `result`.
+    fn slow(result: &'static str) -> impl Fn(&Path) -> Result<Child> + Sync {
+        move |d: &Path| {
+            sh(
+                d,
+                &format!(r#"sleep 1; echo '{result}' > "$0/result.json""#),
+            )
+        }
+    }
+
+    /// `s` asks, and its host goes before the gate ends.
+    async fn ask_and_go(data: &Path, s: &Spec, start: &(dyn Fn(&Path) -> Result<Child> + Sync)) {
+        let asks = run(data, s, start, &|_| {}, &|_| {}, POLL);
+        let gone = tokio::time::timeout(Duration::from_millis(200), asks).await;
+        assert!(gone.is_err(), "the gate still ran: {gone:?}");
+    }
+
+    async fn ended(data: &Path) {
+        let dir = dir(data, &spec("r1"));
+        while matches!(look(&dir), Seen::Running) {
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// #3019: a request that joined a running gate took it from the one it was started for,
+    /// which then ran the whole gate again.
+    #[tokio::test]
+    async fn every_request_that_asked_while_the_gate_ran_finds_its_result() {
+        for (result, red) in [("{}", None), (r#"{"error":"RED"}"#, Some("RED"))] {
+            let data = tempfile::tempdir().unwrap();
+            let start = slow(result);
+            let at = |m| Some(Utc::now() - chrono::Duration::minutes(m));
+            let ask = |request, asked| Spec {
+                asked,
+                ..spec(request)
+            };
+            let (r1, r2) = (ask("r1", at(9)), ask("r2", at(5)));
+            ask_and_go(data.path(), &r1, &start).await;
+            ask_and_go(data.path(), &r2, &never).await;
+            // One that comes back while it runs is not noted twice.
+            ask_and_go(data.path(), &r2, &never).await;
+            let kept: Spec = read(&dir(data.path(), &r1).join(SPEC)).unwrap();
+            assert_eq!(kept.joined.len(), 1);
+            ended(data.path()).await;
+            for r in [&r1, &r2] {
+                assert!(has(data.path(), &r.request));
+                assert_eq!(asked(data.path(), &r.request), r.asked, "its own time");
+                assert_eq!(kept_green(data.path(), r).is_some(), red.is_none());
+                let got = follow(data.path(), &r.request, &never).await;
+                assert_eq!(got.err().map(|e| e.to_string()).as_deref(), red);
+            }
+            // One made after the end is a new ask: it runs.
+            assert!(!has(data.path(), "r3"));
+            assert_eq!(kept_green(data.path(), &spec("r3")), None);
+            let ok = |d: &Path| sh(d, r#"echo '{}' > "$0/result.json""#);
+            follow(data.path(), "r3", &ok).await.unwrap();
+            assert!(!has(data.path(), "r1"));
+        }
+    }
+
+    /// A green gate answers nobody who asked for another one.
+    #[tokio::test]
+    async fn a_green_result_does_not_count_for_another_gate_or_pin_rule() {
+        let data = tempfile::tempdir().unwrap();
+        let loose = Spec {
+            allow_pin_rewind: Some("why".into()),
+            ..spec("r1")
+        };
+        let strict = spec("r2");
+        let other_gate = Spec {
+            gate: "strict.sh".into(),
+            ..loose.clone()
+        };
+        let ask = async |s: &Spec, start: &(dyn Fn(&Path) -> Result<Child> + Sync)| {
+            let got = run(data.path(), s, start, &|_| {}, &|_| {}, POLL).await;
+            got.map_err(|e| e.to_string())
+        };
+        ask_and_go(data.path(), &loose, &slow("{}")).await;
+        let refused = ask(&strict, &never).await.unwrap_err();
+        assert!(refused.contains("ask again once it ended"), "{refused}");
+        assert!(!has(data.path(), "r2"));
+        // The gate was set anew while this request's own job ran.
+        let refused = ask(&other_gate, &never).await.unwrap_err();
+        assert!(refused.contains("not the one asked for now"), "{refused}");
+        // Ended, it runs again for the new gate, and still counts for what it ran.
+        assert_eq!(kept_green(data.path(), &other_gate), None);
+        assert_eq!(ask(&loose, &never).await, Ok(()));
+        let red = |d: &Path| sh(d, r#"echo '{"error":"RED"}' > "$0/result.json""#);
+        assert_eq!(ask(&other_gate, &red).await, Err("RED".into()));
+        // Red stays the answer, whatever the gate is now.
+        assert_eq!(ask(&loose, &never).await, Err("RED".into()));
+    }
+
+    /// Both ways of an update: the fields are those of the binary before `joined`.
+    #[test]
+    fn an_older_binary_reads_a_joined_spec_and_this_one_an_older_spec() {
+        #[derive(Serialize, Deserialize)]
+        struct Older {
+            request: String,
+            checkout: PathBuf,
+            repo: String,
+            pr: u64,
+            base: String,
+            gate: String,
+            head: String,
+            #[serde(default)]
+            allow_pin_rewind: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            asked: Option<DateTime<Utc>>,
+            #[serde(default)]
+            survives: bool,
+        }
+        let mut s = spec("r1");
+        assert!(!serde_json::to_string(&s).unwrap().contains("joined"));
+        s.joined.push(Joined {
+            request: "r2".into(),
+            asked: Some(Utc::now()),
+        });
+        let older: Older = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!((older.request.as_str(), older.survives), ("r1", true));
+        let back: Spec = serde_json::from_str(&serde_json::to_string(&older).unwrap()).unwrap();
+        assert!(back.serves("r1") && !back.serves("r2"));
+        assert_eq!(back.joined, []);
     }
 
     #[tokio::test]

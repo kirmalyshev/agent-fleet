@@ -191,7 +191,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `rotate.failed` | agent, reason, session?, attempt?, at_shell? — rotation `attempt` of `session` failed; the rotating coordinator writes its own, and its host may write the one failure the session cannot (the detached finish process is gone). The fold takes it only while `agent` holds the root-coordinator role, or when that attempt's accepted start already proves it was the coordinator's. A legacy report without `session` or `attempt` is kept in the log but folds nothing. A session- and attempt-tagged report of any newer attempt folds even when its `rotate.started` was lost. The failure stands in `State.rotations` (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent, host |
 | gate | `gate.started` | gate — a release gate run began (#1167); its event id names the run, kept in `State.gates` as `GateRun::Running` (at most 64, oldest out). Written by `agent-fleet gate started` | | agent |
 | | `gate.lane` | name, result (`green` `red` `waived`), secs — one lane of the run ended; a later report of a lane name replaces it. Folds only into a `Running` run that the same actor started in the same project; a lane of a finished or unknown run folds nothing | re = the `gate.started` | agent |
-| | `gate.finished` | sha (7 to 40 hex), verdict (`green` `red`) — the run ended at `sha`; the first one is final (`GateRun::Finished`), a second or a later lane changes nothing. Same actor and project as the start. A red one is followed by one unowned `task.created` (`gate-red-<run>`, written by `agent-fleet gate finished`, only for the run's first finish) so the root cause is one task, not a watcher | re = the `gate.started` | agent |
+| | `gate.finished` | sha (7 to 40 hex), verdict (`green` `red`) — the run ended at `sha`; the first one is final (`GateRun::Finished`), a second or a later lane changes nothing. Same actor and project as the start. A red one is followed by one unowned `task.created` (`gate-red-<run>`, written by `agent-fleet gate finished`, only for the run's first finish) so the root cause is one task, not a watcher. A later green run of the same gate ends that task, see [A red gate that is green again](#a-red-gate-that-is-green-again) | re = the `gate.started` | agent |
 | job | `job.started` | kind (e.g. `gate`), target, pid, started, output — a host detached long work from itself (#1412); its event id names the job, kept in `State.jobs` as `running` (over 64 the oldest finished one goes; a running one is never dropped). Read by every reader; no host writes it yet | re? = the request it serves | host |
 | | `job.ended` | code? — the job's process ended with `code` (`ended`), or is gone and left none (`lost`, never run again on its own). Folds only from the actor that started the job; the first end is final, so a late end of an older attempt changes nothing | re = the `job.started` | host |
 | | `pr.state` | repo, pr, state (`open`, `draft`, `merged`, `closed`), head?, checks? (`pending`, `pass`, `fail`), review? (GitHub's review decision), mergeable?, ci?, title? — what the PR looked like when the writer read it (#456). `title` (#2573) is the PR's own, at most 200 characters with hidden and control characters taken out, by the reader too. It is a stranger's text: the board draws it as plain text, and it goes into no ring, brief, prompt or hook, nor in `doctor` or `ps`; `state --json` and the event log show it. A writer takes it from the listing it already reads, with no other call to the forge, and leaves it out where that gives none; the event is written again only when something else in it changed, or the title itself did. Old changes are not filled in. The tick writes it for an open PR, and compares the title as cleaned, so a hidden character writes nothing anew; an end asked after one by one carries GitHub's title (GitLab's and OneDev's carries none). `agent-fleet merge` on GitHub writes one too, `merged` with the title its own read gave, right after its `merge.done`, for a PR the hub has no observation of, such as one opened and merged between two ticks (#2725): one try, and refused, the PR is merged all the same. A PR the tick saw is left to the tick, which still reads its check times; a merge only issued to a queue writes none. `ci` (#2012: `{secs, jobs}`, how long `head`'s checks took once all are green, from the first check's start to the end of the last required one, and each job's run) of a PR into the default branch (a stacked PR, into another one, is timed by no required check and gets none) goes into `State.ci[<repo in lower case>]`, one entry per head, whatever becomes of the observation. The coordinator tick writes it once per head (a PR that just ended included), ends it at the last check the base branch's protection or rulesets require (read once a day per repository and base branch; unread, nothing is written until it is). A head where a required check did not run (skipped, as on a docs-only PR) gets none. Every check that ran and was not skipped counts as a job under the name GitHub gives it, and none is named in the code: after the required names change, heads wait until the day-old names expire, and a job renamed or made of several has no time of before until the baseline holds it. The tick leaves `ci` out when it compares an observation with the folded one. In `State.ci` the median of the last 10 heads at least half as long again, and 30 s more, than that of the 100 before them (at least 30) is slow: the baseline stands, no slow head enters it, it ends under 1.2 times of it, and after 2 days the history starts anew. `doctor` says it as `slow-ci`. Both say where the growth is, from the jobs on more than half of the ten heads and of those before (a run longer than its head's checks not counted): the job that grew most, if by half of the growth or more, with the heads of the ten it ran on; a job on more than half of the ten and not of those before is named as new instead, when its time is half of the growth or more; else what the longest job from before grew by on a head, the rest being waiting, for a machine or for another job, which is not said while there is a new job. A job is named, grown or new, only if its median is longer now than the longest run of a head was before (the median over those heads, any job name): a shorter one, such as a job that is skipped on some heads and runs in full on others, ends before the checks of before would have. Which job is required is not kept, so an optional one on most heads and shorter than the checks counts too. The tick tells it once to the repository's up domain lead of domain `ci`, else its lead, else nobody: an `INFO` with reference `<repo>@ci-time`, which the fold reads as told, and again only when a quarter and 30 s worse. The fold keeps the newest observation per `<repo>#<pr>` in `State.pr_states` and refuses an older one and a move the phase table (`PrPhase::may_become`) lacks: open and draft move freely, closed may reopen, merged is terminal; a merged or closed PR's is pruned 24 h later, an open or draft one 30 days after its last observation (the tick writes only a change, so a live PR is observed anew; one of a disconnected repository or whose lookup keeps failing ends). The tick reads CI (these times, a red default branch) of the `[repos]` of its machine's `fleet.toml` and of the repositories that machine's host serves by its `--repo` flag; only the open PRs of `[repos]` are what it wakes the coordinator for, and of the others it writes a `pr.state` for a head it times and for a PR that ended, no more. The coordinator tick (`coordinator tick`, as its host) writes one per watched open PR (`[watch_prs]`) whose observation differs from the folded one (a mergeability GitHub is still computing keeps the last value at the same head), and for a PR the fold holds open that left the open list, the `merged` or `closed` one `gh pr view` reports. It writes them after its TICK, and none on `--dry-run` or when the hub is unreachable (the replica lacks the host's spool, so each tick would spool the same ones again). Its wake stays on the red/unowned PR entries (#803). A `merged` or `closed` observation also ends the PR's lifecycle (#1215), as `merge.done` does; a `closed` one older than the attempt's READY, verdict or merge request does not. After a close a READY written later opens the reopened PR's new attempt, and the close is not a merge: it silences no `MERGED` and proves no tree. The tick needs a scheduler, so every host also asks `gh pr view` every ten minutes about the open lifecycles of its connected repositories, and writes the `merged` or `closed` it finds. `agent-fleet tell` refuses a READY whose number `gh pr view` says is no pull request (an issue), so it opens no lifecycle; the host writes `closed` for such a number that already holds one | | agent, host |
@@ -3576,6 +3576,29 @@ owner (#2576). The task offered is the next in the order ([Goals](#goals)): of t
 goals first, then of the others, then work on no goal; the tell names it and its goal's number. It is said once per free stretch of the lead; `lead_offers.json` in the host's
 data dir keeps what was said, and an entry goes once something has waited on the lead again or
 the lead is no longer remembered. While no host has room nothing is sent and nothing is kept. No event or `State` field is added.
+The offer of a red gate's root-cause task says `the gate is already green again at <sha>` when it
+is ([below](#a-red-gate-that-is-green-again)).
+
+#### A red gate that is green again
+
+Once a minute the root coordinator's host looks for an open `gate-red-<run>` task whose gate has
+passed since (#3030). Only that host does it; with no root coordinator up, nothing ends. A later
+run counts when it is of the same project, gate name and set of lane names (a run with no lanes
+matches only one with none), ended after the red run began, ended green, every lane that was red is
+green in it (a waived one did not pass), and its commit is the red one or a descendant of it. git is
+asked that (`merge-base --is-ancestor`) in a connected checkout of the project's repository,
+without a fetch: with no such checkout, a commit that is not there or no answer, the task stays
+open and the next pass asks again. A yes or no is asked once for each pair of runs while the host
+runs.
+
+A task nobody holds is ended: `task.state` `canceled`, with the reason `green later at <sha>, cause
+not named (<gate> gate run <id>)`. `cause not named` is left out when the task says a cause itself:
+its title was rewritten (`task rename --title`) or something is linked to it (`task.linked`). The
+event names no assignment, so the hub refuses it for a task an agent has taken meanwhile. A taken
+task stays its owner's: it gets one `FYI` tell, whose id is made of the task and the green run.
+
+The state keeps the newest 64 gate runs: the task of a red run older than that stays open, and
+somebody ends it by hand.
 
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
 to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (default
@@ -4201,9 +4224,9 @@ card and for the cleanup by itself, in two cases (`src/work_ended.rs`):
   the agent, and the refusal says so. Not for a reviewer, a borrowed or in-place tree, an adopted
   agent or one that leads.
 - *A task it gave back.* Every task it held in this life and does not any more is held or was
-  finished by another agent. While one is nobody's it stays, whoever released it, with one
-  exception: a lead above it, or the coordinator, took the task (`task.unassigned` by that agent);
-  then a lead's `retire` goes through, and the cleanup by itself waits. This is judged again right
+  finished by another agent. While one is nobody's the cleanup by itself waits,
+  whoever released it: it cannot know whether that part is done. A lead's `retire` goes through
+  (#3010), and names each such task that is still open. This is judged again right
   before the close, while the agent is up: for one whose pane a restarted host closed already, the
   proofs of the tree decide.
 
@@ -4888,8 +4911,12 @@ memory available at or above `min_memory_free_gb` (default 2), and — only when
 `max_swap_used_gb` — swap in use at or below it (off by default: cold swap says nothing about
 thrashing). A spawn asks for the floor and 5 GB for its own tree and build, and that 5 GB is
 taken off the free space for each spawn on the host the last report may not show yet that gets
-a tree of its own: one waiting for its answer, or started since the report or in the last
-5 minutes. `room` keeps memory and disk for the same spawns, one in a given tree included. The host's review
+a tree of its own: one waiting for its answer, or answered ok since the report or in the last
+5 minutes. A start with no answer keeps its room for 35 minutes from its `spawn.started` (#3033):
+the limits of its fetches (10, together), of `worktree.create` (5, twice after a reclaim) and of
+the ready script (15), after which its tree and build are in the disk figure. A slower one loses
+the kept room only; its seat, tree and run stay. A fetch past its limit answers the spawn failed.
+The refusal names each spawn it keeps room for and since when. `room` keeps memory and disk for the same spawns, one in a given tree included. The host's review
 pass asks for at most one reviewer with a tree of its own per host; the others wait, unsaid, for
 the next pass, which counts it (#2830). While a PR has a named reviewer that may review it and
 is up on any host (idle, working or done; no retire open), the host starts no reviewer of its
@@ -4907,7 +4934,10 @@ after the hub and every host run a build that knows it. A
 host whose heartbeat omits machine numbers is not condemned for load; its disk numbers are part of
 every heartbeat. A rule with one host (or an explicit `--host`) refuses with the exact pressure;
 a rule's ordered host list skips an over-limit host for another listed host under the limits, and
-the decision line says why. A low-disk reason includes the largest entries of the host's cached
+the decision line says why. Where neither the command nor the rule names a host, the spawn stays on
+the one it was asked on; over the limits, the refusal names another host that serves the
+repository and has room, and how to choose it (#3033). A queued spawn's retry reads the rules
+anew, so a host listed since then counts. A low-disk reason includes the largest entries of the host's cached
 `dust` breakdown when it has one. Such a refusal is queued, not lost (#374): `spawn` writes
 `spawn.queued` (the target, its `spawn` arguments, this host, the directory it ran in and the
 reason), prints `queued <target> (<id>, place <n>): <reason>` and exits 0 (the arguments keep
@@ -4925,7 +4955,9 @@ stale and retried as a newer one. The retry itself is the same `spawn` run as th
 entry, so the fold that takes the request is the one that moves the entry to `Left` `started` —
 a lost write after it cannot start it twice (the host also writes `spawn.unqueued` `started`, for hubs and CLIs that drop an entry only on that) — only a request by the entry's requester counts, whichever host it names (the retry can reroute), and one naming a `Left` entry is refused, so whichever
 of a drop and a start folds first wins and a dropped spawn cannot start. Exit 75 leaves the
-attempt `Trying` (stale, retried); any other failure, a wrong-shaped entry or a missing
+attempt `Trying` (stale, retried); the host keeps what that retry said for the tell of an entry that
+waits out the 2 h, and logs it when more than its numbers changed (#3033). The entry itself, and so
+`ps`, shows the first refusal only. Any other failure, a wrong-shaped entry or a missing
 directory writes `spawn.unqueued` `failed`; the next pass sends the requester's `SPAWN-FAILED`
 tell, `re` = the entry, from the folded `Left`, so a close the fold refused tells nobody, and the
 tell's own fold marks `told`, so a lost tell is re-sent.
@@ -5967,7 +5999,7 @@ The update is hardened:
 - **Detached gates (#1412).** A host runs a merge's gate as a process of its own, `agent-fleet job-run`, in its own process group and, on
   Linux, its own `systemd-run --user --scope`; checks and the merge stay in the host. The job takes the gate lock and writes its result under
   `<data dir>/jobs/`. A restarted host that takes the request up again follows the job, however old the request is by then; a job whose process
-  is gone without a result is answered as lost and not run again for that request. A green result names the base commit it ran against (#2852); one the host finds already there (it stopped before the merge) counts only where the base's tree is still the one the gate ran on, by the question a batch asks, else, or where it names no base, the gate runs again. A red one stays the answer. Such a gate holds no update and no restart back. A due update still goes before the next gate: no job is started while the update lock is held, and a job that finds it held after waiting for the gate lock says so in its result, which is no answer: the host drops that job and asks again once the lock is free. Where no
+  is gone without a result is answered as lost and not run again for that request. A request for the same gate that comes while it runs joins the job (`joined` in its `spec.json`), and the result answers each of them, also after a restart (#3019); one that comes after its end starts a new gate, and one with another gate or another `--allow-pin-rewind` is refused while it runs. A green result names the base commit it ran against (#2852); one the host finds already there (it stopped before the merge) counts only once the base and the head are fetched, and where the base is still that commit or its tree is still the one the gate ran on, by the question a batch asks; else, or where it names no base or another gate ran, the gate runs again. A red one stays the answer. Such a gate holds no update and no restart back. A due update still goes before the next gate: no job is started while the update lock is held, and a job that finds it held after waiting for the gate lock says so in its result, which is no answer: the host drops that job and asks again once the lock is free. Where no
   user scope can be started (no user bus), the gate stops with the host, and the waits below apply.
 - **Work in flight.** A spawn execution or handoff running when the build finishes would be cut
   off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`. While a
