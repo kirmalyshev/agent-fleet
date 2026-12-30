@@ -2656,11 +2656,13 @@ any profile, and then needs `--reason` too.
    named with one of the two commands above.
 5. **Check and merge.** `agent-fleet merge` runs the repository's gate, then squash-merges. A
    red gate makes `merge` refuse and print the gate's output; the lead sends the agent back to
-   step 3. Two settings you write into `fleet.toml` yourself ask for more, and version 0.1.10 and
-   older refuse a file that has either: `[review] readers = 2` wants posted reviews of that many
-   agents ([PROTOCOL](PROTOCOL.md#what-a-repository-adds-to-the-check)), and `[merge] mode` can ask
-   for your yes, or keep the fleet from merging at all
-   ([PROTOCOL](PROTOCOL.md#who-says-yes-to-a-merge)).
+   step 3. Two settings you write into `fleet.toml` yourself ask for more: `[review] readers = 2`
+   wants posted reviews of that many agents
+   ([PROTOCOL](PROTOCOL.md#what-a-repository-adds-to-the-check)), and `[merge] mode` can ask for
+   your yes, or keep the fleet from merging at all
+   ([PROTOCOL](PROTOCOL.md#who-says-yes-to-a-merge)). Version 0.1.10 and older refuse a file with
+   `[merge] mode`, but ignore `[review] readers`, so a merge run there goes on one lead's word:
+   run merges on a host with 0.1.11 or newer.
 6. **Retire.** Closing an agent's task lets the cleanup close its pane and remove its worktree.
    By hand it is `agent-fleet retire`, a person's command; an agent runs it only with the person's
    yes. Uncommitted work is shown to the lead and kept: an agent can stash or keep it, only a
