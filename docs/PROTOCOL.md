@@ -2671,7 +2671,7 @@ trees from before the fleet. In the hook's place the fleet asks this machine's d
 (`src/retire/containers.rs`), before a pane closes and again before the removal: a container not
 stopped with a bind mount at or below the tree refuses, naming it and its `docker stop`; a stopped
 one, or one whose `com.docker.compose.project.working_dir` is at or below the tree, is named in the
-answer. No docker, or one of another machine: nothing to look for. One that fails, or does not answer
+answer. No docker, or one of another machine (a loopback address is this one): nothing to look for. One that fails, or does not answer
 in the 30 s that all trees of a pass share, refuses for that pass. Nothing found is stopped or
 deleted, and the answer says that a database on a shared server, or a volume, may remain.
 Only the rule's own asks count, so a
