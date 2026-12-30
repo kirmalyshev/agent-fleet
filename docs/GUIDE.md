@@ -1479,7 +1479,9 @@ once per job. It stops nothing. macOS and Linux alike.
 
 When several jobs wait for the heavy queue, a merge check goes first, then whatever has waited 30
 minutes, then reviewers, then the order of your goals and tasks, then age. Right after a merge
-check the job that has waited longest has a turn, so that checks back to back starve nobody. The same order picks
+check the job that has waited longest has a turn, if it asked before every merge check that waits:
+checks back to back starve no older job, and a younger one does not go first. While a merge check
+runs, the next one has no precedence. The same order picks
 among queued spawns and offers of work. `agent-fleet priority` prints it; `agent-fleet goal before`
 and `agent-fleet task before` change it, for the coordinator or you
 ([PROTOCOL](PROTOCOL.md#the-one-order)).
