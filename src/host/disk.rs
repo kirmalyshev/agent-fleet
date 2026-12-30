@@ -1856,6 +1856,7 @@ mod tests {
         let (origin, co) = (root.join("origin"), root.join("co"));
         std::fs::create_dir_all(origin.join(".agent-fleet")).unwrap();
         git_in(&origin, &["init", "-q", "-b", "main"]);
+        git_in(&origin, &["config", "maintenance.auto", "false"]);
         std::fs::write(origin.join(".agent-fleet/a"), "a").unwrap();
         push_one(&origin);
         git_in(root, &["clone", "-q", "origin", "co"]);
@@ -2298,6 +2299,7 @@ mod tests {
         script("left.sh", "#!/bin/sh\necho '- db_of_a_gone_tree'\n");
         for args in [
             &["init", "-q", "-b", "main"][..],
+            &["config", "maintenance.auto", "false"],
             &["add", "-A"],
             &["commit", "-q", "-m", "c"],
             &["update-ref", "refs/remotes/origin/main", "HEAD"],
@@ -2393,6 +2395,7 @@ mod tests {
             assert!(ok, "{args:?}");
         };
         git(&["init", "-q", "-b", "main"]);
+        git(&["config", "maintenance.auto", "false"]);
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "c"]);
         git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);

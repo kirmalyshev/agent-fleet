@@ -4044,6 +4044,7 @@ mod tests {
         if !repo.exists() {
             std::fs::create_dir_all(&repo).unwrap();
             sh(&repo, &["init", "-q", "-b", "main"]);
+            sh(&repo, &["config", "maintenance.auto", "false"]);
             sh(&repo, &["commit", "-q", "--allow-empty", "-m", "c"]);
             sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         }
@@ -4094,6 +4095,7 @@ mod tests {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["config", "maintenance.auto", "false"]);
         for n in names {
             let up = root.join(format!("up-{n}"));
             std::fs::create_dir_all(&up).unwrap();
@@ -7075,6 +7077,7 @@ mod tests {
         )
         .unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["config", "maintenance.auto", "false"]);
         sh(&repo, &["add", "-A"]);
         sh(&repo, &["commit", "-q", "-m", "c"]);
         sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);

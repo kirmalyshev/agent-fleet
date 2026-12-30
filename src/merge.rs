@@ -1753,12 +1753,13 @@ impl Detach<'_> {
             asked: Some(a.place.at()),
             survives,
             joined: Vec::new(),
+            begun: None,
         };
         // A kept result was proved against the base of then (#2852): a host that stopped before
         // the merge may come back hours later. Where the base's tree moved since, or nothing
         // names it, the gate runs again. A server's gate runs on its merge commit, which holds
         // the base's tip and so names another job once the base moves.
-        if crate::forge::remote_of(a.repo).is_none()
+        while crate::forge::remote_of(a.repo).is_none()
             && let Some(ran_on) = crate::job::kept_green(&self.host.cfg.data_dir, &spec)
             && let Err(why) = still_covers(a, base, head, &spec.checkout, ran_on.as_deref()).await
         {
@@ -1766,7 +1767,9 @@ impl Detach<'_> {
                 "#{}: the gate's kept result does not cover {base} as it is now ({why:#}): the gate runs again",
                 a.pr
             ));
-            crate::job::forget(&self.host.cfg.data_dir, &spec);
+            // Its answer keeps only the end of what was said, and comes when all is over.
+            eprintln!("{}", not_taken(a, head, ran_on.as_deref(), &why));
+            crate::job::forget(&self.host.cfg.data_dir, &spec, ran_on.as_deref()).await?;
         }
         // The same label `serve` guards this merge with.
         let _parked = survives.then(|| self.host.park(merge_work(a.repo, a.pr)));
@@ -1790,9 +1793,20 @@ impl Detach<'_> {
     }
 }
 
+/// The host's log line for a kept result that does not count: only the outermost words of `why`,
+/// as what git said under them can hold a path or an address.
+fn not_taken(a: &Ask<'_>, head: &str, ran_on: Option<&str>, why: &anyhow::Error) -> String {
+    format!(
+        "agent-fleet host: {}: the gate's kept result is not taken: {why} (head {}, the gate ran on base {})",
+        merge_work(a.repo, a.pr),
+        sha8(head),
+        ran_on.map_or("unknown", sha8)
+    )
+}
+
 /// Whether a gate that ran `head` against `ran_on` still covers its merge into `base`, by the
 /// question a batch asks. A result that names no base covers nothing, and neither does one whose
-/// base or head cannot be fetched now.
+/// base or head cannot be fetched now. The outermost words of an Err go to the host's log.
 async fn still_covers(
     a: &Ask<'_>,
     base: &str,
@@ -1802,18 +1816,23 @@ async fn still_covers(
 ) -> Result<()> {
     let ran_on = ran_on.context("it names no base commit")?;
     // First, as the gate may have fetched the head elsewhere (#3019).
-    let tip = stack::fetch(checkout, base, &[a.pr]).await?;
+    let tip = stack::fetch(checkout, base, &[a.pr])
+        .await
+        .context("the base and the head could not be fetched")?;
     git(checkout, &["cat-file", "-e", &format!("{head}^{{commit}}")])
         .await
-        .map_err(|e| anyhow!("{head} is not in {}: {e}", checkout.display()))?;
+        .map_err(|e| anyhow!("{head} is not in {}: {e}", checkout.display()))
+        .context("the head is not in the checkout")?;
     // The very commits the gate ran: nothing to merge and compare.
     if tip == ran_on {
         return Ok(());
     }
     stack::Covered::of_gate(checkout, ran_on, head)
-        .await?
+        .await
+        .context("the base moved, and git could not say what the gate ran")?
         .holds(a, base, head)
         .await
+        .context("the base moved, and the merge is not proven to be what the gate ran")
 }
 
 /// The lock a batch's runner holds in its checkout's git common dir for as long as it lives.
@@ -3147,6 +3166,7 @@ esac
         let sub = tree.join("src/platform");
         std::fs::create_dir_all(&sub).unwrap();
         sh(&tree, &["init", "-q", "-b", "main"]);
+        sh(&tree, &["config", "maintenance.auto", "false"]);
         std::fs::write(
             tree.join(".gitmodules"),
             "[submodule \"src/platform\"]\n\tpath = src/platform\n\turl = https://github.com/o/sub.git\n",
@@ -3498,6 +3518,7 @@ esac
             asked: None,
             survives: false,
             joined: Vec::new(),
+            begun: None,
         };
         let dir = crate::job::dir(&data, &spec);
         // What the job left, then the host's next look at it.
@@ -3523,6 +3544,32 @@ esac
         sh(&co, &["remote", "set-url", "origin", "/nowhere"]);
         again(kept(json!({ "base": base })).await);
         sh(&co, &["remote", "set-url", "origin", url]);
+        // What each doubt puts in the host's log: words and short shas, no path, nothing git said.
+        let logged = async |ran_on: Option<&str>, head: &str| {
+            let why = still_covers(&a, "main", head, &co, ran_on)
+                .await
+                .unwrap_err();
+            let line = not_taken(&a, head, ran_on, &why);
+            assert!(!line.contains(root.to_str().unwrap()), "{line}");
+            assert!(
+                line.contains("o/r#7") && line.contains(sha8(head)),
+                "{line}"
+            );
+            assert_eq!(line.lines().count(), 1, "{line}");
+            line
+        };
+        assert!(logged(None, &head).await.contains("names no base commit"));
+        let absent = "9".repeat(40);
+        let line = logged(Some(&base), &absent).await;
+        assert!(line.contains("not in the checkout"), "{line}");
+        assert!(line.contains(&format!("base {})", sha8(&base))), "{line}");
+        let line = logged(Some(&absent), &head).await;
+        assert!(line.contains("git could not say"), "{line}");
+        sh(&co, &["remote", "set-url", "origin", "/nowhere"]);
+        let line = logged(Some(&base), &head).await;
+        assert!(line.contains("could not be fetched"), "{line}");
+        assert!(!line.contains("nowhere"), "{line}");
+        sh(&co, &["remote", "set-url", "origin", url]);
         // The base gets a commit that leaves its tree as it was: still covered.
         sh(&co, &["checkout", "-q", "main"]);
         sh(&co, &["commit", "-qm", "empty", "--allow-empty"]);
@@ -3532,6 +3579,26 @@ esac
         commit("other");
         sh(&co, &["push", "-q", "origin", "HEAD:main"]);
         again(kept(json!({ "base": base })).await);
+        let line = logged(Some(&base), &head).await;
+        assert!(line.contains("not proven to be what"), "{line}");
+        // Such a result that cannot be removed refuses the merge, once, and is not taken.
+        use std::os::unix::fs::PermissionsExt;
+        let rights = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
+        std::fs::write(dir.join("result.json"), json!({ "base": base }).to_string()).unwrap();
+        rights(0o555);
+        // Root removes it all the same.
+        let bound = std::fs::write(dir.join("probe"), "").is_err();
+        let ran = detach.run_gate(&a, "gate.sh", "main", &head, &|_| {});
+        let ran = tokio::time::timeout(Duration::from_secs(60), ran).await;
+        if bound {
+            rights(0o755);
+            let e = format!("{:#}", ran.expect("it went on for ever").unwrap_err());
+            assert!(e.contains(dir.to_str().unwrap()), "{e}");
+        }
     }
 
     /// What else is so when a gate ends while its host is away.
@@ -3594,6 +3661,7 @@ esac
             asked: None,
             survives: true,
             joined: Vec::new(),
+            begun: None,
         };
         let start = |dir: &Path| {
             let script = format!(
@@ -3824,6 +3892,7 @@ esac
     /// `co` as a checkout on `main` whose origin is itself, its `gate.sh` committed.
     fn git_checkout(co: &Path) {
         sh(co, &["init", "-q", "-b", "main"]);
+        sh(co, &["config", "maintenance.auto", "false"]);
         sh(co, &["add", "gate.sh"]);
         sh(co, &["commit", "-qm", "gate"]);
         sh(co, &["remote", "add", "origin", co.to_str().unwrap()]);
@@ -5397,6 +5466,7 @@ prefix = \"s-\"
         sh(dir, &["init", "-q", "--bare", "origin"]);
         std::fs::create_dir(&co).unwrap();
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         sh(&co, &["commit", "-q", "--allow-empty", "-m", "m0"]);
         sh(&co, &["push", "-q", "origin", "main"]);
@@ -5995,6 +6065,7 @@ prefix = \"s-\"
                 crate::write_script(&co.join("gate.sh"), "#!/bin/sh\nexit 0\n");
                 for args in [
                     vec!["init", "-q", "-b", "main"],
+                    vec!["config", "maintenance.auto", "false"],
                     vec!["add", "gate.sh"],
                     vec!["commit", "-qm", "gate"],
                     vec!["remote", "add", "origin", co.to_str().unwrap()],
@@ -6051,6 +6122,7 @@ prefix = \"s-\"
             );
             // A checkout on main whose origin is itself: its gate is the base branch's.
             git(&co, &["init", "-q", "-b", "main"]);
+            git(&co, &["config", "maintenance.auto", "false"]);
             git(
                 &co,
                 &[
@@ -6251,6 +6323,7 @@ prefix = \"s-\"
                 &format!("#!/bin/sh\necho \"gate $1\"\nexit {exit}\n"),
             );
             sh(&co, &["init", "-q", "-b", "main"]);
+            sh(&co, &["config", "maintenance.auto", "false"]);
             sh(&co, &["add", "gate.sh"]);
             sh(&co, &["commit", "-qm", "gate"]);
             sh(&co, &["remote", "add", "origin", co.to_str().unwrap()]);
@@ -6351,6 +6424,7 @@ prefix = \"s-\"
         std::fs::create_dir(&co).unwrap();
         sh(dir, &["init", "-q", "--bare", "origin"]);
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         let gate = format!(
             "#!/bin/sh\npwd > {d}/gate-pwd\n[ ! -f {d}/gate-stays ] || {{ touch {d}/started; exec sleep 60; }}\n[ ! -f {d}/update-moves ] || git -C {d}/checkout merge -q --ff-only origin/next\nexec ./step.sh\n"
@@ -6536,6 +6610,7 @@ prefix = \"s-\"
         std::fs::create_dir(&co).unwrap();
         sh(dir, &["init", "-q", "--bare", "origin"]);
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         crate::write_script(&co.join("gate.sh"), "#!/bin/sh\nexit 3\n");
         sh(&co, &["add", "gate.sh"]);
@@ -6622,6 +6697,7 @@ prefix = \"s-\"
             assert!(ok, "git {args:?}");
         };
         git(&["init", "-q", "-b", "main"]);
+        git(&["config", "maintenance.auto", "false"]);
         git(&["add", "gate.sh"]);
         git(&["commit", "-qm", "gate"]);
         git(&["remote", "add", "origin", co.to_str().unwrap()]);
@@ -6652,6 +6728,7 @@ prefix = \"s-\"
         std::fs::create_dir(&co).unwrap();
         crate::write_script(&co.join("gate.sh"), "#!/bin/sh\ntouch ../ran\n");
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["add", "gate.sh"]);
         sh(&co, &["commit", "-qm", "gate"]);
         sh(&co, &["remote", "add", "origin", "."]);

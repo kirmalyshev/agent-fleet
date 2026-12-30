@@ -2523,9 +2523,12 @@ its own directory (`instances/<name>` under the data directory), so its own hub,
 spool and replica, and its own `fleet.toml` and connected repos (`instances/<name>` under the
 config directory). Two hubs on one machine need two `--listen` ports. A host serves one instance
 and one herdr session. In a herdr pane, commands default to the instance named after the session
-once it has a `hub` file. For an instance whose hub is on another machine, write that file by
-hand: one line, the hub's URL. `agent-fleet instances` lists them, and `agent-fleet tui --all`
-shows them all on one screen.
+once it has a `hub` file. For an instance whose hub is on another machine, a host given
+the address (`--hub`, `AGENT_FLEET_HUB`) writes that file once the hub has answered, unless there
+is one; without a host write it by hand: one line, the hub's URL. When the hub's address changes,
+write the new one into it: `doctor` names a file whose hub does not answer while the host's does
+(`hub-file`). `agent-fleet instances` lists them, and `agent-fleet tui --all` shows them all on one
+screen.
 
 A spawn does not cross instances: `spawn --host <h>` refuses a host this instance's hub has no
 report of (#736). To move work to a host of another instance, run the spawn from a lead of that
@@ -2903,8 +2906,9 @@ any profile, and then needs `--reason` too.
    spawns the reviewer when the worker's profile in fleet.toml carries `review = "sonnet"`
    (or another reviewer profile). A profile without `review` gets no host reviewer at `READY`
    and `merge` owes it no review: a lead or the root decides. While a reviewer named for the PR is
-   up and can review it, the host asks that one and starts none of its own; when it cannot, the
-   host sees to the review and the worker's lead hears why. A `READY` tell of a named reviewer that
+   up or starting and can review it, the host asks that one once it is up and starts none of its
+   own; when it cannot, or does not come up, the host sees to the review and the worker's lead
+   hears why. A `READY` tell of a named reviewer that
    was started as a reviewer and owns no other task makes it no author. Any other reviewer started by hand
    with `agent-fleet spawn` is an ordinary implementer, and its review and verdict do not count
    until it is named. `agent-fleet spawn <owner/repo> --reviews <owner/repo>#<pr>` starts a

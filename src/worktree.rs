@@ -1499,7 +1499,7 @@ pub async fn run(
             continue;
         }
         let repo = dir.to_string_lossy();
-        git(dir, &["worktree", "prune"]);
+        crate::treelock::forget_all_gone(dir);
         let machine = crate::fleet_config::machine_dir(fleet.instance());
         let script = crate::retire::caller_script(dir, machine.as_deref());
         // One script past its limit, and this repository's other trees wait for the next run.
@@ -1809,6 +1809,7 @@ mod tests {
             assert!(ok.success(), "{args:?}");
         };
         run(&["init", "-q", "-b", "master"]);
+        run(&["config", "maintenance.auto", "false"]);
         run(&[
             "-c",
             "user.name=t",
@@ -2518,6 +2519,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
+            &["config", "maintenance.auto", "false"],
             &["config", "user.name", "t"],
             &["config", "user.email", "t@example.com"],
             &["config", "commit.gpgsign", "false"],
@@ -2936,6 +2938,32 @@ mod tests {
         assert!(!Path::new(&tree).exists());
         assert_eq!(std::fs::read_to_string(ran).unwrap(), format!("{tree}\n"));
         assert!(!hook.exists(), "the hook ran too");
+    }
+
+    /// #2997: the records of trees deleted by hand go, one by one. A locked one stays, and so
+    /// does that of a tree another git is adding.
+    #[tokio::test]
+    async fn dev_clean_takes_the_records_of_deleted_trees_and_no_other() {
+        let (dir, repo, tree, _) = checkout();
+        let locked = dir.path().canonicalize().unwrap().join("locked");
+        let locked = locked.to_str().unwrap();
+        git(
+            &repo,
+            &["worktree", "add", "-q", "--lock", "-b", "l", locked],
+        )
+        .unwrap();
+        for gone in [tree.as_str(), locked] {
+            std::fs::remove_dir_all(gone).unwrap();
+        }
+        let begun = crate::treelock::unfinished_add(&repo);
+        let fleet = Stub(std::sync::Mutex::new(Some(State::default())), false);
+        let repos = vec![("r".to_string(), repo.clone())];
+        run(&fleet, &repos, Some(&no_owner()), true).await;
+        let list = git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        let listed = |tree: &str| list.contains(&format!("worktree {tree}\n"));
+        assert!(!listed(&tree), "deleted by hand: {list}");
+        assert!(listed(locked), "locked: {list}");
+        assert!(begun.exists(), "another add under way");
     }
 
     /// `dev clean` leaves a repository's other trees for the next run once its script ran past
