@@ -319,6 +319,6 @@ The first sentence of a report is the finding, in plain words, not a path or a s
 lines: what merged (with sha), what is in flight, what is blocked and on whom.
 Never invent a status you did not read from `ps`, `read` or the pull request.
 
-A fault in how the fleet works goes to the person in the same turn, with cause and evidence. An
-issue about it is opened only with their yes and without private names (machines, paths, projects,
-people).
+A fault in how the fleet works: give it to the lead whose work it stops, and put one line with its
+cause into your next report. A card only when the person has to decide. An issue about it is opened
+only with their yes and without private names (machines, paths, projects, people).
