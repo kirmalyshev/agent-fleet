@@ -1826,6 +1826,40 @@ mod tests {
     }
 
     #[test]
+    fn a_word_after_rsyncs_first_may_be_where_it_deletes() {
+        rig().holds(
+            &[
+                "rsync -a --delete sub/ {other}/ --log-file log",
+                "rsync -a --delete sub/ {other}/ --backup-dir bak",
+                "rsync -a --delete sub/ {other}/ --files-from list",
+                "rsync -a --delete sub/ {other}/ --compare-dest sub",
+                "rsync -a --delete sub/ {other}/ -T tmp",
+                "rsync -a --delete sub/ {other}/ -M --fake-super",
+                "rsync -a --delete sub/ {other}/ --port 22",
+                "rsync -a --delete sub/ {other}/ --max-delete 5",
+                "rsync -a --delete sub/ {other}/ --an-option-of-tomorrow x",
+                "rsync -a --delete sub/ box:/srv/x/ --log-file log",
+                "rsync -a --delete sub/ \"$X\" --log-file log",
+                "rsync -a --delete sub/ ./ --log-file log",
+                "rsync --log-file log -a --delete sub/ {other}/",
+                "rsync -a --delete -- sub/ -x/../../other/",
+                "rsync -a --delete {other}/",
+                // To the shell the first may be several words, the last of them the destination.
+                "rsync -a --delete ../*/ --log-file log",
+                "rsync -a --delete {sub,../other}/ --log-file log",
+                "rsync -a --delete $X --log-file log",
+            ],
+            &[
+                "rsync -a --delete sub/ \"$TMPDIR/c/\" --exclude x",
+                "rsync -a --delete sub/ \"$TMPDIR/c/\" --log-file log",
+                "rsync -a --delete {other}/ \"$TMPDIR/c/\"",
+                "rsync -a --delete box:/srv/x/ sub/",
+                "rsync -a --delete --exclude=.git --rsh=ssh ./ \"$TMPDIR/c/\"",
+            ],
+        );
+    }
+
+    #[test]
     fn daily_work_passes() {
         let r = rig();
         let daily = [
