@@ -355,6 +355,7 @@ impl Fleet {
         hub.args(["hub", "--listen", &socket.addr]);
         hub.stdout(Stdio::null()).stderr(fleet.log("hub"));
         let hub = socket.spawn(&mut hub, &fleet.watch);
+        std::fs::write(fleet.path("hub.pid"), hub.id().to_string()).unwrap();
         fleet.watch.keep(hub);
         let line = Line::to(&fleet.addr);
         // SAFETY: getuid only reads.
@@ -1235,6 +1236,31 @@ async fn a_host_of_the_hubs_folder_under_another_name_opens_here() {
     let mut running = host();
     fleet.until("it is back", here);
     typed("second").await;
+
+    // The hub's service is stopped: a page that gave its name hears up to where all is settled.
+    let mut page = view_of(&fleet, BOSS).await;
+    let beat = message(&mut page, "beat").await["at"].clone();
+    let name = json!({"type": "name", "name": "tab", "sent": 0, "ended": 0});
+    let third = json!({"type": "text", "text": "third", "n": 1, "beat": beat, "after": 0});
+    page.send(Message::Text(name.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut page, "named").await["on"], true);
+    page.send(Message::Text(third.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut page, "typed").await["n"], 1);
+    let pid = std::fs::read_to_string(fleet.path("hub.pid")).unwrap();
+    // SAFETY: a signal to the hub this test started and still holds as its child.
+    assert_eq!(
+        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGTERM) },
+        0
+    );
+    assert_eq!(message(&mut page, "last").await["n"], 1);
+    while next(&mut page).await.is_some() {}
+    fleet.until("the hub is gone", || {
+        TcpStream::connect(&fleet.addr).is_err().then_some(())
+    });
     running.kill().unwrap();
     running.wait().unwrap();
 }
