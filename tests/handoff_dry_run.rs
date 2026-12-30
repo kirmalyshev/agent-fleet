@@ -398,3 +398,110 @@ fn a_dry_run_refuses_as_the_real_command_does() {
         "{said}"
     );
 }
+
+/// A herdr that answers `pane.process_info` with a claude started with `args`, on a socket that
+/// `HERDR_SOCKET_PATH` names.
+fn herdr(sock: &Path, args: &[&str]) {
+    let argv: Vec<&str> = std::iter::once("claude")
+        .chain(args.iter().copied())
+        .collect();
+    let info = serde_json::json!({ "id": "fleet", "result": { "process_info": {
+        "foreground_process_group_id": 7,
+        "foreground_processes": [{ "pid": 7, "argv": argv }] } } });
+    let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+    std::thread::spawn(move || {
+        for conn in listener.incoming().map_while(Result::ok) {
+            let mut asked = String::new();
+            BufReader::new(&conn).read_line(&mut asked).unwrap();
+            assert!(asked.contains("pane.process_info"), "{asked}");
+            writeln!(&conn, "{info}").unwrap();
+        }
+    });
+}
+
+/// #3075: a lead started by hand cannot be handed over; its own lead takes it in, and then it can.
+#[test]
+fn a_lead_started_by_hand_is_taken_in_by_its_lead_and_can_then_be_handed_over() {
+    let fleet = Fleet::new();
+    let co = fleet.machine.join("co").canonicalize().unwrap();
+    let toml = format!(
+        "{FLEET}[profiles.free]\nkind = \"claude\"\nargs = [\"--dangerously-skip-permissions\"]\nprefix = \"f-\"\n"
+    );
+    std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
+    let health = serde_json::json!({ "host": "h", "disk_free": 1, "disk_total": 2, "agents": 2,
+        "renames": true, "succeeds": true });
+    fleet.event(1, "host.health", "host:h", None, health);
+    for (n, name, lead) in [(10, "boss", None), (20, "hand", Some("agent:h/s/boss"))] {
+        let agent = format!("agent:h/s/{name}");
+        let up = serde_json::json!({ "agent": agent, "host": "h", "state": "idle",
+            "kind": "claude", "pane": format!("w:{n}") });
+        fleet.event(n, "agent.up", "host:h", None, up);
+        let mut role = serde_json::json!({ "agent": agent, "level": "domain-lead" });
+        if let Some(lead) = lead {
+            role["lead"] = lead.into();
+        }
+        fleet.event(n + 1, "agent.role", "agent:h/s/boss", None, role);
+    }
+    let usage = serde_json::json!({ "agent": "agent:h/s/hand", "cwd": co });
+    fleet.event(30, "agent.usage", "host:h", None, usage);
+    let sock = fleet.machine.with_file_name("herdr.sock");
+    herdr(&sock, &["--model", "opus", "--", "my own words"]);
+    let run = |args: &[&str]| {
+        let mut c = fleet.command(args);
+        c.env("HERDR_SOCKET_PATH", &sock).env("HERDR_SESSION", "s");
+        c.stdin(std::process::Stdio::null()).output().unwrap()
+    };
+    let handoff = [
+        &ME[..],
+        &["handoff", "hand", "--set", "EXTRA=x", "--dry-run"],
+    ]
+    .concat();
+    let out = run(&handoff);
+    assert!(text(&out.stderr).contains("has no spawn record"), "{out:?}");
+
+    let before = fleet.events();
+    let itself = ["--as", "agent:h/s/hand"];
+    for (who, profile, why) in [
+        (itself, "small", "cannot take itself in"),
+        (ME, "none", "no profile \"none\""),
+        (ME, "free", "only a person takes hand in with this profile"),
+    ] {
+        let out = run(&[&who[..], &["take-in", "hand", "--profile", profile]].concat());
+        assert!(!out.status.success(), "{who:?} {profile}: {out:?}");
+        assert!(
+            text(&out.stderr).contains(why),
+            "{who:?} {profile}: {out:?}"
+        );
+    }
+    assert_eq!(fleet.events(), before, "a refusal wrote an event");
+
+    let out = run(&[&ME[..], &["take-in", "hand", "--profile", "small"]].concat());
+    let said = text(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    for line in [
+        "hand: o/r, in the main checkout.",
+        "A later handover closes this pane and starts its successor in a new one.",
+        "  as started:  claude --model opus",
+        "  successor:   claude --model sonnet (profile small)",
+        "hand is taken in.",
+    ] {
+        assert!(said.lines().any(|l| l == line), "{line:?} in {said}");
+    }
+    assert!(!said.contains("my own words"), "{said}");
+
+    let out = run(&handoff);
+    let said = text(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(said.contains("\nprofile   small (kind claude)\n"), "{said}");
+    assert!(
+        said.contains("\nname      hand-next, then hand once it is up\n"),
+        "{said}"
+    );
+    assert!(said.contains("in the repository's main checkout"), "{said}");
+    let free = [&handoff[..], &["--to", "free"]].concat();
+    let out = run(&free);
+    assert!(
+        text(&out.stderr).contains("only a person hands it over"),
+        "{out:?}"
+    );
+}

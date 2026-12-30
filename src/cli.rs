@@ -24,6 +24,7 @@ pub(crate) mod remote_board;
 pub(crate) mod rules;
 pub(crate) mod said;
 pub(crate) mod spawns;
+pub(crate) mod take_in;
 pub(crate) mod tasks;
 pub(crate) mod teardown;
 pub(crate) mod tells;
@@ -1001,12 +1002,30 @@ pub(crate) enum Cmd {
     },
     /// Re-register a live herdr pane as the named agent the hub lost (its name was dropped when
     /// it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another
-    /// agent holds and a name already up in another pane.
+    /// agent holds and a name already up in another pane. For an agent that is up and has no
+    /// spawn record: `take-in`.
     Adopt {
         /// The herdr pane id, e.g. `w1:p1`.
         pane: String,
         /// The agent's name.
         name: String,
+    },
+    /// Give an agent somebody started by hand the record a spawn would have left, so that it can
+    /// hand itself over like any other. Its lead, a lead above it, the coordinator or a person runs
+    /// it, never the agent itself, on the agent's machine, and so agrees that a later handover
+    /// closes its pane. It prints how the agent was started and how the profile starts its
+    /// successor; where that one may ask a person less, only a person takes it in. The fleet still
+    /// never closes it by itself. For a pane whose name was lost: `adopt`.
+    TakeIn {
+        /// The agent, by its short name or full id.
+        agent: String,
+        /// The profile of its repository's fleet.toml that it counts as and its successor starts
+        /// with.
+        #[arg(long)]
+        profile: String,
+        /// Its lead, when its role names none.
+        #[arg(long)]
+        lead: Option<String>,
     },
     /// Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its
     /// answer, and removes nothing on the claim. Only an agent may claim, for itself.
