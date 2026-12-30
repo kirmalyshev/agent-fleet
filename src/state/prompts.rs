@@ -39,6 +39,10 @@ pub struct PromptSaid {
     /// It said it was given a prompt: the next one is not its spawn's brief.
     #[serde(default)]
     pub heard: bool,
+    /// Its turn or prompt, and since when, that a re-up of the same life wrote over with a
+    /// rest (#2924): the next report is judged against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_up: Option<(AgentState, DateTime<Utc>)>,
 }
 
 /// How often a ring for one message may end at a prompt before it is not rung again.
@@ -237,8 +241,48 @@ impl State {
         unread.into_iter().map(|(id, _)| id.clone()).collect()
     }
 
-    /// Moves `agent`'s clock after an event that told its state.
-    pub(super) fn prompt_move(&mut self, agent: &str, ts: DateTime<Utc>, begun: DateTime<Utc>) {
+    /// An event told `agent`'s state at `ts`; `was` is its state before it and since when,
+    /// `None` for a new life. Moves its turn, its count of prompts and its clock.
+    pub(super) fn prompt_state(
+        &mut self,
+        agent: &str,
+        was: Option<(AgentState, DateTime<Utc>)>,
+        ts: DateTime<Utc>,
+    ) {
+        let kept = self.prompt_said.get_mut(agent);
+        let was = kept.and_then(|s| s.before_up.take()).or(was);
+        let begun = self.turn_begun(agent, was, ts);
+        self.prompt_move(agent, ts, was.map(|w| w.0), begun);
+    }
+
+    /// An `agent.up` of the life `agent` is in, after `was`. A restarted host writes it before
+    /// it reads the screen (#2924), so a rest it says is no word of the turn or the prompt.
+    /// `working` or `blocked` is one: the host repeats no state its `agent.up` said.
+    pub(super) fn prompt_re_up(
+        &mut self,
+        agent: &str,
+        was: (AgentState, DateTime<Utc>),
+        ts: DateTime<Utc>,
+    ) {
+        use AgentState::{Blocked, Done, Idle, Unknown, Working};
+        match self.agents.get(agent).map(|a| a.state) {
+            Some(Working | Blocked) => self.prompt_state(agent, Some(was), ts),
+            Some(Idle | Done | Unknown) if matches!(was.0, Working | Blocked) => {
+                let said = self.prompt_said.entry(agent.to_string()).or_default();
+                said.before_up.get_or_insert(was);
+            }
+            Some(Idle | Done | Unknown) | None => {}
+        }
+    }
+
+    /// Moves `agent`'s clock, after `was`.
+    fn prompt_move(
+        &mut self,
+        agent: &str,
+        ts: DateTime<Utc>,
+        was_at: Option<AgentState>,
+        begun: DateTime<Utc>,
+    ) {
         let Some(a) = self.agents.get(agent) else {
             return;
         };
@@ -250,6 +294,7 @@ impl State {
         // new block after its first turn.
         let signalled = a.kind.as_deref().and_then(Program::of);
         if a.state == AgentState::Blocked
+            && was_at != Some(AgentState::Blocked)
             && a.since == ts
             && a.worked.is_some()
             && !signalled.is_some_and(|p| p.asking.signalled)
@@ -293,7 +338,7 @@ impl State {
     }
 
     /// Where the turn of `agent` began, seen after `was` (its state and since when) at `ts`.
-    pub(super) fn turn_begun(
+    fn turn_begun(
         &mut self,
         agent: &str,
         was: Option<(AgentState, DateTime<Utc>)>,
@@ -502,6 +547,92 @@ pub(crate) mod tests {
             s.apply(&state(from + 50, AgentState::Done));
         }
         assert!(s.rung_out(A, &new.id));
+    }
+
+    /// The host's `agent.up` of the same pane, as a restart writes it.
+    fn up(secs: i64, kind: &str, pane: &str, state: AgentState) -> Event {
+        let body = AgentUp {
+            agent: A.into(),
+            host: "h".into(),
+            kind: Some(kind.into()),
+            state,
+            pane: Some(pane.into()),
+        };
+        at(secs, "host:h", Known::AgentUp(body))
+    }
+
+    /// `case` with its tell read before the first question: nothing unread holds the clock.
+    fn case_read(kind: &str) -> State {
+        let mut s = State::default();
+        s.apply(&up(0, kind, "w:a", AgentState::Idle));
+        s.apply(&state(30, AgentState::Working));
+        s.apply(&state(60, AgentState::Blocked));
+        s
+    }
+
+    fn secs(at: DateTime<Utc>) -> i64 {
+        (at - t0()).num_seconds()
+    }
+
+    /// #2924: the restarted host says `idle` before it has read the screen.
+    #[test]
+    fn a_restart_keeps_the_time_of_the_first_question() {
+        let mut s = case_read("claude");
+        s.apply(&up(360, "claude", "w:a", AgentState::Idle));
+        s.apply(&state(365, AgentState::Blocked));
+        assert_eq!(since(&s), Some(60));
+        assert_eq!(secs(s.prompts[A].begun.unwrap()), 30, "no new turn");
+    }
+
+    /// #2924: what the host reads next ends the clock as without a restart.
+    #[test]
+    fn work_after_a_restart_ends_the_clock_as_without_one() {
+        let mut plain = case_read("claude");
+        let mut restarted = case_read("claude");
+        restarted.apply(&up(360, "claude", "w:a", AgentState::Idle));
+        for s in [&mut plain, &mut restarted] {
+            s.apply(&state(365, AgentState::Working));
+        }
+        assert_eq!(restarted.prompts, plain.prompts);
+        assert!(!restarted.prompts.contains_key(A));
+        assert_eq!(restarted.prompt_said.get(A), plain.prompt_said.get(A));
+    }
+
+    #[test]
+    fn a_new_life_starts_the_clock_anew() {
+        let mut s = case_read("claude");
+        s.apply(&up(360, "claude", "w:other", AgentState::Idle));
+        assert!(!s.prompts.contains_key(A));
+        s.apply(&state(365, AgentState::Blocked));
+        assert_eq!(since(&s), Some(365));
+    }
+
+    /// #2924, #2894: a program that signals no prompt is counted by its blocks.
+    #[test]
+    fn restarts_at_one_standing_prompt_are_one_prompt() {
+        let mut s = case_read("codex");
+        for from in [360, 420, 480] {
+            s.apply(&up(from, "codex", "w:a", AgentState::Idle));
+            s.apply(&state(from + 5, AgentState::Blocked));
+        }
+        // And a host that says `blocked` at once.
+        s.apply(&up(540, "codex", "w:a", AgentState::Blocked));
+        assert_eq!(s.permission_asks[A].at, [t0() + Duration::seconds(60)]);
+        assert_eq!(since(&s), Some(60));
+    }
+
+    /// #2924: no `agent.state` follows an `agent.up` that already said it, so it counts.
+    #[test]
+    fn a_prompt_or_turn_only_the_re_up_reports_counts() {
+        let mut s = case_read("codex");
+        s.apply(&state(80, AgentState::Done));
+        s.apply(&up(400, "codex", "w:a", AgentState::Blocked));
+        assert_eq!(since(&s), Some(400));
+        assert_eq!(s.permission_asks[A].at.len(), 2);
+        s.apply(&state(410, AgentState::Done));
+        s.apply(&up(500, "codex", "w:a", AgentState::Working));
+        s.apply(&state(900, AgentState::Blocked));
+        assert_eq!(secs(s.prompts[A].begun.unwrap()), 500);
     }
 
     /// #2923: every phase, inside its clock, inside the state, reads back as it was.

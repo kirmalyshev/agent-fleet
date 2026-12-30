@@ -3945,6 +3945,10 @@ or where that cannot be told, as after a host restart: a lead above who asks may
 A turn begins where work followed a rest, and a ring taken in during it takes nothing from the
 person's prompt. Not seen: a program with no prompt signal (`agy`) that took a ring after the
 person's key in one turn.
+A restarted host writes each agent's `agent.up` before it has read its screen (#2924). So an
+`agent.up` of the same life that says a rest (`idle`, `done`, `unknown`) moves no clock, begins no
+turn and counts no prompt: the next report is judged against the state before it. One that says
+`working` or `blocked` counts as an `agent.state` would, since the host repeats no state it said.
 The log holds no tool call: one approved prompt followed by under 2 minutes of work, with the message
 still unread, counts as nothing done. The host also reads the pane's terminal: a key of a person
 since the first question, or a time that cannot be read, starts the 10 minutes there (the fleet's

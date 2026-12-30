@@ -13403,6 +13403,24 @@
         "PromptSaid": {
           "description": "What an up agent was given to do since it last rested, as far as the log says.",
           "properties": {
+            "before_up": {
+              "description": "Its turn or prompt, and since when, that a re-up of the same life wrote over with a\nrest (#2924): the next report is judged against it.",
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/AgentState"
+                },
+                {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              ],
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "began": {
               "description": "When its turn began: where work followed a rest, not where it followed a prompt.",
               "format": "date-time",
