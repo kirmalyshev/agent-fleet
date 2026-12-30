@@ -5844,7 +5844,8 @@ session.
 time (`tui::question::Step`): read, written, asked back, sent on `y`, and only the hub's word ends
 it. While it is on its way no key does anything, and a question answered or withdrawn meanwhile is
 not answered again. A reply that never came reads "Not confirmed as sent", and the same answer sent
-again counts once.
+again counts once. `A` opens the same field and sends what is typed there with `approve: true`; no
+option and no other words do.
 
 Two actions are local to the machine: removing a worktree no agent works in, and killing the
 processes left in one (only those still running there, so a reused pid is never hit).

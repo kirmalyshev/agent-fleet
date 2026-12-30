@@ -182,7 +182,7 @@ pub(super) fn nothing(app: &App) -> &'static str {
 pub(super) fn footer(app: &App, host: &str) -> Line<'static> {
     let mut keys: Vec<(&str, &str)> = match app.tab {
         Tab::Inbox => match app.state.inbox_ordered().get(app.at()) {
-            Some(i) if is_open(i) => vec![("Enter", "open and answer")],
+            Some(i) if is_open(i) => vec![("Enter", "open and answer"), ("A", "approve")],
             Some(_) => vec![("Enter", "open")],
             None => vec![],
         },

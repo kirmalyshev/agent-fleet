@@ -4,20 +4,37 @@
 use super::*;
 use crate::state::InboxItem;
 
+/// What words are typed for.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum For {
+    /// An answer of their own.
+    Own,
+    /// The option that asks for them.
+    Option(String),
+    /// The approval `A` gives.
+    Approval,
+}
+
 /// An answer as it goes to the hub.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Answer {
     pub(super) text: String,
-    /// Typed, and for which option; a picked one has nothing to give back.
-    typed: Option<Option<String>>,
+    /// Typed, and for what; a picked one has nothing to give back.
+    typed: Option<For>,
+}
+
+impl Answer {
+    /// Only what was typed after `A` is an approval, never a pick or the words of an answer.
+    pub(super) fn approves(&self) -> bool {
+        self.typed == Some(For::Approval)
+    }
 }
 
 /// Where the answer to the open question is.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Step {
     Reading,
-    /// Words are typed, of their own or for the option that asks for them.
-    Writing(Option<String>),
+    Writing(For),
     /// Asked back: only `y` sends.
     Asking(Answer),
     Sending(Answer),
@@ -27,7 +44,7 @@ pub(super) enum Step {
 pub(super) enum Move {
     /// An option that needs no words.
     Pick(Answer),
-    Write(Option<String>),
+    Write(For),
     /// The words are done.
     Say(Answer),
     Yes,
@@ -42,12 +59,12 @@ impl Step {
     pub(super) fn next(&self, m: Move) -> Option<Step> {
         // Words not sent go back to their field.
         let back = |a: &Answer| match &a.typed {
-            Some(option) => Step::Writing(option.clone()),
+            Some(what) => Step::Writing(what.clone()),
             None => Step::Reading,
         };
         Some(match (self, m) {
             (Step::Reading, Move::Pick(a)) => Step::Asking(a),
-            (Step::Reading, Move::Write(option)) => Step::Writing(option),
+            (Step::Reading, Move::Write(what)) => Step::Writing(what),
             (Step::Writing(_), Move::Say(a)) => Step::Asking(a),
             (Step::Writing(_), Move::No) => Step::Reading,
             (Step::Asking(a), Move::Yes) => Step::Sending(a.clone()),
@@ -187,29 +204,29 @@ pub(super) fn key(app: &mut App, code: KeyCode) {
         (Step::Asking(_), _) => {
             app.open.as_mut().expect("open above").go(Move::No);
         }
-        (Step::Writing(option), _) => {
-            let option = option.clone();
-            write(app.open.as_mut().expect("open above"), code, option)
+        (Step::Writing(what), _) => {
+            let what = what.clone();
+            write(app.open.as_mut().expect("open above"), code, what)
         }
         (Step::Reading | Step::Sent(_), _) => read(app, code),
     }
 }
 
-fn write(o: &mut Open, code: KeyCode, option: Option<String>) {
+fn write(o: &mut Open, code: KeyCode, what: For) {
     match code {
         KeyCode::Esc => {
             o.go(Move::No);
         }
         KeyCode::Enter if !o.words.trim().is_empty() => {
             let words = o.words.trim();
-            let text = match &option {
-                Some(option) => format!("{option} — {words}"),
-                None => words.to_string(),
+            let text = match &what {
+                For::Option(option) => format!("{option} — {words}"),
+                For::Own | For::Approval => words.to_string(),
             };
             o.refused = None;
             o.go(Move::Say(Answer {
                 text,
-                typed: Some(option),
+                typed: Some(what),
             }));
         }
         KeyCode::Backspace => {
@@ -241,7 +258,11 @@ fn read(app: &mut App, code: KeyCode) {
         KeyCode::Char('?') => app.mode = Mode::Help,
         KeyCode::Char('w') if can => {
             o.refused = None;
-            o.go(Move::Write(None));
+            o.go(Move::Write(For::Own));
+        }
+        KeyCode::Char('A') if can => {
+            o.refused = None;
+            o.go(Move::Write(For::Approval));
         }
         KeyCode::Char(c @ '1'..='9') if can => {
             let at = c as usize - '1' as usize;
@@ -250,7 +271,7 @@ fn read(app: &mut App, code: KeyCode) {
             };
             o.refused = None;
             o.go(match needs_words(&o.item.ask, &option) {
-                true => Move::Write(Some(option)),
+                true => Move::Write(For::Option(option)),
                 false => Move::Pick(Answer {
                     text: option,
                     typed: None,
@@ -347,10 +368,11 @@ fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
     let to = receiver(&app.state, &o.item);
     match &o.step {
         Step::Reading => {}
-        Step::Writing(option) => {
-            let head = match option {
-                Some(o) => format!("{}: ", parts(o).0),
-                None => "Your words: ".into(),
+        Step::Writing(what) => {
+            let head = match what {
+                For::Option(o) => format!("{}: ", parts(o).0),
+                For::Own => "Your words: ".into(),
+                For::Approval => "Approve: ".into(),
             };
             out.push(Line::from(vec![
                 Span::styled(head, Style::new().bold()),
@@ -364,9 +386,14 @@ fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
                 None => parts(&a.text).0,
                 Some(_) => &a.text,
             };
-            let ask = Span::styled(format!("Send “{said}” to {to}?   "), waits());
+            let ask = match a.approves() {
+                true => format!("Approve, and tell {to} “{said}”?   "),
+                false => format!("Send “{said}” to {to}?   "),
+            };
+            let ask = Span::styled(ask, waits());
             let line = |no| {
-                let keys = keys_line(&[("y", "send"), no]);
+                let yes = if a.approves() { "approve" } else { "send" };
+                let keys = keys_line(&[("y", yes), no]);
                 Line::from([vec![ask.clone()], keys.spans].concat())
             };
             let whole = line(("any other key", "do not send"));
@@ -384,9 +411,17 @@ fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
 }
 
 fn keys_of(o: &Open) -> Line<'static> {
+    let open = is_open(&o.item) && o.step == Step::Reading;
     keys_line(match &o.step {
         Step::Writing(_) => &[("Enter", "check and send"), ("Esc", "stop writing")],
         Step::Asking(_) | Step::Sending(_) => &[],
+        _ if open => &[
+            ("A", "approve"),
+            ("↑ ↓", "scroll"),
+            ("n", "next question"),
+            ("Esc", "back"),
+            ("?", "all keys"),
+        ],
         _ => &[
             ("↑ ↓", "scroll"),
             ("n", "next question"),

@@ -251,7 +251,7 @@ pub(super) async fn keys(app: &mut App, hub: &[Hub; 1], keys: &str) {
 /// Sends what is under way, as the main loop does between keys.
 pub(super) async fn send(app: &mut App, hub: &[Hub; 1]) {
     let (ask, a) = question::sending(app).expect("an answer under way");
-    let got = hub[0].answer(&ask, &a.text, false).await;
+    let got = hub[0].answer(&ask, &a.text, a.approves()).await;
     question::answered(app, got);
 }
 
@@ -354,7 +354,6 @@ async fn an_option_goes_out_in_three_presses_and_once() {
         ] {
             assert!(shown.contains(want), "{w}x{h} lacks {want:?}\n{shown}");
         }
-        assert!(!shown.contains("Approve"), "not a merge card\n{shown}");
     }
     keys(&mut app, &hub, "1").await;
     let shown = drawn(&app, &hub, 80, 24);
@@ -390,7 +389,7 @@ async fn any_other_key_sends_nothing() {
 async fn an_option_that_asks_for_words_is_never_sent_bare() {
     let (mut app, hub) = started().await;
     keys(&mut app, &hub, "⏎3").await;
-    assert!(matches!(step(&app), At::Writing(Some(_))));
+    assert!(matches!(step(&app), At::Writing(question::For::Option(_))));
     keys(&mut app, &hub, "⏎").await;
     assert!(matches!(step(&app), At::Writing(_)), "no words yet");
     keys(&mut app, &hub, "both, 1 and 2⏎").await;
@@ -509,6 +508,55 @@ pub(super) fn answer_plan(hub: &[Hub; 1], answer: &str) {
     let body = Known::AskAnswered(serde_json::from_value::<AskAnswered>(body).unwrap());
     let plan = id_of(&s, PLAN);
     s.apply(&Envelope::new(by, "shop", body).re(&plan).into_event());
+}
+
+/// The one way to say yes to a merge that needs it, on any question as before; nothing else
+/// approves, whatever an option or typed words say.
+#[tokio::test]
+async fn only_what_is_typed_after_a_approves() {
+    let (mut app, hub) = started().await;
+    let merge = id_of(&app.state, MERGE);
+    assert!(app.choose(Tab::Inbox, &merge));
+    keys(&mut app, &hub, "⏎1").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(
+        shown.contains("Send “Yes, merge” to prices-lead?"),
+        "{shown}"
+    );
+    keys(&mut app, &hub, "y").await;
+    *hub[0].refuses.lock().unwrap() = Some(away().await);
+    send(&mut app, &hub).await;
+    keys(&mut app, &hub, "wApproved, merge it⏎y").await;
+    *hub[0].refuses.lock().unwrap() = Some(away().await);
+    send(&mut app, &hub).await;
+    keys(&mut app, &hub, "⎋⎋").await;
+    // From the list too; the words left in the field are asked back before they go.
+    app.drafts.clear();
+    keys(&mut app, &hub, "A⏎y").await;
+    assert!(question::sending(&app).is_none(), "an approval has words");
+    app.open.as_mut().unwrap().words.clear();
+    keys(&mut app, &hub, "yes, go⏎").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    let want = "Approve, and tell prices-lead “yes, go”?   y approve   any other key do not send";
+    assert!(shown.contains(want), "{shown}");
+    keys(&mut app, &hub, "n").await;
+    assert!(drawn(&app, &hub, 80, 24).contains("Approve: yes, go█"));
+    keys(&mut app, &hub, "⏎y").await;
+    *hub[0].refuses.lock().unwrap() = Some(away().await);
+    send(&mut app, &hub).await;
+    assert!(
+        drawn(&app, &hub, 80, 24).contains("Approve: yes, go█"),
+        "still one"
+    );
+    keys(&mut app, &hub, "⏎y").await;
+    send(&mut app, &hub).await;
+    let sent = [
+        ("Yes, merge", false),
+        ("Approved, merge it", false),
+        ("yes, go", true),
+        ("yes, go", true),
+    ];
+    assert_eq!(hub[0].got(), sent.map(|(t, yes)| (t.to_string(), yes)));
 }
 
 #[tokio::test]
@@ -787,7 +835,7 @@ fn the_steps_of_an_answer() {
     let moves = || {
         [
             Move::Pick(a.clone()),
-            Move::Write(None),
+            Move::Write(question::For::Own),
             Move::Say(a.clone()),
             Move::Yes,
             Move::No,
@@ -798,7 +846,7 @@ fn the_steps_of_an_answer() {
     for (from, takes) in [
         (At::Reading, [true, true, false, false, false, false, false]),
         (
-            At::Writing(None),
+            At::Writing(question::For::Own),
             [false, false, true, false, true, false, false],
         ),
         (

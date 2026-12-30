@@ -10,7 +10,7 @@ agent-fleet tui
 ← → or 1-9   tabs               r   read again now (it does every 2 s)
 Esc   back   q   quit, from the tabs   [ ]   other instance (tui --all)
 
-1 Inbox      Enter opens a question: 1-9 pick, w your own words, n next
+1 Inbox      Enter opens: 1-9 pick, w your own words, A approve, n next
 2 Agents     t tell, f its pane, R role, H hand over
 3 Worktrees  x remove a free one, K kill what a removed one left running
 4 Tasks      n new, a assign, d done, u release, x cancel, b block,

@@ -634,9 +634,9 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
             && let Some((ask, a)) = question::sending(&app)
         {
             let fleet = &fleets[app.on];
-            answering = Some(Box::pin(
-                async move { fleet.answer(&ask, &a.text, false).await },
-            ));
+            answering = Some(Box::pin(async move {
+                fleet.answer(&ask, &a.text, a.approves()).await
+            }));
         }
         if let Some(got) = answering.as_mut().and_then(|f| f.now_or_never()) {
             answering = None;
@@ -894,6 +894,13 @@ fn jump(app: &mut App) {
 async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     let at = app.at();
     match (app.tab, c) {
+        // Opens the question with the field of its approval.
+        (Tab::Inbox, 'A') => {
+            if let Some(item) = app.state.inbox_ordered().into_iter().nth(at) {
+                question::open(app, item);
+                question::key(app, KeyCode::Char('A'));
+            }
+        }
         (Tab::Agents, 't') => {
             if let Some(agent) = app.chosen() {
                 app.mode = Mode::Input(Input::Tell(agent.clone()), String::new());
