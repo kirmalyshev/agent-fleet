@@ -361,7 +361,14 @@ impl Rules {
             add(String::new(), 0);
         }
         for line in self.about_merge() {
-            add(line.to_string(), 0);
+            let line = line.to_string();
+            match line.split_once(". Set in: ") {
+                Some((yes, from)) => {
+                    add(yes.into(), 0);
+                    add(format!("Set in: {from}"), 2);
+                }
+                None => add(line, 0),
+            }
         }
         add(String::new(), 0);
         let most = |of: &dyn Fn(&Decision) -> usize| self.rows.iter().map(of).max().unwrap_or(0);
