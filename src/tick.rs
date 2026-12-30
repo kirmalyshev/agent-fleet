@@ -945,7 +945,8 @@ pub fn changes_rings(
                 } else if let Some(to) = ready.lead.as_deref().filter(|a| s.agents.contains_key(a))
                 {
                     let text = format!(
-                        "{from}, after the CHANGES of {by}, who is gone: no new reader starts; start one with `agent-fleet spawn <owner/repo> --reviews {key}`, or judge it yourself"
+                        "{from}, after the CHANGES of {by}: no new reader starts by itself; {}",
+                        s.how_lifted(o, by, key)
                     );
                     owed.push((to, lead, sha, text));
                 }
@@ -1425,7 +1426,9 @@ mod tests {
         };
         assert_eq!(ring.to, "agent:h/s/lead");
         assert!(
-            ring.text.contains("agent:h/s/rv, who is gone"),
+            ring.text.contains(
+                "agent:h/s/rv is gone: start a new reviewer with `agent-fleet spawn <owner/repo> --reviews o/r#2`, or push a new head"
+            ) && !ring.text.contains("yourself"),
             "{}",
             ring.text
         );

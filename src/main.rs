@@ -50,6 +50,7 @@ mod git;
 mod handoff;
 mod heavy;
 mod held;
+mod held_checkout;
 mod hidden;
 mod hog;
 mod host;
@@ -1809,6 +1810,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     Utc::now(),
                 );
                 f.extend(doctor::stale_fleet_toml_findings(&c));
+                let held = held_checkout::long_held(&ctx.paths.dir, &c, Utc::now()).await;
+                f.extend(doctor::held_checkout_findings(held));
                 f.extend(merge::rules::held_rule_findings(&c, &d));
                 let installed = std::env::var_os("BUN_INSTALL")
                     .map(std::path::PathBuf::from)
