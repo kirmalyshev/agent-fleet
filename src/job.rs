@@ -268,13 +268,24 @@ pub(crate) fn kept_green(data_dir: &Path, spec: &Spec) -> Option<Option<String>>
     }
 }
 
+/// Removes a job's directory that is not to count any more. Err when it is still there: what it
+/// says would be read again.
+fn clear(_: &Held, dir: &Path) -> Result<()> {
+    // lint-allow(proof): a gate's own directory, judged by the caller under the lock.
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove the old merge gate job in {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Drop the result [`kept_green`] found, `ran_on` its base, so that `run` starts the gate again.
 /// One that another caller's gate wrote since stays.
 pub(crate) async fn forget(data_dir: &Path, spec: &Spec, ran_on: Option<&str>) -> Result<()> {
-    let _held = lock(data_dir).await?;
+    let held = lock(data_dir).await?;
     if kept_green(data_dir, spec).is_some_and(|base| base.as_deref() == ran_on) {
-        // lint-allow(proof): this gate's own directory, and its job has ended.
-        let _ = std::fs::remove_dir_all(dir(data_dir, spec));
+        clear(&held, &dir(data_dir, spec))?;
     }
     Ok(())
 }
@@ -355,7 +366,7 @@ impl Mine {
 
 /// Does what the table says of the directory as it stands now: `Some` is a job started here.
 fn claim(
-    _: &Held,
+    held: &Held,
     dir: &Path,
     spec: &Spec,
     start: &(dyn Fn(&Path) -> Result<Child> + Sync),
@@ -363,7 +374,8 @@ fn claim(
     let there = read::<Spec>(&dir.join(SPEC));
     let mine = there.as_ref().is_some_and(|s| s.serves(&spec.request));
     let same = there.as_ref().is_some_and(|s| s.runs_as(spec));
-    match (look(dir).next(mine, same), there) {
+    let seen = look(dir);
+    match (seen.next(mine, same), there) {
         (Next::Follow, _) => Ok(None),
         (Next::Join, Some(mut there)) => {
             there.joined.push(Joined {
@@ -377,13 +389,21 @@ fn claim(
             "#{}: a merge gate of this head runs that was asked for with another gate or another --allow-pin-rewind: ask again once it ended",
             spec.pr
         ),
-        (Next::Join | Next::Start, _) => {
-            // lint-allow(proof): this gate's own directory, with no job running in it.
-            let _ = std::fs::remove_dir_all(dir);
+        (Next::Join | Next::Start, there) => {
+            clear(held, dir)?;
+            // Who waits for a start that never came waits for this one.
+            let mut joined = Vec::new();
+            if let (Seen::Unstarted, true, Some(there)) = (&seen, same, there) {
+                let (request, asked) = (there.request, there.asked);
+                joined.push(Joined { request, asked });
+                joined.extend(there.joined);
+                joined.retain(|j| j.request != spec.request);
+            }
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
             let begun = Some(Utc::now());
             let spec = Spec {
                 begun,
+                joined,
                 ..spec.clone()
             };
             write(&dir.join(SPEC), &spec)?;
@@ -442,10 +462,9 @@ pub(crate) async fn run(
                 }
                 if let Some(first) = done.update_first {
                     // Not an answer: the merge asked again starts a job of its own.
-                    let _held = lock(data_dir).await?;
+                    let held = lock(data_dir).await?;
                     if matches!(look(&dir), Seen::Done(d) if d.update_first.is_some()) {
-                        // lint-allow(proof): this gate's own directory, and its job has ended.
-                        let _ = std::fs::remove_dir_all(&dir);
+                        clear(&held, &dir)?;
                     }
                     return Err(crate::merge::UpdateFirst(first).into());
                 }
@@ -1036,6 +1055,70 @@ mod tests {
         holder.wait().unwrap();
         let ok = |d: &Path| sh(d, r#"echo '{}' > "$0/result.json""#);
         follow(data.path(), "r1", &ok).await.unwrap();
+    }
+
+    /// #3019: the requests on a start that never came are on the one that takes its place.
+    #[tokio::test]
+    async fn a_start_anew_keeps_who_asked_for_the_same_gate() {
+        for (gate, kept) in [("gate.sh", true), ("other.sh", false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path();
+            let dir = begun(data, ago(3600));
+            let joined = |request: &str, s| Joined {
+                request: request.into(),
+                asked: ago(s),
+            };
+            let old = Spec {
+                asked: ago(90),
+                begun: ago(3600),
+                joined: vec![joined("r2", 60), joined("r3", 30)],
+                gate: gate.into(),
+                ..spec("r1")
+            };
+            write(&dir.join(SPEC), &old).unwrap();
+            ask_and_go(data, &spec("r3"), &slow("{}")).await;
+            let now: Spec = read(&dir.join(SPEC)).unwrap();
+            assert_eq!(now.request, "r3");
+            let names: Vec<_> = now.joined.iter().map(|j| j.request.as_str()).collect();
+            assert_eq!(names, if kept { vec!["r1", "r2"] } else { vec![] });
+            assert_eq!(asked(data, "r1"), old.asked.filter(|_| kept));
+            assert_eq!(asked(data, "r2"), old.joined[0].asked.filter(|_| kept));
+            if kept {
+                ended(data).await;
+                follow(data, "r1", &never).await.unwrap();
+                follow(data, "r2", &never).await.unwrap();
+            }
+        }
+    }
+
+    /// A directory that stays would be read again, so nothing starts beside what it says.
+    #[tokio::test]
+    async fn a_result_that_cannot_be_removed_refuses_and_is_not_taken() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let dir = begun(data.path(), ago(0));
+        let rights = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let update = serde_json::json!({ "error": "waits", "update_first": "/lock" });
+        for (result, request) in [("{}".to_string(), "r2"), (update.to_string(), "r1")] {
+            std::fs::write(dir.join(RESULT), result).unwrap();
+            rights(0o555);
+            // Root writes all the same.
+            if std::fs::write(dir.join("probe"), "").is_ok() {
+                return rights(0o755);
+            }
+            let ran = follow(data.path(), request, &never).await;
+            let dropped = forget(data.path(), &spec("r1"), None).await;
+            rights(0o755);
+            let err = format!("{:#}", ran.unwrap_err());
+            assert!(err.contains(dir.to_str().unwrap()), "{err}");
+            assert_eq!(
+                dropped.is_err(),
+                request == "r2",
+                "only a green one is judged"
+            );
+        }
     }
 
     /// Two callers judged one kept result; the first ran the gate again.

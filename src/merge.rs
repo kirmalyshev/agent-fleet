@@ -3534,6 +3534,24 @@ esac
         commit("other");
         sh(&co, &["push", "-q", "origin", "HEAD:main"]);
         again(kept(json!({ "base": base })).await);
+        // Such a result that cannot be removed refuses the merge, once, and is not taken.
+        use std::os::unix::fs::PermissionsExt;
+        let rights = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
+        std::fs::write(dir.join("result.json"), json!({ "base": base }).to_string()).unwrap();
+        rights(0o555);
+        // Root removes it all the same.
+        let bound = std::fs::write(dir.join("probe"), "").is_err();
+        let ran = detach.run_gate(&a, "gate.sh", "main", &head, &|_| {});
+        let ran = tokio::time::timeout(Duration::from_secs(60), ran).await;
+        if bound {
+            rights(0o755);
+            let e = format!("{:#}", ran.expect("it went on for ever").unwrap_err());
+            assert!(e.contains(dir.to_str().unwrap()), "{e}");
+        }
     }
 
     /// What else is so when a gate ends while its host is away.
