@@ -67,7 +67,6 @@ pub(crate) mod pr;
 mod prompts;
 mod proofs;
 mod proposals;
-#[cfg(test)]
 pub(crate) mod repeats;
 mod restarts;
 mod retire;
