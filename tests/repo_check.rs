@@ -15,7 +15,10 @@ const JOBS: [&str; 4] = [
     "list what is left",
 ];
 const SCRIPTS: [&str; 4] = ["ready", "retire", "clean", "left"];
-const HINT: &str = "agent-fleet repo sample team/app";
+const HINT: &str = "One of your agents can look: agent-fleet repo sample team/app";
+const DOUBT: &str = "The fleet does not know whether team/app has commands for ";
+const DEV_CLEAN: &str = "not used by the fleet: `./dev clean` seems to be there, not tried";
+const DEV: &str = "#!/bin/sh\ncase $1 in\n  clean) ;;\nesac\n";
 
 fn run(t: &Path, program: &str, args: &[&str]) -> String {
     let out = Command::new(program)
@@ -88,7 +91,7 @@ fn a_repository_with_nothing_is_not_known_and_not_judged() {
         for job in JOBS {
             assert!(of(said, job).starts_with("not known. "), "{said}");
         }
-        assert!(said.contains(HINT), "{said}");
+        assert!(said.contains(&format!("{DOUBT}these. {HINT}")), "{said}");
         for untrue in ["only reads", "nobody has looked", "scripts:"] {
             assert!(!said.contains(untrue), "{said}");
         }
@@ -130,7 +133,7 @@ fn a_broken_one_stands_out_beside_an_unknown_one() {
     for job in [JOBS[0], JOBS[3]] {
         assert!(of(&said, job).starts_with("not known. "), "{said}");
     }
-    assert!(said.contains(HINT), "{said}");
+    assert!(said.contains(&format!("{DOUBT}the rest. {HINT}")), "{said}");
 }
 
 #[test]
@@ -168,4 +171,41 @@ fn the_unedited_samples_are_not_used() {
         assert_eq!(of(&said, job), "still the unedited sample, not used");
     }
     assert!(said.contains(HINT), "{said}");
+}
+
+#[test]
+fn a_dev_clean_that_was_seen_is_named_and_not_called_unknown() {
+    let d = repo();
+    let t = d.path();
+    put(t, "dev", DEV, 0o755);
+    commit(t);
+    let said = fleet(t, &["repo", "check"]);
+    assert_eq!(of(&said, JOBS[2]), DEV_CLEAN);
+    assert!(said.contains(&format!("{DOUBT}the rest. {HINT}")), "{said}");
+    fleet(t, &["repo", "sample", "--write"]);
+    commit(t);
+    let said = fleet(t, &["repo", "check"]);
+    assert_eq!(of(&said, JOBS[2]), DEV_CLEAN, "beside the sample");
+}
+
+#[test]
+fn where_only_the_dev_clean_is_open_an_agent_can_look_and_nothing_is_doubted() {
+    let d = repo();
+    let t = d.path();
+    put(t, "dev", DEV, 0o755);
+    for s in ["ready", "retire", "left"] {
+        put(t, &format!(".agent-fleet/{s}.sh"), "#!/bin/sh\n", 0o755);
+    }
+    commit(t);
+    let said = fleet(t, &["repo", "check"]);
+    assert_eq!(of(&said, JOBS[2]), DEV_CLEAN);
+    assert!(said.lines().any(|l| l == HINT), "{said}");
+    assert!(!said.contains(DOUBT), "{said}");
+    // The fleet's own use of it wins over what was seen.
+    let toml = "[sweep]\nclean = [\"./dev\", \"clean\"]\n";
+    put(t, ".agent-fleet/fleet.toml", toml, 0o644);
+    commit(t);
+    let said = fleet(t, &["repo", "check"]);
+    assert_eq!(of(&said, JOBS[2]), "uses ./dev clean");
+    assert!(!said.contains(HINT), "{said}");
 }

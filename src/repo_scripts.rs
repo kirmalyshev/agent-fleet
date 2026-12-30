@@ -73,6 +73,8 @@ pub enum Found {
     Uses(String),
     Unusable(String),
     Sample,
+    /// The repository's `./dev clean`, seen (`dev_cleans`) and not used by the fleet.
+    DevClean,
     /// The fleet has no command for it. Whether the repository has one is not known.
     Unknown,
 }
@@ -149,15 +151,11 @@ fn missing_program(script: &Path, path: Option<std::ffi::OsString>) -> Option<St
     (!found).then(|| program.to_string())
 }
 
-/// Where a repository's own scripts are explained.
-pub const SCRIPTS_GUIDE: &str =
-    "https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#a-repositorys-own-scripts";
-
 /// The word for a script that is there and cannot be used.
 pub const BROKEN: &str = "scripts: broken";
 
 /// What `repo ls` and `dev ls` say of a repository with neither `retire` nor `clean` (#1891).
-pub const NO_CLEANUP: &str = "no cleanup the fleet knows of: only the folder goes \
+pub const NO_CLEANUP: &str = "no cleanup the fleet uses: only the folder goes \
      (https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#a-repositorys-own-scripts)";
 
 /// One word for a repository, for `repo ls`.
@@ -193,6 +191,11 @@ pub async fn check_all(checkout: &Path, machine: Option<&Path>) -> Vec<(Script, 
             Some(Ok((c, _))) => check(checkout, Some(c), s).await,
             _ => check(checkout, None, s).await,
         };
+        let is_open = matches!(f, Found::Sample | Found::Unknown);
+        let f = match s {
+            Script::Clean if is_open && dev_cleans(checkout) => Found::DevClean,
+            _ => f,
+        };
         found.push((s, f));
     }
     found
@@ -217,6 +220,9 @@ pub fn report(repo: &str, found: &[(Script, Found)]) -> String {
             Found::Uses(command) => format!("uses {command}"),
             Found::Unusable(why) => format!("! cannot be used: {}", one_line(why)),
             Found::Sample => "still the unedited sample, not used".to_string(),
+            Found::DevClean => {
+                "not used by the fleet: `./dev clean` seems to be there, not tried".to_string()
+            }
             Found::Unknown => format!("not known. {}", s.without()),
         };
         out += &format!("  {:<29} {says}\n", s.job());
@@ -227,10 +233,13 @@ pub fn report(repo: &str, found: &[(Script, Found)]) -> String {
             true => "these",
             false => "the rest",
         };
-        out += &format!(
-            "Whether {repo} has commands for {which} is not known to the fleet.\n\
-             To have one of your agents look into it: agent-fleet repo sample {repo}\n"
-        );
+        out += &format!("The fleet does not know whether {repo} has commands for {which}. ");
+    }
+    if found
+        .iter()
+        .any(|(_, f)| is_open(f) || *f == Found::DevClean)
+    {
+        out += &format!("One of your agents can look: agent-fleet repo sample {repo}\n");
     }
     out
 }
@@ -619,7 +628,7 @@ mod tests {
         let found = check_all(d.path(), Some(machine.path())).await;
         let said = report("o/r", &found);
         assert!(said.contains("fleet.toml cannot be read"), "{said}");
-        assert_eq!(said.lines().count(), 6, "one line for each job: {said}");
+        assert_eq!(said.lines().count(), 5, "one line for each job: {said}");
         assert!(!said.contains(" | "), "the drawing of the place: {said}");
         assert_eq!(word(&found), "scripts: broken");
     }

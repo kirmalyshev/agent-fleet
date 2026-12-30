@@ -152,9 +152,9 @@ fn sample_says(repo: &str, whom: &str, ready: &crate::repo_scripts::Found) -> St
             .to_string(),
     };
     format!(
-        "Starting an agent on {repo}: {whom}. It works in a new worktree, where {first}. It is \
-         asked to change nothing and to run none of the repository's commands, to report and \
-         propose, and to build only what you accept, in a draft pull request. It is only asked: \
+        "This starts an agent on {repo}: {whom}. It works in a new worktree, where {first}. It is \
+         asked to look first: change nothing, run none of the repository's commands, report and \
+         propose. Then it builds only what you accept, in a draft pull request. It is only asked: \
          nothing holds it to that."
     )
 }

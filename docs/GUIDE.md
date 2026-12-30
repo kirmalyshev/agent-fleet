@@ -725,7 +725,8 @@ clean up after a worktree, clean leftovers, list what is left. For each it names
 fleet uses (a key of `fleet.toml` or the script), or says why it cannot be used (the line has a
 `!`), or that it is still the unedited sample. "Not known" means that the fleet
 uses no command for the job, and what it does without: the repository may have one all the same,
-in a Makefile or its package scripts, and `repo sample` has an agent look. `repo ls` says it in a
+in a Makefile or its package scripts, and `repo sample` has an agent look. A `clean` of `./dev` is
+the one command it looks for itself, and names as not used. `repo ls` says it in a
 word, and `repo add` prints the same lines. It runs none of them.
 It also takes the checkout you stand in, so a repository a host serves through `--repo` alone is
 checked from its checkout.
