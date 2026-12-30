@@ -5062,7 +5062,7 @@ command. The review backlog does not hold it. It is refused before anything is w
 PR's author; and with `--branch` or `--in-place`, so its tree never holds the PR's head. It is also
 refused, a queued one's retry too, when the target is not the PR's repository and the chosen host serves that one and can start the reviewer there, which
 `review::route` answers as for a reviewer the host starts itself (#2882): the refusal names the command that works, and where the PR's
-repository has no such review profile or its fleet.toml does not load, the spawn goes on and one line says why. Before
+repository has no such review profile, its fleet.toml does not load, or this machine has no checkout of it to read, the spawn goes on and one line says why. Before
 anything is written, the agent name (`--name`, or the one derived from the profile prefix) must
 pass herdr's rule — a lowercase letter first, then only lowercase letters, digits, `-` or `_`,
 1-32 characters — or the spawn is refused with the rule and an example (`r-1154, not r-1.1.54`)

@@ -1599,6 +1599,25 @@ fn a_reviewer_gets_no_tree_of_another_repository_where_the_host_serves_the_prs()
     fleet.post(1, "host:h", "host.health", health(2000000000, &both), None);
     let run = "h serves other/repo, and a reviewer's tree belongs to the repository it reviews; \
                run `agent-fleet spawn other/repo --reviews other/repo#7` and add your other flags";
+    // No checkout of the PR's repository here: nobody knows that the other command would work.
+    let (code, err) = retry();
+    assert!(
+        code == Some(75) && !err.contains("no checkout of other/repo"),
+        "said once: {err}"
+    );
+    let other = fleet.home.path().join("other");
+    std::fs::create_dir_all(other.join(".agent-fleet")).unwrap();
+    let has = |profile: &str| {
+        let toml = format!(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.{profile}]\nkind = \"devin\"\nprefix = \"f-\"\n[[rules]]\nprofile = \"{profile}\"\n"
+        );
+        std::fs::write(other.join(".agent-fleet/fleet.toml"), toml).unwrap();
+    };
+    has("opus");
+    let cfg = fleet.home.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let repos = format!("[repos]\n\"other/repo\" = {:?}\n", other.to_str().unwrap());
+    std::fs::write(cfg.join("fleet.toml"), repos).unwrap();
     let (code, err) = retry();
     assert!(code == Some(1) && err.contains(run), "{code:?} {err}");
     // Somebody has the review: nobody is sent to start a second one elsewhere.
@@ -1635,21 +1654,31 @@ fn a_reviewer_gets_no_tree_of_another_repository_where_the_host_serves_the_prs()
     let ours = fleet.home.path().join("repo/.agent-fleet/fleet.toml");
     let toml = std::fs::read_to_string(&ours).unwrap();
     std::fs::write(&ours, toml.replace("session = \"s\"", "session = \"p\"")).unwrap();
-    // The PR's repository is here and has no such profile.
-    let other = fleet.home.path().join("other");
-    std::fs::create_dir_all(other.join(".agent-fleet")).unwrap();
-    let toml = "session = \"s\"\nbrief = \"b.md\"\n[profiles.fast]\nkind = \"devin\"\nprefix = \"f-\"\n[[rules]]\nprofile = \"fast\"\n";
-    std::fs::write(other.join(".agent-fleet/fleet.toml"), toml).unwrap();
-    let cfg = fleet.home.path().join("cfg");
-    std::fs::create_dir_all(&cfg).unwrap();
-    let repos = format!("[repos]\n\"other/repo\" = {:?}\n", other.to_str().unwrap());
-    std::fs::write(cfg.join("fleet.toml"), repos).unwrap();
-    let out = fleet.spawn(lead, &typed);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{err}");
-    let why = "gets a tree of o/r, though h serves other/repo: the fleet.toml of other/repo has no review profile `opus`";
-    assert_eq!(err.matches(why).count(), 1, "{err}");
-    assert!(!none(&fleet.state()["spawns"]), "{err}");
+    // It goes on, and one line says why, where the PR's repository has no such profile and where
+    // it is not on this machine.
+    for (name, why) in [
+        (
+            "o-none",
+            "the fleet.toml of other/repo has no review profile `opus`",
+        ),
+        (
+            "o-unknown",
+            "this machine has no checkout of other/repo, so it is not known",
+        ),
+    ] {
+        if name == "o-none" {
+            has("fast");
+        } else {
+            std::fs::remove_file(cfg.join("fleet.toml")).unwrap();
+        }
+        let out = fleet.spawn(lead, &[&typed[..], &["--name", name]].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        let line = format!("gets a tree of o/r, though h serves other/repo: {why}");
+        assert_eq!(err.matches(&line).count(), 1, "{err}");
+        let state = fleet.state().to_string();
+        assert!(state.contains(&format!("agent:h/p/{name}")), "{state}");
+    }
 }
 
 /// #1830: `--give-up --host` asks as the pane's own agent whatever `--as` says, since who asks is

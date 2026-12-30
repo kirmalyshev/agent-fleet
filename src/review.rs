@@ -1167,7 +1167,7 @@ pub enum Belongs {
 
 /// Asked of `route`, as for a reviewer the host starts by itself (#2882). `asked`: the repository
 /// of the spawn, and its profile `rv` there. `checkouts`: this machine's, where the PR
-/// repository's fleet.toml is read; with none of it here only the host's report speaks.
+/// repository's fleet.toml is read: a host's report names no profiles.
 pub fn belongs(
     s: &State,
     host: &str,
@@ -1182,7 +1182,9 @@ pub fn belongs(
         return Belongs::Here;
     };
     let Some((slug, dir)) = checkouts.iter().find(|(r, _)| same(r)) else {
-        return Belongs::ThePrs(served.clone());
+        return Belongs::HereSince(format!(
+            "this machine has no checkout of {served}, so it is not known whether it can start a reviewer"
+        ));
     };
     let repos = match load(dir, machine) {
         Ok((repo, _)) => BTreeMap::from([(slug.clone(), repo)]),
@@ -3912,7 +3914,13 @@ mod tests {
         assert_eq!(ask("h", "OTHER/repo", &here), Belongs::Here, "the PR's own");
         assert_eq!(ask("far", "o/r", &here), Belongs::Here, "not served there");
         assert_eq!(ask("new", "o/r", &here), Belongs::Here, "no report yet");
-        assert_eq!(ask("h", "o/r", &BTreeMap::new()), prs, "no checkout here");
+        let Belongs::HereSince(why) = ask("h", "o/r", &BTreeMap::new()) else {
+            panic!("refused without knowing that the command it names works");
+        };
+        assert!(
+            why.starts_with("this machine has no checkout of Other/Repo"),
+            "{why}"
+        );
 
         let since = |toml: &str| {
             std::fs::write(&file, toml).unwrap();

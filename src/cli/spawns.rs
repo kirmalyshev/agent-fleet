@@ -261,9 +261,8 @@ fn review_belongs_here(
     use crate::review::Belongs;
     let (on, typed) = at;
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
-    let checkouts = (machine.as_deref())
-        .and_then(|m| crate::fleet_config::registered(m).ok())
-        .unwrap_or_default();
+    let checkouts =
+        crate::fleet_config::served(&ctx.paths.dir, machine.as_deref()).unwrap_or_default();
     match crate::review::belongs(s, on, asked, slug, &checkouts, machine.as_deref()) {
         Belongs::Here => {}
         Belongs::HereSince(why) if !said => eprintln!(
