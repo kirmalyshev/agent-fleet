@@ -2186,7 +2186,8 @@ lead of the repository, else whoever the maker's tells escalate to. A tree carde
 was there to ask is asked about once somebody is. A tree in use goes on no card: one with something other than a shell
 running in it, or whose `worktree.state` changed in the last hour. A tree from before the fleet, or
 of unknown age (#2968), is asked of no agent and is on no such card. An answer to a card that still
-lists one counts for a day: given up there, an agent may remove it. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up` (from another
+lists one counts: given up there, an agent may remove it for a day, and `doctor` names one that still
+stands. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up` (from another
 machine with `--host <host>`, which writes `giveup.requested` and waits for the answer),
 on the tree's host: `ownerless.json` stands in for the proof that the fleet made the tree. It
 takes the operator's answer, the one asked about the tree, or the root coordinator; the tree must
@@ -2211,10 +2212,13 @@ proofs of the idle-tree rule let go but its age, less those answered on the card
 line `- <name>: <path>` for each, as many as half an event holds; `options` are
 `Keep — you are not asked again` and `Delete — these <n> only`. The host keeps it in `old-trees.json`
 in its data directory (states and table: `Card` in `src/old_trees.rs`), written before the card is sent,
-with each tree's path, time of making and tip; what was not sent goes again under the same event id.
-Only the Delete option word for word, answered by a person and no longer held, removes. The host does it
+with each tree's path, where that led, its time of making and tip; what was not sent goes again under the same event id.
+Only the Delete option word for word, as that card had it, answered by a person and no longer held,
+removes; the hub cannot tell a press from the same line typed. For any other words the coordinator's
+`ANSWER` tell says that nothing was deleted, names the paths and the two ways left (the hub writes it
+with the answer), and the board shows the card for as long as the hub has it, to change the answer. The host does it
 itself, tree by tree: it reads the answer again before each and right before the removal, and proves the
-tree again. One with another tip or time of making, or used since, stays. While it stands in the file as
+tree again. One with another tip or time of making, used since, or whose path is a link by then, stays. While it stands in the file as
 to be removed, `retire` takes the yes too. A changed answer counts until every tree was looked at; a
 withdrawn card, or an answer the state no longer holds, ends it. When something stayed the root
 coordinator gets an `OWNERLESS` tell, `ref` the card. A file that cannot be read is no yes and raises no

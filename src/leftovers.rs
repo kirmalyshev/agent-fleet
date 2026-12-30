@@ -24,7 +24,8 @@ const ANSWER_IN: Duration = Duration::minutes(30);
 /// The least time between two cards nobody answered: a tree that joins waits for it, and a card
 /// somebody else withdrew does not come straight back.
 const CARD_EVERY: Duration = Duration::hours(1);
-/// How long a tree the operator gave up may still stand before it is on a card again.
+/// How long a tree the operator gave up may still stand before it is on a card again, and how
+/// long that lets one from before the fleet go.
 const GIVEN_UP_FOR: Duration = Duration::days(1);
 /// A tree younger than this may still get its mark from the hook that saw it made.
 const SETTLE: Wait = Wait::from_secs(15 * 60);
@@ -102,10 +103,11 @@ pub struct Tree {
     pub maker: Option<String>,
     /// Who answers for the likely maker's task: asked when the maker does not.
     pub lead: Option<String>,
-    /// It goes on no card of this file's: somebody is using it, or it is from before the fleet
-    /// and has a card of its own (`old`). It keeps its place, so an answer to a card that still
-    /// lists it counts.
+    /// Somebody is using it: it goes on no card.
     pub busy: bool,
+    /// It is from before the fleet and has a card of its own (`old`). It keeps its place here, so
+    /// an answer to a card that still lists it counts.
+    pub old: bool,
 }
 
 /// The host's latest card.
@@ -203,7 +205,7 @@ pub fn plan(
                 Some(other.then(lead).flatten().unwrap_or(carded))
             }
             Some(Stage::Lead { at, .. }) if due(at) => Some(carded),
-            Some(Stage::GivenUp { at }) if now - *at >= GIVEN_UP_FOR => Some(carded),
+            Some(Stage::GivenUp { at }) if !t.old && now - *at >= GIVEN_UP_FOR => Some(carded),
             _ => None,
         };
         let Some((stage, ask)) = next else {
@@ -223,7 +225,8 @@ pub fn plan(
         .trees
         .iter()
         .filter(|(p, s)| {
-            matches!(s, Stage::Card { .. }) && trees.iter().any(|t| t.path == **p && !t.busy)
+            matches!(s, Stage::Card { .. })
+                && trees.iter().any(|t| t.path == **p && !t.busy && !t.old)
         })
         .map(|(p, _)| p.clone())
         .take(LISTED)
@@ -304,7 +307,9 @@ fn may_on_record(
     {
         return Err(format!("{tree} has an owner now, or is not in the scan"));
     }
-    let persons_yes = matches!(stage, Some(Stage::GivenUp { .. }));
+    // On a tree from before the fleet, which no card lists again, the give up stands for a day.
+    let persons_yes =
+        matches!(stage, Some(Stage::GivenUp { at }) if Utc::now() - *at < GIVEN_UP_FOR);
     match crate::retire::needs_yes(s, host, data_dir, &tree) {
         Some(why) if !persons_yes => Err(why),
         _ => Ok(persons_yes),
@@ -930,7 +935,8 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 path: w.state.path.clone(),
                 maker,
                 lead,
-                busy: busy(s, w, now) || crate::retire::old_here(s, name, &w.state.path).is_some(),
+                busy: busy(s, w, now),
+                old: crate::retire::old_here(s, name, &w.state.path).is_some(),
             }
         })
         .collect();
@@ -997,6 +1003,7 @@ mod tests {
             maker: maker.map(Into::into),
             lead: lead.map(Into::into),
             busy: false,
+            old: false,
         }
     }
 
@@ -1696,6 +1703,8 @@ mod tests {
             assert!(!goes(to_lead(), LEAD).await && !goes(to_lead(), ROOT).await);
             assert!(!goes(card(), ROOT).await);
             assert!(goes(Stage::GivenUp { at: now }, ROOT).await);
+            let at = now - GIVEN_UP_FOR;
+            assert!(!goes(Stage::GivenUp { at }, ROOT).await);
             // A path is one place on one host: only this host's own spawn made the tree here.
             let needs = |from| {
                 let (_d, tree, s, _) = asked(Some(from));
@@ -1718,7 +1727,7 @@ mod tests {
     fn an_old_tree_leaves_the_card_and_an_answer_to_the_card_that_listed_it_counts() {
         let now = Utc::now();
         let old = |path: &str| Tree {
-            busy: true,
+            old: true,
             ..tree(path, None, None)
         };
         let trees = [old("/w/a"), tree("/w/b", None, None), old("/w/c")];
@@ -1748,6 +1757,10 @@ mod tests {
         // One the person gave up on the old card may still go.
         let given = card("c1", &all, Some("give up 1"));
         let (_, after) = plan(&trees, ledger(past), Some(&given), now);
+        assert_eq!(after.trees["/w/a"], Stage::GivenUp { at: now });
+        // It stays so, for `doctor`: it comes back on no card.
+        let (steps, after) = plan(&trees[..1], after, None, now + GIVEN_UP_FOR * 2);
+        assert_eq!(steps, []);
         assert_eq!(after.trees["/w/a"], Stage::GivenUp { at: now });
     }
 

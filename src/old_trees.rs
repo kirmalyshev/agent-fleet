@@ -16,12 +16,13 @@ use crate::state::{Ask, AskState, State};
 const FILE: &str = "old-trees.json";
 /// The options of the card; an answer is one of them, or the person's own words.
 const KEEP: &str = "Keep — you are not asked again";
-const DELETE: &str = "Delete — ";
 
 /// One tree of the card as it was when the card was made. One that differs now stays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Tree {
     pub path: String,
+    /// Where the path led to then, every link followed.
+    pub real: String,
     /// The main checkout it belongs to.
     pub repo: String,
     pub made: DateTime<Utc>,
@@ -43,33 +44,51 @@ pub(crate) struct Judged {
     pub stayed: Vec<Stayed>,
 }
 
-/// The card. No file: none was raised yet. `card` is the id of its `ask.raised`.
+/// The card as it was sent: the id of its `ask.raised`, and the option that deletes. A later
+/// version of the program may word it otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Raised {
+    pub id: String,
+    pub delete: String,
+}
+
+impl Raised {
+    pub(crate) fn new(trees: usize) -> Self {
+        let [_, delete] = options(trees);
+        Self {
+            id: crate::event::new_id(),
+            delete,
+        }
+    }
+}
+
+/// The card. No file: none was raised yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Card {
     /// No answer yet. `sent`: the hub or the spool has it; until then it is sent again, with the
     /// same id, which the hub takes once.
     Asked {
-        card: String,
+        card: Raised,
         trees: Vec<Tree>,
         sent: bool,
     },
     /// The person said "Delete": `left` are still to be looked at.
     Deleting {
-        card: String,
+        card: Raised,
         left: Vec<Tree>,
         judged: Judged,
     },
     /// "Keep", or words of their own. The person may still change it to "Delete".
     Kept {
-        card: String,
+        card: Raised,
         left: Vec<Tree>,
         judged: Judged,
     },
     /// The card was taken back, or its answer is on no record any more.
-    Withdrawn { card: String, judged: Judged },
+    Withdrawn { card: Raised, judged: Judged },
     /// Each tree was looked at after the "Delete".
-    Done { card: String, judged: Judged },
+    Done { card: Raised, judged: Judged },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +105,7 @@ pub(crate) enum Move {
 /// The transition table: a pair it does not list is refused. No I/O, no clock.
 pub(crate) fn next(from: &Card, m: &Move) -> Option<Card> {
     use {Card as C, Move as M};
-    let card = from.card().to_string();
+    let card = from.card().clone();
     Some(match (from.clone(), m) {
         (
             C::Asked {
@@ -146,7 +165,7 @@ pub(crate) fn next(from: &Card, m: &Move) -> Option<Card> {
 }
 
 impl Card {
-    pub(crate) fn card(&self) -> &str {
+    pub(crate) fn card(&self) -> &Raised {
         match self {
             Card::Asked { card, .. }
             | Card::Deleting { card, .. }
@@ -199,20 +218,16 @@ pub(crate) fn cause(host: &str) -> String {
     format!("ownerless@{host}/before-fleet")
 }
 
-pub(crate) fn options(trees: usize) -> Vec<String> {
+/// The card's options: what keeps, and what deletes.
+pub(crate) fn options(trees: usize) -> [String; 2] {
     let these = match trees {
-        1 => "this 1 only".to_string(),
-        n => format!("these {n} only"),
+        1 => "this 1".to_string(),
+        n => format!("these {n}"),
     };
-    vec![KEEP.to_string(), format!("{DELETE}{these}")]
+    [KEEP.to_string(), format!("Delete — {these} only")]
 }
 
-/// Only the option itself, word for word: a "Delete" with words added may take some of it back.
-fn deletes(ask: &Ask, answer: &str) -> bool {
-    answer.starts_with(DELETE) && ask.options.iter().any(|o| o == answer)
-}
-
-/// What stands on the card with id `card` now.
+/// What stands on the card now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Said {
     /// No answer, or one that can still be taken back.
@@ -225,8 +240,10 @@ pub(crate) enum Said {
     NoCard,
 }
 
-pub(crate) fn said(s: &State, host: &str, card: &str) -> Said {
-    let Some(a) = s.asks.get(card) else {
+/// Only the option itself, word for word, is a "Delete": one with words added may take some of it
+/// back. The hub knows no press from the same line typed.
+pub(crate) fn said(s: &State, host: &str, card: &Raised) -> Said {
+    let Some(a) = s.asks.get(&card.id) else {
         return Said::NoCard;
     };
     if a.ask().cause.as_deref() != Some(cause(host).as_str()) {
@@ -234,7 +251,7 @@ pub(crate) fn said(s: &State, host: &str, card: &str) -> Said {
     }
     match a {
         AskState::Answered(a) if a.by.is_some() => Said::Nothing,
-        AskState::Answered(a) if deletes(&a.ask, &a.answer) => Said::Delete,
+        AskState::Answered(a) if a.answer == card.delete => Said::Delete,
         AskState::Answered(_) => Said::Keep,
         AskState::Withdrawn(_) => Said::Withdrawn,
         AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => Said::Nothing,
@@ -246,6 +263,19 @@ pub(crate) fn made(path: &str) -> Option<DateTime<Utc>> {
     crate::scan::first_made(path).map(Into::into)
 }
 
+impl Tree {
+    /// Why the path is not the tree the person saw on the card: it leads elsewhere, or another
+    /// tree stands there.
+    pub(crate) fn another(&self) -> Option<&'static str> {
+        let link = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
+        if link(&self.path) || crate::scan::real(&self.path) != self.real {
+            return Some("its path is a link to another place now");
+        }
+        (made(&self.path) != Some(self.made))
+            .then_some("it is another worktree than the one on the card")
+    }
+}
+
 /// Whether a person's "Delete" on this host's card lets the tree at `path` go: it is still to be
 /// looked at, it is the tree they saw, and the answer stands now.
 pub(crate) fn yes(s: &State, host: &str, data_dir: &Path, path: &str) -> bool {
@@ -253,26 +283,52 @@ pub(crate) fn yes(s: &State, host: &str, data_dir: &Path, path: &str) -> bool {
         return false;
     };
     let real = crate::scan::real(path);
-    left.iter()
-        .any(|t| crate::scan::real(&t.path) == real && made(path) == Some(t.made))
+    left.iter().any(|t| t.real == real && t.another().is_none())
         && said(s, host, &card) == Said::Delete
 }
 
-/// What the coordinator, who hears every answer to a host's card, is told of this one.
-pub(crate) fn order(ask: &Ask, answer: &str) -> Option<String> {
+/// The room for the worktrees' paths in the coordinator's tell.
+const TOLD: usize = 16 * 1024;
+
+/// What the coordinator, who hears every answer to a host's card, is told of this one; `prior`:
+/// the answer it replaces. An answer in the person's own words never ends in silence: the card
+/// comes once, and one who typed "Delete" would believe the folders are gone.
+pub(crate) fn order(ask: &Ask, prior: Option<&str>, answer: &str) -> Option<String> {
     let ours = |c: &str| c.starts_with("ownerless@") && c.ends_with("/before-fleet");
     ask.cause.as_deref().filter(|c| ours(c))?;
-    let text = if deletes(ask, answer) {
-        "The host removes these worktrees itself, each after a new check: nobody else does \
-         anything. It tells you which stayed."
-    } else if answer == KEEP {
-        "They stay: nobody does anything."
-    } else {
-        "An answer in their own words deletes nothing: the worktrees stay. If the operator wants \
-         some gone, tell them that they change the answer on the card to Delete, or remove one \
-         with `git worktree remove <path>`. No agent removes one."
+    let [keep, delete] = ask.options.as_slice() else {
+        return None;
     };
-    Some(text.to_string())
+    if answer == delete {
+        let text = "The host removes these worktrees itself, each after a new check: nobody else \
+                    does anything. It tells you which stayed.";
+        return Some(text.into());
+    }
+    let done = match prior == Some(delete) {
+        true => "The removal stops: what still stands stays, what had gone before is gone.",
+        false => "NOTHING WAS DELETED.",
+    };
+    if answer == keep {
+        return Some(format!("{done} Nobody does anything."));
+    }
+    let mut text = format!(
+        "{done} An answer in their own words deletes nothing, only the card's option \"{delete}\" \
+         does. Tell the operator so now, and that two ways are left: for a day this card still \
+         stands in the Inbox, where Change and then that option deletes; or they run `git worktree \
+         remove <path>` themselves. No agent removes one. The worktrees of the card:"
+    );
+    let paths = ask.context.as_deref().unwrap_or_default().lines();
+    let paths: Vec<&str> = paths.filter(|l| l.starts_with("- ")).collect();
+    let mut room = TOLD;
+    for (n, line) in paths.iter().enumerate() {
+        if line.len() > room {
+            text += &format!("\n- and {} more, on the card", paths.len() - n);
+            break;
+        }
+        room -= line.len();
+        text += &format!("\n{line}");
+    }
+    Some(text)
 }
 
 #[cfg(test)]
@@ -283,9 +339,18 @@ pub(crate) mod tests {
     fn tree(path: &str) -> Tree {
         Tree {
             path: path.into(),
+            real: path.into(),
             repo: "/co".into(),
             made: DateTime::from_timestamp(1_000_000, 0).unwrap(),
             tip: "a".into(),
+        }
+    }
+
+    /// The card "c" about two trees.
+    fn raised() -> Raised {
+        Raised {
+            id: "c".into(),
+            delete: delete(2),
         }
     }
 
@@ -335,7 +400,7 @@ pub(crate) mod tests {
     fn the_table_lists_every_legal_move_and_no_other() {
         let (a, b) = (tree("/a"), tree("/b"));
         let both = vec![a.clone(), b.clone()];
-        let card = || "c".to_string();
+        let card = raised;
         let none = Judged::default;
         let gone = || Judged {
             gone: vec!["/a".into()],
@@ -447,21 +512,39 @@ pub(crate) mod tests {
         };
         let delete = delete(2);
         assert_eq!(delete, "Delete — these 2 only");
-        assert_eq!(said(&on("h", None), "h", "c"), Said::Nothing);
-        assert_eq!(said(&on("h", Some(&delete)), "h", "c"), Said::Delete);
+        assert_eq!(said(&on("h", None), "h", &raised()), Said::Nothing);
+        assert_eq!(said(&on("h", Some(&delete)), "h", &raised()), Said::Delete);
         for words in [
             KEEP,
             "Delete",
-            "delete them all",
+            "delete",
+            "Delete.",
+            "Delete only shop-login",
+            "Delete — ",
+            "delete — these 2 only",
             "Delete — these 3 only",
             &format!("{delete} — but not the second"),
         ] {
-            assert_eq!(said(&on("h", Some(words)), "h", "c"), Said::Keep, "{words}");
+            assert_eq!(
+                said(&on("h", Some(words)), "h", &raised()),
+                Said::Keep,
+                "{words}"
+            );
         }
         let s = on("h", Some(&delete));
-        assert_eq!(said(&s, "h", "other"), Said::NoCard);
+        assert_eq!(
+            said(
+                &s,
+                "h",
+                &Raised {
+                    id: "other".into(),
+                    ..raised()
+                }
+            ),
+            Said::NoCard
+        );
         // The same path may stand on another host.
-        assert_eq!(said(&s, "other", "c"), Said::NoCard);
+        assert_eq!(said(&s, "other", &raised()), Said::NoCard);
 
         // The board holds a press for some seconds, and an answer in force while it is changed.
         let held = |answer: &str, replaces: Option<&str>| {
@@ -478,12 +561,12 @@ pub(crate) mod tests {
         let press = held(&delete, None);
         write_event(&mut s, "", ActorKind::Human, press, Some("c"));
         assert!(matches!(s.asks["c"], AskState::Pending(_)));
-        assert_eq!(said(&s, "h", "c"), Said::Nothing);
+        assert_eq!(said(&s, "h", &raised()), Said::Nothing);
         let mut s = on("h", Some(&delete));
         let change = held(KEEP, Some(&delete));
         write_event(&mut s, "", ActorKind::Human, change, Some("c"));
         assert!(matches!(s.asks["c"], AskState::Pending(_)));
-        assert_eq!(said(&s, "h", "c"), Said::Nothing);
+        assert_eq!(said(&s, "h", &raised()), Said::Nothing);
 
         // An agent's word is none.
         let mut s = on("h", Some(&delete));
@@ -491,7 +574,7 @@ pub(crate) mod tests {
             panic!()
         };
         a.by = Some("agent:h/s/lead".into());
-        assert_eq!(said(&s, "h", "c"), Said::Nothing);
+        assert_eq!(said(&s, "h", &raised()), Said::Nothing);
 
         let mut s = on("h", None);
         let back = Known::AskWithdrawn(AskWithdrawn {
@@ -500,7 +583,7 @@ pub(crate) mod tests {
             standing: None,
         });
         write_event(&mut s, "", ActorKind::Host, back, Some("c"));
-        assert_eq!(said(&s, "h", "c"), Said::Withdrawn);
+        assert_eq!(said(&s, "h", &raised()), Said::Withdrawn);
     }
 
     #[test]
@@ -508,7 +591,7 @@ pub(crate) mod tests {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(read(d.path()), Ok(None));
         let card = Card::Deleting {
-            card: "c".into(),
+            card: raised(),
             left: vec![tree("/a")],
             judged: Judged::default(),
         };
@@ -526,20 +609,64 @@ pub(crate) mod tests {
         assert!(read(d.path()).is_err());
     }
 
+    /// A program that words the option otherwise still knows the "Delete" of the card it finds.
     #[test]
-    fn the_coordinator_is_told_who_carries_an_answer_out() {
+    fn the_answer_is_compared_with_the_option_as_the_card_was_sent() {
         let mut s = State::default();
-        raise(&mut s, "h", "c", &[tree("/a")]);
+        raise(&mut s, "h", "c", &[tree("/a"), tree("/b")]);
+        answer(&mut s, "c", "Remove both");
+        assert_eq!(said(&s, "h", &raised()), Said::Keep);
+        let older = Raised {
+            delete: "Remove both".into(),
+            ..raised()
+        };
+        assert_eq!(said(&s, "h", &older), Said::Delete);
+    }
+
+    #[test]
+    fn the_coordinator_is_told_what_an_answer_did_and_what_is_left() {
+        let mut s = State::default();
+        raise(&mut s, "h", "c", &[tree("/w/a"), tree("/w/b")]);
         let ask = s.asks["c"].ask();
-        let order = |answer: &str| order(ask, answer).unwrap();
-        assert_eq!(delete(1), "Delete — this 1 only");
-        assert!(order(&delete(1)).contains("The host removes"));
-        assert!(order(KEEP).contains("They stay"));
-        assert!(order("the first one").contains("deletes nothing"));
+        let delete = delete(2);
+        assert!(
+            order(ask, None, &delete)
+                .unwrap()
+                .contains("The host removes")
+        );
+        let kept = order(ask, None, KEEP).unwrap();
+        assert_eq!(kept, "NOTHING WAS DELETED. Nobody does anything.");
+        for words in ["Delete", "delete only the first"] {
+            let text = order(ask, None, words).unwrap();
+            for want in [
+                "NOTHING WAS DELETED.",
+                "Tell the operator so now",
+                "- a: /w/a\n- b: /w/b",
+                "Change",
+                "git worktree remove <path>",
+                &delete,
+            ] {
+                assert!(text.contains(want), "{want}: {text}");
+            }
+        }
+        // Words over a Delete: some may have gone.
+        for words in [KEEP, "stop"] {
+            let text = order(ask, Some(&delete), words).unwrap();
+            assert!(
+                text.starts_with("The removal stops") && !text.contains("NOTHING"),
+                "{text}"
+            );
+        }
         let other = Ask {
             cause: Some("ownerless@h".into()),
             ..ask.clone()
         };
-        assert_eq!(super::order(&other, KEEP), None);
+        assert_eq!(order(&other, None, KEEP), None);
+        let long: Vec<Tree> = (0..400)
+            .map(|n| tree(&format!("/w/{n}/{}", "x".repeat(60))))
+            .collect();
+        raise(&mut s, "h", "long", &long);
+        let text = order(s.asks["long"].ask(), None, "Delete").unwrap();
+        assert!(text.len() < TOLD + 2048 && text.contains("more, on the card"));
     }
 }

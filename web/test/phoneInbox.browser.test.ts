@@ -129,6 +129,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       assert.equal(await shown.getByText('search', {exact: true}).count(), 1);
       assert.equal(await shown.getByText('/code/worktrees/', {exact: false}).filter({visible: true}).count(), 0);
       await more.click();
+      await soon(page, shown.getByRole('button', {name: 'all 5'}).waitFor());
       for (const n of names) await soon(page, shown.getByText(`/code/worktrees/${n}`, {exact: true}).waitFor());
     }, {hash: '#inbox/first'}));
 

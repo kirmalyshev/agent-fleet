@@ -690,8 +690,11 @@ the earliest:
 - **Delete** is for the worktrees of that card and no other. The host looks at each again right before
   it goes. One that changed since stays, and the coordinator and `agent-fleet doctor` say which and
   why. The branch stays; the files git ignores, such as `.env`, go with the folder.
-- **Keep**, no answer, or an answer in your own words: nothing goes, and you are not asked again. While
-  the board lets you change the answer, the new one counts: Keep stops a removal that is under way.
+- **Keep**, or no answer: nothing goes, and you are not asked again.
+- **An answer in your own words deletes nothing**, also "Delete" typed by hand: only the option itself
+  does. The coordinator gets your words with the paths, and tells you that nothing was deleted. The card
+  stays in the Inbox for a day more, where you can change the answer to the option.
+- A changed answer counts: Keep stops a removal that is under way, and what still stands stays.
 - One that was not ready that day, say with a commit not pushed, is on no card, ever. It stays, and
   `doctor` says how many there are.
 

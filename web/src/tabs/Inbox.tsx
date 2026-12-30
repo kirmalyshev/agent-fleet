@@ -162,11 +162,12 @@ const NAMED = 3;
 /** The worktrees from before the fleet: the first few by name, and all of them by their paths. */
 function OldTrees({words, trees}: NonNullable<ReturnType<typeof oldTrees>>) {
   const more = trees.length - NAMED;
+  const [isOpen, setOpen] = useState(false);
   return (
     <VStack gap={2}>
       <Paragraphs of={[[words], trees.slice(0, NAMED).map(tree => `- ${tree.name}`)]} />
       {more > 0 && (
-        <Collapsible chevronPosition="start" defaultIsOpen={false} trigger={<Text>{`and ${more} more`}</Text>}>
+        <Collapsible chevronPosition="start" isOpen={isOpen} onOpenChange={setOpen} trigger={<Text>{isOpen ? `all ${trees.length}` : `and ${more} more`}</Text>}>
           <VStack gap={0}>
             {trees.map(tree => (
               <Text key={tree.path} type="code" display="block" wordBreak="break-word">{tree.path}</Text>

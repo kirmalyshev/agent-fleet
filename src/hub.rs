@@ -1660,7 +1660,7 @@ impl Hub {
                 {
                     text = format!("{text} {order}");
                 }
-                if let Some(order) = crate::old_trees::order(open, answer) {
+                if let Some(order) = crate::old_trees::order(open, prior, answer) {
                     text = format!("{text} {order}");
                 }
                 event::COORDINATOR
@@ -8170,6 +8170,51 @@ console.log("ok");
         let _ = lead_asks(&mut h, "agent:h/s/root", Level::RootCoordinator);
         h.hand_on(chrono::Utc::now() + chrono::Duration::minutes(10));
         assert_eq!(told(&h, &ask).len(), 2);
+    }
+
+    /// #2968: a person who types "Delete" on the one card about the old worktrees is told that
+    /// nothing went. The tell is written with the answer, once, and waits for a coordinator.
+    #[test]
+    fn own_words_on_the_old_worktrees_card_wait_for_the_coordinator_and_say_nothing_went() {
+        use crate::old_trees::{Tree, options};
+        let mut h = hub();
+        let tree = Tree {
+            path: "/w/shop-login".into(),
+            real: "/w/shop-login".into(),
+            repo: "/co".into(),
+            made: chrono::Utc::now(),
+            tip: "a".into(),
+        };
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let card = Known::AskRaised(crate::leftovers::old::card("h", &[tree]));
+        let card = Envelope::new(host, "p", card);
+        let ask = card.id.clone();
+        let raw = serde_json::to_value(&card).unwrap();
+        h.submit(&raw).unwrap();
+        h.answer(&ask, "Delete", false, None).unwrap();
+        let tells = told(&h, &ask);
+        assert_eq!(tells.len(), 1);
+        let (to, _, text) = &tells[0];
+        assert_eq!(to, "coordinator");
+        assert!(text.starts_with("Delete ["), "{text}");
+        assert!(
+            text.contains("NOTHING WAS DELETED") && text.contains("/w/shop-login"),
+            "{text}"
+        );
+        // Nobody is up yet: it waits, and is there for the one who comes.
+        let waits = |h: &Hub| h.state.pending_for(event::COORDINATOR).0;
+        assert_eq!(waits(&h), 1);
+        let _ = lead_asks(&mut h, "agent:h/s/root", Level::RootCoordinator);
+        assert_eq!(waits(&h), 1);
+        // The same answer again is the same; the option itself, by Change, is the yes.
+        assert!(h.answer(&ask, "Delete", false, None).unwrap().duplicate);
+        assert_eq!(told(&h, &ask).len(), 1);
+        let [_, delete] = options(1);
+        h.answer(&ask, &delete, false, Some("Delete")).unwrap();
+        assert!(told(&h, &ask)[1].2.contains("The host removes"));
     }
 
     /// #1758: a held answer to a host's escalation can be taken back, and is sent otherwise.
