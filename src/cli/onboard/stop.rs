@@ -376,6 +376,21 @@ mod tests {
         };
         let said = render(&halt, &[], str::to_string);
         let tea = in_fleet(&said, "tea");
+        // #1901: a `next` that names the fleet already, as a refused `--no-service`'s does.
+        let back = "say yes with `agent-fleet setup --no-service --agreed services`";
+        let named = Halt {
+            person: true,
+            what: "w".into(),
+            next: in_fleet(back, "tea"),
+            then: Then::Setup,
+            whole: None,
+        };
+        let twice = render(&named, &[], |t| in_fleet(t, "tea"));
+        assert!(
+            twice.contains("`agent-fleet --instance tea setup --no-service"),
+            "{twice}"
+        );
+        assert!(!twice.contains("--instance tea --instance"), "{twice}");
         assert!(
             tea.contains("run `agent-fleet --instance tea setup --remove` first"),
             "{tea}"
