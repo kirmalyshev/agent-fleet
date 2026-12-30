@@ -206,6 +206,35 @@ pub struct Finding {
     pub detail: String,
 }
 
+/// The kinds a person must act on now: the rows of `FINDING_PLAIN` (`web/src/findings.ts`) that
+/// say `you`. The same test as above fails while the two differ.
+pub const ONLY_YOU: [&str; 17] = [
+    "panes",
+    "spool",
+    "battery",
+    "away",
+    "coordinator-unlisted",
+    "coordinator-unproved",
+    "coordinator-move",
+    "coordinator-seat",
+    "rotate",
+    "missing",
+    "program-refused",
+    "model-class",
+    "program-unknown",
+    "forge-broken",
+    "unproven",
+    "tick",
+    "bug",
+];
+
+impl Finding {
+    /// Only the person can fix it; every other finding the fleet or a lead handles.
+    pub fn only_you(&self) -> bool {
+        ONLY_YOU.contains(&self.kind)
+    }
+}
+
 pub(crate) fn finding(kind: &'static str, subject: impl Into<String>, detail: String) -> Finding {
     Finding {
         kind,
