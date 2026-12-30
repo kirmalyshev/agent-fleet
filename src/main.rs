@@ -83,6 +83,7 @@ mod pane_failures;
 mod pane_input;
 mod pane_setup;
 mod pane_shell;
+mod pane_writer;
 mod peers;
 mod per_pr;
 mod platform;
