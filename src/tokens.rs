@@ -220,7 +220,13 @@ impl Ledger {
         // A replaced replica knows nothing of the cursor: its log is taken from the start,
         // which adds nothing twice.
         let mut seq = match self.meta("cursor")? {
-            Some(id) => log.seq_of(&id)?.unwrap_or(0),
+            // The row of an event the hub refused and took later stands at the end now, not
+            // where this read ended (#2974).
+            Some(id) => {
+                let read = self.meta("cursor_seq")?.and_then(|s| s.parse().ok());
+                let at = log.seq_of(&id)?.unwrap_or(0);
+                read.map_or(at, |read: i64| at.min(read))
+            }
             None => 0,
         };
         let own = format!("agent:{host}/");
@@ -235,6 +241,7 @@ impl Ledger {
                 self.follow_one(e, &own)?;
             }
             self.set_meta("cursor", &last.id)?;
+            self.set_meta("cursor_seq", &last_seq.to_string())?;
             tx.commit()?;
         }
     }
