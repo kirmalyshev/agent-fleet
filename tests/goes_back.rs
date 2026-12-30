@@ -63,6 +63,13 @@ fn apply_in_a_runner_takes_the_keys_out_and_keeps_the_old_file() {
         assert_eq!(mode & 0o777, 0o600, "{}", at.display());
     }
     assert!(said.contains("The way back: cp "), "{said}");
-    assert!(run().contains("nothing 0.1.10 refuses"));
+    // Nothing is left for any release, so nothing is written and no second copy is kept.
+    let again = run();
+    let nothing = format!("{}: nothing an older version refuses.\n", file.display());
+    assert!(again.contains(&nothing), "{again}");
     assert!(!cfg.join("fleet.toml.before-downgrade.2").exists());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "# mine\n[merge]\nhost = \"h\"\n"
+    );
 }
