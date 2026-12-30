@@ -1445,6 +1445,15 @@ moves: a writer lifts its own, the root any, and the reviewer any that is not a 
 is sent once per kind, recipient and sha (a hold: per writer too; a same-kind tell naming the sha in
 the recipient's mail or this host's spool stops it). A `READY` written after an open `changes` at its sha is passed to that verdict's writer too (`READY again <time> from <implementer> at <sha>: ...`, #1386): no new reader starts, so the writer reads again; a writer that is gone leaves it to the `READY`'s lead, which is told instead. It needs no `gh`. The root coordinator is never told.
 
+The tick tells how a PR ended (#3051), once, to whoever sent its last READY (a plain worker, or the
+lead that wrote it): `MERGED`, ref `<repo>#<pr>`, `merged at <sha> by <agent> (<time>)`, or `outside
+the fleet` where no agent asked for the merge; a PR closed without one is a `REPORT` that begins `closed
+without a merge at <sha>`. It needs no CI and no `gh`: the end is the lifecycle's, by whatever way it
+came. An author that is gone is stood in for as below, then by the lead of that READY; with nobody up
+it is sent once somebody is. Nobody is told of a merge it asked for itself, nor where its mail holds a
+`MERGED` of that PR already, whoever wrote it. A merge that names nobody waits 2 min for the
+`merge.done` that may; one that ended 24 h ago is not told.
+
 The tick also tells what came after the merge (#2830), kind `CHANGES`, ref `<repo>#<pr>`: `late
 review by <reviewer>: <n findings|CHANGES> at <sha>, after the merge (<time>). ...`,
 or `and the PR was merged past it` for a `changes` that stood when it ended. It goes to the
@@ -5506,7 +5515,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    merges runs a binary that knows it: an older one refuses the whole `[merge]`, and in a machine
    file that is every repository's merges, so before a rollback the key comes out.
 2. `host` set and not this host: the CLI writes `merge.requested` and follows the hub for the
-   `merge.result` (75 min); that host runs every step below itself, each request in its own
+   `merge.result` (75 min; then it says what still runs there, and the merge goes on); that host runs every step below itself, each request in its own
    task, and writes `merge.done`. A request it has not answered is run also after a restart or a sync gap (#1388); one more than 75 min old, when its asker has stopped waiting, is answered
    `expired` (or ok, when the PR is already merged, or in GitHub's merge queue, at that head; a run that fails a check while the PR is queued there answers ok too, #1225). The rest of this list runs on the host that merges.
 3. The PR is open and its head starts with `sha` (7 to 40 hex digits). Already `MERGED` at that
@@ -5561,6 +5570,21 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    only predicting a spawn not yet written depends on that config. A carried READY (step 4's)
    uses the sha the READY named unless a newer worker READY has
    since reset the review due; then that newest READY's review gates the merge.
+   **Everybody else who was asked (#2830).** One posted review says nothing of the other reviewers
+   at that sha. `OpenPr.asked` keeps who was asked at the newest READY's sha (the host's reviewer, a
+   handoff, each named one, also where a newer naming replaced it; at most 8, emptied by a READY at
+   another sha) and the shas each one's reviews and verdicts were at. While one of them is up or
+   starting and has answered neither at the READY's sha nor at the head about to be merged, the
+   merge waits, before the gate and outside its line, and reads the hub each minute: 30 minutes
+   from when it was asked and up, also when it is blocked or cannot be read; a starting one as long
+   as a start takes, then 30 minutes once up. It says `waits for the review of <agent> at <sha8>,
+   until <HH:MM> UTC at the latest` (`merge.waiting` of kind `other`, or on the asker's own screen).
+   Past the time it goes on and names whom it did not wait for. Not waited for: an author of the
+   PR, one retired, being retired or gone, one down for 10 minutes, who asks for this merge, and
+   whose READY verdict it rests on (a `CHANGES` of theirs stops it as anyone's does). Somebody asked
+   during the gate refuses the merge; ask again. `--skip-review` waives this wait too. The review
+   that is due stays as above: with none posted the merge refuses at once and names everybody asked.
+   An older hub's state has no `asked`: then nobody is waited for.
 6. Every submodule pin the PR moves (a `Subproject commit` change in its file list) moves forward
    from the base branch's: GitHub's compare says the PR's pin is `ahead` of (or `identical` to) the
    base's. A pin off GitHub, missing on the base branch, or one compare cannot prove is refused
@@ -5766,6 +5790,11 @@ one is refused and starts nothing.
   voids the proof. Each merge asks for the base's runs anew, the jobs of a run that ended only
   once a batch (a re-run is read anew), and waits for no `UNKNOWN` of GitHub's `mergeable`:
   conflicts are worked out from the trees.
+- **A member refused right before its merge (#2830)** is left out, and the others go on, when the
+  refusal is about that PR alone: its verdict, a reviewer still reading it, or an unread STOP or
+  HOLD of it whose text names no other PR. The stacks that held it prove nothing any more, so what
+  was above it merges only after a check without it. Any other refusal stops the batch. A PR still
+  read when the batch is gathered is left out too: a batch waits for no reviewer.
 - **The base's runs of a lot:** off unless `[merge] ends_older_runs` names workflows, as GitHub
   shows their names (`ends_older_runs = ["Rust"]`): elsewhere a push run may be a deploy under
   way. After each merge the batch cancels the unfinished push runs of those workflows of the

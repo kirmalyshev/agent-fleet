@@ -90,6 +90,11 @@ pub struct OpenPr {
     /// review due at any later head, and its verdict counts, until the PR ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_reviewer: Option<NamedReviewer>,
+    /// Everybody asked to review the newest READY's sha, the host's reviewer and each named one
+    /// (#2830): a review that settles that sha does not say that the others have finished.
+    /// Emptied by a READY at another sha; at most `ASKED_KEPT`, one entry an agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<Asked>,
     #[serde(default)]
     pub verdict: VerdictState,
     /// The open CHANGES at the kept one's sha by writers other than its own (#1377), each
@@ -98,6 +103,37 @@ pub struct OpenPr {
     pub other_changes: BTreeMap<String, DateTime<Utc>>,
     #[serde(default)]
     pub merge: MergeState,
+}
+
+/// How many of those asked at one sha are kept, and the shas each answered at.
+const ASKED_KEPT: usize = 8;
+const SAID_KEPT: usize = 4;
+
+/// One agent asked to review a READY's sha.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Asked {
+    /// The READY's sha.
+    pub sha: String,
+    pub agent: String,
+    pub at: DateTime<Utc>,
+    /// The shas its reviews and verdicts were at, the newest last: which of them answers is the
+    /// reader's question, as a merge of the base moves the head past the READY.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<String>,
+}
+
+impl Asked {
+    fn says(&mut self, sha: &str) {
+        self.said.retain(|s| !same_sha(s, sha));
+        self.said.push(sha.to_ascii_lowercase());
+        let over = self.said.len().saturating_sub(SAID_KEPT);
+        self.said.drain(..over);
+    }
+
+    /// Whether it gave a review or a verdict at one of `shas`.
+    pub(crate) fn answered(&self, shas: &[&str]) -> bool {
+        (self.said.iter()).any(|s| shas.iter().any(|sha| same_sha(s, sha)))
+    }
 }
 
 /// Who named the PR's reviewer, and when.
@@ -869,6 +905,80 @@ impl OpenPr {
     }
 }
 
+/// The newest READY's sha and time: the implementer's, else a lead's own.
+fn newest_ready(open: &OpenPr) -> Option<(String, DateTime<Utc>)> {
+    match &open.ready {
+        Some(r) => Some((r.sha.clone(), r.at)),
+        None => lead_ready(open).map(|(sha, at, _)| (sha.to_string(), at)),
+    }
+}
+
+/// Brings `OpenPr::asked` up to the review state and the standing naming (#2830).
+fn note_asked(open: &mut OpenPr) {
+    let Some((sha, ready_at)) = newest_ready(open) else {
+        return;
+    };
+    open.asked.retain(|a| same_sha(&a.sha, &sha));
+    let attempt = match &open.review {
+        ReviewState::Requested {
+            sha: at,
+            reviewer,
+            since,
+            ..
+        }
+        | ReviewState::Running {
+            sha: at,
+            reviewer,
+            since,
+            ..
+        } if same_sha(at, &sha) => Some((reviewer.clone(), *since)),
+        _ => None,
+    };
+    let named = (open.named_reviewer.as_ref())
+        .filter(|n| naming_refused(open, &n.reviewer, &n.by).is_none())
+        .map(|n| (n.reviewer.clone(), n.at.max(ready_at)));
+    for (agent, at) in [attempt, named].into_iter().flatten() {
+        ask(open, &sha, &agent, at);
+    }
+}
+
+/// `agent` is asked at `sha`, once; what it said before is an answer too.
+fn ask(open: &mut OpenPr, sha: &str, agent: &str, at: DateTime<Utc>) {
+    if open.asked.iter().any(|a| a.agent == agent) {
+        return;
+    }
+    let mut asked = Asked {
+        sha: sha.to_ascii_lowercase(),
+        agent: agent.to_string(),
+        at,
+        said: Vec::new(),
+    };
+    let posts = open.recorded_reviews.iter().chain(&open.review_posts);
+    for post in posts.filter(|p| p.by == agent) {
+        asked.says(&post.sha);
+    }
+    match &open.verdict {
+        VerdictState::Ready { sha, by, .. }
+        | VerdictState::Changes { sha, by, .. }
+        | VerdictState::Refused { sha, by, .. }
+            if by == agent || open.other_changes.contains_key(agent) =>
+        {
+            asked.says(sha)
+        }
+        _ => {}
+    }
+    open.asked.push(asked);
+    let over = open.asked.len().saturating_sub(ASKED_KEPT);
+    open.asked.drain(..over);
+}
+
+/// `by` gave a review or a verdict at `sha`.
+fn answers(open: &mut OpenPr, by: &str, sha: &str) {
+    if let Some(asked) = open.asked.iter_mut().find(|a| a.agent == by) {
+        asked.says(sha);
+    }
+}
+
 /// Keep a `Reviewed` state among the attempt's recorded reviews, once.
 fn remember_review(open: &mut OpenPr) {
     let ReviewState::Reviewed {
@@ -1367,6 +1477,10 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 .ready
                 .as_ref()
                 .is_some_and(|ready| ready.worker == *worker && same_sha(&ready.sha, &sha));
+            // Its sha may be settled already by a named reviewer's post: this one reads all the same.
+            if ready_allows && independent_reviewer(&open, reviewer, worker) {
+                ask(&mut open, &sha, reviewer, *at);
+            }
             if independent_reviewer(&open, reviewer, worker)
                 && worker_matches
                 && ready_allows
@@ -1405,6 +1519,9 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                     let reviewer = if crate::event::is_agent_id(agent)
                         && independent_reviewer(&open, agent, &worker)
                     {
+                        if *agent != reviewer {
+                            open.asked.retain(|a| a.agent != reviewer);
+                        }
                         agent.clone()
                     } else {
                         reviewer
@@ -1463,6 +1580,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             at,
         } => {
             let sha = sha.to_ascii_lowercase();
+            answers(&mut open, by, &sha);
             open.review_posts.push(ReviewPost {
                 sha,
                 findings: *findings,
@@ -1481,6 +1599,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             at_head,
         } => {
             let sha = sha.to_ascii_lowercase();
+            answers(&mut open, by, &sha);
             if let Some(why) = refused {
                 if open.verdict.accepted().is_none()
                     && open.verdict.refused_at().is_none_or(|since| since <= *at)
@@ -1671,6 +1790,11 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 } if reviewer == by => Some((sha.clone(), worker.clone())),
                 _ => None,
             };
+            // That it does not review is its answer: nobody waits for it, also where a second stop
+            // leaves the attempt running.
+            if let Some((sha, _)) = &current {
+                answers(&mut open, by, sha);
+            }
             if let Some((sha, worker)) = current
                 && !open.review_mismatches.iter().any(|s| same_sha(s, &sha))
             {
@@ -1683,15 +1807,26 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             }
         }
         PrEvent::ReviewerTaskClosed { task, at } => {
-            let (sha, why) = match &open.review {
+            let (sha, reviewer, why) = match &open.review {
                 ReviewState::Requested {
-                    sha, task: current, ..
+                    sha,
+                    task: current,
+                    reviewer,
+                    ..
                 }
                 | ReviewState::Running {
-                    sha, task: current, ..
-                } if current == task => (sha.clone(), "its task is closed".to_string()),
+                    sha,
+                    task: current,
+                    reviewer,
+                    ..
+                } if current == task => (
+                    sha.clone(),
+                    reviewer.clone(),
+                    "its task is closed".to_string(),
+                ),
                 _ => return PrLifecycle::Open(open),
             };
+            open.asked.retain(|a| a.agent != reviewer);
             open.review = ReviewState::Gone { sha, why, at: *at };
         }
         PrEvent::ReviewerNamed { reviewer, by, at } => {
@@ -1833,6 +1968,8 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             }
         }
     }
+    // Before a post that settles the sha hides who else was asked at it.
+    note_asked(&mut open);
     settle_review(&mut open);
     PrLifecycle::Open(open)
 }

@@ -1,0 +1,14 @@
+      ▄▀▀▄        Antigravity CLI 1.6.6
+     ▀▀▀▀▀▀       <account>
+    ▀▀▀▀▀▀▀▀      Gemini Helium (High)
+   ▄▀▀    ▀▀▄     <tree>
+  ▄▀▀      ▀▀▄
+
+
+ ┃ Auto is now the default agent mode
+ ┃ Press Shift+Tab to switch agent modes, or change Agent Mode in /config.
+ ┃ esc to dismiss
+────────────────────────────────────────
+> Accept-edits mode: file edits auto-approved (shift+tab to cycle)
+────────────────────────────────────────
+? for shortcuts    accept-edits · Gemini Helium · high
