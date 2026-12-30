@@ -215,6 +215,8 @@ mod tests {
         let owner = || owner_of(&tree, |_| false);
         assert_eq!(owner(), None);
         let me = std::process::id();
+        // Run alone, this process is younger than the 10 ms its start is told to.
+        std::thread::sleep(std::time::Duration::from_millis(100));
         std::fs::write(&lock, format!("claude agent a (pid {me} start 1)")).unwrap();
         assert_eq!(owner(), Some(Owner::Runs { pid: me }));
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(90 * 86400);
