@@ -2799,6 +2799,22 @@ pub fn hub_file_for(db: Option<&Path>, paths: &crate::client::Paths) -> Option<P
         .then(|| paths.hub_file())
 }
 
+/// Puts `url` in the hub file by a file beside it and a rename: a client that reads meanwhile finds
+/// the old address or the new one, never an empty file, which it takes for the default hub (#2780).
+fn write_hub_file(file: &Path, url: &str) -> std::io::Result<()> {
+    let tmp = file.with_extension("tmp");
+    let put = || {
+        std::fs::write(&tmp, url)?;
+        if let Ok(was) = std::fs::metadata(file) {
+            std::fs::set_permissions(&tmp, was.permissions())?;
+        }
+        std::fs::rename(&tmp, file)
+    };
+    put().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// Serves the hub on every address in `listen`. Once bound, writes one URL to `hub_file` when
 /// given (#809: not for a hub on a db that is not the instance's), where this instance's clients
 /// look: the loopback one when given, so a client on this host does not
@@ -2904,7 +2920,7 @@ pub async fn serve(
         );
     }
     if let Some(f) = hub_file {
-        std::fs::write(f, format!("http://{}\n", hub_file_addr(&bound)?))?;
+        write_hub_file(f, &format!("http://{}\n", hub_file_addr(&bound)?))?;
     }
     let shared: Shared = Arc::new(Mutex::new(hub));
     commit::start(&shared, db, Box::new(|_| Ok(())))?;
@@ -11361,6 +11377,65 @@ console.log("ok");
         assert!(url.starts_with("http://127.0.0.1:"), "{url}");
         assert!(!task.is_finished(), "hub exited: {:?}", task.await);
         task.abort();
+    }
+
+    /// #2780: who has the file open while a hub starts reads the old address whole: the new one
+    /// comes as another file, with the mode of the old.
+    #[tokio::test]
+    async fn a_hub_that_starts_never_leaves_a_reader_half_a_hub_file() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, file) = (dir.path().join("h.db"), dir.path().join("hub"));
+        let old = "http://127.0.0.1:1\n";
+        std::fs::write(&file, old).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        // What a hub that crashed between the two steps left.
+        std::fs::write(dir.path().join("hub.tmp"), "http://127.0.0.1:2 and more\n").unwrap();
+        let mut reader = std::fs::File::open(&file).unwrap();
+
+        let at = file.clone();
+        let task = tokio::spawn(async move {
+            serve(
+                &["127.0.0.1:0".parse().unwrap()],
+                &db,
+                Some(&at),
+                Tokens::new("t".into()),
+                Default::default(),
+                "h".into(),
+                "i".into(),
+                None,
+            )
+            .await
+        });
+        let now = || std::fs::read_to_string(&file).unwrap();
+        for _ in 0..500 {
+            if now() != old && now().ends_with('\n') {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let new = now();
+        assert!(!task.is_finished(), "hub exited: {:?}", task.await);
+        task.abort();
+        assert!(new != old && new.starts_with("http://127.0.0.1:"), "{new}");
+        assert_eq!(new.lines().count(), 1, "{new}");
+        let mut read = String::new();
+        reader.read_to_string(&mut read).unwrap();
+        assert_eq!(read, old, "the open file was written over");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert!(!dir.path().join("hub.tmp").exists());
+    }
+
+    #[test]
+    fn a_hub_file_that_cannot_be_put_leaves_no_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hub");
+        // A folder in its place: the rename fails.
+        std::fs::create_dir(&file).unwrap();
+        assert!(write_hub_file(&file, "http://127.0.0.1:1\n").is_err());
+        assert!(!dir.path().join("hub.tmp").exists());
     }
 
     /// #809: only the instance's own db (however spelled) repoints the instance's clients.
