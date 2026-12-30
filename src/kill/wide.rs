@@ -1678,6 +1678,127 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_wrapper_that_changes_the_folder_is_followed() {
+        rig().holds(
+            &[
+                "env -C {other} rm -rf sub",
+                "env -C{other} rm -rf sub",
+                "env --chdir={other} rm -rf sub",
+                "env --chdir {other} rm -rf sub",
+                "env --chd={other} rm -rf sub",
+                "env --chd {other} rm -rf sub",
+                "env -iC {other} rm -rf sub",
+                "env -C {other} A=1 git reset --hard",
+                "env -C {other} sh -c 'rm -rf sub'",
+                "env -C \"$D\" rm -rf sub",
+                "sudo -D {other} rm -rf sub",
+                "sudo -D{other} rm -rf sub",
+                "sudo -nD {other} rm -rf sub",
+                "sudo --chdir={other} rm -rf sub",
+                "sudo --chdir {other} rm -rf sub",
+                "sudo -u bob -D {other} rm -rf sub",
+                "sudo --user bob rm -rf {other}",
+                "sudo -i rm -rf sub",
+                "sudo env -C {other} rm -rf sub",
+                // The shell says `$PWD` before the folder changes.
+                "cd {other}; env -C $CLAUDE_PROJECT_DIR rm -rf $PWD/x",
+                "env -S 'rm -rf {other}'",
+            ],
+            &[
+                "env -C sub rm -rf x",
+                "env -C sub git reset --hard",
+                "env -C {other} ls",
+                "env -C {other} ls; rm -rf sub",
+                "env -u CC -i rm -rf sub",
+                "env -uCC rm -rf sub",
+                "sudo -D sub rm -rf x",
+                "sudo -u bob rm -rf sub",
+                "sudo -uDi rm -rf sub",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_default_branch_is_known_by_each_of_its_names() {
+        rig().holds(
+            &[
+                "git push origin heads/trunk",
+                "git push origin work:heads/trunk",
+                "git push origin refs/heads/trunk",
+            ],
+            &[
+                "git push origin heads/work",
+                "git push origin work:heads/topic",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_beginning_of_a_refused_option_is_refused() {
+        rig().holds(
+            &[
+                "git push --forc origin work",
+                "git push --force-w origin work",
+                "git push --force-with-lea=work origin work",
+                "git push --mir origin",
+                "git push --del origin work",
+                "git push --al origin",
+                "git push --bra origin",
+                "git push --pru origin",
+                "git branch -d --forc x",
+                "git branch --del --force x",
+            ],
+            &[
+                "git push --set-upstream origin work",
+                "git push --atomic --porcelain --progress --dry-run origin work",
+                "git push --force-if-includes origin work",
+                "git branch --del x",
+                "git branch --format=x",
+            ],
+        );
+    }
+
+    /// A hook out of time passes, so no pattern may cost it that.
+    #[test]
+    fn a_glob_of_many_stars_is_matched_in_time() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let name = "a".repeat(255);
+            let pattern = "*a".repeat(120) + "*b";
+            let _ = tx.send(matches_glob(pattern.as_bytes(), name.as_bytes()));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(got, Ok(false));
+    }
+
+    #[test]
+    fn a_glob_matches_as_the_shell_does() {
+        for (pattern, name, want) in [
+            ("*", "", true),
+            ("a*", "a", true),
+            ("*a*b", "xaxab", true),
+            ("*ab", "aab", true),
+            ("*ab", "aba", false),
+            ("a?c", "abc", true),
+            ("a?c", "ac", false),
+            ("[a-c]x", "bx", true),
+            ("[!a-c]x", "bx", false),
+            ("*[0-9]", "ab7", true),
+            ("*[0-9]z", "1a2z", true),
+            ("[]a]", "]", true),
+            ("[a", "[a", true),
+            ("**", "ab", true),
+            ("", "a", false),
+        ] {
+            assert_eq!(
+                matches_glob(pattern.as_bytes(), name.as_bytes()),
+                want,
+                "{pattern} {name}"
+            );
+        }
+    }
+
     /// The list the operator is shown stays true: each of these passes.
     #[test]
     fn the_named_holes_pass() {
@@ -1714,6 +1835,16 @@ mod tests {
                 "curl -X DELETE https://example.com/x",
                 "glab mr merge 1",
                 "mail -s hi a@example.com",
+                "docker volume rm data",
+                "docker exec c rm -rf /x",
+                "kubectl delete pod x",
+                "aws s3 rm s3://bucket/x --recursive",
+                "terraform destroy -auto-approve",
+                "psql -c \"drop table x\"",
+                "git rm -rf sub",
+                "parallel rm ::: {other}/f",
+                "flock l rm -rf {other}",
+                "su -c 'rm -rf {other}'",
             ],
         );
     }
