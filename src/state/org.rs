@@ -28,6 +28,10 @@ const SESSION_RECORDS: [&str; 14] = [
     "tokens",
 ];
 
+fn cannot_rename(e: serde_json::Error) -> String {
+    format!("nothing can be renamed: the fleet's state does not read back ({e})")
+}
+
 impl State {
     /// Why the hub refuses an `agent.renamed` of rule `rename` (#711): only a live agent, to a
     /// name herdr takes that nothing names, on its own host and session, in its own pane, on a
@@ -47,6 +51,15 @@ impl State {
             return Some(why);
         }
         self.refuses_renamer(&e.actor.id, from)
+            .or_else(|| self.unreadable())
+    }
+
+    /// Why no rename can be folded now: `rename` rewrites the state through its wire shape, and
+    /// this one does not read back (#2923). Every refusal of a rename asks it, last: a whole
+    /// state round trip.
+    pub(super) fn unreadable(&self) -> Option<String> {
+        let back = serde_json::to_value(self).and_then(serde_json::from_value::<State>);
+        back.err().map(cannot_rename)
     }
 
     /// Why `by` may not rename `from`.
@@ -196,7 +209,7 @@ impl State {
             Some(owner) if !self.may_write_task(by, owner) => Some(format!(
                 "{by} may not rename {id}: its owner {owner}, the owner's lead chain or the root coordinator may"
             )),
-            _ => None,
+            _ => self.unreadable(),
         }
     }
 
@@ -411,8 +424,9 @@ impl State {
 
     /// Every record that names `from` names `to` instead (#711). It goes through the `/state`
     /// wire shape, which every reader already round-trips (`Client::state`), so a record added
-    /// later moves too. Ids are matched whole, never inside text.
-    pub(super) fn rename(&mut self, from: &str, to: &str) {
+    /// later moves too. Ids are matched whole, never inside text. `Err`: the state does not read
+    /// back, and is left as it was.
+    pub(super) fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
         fn swap(v: &mut serde_json::Value, from: &str, to: &str) {
             use serde_json::Value;
             match v {
@@ -439,16 +453,17 @@ impl State {
             s.idle = idle;
             s.updates = updates;
         };
-        // ponytail: a whole-state round trip per rename; renames are rare. A state that would
-        // not round-trip is left as it was (the rename tests prove it does).
-        let Ok(mut v) = serde_json::to_value(&*self) else {
-            restore(self, agents, idle, updates, tokens);
-            return;
-        };
-        swap(&mut v, from, to);
-        let Ok(mut s) = serde_json::from_value::<State>(v) else {
-            restore(self, agents, idle, updates, tokens);
-            return;
+        // ponytail: a whole-state round trip per rename; renames are rare.
+        let back = serde_json::to_value(&*self).and_then(|mut v| {
+            swap(&mut v, from, to);
+            serde_json::from_value::<State>(v)
+        });
+        let mut s = match back {
+            Ok(s) => s,
+            Err(e) => {
+                restore(self, agents, idle, updates, tokens);
+                return Err(cannot_rename(e));
+            }
         };
         s.read_starts();
         // The name a lead is declared under stays: fleet.toml still holds it (#1265). The swap
@@ -472,6 +487,7 @@ impl State {
         s.renamed.remove(to);
         s.renamed.insert(from.to_string(), to.to_string());
         *self = s;
+        Ok(())
     }
 
     /// The leads above `id`, nearest first, following declared roles; a cycle ends the walk.
@@ -894,7 +910,8 @@ impl State {
                 if self.refuses_rename(e).is_none()
                     && let Some(from) = &d.from
                 {
-                    self.rename(from, &d.agent);
+                    // Refused above when the state does not read back.
+                    let _ = self.rename(from, &d.agent);
                 }
             }
             // A successor takes its predecessor's name (#1356).
@@ -1956,11 +1973,11 @@ mod tests {
         stamp.unmanaged = Some(Utc::now());
         s.idle.insert("agent:h/s/a".into(), stamp.clone());
         let mut t = s.clone();
-        t.rename("agent:h/s/nobody", "agent:h/s/x");
+        t.rename("agent:h/s/nobody", "agent:h/s/x").unwrap();
         t.renamed.clear();
         assert_eq!(t, s);
         // Renamed for real: the stamp moves, the away agent's last session stays.
-        t.rename("agent:h/s/a", "agent:h/s/b");
+        t.rename("agent:h/s/a", "agent:h/s/b").unwrap();
         assert_eq!(t.idle.get("agent:h/s/b"), Some(&stamp));
         assert!(!t.idle.contains_key("agent:h/s/a"));
         assert_eq!(
