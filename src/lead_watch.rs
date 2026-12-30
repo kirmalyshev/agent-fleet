@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::{Known, MsgSent};
 use crate::fleet_config::LeadLimits;
 use crate::host::Host;
+use crate::host::gate_green::Found;
 use crate::lead_advice::{Advice, Offer, Offers, Verdict};
 use crate::state::State;
 
@@ -109,6 +110,7 @@ fn ring(
     limits: &dyn Fn(Option<&str>) -> LeadLimits,
     rung: Rung,
     room: bool,
+    gates: &Found,
     now: DateTime<Utc>,
 ) -> (Vec<Offer>, Rung) {
     let mut rung = still_free(rung, s, now);
@@ -117,9 +119,12 @@ fn ring(
         return (Vec::new(), rung);
     }
     let told: BTreeSet<String> = rung.keys().cloned().collect();
-    let taken: BTreeSet<String> = rung.values().map(|t| t.task.clone()).collect();
-    let say = crate::lead_advice::offers(s, limits, &told, &taken, now).offers;
-    for o in &say {
+    let mut taken: BTreeSet<String> = rung.values().map(|t| t.task.clone()).collect();
+    // Ended a moment ago by the pass before this one, and `s` does not say so yet.
+    taken.extend(gates.ended.iter().cloned());
+    let mut say = crate::lead_advice::offers(s, limits, &told, &taken, now).offers;
+    for o in &mut say {
+        o.gate_green = gates.green.get(&o.task).cloned();
         let task = o.task.clone();
         rung.insert(o.lead.clone(), Told { task, at: now });
     }
@@ -171,7 +176,7 @@ fn save(file: &Path, value: &impl Serialize) -> std::io::Result<()> {
     std::fs::rename(&tmp, file)
 }
 
-pub(crate) async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
+pub(crate) async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen, gates: &Found) {
     if seen.at.is_some_and(|at| at.elapsed() < PASS_EVERY) {
         return;
     }
@@ -183,7 +188,7 @@ pub(crate) async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
         return;
     };
     advise(host, s, root).await;
-    offer(host, s, root).await;
+    offer(host, s, root, gates).await;
 }
 
 async fn advise(host: &Arc<Host>, s: &State, root: &str) {
@@ -213,7 +218,7 @@ async fn advise(host: &Arc<Host>, s: &State, root: &str) {
     }
 }
 
-async fn offer(host: &Arc<Host>, s: &State, root: &str) {
+async fn offer(host: &Arc<Host>, s: &State, root: &str, gates: &Found) {
     let file = host.cfg.data_dir.join("lead_offers.json");
     let (before, anew) = match read::<Rung>(&file) {
         Ok(read) => read,
@@ -221,7 +226,7 @@ async fn offer(host: &Arc<Host>, s: &State, root: &str) {
     };
     let limits = limits(host.cfg.config_dir.as_deref());
     let now = Utc::now();
-    let (say, after) = ring(s, &limits, before.clone(), has_room(s, now), now);
+    let (say, after) = ring(s, &limits, before.clone(), has_room(s, now), gates, now);
     if (anew || after != before)
         && let Err(err) = save(&file, &after)
     {
@@ -343,11 +348,11 @@ mod tests {
 
         let limits = |_: Option<&str>| LeadLimits::default();
         let now = start + Duration::hours(1);
-        let (say, rung) = ring(&s, &limits, Rung::new(), false, now);
+        let (say, rung) = ring(&s, &limits, Rung::new(), false, &Found::default(), now);
         assert_eq!((say.len(), rung.len()), (0, 0));
-        let (say, rung) = ring(&s, &limits, rung, true, now);
+        let (say, rung) = ring(&s, &limits, rung, true, &Found::default(), now);
         assert_eq!(say.len(), 1, "room again");
-        let (say, _) = ring(&s, &limits, rung, true, now);
+        let (say, _) = ring(&s, &limits, rung, true, &Found::default(), now);
         assert!(say.is_empty(), "said once");
     }
 
@@ -360,7 +365,14 @@ mod tests {
         };
         let rung = Rung::from([("agent:h/s/gone".to_string(), told)]);
         let limits = |_: Option<&str>| LeadLimits::default();
-        let (say, rung) = ring(&State::default(), &limits, rung, false, now);
+        let (say, rung) = ring(
+            &State::default(),
+            &limits,
+            rung,
+            false,
+            &Found::default(),
+            now,
+        );
         assert_eq!((say.len(), rung.len()), (0, 0));
     }
 

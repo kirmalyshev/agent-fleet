@@ -249,7 +249,8 @@ pub(crate) enum Cmd {
     JobRun { dir: PathBuf },
     /// Report a release gate run to the hub: `started` (prints `gate.started <run>`), one `lane`
     /// per lane, `finished` with the verdict, so a release is a state the board shows. A red
-    /// `finished` also opens one unowned root-cause task for the run.
+    /// `finished` also opens one unowned root-cause task for the run, which the fleet ends once
+    /// the same gate is green at that commit or a newer one, unless an agent has taken it.
     Gate {
         #[command(subcommand)]
         cmd: GateCmd,

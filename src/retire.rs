@@ -2210,7 +2210,7 @@ pub(crate) fn repo_name(tree: &Path) -> Option<String> {
 
 /// Take one extra tree: Ok(what it freed, its repository, what was saved of it), Err(why it stays). A process inside, commits on no
 /// remote (unless HEAD is in a merged PR), dirt written since `assess` without a decision, or
-/// a submodule with work keep it. `git worktree remove --force` then `prune`: never a bare delete.
+/// a submodule with work keep it. `git worktree remove --force` takes its record too: never a bare delete.
 async fn take_extra(
     plan: &Plan<'_>,
     x: &Path,
@@ -2278,7 +2278,6 @@ async fn take_extra(
     let _lock = crate::treelock::lift(x);
     git(&main, &["worktree", "remove", "--force", &p])
         .ok_or("`git worktree remove --force` refused it")?;
-    let _ = git(&main, &["worktree", "prune"]);
     Ok((size, repo, saved))
 }
 
@@ -6636,6 +6635,7 @@ mod tests {
     fn an_unreadable_path_in_repos_pushed_names_the_path_and_owner() {
         let d = tempfile::tempdir().unwrap();
         sh(d.path(), &["init", "-q", "-b", "main"]);
+        sh(d.path(), &["config", "maintenance.auto", "false"]);
         std::fs::write(d.path().join("a"), "a").unwrap();
         sh(d.path(), &["add", "a"]);
         sh(d.path(), &["commit", "-q", "-m", "a"]);
@@ -6678,6 +6678,7 @@ mod tests {
         let (co, wt) = (root.join("co"), root.join("wt"));
         std::fs::create_dir(&co).unwrap();
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         std::fs::write(co.join("a.txt"), "a\n").unwrap();
         sh(&co, &["add", "a.txt"]);
         sh(&co, &["commit", "-qm", "init"]);
@@ -8989,9 +8990,17 @@ profile = "p"
     /// is on another branch than its spawn's, clean, as an agent leaves it for a second PR.
     #[tokio::test]
     async fn a_rules_retire_refuses_a_tree_with_commits_on_no_remote() {
-        let retire = async |rule: bool, pushed: bool| {
+        let retire = async |rule: bool, pushed: bool, gave: bool| {
             let f = fx();
-            let (s, sp) = no_hook_spawn(&f);
+            let (mut s, sp) = no_hook_spawn(&f);
+            if gave {
+                let back = crate::state::GivenBack {
+                    by_lead: false,
+                    at: chrono::Utc::now(),
+                };
+                let back = [("task:p/t".to_string(), back)].into();
+                s.given_back.insert(sp.request.agent.clone(), back);
+            }
             sh(&f.wt, &["checkout", "-qb", "late"]);
             std::fs::write(f.wt.join("new.txt"), "committed, pushed nowhere\n").unwrap();
             sh(&f.wt, &["add", "new.txt"]);
@@ -9007,13 +9016,16 @@ profile = "p"
             let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close");
             (d, closed, f.wt.exists())
         };
-        let (d, closed, there) = retire(true, false).await;
-        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
-        assert!(d.text.contains("on no remote"), "{}", d.text);
-        assert!(d.blocked.is_some(), "the lead is told");
-        assert!(!closed && there, "pane and tree stay: {}", d.text);
+        // #3010: also of an agent that gave its task up, whose lead asks with no card.
+        for gave in [false, true] {
+            let (d, closed, there) = retire(true, false, gave).await;
+            assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+            assert!(d.text.contains("on no remote"), "{}", d.text);
+            assert!(d.blocked.is_some(), "the lead is told");
+            assert!(!closed && there, "pane and tree stay: {}", d.text);
+        }
         for (rule, pushed) in [(true, true), (false, false)] {
-            let (d, closed, there) = retire(rule, pushed).await;
+            let (d, closed, there) = retire(rule, pushed, false).await;
             assert_eq!(d.outcome, RetireOutcome::Retired, "{rule}: {}", d.text);
             assert!(closed && !there, "{rule}: {}", d.text);
         }
@@ -10858,6 +10870,7 @@ profile = "p"
             let why = take_extra(&plan, &check, None).await.unwrap_err();
             assert!(why.contains("before the fleet") && check.exists(), "{why}");
         }
+        let begun = crate::treelock::unfinished_add(&f.co);
         let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
         let _ = sleeper.kill();
         let _ = sleeper.wait();
@@ -10866,6 +10879,7 @@ profile = "p"
             assert!(!t.exists(), "{} taken", t.display());
             assert!(!listed(&f, t), "{} unregistered too", t.display());
         }
+        assert!(begun.exists(), "another add under way");
         assert!(held.exists(), "{}", clean.text());
         assert!(unpushed.exists(), "{}", clean.text());
         let text = clean.text();

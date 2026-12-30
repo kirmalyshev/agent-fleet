@@ -239,7 +239,7 @@ impl Kill {
 /// The kinds a person must act on now, and what they do about each: the rows of `FINDING_PLAIN`
 /// (`web/src/findings.ts`) that say `you`, word for word. The same test as above fails while the
 /// two differ.
-pub const ONLY_YOU: [(&str, &str); 17] = [
+pub const ONLY_YOU: [(&str, &str); 18] = [
     (
         "panes",
         "This machine's panes cannot be read on the board as set up; the detail says which half is missing.",
@@ -279,6 +279,10 @@ pub const ONLY_YOU: [(&str, &str); 17] = [
     (
         "missing",
         "This machine lacks a program the fleet needs, or `gh` is not signed in or could not be checked; the detail has what fixes it.",
+    ),
+    (
+        "hub-file",
+        "The file that tells the commands on this machine where the hub is has an old address, so they fail; the detail has the file and the address to write into it.",
     ),
     (
         "program-refused",
@@ -343,6 +347,16 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
         .into_iter()
         .map(|(program, line)| finding("missing", program, line))
         .collect()
+}
+
+/// #3016: the file that commands take the hub's address from is behind the host's own.
+pub fn hub_file_finding(at: String, says: &str, host: &str) -> Finding {
+    let detail = format!(
+        "this file names the hub at {says}, which does not answer to this fleet's token; the host on this \
+         computer uses {host}. Commands that are given no address go by it and fail: write \
+         {host} into it"
+    );
+    finding("hub-file", at, detail)
 }
 
 /// #2791: a lead past its limit that no host asks to hand itself over, and why.

@@ -739,8 +739,9 @@ else
 fi
 
 if [ ! -e "$tree/.git" ]; then
-    git worktree prune
-    git worktree add -q --detach "$tree" "$base_tip"
+    # -f: a tree somebody deleted left its record. No prune: that also takes the record of a tree
+    # another git is adding in this checkout, and its add fails (#2997).
+    git worktree add -q -f --detach "$tree" "$base_tip"
 fi
 cd "$tree"
 git checkout -q -f --detach "$base_tip"
@@ -803,8 +804,7 @@ prepare_old() {
     step "reducer touched: replaying the event log against the base tip"
     old="$(dirname "$tree")/merge-gate.replay"
     if [ ! -e "$old/.git" ]; then
-        git worktree prune
-        git worktree add -q --detach "$old" "$base_tip"
+        git worktree add -q -f --detach "$old" "$base_tip"
     fi
     trim "$old"
     (cd "$old" && git checkout -q -f --detach "$base_tip" && git clean -qfd) ||

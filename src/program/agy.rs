@@ -828,6 +828,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         let tree = d.path().join("tree");
         git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "maintenance.auto", "false"]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
         git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap()]);
         (d, tree)
@@ -1104,6 +1105,7 @@ mod tests {
     fn a_persons_own_checkout_gets_no_hook() {
         let d = tempfile::tempdir().unwrap();
         git(d.path(), &["init", "-q"]);
+        git(d.path(), &["config", "maintenance.auto", "false"]);
         guard(d.path(), &unset(&d), &seen(&d), None).unwrap();
         assert!(!d.path().join(".agents").exists());
     }

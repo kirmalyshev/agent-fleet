@@ -37,6 +37,7 @@ mod disk;
 mod failures;
 mod files;
 mod force;
+pub(crate) mod gate_green;
 pub(crate) mod handover;
 mod late;
 pub(crate) mod orphans;
@@ -4705,6 +4706,12 @@ pub(crate) mod tests {
                                     json!({ "id": req["id"], "error": { "code": "x", "message": ERROR_WORDS } })
                                 )
                             } else {
+                                // As herdr: only a styled read has the colours.
+                                let text = if styled {
+                                    text
+                                } else {
+                                    crate::program::screen::plain(&text)
+                                };
                                 reply(json!({ "type": "pane_read", "read": { "text": text } }))
                             };
                             wr.write_all(answer.as_bytes()).await.unwrap();
@@ -6109,7 +6116,7 @@ pub(crate) mod tests {
         let made = std::process::Command::new("sh")
             .args([
                 "-c",
-                "git init -q -b main r && cd r && git -c user.name=t -c user.email=t@t commit -q \
+                "git init -q -b main r && cd r && git config maintenance.auto false && git -c user.name=t -c user.email=t@t commit -q \
                  --allow-empty -m base && git worktree add -q ../w -b wip && cd ../w \
                  && echo broken > ../r/.git/worktrees/w/index && git init -q -b main ../empty",
             ])
@@ -6328,6 +6335,7 @@ pub(crate) mod tests {
             assert!(ok, "{args:?}");
         };
         git(&co, &["init", "-q", "-b", "main"]);
+        git(&co, &["config", "maintenance.auto", "false"]);
         git(&co, &["commit", "-q", "--allow-empty", "-m", "i"]);
         git(
             &co,

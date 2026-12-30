@@ -396,6 +396,8 @@ pub(crate) const NOT_FETCHED: &str = "the program was not fetched";
 const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often a finished update looks for the work in flight to end.
 const DRAIN_POLL: Duration = Duration::from_secs(1);
+/// How often a waiting update looks through the checkouts for a merge.
+const MERGES_EVERY: chrono::Duration = chrono::Duration::seconds(30);
 
 /// How many times a fetch that lost a ref race is run, and the pause before each new try (times
 /// the tries so far).
@@ -1735,6 +1737,8 @@ struct Timer {
     due_since: Option<chrono::DateTime<Utc>>,
     /// The last look found an update held by a merge or by tells: look again as soon as it ends.
     waiting: bool,
+    /// When `wait_over` last looked for a merge.
+    merges_at: Option<chrono::DateTime<Utc>>,
     /// What held the last look's update, said once.
     hold: Option<Hold>,
     /// The last look that found an update held by tells: no fault, so `behind_since` starts after.
@@ -2006,13 +2010,25 @@ impl Timer {
         true
     }
 
-    /// Whether what the last look waited for is over.
-    async fn wait_over<I: Io>(&self, io: &I, c: &Ctx<'_>) -> bool {
+    /// Whether what the last look waited for is over. Asked every few seconds, so what costs
+    /// nothing goes first: the tells are in memory, a merge is looked for in every checkout.
+    async fn wait_over<I: Io>(&mut self, io: &I, c: &Ctx<'_>) -> bool {
         if c.takes.bundled()
             && let Some(due) = self.due_since
-            && Hold::work(due, io.now(), io.any_merge().await, io.unrung()).is_some()
         {
-            return false;
+            let now = io.now();
+            if Hold::work(due, now, None, io.unrung()).is_some() {
+                return false;
+            }
+            // A clock set back counts as time gone by.
+            let since = self.merges_at.map(|at| now - at);
+            if since.is_some_and(|s| s >= chrono::Duration::zero() && s < MERGES_EVERY) {
+                return false;
+            }
+            self.merges_at = Some(now);
+            if Hold::work(due, now, io.any_merge().await, 0).is_some() {
+                return false;
+            }
         }
         io.merging().await.is_none()
     }
@@ -3745,6 +3761,8 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         order: std::cell::RefCell<Vec<&'static str>>,
         queue: std::cell::RefCell<Option<Queue>>,
         any_merge: std::cell::RefCell<Option<String>>,
+        /// How often `any_merge` was asked.
+        merge_looks: std::cell::Cell<usize>,
         /// A detached gate: it holds back only the host's own update.
         detached: std::cell::RefCell<Option<String>>,
         tells: std::cell::Cell<usize>,
@@ -3784,6 +3802,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             self.detached.borrow().clone()
         }
         async fn any_merge(&self) -> Option<String> {
+            self.merge_looks.set(self.merge_looks.get() + 1);
             self.any_merge.borrow().clone()
         }
         fn unrung(&self) -> usize {
@@ -6242,6 +6261,46 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             timer(&io, &c, &mut t).await;
             assert_eq!(io.asked.get(), 1, "rung: {rung}");
         }
+    }
+
+    /// #3019: every 5 s, as `update_loop` asks.
+    #[tokio::test]
+    async fn a_waiting_update_looks_for_merges_every_30_s_and_not_while_tells_hold_it() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let c = Ctx {
+            check_every: Duration::from_secs(3600),
+            ..ctx(&clone, &exe, Some(&first))
+        };
+        let io = Fake::default();
+        let start = io.now();
+        let at = |s: i64| io.clock.set(Some(start + chrono::Duration::seconds(s)));
+        io.tells.set(1);
+        let mut t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        io.merge_looks.set(0);
+        for s in (5..=60).step_by(5) {
+            at(s);
+            timer(&io, &c, &mut t).await;
+        }
+        assert_eq!(io.merge_looks.get(), 0, "the tells answer it");
+
+        io.tells.set(0);
+        *io.any_merge.borrow_mut() = Some("a merge".into());
+        for s in (65..=125).step_by(5) {
+            at(s);
+            timer(&io, &c, &mut t).await;
+        }
+        assert_eq!(io.merge_looks.get(), 3, "at 65, 95 and 125 s");
+        *io.any_merge.borrow_mut() = None;
+        at(150);
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 0);
+        at(155);
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 1, "30 s after the last look at most");
     }
 
     /// Each limit alone does not prove this: the one must not start the other anew.
