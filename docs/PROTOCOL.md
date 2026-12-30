@@ -1164,7 +1164,7 @@ like any acked delivery: the tell stays unread and is retransmitted on its usual
 deaf-agent `STALLED` is what tells the lead. herdr's state lags a dialog, and it can report `idle`
 or `done` with one still up (#823): so before any ring the host reads the screen, and while it
 shows a selection dialog (in its last 25 lines, the last `❯` or `›` line is a numbered option, the
-cursor, or a line starts with the footer `Enter to select` or `Esc to cancel`; an agent's prose
+cursor: digits, `.` or `)`, then a space or the line's end, so `❯ 0.1.14 is cut` in an input box is none (#3045), while `❯ 1. push it` typed there still counts, or a line starts with the footer `Enter to select` or `Esc to cancel`; an agent's prose
 question or numbered list is not one, nor a past prompt, which has the input line below it) or cannot be read, nothing is typed and the tell stays pending. Nor is anything typed while it shows a Devin or Codex limit notice, unless the limit recorded for it is past its reset: herdr's `done` can replace `blocked` until the next screen pass (#1605). The screen is read for a dialog again under the typing lock, right before the typing: one may open while the lock is waited for, and the input-box read finds no box in it (#2851). The time a ring has been held starts over once the screen reads clear or the agent is seen `working` (#1223). A busy `claude` agent is the one exception. It queues input
 typed mid-turn, so it is rung at once (its pane re-read as `working`) and `msg.delivered` is
 written once the doorbell's event id shows on its screen 2 s later. It is never rung while its
@@ -4129,8 +4129,9 @@ covers them too (a stash writes one patch per tree and the retire line names it)
 on no remote (unless its HEAD is the head of one of your merged PRs), or a repository inside it
 with uncommitted or unpushed work, stays: a submodule, nested or deinited (its git dir under the
 tree's `modules/`), or any embedded `.git`, each needing a clean status and no commit off a
-remote, reflogs and stash included. Each taken one goes by `git worktree remove --force` and
-`git worktree prune`, run in its own clone. The retire line names what was taken, with the bytes
+remote, reflogs and stash included. Each taken one goes by `git worktree remove --force`,
+run in its own clone. The fleet runs no `git worktree prune`: that also takes the record of a tree
+another git is adding at that moment, and its add fails (#2997). The retire line names what was taken, with the bytes
 freed, and each one left with the reason (a tree in use names its pids; nothing is killed).
 
 A retired agent of a `devin` profile loses its Devin sessions (#1452): every session the
@@ -4901,14 +4902,18 @@ the kept room only; its seat, tree and run stay. A fetch past its limit answers 
 The refusal names each spawn it keeps room for and since when. `room` keeps memory and disk for the same spawns, one in a given tree included. The host's review
 pass asks for at most one reviewer with a tree of its own per host; the others wait, unsaid, for
 the next pass, which counts it (#2830). While a PR has a named reviewer that may review it and
-is up on any host (idle, working or done; no retire open), the host starts no reviewer of its
+is up on any host (idle, working or done; no retire open), or still starting, the host starts no reviewer of its
 own and hands none the new head: it sends the named one one `REVIEW` tell for that PR and head,
 with what to post, and the review stays `Due` until that post settles it (one per reviewer, PR and
-head: a reviewer named after another is told too). Once is kept in the
+head: a reviewer named after another is told too). One that is starting is told once it is up. It
+counts as starting for 15 minutes from its request, 35 from its `spawn.started` and 5 from its ok
+answer; past that, once its spawn failed, or when its host stopped reporting, it holds nothing back. Once is kept in the
 host's memory, so a restart may say it again. A named reviewer that is gone, blocked, unreadable
 or being retired holds nothing back: the host sees to the review itself and the worker's lead gets
-one `INFO` with why. `spawn --reviews` names its reviewer only once it is up, so a READY in that
-gap still starts the host's own. The machine fleet.toml's `[doctor]` table (`heavy_rss_gb`, default 4, and `heavy_cpu_pct`,
+one `INFO` with why. `spawn --reviews` names its reviewer once its request is
+written where the PR has no named reviewer; over an earlier one only when the new one is up, as the
+spawn may fail. A `--reviews` spawn that waits in the queue names nobody until its retry writes the
+request, so the host starts its own meanwhile. The machine fleet.toml's `[doctor]` table (`heavy_rss_gb`, default 4, and `heavy_cpu_pct`,
 default 200) sets where `agent-fleet doctor` calls an agent or process group `heavy`, `temp_min_mb` (default 500) the smallest temp folder it lists as a `temp` finding (#1179), and its
 `swap_used_gb` (off unless set) the swap in use past which it reports a host (`swap`); `FleetConfig`
 denies unknown fields, so an older build refuses a machine file that carries `[doctor]`: set it only
@@ -5981,7 +5986,7 @@ The update is hardened:
 - **Detached gates (#1412).** A host runs a merge's gate as a process of its own, `agent-fleet job-run`, in its own process group and, on
   Linux, its own `systemd-run --user --scope`; checks and the merge stay in the host. The job takes the gate lock and writes its result under
   `<data dir>/jobs/`. A restarted host that takes the request up again follows the job, however old the request is by then; a job whose process
-  is gone without a result is answered as lost and not run again for that request. A request for the same gate that comes while it runs joins the job (`joined` in its `spec.json`), and the result answers each of them, also after a restart (#3019); one that comes after its end starts a new gate, and one with another gate or another `--allow-pin-rewind` is refused while it runs. A green result names the base commit it ran against (#2852); one the host finds already there (it stopped before the merge) counts only once the base and the head are fetched, and where the base is still that commit or its tree is still the one the gate ran on, by the question a batch asks; else, or where it names no base or another gate ran, the gate runs again. A red one stays the answer. Such a gate holds no update and no restart back. A due update still goes before the next gate: no job is started while the update lock is held, and a job that finds it held after waiting for the gate lock says so in its result, which is no answer: the host drops that job and asks again once the lock is free. Where no
+  is gone without a result is answered as lost and not run again for that request. Whoever looks at a job's directory to start, join or remove it holds `<data dir>/jobs.lock` over that look and what it then does, so two callers, also of two processes, start one gate; a lock that is not free after 10 s refuses the merge by its name. A job that was started and has not said which process it is (`owner.json`) is waited for, 30 s after `begun` in its `spec.json` at most, and then started anew; its process signs on under the same lock, so one that comes up late runs no gate where another has. A host of an older program does not know the lock. A request for the same gate that comes while it runs joins the job (`joined` in its `spec.json`), and the result answers each of them, also after a restart (#3019); one that comes after its end starts a new gate, and one with another gate or another `--allow-pin-rewind` is refused while it runs. A green result names the base commit it ran against (#2852); one the host finds already there (it stopped before the merge) counts only once the base and the head are fetched, and where the base is still that commit or its tree is still the one the gate ran on, by the question a batch asks; else, or where it names no base or another gate ran, the gate runs again. Why such a result does not count is in the host's log, in words and short shas, and with git's own words in `merge.result`. A red one stays the answer. Such a gate holds no update and no restart back. A due update still goes before the next gate: no job is started while the update lock is held, and a job that finds it held after waiting for the gate lock says so in its result, which is no answer: the host drops that job and asks again once the lock is free. Where no
   user scope can be started (no user bus), the gate stops with the host, and the waits below apply.
 - **Work in flight.** A spawn execution or handoff running when the build finishes would be cut
   off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`. While a
@@ -6435,7 +6440,12 @@ One machine can run several fleets, one per project or product. `--instance <nam
 replica, and its own config directory, so its own `fleet.toml`, brief and connected repos.
 `agent-fleet hub` writes its URL into the instance's directory, and every other command of that
 instance finds its hub there, unless `AGENT_FLEET_HUB` says otherwise. An instance whose hub runs
-on another machine gets that file by hand: its one line is the hub's URL.
+on another machine gets that file from its host (#3016): one started with `--hub` or
+`AGENT_FLEET_HUB` writes that address, a list as it was given, once the hub takes the token in the
+instance's directory. The host never changes a file that is there, and writes none for the default
+instance. Without a host the file is made by hand: its one line is the hub's URL. `doctor` says
+`hub-file` when the file and the running host name different addresses, the host's hub takes that
+token and the file's does not: with neither answering the hub is down, and the file may be right.
 
 `AGENT_FLEET_HUB`, `--hub` and that file take one URL or a comma-separated list of one hub's URLs
 (#1427). With a list, a client asks each for `GET /schema` with its token, 250 ms apart in the

@@ -567,7 +567,7 @@ mod tests {
             assert!(ok, "{cmd}");
         };
         sh(
-            "git init -q --bare o.git && git init -q -b main r && cd r && git remote add origin ../o.git \
+            "git init -q --bare o.git && git init -q -b main r && cd r && git config maintenance.auto false && git remote add origin ../o.git \
             && git commit -q --allow-empty -m base && git push -q origin main \
             && git worktree add -q ../sq -b sq && cd ../sq && echo v > c.txt && git add c.txt && git commit -q -m feature \
             && cd ../r && git worktree add -q ../wip -b wip && cd ../wip && echo w > d.txt && git add d.txt && git commit -q -m wip \
@@ -612,7 +612,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         git_in(
             dir.path(),
-            "git init -q --bare o.git && git init -q -b main r && cd r && git remote add origin ../o.git \
+            "git init -q --bare o.git && git init -q -b main r && cd r && git config maintenance.auto false && git remote add origin ../o.git \
             && git commit -q --allow-empty -m base && git push -q origin main \
             && git worktree add -q ../w -b wip && cd ../w && echo w > d.txt && git add d.txt && git commit -q -m wip",
         );
@@ -655,7 +655,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         git_in(
             dir.path(),
-            "git init -q -b main r && cd r && echo a > a.txt && git add a.txt && git commit -q -m base \
+            "git init -q -b main r && cd r && git config maintenance.auto false && echo a > a.txt && git add a.txt && git commit -q -m base \
             && git branch other && git worktree add -q ../pages other && cd ../pages \
             && git checkout -q --orphan gh && git rm -rqf . && echo p > p.txt && git add p.txt \
             && git commit -q -m page && cd .. \
@@ -691,7 +691,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         git_in(
             dir.path(),
-            "git init -q -b trunk r && cd r && git commit -q --allow-empty -m base \
+            "git init -q -b trunk r && cd r && git config maintenance.auto false && git commit -q --allow-empty -m base \
             && git worktree add -q ../w -b wip && git worktree add -q ../done -b done \
             && cd ../w && echo w > d.txt && git add d.txt && git commit -q -m wip",
         );
@@ -725,7 +725,7 @@ mod tests {
             assert!(ok, "{cmd}");
         };
         sh(
-            "git init -q -b main r && cd r && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m one \
+            "git init -q -b main r && cd r && git config maintenance.auto false && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m one \
             && echo x > a.txt && git add a.txt && git -c user.name=t -c user.email=t@t commit -q -m two \
             && git worktree add -q ../w -b feat && echo y > ../w/b.txt \
             && printf '[submodule \"lib\"]\\n\\tpath = lib\\n\\turl = x\\n' > ../w/.gitmodules && touch ../w/lib",

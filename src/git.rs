@@ -32,13 +32,16 @@ pub(crate) static STARTED: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
 /// `git -C dir args`, on the repository at `dir` and no other. It takes no optional lock: a
-/// `status` that refreshed the index would hold the lock an agent's own git may need there.
+/// `status` that refreshed the index would hold the lock an agent's own git may need there. The
+/// maintenance it may start in the background prunes no worktree: that takes the record of one
+/// another git is adding, and the add fails (#2997).
 pub fn command(dir: &Path, args: &[&str]) -> Command {
     #[cfg(test)]
     STARTED.lock().unwrap().push(dir.to_path_buf());
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args);
-    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.arg("-C").arg(dir);
+    cmd.args(["-c", "maintenance.worktree-prune.auto=0"]);
+    cmd.args(args).env("GIT_OPTIONAL_LOCKS", "0");
     by_directory(&mut cmd);
     cmd
 }
@@ -453,6 +456,7 @@ mod tests {
             assert!(out.status.success(), "{args:?}: {out:?}");
         };
         git(&["init", "-q"]);
+        git(&["config", "maintenance.auto", "false"]);
         std::fs::write(dir.join("f"), "one").unwrap();
         git(&["add", "f"]);
         git(&[
@@ -493,6 +497,58 @@ mod tests {
             .output();
         assert!(plain.unwrap().status.success());
         assert_ne!(index(), before);
+    }
+
+    /// #2997: since git 2.54 a fetch or a commit starts a maintenance that prunes worktrees, and
+    /// takes the record of a tree another git is adding. The setting has to reach that child.
+    /// git as it is shows that the child ran; an older one, whose maintenance prunes nothing here,
+    /// proves nothing.
+    #[test]
+    fn the_maintenance_a_fetch_or_commit_starts_leaves_an_add_under_way() {
+        let t = tempfile::tempdir().unwrap();
+        let (origin, clone) = (t.path().join("origin"), t.path().join("clone"));
+        std::fs::create_dir(&origin).unwrap();
+        repo(&origin);
+        let run = |mut cmd: Command| {
+            let out = cmd.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{said}");
+            said
+        };
+        let to = [origin.to_str().unwrap(), clone.to_str().unwrap()];
+        run(command(t.path(), &["clone", "-q", to[0], to[1]]));
+        for (key, value) in [
+            ("maintenance.strategy", "geometric"),
+            ("maintenance.autoDetach", "false"),
+            ("user.name", "t"),
+            ("user.email", "t@example.com"),
+        ] {
+            run(command(&clone, &["config", key, value]));
+        }
+        let as_it_is = |dir: &Path, args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C").arg(dir).args(args);
+            cmd
+        };
+        let begun = crate::treelock::unfinished_add(&clone);
+        run(as_it_is(&clone, &["maintenance", "run", "--auto"]));
+        let prunes = !begun.exists();
+        let commit = ["commit", "-q", "--allow-empty", "-m", "x"];
+        let user = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        for args in [&["fetch", "-q"][..], &commit] {
+            for ours in [true, false] {
+                run(command(&origin, &[&user[..], &commit].concat()));
+                let begun = crate::treelock::unfinished_add(&clone);
+                match ours {
+                    true => run(command(&clone, args)),
+                    false => run(as_it_is(&clone, args)),
+                };
+                assert_eq!(begun.exists(), ours || !prunes, "{args:?}, ours: {ours}");
+            }
+        }
+        // A key git does not know is taken in silence.
+        let unknown = ["-c", "maintenance.no-such-task.auto=0", "rev-parse", "HEAD"];
+        assert_eq!(run(command(&clone, &unknown)), "");
     }
 
     #[test]
@@ -597,6 +653,7 @@ mod catch_up_tests {
         let (origin, co) = (d.path().join("origin"), d.path().join("co"));
         std::fs::create_dir(&origin).unwrap();
         git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["config", "maintenance.auto", "false"]);
         let old = commit(&origin, ".agent-fleet/a");
         git(d.path(), &["clone", "-q", "origin", "co"]);
         let new = commit(&origin, ".agent-fleet/b");
@@ -626,6 +683,7 @@ mod catch_up_tests {
         for dir in [&lib, &origin] {
             std::fs::create_dir(dir).unwrap();
             git(dir, &["init", "-q", "-b", "main"]);
+            git(dir, &["config", "maintenance.auto", "false"]);
         }
         commit(&lib, "one");
         let local = ["-c", "protocol.file.allow=always"];
@@ -787,6 +845,7 @@ mod repo_script_tests {
             git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
         };
         git(&["init", "-q", "-b", "main"]);
+        git(&["config", "maintenance.auto", "false"]);
         git(&[
             "symbolic-ref",
             "refs/remotes/origin/HEAD",

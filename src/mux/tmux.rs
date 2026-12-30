@@ -2160,6 +2160,7 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
         git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "maintenance.auto", "false"]);
         git(
             &repo,
             &[

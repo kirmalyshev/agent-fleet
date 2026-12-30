@@ -453,6 +453,7 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "maintenance.auto", "false"]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
         git(
             &repo,

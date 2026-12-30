@@ -611,6 +611,7 @@ pub(crate) mod tests {
         let co = root.join("co");
         std::fs::create_dir(&co).unwrap();
         git_at(&co, at, &["init", "-q", "-b", "main"]);
+        git_at(&co, at, &["config", "maintenance.auto", "false"]);
         std::fs::write(
             co.join(".gitignore"),
             "node_modules/\ntarget/\n.expo/\ngen/\n.env\n",
