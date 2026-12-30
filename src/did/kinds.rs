@@ -295,7 +295,8 @@ impl Kinds {
                 }
                 if let Some(tree) = &d.worktree {
                     self.trees.insert(d.agent.clone(), tree.clone());
-                    self.built.insert(d.agent.clone(), false);
+                    // A second start does not take back what it built before.
+                    self.built.entry(d.agent.clone()).or_insert(false);
                 }
             }
             Known::RetireResult(d)
