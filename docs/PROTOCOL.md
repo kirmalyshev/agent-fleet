@@ -2366,7 +2366,7 @@ state keeps one record a question in `owed`, by the id of its `msg.sent`: `from`
 `ref`, `since`, `by?` (`answer_by`), `group?`, `ask?` (the `ask.raised` it carries), `about?`, and
 two values with one table each (`src/state/chase.rs`). It carries an ask, named by its ref or else in
 its text, only while that ask is open, was raised by this sender and is the recipient's to answer
-(its addressee, or whoever it waits on now). A question that only names another ask is one of its
+(its addressee, whoever it waits on now, or the coordinator while the addressee is not up). A question that only names another ask is one of its
 own: `about` is the ask that is its ref, if that was open then.
 
 | Value | Moves |
@@ -2396,7 +2396,7 @@ The hub looks once a minute and writes both reminders, so they also come while a
   prompt, outside the fleet tree or gone for 10 min.
 - An unread question is first the recipient's host's, which tells the sender `UNREAD`; its own
   retransmits ring it. With an `UNREAD` in the log the hub writes nothing until it is read, and then
-  its 10 min begin. With none the hub writes `UNANSWERED` 5 min after the host should have: 15 min
+  its 10 min begin; one that is never read and becomes a dead letter still gets its one `UNANSWERED`. With none the hub writes `UNANSWERED` 5 min after the host should have: 15 min
   after the delivery to an agent at rest, 65 min to one that works, 30 min after the send of one
   never delivered. So a sender hears late when the reader's host dies in the middle of a turn.
 - A question whose host never reminded of its ask is told of after 40 min.

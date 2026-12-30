@@ -517,21 +517,24 @@ impl State {
     fn owed_no_answer(&self, id: &str, o: &Owed, owner: &str, now: DateTime<Utc>) -> String {
         let asked = self.owed_name(&o.to);
         let why = self.owed_reason(owner, o, now);
-        let whom = match asked == owner {
-            true => format!("{}: {why}", short(owner)),
-            false => {
-                let gone = match self.life(&asked, now) {
-                    Life::Up | Life::Retiring => "no longer has it",
-                    Life::Gone { .. } | Life::Retired => "has ended",
-                    Life::Down { since } if now - since >= GONE_AFTER => "has ended",
-                    _ => "is not up",
-                };
-                format!(
-                    "{} {gone}; it waits on {}, {why}",
-                    short(&asked),
-                    short(owner)
-                )
-            }
+        // Up, and the ask, if there is one, is still its to answer.
+        let has_it = matches!(self.life(&asked, now), Life::Up | Life::Retiring)
+            && o.ask.as_ref().is_none_or(|a| {
+                matches!(self.asks.get(a), Some(AskState::Open(a)) if self.may_answer(&asked, a))
+            });
+        let (asked_is, owner_is) = (short(&asked), short(owner));
+        let whom = if asked == owner {
+            format!("{owner_is}: {why}")
+        } else if has_it {
+            format!("{asked_is} has it, and {owner_is} can answer it too: {why}")
+        } else {
+            let gone = match self.life(&asked, now) {
+                Life::Up | Life::Retiring => "no longer has it",
+                Life::Gone { .. } | Life::Retired => "has ended",
+                Life::Down { since } if now - since >= GONE_AFTER => "has ended",
+                _ => "is not up",
+            };
+            format!("{asked_is} {gone}; it waits on {owner_is}, {why}")
         };
         format!(
             "no answer to your {} after {}. {whom}. You asked: \"{}\"",

@@ -829,6 +829,51 @@ fn the_sender_is_told_whose_state_it_reads() {
 }
 
 #[test]
+fn an_ask_that_went_to_the_coordinator_past_a_project_lead_is_carried() {
+    let raise = |l: &mut Log| {
+        l.s.project_leads.insert("p".into(), OTHER.into());
+        let raised = serde_json::from_value(serde_json::json!({
+            "question": "which way?", "options": [], "addressee": LEAD
+        }));
+        l.put(1, ME, None, Known::AskRaised(raised.unwrap()))
+    };
+    let mut l = Log::new();
+    l.down(0, LEAD);
+    let ask = raise(&mut l);
+    let tell = l.tell(1, ME, COORDINATOR, "ASK", &ask);
+    assert_eq!(l.s.owed[&tell].ask.as_ref(), Some(&ask));
+    let AskState::Open(a) = &l.s.asks[&ask] else {
+        panic!("{:?}", l.s.asks[&ask])
+    };
+    assert_eq!(l.s.answerer(a).as_deref(), Some(OTHER));
+    let carried = Reminder::Asked {
+        tell: Some(tell.clone()),
+    };
+    assert_eq!(a.reminder, carried);
+    l.delivered(1, &tell, ROOT);
+    l.read(2, &tell, ROOT);
+    let mut got = Vec::new();
+    for m in 3..=200 {
+        got.extend(l.hub(m));
+    }
+    let [(kind, to, text)] = got.as_slice() else {
+        panic!("not rung, and told once: {got:?}")
+    };
+    assert_eq!((kind.as_str(), to.as_str()), (UNANSWERED, ME));
+    let both = "root has it, and other can answer it too: idle";
+    assert!(text.contains(both), "{text}");
+
+    // While the lead is up, what the agent asks the coordinator about it is a question of its own.
+    let mut l = Log::new();
+    let ask = raise(&mut l);
+    let first = l.tell(1, ME, LEAD, "ASK", &ask);
+    let own = l.tell(2, ME, COORDINATOR, "ASK", &ask);
+    assert_eq!(l.s.owed[&first].ask.as_ref(), Some(&ask));
+    assert_eq!(l.s.owed[&own].ask, None);
+    assert_eq!(l.s.owed[&own].about.as_ref(), Some(&ask));
+}
+
+#[test]
 fn whoever_was_handed_the_dead_letter_can_answer() {
     let mut l = Log::new();
     let id = l.tell(1, ME, LEAD, "ASK", "r");

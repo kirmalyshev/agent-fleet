@@ -1114,7 +1114,12 @@ impl State {
             matches!(self.asks.get(id), Some(AskState::Open(a))
                 if name(&a.by) == name(by)
                     && (self.asked_of(a).is_some_and(|x| name(x) == to)
-                        || self.answerer(a).as_ref() == Some(&to)))
+                        || self.answerer(a).as_ref() == Some(&to)
+                        // `agent-fleet ask` goes to the coordinator when the addressee is not
+                        // up, also past a project lead that waits on it then.
+                        || self.coordinator() == Some(to.as_str())
+                            && (self.asked_of(a))
+                                .is_some_and(|x| !self.agents.contains_key(&name(x)))))
         };
         let quoted = (d.text.rsplit_once("[ask "))
             .and_then(|(_, tail)| tail.split_once(':'))
