@@ -416,6 +416,23 @@ enum Size {
     Release,
 }
 
+/// What ends the socket of a page that gave its name, once its reader is gone.
+struct Socketed {
+    line: u64,
+    words: mpsc::Sender<Word>,
+    open: Arc<()>,
+}
+
+impl Socketed {
+    fn of(page: &Joined) -> Socketed {
+        Socketed {
+            line: page.line,
+            words: page.words.clone(),
+            open: page.open.clone(),
+        }
+    }
+}
+
 async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target: View) {
     let (mut sink, mut stream) = socket.split();
     let (out, mut queued) = mpsc::channel::<Message>(16);
@@ -451,7 +468,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     let (sizes, mut resize) = mpsc::channel(4);
     // The socket is read apart from the pane's calls, so a slow one does not hide a pong.
     let (typed, inputs) = mpsc::channel::<Sent>(1024);
-    let named: Arc<Mutex<Option<(u64, mpsc::Sender<Word>, Arc<()>)>>> = Arc::default();
+    let named: Arc<Mutex<Option<Socketed>>> = Arc::default();
     // Apart from the input task, so a probe's answer never waits for a pane call. Only the newest
     // waits: the page asks several at once and listens for the last one's number.
     let (probe, mut probes) = watch::channel(None);
@@ -525,9 +542,8 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
                             if page.is_none() && is_ending(&hub) {
                                 break 'read;
                             }
-                            *named.lock().unwrap_or_else(|e| e.into_inner()) = page
-                                .as_ref()
-                                .map(|p| (p.line, p.words.clone(), p.open.clone()));
+                            *named.lock().unwrap_or_else(|e| e.into_inner()) =
+                                page.as_ref().map(Socketed::of);
                             let said = pane_keeper::named(page.as_ref());
                             out.send(Message::Text(said.to_string().into()))
                                 .await
@@ -594,7 +610,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     let page = named.lock().unwrap_or_else(|e| e.into_inner()).take();
     // Held to the end of this function: until all is written.
     let mut _open = None;
-    if let Some((line, words, open)) = page {
+    if let Some(Socketed { line, words, open }) = page {
         _open = Some(open);
         let removed = seat.peer.as_ref().is_some_and(|p| !p.still_paired());
         let stop = match removed {
