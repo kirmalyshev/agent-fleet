@@ -247,6 +247,25 @@ fn review_spawn_refused(s: &State, slug: &str, pr: u64, agent: &str, by: &str) -
         .map(|why| format!("{why}; start another agent with --name"))
 }
 
+/// Why the retry of a queued `--reviews` spawn starts nobody: somebody has reviewed the PR's
+/// newest READY since, or still does (#2830). One line: the queue tells its last.
+fn review_not_needed(s: &State, slug: &str, pr: u64, now: chrono::DateTime<Utc>) -> Option<String> {
+    use crate::state::ReviewTaken;
+    let (sha, taken) = s.review_taken(slug, pr, now)?;
+    let at = sha.get(..8).unwrap_or(&sha);
+    Some(match taken {
+        ReviewTaken::Reading(who) => {
+            let verb = if who.len() == 1 { "reviews" } else { "review" };
+            let who = who.join(" and ");
+            format!("not started: {who} already {verb} {slug}#{pr} at {at}")
+        }
+        ReviewTaken::Answered(who) => {
+            let who = who.join(" and ");
+            format!("not started: {slug}#{pr} is already reviewed at {at} by {who}")
+        }
+    })
+}
+
 /// Who a `--reviews` spawn is written as. It names the PR's reviewer, so in a herdr pane it is the
 /// pane's own agent, as for `agent-fleet reviewer` (#1268). The host's retry of a queued spawn is
 /// written as its requester instead, whatever pane the host runs in: that requester was pinned
@@ -405,6 +424,14 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         Some(_) => Ok(reviews_writer(ctx, &state, queued.as_deref()).await?),
         None => ctx.me().await,
     };
+    // Only the retry asks: a lead that types a second `--reviews` spawn wants a second reviewer.
+    if queued.is_some()
+        && let Some((slug, pr)) = &reviews
+        && let Some(why) = review_not_needed(&state, slug, *pr, Utc::now())
+    {
+        eprintln!("{why}");
+        std::process::exit(queued::EXIT_NOT_NEEDED);
+    }
     let overrides = spawn::Overrides {
         profile,
         host: host.as_deref(),

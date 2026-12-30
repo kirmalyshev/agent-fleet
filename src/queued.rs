@@ -215,6 +215,10 @@ pub const EXIT_OVER_LIMITS: i32 = 75;
 /// EX_UNAVAILABLE): the entry stays queued, and younger ones, maybe for other hosts, are tried.
 pub const EXIT_CANNOT_START: i32 = 69;
 
+/// The status of a `--reviews` retry whose review somebody already has (#2830): the entry leaves
+/// the queue as `failed`, and its tell says who, not that something failed.
+pub const EXIT_NOT_NEEDED: i32 = 80;
+
 #[derive(Debug, PartialEq)]
 pub enum Step {
     /// `Left` with the requester untold: the `SPAWN-FAILED` tell is owed.
@@ -586,6 +590,14 @@ pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe
                         eprintln!("agent-fleet host: queued spawn {}: {why}", q.request.target);
                         seen.waits.insert(id, why);
                     }
+                    Ok(o) if o.status.code() == Some(EXIT_NOT_NEEDED) => {
+                        let said = String::from_utf8_lossy(&o.stderr);
+                        // As above: notes may stand before it.
+                        let why = said.trim().lines().last().unwrap_or_default();
+                        let text = format!("queued spawn of {} {why}", q.request.target);
+                        eprintln!("agent-fleet host: {text}");
+                        unqueue(host, &id, Unqueued::Failed, text).await;
+                    }
                     // Not run, or cut off at the timeout (it may have written its request):
                     // `Trying` goes stale and the next pass retries it as a newer attempt;
                     // `MAX_WAIT` still bounds it.
@@ -680,6 +692,36 @@ mod tests {
         let told = told.expect("it left the queue");
         assert!(told.contains("cannot start: disk free 2.0 GB;"), "{told}");
         assert!(!told.contains("kept for"), "{told}");
+    }
+
+    /// #2830: a review somebody already has: the entry leaves, and its lead reads who has it.
+    #[tokio::test]
+    async fn a_retry_that_is_not_needed_leaves_the_queue_and_is_not_called_failed() {
+        use crate::spawn::tests::{checkout, run};
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let exe = dir.path().join("fleet");
+        crate::write_script(
+            &exe,
+            "#!/bin/sh\necho 'agent-fleet: a note' >&2\necho 'not started: rv already reviews o/r#7' >&2\nexit 80\n",
+        );
+        let mut s = State::default();
+        let mut q = queued(&host.cfg.host, "agent:h/s/me", 1, Utc::now());
+        q.request.dir = dir.path().display().to_string();
+        s.queued.insert("Q1".into(), q);
+        serve_with(&host, &s, &mut Seen::default(), &exe).await;
+        let events = host.replica.lock().unwrap().all().unwrap().to_vec();
+        let left = events.iter().find_map(|e| match &e.body {
+            crate::event::Body::Known(Known::SpawnUnqueued(u)) => Some(u.clone()),
+            _ => None,
+        });
+        let left = left.expect("it left the queue");
+        assert_eq!(left.outcome, Unqueued::Failed);
+        assert_eq!(
+            left.detail,
+            "queued spawn of o/r#1 not started: rv already reviews o/r#7"
+        );
     }
 
     #[test]

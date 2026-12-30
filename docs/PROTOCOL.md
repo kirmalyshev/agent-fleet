@@ -4982,7 +4982,12 @@ a lost write after it cannot start it twice (the host also writes `spawn.unqueue
 of a drop and a start folds first wins and a dropped spawn cannot start. Exit 75 leaves the
 attempt `Trying` (stale, retried); the host keeps what that retry said for the tell of an entry that
 waits out the 2 h, and logs it when more than its numbers changed (#3033). The entry itself, and so
-`ps`, shows the first refusal only. Any other failure, a wrong-shaped entry or a missing
+`ps`, shows the first refusal only. The retry of a `--reviews` spawn first asks who has the
+review at the PR's newest `READY`, whatever room there is (#2830): where somebody asked there still
+reads it within the time a merge waits for them, or a review or verdict of one of them is there, it
+exits 80, the entry leaves as `failed` and the tell says `not started:` and who. With no `READY`, or
+where everybody asked is gone or silent past that time, it starts the reviewer. A `--reviews` spawn
+that a lead types asks nothing: it starts a second reviewer. Any other failure, a wrong-shaped entry or a missing
 directory writes `spawn.unqueued` `failed`; the next pass sends the requester's `SPAWN-FAILED`
 tell, `re` = the entry, from the folded `Left`, so a close the fold refused tells nobody, and the
 tell's own fold marks `told`, so a lost tell is re-sent.

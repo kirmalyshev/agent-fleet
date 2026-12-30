@@ -26,6 +26,13 @@ pub(crate) struct Reading {
     pub starting: bool,
 }
 
+/// Who already has the review of a READY's sha (`State::review_taken`), by name.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ReviewTaken {
+    Reading(Vec<String>),
+    Answered(Vec<String>),
+}
+
 /// What keeps a worker's READY from taking a PR over from its implementer.
 #[derive(Debug, Clone, PartialEq)]
 enum TakeoverGap {
@@ -131,6 +138,40 @@ impl State {
             .filter_map(|a| self.reading(&a.agent, a.at, now))
             .collect();
         Some((sha, reading))
+    }
+
+    /// Who already has the review of `<repo>#<pr>` at its newest READY, and that sha: whoever
+    /// reads it and is still waited for, else whoever answered there. `None` where another
+    /// reviewer is of use: no READY, nobody asked, or all of them gone or silent past their time.
+    pub(crate) fn review_taken(
+        &self,
+        repo: &str,
+        pr: u64,
+        now: DateTime<Utc>,
+    ) -> Option<(String, ReviewTaken)> {
+        use crate::pr_lifecycle::{ReviewState, author, newest_ready, same_sha};
+        let open = self.open_pr(repo, pr)?;
+        let (sha, _) = newest_ready(open)?;
+        let reading: Vec<String> = (self.reviewing(repo, pr, &sha, now).into_iter())
+            .filter(|(at, _)| same_sha(at, &sha))
+            .flat_map(|(_, reading)| reading)
+            .filter(|r| r.until > now)
+            .map(|r| r.agent)
+            .collect();
+        if !reading.is_empty() {
+            return Some((sha, ReviewTaken::Reading(reading)));
+        }
+        let mut answered: Vec<String> = (open.asked.iter())
+            .filter(|a| a.answered(&[sha.as_str()]) && author(open, &a.agent).is_none())
+            .map(|a| a.agent.clone())
+            .collect();
+        if let ReviewState::Reviewed { sha: at, by, .. } = &open.review
+            && same_sha(at, &sha)
+            && !answered.contains(by)
+        {
+            answered.push(by.clone());
+        }
+        (!answered.is_empty()).then_some((sha, ReviewTaken::Answered(answered)))
     }
 
     /// `agent`, asked at `asked`, as somebody a merge waits for; `None` when it is gone, was
@@ -3160,6 +3201,56 @@ mod tests {
             open.asked.clear();
         }
         assert_eq!(s.reviewing("o/r", 7, PR_SHA, Utc::now()), None);
+    }
+
+    /// #2830: what a queued `--reviews` spawn asks before it starts one more.
+    #[test]
+    fn a_review_is_taken_while_somebody_reads_it_and_once_it_is_answered() {
+        let names = |rv: &[&str]| rv.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        let taken = |s: &State, now| s.review_taken("o/r", 7, now);
+        let reads = |rv: &[&str]| Some((PR_SHA.to_string(), ReviewTaken::Reading(names(rv))));
+        let answered = |rv: &[&str]| Some((PR_SHA.to_string(), ReviewTaken::Answered(names(rv))));
+        let mut s = leads();
+        assert_eq!(taken(&s, Utc::now()), None, "no pull request");
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
+        assert_eq!(taken(&s, Utc::now()), None, "nobody asked");
+
+        let mut s = two_asked();
+        assert_eq!(taken(&s, Utc::now()), reads(&RV));
+        // Silent past its time: the merge waits no longer, and a replacement may start.
+        let late = Utc::now() + REVIEW_WAIT + chrono::Duration::minutes(1);
+        assert_eq!(taken(&s, late), None);
+        // Gone: an empty list of readers does not say that it is reviewed.
+        let mut gone = s.clone();
+        for rv in RV {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::AgentDown(crate::event::AgentDown {
+                    agent: rv.into(),
+                    reason: Some("closed".into()),
+                    session: None,
+                }),
+            );
+            e.actor.id = "host:h".into();
+            gone.apply(&e.into_event());
+        }
+        let after = Utc::now() + crate::state::GONE_AFTER;
+        let (_, left) = gone.reviewing("o/r", 7, PR_SHA, after).unwrap();
+        assert!(left.is_empty());
+        assert_eq!(taken(&gone, after), None);
+
+        s.apply(&posted(RV[1], PR_SHA));
+        assert_eq!(taken(&s, Utc::now()), reads(&RV[..1]), "one still reads");
+        assert_eq!(taken(&s, late), answered(&RV[1..]), "the other is silent");
+        // A READY at another sha owes a new review.
+        let mut moved = s.clone();
+        let next = "ffffffffffffffffffffffffffffffffffffffff";
+        moved.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, next));
+        let read = ReviewTaken::Reading(names(&RV[1..]));
+        assert_eq!(taken(&moved, Utc::now()), Some((next.into(), read)));
+        assert_eq!(taken(&moved, late), None);
+        s.apply(&verdict_by_agent(RV[0], PR_SHA));
+        assert_eq!(taken(&s, Utc::now()), answered(&RV));
     }
 
     #[test]

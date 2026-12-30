@@ -906,7 +906,7 @@ impl OpenPr {
 }
 
 /// The newest READY's sha and time: the implementer's, else a lead's own.
-fn newest_ready(open: &OpenPr) -> Option<(String, DateTime<Utc>)> {
+pub(crate) fn newest_ready(open: &OpenPr) -> Option<(String, DateTime<Utc>)> {
     match &open.ready {
         Some(r) => Some((r.sha.clone(), r.at)),
         None => lead_ready(open).map(|(sha, at, _)| (sha.to_string(), at)),
