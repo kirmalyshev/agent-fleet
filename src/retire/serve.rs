@@ -723,6 +723,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                             data_dir: &host.cfg.data_dir,
                             rule: req.request.rule.is_some(),
                             given_up: None,
+                            persons_yes: false,
                             prs: &crate::retire::gh_prs,
                         };
                         (
@@ -833,6 +834,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     text: done.text.clone(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ));
         }
@@ -877,6 +879,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     text: done.text.clone(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ));
         }

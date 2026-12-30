@@ -1269,6 +1269,7 @@ mod tests {
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         (a, b, vec![e])

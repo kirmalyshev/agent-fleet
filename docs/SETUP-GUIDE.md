@@ -114,11 +114,11 @@ Where does it run, and who pays?
 If the project is not on GitHub, say where it is kept instead: the last item of the drawing is for
 GitHub.
 
-Show them this too, as it stands. A worktree or a program they want to keep is kept that way before
-you run setup.
+Show them this too, as it stands. A worktree or a program that is there before you run setup stays.
 
 ```text
-The fleet cleans up your project by itself:
+The fleet cleans up your project by itself. What was here before the fleet
+stays until you say yes. What comes later:
   - Worktrees with no commit or checkout for 3 days are deleted, ignored files
     (.env) too, once the rest is pushed. Temporary ones and those of ended
     agents go sooner; an agent's uncommitted changes are saved first.
@@ -131,6 +131,10 @@ All the rules: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.m
 
 For you, not to read out: answer their questions about it from these rules.
 
+- What was on the computer before the fleet stays until the person says yes: worktrees, by when they
+  were made, and running programs, by when they started. The rules below are for what comes later. A
+  fleet from before there was this rule does not know what was there before it: there the 3 days hold
+  for every worktree, and `agent-fleet doctor` says "no record of when the fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
   3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
   program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,

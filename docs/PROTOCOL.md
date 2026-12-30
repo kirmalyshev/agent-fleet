@@ -134,7 +134,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, wake_at? (#183: when the hold ends, an instant; `block --wake-at` sets it; the host tells the agent `WAKE` then, rings its lead `HELD` only if it is still idle after, and rings nothing before), pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started). `agent-fleet tell <x> BLOCKED` to the root coordinator or a lead writes one too, before its tell: what = the text, owner = the recipient. Such a question is answered, and holds nothing, once the asker's own lead chain (or the coordinator where it has no lead) told it something since; anybody else's letter answers nothing (#2714). A task reads blocked, in `doctor`, on the goals page and on the board, only by a blocker not answered so or by an unfinished dependency (#456). A question the agent put to its lead (raised by it, owned by the lead) is answered once the lead told it something since: it holds no ring, whatever its `wake_at` (#1225). | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
 | question | `ask.raised` | question, options[], recommendation?, context?, cause? (`<cause>@<host>`: the root's host's escalation of a stall only a person can clear, see Slow work; `cleanup:<reason>:<owner/repo>@<host>` is instead a host's offer to have a repository's cleanup written (#1891): the slow pass neither withdraws it nor rings it as an escalation, and it blocks no work; no host raises it yet; `ownerless@<host>` is a host's card of worktrees nobody owns, treated the same way, see Worktrees nobody owns), note_options[]? (the options sent only with the operator's note: the board opens a text field and never sends one bare), not_urgent? (the card sits under "Not urgent"), lead? (the agent id of the lead who runs the work the question is about) and reference? (`owner/repo#n`, the work; its task names the lead when `lead` does not), rule? (the name of the rule by which this is the operator's decision) and why? (one sentence: why it applies here) (#1741). `agent-fleet ask` takes them as `--rule` and `--why` and, for a question to the operator, raises nothing without both (one for a lead needs neither), naming the usual rules and the command to run again; no reason given is judged, and the hub takes an ask without them. The card says `Why you: <rule>. <why>`, or `Why you: not given` (an older CLI, a `tell ASK`). A host's escalation carries its own, addressee? (the agent the question is for, a lead's id or `coordinator`; absent: the operator) passes? (the ids of the questions a card to the operator passes on) (#1750) and merge_yes? (`{option, merges: [{repo, pr, head}, …]}`: the one option that is a yes, and to which merges, each at its full 40-hex head; read, no writer yet, #2898, see the merge cards under **Who says yes to a merge**). `agent-fleet ask` sets `addressee` on an implementer's question (its lead, or `coordinator`; none when its lead is a person), `tell <x> ASK` sets `addressee` to its recipient (#2352), and `ask --passes <id>` sets `passes`. When the card is answered the hub answers the questions it passes on in the same transaction, again for a changed answer, and tells each asker. A question for an agent left unanswered rings that agent again, then the root coordinator, once each (`STILL-WAITING`, `re` = the ask), each after a term of the host's waiting time, see **Reminders of a question**. A question with an `addressee` waits on it while it is up, else on the root coordinator, else on the operator, computed and never stored, and shows in the Inbox and the digests only in the last case. A card passes on only open questions its writer may answer, one card for each. Each `/board` inbox item names who runs that work now, after renames and handoffs, as `lead: {agent, title?, url?, reference?}`, and has no `lead` when the ask names none. Where the card has "Send it back: <name> decides" (#2881: an agent asked, under a rule a chat may answer too, `decide::chat_may_close`), `send_back` is who then decides: an implementer's lead as it runs now, else the asker, and with that one gone or stopped on its account the next one up (the tells name the same one); absent otherwise. `GET /board` adds to an item `goal: {id, text}`, the goal of its task, and `rules`, its project where the Rules screen answers, and to a goals board project `rules: true`. No writer sets the first two until every host reads them (#1239). An item whose asker is down, with no agent that is up in its place by a rename or a handoff, has `gone: {to?, finished?}`: who the hub hands the answer on to, and whether the ask's task has ended. `agent-fleet ask` refuses a question over 300 characters; the hub takes any length. A command the operator is to run is a line of `context` that starts with `$ `: `$ <machine>: <command>`, written by `ask --run <command>` (repeatable; `--run-on` names another machine), or `$ <command>` by hand (#1641). The board and the tui show it apart; the board gives it a Copy button. `ask` refuses a command over 1000 characters (a line of facts holds 280) or with a control, format, default-ignorable or non-plain-space character; the board shows such a character if an event has one, and offers no Copy. `ask` also fetches every http(s) link in the question, context (outside commands and backticks) and options (HEAD, falling back to GET, 3 s per request / 6 s per link, skipping local paths and `claude.ai`) and refuses the card when one answers 4xx/5xx (other than 401/403/429), fails to resolve, or times out while another remote link answered (or on loopback), naming the link and reason; the refusal says how to pass a link only the operator can open: in backticks, saying where it opens, which is not checked; a `github.com` link that answers 404 anonymously is checked through `gh`, and 401/403/429 or an unverifiable `github.com` link raises the card with a note that it was not checked; on a network failure of the asking host itself (no route, offline DNS failure, or every remote link timing out with no answer), the card is raised with a note that links were not checked (#2351). It writes `lead` and `reference` (`--lead`, `--ref`); by default the task's issue and the caller's own lead (the caller, when it is a lead; the task's lead, when it is the root), and only `--ref` leaves `lead` to that issue's task. When none of these names a lead, it names the caller and prints a line saying so; an ask is never refused for a missing lead (#1252). `agent-fleet tell <x> ASK` to the root coordinator or a lead writes one too, before its tell: question = the text, context = the tell's recipient and ref (#456), `addressee` = the tell's recipient (#2352), and the tell's text ends with the `agent-fleet ask answer <id>` / `--passes <id>` note, so the recipient answers it or passes it on to the operator. Both take the open task the tell's ref names when the sender owns it or leads its owner, else the sender's one open task, and write nothing when that is not exactly one task, nor when an earlier tell of that kind from the sender raised the same text on that task (for an ASK, to the same addressee) and it is still open (the tell then names that one's id). An ask raised any other way (`agent-fleet ask`, another question) is never reused or named. A tell to a plain worker raises nothing. A failed raise sends no tell; the tell stays the doorbell | task (none on a host's escalation) | agent, host |
-| comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast). `kind` is a free string on the wire; readers classify it through one list, `event::TellKind` (#456), where a kind it lacks is `Other` and means what it did before. `tell` and `broadcast` send only an agent's kind (`TellKind::is_agent`: READY, DONE, MERGED, REPORT, RETIRE, OPEN, FIX, ACK, INFO, FYI, NOTE, ASK, ANSWER, DECIDE, BLOCKED, HANDOFF, REVIEW, GO, CHANGES, QUESTION, STOP, HOLD), in its upper-case wire spelling, and refuse another; the rest (host notices, digests, dead letters, TICK, the tick's CHECKS, the hub's APPROVED, `orphan-pr`, `CARD`, `HIGH-LOAD`) only the fleet writes. The hub refuses (403) a `CARD` from anyone but a host. STOP and HOLD, the merge brake, and the tick's CHECKS of a red branch (the only CHECKS the root is sent) bypass the root's digest like BLOCKED, ASK and CARD, and `agent-fleet merge` refuses a PR while one to the caller (or a role it holds) whose ref is `<repo>#<pr>` is unread (#855): it looks before its checks and again, on a fresh state, right before it merges, and merges nothing when that state cannot be read (#2714). `HIGH-LOAD` bypasses the digest too: while a job of the machine's heavy queue runs, a host that for 60 s has a 1-minute load over 3 a core with memory short by the queue's own floor, or over 8 a core, writes it once per job to the job's owner (the agent in whose tree the job was started) and to `coordinator`, ref `heavy:<pid>`, with what it measured, which of the two it was and the job's processes (it stops nothing). The hub refuses (400) a `to` agent id the log never had in any field of any event (#456); an agent the fold has since pruned is not refused, and its tell dead-letters as before. The hub refuses (409) a host's `IDLE`, `HELD` or `UNMANAGED` ring, and a rule-made `retire.requested` (`auto`, `task_ended`, `review.recorded`), for an agent that is not up, or (not `UNMANAGED`) that works or is past the stretch the event's `re` names — the fold's own guards, run before the append (#742) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
+| comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`, or the hub's `STILL-WAITING` or `UNANSWERED` about more than one question), group? (a broadcast), answer_by? (a time by which the sender needs the answer, #2967: every reader takes it, nothing writes it yet, as an older binary refuses the field). `kind` is a free string on the wire; readers classify it through one list, `event::TellKind` (#456), where a kind it lacks is `Other` and means what it did before. `tell` and `broadcast` send only an agent's kind (`TellKind::is_agent`: READY, DONE, MERGED, REPORT, RETIRE, OPEN, FIX, ACK, INFO, FYI, NOTE, ASK, ANSWER, DECIDE, BLOCKED, HANDOFF, REVIEW, GO, CHANGES, QUESTION, STOP, HOLD), in its upper-case wire spelling, and refuse another; the rest (host notices, digests, dead letters, TICK, the tick's CHECKS, the hub's APPROVED and UNANSWERED, `orphan-pr`, `CARD`, `HIGH-LOAD`) only the fleet writes. The hub refuses (403) a `CARD` from anyone but a host. STOP and HOLD, the merge brake, and the tick's CHECKS of a red branch (the only CHECKS the root is sent) bypass the root's digest like BLOCKED, ASK and CARD, and `agent-fleet merge` refuses a PR while one to the caller (or a role it holds) whose ref is `<repo>#<pr>` is unread (#855): it looks before its checks and again, on a fresh state, right before it merges, and merges nothing when that state cannot be read (#2714). `HIGH-LOAD` bypasses the digest too: while a job of the machine's heavy queue runs, a host that for 60 s has a 1-minute load over 3 a core with memory short by the queue's own floor, or over 8 a core, writes it once per job to the job's owner (the agent in whose tree the job was started) and to `coordinator`, ref `heavy:<pid>`, with what it measured, which of the two it was and the job's processes (it stops nothing). The hub refuses (400) a `to` agent id the log never had in any field of any event (#456); an agent the fold has since pruned is not refused, and its tell dead-letters as before. The hub refuses (409) a host's `IDLE`, `HELD` or `UNMANAGED` ring, and a rule-made `retire.requested` (`auto`, `task_ended`, `review.recorded`), for an agent that is not up, or (not `UNMANAGED`) that works or is past the stretch the event's `re` names — the fold's own guards, run before the append (#742) | re? (a `DEADLETTER` or `UNREAD`: the tell; the hub's `STILL-WAITING` or `UNANSWERED`: the question) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg, rule? and why? (the row of the table of who decides what by which the answerer decided, and one sentence why; read, no writer yet, #2823), avoidable? (the asker should have answered this without the operator; absent: not said, neither yes nor no, #1741; `POST /board/answer` takes it as `avoidable`; the board sends `true` only with "Send it back" (answer `Decide this yourself`, `approve` false whatever the post says; who decides (`send_back`) is told so: the asker in its answer tell where it decides itself, else in a `DECIDE` tell beside the asker's, which says to wait, or in the answer tell where the asker is gone; a passed-on question's `ask.answered` holds `Sent back: <name> decides`, also `avoidable: true`) and none with any other answer; before #2881 its cards sent a tick that was on until taken off; the tui and other clients send none; on a re-answer the same answer and `approve` with another tick is not a duplicate, one without a tick is; a host's escalation takes none). On a card with `merge_yes` the hub sets `approve` itself, whatever the post says: true for exactly the marked option, false for anything else, the option with a note behind it included (its tell then says that it approves no merge yet) (#2898) — the operator's via `POST /board/answer`, or an agent's for a question whose `addressee` it is, or as the root coordinator (#1750): never the asker's, never an approval, only the first answer, and never for a question without an `addressee` (a card that passes others on is one) or one passed on. The hub refuses any other and the fold ignores it. A person may answer a question with an `addressee` at any time; the hub then also tells the agent it waits on (an `FYI` in the person's name, once), so that it is closed for it too. Via `POST /board/answer`; on an already-answered ask it replaces the answer (the fold keeps the newest, the ack restarts on the new `msg`), when the post names the held one in `replaces` — a repeat of the held answer and `approve` is a duplicate (the held tell's id back, nothing appended) and a different `replaces` is `409` | re = the ask | human, agent |
 | | `ask.withdrawn` | reason, answer? (what the operator answered in chat, a record that decides nothing, `ask withdraw --answer`, #1741), standing? (bool: that answer holds from now on; read, no writer yet, #2584) — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator, and for a host's escalation any host or the root coordinator, and for one about a PR's review rounds also a lead of that work (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw`. Without an `answer` it is also refused (409, "is being answered: retry in a few seconds") while an answer to the ask is in its Undo time (#2898); a log that has such a withdrawal folds it. With an `answer`, the hub writes in the same transaction an `ANSWER` tell (never `APPROVED`) to the agent that raised the ask, when the writer is someone else, and to the asker of each question the card passed on, one tell an agent: the words, as the writer reports them (#2173). An `answer` written by another agent than the asker is also refused (403) for a card that waits for a press on the board (#2173): one with a command to run, one from a host, or one whose rule is not `my lead cannot decide this` or `product choice` (so merge approval, deploy, money, deleting, sending outside, access or login, personal or customer data, fleet settings or guards, an unknown rule and none all wait). A question that waits on an agent is no such card, and a question passed on is judged by the card that carries it. The refusal says so, and `ask withdraw` adds `answer it on the board: agent-fleet ui`, with `--instance` for a named fleet. Without an `answer` it is withdrawn at any other time | re = the ask | agent, host |
 | | `answer.held` | answer, approve?, replaces?, press (the page's id of the press), until, avoidable? (the tick of `ask.answered`, held with the answer and sent with it, #1741) — **`human:board` only**, via `POST /board/answer` with `hold` (#1269): the answer is saved and not sent; at `until` the hub writes the tell and `ask.answered`. Folds onto an open ask, or an answered one whose answer `replaces` names; refused while another is pending | re = the ask | human |
@@ -1028,7 +1028,8 @@ last owner it had, when it had them — plus since, lead, expect?, blocked_by, h
 also carries the flat `state`, `owner` and `assigned_at` compatibility view readers before
 `phase` needed), open `blockers` and `asks` (with their context link) keyed by their raising
 event id, every tell (`mail`, keyed by its `msg.sent` id, with one state: below), `escalated`
-(tells handed back to their sender as `UNREAD`, while queued), `gone` (when each agent not up
+(tells handed back to their sender as `UNREAD`, while queued), `owed` (the questions between
+agents, see Questions between agents), `gone` (when each agent not up
 went down, 24 h), the id of the `last` event folded, and the `unknown` count.
 
 A spawn is one stored phase — `requested`, `running`, `up`, `failed` or `expired` — not a set
@@ -1103,7 +1104,7 @@ the link under actor kind `hub`, which no token can post for these types. A `msg
 The far hub's receipts are `msg.delivered` / `msg.read` with `re` = the send, by
 `{kind: hub, id: peer:<peer>}`; from any other actor they change nothing. For a tell that came
 from there, the phase follows the mail's own state. A `STILL-WAITING` by a hub with `re` = the send
-marks `reminded`. Finished records (answered, failed, or read when no answer is asked: every kind
+marks `reminded` (`Chase` in the code, one table with the questions between agents here). Finished records (answered, failed, or read when no answer is asked: every kind
 but `ASK`, `QUESTION`, `BLOCKED`) are kept 24 h, the rest 7 days from the send; 500 at most.
 `agent-fleet sent` shows the caller's, `sent --across` and `ps` show all of them. `GET /board` has
 them as `state.peer_tells`, and beside them `peers`: `{name, connected, since?}` of each hub they
@@ -2021,7 +2022,7 @@ computes it from the log and the state, so it asks nothing new of the hub. Merge
 `ACK`; `to leads` the share sent to `coordinator` or to an agent declared a lead by then; tokens are
 cache read and output of `tokens.used`. It changes no number of the other views.
 
-`agent-fleet stats --flow` (`GET /flow`, the board's Flow tab, the tui's `8 Flow`) is the flow
+`agent-fleet stats --flow` (`GET /flow`, the board's Flow tab, the tui's `6 Work`, Flow) is the flow
 per project (`src/flow.rs`, pure over the log and the folded PR lifecycles): the lead time from a
 PR's first READY tell to its `merge.done` (p50, p90 and fix rounds, i.e. later READYs at another
 sha, over merges of the last 7 days); two lists of PRs, oldest first; and the seconds
@@ -2236,7 +2237,9 @@ directory. The likely maker is the agent whose own name the directory has, else 
 whose name claims it, under its name now. The lead asked is the maker's own, else an up domain
 lead of the repository, else whoever the maker's tells escalate to. A tree carded because nobody
 was there to ask is asked about once somebody is. A tree in use goes on no card: one with something other than a shell
-running in it, or whose `worktree.state` changed in the last hour. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up` (from another
+running in it, or whose `worktree.state` changed in the last hour. A tree from before the fleet, or
+of unknown age (#2968), is asked of no agent: it is carded at once, and only the operator's give up
+lets an agent remove it. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up` (from another
 machine with `--host <host>`, which writes `giveup.requested` and waits for the answer),
 on the tree's host: `ownerless.json` stands in for the proof that the fleet made the tree. It
 takes the operator's answer, the one asked about the tree, or the root coordinator; the tree must
@@ -2416,10 +2419,62 @@ full id, `re` its `agent.up` session) to the lead's own lead, and so on up the `
 to an up root-coordinator, never past it and never twice to the same lead in one episode. Each hop
 waits its own `--stall-min`, driven by the folded `state.stalls` ladder.
 
-A `BLOCKED` or `QUESTION` an agent sends is tracked (`State.waiting`) until its lead sends that agent
+A `BLOCKED` an agent sends is tracked (`State.waiting`; a `QUESTION` in it is only what a state folded by a build before #2967 holds, and ends by the same rule; a new build folds the log anew and has it in `owed`) until its lead sends that agent
 any tell written after it, or the agent works again. Past `--waiting-min` (default 10) with the agent not working, the
 host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` = the ask), and
 `doctor` lists the agent as `unanswered` once that ring is out, until the lead answers. A `msg.read` ack is not an answer.
+
+### Questions between agents
+
+An `ASK` or `QUESTION` from one agent to another owes an answer, and "read" is none (#2967). The
+state keeps one record a question in `owed`, by the id of its `msg.sent`: `from`, `to`, `kind`,
+`ref`, `since`, `by?` (`answer_by`), `group?`, `ask?` (the `ask.raised` it carries), `about?`, and
+two values with one table each (`src/state/chase.rs`). It carries an ask, named by its ref or else in
+its text, only while that ask is open, was raised by this sender and is the recipient's to answer
+(its addressee, whoever it waits on now, or the coordinator while the addressee is not up). A question that only names another ask is one of its
+own: `about` is the ask that is its ref, if that was open then.
+
+| Value | Moves |
+|---|---|
+| `phase`: how far the tell got | `sent` → `delivered` → `read` with the mail's own state (one in the coordinator's digest: with that digest's), `failed` when it is dead-lettered or dropped, `answered` from any of them |
+| `chase`: how far the reminding got | `quiet` → `rung-ower` on a `STILL-WAITING` whose `re` or `closes` names the question, by the hub, or by a host with `re` = the question or its ask; `quiet` or `rung-ower` → `told-sender` on the hub's `UNANSWERED` |
+
+A tell back from the one who owes to the sender, written after the question, answers the question
+its `re` or `ref` names (the question's id or its ask's), else every one on its `ref`, whatever its
+kind but `ACK`. On another ref it answers the only question open between the two, unless it is an
+`INFO`, an `FYI` or a question itself; with several open it answers none, and `tell` prints the
+open ones and how to answer each. A tell to somebody else answers nothing; when its ref is that of
+an owed question, `tell` says who still waits. Names go through renames and handoffs on both sides.
+A question ends with the ask it carries, and with the one it is `about`. Whoever was handed a
+question as a dead letter answers it on its ref or by its id, never as the only one open.
+
+The hub looks once a minute and writes both reminders, so they also come while a machine is away:
+
+- `STILL-WAITING` to the one who owes, with the words of each question that is due and the command
+  that answers it: 10 min after the question was read, counted again from the end of a turn, 30
+  min at most; or at `by`. A successor's time begins when it comes up. Not for a question with an
+  ask, which its host reminds of (**Reminders of a question**).
+- `UNANSWERED` to the sender one such term after that ring, with what the log knows: working since,
+  idle, at a prompt, out of quota, stopped on its account, ended, not read, never delivered. It
+  names the agent the question waits on now, and also the one asked where that is another. It
+  comes without a ring where ringing makes no sense: the one who owes is stopped, limited, at a
+  prompt, outside the fleet tree or gone for 10 min.
+- An unread question is first the recipient's host's, which tells the sender `UNREAD`; its own
+  retransmits ring it. With an `UNREAD` in the log the hub writes nothing until it is read, and then
+  its 10 min begin; one that is never read and becomes a dead letter still gets its one `UNANSWERED`. With none the hub writes `UNANSWERED` 5 min after the host should have: 15 min
+  after the delivery to an agent at rest, 65 min to one that works, 30 min after the send of one
+  never delivered. So a sender hears late when the reader's host dies in the middle of a turn.
+- A question whose host never reminded of its ask is told of after 40 min.
+- A broadcast gets one `UNANSWERED` for all its letters, once nothing more is due first for any.
+
+Each question has at most one ring by the hub and one `UNANSWERED`, ever: the fold reads them back
+from the log. So a successor is not rung again when the one before it was; the sender is told all
+the same. A sender that is not up, or outside the fleet tree, is told nothing and nobody is rung
+for it. Nothing is written once 6 h passed since the last thing that happened to the question itself (its
+send, delivery, read, ring, or `by`), whoever came up since, nor for one whose words the state no
+longer has. An answered record is kept 24 h, an
+open one 7 days, 1000 at most. `doctor` lists a `QUESTION` as `unanswered` once a reminder is out,
+for 6 h, while its sender does not work.
 
 A task may wait on others (`task add --after`, `dep add`). When every one of them has ended, the
 owner's host tells the owner `UNBLOCKED <task>: what it waited for has ended: <task> completed`
@@ -2555,7 +2610,8 @@ escalation instead, and a `SLOW` notice for its task starts at its lead. Only a 
 it is delivered, and that once — its unread tells are never re-rung. It is never auto-retired —
 `agent-fleet retire --worktree <path>` removes its tree by hand, under the same locks, refusals
 and leftover stops a recorded retire runs — a main checkout, a live agent's tree and one a
-spawn in flight claims still refuse, and so does any tree the fleet cannot prove it made (no
+spawn in flight claims still refuse, so does one from before the fleet unless a person runs it at a
+terminal (#2968), and so does any tree the fleet cannot prove it made (no
 spawn record names it, the spawn's marker is not in its git admin dir, and no `worktree.state`
 record heads it at a sha a fleet PR ended on); a pane the hub has
 no agent for must be closed by hand first.
@@ -3751,7 +3807,7 @@ another agent's tree or not. TERM, then KILL after `--grace` seconds. Each refus
 `agent-fleet hook bash` is a PreToolUse hook for Claude Code (tool `Bash`) and Devin CLI (tool
 `exec`, which also reads hooks from `.claude/settings.json`) that refuses (exit 2) a shell command
 running a raw `kill`, `pkill` or `killall`, also behind `sudo`, `xargs`, `timeout`, `sh -c`,
-`eval`, `find -exec` or `ssh <host>`. `kill -0` and `kill -l` pass. It also refuses a herdr
+`eval`, `find -exec`, `env -S` (`--split-string`) or `ssh <host>`. `kill -0` and `kill -l` pass. It also refuses a herdr
 write (`herdr pane send-text|send-keys|run`, `herdr agent prompt|send-keys`) whose target pane
 another agent holds, as herdr answers `agent.get` (every write in the line, all lookups within a
 second; `--session <name>` asks that session's socket: `<root>/herdr.sock` for `default`,
@@ -3788,6 +3844,14 @@ command), and a repo the command redirects with `--git-dir` or a `GIT_DIR` assig
 (`--work-tree` and `GIT_WORK_TREE` name only where files land, so the pane's own repo stays
 guarded). The HEAD movers it does not match pass too: `pull --rebase`,
 `merge`, `cherry-pick`, `branch -f`, `update-ref`.
+
+A line with a `#` is read three ways, as only the shell knows where a comment starts, and the
+commands of all three are judged in one list. A move refused only for a `cd` that stands after it
+passes (#2959): each reading by itself, and the list without what stands later, must put every
+move outside such a checkout. The refusal stays where the text does not say what runs first or
+in which shell: a loop, a function, `eval`, `source`, `trap` or `alias` (their words count in a
+comment too), `$(…)` or a backtick in a line with a `"`, the same move at two places, or a `cd`
+in a subshell, a pipe or on a condition.
 
 `hook bash` also refuses a command that ends a whole multiplexer server, and every agent on it
 (#2946), found as a raw `kill` is, and in every command of a `tmux a \; b` line. It asks no hub
@@ -5957,7 +6021,7 @@ profiles of fleet.toml. A command that only reads (`stats`, `doctor`, `proc`, `p
 ls|show`, `role <agent>`, `api schema`, `help`, `dev ls`
 and any `--help`) runs at once; any other asks first. `spawn` runs its `--dry-run` first
 and spawns on `y`, following until `spawn.result` as the CLI does. A failure, or an output longer
-than one line, opens over the screen; `o` opens the last one again. The services (`hub`, `host`)
+than one line, opens over the screen; `O` opens the last one again. The services (`hub`, `host`)
 and the hooks are refused there. Keys fill the command line from the selected row: role and
 handoff for an agent; task add, assign, block, unblock, dep add and rm for a task; kill for a hung
 or orphaned process finding (on this host); a capacity rule; spawn; a tell to the coordinator.
@@ -5979,8 +6043,14 @@ only while its instance is on screen. A worktree is not removed while an agent o
 works in it. With one instance listed, `--all` is the single screen. Without `--all`, the screen
 is the single instance's, as above.
 
-`f` focuses an agent's pane only from inside its herdr session: a pane id names a pane of one
+`p` focuses an agent's pane only from inside its herdr session: a pane id names a pane of one
 session.
+
+**Goals.** Numbers, marks and order are those of `state::goals::marks`, the board's too; the number
+of the Inbox is `State::waits_for_operator` less the questions whose pressed answer still has its
+Undo. What a goal itself asks is read here and answered on the board. `o` hands a browser the plain
+address of the row (`#inbox/<ask>`, `#goals/<goal>`, `#panes/<agent>`, `#tasks/q=<task>`, else its
+tab), never a token or a sign-in code.
 
 **Inbox.** The first tab is the board's Inbox. An open question is answered through
 `POST /board/answer`, so it needs the shared token, as the board does. The answer is a step at a

@@ -220,14 +220,14 @@ function moveFile(field: string, key: string, move: Move) {
   if (files?.some(file => file.key === key)) setCard(field, {files: files.map(file => (file.key === key ? moved(file, move) : file))});
 }
 
-/** Adds `some` to the card's files and starts their uploads. */
-export function attachFiles(field: string, some: File[]) {
+/** Adds `some` to the card's files, with `also` in the same step, and starts their uploads. */
+export function attachFiles(field: string, some: File[], also?: Pick<Card, 'beside'>) {
   let {files = []} = cardOf(field);
   for (const file of some) {
     const entry = attached(file, []);
     const isOver = files.length >= MAX_FILES;
     files = [...files, isOver ? moved(entry, {do: 'fail', error: `a message takes at most ${MAX_FILES} files`}) : entry];
-    setCard(field, {files});
+    setCard(field, {...also, files});
     if (!isOver) upload(entry, move => moveFile(field, entry.key, move));
   }
 }

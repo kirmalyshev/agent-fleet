@@ -288,6 +288,7 @@ pub fn letters(
             text: format!("[{}] {text}", label(i + 1, total, via, by)),
             closes: Vec::new(),
             group: Some(group.into()),
+            answer_by: None,
         })
         .collect()
 }
@@ -319,6 +320,7 @@ pub fn forward(
         ),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     })
 }
 

@@ -137,8 +137,40 @@ fn close(app: &mut App) -> Option<String> {
     if !o.words.is_empty() {
         app.drafts.insert(o.item.id.clone(), o.words);
     }
-    app.choose(Tab::Inbox, &o.item.id);
+    if !app.choose(Tab::Inbox, &o.item.id) {
+        // `n` led out of the one goal the list was of.
+        app.show_all();
+        app.choose(Tab::Inbox, &o.item.id);
+    }
     Some(o.item.id)
+}
+
+/// A question left for its goal, its task or its pane; its words are among the drafts.
+pub(super) struct Left {
+    item: InboxItem,
+    step: Step,
+    scroll: usize,
+}
+
+/// Nothing is typed, asked back or on its way: a letter is a key here, not a word.
+pub(super) fn at_rest(app: &App) -> bool {
+    (app.open.as_ref()).is_none_or(|o| matches!(o.step, Step::Reading | Step::Sent(_)))
+}
+
+pub(super) fn leave(app: &mut App) -> Option<Left> {
+    let o = app.open.as_ref()?;
+    let (item, step, scroll) = (o.item.clone(), o.step.clone(), o.scroll);
+    close(app);
+    Some(Left { item, step, scroll })
+}
+
+/// The question again, at the step it was left at and as the hub has it now.
+pub(super) fn again(app: &mut App, left: Left) {
+    open(app, left.item);
+    if let Some(o) = &mut app.open {
+        (o.step, o.scroll) = (left.step, left.scroll);
+    }
+    refreshed(app);
 }
 
 /// Takes in what the hub says of the open question now.
@@ -169,16 +201,17 @@ fn place(s: &State, id: &str) -> (Vec<InboxItem>, Option<usize>) {
     (all, at)
 }
 
-/// The next open question after `id`; from the last one, the first.
-fn after(s: &State, id: &str) -> Option<InboxItem> {
+/// The other open questions, from the one after `id` on; after the last one, the first.
+fn after(s: &State, id: &str) -> Vec<InboxItem> {
     let (mut all, at) = place(s, id);
     all.rotate_left(at.map_or(0, |at| at + 1));
-    all.into_iter().find(|i| i.id != id)
+    all.retain(|i| i.id != id);
+    all
 }
 
 fn next(app: &mut App) {
     let Some(o) = &app.open else { return };
-    match after(&app.state, &o.item.id) {
+    match after(&app.state, &o.item.id).into_iter().next() {
         Some(item) => {
             close(app);
             open(app, item);
@@ -249,10 +282,12 @@ fn read(app: &mut App, code: KeyCode) {
         // An answered one is done with: the list goes on with the next that is open.
         KeyCode::Esc => {
             let done = matches!(o.step, Step::Sent(_));
-            let next = after(&app.state, &o.item.id).filter(|_| done);
+            let id = o.item.id.clone();
             close(app);
-            if let Some(next) = next {
-                app.choose(Tab::Inbox, &next.id);
+            if done {
+                // On the list of one goal, the next of that goal.
+                let others = after(&app.state, &id);
+                let _ = others.iter().any(|i| app.choose(Tab::Inbox, &i.id));
             }
         }
         KeyCode::Down | KeyCode::Char('j') => o.scroll = (o.scroll + 1).min(o.last.get()),
@@ -440,30 +475,28 @@ fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
             Style::new().bold(),
         )),
     }
-    let note = app.fresh_note().filter(|_| out.is_empty());
+    let quiet = out.is_empty() || matches!(o.step, Step::Sent(_));
+    let note = app.fresh_note().filter(|_| quiet);
     out.extend(note.map(|n| Line::raw(n.to_string())));
     out
 }
 
-fn keys_of(o: &Open) -> Line<'static> {
-    let open = is_open(&o.item) && o.step == Step::Reading;
-    keys_line(match &o.step {
-        Step::Writing(_) => &[("Enter", "check and send"), ("Esc", "stop writing")],
-        Step::Asking(_) | Step::Sending(_) => &[],
-        _ if open => &[
-            ("A", "approve"),
-            ("↑ ↓", "scroll"),
-            ("n", "next question"),
-            ("Esc", "back"),
-            ("?", "all keys"),
-        ],
-        _ => &[
-            ("↑ ↓", "scroll"),
-            ("n", "next question"),
-            ("Esc", "back"),
-            ("?", "all keys"),
-        ],
-    })
+fn keys_of(app: &App, o: &Open, width: usize) -> Line<'static> {
+    let (goal, pane) = offers(app);
+    let mut keys = Vec::new();
+    match &o.step {
+        Step::Writing(_) => keys.extend([("Enter", "check and send"), ("Esc", "stop writing")]),
+        Step::Asking(_) | Step::Sending(_) => {}
+        _ => {
+            let can = is_open(&o.item) && o.step == Step::Reading;
+            keys.extend(can.then_some(("A", "approve")));
+            keys.extend((o.last.get() > 0).then_some(("↑ ↓", "scroll")));
+            keys.extend(goal.then_some(("g", "its goal")));
+            keys.extend(pane.then_some(("p", "its pane")));
+            keys.extend([("n", "next question"), ("Esc", "back"), ("?", "all keys")]);
+        }
+    }
+    fitting(keys, width)
 }
 
 /// The question over the whole screen.
@@ -486,7 +519,7 @@ pub(super) fn draw_open(f: &mut Frame, app: &App, o: &Open, on: &str, now: DateT
             if !foot.is_empty() && foot.len() + 2 < rows {
                 foot.push(Line::raw(""));
             }
-            foot.push(keys_of(o));
+            foot.push(keys_of(app, o, width));
         }
     }
     if foot.len() < rows {
@@ -503,7 +536,7 @@ pub(super) fn draw_open(f: &mut Frame, app: &App, o: &Open, on: &str, now: DateT
     .areas(area);
     let (all, at) = place(&app.state, &o.item.id);
     let of = at.map_or(String::new(), |at| format!(" {} of {}", at + 1, all.len()));
-    let lines = reading(&app.state, &o.item, now, width, true);
+    let lines = reading(&app.state, &o.item, now, width, true, false);
     let room = body.height as usize;
     let last = lines.len().saturating_sub(room);
     o.last.set(last);
