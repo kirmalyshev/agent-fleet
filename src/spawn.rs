@@ -13784,6 +13784,48 @@ env = { API_KEY = "sk-made-up-env" }"#,
             .to_string();
         assert!(e.contains("dirty"), "{e}");
     }
+    /// A `retire` key of `co` whose script notes that it ran in `<root>/hook-ran`, and refuses.
+    pub(crate) fn refusing_hook(co: &Path, root: &Path) {
+        fleet_toml(co);
+        retire_cfg(
+            co,
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> '{}/hook-ran'\necho no merged PR names this HEAD >&2\nexit 1\n",
+                root.display()
+            ),
+        );
+    }
+    /// #2882: a closed pane's tree of another repository is left to the sweep: the clone's hook
+    /// is asked about the clone's own pull requests alone.
+    #[tokio::test]
+    async fn a_closed_pane_of_a_foreign_tree_runs_no_hook_of_its_clone() {
+        for (slug, asked) in [("other/lib", false), ("o/r", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let (host, _stub) = run(dir.path(), &[]).await;
+            refusing_hook(&co, dir.path());
+            let wt = dir.path().join("wt");
+            let wt = wt.to_str().unwrap();
+            crate::worktree::git(&co, &["worktree", "add", "-q", "--detach", wt]).unwrap();
+            let mut request = req(None);
+            request.why =
+                crate::retire::reviewed::tests::elsewhere(dir.path(), Path::new(wt), slug);
+            let a = request.agent.clone();
+            let by = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let request = Known::SpawnRequested(Box::new(request));
+            let request = crate::event::Envelope::new(by, "p", request);
+            (host.replica.lock().unwrap())
+                .append(&request.into_event())
+                .unwrap();
+            let got = retire_in(&host, "o/r", wt, &a, false).await;
+            assert_eq!(got.is_err(), asked, "{slug}: {got:?}");
+            assert_eq!(dir.path().join("hook-ran").exists(), asked, "{slug}");
+            assert!(Path::new(wt).exists());
+        }
+    }
     /// #1897: nobody asked for a retire, so a `retire.sh` found by its place starts none.
     #[tokio::test]
     async fn a_closed_pane_keeps_the_tree_of_a_repository_with_its_own_retire_script() {
