@@ -434,7 +434,7 @@ export function Frame({
           live.data && (
             <>
               {live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
-              <Alerts board={live.data} tab={tab} />
+              <Alerts board={live.data} tab={tab} token={token} />
             </>
           )
         }>

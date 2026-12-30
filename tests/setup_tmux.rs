@@ -117,6 +117,9 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
 
     let said = home.remove_in_a_terminal();
     assert!(!said.contains("left "), "{said}");
+    // #1901: the host said the coordinator down before its own pane was closed.
+    let (ok, ps) = home.agent_fleet(&["ps"]);
+    assert!(ok && !ps.contains("/fleet/coordinator"), "{ps}");
     soon("the server's end", || {
         home.sessions().is_none().then_some(())
     });

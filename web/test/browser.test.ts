@@ -248,7 +248,7 @@ test('red is only for what needs a person, and it says who handles it', async ()
     await open('#tab=findings&token=good', {}, async tab => {
       await tab.getByText('Handled by the coordinator, then you.').waitFor();
       assert.equal(await tab.locator('.astryx-banner[data-status=error]').count(), 1);
-      assert.equal(await tab.locator('.astryx-banner[data-status=warning]').count(), 1);
+      await tab.getByText(/^Waiting for you: /).waitFor();
     });
   } finally {
     serve(BOARD);
@@ -445,11 +445,12 @@ test('the bars show above the other tabs, not above the Inbox', async () => {
   serve(LONG);
   try {
     await open('#tab=kanban&token=good', {}, async tab => {
-      await tab.getByText(/^rotate: fresh session did not start/).waitFor();
+      await tab.getByRole('link', {name: 'Open', exact: true}).waitFor();
       await tab.getByText(/^Waiting for you: /).waitFor();
       await tab.getByRole('link', {name: /^Inbox\b/}).click();
       await saw(tab, 'Inbox');
-      assert.equal(await tab.getByText(/^rotate: fresh session did not start/).count(), 0);
+      // The Inbox has the fleet's alarm in its own place (#2881), and no bar of a wait.
+      await tab.getByText(/needs? you/).first().waitFor();
       assert.equal(await tab.getByText(/^Waiting for /).count(), 0);
     });
   } finally {
@@ -531,7 +532,8 @@ for (const width of [390, 1440, 2529]) {
     try {
       for (const hash of ['#tab=findings&token=good', '#tab=kanban&token=good']) {
         await open(hash, {viewport}, async tab => {
-          await tab.getByText(/fresh session did not start/).waitFor();
+          // Above Kanban the findings are one line (#2881).
+          await tab.getByText(hash.includes('findings') ? /fresh session did not start/ : /finding(s)? needs? you/).first().waitFor();
           assert.deepEqual(await tab.evaluate(over), []);
           // Nothing is cut off either: a long name or detail wraps.
           const cut = () =>
@@ -600,4 +602,20 @@ test('a hub that fails or does not answer is not told as a used link', async () 
       await tab.getByText('The hub did not answer.').waitFor();
       assert.equal(await tab.getByText(/used already|the hub sees/).count(), 0);
     });
+});
+
+test('a finding has an address of its own, and a bug the fleet caught can be reported (#2881)', async () => {
+  serve({...BOARD, findings: [{kind: 'bug', subject: 'x/100% y', detail: 'an impossible state'}]});
+  try {
+    await open('#tab=findings&token=good', {}, async tab => {
+      const report = tab.getByRole('link', {name: 'Report it'});
+      assert.match((await report.getAttribute('href'))!, /^https:\/\/github\.com\/kirmalyshev\/agent-fleet\/issues\/new\?/);
+      assert.equal(await tab.locator('[data-marked]').count(), 0);
+      await tab.evaluate(() => void (location.hash = `findings/${encodeURIComponent('bug x/100% y')}`));
+      await tab.locator('[data-marked]').waitFor();
+      assert.equal(await tab.getByText('Handled by you.').count(), 0);
+    });
+  } finally {
+    serve(BOARD);
+  }
 });

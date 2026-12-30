@@ -13,7 +13,8 @@ export function FindingWords({finding: {kind, subject}}: {finding: Finding}) {
       <Text>
         <PlainWords text={next} />
       </Text>
-      {who && <Text type="supporting">Handled by {who}.</Text>}
+      {/* A bug has its button beside it: nobody "handles" it. */}
+      {who && kind !== 'bug' && <Text type="supporting">Handled by {who}.</Text>}
       <Name>{home(subject)}</Name>
     </VStack>
   );

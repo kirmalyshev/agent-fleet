@@ -237,7 +237,12 @@ mod tests {
     fn each_program_reads_its_levels() {
         for program in crate::program::all() {
             let asking = program.asking;
-            assert!(!asking.levels.is_empty(), "{}", program.kind);
+            assert!(
+                !asking.levels.is_empty(),
+                "{}: say its permission levels in `asking.levels`, or in the `levels` of its file \
+                 (docs/EXTENDING.md); if it has none, except it in this test and say why",
+                program.kind
+            );
             for level in asking.levels {
                 let args: Vec<String> = level.iter().map(|a| a.to_string()).collect();
                 assert_eq!(asking.level(&args), level.join(" "), "{}", program.kind);

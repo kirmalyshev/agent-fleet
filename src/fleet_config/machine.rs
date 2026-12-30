@@ -82,6 +82,13 @@ fn machine(dir: &Path) -> Result<Option<Machine>> {
     }
 }
 
+/// The machine's `fleet.toml` in `dir` as a reader that keeps what it read asks it: its time
+/// and size. `None`: no file.
+pub(crate) fn machine_stamp(dir: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(file(dir)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 /// The machine's `[doctor]`, or its defaults when there is no fleet.toml.
 pub(crate) fn doctor_config(dir: &Path) -> Result<DoctorConfig> {
     let c = machine(dir)?.map(|m| m.doctor).unwrap_or_default();

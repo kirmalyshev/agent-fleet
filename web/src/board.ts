@@ -12,7 +12,7 @@ export type Finding = {kind: string; subject: string; detail: string};
 export type Board = {
   state: {
     episodes?: Record<string, {cause?: string; detail?: string; program?: {cause: string; since?: string; detail?: string}}>;
-    asks?: Record<string, {by?: string; since?: string; task?: string | null; question: string}>;
+    asks?: Record<string, {by?: string; since?: string; task?: string | null; question: string; addressee?: string | null}>;
     roles?: Record<string, {level?: string; lead?: string | null; domain?: string | null}>;
     spawns?: Record<string, {adopted?: boolean; request: {agent: string}}>;
     blockers?: Record<string, {task?: string | null; what: string}>;

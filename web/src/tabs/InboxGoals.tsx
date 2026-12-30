@@ -174,7 +174,7 @@ export function GoalsInbox({goals, token, now}: {goals: GoalsBoard; token: strin
       {goals.noted.length > 0 && (
         <Dim>
           {`Your leads noted ${plural(goals.noted.length, 'new thing')} you said. `}
-          <Link href="#goals" type="supporting" hasUnderline>{`Check ${goals.noted.length === 1 ? 'it' : 'them'} in Goals`}</Link>
+          <Link href="#goals/notes" type="supporting" hasUnderline>{`Check ${goals.noted.length === 1 ? 'it' : 'them'} in Goals`}</Link>
         </Dim>
       )}
       {goals.decisionsFailed && <Dim>{goals.decisionsFailed}</Dim>}

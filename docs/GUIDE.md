@@ -2137,16 +2137,35 @@ with the detail under the label, the recommended one marked at the row's end), a
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
-when no lead is known it names the asker. A mark beside the name is that agent's state, the same
+when no lead is known it names the asker. "For: <goal>" under it is the goal of the question's
+task, a link to its page. A mark beside the name is that agent's state, the same
 shapes as in Panes and in the Agents and Tree tables: a spinner while it works, a question while it
-waits for a person, a check when done, a ring when idle, a triangle when stuck. Where that agent, the
-lead when the card names one and else the asker, has a terminal in Panes, **Open pane** (Alt+O on
-the card in focus) goes to it; a Kanban card has the same link for its agent. While questions are open, the browser tab's title starts with their number
+waits for a person, a check when done, a ring when idle, a triangle when stuck. A name whose agent
+has a terminal in Panes is a link to it; Alt+O on the card in focus goes to the lead's when the card
+names one and else the asker's. A Kanban card has **Open pane** for its agent. While questions are open, the browser tab's title starts with their number
 and its icon carries a dot.
-Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
---why <sentence>`, both required). A tick under the answer's field, **The asker should have answered this
-without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
-and a host's own escalation has none. It changes nothing in who decides what. When the answer came
+A finding only you can handle (`agent-fleet doctor`) stands as one line above the questions, and
+above every other tab but Findings, with **Open** to that finding (several: one line with their
+number); it is not in the Inbox's number. On Findings a bug the fleet caught in itself has
+**Report it**: a new issue on agent-fleet's GitHub page with fixed words that name the case and
+nothing from the finding itself. You add what you may share and send it yourself. Above the other tabs, one line each also stands
+for an agent that waits for you: stopped at a prompt in its terminal, or with a question for you
+that has no card. A question between agents has no such line.
+Under each question a small line says why you are asked (`agent-fleet ask --rule <name>
+--why <sentence>`); the rule links to the project's Rules where the hub's machine has the
+repository. While words or files stand unsent in the field, **Not sent yet** says so beside
+**Send my words**. Where the question is not yours to decide, **Send it back: <name> decides**
+(an implementer's lead as it runs now, else the asker; with that one gone, the next one up)
+answers it with "Decide this yourself" (words you typed go with it), closes the card and has
+Undo. Whoever decides is told to decide by their lead's rules, that what those rules keep for you
+stays yours, and not to raise the same card again; an asker who is not that one is told to wait.
+A question the card passed on is kept as "Sent back: <name> decides". It is no yes to anything. The button
+stands only on a card an agent raised under `my lead cannot decide this` or `product choice`; a
+merge approval, money, access, any other or no rule, and a host's escalation have none. Such an
+answer is marked as a question that should not have come (`avoidable` in `agent-fleet ask log`);
+no other answer says anything about that, so nothing adds to the "needed" count since #2881.
+Before it a tick that was on until taken off marked every answer, "avoidable" also when nobody
+touched it. When the answer came
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a merge, a
@@ -2201,6 +2220,13 @@ Tree; with all their tasks done it says so, and 10 minutes later it leaves the l
 work seen for it leaves a day after it was read. The × on a line clears it at once, in every
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
 prompt says so and keeps your text.
+
+The Goals table says under "Tasks done" how many are blocked, and at the right when each goal last
+moved; where the window cuts that column off, a goal that does not move says so in words under its
+own. What waits for you in a row (**Start it?**, **Close it?**) is a link to the goal, where you
+answer. A project's **Decisions** and, where its Rules screen answers, **Rules** stand beside its
+name. By project, a goal whose lead is gone or missing has **Give to another** or **Give to a lead**,
+the window of the goal's page. The row then names the new lead, or says when the coordinator was asked for one.
 
 A goal's page shows its way (proposed, your yes, open, closed), the questions its leads answer
 among themselves (**Answer it yourself** steps in), and, for a repository connected on the hub's
@@ -2793,10 +2819,12 @@ the hub's too; version 0.1.10 and older refuse a file that
 has it ([PROTOCOL](PROTOCOL.md#quiet-tells-to-a-lead)).
 
 `agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,
-the rule, the advice, the answer, the operator's tick and the time to answer, sums per rule and
+the rule, the advice, the answer, the operator's tick or send-back and the time to answer, sums per rule and
 asker, and the `ASK` and `QUESTION` tells between agents (their reply is paired by `ref`, a
 guess). `--guesses <file>` counts judgements of old questions beside the ticks, never as ticks;
-the command judges nothing itself (#1741).
+the command judges nothing itself (#1741). Since #2881, which took the tick away, an answer says
+only that it was sent back ("avoidable"), or nothing: the "needed" count is of earlier answers and
+grows no more, and the "avoidable" of earlier answers includes every tick nobody touched.
 
 ### Standing leads
 

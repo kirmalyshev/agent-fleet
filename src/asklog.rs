@@ -129,7 +129,8 @@ pub struct Told {
 }
 
 /// The operator's questions of one rule or asker. `avoidable` and `needed` are ticks; the
-/// `guessed_` pair are judgements, counted apart.
+/// `guessed_` pair are judgements, counted apart. Since #2881 nothing adds to `needed`: an answer
+/// says only that it was sent back, or nothing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Sum {
     pub questions: u32,
