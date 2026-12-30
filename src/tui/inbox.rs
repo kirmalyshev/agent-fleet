@@ -60,18 +60,25 @@ impl Entry<'_> {
 /// The questions that wait, what the goals ask, and what is answered: that last, so that it
 /// never moves a goal off the screen. All of one goal alone where one came for them.
 pub(super) fn entries(app: &App) -> Vec<Entry<'_>> {
+    entries_of(app, app.of.as_deref())
+}
+
+/// The same for the goal `of`, or for none in particular.
+pub(super) fn entries_of<'a>(app: &'a App, of: Option<&str>) -> Vec<Entry<'a>> {
     let items = app.state.inbox_ordered().into_iter();
     let (open, answered): (Vec<_>, Vec<_>) = items.partition(is_open);
     let question = |i| Entry::Question(Box::new(i));
     let all = (open.into_iter().map(question))
         .chain(app.goals.asks.iter().map(Entry::Goal))
         .chain(answered.into_iter().map(question));
-    let Some(of) = &app.of else {
+    let Some(of) = of else {
         return all.collect();
     };
     all.filter(|e| match e {
-        Entry::Question(i) => goal_of_task(&app.state, i.ask.task.as_deref()).as_ref() == Some(of),
-        Entry::Goal(g) => g.goal == *of,
+        Entry::Question(i) => {
+            goal_of_task(&app.state, i.ask.task.as_deref()).as_deref() == Some(of)
+        }
+        Entry::Goal(g) => g.goal == of,
     })
     .collect()
 }

@@ -177,7 +177,12 @@ fn belongs(app: &App) -> Option<Belongs> {
 
 /// Whether the footer offers `g` and `p` here: only where they lead somewhere.
 pub(super) fn offers(app: &App) -> (bool, bool) {
-    belongs(app).map_or((false, false), |b| (b.goal.is_some(), b.agents.len() == 1))
+    let Some(b) = belongs(app) else {
+        return (false, false);
+    };
+    let goal = (b.goal).is_some_and(|id| app.goals.rows.iter().any(|g| g.id == id));
+    let pane = matches!(&b.agents[..], [one] if app.state.agents.contains_key(one));
+    (goal, pane)
 }
 
 /// Whether `code` is one of the four, where it is no letter of a typed answer.

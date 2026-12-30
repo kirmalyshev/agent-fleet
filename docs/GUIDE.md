@@ -1920,8 +1920,9 @@ first:** an older version does not see the chat and may start a second coordinat
 waits for you (the number on the board's Inbox), how many goals do not move and, in red, how many
 alarms only you can fix; everything else the fleet or a lead handles, and it stands under Health.
 Pick a tab with its number or `←`/`→`, move with `↑`/`↓` or `j`/`k`, and read the selected row's
-details below the list. Work and Health hold three lists each: `Tab` shows the next one. The
-footer has the first keys of the list; `?` shows them all, `q` quits.
+details below the list; where a list is longer than its room, the line under it says how many more
+there are. Work and Health hold three lists each: `Tab` shows the next one. The last line has the
+keys that lead somewhere from the selected row; `?` shows them all, `q` quits.
 
 Four keys do the same on every row and in an open question: `g` goes to its goal, `p` to its
 herdr pane, `t` to its task, `o` opens it on the board. `Esc` goes back, one step for each, to the
@@ -1950,7 +1951,7 @@ others.
 | Tab | Shows | Keys |
 |---|---|---|
 | 1 Inbox | What waits for you, in the board's words: the questions, "Blocks work" first, then the oldest; what a goal asks (reached? new words? a wait on you, a new goal to start); the answered questions | `Enter` open a question; then `1`–`9` pick, `w` your own words, `n` the next one, `Esc` back. What a goal asks is answered on the board: `o` |
-| 2 Goals | By project, in the board's order: who leads it, tasks done, when it last moved; below, when it is reached, what waits, what is blocked, the lead's last words | `Enter` its questions, `t` its tasks, `p` its lead's pane, `L` give it to a lead (`goal give`) |
+| 2 Goals | By project, in the board's order: who leads it, tasks done, when it last moved; below, when it is reached, what waits, what is blocked, the lead's last words | `Enter` its questions, `t` its tasks, `p` its lead's pane, `L` give it to a lead (`goal give`; the leads who are up stand there and `Tab` completes them) |
 | 3 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch | `m` send a message (`tell`), `R` set or clear its role, `H` hand it off (`handoff --to`) |
 | 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title | `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `w` / `W` add / remove a task it waits for |
 | 6 Work: Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |

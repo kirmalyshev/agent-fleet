@@ -954,17 +954,11 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
             None => {}
         },
         KeyCode::Enter if app.tab == Tab::Findings => jump(app),
-        KeyCode::Enter if app.tab == Tab::Inbox => {
-            let goal = match entries(app).into_iter().nth(app.at()) {
-                Some(Entry::Question(item)) => {
-                    question::open(app, *item);
-                    return true;
-                }
-                Some(Entry::Goal(g)) => g.goal.clone(),
-                None => return true,
-            };
-            app.go(Tab::Goals, Some(&goal), None);
-        }
+        KeyCode::Enter if app.tab == Tab::Inbox => match entries(app).into_iter().nth(app.at()) {
+            Some(Entry::Question(item)) => question::open(app, *item),
+            Some(Entry::Goal(_)) => app.say("Answer it on the board: o"),
+            None => {}
+        },
         KeyCode::Enter if app.tab == Tab::Goals => {
             if let Some(goal) = app.chosen() {
                 app.go(Tab::Inbox, None, Some(goal));
@@ -1019,6 +1013,29 @@ fn limit_at(app: &App) -> Option<&crate::event::ResourceLimit> {
     app.state.limits.values().nth(at)
 }
 
+/// What a blocked task waits on, first of all.
+fn blocker_of<'a>(app: &'a App, task: &str) -> Option<&'a str> {
+    let mut all = app.state.blockers.iter();
+    let found = all.find(|(_, b)| b.task.as_deref() == Some(task));
+    found.map(|(id, _)| id.as_str())
+}
+
+/// What a removed folder left running on `host`, for the chosen worktree; else why `K` ends
+/// nothing there. `agent-fleet kill` judges each pid itself (#2714).
+fn left_running<'a>(app: &'a App, host: &str) -> Result<&'a crate::event::WorktreeProcs, String> {
+    let key = app.chosen().unwrap_or_default();
+    let Some(p) = app.state.worktree_procs.get(&key).map(|p| &p.procs) else {
+        return Err("nothing runs there".into());
+    };
+    if p.host != host {
+        return Err(format!("those run on {}; kill them there", p.host));
+    }
+    if !matches!(Path::new(&p.path).try_exists(), Ok(false)) {
+        return Err("its folder is still there: K kills only what a removed folder left".into());
+    }
+    Ok(p)
+}
+
 async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     let at = app.at();
     match (app.tab, c) {
@@ -1051,12 +1068,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             let Some((task, t)) = chosen.and_then(|id| app.state.tasks.get_key_value(&id)) else {
                 return;
             };
-            let blocker = app
-                .state
-                .blockers
-                .iter()
-                .find(|(_, b)| b.task.as_deref() == Some(task))
-                .map(|(id, _)| id.as_str());
+            let blocker = blocker_of(app, task);
             let line = match c {
                 'a' => format!("task add {task} --to "),
                 'b' => format!("block {task} "),
@@ -1123,28 +1135,13 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                 Pending::Task(task, Box::new(body), verb, attempt),
             );
         }
-        (Tab::Worktrees, 'K') => {
-            let Some(key) = app.worktree_keys().get(at).cloned() else {
-                return;
-            };
-            let Some(p) = app.state.worktree_procs.get(&key) else {
-                return app.say("nothing runs there");
-            };
-            if p.procs.host != fleet.host() {
-                return app.say(format!("those run on {}; kill them there", p.procs.host));
+        (Tab::Worktrees, 'K') => match left_running(app, &fleet.host()) {
+            Ok(p) => {
+                let what = format!(" ({}, in {})", p.names.join(", "), home(&p.path));
+                app.mode = ask_kill(&p.pids, &what);
             }
-            // Only what a removed folder left; `agent-fleet kill` judges each pid itself (#2714).
-            if !matches!(Path::new(&p.procs.path).try_exists(), Ok(false)) {
-                return app
-                    .say("its folder is still there: K kills only what a removed folder left");
-            }
-            let what = format!(
-                " ({}, in {})",
-                p.procs.names.join(", "),
-                home(&p.procs.path)
-            );
-            app.mode = ask_kill(&p.procs.pids, &what);
-        }
+            Err(why) => app.say(why),
+        },
         (Tab::Worktrees, 'x') => {
             let Some(key) = app.worktree_keys().get(at).cloned() else {
                 return;
@@ -1336,7 +1333,7 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
 }
 
 /// The lines under the tabs: what is asked or typed, else what just happened, and the keys.
-fn foot(app: &App, on: &str, host: &str) -> Vec<Line<'static>> {
+fn foot(app: &App, on: &str, host: &str, width: usize) -> Vec<Line<'static>> {
     match &app.mode {
         Mode::Confirm(q, _) => {
             let mut line = vec![Span::styled(format!("{on}{q}   "), waits())];
@@ -1361,6 +1358,9 @@ fn foot(app: &App, on: &str, host: &str) -> Vec<Line<'static>> {
                 Span::styled("█", dim()),
             ])];
             lines.extend(note.map(|(n, _)| Line::raw(n.clone())));
+            if let (Input::Command, Some(g)) = (what, to_lead(app, buf)) {
+                lines.extend(leads_line(app, g, width));
+            }
             lines.push(keys_line(&keys));
             lines
         }
@@ -1370,7 +1370,7 @@ fn foot(app: &App, on: &str, host: &str) -> Vec<Line<'static>> {
                 lines.push(Line::raw(format!("running: {}", app.jobs.join(" · "))));
             }
             lines.extend(app.fresh_note().map(|n| Line::raw(n.to_string())));
-            lines.push(footer(app, host));
+            lines.push(footer(app, host, width));
             lines
         }
     }
@@ -1392,9 +1392,8 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
     }
     top.extend(tab_lines(app, width));
     top.push(Line::raw(""));
-    let rule = || Line::styled("─".repeat(width), dim());
-    let mut low = vec![rule()];
-    let under = foot(app, on, &fleet.host());
+    let mut low = vec![rule(width, "")];
+    let under = foot(app, on, &fleet.host(), width);
     low.extend(under.iter().flat_map(|l| wrap(l, width, 0)));
     let most = (area.height as usize / 3).max(3);
     low.truncate(most);
@@ -1405,7 +1404,7 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
         Tab::Agents => agents(app, now, area.width),
         Tab::Worktrees => worktrees(app, now),
         Tab::Tasks => tasks(app, now, area.width),
-        Tab::Findings => found(app, area.width),
+        Tab::Findings => found(app, &fleet.host(), area.width),
         Tab::Resources => resources(app, now, area.width),
         Tab::Machines => machines(app, now, area.width),
         Tab::Flow => flow(app),
@@ -1434,9 +1433,8 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
     ])
     .areas(area);
     f.render_widget(Paragraph::new(top), head);
-    f.render_widget(Paragraph::new(low), bottom);
-
     let empty = rows.is_empty();
+    let (mut above, mut below) = (0, 0);
     // The sessions outside the fleet go right under the agents, apart from the table: no
     // row of theirs can be selected, so no key reaches one.
     let group = match app.tab {
@@ -1474,10 +1472,36 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
         let mut ts = app.tables[app.tab as usize].clone();
         ts.select(ts.selected().map(shown_at));
         f.render_stateful_widget(t, table, &mut ts);
+        let end = ts.offset() + (table.height as usize).saturating_sub(titled);
+        let places = (0..app.rows()).map(shown_at);
+        above = places.clone().filter(|at| *at < ts.offset()).count();
+        below = places.filter(|at| *at >= end).count();
     }
-    let mut text = vec![rule()];
-    text.extend(about);
-    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), detail);
+    let mut more = Vec::new();
+    if above > 0 {
+        more.push(format!("{above} more above ↑"));
+    }
+    if below > 0 {
+        more.push(format!("{below} more below ↓"));
+    }
+    let mut text: Vec<Line> = (about.iter()).flat_map(|l| wrap(l, width, 0)).collect();
+    let room = (detail.height as usize).saturating_sub(1);
+    if text.len() > room {
+        low[0] = rule(width, "more below ↓");
+    }
+    text.insert(0, rule(width, &more.join("   ")));
+    f.render_widget(Paragraph::new(text), detail);
+    f.render_widget(Paragraph::new(low), bottom);
+}
+
+/// A line across the screen; at its right end, what of the part over it does not fit.
+fn rule(width: usize, more: &str) -> Line<'static> {
+    let more = match more.chars().count() + 2 {
+        n if n > 2 && n < width => format!(" {more} "),
+        _ => String::new(),
+    };
+    let line = "─".repeat(width.saturating_sub(more.chars().count()));
+    Line::from(vec![Span::styled(line, dim()), Span::raw(more)])
 }
 
 type View<'a> = (
@@ -1702,6 +1726,29 @@ fn machines(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     )
 }
 
+/// A process `K` would end, but on another machine: the detail, and where its command is run.
+fn on_another(f: &Finding, host: &str) -> Option<Vec<Line<'static>>> {
+    let pids = pids_of(f);
+    let there = f.subject.split_once(':').map_or("", |(h, _)| h);
+    if pids.is_empty() || !matches!(f.kind, "hung" | "orphan") || there == host {
+        return None;
+    }
+    let (detail, _) = f.detail.rsplit_once("kill ")?;
+    let detail = detail.trim_end_matches("agent-fleet ");
+    let detail = detail
+        .trim_end_matches("kill: ")
+        .trim_end_matches([' ', '—', ':']);
+    let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+    let command = format!("agent-fleet kill {}", pids.join(" "));
+    Some(vec![
+        Line::raw(detail.to_string()),
+        Line::from(vec![
+            Span::raw(format!("On {there}, run ")),
+            Span::styled(command, Style::new().bold()),
+        ]),
+    ])
+}
+
 /// What only the person can do about a finding, a command in it heavier.
 fn what_to_do(words: &'static str) -> Line<'static> {
     let mut l = Line::from("What to do: ".bold());
@@ -1712,7 +1759,7 @@ fn what_to_do(words: &'static str) -> Line<'static> {
     l
 }
 
-fn found(app: &App, width: u16) -> View<'_> {
+fn found<'a>(app: &'a App, host: &str, width: u16) -> View<'a> {
     // The longest kind on the list, up to the longest that is only the person's to fix.
     let most = (app.found.iter()).map(|f| f.kind.len()).max().unwrap_or(0);
     let kind = most.clamp(4, 20);
@@ -1735,7 +1782,10 @@ fn found(app: &App, width: u16) -> View<'_> {
             Style::new().bold(),
         )];
         l.extend(f.what_to_do().map(what_to_do));
-        l.push(Line::raw(f.detail.clone()));
+        l.extend(match on_another(f, host) {
+            Some(lines) => lines,
+            None => vec![Line::raw(f.detail.clone())],
+        });
         // What `agent-fleet proc` says of each pid the finding names; with no process
         // table, `None` start fails attempt-scoped verdicts closed.
         let host = f.subject.split_once(':').map_or("", |(h, _)| h);

@@ -18,7 +18,6 @@ use crate::pr_lifecycle::PrLifecycle;
 use crate::state::decisions::Book;
 use crate::state::{
     Answers, AskState, Asked, Goal, GoalPhase, OPERATOR, Reminder, State, Task, TaskRow,
-    is_lead_level,
 };
 use crate::tell::MailState;
 
@@ -484,7 +483,7 @@ pub(super) fn board(
     GoalsBoard {
         decisions_failed: None,
         by_lead: by_lead(state, &rows, now),
-        leads: leads(state, now),
+        leads: state.leads_up(now),
         inbox: state.waits_for_operator(),
         rows,
         projects,
@@ -616,16 +615,6 @@ fn by_lead(state: &State, rows: &[Row], now: DateTime<Utc>) -> Vec<ByLead> {
     });
     let leads = leads.into_iter().map(|(_, l)| l);
     nobody.into_iter().chain(leads).collect()
-}
-
-/// Who a goal can be given to: the leads that are up.
-fn leads(state: &State, now: DateTime<Utc>) -> Vec<String> {
-    (state.roles.iter())
-        .filter(|(agent, r)| {
-            is_lead_level(r.level) && state.life(agent, now) == crate::presence::Life::Up
-        })
-        .map(|(agent, _)| agent.clone())
-        .collect()
 }
 
 // ---- One goal's page ----

@@ -195,7 +195,7 @@ async fn the_goals_say_who_leads_how_far_and_if_they_move() {
             "Reached when: an order goes through on a phone in under a minute.",
             "1 waits for you · 2 in work · 1 blocked: Tax rates for two countries",
             "checkout-lead, 2h ago: “Address, delivery and card",
-            "L give to a lead",
+            "L another lead",
         ] {
             assert!(shown.contains(want), "{w}x{h} lacks {want:?}\n{shown}");
         }
@@ -334,8 +334,26 @@ async fn l_gives_the_goal_with_a_command_the_cli_parses() {
     assert_eq!(args.join(" "), "goal give goal:returns checkout-lead");
     let argv = std::iter::once("agent-fleet".to_string()).chain(args);
     assert!(crate::Cli::try_parse_from(argv).is_ok());
+    // The leads who are up stand over the keys, and Tab knows only these.
+    let shown = drawn(&app, &hub, 120, 40);
+    let who = "\nType who leads it: checkout-lead  prices-lead  search-lead   or Esc, then o: the coordinator chooses\n";
+    assert!(shown.contains(who), "{shown}");
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(
+        shown.contains("\nor Esc, then o: the coordinator chooses\n"),
+        "{shown}"
+    );
+    assert!(press(&mut app, &hub, KeyCode::Tab).await);
+    let typed = |app: &App| match &app.mode {
+        Mode::Input(_, buf) => buf.clone(),
+        _ => panic!("no line"),
+    };
+    assert_eq!(typed(&app), "goal give goal:returns ", "three can take it");
+    keys(&mut app, &hub, "c").await;
+    assert!(press(&mut app, &hub, KeyCode::Tab).await);
+    assert_eq!(typed(&app), "goal give goal:returns checkout-lead ");
     // It asks before it runs.
-    keys(&mut app, &hub, "checkout-lead⏎").await;
+    keys(&mut app, &hub, "⏎").await;
     assert!(matches!(app.mode, Mode::Confirm(_, Pending::Run(_))));
 }
 
@@ -346,6 +364,21 @@ async fn with_nothing_to_answer_the_goals_stand_below() {
     l.goal("returns", "shop", returns, Some("prices-lead"), 60);
     let hub = Hub::new(with_agents(State::fold(&l.0)));
     let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    assert!(
+        footer(&app, "studio", 80)
+            .to_string()
+            .starts_with("2 goals   ? ")
+    );
+    app.goals.rows[0].does_not_move = true;
+    let marked = |app: &App| {
+        let below = goals_below(app, Utc::now(), 80);
+        let bold = |s: &&Span| s.style.add_modifier.contains(Modifier::BOLD);
+        below[1].spans.iter().filter(bold).count()
+    };
+    assert_eq!(marked(&app), 1);
+    app.goals.rows[0].lead = Lead::Nobody;
+    assert_eq!(marked(&app), 2);
     refresh(&mut app, &hub).await;
     let shown = drawn(&app, &hub, 80, 24);
     assert!(shown.contains("Nothing waits for you."), "{shown}");
@@ -451,4 +484,71 @@ async fn no_screen_is_too_small_to_draw() {
     assert!(app.ids(Tab::Inbox).is_empty() && !app.goals.rows.is_empty());
     try_all(&app, &hub, "the empty Inbox");
     assert!(ended.is_empty(), "{ended:#?}");
+}
+
+/// The one it has is not offered again, a goal nobody said yes to has no coordinator's choice on
+/// the board, and many names end in "…" on their line.
+#[tokio::test]
+async fn the_leads_offered_are_those_who_can_take_it() {
+    let (mut app, _) = with_goals().await;
+    app.turn(Tab::Goals);
+    app.choose(Tab::Goals, "goal:one-page");
+    let line = |app: &App, id: &str, width| {
+        let g = app.goals.rows.iter().find(|g| g.id == id).unwrap();
+        let lines = leads_line(app, g, width);
+        lines.iter().map(Line::to_string).collect::<Vec<_>>()
+    };
+    let end = "or Esc, then o: the coordinator chooses";
+    let two = "Type who leads it: prices-lead  search-lead";
+    assert_eq!(line(&app, "goal:one-page", 80), [two, end]);
+    // Typed by hand on another row, `o` would open that one.
+    assert_eq!(line(&app, "goal:see", 80).len(), 1);
+    app.goals.rows[0].lead = Lead::New;
+    let new = app.goals.rows[0].id.clone();
+    app.choose(Tab::Goals, &new);
+    assert_eq!(line(&app, &new, 80).len(), 1);
+    app.goals.leads = (0..20).map(|n| agent(&format!("lead-{n}"))).collect();
+    let many = &line(&app, &new, 80)[0];
+    assert!(many.ends_with('…') && many.chars().count() <= 80, "{many}");
+}
+
+#[tokio::test]
+async fn the_last_line_goes_by_the_goal() {
+    let (mut app, hub) = with_goals().await;
+    app.turn(Tab::Goals);
+    let foot = |app: &App| footer(app, "studio", 80).to_string();
+    for (id, want) in [
+        (
+            "one-page",
+            "Enter questions   t tasks   p lead's pane   L another lead   ? keys   q quit",
+        ),
+        (
+            "fast",
+            "o answer it on the board   p lead's pane   L another lead   ? keys   q quit",
+        ),
+        ("see", "p lead's pane   L another lead   ? keys   q quit"),
+        (
+            "returns",
+            "L give to a lead   o on the board   ? keys   q quit",
+        ),
+        (
+            "never-down",
+            "L give to a lead   o on the board   ? keys   q quit",
+        ),
+    ] {
+        assert!(app.choose(Tab::Goals, &format!("goal:{id}")));
+        assert_eq!(foot(&app), want);
+    }
+    // From a question there is a way back, and it stands when others must go.
+    let guest = id_of(&app.state, "May a guest order without an address?");
+    app.turn(Tab::Inbox);
+    app.choose(Tab::Inbox, &guest);
+    keys(&mut app, &hub, "g").await;
+    let want = "Enter questions   t tasks   p lead's pane   L another lead   Esc back   ? keys";
+    assert_eq!(foot(&app), want);
+    assert_eq!(footer(&app, "studio", 30).to_string(), "Esc back   ? keys");
+    // A new goal waits for a yes alone.
+    let new = app.at();
+    app.goals.rows[new].lead = Lead::New;
+    assert!(!foot(&app).contains(" lead"), "{}", foot(&app));
 }

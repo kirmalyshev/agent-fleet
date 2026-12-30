@@ -31,6 +31,13 @@ impl Lead {
             Lead::Is(agent) => short(agent).into(),
         }
     }
+
+    fn style(&self) -> Style {
+        match self {
+            Lead::Nobody | Lead::Gone(..) => waits(),
+            _ => Style::new(),
+        }
+    }
 }
 
 /// One goal of the list.
@@ -80,6 +87,8 @@ pub(super) struct GoalAsk {
 pub(super) struct Goals {
     pub(super) rows: Vec<GoalRow>,
     pub(super) asks: Vec<GoalAsk>,
+    /// The leads that are up.
+    pub(super) leads: Vec<String>,
     /// The number of the Inbox, the board's too.
     pub(super) waits: usize,
 }
@@ -168,6 +177,7 @@ pub(super) fn goals_of(s: &State, now: DateTime<Utc>) -> Goals {
     Goals {
         rows: rows.into_iter().map(|(_, r)| r).collect(),
         asks,
+        leads: s.leads_up(now),
         waits: s.waits_for_operator().saturating_sub(pressed.count()),
     }
 }
@@ -179,6 +189,13 @@ impl Goals {
 }
 
 impl GoalRow {
+    fn moved_style(&self) -> Style {
+        match self.does_not_move {
+            true => waits(),
+            false => Style::new(),
+        }
+    }
+
     fn done_word(&self) -> String {
         match self.all {
             0 => "no task".into(),
@@ -274,14 +291,8 @@ pub(super) fn goals(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let rows = (all.iter())
         .map(|g| {
             let lead = g.lead.word(now);
-            let lead = Cell::from(cut(&lead, columns[0] as usize)).style(match g.lead {
-                Lead::Nobody | Lead::Gone(..) => waits(),
-                _ => Style::new(),
-            });
-            let moved = Cell::from(age(now, g.moved)).style(match g.does_not_move {
-                true => waits(),
-                false => Style::new(),
-            });
+            let lead = Cell::from(cut(&lead, columns[0] as usize)).style(g.lead.style());
+            let moved = Cell::from(age(now, g.moved)).style(g.moved_style());
             Row::new(vec![
                 Cell::from(cut(&g.text.replace('\n', " "), room)),
                 lead,
@@ -370,13 +381,56 @@ pub(super) fn goals_below(app: &App, now: DateTime<Utc>, width: usize) -> Vec<Li
         let text = cut(&g.text.replace('\n', " "), room);
         let text = text.clone() + &" ".repeat(room.saturating_sub(Span::raw(text).width()));
         let who = cut(&g.lead.word(now), lead);
-        Line::raw(format!(
-            "  {text} {who:<lead$} {:<done$} {}",
-            g.done_word(),
-            age(now, g.moved)
-        ))
+        Line::from(vec![
+            Span::raw(format!("  {text} ")),
+            Span::styled(format!("{who:<lead$}"), g.lead.style()),
+            Span::raw(format!(" {:<done$} ", g.done_word())),
+            Span::styled(age(now, g.moved), g.moved_style()),
+        ])
     }));
     l
+}
+
+/// The goal of a command line that waits for its lead's name (`goal give <goal> …`).
+pub(super) fn to_lead<'a>(app: &'a App, buf: &str) -> Option<&'a GoalRow> {
+    let words: Vec<&str> = buf.split(' ').collect();
+    let ["goal", "give", goal, _] = words[..] else {
+        return None;
+    };
+    app.goals.rows.iter().find(|g| g.id == goal)
+}
+
+/// Who can take it: the leads that are up, as the board lists them, without the one it has. A
+/// short name two of them share stays whole.
+pub(super) fn who_can_lead(app: &App, g: &GoalRow) -> Vec<String> {
+    let others = app.goals.leads.iter();
+    let others: Vec<&String> = others.filter(|l| g.lead.agent() != Some(l)).collect();
+    let is_one = |name: &str| app.state.agents_named(name).len() < 2;
+    let name = |l: &&String| match is_one(short(l)) {
+        true => short(l).to_string(),
+        false => l.to_string(),
+    };
+    others.iter().map(name).collect()
+}
+
+/// Over the keys while the lead's name is typed: who there is, and the board's other way.
+pub(super) fn leads_line(app: &App, g: &GoalRow, width: usize) -> Vec<Line<'static>> {
+    let names = who_can_lead(app, g);
+    let mut line = match names[..] {
+        [] => "No other lead is up.".to_string(),
+        _ => cut(&format!("Type who leads it: {}", names.join("  ")), width),
+    };
+    // The board gives a goal somebody said yes to; `o` is this row's own page.
+    let there = g.lead != Lead::New && app.tab == Tab::Goals && app.chosen() == Some(g.id.clone());
+    if !there {
+        return vec![Line::raw(line)];
+    }
+    let end = "or Esc, then o: the coordinator chooses";
+    if line.chars().count() + 3 + end.len() <= width {
+        line = format!("{line}   {end}");
+        return vec![Line::raw(line)];
+    }
+    vec![Line::raw(line), Line::raw(end)]
 }
 
 /// The names between the rows of a list, each before the row it stands over.

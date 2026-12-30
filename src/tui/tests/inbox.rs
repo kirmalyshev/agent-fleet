@@ -566,7 +566,7 @@ async fn findings_offer_only_the_keys_that_work_on_the_row() {
     ] {
         app.found = vec![crate::doctor::finding(kind, subject, detail.into())];
         app.tables[Tab::Findings as usize].select(Some(0));
-        let line = footer(&app, "studio").to_string();
+        let line = footer(&app, "studio", 80).to_string();
         assert_eq!(line.contains("Enter go to it"), go, "{subject}: {line}");
         assert_eq!(line.contains("K kill"), kill, "{subject}: {line}");
     }
@@ -1129,20 +1129,16 @@ async fn every_footer_is_whole_and_short_at_80_columns() {
     let (mut app, _) = super::goals::with_goals().await;
     for (tab, name) in TABS {
         app.tab = tab;
-        let line = footer(&app, "studio");
+        let line = footer(&app, "studio", 80);
         assert!(line.width() <= 80, "{name}");
         let text = line.to_string();
-        // Goals has four keys of its own: `q` is in the help alone.
-        assert!(
-            text.contains("? ") && (text.contains("q quit") || tab == Tab::Goals),
-            "{name}"
-        );
+        assert!(text.contains("? ") && text.contains("q quit"), "{name}");
         assert!(
             line.spans
                 .iter()
                 .filter(|s| s.style.add_modifier.contains(Modifier::BOLD))
                 .count()
-                <= 5
+                <= 6
         );
     }
 }
@@ -1178,4 +1174,120 @@ fn text_is_wrapped_at_words_and_cut_with_a_mark() {
         (cut("prices-lead", 7), cut("short", 7)),
         ("prices…".into(), "short".into())
     );
+}
+
+/// What does not fit in a list is counted under it, its names apart, and so is a lower part cut.
+#[tokio::test]
+async fn a_cut_list_says_how_many_more() {
+    let (mut app, hub) = super::goals::with_goals().await;
+    let count = |rule: &str, word: &str| -> usize {
+        let before = rule.split_once(word).map(|(b, _)| b);
+        let n = before.and_then(|b| b.split(' ').next_back());
+        n.map_or(0, |n| n.parse().unwrap())
+    };
+    for tab in [Tab::Inbox, Tab::Goals, Tab::Agents, Tab::Tasks] {
+        app.turn(tab);
+        for h in [14, 16, 24, 40] {
+            let mut heights = std::collections::HashSet::new();
+            for at in 0..app.rows() {
+                app.tables[tab as usize].select(Some(at));
+                let shown = drawn(&app, &hub, 80, h);
+                let lines: Vec<&str> = shown.lines().collect();
+                let under = lines.iter().position(|l| l.starts_with('─')).unwrap();
+                heights.insert(under);
+                let names: Vec<_> = groups(&app).into_iter().map(|(_, n)| n).collect();
+                let rows = lines[..under].iter().skip(3).filter(|l| {
+                    let is_name = names.iter().any(|n| l.trim() == n);
+                    !l.is_empty()
+                        && !is_name
+                        && !l.starts_with("  GOAL")
+                        && !l.starts_with("  AGENT")
+                        && !l.starts_with("  TASK")
+                });
+                let all = rows.count()
+                    + count(lines[under], " more above ↑")
+                    + count(lines[under], " more below ↓");
+                assert_eq!(all, app.rows(), "{h} {at}\n{shown}");
+            }
+            assert_eq!(heights.len(), 1, "the list is as high for every row");
+        }
+    }
+    app.turn(Tab::Inbox);
+    app.tables[0].select(Some(0));
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("─ 1 more below ↓\n"), "{shown}");
+    // The lower part ends after the first of three choices.
+    assert!(shown.contains("─ more below ↓\n"), "{shown}");
+    assert!(!drawn(&app, &hub, 120, 40).contains("more below"));
+}
+
+/// A key stands in the last line only on a row where it does something.
+#[tokio::test]
+async fn the_keys_go_by_the_row() {
+    let (mut app, hub) = super::goals::with_goals().await;
+    let foot = |app: &App| footer(app, "studio", 80).to_string();
+    app.turn(Tab::Tasks);
+    app.choose(Tab::Tasks, "task:shop/12");
+    assert!(
+        foot(&app).starts_with("B unblock   a assign   g its goal   ?"),
+        "{}",
+        foot(&app)
+    );
+    app.choose(Tab::Tasks, "task:shop/10");
+    let work = "a assign   d done   p its pane   g its goal   ?";
+    assert!(foot(&app).starts_with(work), "{}", foot(&app));
+
+    let folder = tempfile::tempdir().unwrap();
+    for (path, host, left) in [
+        (folder.path().join("gone"), "studio", true),
+        (folder.path().join("gone"), "mini", false),
+        (folder.path().to_path_buf(), "studio", false),
+    ] {
+        let procs = serde_json::json!({"procs": {
+            "host": host, "path": path, "procs": 1, "rss_kb": 1, "cpu_pct": 0,
+            "names": ["node"], "pids": [41], "orphaned": true,
+        }, "ts": Utc::now()});
+        app.state.worktree_procs.clear();
+        let procs = serde_json::from_value(procs).unwrap();
+        app.state.worktree_procs.insert("studio:left".into(), procs);
+        app.turn(Tab::Worktrees);
+        assert!(app.choose(Tab::Worktrees, "studio:left"));
+        assert_eq!(foot(&app).contains("K kill what it left"), left);
+        assert!(!foot(&app).contains("x remove"));
+        keys(&mut app, &hub, "K").await;
+        assert_eq!(matches!(app.mode, Mode::Confirm(..)), left);
+        app.mode = Mode::Normal;
+    }
+}
+
+#[tokio::test]
+async fn a_process_of_another_machine_says_where_its_command_is_run() {
+    let (mut app, hub) = started().await;
+    app.turn(Tab::Findings);
+    let here = hub[0].host();
+    for (subject, detail, there) in [
+        (
+            "far:41",
+            "node (pid 41) hung 9m: no output — kill: agent-fleet kill 41 42",
+            true,
+        ),
+        (
+            "far:/w/gone",
+            "2 processes (node) still running, 9 MB: kill 41 42",
+            true,
+        ),
+        (
+            &*format!("{here}:41"),
+            "hung 9m — kill: agent-fleet kill 41 42",
+            false,
+        ),
+    ] {
+        app.found = vec![crate::doctor::finding("hung", subject, detail.into())];
+        app.tables[Tab::Findings as usize].select(Some(0));
+        let shown = drawn(&app, &hub, 120, 40);
+        let line = "\nOn far, run agent-fleet kill 41 42\n";
+        assert_eq!(shown.contains(line), there, "{shown}");
+        let end = detail.split([':', '—']).next().unwrap().trim_end();
+        assert!(shown.contains(&format!("\n{end}")), "{shown}");
+    }
 }

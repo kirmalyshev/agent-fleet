@@ -205,11 +205,13 @@ pub(super) fn nothing(app: &App) -> &'static str {
     }
 }
 
-/// Three to five keys for the chosen row, then the general ones; the rest are in the help.
-pub(super) fn footer(app: &App, host: &str) -> Line<'static> {
+/// The keys that lead somewhere from the chosen row, then the general ones; the rest are in the
+/// help. Where they do not fit the last ones go first, never the way back or the help.
+pub(super) fn footer(app: &App, host: &str, width: usize) -> Line<'static> {
     let (goal, pane) = offers(app);
     let goal = goal.then_some(("g", "its goal"));
     let pane = pane.then_some(("p", "its pane"));
+    let mut help = "all keys";
     let mut keys: Vec<(&str, &str)> = match app.tab {
         Tab::Inbox => match entries(app).get(app.at()) {
             Some(Entry::Question(i)) => {
@@ -223,26 +225,39 @@ pub(super) fn footer(app: &App, host: &str) -> Line<'static> {
                     .chain(pane)
                     .collect()
             }
-            Some(Entry::Goal(_)) => vec![("o", "answer it on the board"), ("g", "the goal")],
+            Some(Entry::Goal(_)) => vec![("o", ON_THE_BOARD), ("g", "the goal")],
+            // The goals stand below, and none of them can be chosen there.
+            None if app.of.is_none() && !app.goals.rows.is_empty() => vec![("2", "goals")],
             None => vec![],
         },
-        Tab::Goals if app.rows() == 0 => vec![],
-        // Four of its own, so `q` is in the help alone.
         Tab::Goals => {
-            return keys_line(&[
-                ("Enter", "its questions"),
-                ("t", "its tasks"),
-                ("p", "lead's pane"),
-                ("L", "give to a lead"),
-                ("?", "keys"),
-            ]);
+            help = "keys";
+            (app.goals.rows.get(app.at())).map_or(vec![], |g| goal_keys(app, g, pane.is_some()))
         }
-        Tab::Agents => ([("m", "message")].into_iter())
+        Tab::Agents => (app.rows() > 0)
+            .then_some(("m", "message"))
+            .into_iter()
             .chain(pane)
             .chain(goal)
             .collect(),
-        Tab::Worktrees => vec![("x", "remove"), ("K", "kill what it left")],
-        Tab::Tasks => vec![("n", "new"), ("a", "assign"), ("d", "done")],
+        Tab::Worktrees => {
+            let id = app.chosen();
+            let is_there = id.is_some_and(|id| app.state.worktrees.contains_key(&id));
+            let left = left_running(app, host).is_ok();
+            (is_there.then_some(("x", "remove")).into_iter())
+                .chain(left.then_some(("K", "kill what it left")))
+                .collect()
+        }
+        Tab::Tasks => match app.chosen() {
+            None => vec![("n", "new")],
+            Some(id) => {
+                let own = match blocker_of(app, &id) {
+                    Some(_) => [("B", "unblock"), ("a", "assign")],
+                    None => [("a", "assign"), ("d", "done")],
+                };
+                own.into_iter().chain(pane).chain(goal).collect()
+            }
+        },
         Tab::Findings => {
             let mut keys = Vec::new();
             if let Some(f) = app.found.get(app.at()) {
@@ -267,6 +282,46 @@ pub(super) fn footer(app: &App, host: &str) -> Line<'static> {
     if app.multi() {
         keys.push(("[ ]", "instance"));
     }
-    keys.extend([("?", "all keys"), ("q", "quit")]);
+    keys.extend([("?", help), ("q", "quit")]);
+    while keys_line(&keys).width() > width {
+        let Some(last) = keys.iter().rposition(|(k, _)| !matches!(*k, "Esc" | "?")) else {
+            break;
+        };
+        keys.remove(last);
+    }
     keys_line(&keys)
+}
+
+const ON_THE_BOARD: &str = "answer it on the board";
+
+/// What can be done from a goal: what waits for the person first, but a goal with no lead needs
+/// one before all else.
+fn goal_keys(app: &App, g: &GoalRow, pane: bool) -> Vec<(&'static str, &'static str)> {
+    let asked = entries_of(app, Some(&g.id));
+    let questions = asked
+        .iter()
+        .any(|e| matches!(e, Entry::Question(i) if is_open(i)));
+    let itself = asked.iter().any(|e| matches!(e, Entry::Goal(_)));
+    let waits = match (questions, itself) {
+        (true, _) => Some(("Enter", "questions")),
+        (false, true) => Some(("o", ON_THE_BOARD)),
+        _ => None,
+    };
+    let tasks = (g.in_work + g.not_started + g.blocked.len() > 0).then_some(("t", "tasks"));
+    let board = (questions || !itself).then_some(("o", "on the board"));
+    let keys: Vec<Option<(&str, &str)>> = match g.lead {
+        Lead::New => vec![waits, tasks],
+        Lead::Nobody | Lead::Gone(..) => {
+            let give = Some(("L", "give to a lead"));
+            match questions || !itself {
+                true => vec![give, waits, tasks, board],
+                false => vec![waits, give, tasks],
+            }
+        }
+        Lead::Is(_) => {
+            let pane = pane.then_some(("p", "lead's pane"));
+            vec![waits, tasks, pane, Some(("L", "another lead"))]
+        }
+    };
+    keys.into_iter().flatten().collect()
 }

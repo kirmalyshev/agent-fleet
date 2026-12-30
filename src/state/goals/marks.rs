@@ -215,6 +215,16 @@ impl State {
         }
     }
 
+    /// Who a goal can be given to: the leads that are up.
+    pub fn leads_up(&self, now: DateTime<Utc>) -> Vec<String> {
+        let up = |agent: &str| self.life(agent, now) == crate::presence::Life::Up;
+        let leads = self.roles.iter().filter(|(_, r)| is_lead_level(r.level));
+        leads
+            .filter(|(agent, _)| up(agent))
+            .map(|(agent, _)| agent.clone())
+            .collect()
+    }
+
     /// Whether `agent` is a lead that started `GONE_AFTER` ago or more and answers for no goal.
     pub fn lead_without_goal(&self, agent: &str, now: DateTime<Utc>) -> bool {
         let lead = (self.roles.get(agent)).is_some_and(|r| is_lead_level(r.level));

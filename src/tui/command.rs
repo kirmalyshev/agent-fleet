@@ -141,7 +141,11 @@ pub(super) fn finished(app: &mut App, d: Done) {
 /// matches in the note line.
 pub(super) fn complete(app: &mut App, buf: &mut String, instance: &str) {
     let word = buf.rsplit(' ').next().unwrap_or("").to_string();
-    let mut all: Vec<String> = if buf.contains(' ') {
+    let to_lead = to_lead(app, buf).map(|g| who_can_lead(app, g));
+    let is_to_lead = to_lead.is_some();
+    let mut all: Vec<String> = if let Some(leads) = to_lead {
+        leads
+    } else if buf.contains(' ') {
         let s = &app.state;
         let profiles: Vec<String> = crate::fleet_config::find(instance)
             .map(|(c, _)| c.profiles.into_keys().collect())
@@ -183,7 +187,8 @@ pub(super) fn complete(app: &mut App, buf: &mut String, instance: &str) {
     buf.push_str(&common);
     if all.len() == 1 {
         buf.push(' ');
-    } else {
+    } else if !is_to_lead {
+        // The leads stand there already.
         app.say(all.iter().take(12).cloned().collect::<Vec<_>>().join("  "));
     }
 }

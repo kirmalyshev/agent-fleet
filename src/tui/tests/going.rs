@@ -84,12 +84,11 @@ async fn enter_on_a_goal_lists_its_questions_alone() {
     assert!(app.tab == Tab::Inbox && app.rows() == 2);
     // The number is of all that waits.
     assert!(drawn(&app, &hub, 80, 24).contains(" 1 Inbox 8 "));
+    // What the goal itself asks opens nothing here.
     keys(&mut app, &hub, "⏎").await;
-    assert!(
-        app.tab == Tab::Goals && app.of.is_none(),
-        "to the goal that asks"
-    );
-    keys(&mut app, &hub, "⎋⎋").await;
+    assert_eq!(note(&app), "Answer it on the board: o");
+    assert!(app.tab == Tab::Inbox && app.back.len() == 1);
+    keys(&mut app, &hub, "⎋").await;
     assert_eq!(app.chosen().as_deref(), Some("goal:find"));
 
     assert!(app.choose(Tab::Goals, "goal:returns"));
