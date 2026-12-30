@@ -116,7 +116,7 @@ fn colour() -> bool {
     std::io::stdout().is_terminal()
 }
 
-/// Whether this run has asked its person anything.
+/// Whether this run has asked its person anything since it said the lines of [`chat::CLEANS`].
 static ASKED: AtomicBool = AtomicBool::new(false);
 
 fn ask(question: &str, default: &str) -> Result<String> {
@@ -1272,7 +1272,8 @@ fn next_command(typed: &[String], instance: &str, choice: &Choice) -> String {
 struct Pause {
     /// A person at a terminal, in and out.
     person: bool,
-    /// They were asked something in this run: there they could stop.
+    /// They were asked something after the lines: there they could stop. A question before them,
+    /// as the one for the repository, is no such chance.
     asked: bool,
     /// `--agreed` was given.
     agreed: bool,
@@ -1286,6 +1287,12 @@ impl Pause {
     fn due(&self) -> bool {
         self.person && !(self.asked || self.agreed || self.host || self.again)
     }
+}
+
+/// Says what the fleet cleans up. Only a question from here on is a chance to stop.
+fn say_cleans() {
+    println!("{}\n", chat::CLEANS);
+    ASKED.store(false, Relaxed);
 }
 
 /// Waits for Enter alone: a typed "no" is no yes, and neither is the end of the input.
@@ -1372,7 +1379,7 @@ fn before_a_new_fleet(
         || start.is_some()
         || choice.open.is_some();
     if !open {
-        println!("{}\n", chat::CLEANS);
+        say_cleans();
         return Ok(());
     }
     let unasked = match unasked {
@@ -2549,8 +2556,9 @@ async fn steps(
         }
         return Ok(());
     }
-    let services = wants_services(ctx, &mut answers, kind, &before, running, person, new)?;
+    // As given on the command line: a yes typed at a question below is added to them.
     let agreed = !answers.agreed.is_empty();
+    let services = wants_services(ctx, &mut answers, kind, &before, running, person, new)?;
     let choice = choose(dir, &answers, &agents, person)?;
     let registered = fleet_config::registered(dir).unwrap_or_default();
     let connects = (choice.repo.as_ref()).is_some_and(|(slug, _)| !registered.contains_key(slug));
@@ -2567,7 +2575,7 @@ async fn steps(
     check_session(ctx, kind, &session, &before).await?;
     // A new fleet's agent gets them from `before_a_new_fleet`: inside its one stop, if it has one.
     if connects && (person || !new) {
-        println!("{}\n", chat::CLEANS);
+        say_cleans();
     }
     if new {
         let gh = rest
@@ -3327,9 +3335,29 @@ mod tests {
         );
     }
 
+    /// #2957: plain `agent-fleet setup` asks for the repository first, and still waits.
+    #[test]
+    fn a_question_before_the_cleanup_lines_is_no_chance_to_stop_and_one_after_them_is() {
+        let due = || {
+            Pause {
+                person: true,
+                asked: ASKED.load(Relaxed),
+                agreed: false,
+                host: false,
+                again: false,
+            }
+            .due()
+        };
+        ASKED.store(true, Relaxed);
+        say_cleans();
+        assert!(due(), "asked before the lines alone");
+        ASKED.store(true, Relaxed);
+        assert!(!due(), "asked after them");
+    }
+
     /// #2957: no script, test or agent is held up, and nobody is asked twice.
     #[test]
-    fn setup_waits_for_enter_only_where_a_person_was_asked_nothing() {
+    fn setup_waits_for_enter_only_where_a_person_had_no_chance_to_stop() {
         let first = || Pause {
             person: true,
             asked: false,

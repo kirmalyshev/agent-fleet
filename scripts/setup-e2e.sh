@@ -361,8 +361,9 @@ exits 0
 said "Nothing to fix."
 [ "$(panes)" -eq "$before" ]
 
-# A person at a terminal who gave everything is asked nothing: setup waits once after the lines
-# (#2957). Ctrl-C there leaves nothing, and the next run is as the first; Enter goes on.
+# A person at a terminal is given the time to stop after the lines (#2957), whether they gave
+# everything or, as README has it, are asked for the repository before them. Ctrl-C there leaves
+# nothing, and the next run is as the first; Enter goes on.
 port5=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 theirs=$(run herdr workspace create --label theirs --no-focus)
 theirs_ws=$(echo "$theirs" | grep -o '"workspace_id":"[^"]*"' | head -1 | cut -d'"' -f4)
@@ -374,15 +375,23 @@ run herdr pane read "$theirs_pane" | tee "$t/out"
 # The end of the lines: the pane may be too low for all of them.
 said "Where the patches are:"
 run herdr pane send-keys "$theirs_pane" ctrl+c >/dev/null
-sleep 2
-for left in "$data/instances/lane" "$config/instances/lane"; do
-  [ ! -e "$left" ] || { echo "setup-e2e: Ctrl-C left $left" >&2; exit 1; }
-done
-if curl -s -o /dev/null -m 2 "http://127.0.0.1:$port5/"; then
-  echo "setup-e2e: a hub runs after Ctrl-C" >&2; exit 1
-fi
-run herdr pane run "$theirs_pane" "clear; $by_person" >/dev/null
+nothing_yet() {
+  sleep 2
+  for left in "$data/instances/lane" "$config/instances/lane"; do
+    [ ! -e "$left" ] || { echo "setup-e2e: $1: there is $left" >&2; exit 1; }
+  done
+  if curl -s -o /dev/null -m 2 "http://127.0.0.1:$port5/"; then
+    echo "setup-e2e: $1: a hub runs" >&2; exit 1
+  fi
+}
+nothing_yet "after Ctrl-C"
+# `--program`: a machine with more programs than the stand-in is asked for that one first.
+run herdr pane run "$theirs_pane" \
+  "clear; cd $t/repo && agent-fleet --instance lane setup --session lane --port $port5 --program claude" >/dev/null
+run herdr pane wait-output "$theirs_pane" --match "Which repository" --timeout 30000 >/dev/null
+run herdr pane send-keys "$theirs_pane" enter >/dev/null
 run herdr pane wait-output "$theirs_pane" --match "Press Enter to go on" --timeout 30000 >/dev/null
+nothing_yet "at the pause after a question"
 run herdr pane send-keys "$theirs_pane" enter >/dev/null
 run herdr pane wait-output "$theirs_pane" --match "the coordinator is up" --timeout 180000 >/dev/null
 for _ in $(seq 60); do [ "$(wc -l <"$t/opened")" -eq 4 ] && break; sleep 1; done
