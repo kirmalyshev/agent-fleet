@@ -490,6 +490,81 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       await card(page, 'first').waitFor({state: 'detached'});
     }));
 
+  /** `first` answered and being changed with typed words; then the hub's board leaves it out. */
+  const typeThenHide = async (page: Page, hub: Hub) => {
+    hub.change(items => void (items[0].answer = {answer: 'Monthly first — keep it as it is today', acked: null}));
+    await soon(page, card(page, 'first').getByRole('button', {name: 'Change', exact: true}).click());
+    await card(page, 'first').getByRole('textbox').fill('yearly, but say the monthly price too');
+    hub.hideOver('first');
+    await polled(page);
+  };
+  const send = async (page: Page) => {
+    await settle(page);
+    await card(page, 'first').getByRole('button', {name: 'Send my words'}).click();
+  };
+
+  test('#3114: another tab does not drop the card of a press it cannot know of', () =>
+    open(async (page, hub, context) => {
+      const other = await context.newPage();
+      await other.clock.install();
+      await other.goto(`${hub.url}#tab=inbox&token=good`);
+      await card(other, 'second').waitFor();
+      await page.route('**/board/answer', route => route.fulfill({status: 400, json: {error: 'no open ask first'}}));
+      await typeThenHide(page, hub);
+      await send(page);
+      await card(page, 'first').getByText('Not saved: no open ask first').waitFor();
+      for (const text of ['Changed meanwhile.', 'And again.']) {
+        hub.change(items => void (items[1].ask.context = text));
+        await soon(other, card(other, 'second').getByText(text).waitFor());
+      }
+      await polled(page);
+      await card(page, 'first').getByText('Not saved: no open ask first').waitFor();
+      await page.reload();
+      await card(page, 'first').getByText('Not saved: no open ask first').waitFor();
+      assert.equal(await words(page), 'yearly, but say the monthly price too');
+    }));
+
+  test('#3114: a copy has no pending answer: words stay in their field when the page missed the sending', () =>
+    open(async (page, hub) => {
+      hub.change(items => void (items[0].answer = {answer: 'Monthly first — keep it as it is today', acked: null}));
+      await soon(page, card(page, 'first').getByRole('button', {name: 'Change', exact: true}).click());
+      await card(page, 'first').getByRole('textbox').fill('yearly, but say the monthly price too');
+      // Another device's answer is pending; the page sees that, and not what came of it.
+      hub.change(items => void (items[0].pending = {answer: 'Yearly first', approve: false, held: 'h9', until: new Date(Date.now() + 5000).toISOString()}));
+      await card(page, 'second').waitFor();
+      await polled(page);
+      hub.change(items => items.filter(item => item.id !== 'first'));
+      await polled(page);
+      assert.equal(await words(page), 'yearly, but say the monthly price too');
+      assert.equal(await card(page, 'first').getByRole('button', {name: 'Undo'}).count(), 0);
+    }));
+
+  test('#3114: a held change keeps its card and Undo until a board says what came of it', () =>
+    open(async (page, hub) => {
+      await typeThenHide(page, hub);
+      const release = hub.holdBoard();
+      await send(page);
+      await arrived(hub.posts, 1);
+      const undo = card(page, 'first').getByRole('button', {name: 'Undo'});
+      await undo.waitFor();
+      // No board was read since the press: the card is there all the same.
+      await page.clock.runFor(1000);
+      assert.equal(await undo.count(), 1);
+      release();
+      await polled(page);
+      assert.equal(await undo.count(), 1);
+      hub.send('first');
+      await soon(page, card(page, 'first').waitFor({state: 'detached'}));
+    }));
+
+  test('#3114: a held change the board never lists goes with the first board asked for after the reply', () =>
+    open(async (page, hub) => {
+      await page.route('**/board/answer', route => route.fulfill({status: 200, json: {held: 'h9', until: new Date(Date.now() + 60_000).toISOString()}}));
+      await typeThenHide(page, hub);
+      await send(page);
+      await soon(page, card(page, 'first').waitFor({state: 'detached'}));
+    }));
+
   test('line 8: a half-typed note keeps its text and caret across a refresh, and its text across a reload', () =>
     open(async (page, hub) => {
       await option(page, 'first', 'Something else').click();

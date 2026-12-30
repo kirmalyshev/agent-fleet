@@ -84,6 +84,8 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   let items = inbox();
   let found: Board['findings'] = FINDINGS;
   let version = 0;
+  /** Set by `hideOver`: listed only while it has no answer or a pending one, and still answerable. */
+  const hidden = new Set<string>();
   let isUnreachable = false;
   /** The page's name and the one the hub says it serves; `null` is a hub from before names. */
   let loads: string | null = null;
@@ -140,7 +142,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       if (isDown) return request.socket.destroy();
       const etag = `"${version}"`;
       if (held === etag) return reply.writeHead(304, waits).end();
-      const board: Board & {worktree_of: object} = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items, findings: found, given, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
+      const board: Board & {worktree_of: object} = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items.filter(i => !hidden.has(i.id) || !i.answer || i.pending), findings: found, given, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
       return json(200, board, {etag, ...waits});
     }
     if (request.method !== 'POST') return reply.writeHead(404).end();
@@ -247,6 +249,11 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     /** What `doctor` found, from the next poll on. */
     finds(findings: Board['findings']) {
       found = findings;
+      version += 1;
+    },
+    /** `/board` leaves `id` out once it is answered and nothing is pending. */
+    hideOver(id: string) {
+      hidden.add(id);
       version += 1;
     },
     /** A change the next poll sees. */

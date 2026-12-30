@@ -167,9 +167,10 @@ const subscribe = (listener: () => void) => {
   return () => void listeners.delete(listener);
 };
 
-/** A change of an answer that the hub has not taken: words or files in its field, or a press that is
- *  on its way or was refused. */
-const isUnsent = (card: Card, mine?: Answer) => mine?.phase === 'saving' || mine?.phase === 'failed' || (!!card.isChanging && !!(card.draft?.trim() || card.files?.length));
+/** A change of an answer that is not over: words or files in its field, or a press that is on its way,
+ *  was refused, or is held by the hub with no board read since that says so. */
+const UNDER_WAY: ReadonlySet<Answer['phase']> = new Set(['saving', 'failed', 'saved', 'withdrawing']);
+const isUnsent = (card: Card, mine?: Answer) => (!!mine && UNDER_WAY.has(mine.phase)) || (!!card.isChanging && !!(card.draft?.trim() || card.files?.length));
 
 /** The answered cards of the hub's board as last read. */
 let listed = new Map<string, Was>();
@@ -177,6 +178,8 @@ let listed = new Map<string, Was>();
 function withCopies(cards: Kept['cards']): Kept['cards'] {
   let next: Record<string, Card> | undefined;
   for (const [id, card] of Object.entries(cards)) {
+    // Another tab's: its press may be unknown here, so only that tab removes the copy.
+    if (theirs.has(id)) continue;
     const was = isUnsent(card, answers.get()[id]) ? (listed.get(id) ?? card.was) : undefined;
     if (was === card.was || JSON.stringify(was) === JSON.stringify(card.was)) continue;
     next ??= {...cards};
@@ -186,7 +189,8 @@ function withCopies(cards: Kept['cards']): Kept['cards'] {
   return next ?? cards;
 }
 function boardRead({inbox = [], images = {}}: Board) {
-  listed = new Map(inbox.filter(item => item.answer).map(item => [item.id, {item, pictures: images[item.id]}]));
+  // A copy says what was answered. A pending answer is the hub's alone: kept, it would be on its way for good.
+  listed = new Map(inbox.filter(item => item.answer).map(({pending: _, ...item}) => [item.id, {item, pictures: images[item.id]}]));
   if (withCopies(kept.cards) !== kept.cards) set(kept);
 }
 
@@ -252,7 +256,11 @@ globalThis.window?.addEventListener('storage', event => {
 
 export const setFilter = (filter: string) => set({...kept, filter});
 export const setOpen = (key: string, isOpen: boolean) => set({...kept, open: {...kept.open, [key]: isOpen}});
-export const setCard = (ask: string, change: Card) => set({...kept, cards: {...kept.cards, [ask]: {...kept.cards[ask], ...change}}});
+export const setCard = (ask: string, change: Card) => {
+  // Acted on here: this tab's from now on.
+  theirs.delete(ask);
+  set({...kept, cards: {...kept.cards, [ask]: {...kept.cards[ask], ...change}}});
+};
 export const cardOf = (ask: string): Card => kept.cards[ask] ?? {};
 
 /** Keeps the words of one place, or with `null` forgets them. Nothing sends them but a press. */
@@ -307,7 +315,8 @@ export function prune(inbox: {id: string; answer?: unknown}[]) {
   const open = new Set(inbox.filter(i => !i.answer).map(i => i.id));
   const listed = new Set(inbox.map(i => i.id));
   // A press on its way keeps the note: Undo of a change brings it back.
-  listed.forEach(ask => theirs.delete(ask));
+  // Not one with a copy: the tab that made it may have a press under way.
+  listed.forEach(ask => kept.cards[ask]?.was || theirs.delete(ask));
   const stays = ([ask, card]: [string, Card]) => (card.beside && (card.draft || card.files?.length) && answers.get()[ask]?.phase !== 'sent') || theirs.has(ask) || ask === NEW_TASK || ask.startsWith('pane:') || ask.startsWith('words:') || open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
   const cards = Object.entries(kept.cards);
   if (cards.every(stays)) return;
