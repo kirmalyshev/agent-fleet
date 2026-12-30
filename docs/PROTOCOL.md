@@ -4882,8 +4882,12 @@ memory available at or above `min_memory_free_gb` (default 2), and — only when
 `max_swap_used_gb` — swap in use at or below it (off by default: cold swap says nothing about
 thrashing). A spawn asks for the floor and 5 GB for its own tree and build, and that 5 GB is
 taken off the free space for each spawn on the host the last report may not show yet that gets
-a tree of its own: one waiting for its answer, or started since the report or in the last
-5 minutes. `room` keeps memory and disk for the same spawns, one in a given tree included. The host's review
+a tree of its own: one waiting for its answer, or answered ok since the report or in the last
+5 minutes. A start with no answer keeps its room for 35 minutes from its `spawn.started` (#3033):
+the limits of its fetches (10, together), of `worktree.create` (5, twice after a reclaim) and of
+the ready script (15), after which its tree and build are in the disk figure. A slower one loses
+the kept room only; its seat, tree and run stay. A fetch past its limit answers the spawn failed.
+The refusal names each spawn it keeps room for and since when. `room` keeps memory and disk for the same spawns, one in a given tree included. The host's review
 pass asks for at most one reviewer with a tree of its own per host; the others wait, unsaid, for
 the next pass, which counts it (#2830). While a PR has a named reviewer that may review it and
 is up on any host (idle, working or done; no retire open), the host starts no reviewer of its
@@ -4901,7 +4905,10 @@ after the hub and every host run a build that knows it. A
 host whose heartbeat omits machine numbers is not condemned for load; its disk numbers are part of
 every heartbeat. A rule with one host (or an explicit `--host`) refuses with the exact pressure;
 a rule's ordered host list skips an over-limit host for another listed host under the limits, and
-the decision line says why. A low-disk reason includes the largest entries of the host's cached
+the decision line says why. Where neither the command nor the rule names a host, the spawn stays on
+the one it was asked on; over the limits, the refusal names another host that serves the
+repository and has room, and how to choose it (#3033). A queued spawn's retry reads the rules
+anew, so a host listed since then counts. A low-disk reason includes the largest entries of the host's cached
 `dust` breakdown when it has one. Such a refusal is queued, not lost (#374): `spawn` writes
 `spawn.queued` (the target, its `spawn` arguments, this host, the directory it ran in and the
 reason), prints `queued <target> (<id>, place <n>): <reason>` and exits 0 (the arguments keep
@@ -4919,7 +4926,9 @@ stale and retried as a newer one. The retry itself is the same `spawn` run as th
 entry, so the fold that takes the request is the one that moves the entry to `Left` `started` —
 a lost write after it cannot start it twice (the host also writes `spawn.unqueued` `started`, for hubs and CLIs that drop an entry only on that) — only a request by the entry's requester counts, whichever host it names (the retry can reroute), and one naming a `Left` entry is refused, so whichever
 of a drop and a start folds first wins and a dropped spawn cannot start. Exit 75 leaves the
-attempt `Trying` (stale, retried); any other failure, a wrong-shaped entry or a missing
+attempt `Trying` (stale, retried); the host keeps what that retry said for the tell of an entry that
+waits out the 2 h, and logs it when more than its numbers changed (#3033). The entry itself, and so
+`ps`, shows the first refusal only. Any other failure, a wrong-shaped entry or a missing
 directory writes `spawn.unqueued` `failed`; the next pass sends the requester's `SPAWN-FAILED`
 tell, `re` = the entry, from the folded `Left`, so a close the fold refused tells nobody, and the
 tell's own fold marks `told`, so a lost tell is re-sent.

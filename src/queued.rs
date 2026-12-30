@@ -425,6 +425,23 @@ pub struct Seen {
     last: Option<DateTime<Utc>>,
 }
 
+impl Seen {
+    /// Keeps why entry `id` was refused over the limits just now; whether that is another reason
+    /// than the one before, and so worth a line in the log.
+    fn over_limits(&mut self, id: &str, why: String) -> bool {
+        let new = gist(&why);
+        let old = self.waits.insert(id.to_string(), why);
+        old.is_none_or(|old| gist(&old) != new)
+    }
+}
+
+/// A refusal without what moves from pass to pass: its numbers, and the list of what is largest.
+fn gist(why: &str) -> String {
+    let why = why.split("; largest: ").next().unwrap_or(why);
+    let moves = |c: char| c.is_ascii_digit() || c == '.';
+    why.chars().filter(|c| !moves(*c)).collect()
+}
+
 /// A `spawn.unqueued` closing the entry. Whether it did is the fold's call.
 async fn unqueue(host: &Host, id: &str, outcome: Unqueued, detail: String) {
     let e = host
@@ -485,6 +502,8 @@ pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe
         return;
     }
     seen.last = Some(now);
+    let open = |id: &String| s.queued.get(id).is_some_and(|q| q.phase.open());
+    seen.waits.retain(|id, _| open(id));
     keep_ranks(host, s);
     let mut done = false;
     for step in due(s, &host.cfg.host, now) {
@@ -551,7 +570,17 @@ pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe
                         // fold ignores it, the child's `spawn.requested` (`re`) closes it.
                         unqueue(host, &id, Unqueued::Started, String::new()).await;
                     }
-                    Ok(o) if o.status.code() == Some(EXIT_OVER_LIMITS) => done = true,
+                    // The entry shows its first refusal for good; this one is said here (#3033).
+                    Ok(o) if o.status.code() == Some(EXIT_OVER_LIMITS) => {
+                        done = true;
+                        let said = String::from_utf8_lossy(&o.stderr);
+                        // The refusal is the last line; notes on the config may stand before it.
+                        let why = said.trim().lines().last().unwrap_or_default();
+                        let why = why.strip_prefix("agent-fleet: ").unwrap_or(why).to_string();
+                        if !why.is_empty() && seen.over_limits(&id, why.clone()) {
+                            eprintln!("agent-fleet host: queued spawn {}: {why}", q.request.target);
+                        }
+                    }
                     Ok(o) if o.status.code() == Some(EXIT_CANNOT_START) => {
                         let why = String::from_utf8_lossy(&o.stderr).trim().to_string();
                         eprintln!("agent-fleet host: queued spawn {}: {why}", q.request.target);
@@ -600,6 +629,57 @@ mod tests {
             phase: Phase::Waiting { tries: 0 },
             tell_sent: false,
         }
+    }
+
+    #[test]
+    fn a_refusal_is_new_when_more_than_its_numbers_changed() {
+        let kept = |free, name| {
+            format!(
+                "disk free {free} GB, 5.0 GB of it kept for 1 just started ({name} since 13:02 UTC)"
+            )
+        };
+        let mut seen = Seen::default();
+        assert!(seen.over_limits("Q1", kept("10.7", "a")), "the first");
+        assert!(!seen.over_limits("Q1", kept("9.8", "a")));
+        assert!(seen.over_limits("Q1", kept("9.8", "b")), "another spawn");
+        let full = |free, top| format!("disk free {free} GB < 5.0 GB; largest: {top}");
+        assert!(seen.over_limits("Q1", full("2.0", "/a 8.0 GB, /b 7.9 GB")));
+        assert!(!seen.over_limits("Q1", full("1.9", "/b 8.1 GB, /a 8.0 GB")));
+        assert_eq!(seen.waits["Q1"], full("1.9", "/b 8.1 GB, /a 8.0 GB"));
+    }
+
+    /// #3033: queued for room kept for others, then refused for a disk that is really full: the
+    /// tell that drops it says the second.
+    #[tokio::test]
+    async fn an_expired_spawn_is_told_the_latest_refusal() {
+        use crate::spawn::tests::{checkout, run};
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let exe = dir.path().join("fleet");
+        crate::write_script(
+            &exe,
+            "#!/bin/sh\necho 'agent-fleet: a note' >&2\necho 'agent-fleet: disk free 2.0 GB' >&2\nexit 75\n",
+        );
+        let now = Utc::now();
+        let mut s = State::default();
+        let mut q = queued(&host.cfg.host, "agent:h/s/me", 60, now);
+        q.request.dir = dir.path().display().to_string();
+        q.request.reason = "kept for 2 just started".into();
+        s.queued.insert("Q1".into(), q);
+        let mut seen = Seen::default();
+        serve_with(&host, &s, &mut seen, &exe).await;
+        seen.last = None;
+        s.queued.get_mut("Q1").unwrap().since = now - MAX_WAIT - Duration::minutes(1);
+        serve_with(&host, &s, &mut seen, &exe).await;
+        let events = host.replica.lock().unwrap().all().unwrap().to_vec();
+        let told = events.iter().find_map(|e| match &e.body {
+            crate::event::Body::Known(Known::SpawnUnqueued(u)) => Some(u.detail.clone()),
+            _ => None,
+        });
+        let told = told.expect("it left the queue");
+        assert!(told.contains("cannot start: disk free 2.0 GB;"), "{told}");
+        assert!(!told.contains("kept for"), "{told}");
     }
 
     #[test]
