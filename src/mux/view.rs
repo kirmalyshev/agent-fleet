@@ -2,6 +2,7 @@
 //! check its occupant, read its size, stream its output, type, read its history, hold it at a
 //! size. herdr's half is `herdr/view.rs`, tmux's `tmux/view.rs`, Orca's `orca/view.rs`.
 
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -9,8 +10,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
-use super::herdr::NotReached;
 use super::herdr::view as herdr;
+use super::herdr::{NotReached, WriteBroke};
 use super::orca::view as orca;
 use super::tmux::view as tmux;
 use super::{NotTaken, mux_gone};
@@ -90,17 +91,74 @@ pub(crate) enum Proof {
     Late,
 }
 
+/// How a call to a pane failed, for the log (#2879): a kind and the system's own, and never a
+/// message, which could give back what was typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Broke {
+    NothingSent(ErrorKind),
+    Writing(Option<ErrorKind>),
+    NoAnswer,
+    /// The connection, or the multiplexer's own program, ended first.
+    Ended(Option<ErrorKind>),
+    Refused,
+}
+
+impl Broke {
+    pub(crate) fn of(e: &anyhow::Error) -> Broke {
+        let io = (e.chain())
+            .find_map(|c| c.downcast_ref::<std::io::Error>())
+            .map(std::io::Error::kind);
+        if let Some(NotReached(kind)) = e.downcast_ref() {
+            Broke::NothingSent(*kind)
+        } else if e.is::<NotTaken>() {
+            Broke::Refused
+        } else if e.is::<WriteBroke>() {
+            Broke::Writing(io)
+        } else if e.is::<tokio::time::error::Elapsed>() {
+            Broke::NoAnswer
+        } else {
+            Broke::Ended(io)
+        }
+    }
+}
+
+impl std::fmt::Display for Broke {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (what, io) = match self {
+            Broke::NothingSent(io) => ("nothing was sent", Some(io)),
+            Broke::Writing(io) => ("broke while it was sent", io.as_ref()),
+            Broke::NoAnswer => ("no answer in time", None),
+            Broke::Ended(io) => ("ended before its answer", io.as_ref()),
+            Broke::Refused => ("refused", None),
+        };
+        f.write_str(what)?;
+        io.map_or(Ok(()), |io| write!(f, " ({io})"))
+    }
+}
+
 /// A failed call to a pane: what is certain, and the words for the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Fault {
     pub(crate) proof: Proof,
     pub(crate) why: String,
+    /// For the log; `None` when no call failed: a plain no.
+    pub(crate) broke: Option<Broke>,
 }
 
 impl Fault {
     pub(crate) fn new(proof: Proof, why: impl Into<String>) -> Fault {
-        let why = why.into();
-        Fault { proof, why }
+        Fault {
+            proof,
+            why: why.into(),
+            broke: None,
+        }
+    }
+
+    pub(crate) fn broke(self, broke: Broke) -> Fault {
+        Fault {
+            broke: Some(broke),
+            ..self
+        }
     }
 
     /// Of a check by `who`: `no` when it said that the pane or its agent is not there.
@@ -108,20 +166,21 @@ impl Fault {
         let gone = ["pane_not_found", "agent_not_found", "session_not_found"];
         match mux_gone(e, &gone) {
             true => Fault::new(Proof::Refused, no),
-            false => Fault::new(Proof::Unsure, format!("{who} did not answer")),
+            false => Fault::new(Proof::Unsure, format!("{who} did not answer")).broke(Broke::of(e)),
         }
     }
 
     /// Of a write through `who`.
     pub(super) fn of_write(e: &anyhow::Error, who: &str) -> Fault {
-        if e.is::<NotReached>() {
+        let fault = if e.is::<NotReached>() {
             Fault::new(Proof::Unsent, format!("{who} could not be reached"))
         } else if e.is::<NotTaken>() {
             Fault::new(Proof::Refused, format!("{who} did not take the input"))
         } else {
             let why = format!("{who} did not confirm it: look before you type it again");
             Fault::new(Proof::Unsure, why)
-        }
+        };
+        fault.broke(Broke::of(e))
     }
 }
 

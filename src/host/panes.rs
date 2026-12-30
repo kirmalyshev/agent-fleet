@@ -22,6 +22,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use super::Host;
 use crate::event::AgentState;
 use crate::mux::view::{AGAIN, Checks, Fault, Output, View, answered, sessions};
+use crate::pane_failures::Failures;
 use crate::pane_input::{
     self, Fate, Gate, Input, Sent, Timely, Took, Typist, beat, refused_keys, wall_ms,
 };
@@ -291,6 +292,7 @@ impl Typing {
         let (inputs, queued) = mpsc::channel(1024);
         let (out, answers) = mpsc::channel(16);
         let pane = Pane {
+            failures: Failures::new("host", &open.agent),
             offer: offer.clone(),
             agent: open.agent.clone(),
             life: open.life.clone(),
@@ -329,6 +331,7 @@ impl Typing {
 
 /// The pane a view types into, and what each write asks first.
 struct Pane {
+    failures: Failures,
     offer: Offer,
     agent: String,
     life: String,
@@ -363,6 +366,10 @@ impl Gate for Pane {
     /// A file's path is the hub's machine's: none is here.
     fn file(&self, _: &str) -> Option<String> {
         None
+    }
+
+    fn failures(&self) -> &Failures {
+        &self.failures
     }
 }
 

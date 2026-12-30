@@ -52,7 +52,7 @@ impl std::error::Error for NotTaken {}
 /// Beside [`NotTaken`], of a request of which not one byte was sent: the one failure after which
 /// it may be sent again. A refusal has none, and neither has a connection that broke later.
 #[derive(Debug)]
-pub(crate) struct NotReached;
+pub(crate) struct NotReached(pub(crate) std::io::ErrorKind);
 
 impl std::fmt::Display for NotReached {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -61,6 +61,16 @@ impl std::fmt::Display for NotReached {
 }
 
 impl std::error::Error for NotReached {}
+
+/// The connection broke while the request was written: how much of it arrived is not known.
+#[derive(Debug)]
+pub(crate) struct WriteBroke;
+
+impl std::fmt::Display for WriteBroke {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the connection broke while the request was sent")
+    }
+}
 
 impl NotTaken {
     /// The refusal's own code, never one quoted in its message. Shapes: herdr's
@@ -129,10 +139,10 @@ async fn send_within(
     let req = format!("{req}\n").into_bytes();
     let (stream, sent) = connect_and_write(sock, &req).map_err(|e| {
         let why = format!("connect herdr at {}: {e}", sock.display());
-        anyhow::Error::new(NotReached).context(NotTaken(why))
+        anyhow::Error::new(NotReached(e.kind())).context(NotTaken(why))
     })?;
     let (rd, mut wr) = stream.into_split();
-    wr.write_all(&req[sent..]).await?;
+    wr.write_all(&req[sent..]).await.context(WriteBroke)?;
     let mut lines = BufReader::new(rd).lines();
     let line = tokio::time::timeout(within, lines.next_line())
         .await
@@ -269,6 +279,57 @@ mod tests {
         .unwrap();
         assert!(e.to_string().contains("did not reply to agent.get"), "{e}");
         assert!(!mux_gone(&e, &[""]), "a stalled call is not a refusal");
+    }
+
+    /// #2879: the log names how a typing call failed; the kind cannot hold what was typed.
+    #[tokio::test]
+    async fn each_way_a_call_fails_has_a_kind_of_its_own() {
+        use std::io::ErrorKind;
+
+        use crate::mux::view::Broke;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("h.sock");
+        let kind = async |text: &str| {
+            let wait = std::time::Duration::from_millis(300);
+            let asked = send_within(&sock, "pane.send_text", json!({ "text": text }), wait);
+            Broke::of(&asked.await.err().unwrap())
+        };
+        assert_eq!(kind("a").await, Broke::NothingSent(ErrorKind::NotFound));
+        // It never listens. A listener that was closed may take one more: a child that another
+        // test just started holds it until its exec.
+        let (family, stream) = (
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+        );
+        let silent = rustix::net::socket(family, stream, None).unwrap();
+        let at = rustix::net::SocketAddrUnix::new(&sock).unwrap();
+        rustix::net::bind(&silent, &at).unwrap();
+        assert_eq!(
+            kind("a").await,
+            Broke::NothingSent(ErrorKind::ConnectionRefused)
+        );
+
+        std::fs::remove_file(&sock).unwrap();
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        assert_eq!(kind("a").await, Broke::NoAnswer);
+        // The one that nobody answered.
+        drop(listener.accept().await.unwrap());
+        let answer = async |reads: bool, reply: &str| {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            if reads {
+                BufReader::new(rd).lines().next_line().await.unwrap();
+            }
+            wr.write_all(reply.as_bytes()).await.unwrap();
+        };
+        let (got, ()) = tokio::join!(kind("a"), answer(true, ""));
+        assert!(matches!(got, Broke::Ended(_)), "{got}");
+        let (got, ()) = tokio::join!(kind("a"), answer(true, "{\"error\":{\"code\":\"x\"}}\n"));
+        assert_eq!(got, Broke::Refused);
+        // More than the socket takes at once, and nobody reads it.
+        let large = "k".repeat(4_000_000);
+        let (got, ()) = tokio::join!(kind(&large), answer(false, ""));
+        assert!(matches!(got, Broke::Writing(Some(_))), "{got}");
     }
 
     /// #1387: a create answered well after the ordinary limit is the spawn's tree; any other
