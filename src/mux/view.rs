@@ -85,7 +85,8 @@ pub(crate) enum Proof {
     Refused,
     /// Nothing of a write was sent: it may be tried again.
     Unsent,
-    /// A write may have happened, so it is never tried again; a check says nothing.
+    /// A write may have happened, so it is tried again only where the multiplexer types a call
+    /// once (`View::new_call`); a check says nothing.
     Unsure,
     /// It was typed too long ago to be written now.
     Late,
@@ -379,6 +380,12 @@ impl View {
         let back = self.scrolled_back();
         (back != std::mem::replace(said, back))
             .then(|| serde_json::json!({ "type": "scrolled", "back": back }).to_string())
+    }
+
+    /// What is typed from here on is another call, not the last one tried again. Whether the
+    /// multiplexer types a call only once, however often it is tried (#2879).
+    pub(crate) fn new_call(&self) -> bool {
+        matches!(self, View::Tmux(v) if v.new_call())
     }
 
     /// Bytes as typed. The caller has just asked `occupied`, as for `paste` and `key`.

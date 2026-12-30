@@ -129,6 +129,9 @@ struct Can {
     /// refuses `send-keys` from a command whose client it takes to be a read-only one, which
     /// stopped all typing into the session while the view was open.
     client_flags: bool,
+    /// Pane options and a comparison in a format (tmux 3.0), with which the server itself types
+    /// a call only once ([`Mark`]).
+    marks: bool,
 }
 
 impl Can {
@@ -147,14 +150,73 @@ impl Can {
         Can {
             verbatim_paste: paste.is_some_and(|flags| flags.contains('S')),
             client_flags: usage("attach-session").contains("[-f flags]"),
+            marks: (usage("set-option").split(' '))
+                .find_map(|w| w.strip_prefix("[-"))
+                .is_some_and(|flags| flags.contains('p')),
         }
     }
 
     async fn ask(tmux: &Tmux) -> Result<Can, String> {
-        match tmux.run(&["list-commands"]).await {
-            Ok(commands) => Ok(Can::parse(&commands)),
-            Err(_) => Err("tmux could not be asked what it can do".into()),
+        let Ok(commands) = tmux.run(&["list-commands"]).await else {
+            return Err("tmux could not be asked what it can do".into());
+        };
+        let mut can = Can::parse(&commands);
+        let compared = tmux.run(&["display-message", "-p", "#{>=:2,1}"]).await;
+        can.marks &= compared.is_ok_and(|said| said.trim() == "1");
+        Ok(can)
+    }
+}
+
+/// The number of the last call this view typed, kept by the tmux server in an option of the pane
+/// under a name of the view's own (#2879). Set in the command that types, which types nothing
+/// when it is there already: a call whose answer was lost is made again without a guess.
+struct Mark {
+    tmux: Arc<Tmux>,
+    pane: String,
+    option: String,
+    call: AtomicU64,
+}
+
+impl Mark {
+    fn new(tmux: &Arc<Tmux>, pane: &str) -> Mark {
+        Mark {
+            tmux: tmux.clone(),
+            pane: pane.into(),
+            option: format!("@fleet_typed_{}", ulid::Ulid::new()),
+            call: AtomicU64::new(0),
         }
+    }
+
+    /// `types`, a tmux command, unless this call was typed already: then `else_`.
+    fn once(&self, types: &str, else_: &str) -> [String; 7] {
+        let (pane, option) = (&self.pane, &self.option);
+        // As long as any other: tmux compares them as text.
+        let n = format!("{:020}", self.call.load(Ordering::Relaxed));
+        [
+            "if-shell".into(),
+            "-F".into(),
+            "-t".into(),
+            pane.clone(),
+            format!("#{{>=:#{{{option}}},{n}}}"),
+            else_.into(),
+            format!("{types} ; set-option -p -t {pane} {option} {n}"),
+        ]
+    }
+}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        if *self.call.get_mut() == 0 {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (tmux, pane) = (self.tmux.clone(), std::mem::take(&mut self.pane));
+        let option = std::mem::take(&mut self.option);
+        runtime.spawn(async move {
+            let _ = (tmux.run(&["set-option", "-p", "-u", "-t", &pane, &option])).await;
+        });
     }
 }
 
@@ -167,6 +229,7 @@ pub(crate) struct View {
     pid: u32,
     /// What `server` can.
     can: Can,
+    mark: Arc<Mark>,
     /// The agent found in the pane, 0 before the first one: asked about first.
     agent: Arc<AtomicU32>,
 }
@@ -187,6 +250,7 @@ impl View {
         let row = row(&tmux, pane, name).await?;
         let can = Can::ask(&tmux).await?;
         Ok(View {
+            mark: Arc::new(Mark::new(&tmux, pane)),
             tmux,
             pane: pane.into(),
             name: name.into(),
@@ -331,12 +395,26 @@ impl View {
         if self.can.verbatim_paste {
             paste.push("-S");
         }
-        if let Err(e) = self.tmux.run_then(&load, &paste, Some(text)).await {
+        let once;
+        let once: Vec<&str> = if self.can.marks {
+            once = (self.mark).once(&paste.join(" "), &format!("delete-buffer -b {buf}"));
+            once.iter().map(String::as_str).collect()
+        } else {
+            paste
+        };
+        if let Err(e) = self.tmux.run_then(&load, &once, Some(text)).await {
             // What was typed must not stay in the server.
             let _ = self.tmux.run(&["delete-buffer", "-b", &buf]).await;
             return Err(Fault::of_write(&e, "tmux"));
         }
         Ok(())
+    }
+
+    /// What is typed from here on is another call; until then it is the same one, tried again.
+    /// Whether tmux types a call only once, however often it is tried.
+    pub(crate) fn new_call(&self) -> bool {
+        self.mark.call.fetch_add(1, Ordering::Relaxed);
+        self.can.marks
     }
 
     pub(crate) async fn text(&self, text: &str) -> Result<(), Fault> {
@@ -349,8 +427,16 @@ impl View {
 
     pub(crate) async fn key(&self, key: &str) -> Result<(), Fault> {
         let key = key_name(key).map_err(|_| "tmux has no such key")?;
+        let send = ["send-keys", "-t", &self.pane, &key];
+        let once;
+        let once: Vec<&str> = if self.can.marks {
+            once = self.mark.once(&send.join(" "), "");
+            once.iter().map(String::as_str).collect()
+        } else {
+            send.to_vec()
+        };
         self.tmux
-            .run(&["send-keys", "-t", &self.pane, &key])
+            .run(&once)
             .await
             .map(|_| ())
             .map_err(|e| Fault::of_write(&e, "tmux"))
@@ -528,16 +614,18 @@ mod tests {
     #[test]
     fn what_a_tmux_can_is_read_from_its_list_of_commands() {
         let newer = "attach-session (attach) [-dErx] [-c working-directory] [-f flags] [-t target-session]\n\
-                     paste-buffer (pasteb) [-dprS] [-s separator] [-b buffer-name] [-t target-pane]";
-        let can = |verbatim_paste, client_flags| Can {
+                     paste-buffer (pasteb) [-dprS] [-s separator] [-b buffer-name] [-t target-pane]\n\
+                     set-option (set) [-aFgopqsuUw] [-t target-pane] option [value]";
+        let can = |verbatim_paste, client_flags, marks| Can {
             verbatim_paste,
             client_flags,
+            marks,
         };
-        assert_eq!(Can::parse(newer), can(true, true));
+        assert_eq!(Can::parse(newer), can(true, true, true));
         let older = newer.replace("[-dprS]", "[-dpr]");
-        assert_eq!(Can::parse(&older), can(false, true));
-        let oldest = older.replace(" [-f flags]", "");
-        assert_eq!(Can::parse(&oldest), can(false, false));
+        assert_eq!(Can::parse(&older), can(false, true, true));
+        let oldest = (older.replace(" [-f flags]", "")).replace("[-aFgopqsuUw]", "[-aFgosquw]");
+        assert_eq!(Can::parse(&oldest), can(false, false, false));
     }
 
     #[test]

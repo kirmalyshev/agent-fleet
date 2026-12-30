@@ -265,19 +265,52 @@ const PAUSE: Duration = Duration::from_millis(50);
 /// What a write that went out late in `TRIES` still has for its answer.
 const ANSWER: Duration = Duration::from_millis(500);
 
-/// Asks the gate and makes the call, again within `TRIES` while it is certain that nothing of it
-/// was sent (#2879). The caller waits meanwhile, so nothing typed later goes past it.
+/// Asks the gate and makes the call, again as [`Tries`] says. The caller waits meanwhile, so
+/// nothing typed later goes past it.
 async fn put(gate: &impl Gate, target: &View, call: Call<'_>) -> Result<(), Fault> {
     let until = Instant::now() + TRIES;
-    loop {
-        let fault = match once(gate, target, &call, until).await {
-            Err(fault) if fault.proof == Proof::Unsent => fault,
-            ended => return ended,
+    let mut tries = Tries {
+        typed_once: target.new_call(),
+        until,
+        unsure: None,
+    };
+    while let Err(fault) = once(gate, target, &call, until).await {
+        tries.failed(fault, Instant::now())?;
+        tokio::time::sleep(PAUSE).await;
+    }
+    Ok(())
+}
+
+/// When one call is made again (#2879): while it is certain that nothing of it was sent, or while
+/// the multiplexer types it only once however often it is made.
+struct Tries {
+    typed_once: bool,
+    until: Instant,
+    /// The last try that may have arrived: after it, no later one says that the call did not.
+    unsure: Option<Fault>,
+}
+
+impl Tries {
+    /// After a try that failed at `now`: `Ok` to make another, or what the call ends with.
+    fn failed(&mut self, fault: Fault, now: Instant) -> Result<(), Fault> {
+        let again = match fault.proof {
+            Proof::Unsent => true,
+            Proof::Unsure => self.typed_once,
+            Proof::Refused | Proof::Late => false,
         };
-        if Instant::now() + PAUSE >= until {
+        if !again {
+            return Err(self.unsure.take().unwrap_or(fault));
+        }
+        let is_over = now + PAUSE >= self.until;
+        if fault.proof == Proof::Unsure {
+            self.unsure = Some(fault);
+        } else if is_over && self.unsure.is_none() {
             return Err(fault);
         }
-        tokio::time::sleep(PAUSE).await;
+        match is_over {
+            true => Err(Fault::unanswered()),
+            false => Ok(()),
+        }
     }
 }
 
@@ -554,6 +587,43 @@ mod tests {
         fn failures(&self) -> &Failures {
             unreachable!("no call is made")
         }
+    }
+
+    /// What a call ends with whose tries fail like `fails`, the last of them as its time is over;
+    /// `None` while it would be made again.
+    fn ends(typed_once: bool, fails: &[Proof], is_over: bool) -> Option<Proof> {
+        let now = Instant::now();
+        let mut tries = Tries {
+            typed_once,
+            until: now + TRIES,
+            unsure: None,
+        };
+        let (last, before) = fails.split_last().unwrap();
+        for proof in before {
+            assert_eq!(tries.failed(Fault::new(*proof, "no"), now), Ok(()));
+        }
+        let at = if is_over { tries.until } else { now };
+        let end = tries.failed(Fault::new(*last, "no"), at);
+        end.err().map(|fault| fault.proof)
+    }
+
+    /// #2879: nothing is typed a second time on a guess, and what may have arrived is never said
+    /// not to have been sent.
+    #[test]
+    fn a_call_that_may_have_arrived_is_made_again_only_where_it_is_typed_once() {
+        use Proof::{Refused, Unsent, Unsure};
+        assert_eq!(ends(false, &[Unsent], false), None);
+        assert_eq!(ends(false, &[Unsure], false), Some(Unsure));
+        assert_eq!(ends(false, &[Unsent, Unsure], false), Some(Unsure));
+        assert_eq!(ends(true, &[Unsure], false), None);
+        assert_eq!(ends(true, &[Unsure, Unsent], false), None);
+        // An agent that left, or a prompt that came up, after a try that may have arrived.
+        assert_eq!(ends(true, &[Unsure, Unsent, Refused], false), Some(Unsure));
+        assert_eq!(ends(true, &[Unsent, Refused], false), Some(Refused));
+        // The time is over.
+        assert_eq!(ends(true, &[Unsure, Unsent], true), Some(Unsure));
+        assert_eq!(ends(true, &[Unsure], true), Some(Unsure));
+        assert_eq!(ends(true, &[Unsent], true), Some(Unsent));
     }
 
     /// The clock is the gate's to be given: a sleep is a test without waiting.
