@@ -616,6 +616,16 @@ impl Hub {
         self.not_in_fold(&e).map(str::to_string)
     }
 
+    /// With the release's switch off (`on`) every `project.ordered` is taken, as before: the
+    /// fold leaves the order as it is for one that does not move.
+    fn refuses_order(&self, on: bool, e: &event::Event) -> Option<String> {
+        let project = matches!(e.body, event::Body::Known(Known::ProjectOrdered(_)));
+        if project && !on {
+            return None;
+        }
+        self.state.refuses_order(e)
+    }
+
     /// `submit_seen` with no search made: the log is read here where it is needed.
     #[cfg(test)]
     pub fn submit_as(&mut self, raw: &Value, scope: &Scope) -> Result<Accepted, Reject> {
@@ -672,7 +682,7 @@ impl Hub {
         if let Some(why) = self.state.refuses_goal(&e.body) {
             return Err(Reject::Conflict(why));
         }
-        if let Some(why) = self.state.refuses_order(&e.clone().into_event()) {
+        if let Some(why) = self.refuses_order(crate::writers::WRITERS_ON, &e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
         self.refuses_start_text(&e)?;
@@ -8869,6 +8879,19 @@ console.log("ok");
             id: "host:h".into(),
         };
         refused(&mut h, Envelope::new(host, "p", taken));
+    }
+
+    #[test]
+    fn with_the_switch_off_every_order_of_projects_is_taken() {
+        let h = hub();
+        let body = Known::ProjectOrdered(event::ProjectOrdered {
+            project: "shop".into(),
+            before: None,
+        });
+        // No coordinator writes it here, so with the switch on the hub refuses it.
+        let e = Envelope::new(agent("agent:h/s/x"), "p", body).into_event();
+        assert!(h.refuses_order(true, &e).is_some());
+        assert_eq!(h.refuses_order(false, &e), None);
     }
 
     #[test]

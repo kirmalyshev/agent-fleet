@@ -971,18 +971,7 @@ mod tests {
             "p",
             known("project.ordered", json!({"project": "shop"})),
         );
-        let e = e.into_event();
-        let asked = |on| {
-            let d = crate::event::ProjectOrdered {
-                project: "shop".into(),
-                before: None,
-            };
-            s.refuses_project_order(on, &e.actor, &d)
-        };
-        assert_eq!(asked(true), Some(held));
-        // Switch off: the hub takes it, as it did, and the fold leaves the order.
-        assert_eq!(asked(false), None);
-        assert_eq!(s.refuses_order(&e), None);
+        assert_eq!(s.refuses_order(&e.into_event()), Some(held));
     }
 
     fn work(name: &str, text: &str) -> ProposalMade {
