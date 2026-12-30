@@ -18,9 +18,21 @@ pub fn reason(agent: &str) -> String {
     format!("{PREFIX}{agent}{SUFFIX}")
 }
 
-/// The agent a lock with this reason is for; `None` for a lock somebody else made.
+/// The most characters of an agent's id in a lock.
+const ID_MOST: usize = 255;
+
+/// The agent a lock with this reason is for; `None` for a lock somebody else made. Anybody can
+/// write the fleet's words around something else: what is no plain agent id is not the fleet's,
+/// so no removal lifts it and no line shows it as an agent (#2965).
 pub fn agent_of(reason: &str) -> Option<&str> {
-    reason.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)
+    let id = reason.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    let plain = id.chars().count() <= ID_MOST && !id.chars().any(crate::state::is_hidden_char);
+    (plain && crate::event::is_agent_id(id)).then_some(id)
+}
+
+/// Whether a lock's reason opens as the fleet's do, whatever follows.
+pub fn is_fleets(reason: &str) -> bool {
+    reason.starts_with(PREFIX)
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -31,6 +43,10 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn lock(repo: &Path, tree: &str, reason: &str) {
+    // One that does not read back as the fleet's would never be lifted.
+    if agent_of(reason).is_none() {
+        return;
+    }
     let _ = git(repo, &["worktree", "lock", "--reason", reason, tree]);
 }
 
@@ -350,6 +366,26 @@ mod tests {
         scan(&up(), &co, &wt, Utc::now());
         drop(lift(Path::new(&wt)));
         assert_eq!(read(Path::new(&wt)).as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn the_fleets_words_around_no_plain_agent_id_are_no_lock_of_the_fleet() {
+        let (_d, co, wt) = repo();
+        let long = format!("agent:h/s/{}", "a".repeat(5000));
+        for id in [
+            "agent:h/s/\u{1b}[31ma",
+            "agent:h/s/a\u{202e}b",
+            "a b",
+            &long,
+        ] {
+            let forged = reason(id);
+            assert_eq!(agent_of(&forged), None, "{id:?}");
+            assert!(sh(&co, &["worktree", "lock", "--reason", &forged, &wt]).0);
+            drop(lift(Path::new(&wt)));
+            assert!(!ours(Path::new(&wt)));
+            assert_eq!(read(Path::new(&wt)), Some(forged), "not lifted");
+            assert!(sh(&co, &["worktree", "unlock", &wt]).0);
+        }
     }
 
     #[test]
