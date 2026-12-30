@@ -234,10 +234,10 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     {
         return Some(format!("{agent}: {why}"));
     }
-    // #2797: at a prompt it needs nothing that ended.
+    // #2797: what ended its work still stands. At a prompt it needs nothing that ended.
     if ended_rule
         && !crate::idle::stood(state, agent, chrono::Utc::now())
-        && let Some(why) = crate::work_ended::lapsed(state, agent, by_lead)
+        && let Err(why) = crate::work_ended::ended(state, agent, by_lead)
     {
         return Some(format!("{agent}: {why}"));
     }
@@ -1416,6 +1416,35 @@ mod tests {
         assert!(stale(&s, &review_rule_ask(id, now, Some("up-1"))).is_some());
     }
 
+    /// The task whose end lets `id` go.
+    fn with_ended_task(s: &mut crate::state::State, id: &str) {
+        let done = crate::event::TaskState::Completed;
+        let since = chrono::Utc::now() - chrono::Duration::hours(4);
+        let task = crate::state::task_for_test("p", "ended", done, Some(id.into()), since);
+        s.tasks.insert("task:p/ended".into(), task);
+    }
+
+    /// As `with_ended_task`, in the log.
+    fn log_ended_task(store: &crate::store::Store, agent: &str) {
+        let mut attempt = None;
+        for (ty, data) in [
+            ("task.assigned", serde_json::json!({ "agent": agent })),
+            ("task.state", serde_json::json!({ "state": "completed" })),
+        ] {
+            let body = serde_json::json!({ "type": ty, "data": data });
+            let by = crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: agent.into(),
+            };
+            let body: crate::event::Known = serde_json::from_value(body).unwrap();
+            let mut e = Envelope::new(by, "p", body).into_event();
+            (e.task, e.re) = (Some("task:p/ended".into()), attempt);
+            e.ts = chrono::Utc::now() - chrono::Duration::minutes(70);
+            store.append(&e).unwrap();
+            attempt = Some(e.id);
+        }
+    }
+
     /// #1444: the host asks GitHub again before a pane closes for a retire a task-ended rule
     /// asked; a review rule's reviewer ends with the PR open, and a person's ask is theirs.
     #[test]
@@ -1462,6 +1491,7 @@ mod tests {
             pane: Some("p1".into()),
         };
         wrote(&store, crate::event::Known::AgentUp(up), 2);
+        log_ended_task(&store, "agent:h/s/t-1");
         let ask: crate::event::RetireRequested = serde_json::from_value(serde_json::json!({
             "agent": "agent:h/s/t-1", "host": "h", "rule": crate::state::TASK_ENDED_RULE
         }))
@@ -1539,6 +1569,7 @@ mod tests {
         let mut s = up_in(id, "/");
         s.agents.get_mut(id).unwrap().life = "up-1".into();
         s.agents.get_mut(id).unwrap().since = now;
+        with_ended_task(&mut s, id);
         assert!(stale(&s, &asked(Some("up-1"))).is_none());
         s.agents.get_mut(id).unwrap().worked = Some(now + chrono::Duration::seconds(1));
         assert_eq!(
@@ -1580,6 +1611,7 @@ mod tests {
         let a = s.agents.get_mut(id).unwrap();
         (a.life, a.since) = ("up-1".into(), ago(180));
         s.told.insert(id.into(), ago(150));
+        with_ended_task(&mut s, id);
         assert!(stale(&s, &asked(Some("up-1"))).is_none());
         // A fresh unanswered tell still voids it.
         let mut t = s.clone();
@@ -1635,6 +1667,7 @@ mod tests {
             .into_event();
             up.ts = chrono::Utc::now() - chrono::Duration::minutes(80);
             store.append(&up).unwrap();
+            log_ended_task(&store, "agent:h/s/t-1");
             let mut ask = Envelope::new(
                 crate::event::Actor {
                     kind: crate::event::ActorKind::Host,

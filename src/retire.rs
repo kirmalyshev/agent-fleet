@@ -31,7 +31,7 @@ mod kept;
 pub(crate) mod mux_left;
 mod serve;
 #[cfg(test)]
-pub(crate) use serve::unproven_here;
+pub(crate) use serve::{stale, unproven_here};
 
 pub(crate) use kept::DIR as KEPT_DIR;
 
@@ -954,8 +954,8 @@ pub(crate) fn merged_prs(repo: &str, branch: &str) -> Result<Vec<crate::forge::P
 }
 
 /// Why `agent`, let go for its own merged pull request alone (#2797), must stay: GitHub does not
-/// show that one merged from its branch at the head its tree has now, or cannot be read. `None`
-/// for one let go for anything else.
+/// show that one merged from its branch at the head its tree has now, or cannot be read; or
+/// nothing ended its work any more. `None` for one let go for anything else that still stands.
 pub(crate) fn merged_pr_keeps(
     state: &crate::state::State,
     agent: &str,
@@ -965,9 +965,11 @@ pub(crate) fn merged_pr_keeps(
     if crate::idle::stood(state, agent, chrono::Utc::now()) {
         return None;
     }
-    let Ok(crate::work_ended::Ended::Merged(own)) = crate::work_ended::ended(state, agent, by_lead)
-    else {
-        return None;
+    let own = match crate::work_ended::ended(state, agent, by_lead) {
+        Ok(crate::work_ended::Ended::Merged(own)) => own,
+        Ok(_) => return None,
+        // What let it go no longer stands: GitHub has nothing left to prove.
+        Err(why) => return Some(why),
     };
     let (repo, pr) = (&own.repo, own.pr);
     let tree = Path::new(&own.tree);

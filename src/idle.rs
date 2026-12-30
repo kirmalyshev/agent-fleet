@@ -5186,6 +5186,26 @@ mod prompt_tests {
         assert!(taken(&s, 60 + 700));
     }
 
+    /// #2981: with no task that ended, the prompt alone still lets it go at the close.
+    #[test]
+    fn one_that_stands_at_a_prompt_needs_no_ended_work_at_the_close() {
+        let s = blocked();
+        assert!(crate::work_ended::ended(&s, A, true).is_err());
+        let ask = serde_json::json!({ "agent": A, "host": "h",
+            "rule": crate::state::TASK_ENDED_RULE });
+        let ask = crate::retire_state::Retire::requested(
+            serde_json::from_value(ask).unwrap(),
+            LEAD.into(),
+            "p".into(),
+            after(60 + 700),
+            Some(s.agents[A].life.clone()),
+        );
+        assert_eq!(crate::retire::stale(&s, &ask), None);
+        let not_asked = |_: &str, _: &str| Err(anyhow::anyhow!("not asked"));
+        let kept = crate::retire::merged_pr_keeps(&s, A, true, &not_asked);
+        assert_eq!(kept, None);
+    }
+
     /// #2891, the second case: at rest at no prompt, finished, leads nobody, its lead's word
     /// unanswered. Its lead's retire goes; the cleanup leaves it, as it may wait for work.
     #[test]
@@ -5352,8 +5372,9 @@ mod work_ended_tests {
     const HEAD: &str = "1111111111111111111111111111111111111111";
     const LATER: &str = "2222222222222222222222222222222222222222";
 
+    /// Long past: the last look before the close reads the real clock.
     fn at(min: i64) -> DateTime<Utc> {
-        "2026-12-30T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
+        "2026-12-01T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
     }
 
     fn ev(min: i64, by: &str, kind: &str, data: Value) -> Event {
@@ -5372,6 +5393,8 @@ mod work_ended_tests {
         )
         .into_event();
         e.ts = at(min);
+        // A life begins at the time in the id of its `agent.up`.
+        e.id = ulid::Ulid::from_datetime(e.ts.into()).to_string();
         e
     }
 
@@ -5634,11 +5657,85 @@ mod work_ended_tests {
         assign(&mut s, 21, LEAD, B);
         rest(&mut s);
         for by_lead in [true, false] {
-            assert_eq!(crate::work_ended::lapsed(&s, A, by_lead), None);
+            assert!(crate::work_ended::ended(&s, A, by_lead).is_ok());
         }
         release(&mut s, 70, B);
         for by_lead in [true, false] {
-            assert!(crate::work_ended::lapsed(&s, A, by_lead).is_some());
+            assert!(crate::work_ended::ended(&s, A, by_lead).is_err());
+        }
+    }
+
+    /// The rule's ask of `a`, written at minute 90 by `by`.
+    fn asked_by(s: &State, by: &str) -> crate::retire_state::Retire {
+        let ask = json!({ "agent": A, "host": "h", "rule": crate::state::TASK_ENDED_RULE });
+        crate::retire_state::Retire::requested(
+            serde_json::from_value(ask).unwrap(),
+            by.into(),
+            "r".into(),
+            at(90),
+            Some(s.agents[A].life.clone()),
+        )
+    }
+
+    /// #2981: let go for its merge, which the state stops to prove between the ask and the
+    /// close: both last looks keep it, whatever GitHub says.
+    #[test]
+    fn a_merge_the_state_no_longer_proves_stops_the_close() {
+        let mut s = fleet();
+        ready(&mut s);
+        ended(&mut s, Some(LATER));
+        tree(&mut s, HEAD);
+        rest(&mut s);
+        let mut moved = s.clone();
+        tree(&mut moved, LATER);
+        let mut gone = s.clone();
+        gone.prs.clear();
+        for by in [LEAD, "host:h"] {
+            let stale = |s: &State| crate::retire::stale(s, &asked_by(s, by));
+            assert_eq!(stale(&s), None, "{by}: it goes for its merge");
+            for (what, s) in [("another head", &moved), ("no pull request", &gone)] {
+                let why = stale(s).unwrap_or_else(|| panic!("{by}, {what}: not stale"));
+                assert!(why.contains("no task that ended"), "{by}, {what}: {why}");
+                let by_lead = by == LEAD;
+                let kept = crate::retire::merged_pr_keeps(s, A, by_lead, &|_, _| {
+                    Ok(vec![crate::forge::Pr {
+                        branch: "a".into(),
+                        state: "MERGED".into(),
+                        tip: HEAD.into(),
+                        number: 7,
+                    }])
+                });
+                let why = kept.unwrap_or_else(|| panic!("{by}, {what}: it may go"));
+                assert!(why.contains("no task that ended"), "{by}, {what}: {why}");
+            }
+        }
+    }
+
+    /// Those let go for a task that ended, or as replaced, ask nothing more.
+    #[test]
+    fn a_task_that_ended_or_a_replacement_needs_no_merge_at_the_close() {
+        let mut s = fleet();
+        assign(&mut s, 2, LEAD, A);
+        let mut done = ev(20, A, "task.state", json!({ "state": "completed" }));
+        done.task = Some(T.into());
+        done.re = s.tasks[T].attempt().map(str::to_string);
+        s.apply(&done);
+        let mut replaced = fleet();
+        for sp in replaced.spawns.values_mut() {
+            sp.handoff = crate::handoff::Handoff::Replaced {
+                by: B.into(),
+                old_closed: false,
+                name: Default::default(),
+            };
+        }
+        for mut s in [s, replaced] {
+            rest(&mut s);
+            for by in [LEAD, "host:h"] {
+                assert_eq!(crate::retire::stale(&s, &asked_by(&s, by)), None, "{by}");
+                let not_asked = |_: &str, _: &str| Err(anyhow::anyhow!("not asked"));
+                let kept = crate::retire::merged_pr_keeps(&s, A, by == LEAD, &not_asked);
+                assert_eq!(kept, None, "{by}");
+            }
         }
     }
 

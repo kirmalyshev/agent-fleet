@@ -54,12 +54,6 @@ pub(crate) fn ended(s: &State, id: &str, by_lead: bool) -> Result<Ended, String>
     Ok(ended)
 }
 
-/// Whether a task `id` gave back is nobody's again: what let it go no longer stands.
-pub(crate) fn lapsed(s: &State, id: &str, by_lead: bool) -> Option<String> {
-    s.given_back.get(id)?;
-    ended(s, id, by_lead).err()
-}
-
 /// The pull request of `id` that merged, and when: named by its READY, or of its spawn's branch,
 /// in its spawn's repository, ended in its life at the very head its tree has. Not for an agent
 /// that reviews, leads, was adopted or has no tree of its own.
