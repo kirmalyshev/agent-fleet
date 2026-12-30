@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use super::NotReached;
-use crate::mux::view::{DETACHED, Fault, Fit, Held, KILLED, Output, Proof};
+use crate::mux::view::{Broke, DETACHED, Fault, Fit, Held, KILLED, Output, Proof};
 use crate::mux::{Mux, NotTaken, herdr_call, running_agent};
 
 /// The running herdr sessions on this machine, name to socket.
@@ -163,7 +163,7 @@ impl View {
                     Proof::Unsent
                 };
                 let why = "the pane is scrolled back in Herdr, which did not scroll it down";
-                Fault::new(proof, why)
+                Fault::new(proof, why).broke(Broke::of(&e))
             })?;
         self.back.store(false, Ordering::Relaxed);
         Ok(())

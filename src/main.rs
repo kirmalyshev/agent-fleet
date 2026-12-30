@@ -78,6 +78,7 @@ mod orphanpr;
 #[cfg(test)]
 mod page_source;
 mod pane;
+mod pane_failures;
 mod pane_input;
 mod pane_setup;
 mod pane_shell;

@@ -29,6 +29,7 @@ use crate::event::AgentState;
 use crate::event::Level;
 use crate::mux::ORCA_BIN;
 use crate::mux::view::{AGAIN, Checks, Fault, Fit, Output, View, answered, sessions};
+use crate::pane_failures::Failures;
 use crate::pane_input::{self, Gate, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms};
 use crate::program::Program;
 use crate::remote_pane::{Muxes, OrcaPanes, WHO_READS, find, tty_size};
@@ -488,6 +489,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         }
     };
     let typist = Own {
+        failures: Failures::new("hub", &seat.agent),
         hub: hub.clone(),
         seat: seat.clone(),
         target: target.clone(),
@@ -529,6 +531,7 @@ fn is_blocked(hub: &Shared, seat: &Seat) -> bool {
 
 /// What a view of one of this machine's own panes types with.
 struct Own {
+    failures: Failures,
     hub: Shared,
     seat: Seat,
     target: View,
@@ -546,6 +549,10 @@ impl Gate for Own {
 
     fn file(&self, file: &str) -> Option<String> {
         uploaded(&self.hub, file)
+    }
+
+    fn failures(&self) -> &Failures {
+        &self.failures
     }
 }
 
