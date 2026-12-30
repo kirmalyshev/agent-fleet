@@ -48,13 +48,15 @@ enum About {
     /// The one head its question names, 40 hex.
     One(String),
     /// The pull request as a whole: it names no one merge, and this is why. A yes to it approves
-    /// nothing; any other word of it holds every head.
+    /// nothing.
     Whole(&'static str),
 }
 
 /// The operator's answered or open card about the merge of this pull request.
 #[derive(Debug)]
 struct Card {
+    /// Its `ask.raised` id, for the refusal: a lead opens the card by it.
+    id: String,
     about: About,
     at: DateTime<Utc>,
     word: Word,
@@ -76,14 +78,16 @@ fn cards(s: &State, repo: &str, pr: u64) -> Vec<Card> {
         Err(why) => About::Whole(why),
     };
     // Each state by its name: one added later says here what it means for a merge.
-    let card = |ask: &AskState| match ask {
+    let card = |(id, ask): (&String, &AskState)| match ask {
         AskState::Open(a) | AskState::Passed(crate::state::Passed { ask: a, .. }) => is_its(a)
             .then(|| Card {
+                id: id.clone(),
                 about: about(a, &a.question),
                 at: a.since,
                 word: Word::NotYet,
             }),
         AskState::Pending(p) => is_its(&p.ask).then(|| Card {
+            id: id.clone(),
             about: about(&p.ask, &p.ask.question),
             at: p.at,
             word: match p.prior {
@@ -92,18 +96,20 @@ fn cards(s: &State, repo: &str, pr: u64) -> Vec<Card> {
             },
         }),
         AskState::Answered(a) => (a.by.is_none() && is_its(&a.ask)).then(|| Card {
+            id: id.clone(),
             // An approval is of the exact question text it names.
             about: about(&a.ask, a.approves.as_deref().unwrap_or(&a.ask.question)),
             at: a.at,
             word: Word::Answered { yes: a.approve },
         }),
         AskState::Withdrawn(w) => (w.answer.is_some() && is_its(&w.ask)).then(|| Card {
+            id: id.clone(),
             about: about(&w.ask, &w.ask.question),
             at: w.at,
             word: Word::InChat,
         }),
     };
-    let mut out: Vec<Card> = s.asks.values().filter_map(card).collect();
+    let mut out: Vec<Card> = s.asks.iter().filter_map(card).collect();
     // Of two at one time the yes counts last.
     out.sort_by_key(|c| {
         (
@@ -114,9 +120,10 @@ fn cards(s: &State, repo: &str, pr: u64) -> Vec<Card> {
     out
 }
 
-/// The newest card that speaks of `head`: one that names it, or a head that only clean merges of
-/// the base lead from to it, the proof a `READY` is carried by; or one that speaks of the whole
-/// pull request and is no yes. The merge passes only if that card is a yes at this head.
+/// The card that decides, the cards newest first. One that is not a yes holds whatever head it
+/// names, and no proof is asked for it: a proof that fails can only refuse. A yes counts for the
+/// one head it names, or a head that only clean merges of the base lead from to it, the proof a
+/// `READY` is carried by; any other yes is passed over.
 async fn card_for(
     a: &Ask<'_>,
     cards: Vec<Card>,
@@ -126,17 +133,16 @@ async fn card_for(
     say: &(dyn Fn(String) + Sync),
 ) -> Option<Card> {
     for card in cards {
-        let speaks = match (&card.about, card.word) {
-            (About::Whole(_), Word::Answered { yes: true }) => false,
-            (
-                About::Whole(_),
-                Word::NotYet | Word::Changing | Word::InChat | Word::Answered { yes: false },
-            ) => true,
-            (About::One(x), _) => {
+        let decides = match (card.word, &card.about) {
+            (Word::NotYet | Word::Changing | Word::InChat | Word::Answered { yes: false }, _) => {
+                true
+            }
+            (Word::Answered { yes: true }, About::Whole(_)) => false,
+            (Word::Answered { yes: true }, About::One(x)) => {
                 x.eq_ignore_ascii_case(head) || carried(a, base, head, x, proven, say).await.is_ok()
             }
         };
-        if speaks {
+        if decides {
             return Some(card);
         }
     }
@@ -222,24 +228,31 @@ async fn operators_yes(
             "#{n}: this merge needs the operator's yes at {head}, and none is on record. Raise {card}"
         );
     };
+    let id = &newest.id;
     let refused = match newest.word {
         Word::Answered { yes: true } => {
-            say(format!("#{n}: the operator's yes is on record"));
+            say(format!("#{n}: the operator's yes is on record (card {id})"));
             return Ok(());
         }
-        Word::Answered { yes: false } => "the operator's answer on its card was not an approval",
-        Word::Changing => "the operator is changing the answer on its card: retry",
-        Word::NotYet => "the operator has not answered its card yet",
-        Word::InChat => {
-            "the operator answered this card in the chat; the yes is a press on the board"
-        }
+        Word::Answered { yes: false } => "the operator's answer was not an approval",
+        Word::Changing => "the operator is changing the answer: retry",
+        Word::NotYet => "the operator has not answered it yet",
+        Word::InChat => "the operator answered it in the chat; the yes is a press on the board",
     };
     match newest.about {
-        About::One(_) if newest.word == Word::InChat => bail!("#{n}: {refused}. Raise {card}"),
-        About::One(_) => bail!("#{n}: {refused}"),
-        About::Whole(why) => bail!(
-            "#{n}: {refused}. That card holds every head of the pull request, as {why}. Raise {card}"
+        About::One(x) if !x.eq_ignore_ascii_case(head) => bail!(
+            "#{n}: card {id}: {refused}. It is at {}, an earlier card of this pull request. Raise a new one: {card}",
+            super::short(&x)
         ),
+        About::One(_) if newest.word == Word::InChat => {
+            bail!("#{n}: card {id}: {refused}. Raise a new one: {card}")
+        }
+        About::One(_) => bail!("#{n}: card {id}: {refused}"),
+        About::Whole(why) => {
+            bail!(
+                "#{n}: card {id}: {refused}. It approves no merge, as {why}. Raise a new one: {card}"
+            )
+        }
     }
 }
 
@@ -315,12 +328,14 @@ mod tests {
         assert_eq!(found[0].word, Word::NotYet);
     }
 
-    /// `hold` in the mode `ask` for `repo#pr` at `head`, with no carry to prove.
-    async fn held(state: &State, repo: &str, pr: u64, head: &str) -> Result<()> {
-        let machine = Config::default();
-        let cfg = of_base("[merge]\nmode = \"ask\"\n", &machine).unwrap();
-        let checkout = || -> Result<std::path::PathBuf> { panic!("no carry is asked for") };
-        let ask = Ask {
+    fn asked<'a>(
+        machine: &'a Config,
+        checkout: &'a (dyn Fn() -> Result<std::path::PathBuf> + Sync),
+        repo: &'a str,
+        pr: u64,
+        head: &'a str,
+    ) -> Ask<'a> {
+        Ask {
             gh: "/no-gh",
             repo,
             pr,
@@ -330,11 +345,19 @@ mod tests {
             caller: None,
             hub: None,
             hub_now: None,
-            machine: &machine,
-            checkout: &checkout,
+            machine,
+            checkout,
             tick: std::time::Duration::ZERO,
             gh_limit: std::time::Duration::from_secs(5),
-        };
+        }
+    }
+
+    /// `hold` in the mode `ask` for `repo#pr` at `head`, with no carry to prove.
+    async fn held(state: &State, repo: &str, pr: u64, head: &str) -> Result<()> {
+        let machine = Config::default();
+        let cfg = of_base("[merge]\nmode = \"ask\"\n", &machine).unwrap();
+        let checkout = || -> Result<std::path::PathBuf> { panic!("no carry is asked for") };
+        let ask = asked(&machine, &checkout, repo, pr, head);
         let mut proven = HashSet::new();
         hold(&ask, &cfg, Some(state), "main", head, &mut proven, &|_| {}).await
     }
@@ -413,44 +436,30 @@ mod tests {
         events
     }
 
-    /// #2898: the merge passes only if the newest card that speaks of this head or of the whole
-    /// pull request is a yes at this head, or, in `visible`, if no card of the rule stands at
-    /// all. Every pair of cards, each alone too, in both modes; what is expected is written here
-    /// from that sentence and asks none of the code's own functions.
+    /// #2898: the newest card decides. Any word but a yes holds the merge, whatever head it names;
+    /// a yes counts only at this head, any other is passed over; in `visible` the merge also
+    /// passes if no card of the rule stands at all. Every pair of cards, each alone too, in both
+    /// modes; what is expected is written here from these words and asks none of the code's own
+    /// functions.
     #[tokio::test]
-    async fn the_newest_card_that_speaks_of_the_merge_decides() {
+    async fn the_newest_card_decides() {
         #[derive(PartialEq)]
         enum Says {
             Yes,
             Holds,
-            /// It speaks of another head, or approves nothing, but stands.
+            /// A yes that approves nothing here, but the card stands.
             Nothing,
             Gone,
         }
         let says = |(question, word): (&str, &str)| match (question, word) {
             (_, "withdrawn without") => Says::Gone,
-            ("another head", _) => Says::Nothing,
             ("this head", "yes") => Says::Yes,
             (_, "yes") => Says::Nothing,
             _ => Says::Holds,
         };
         let machine = Config::default();
         let checkout = || -> Result<std::path::PathBuf> { bail!("no head is carried here") };
-        let ask = Ask {
-            gh: "/no-gh",
-            repo: "o/r",
-            pr: 7,
-            sha: HEAD,
-            allow_pin_rewind: None,
-            skip_review: None,
-            caller: None,
-            hub: None,
-            hub_now: None,
-            machine: &machine,
-            checkout: &checkout,
-            tick: std::time::Duration::ZERO,
-            gh_limit: std::time::Duration::from_secs(5),
-        };
+        let ask = asked(&machine, &checkout, "o/r", 7, HEAD);
         let kinds: Vec<(&str, &str)> = (QUESTIONS.iter())
             .flat_map(|q| WORDS.iter().map(move |w| (*q, *w)))
             .collect();
@@ -499,32 +508,81 @@ mod tests {
         assert!(passed > 0 && refused > 0);
     }
 
-    /// The refusal of a card that names no one merge says why and how to raise a right one.
+    /// A proof that fails can only refuse: none is asked for a card that is no yes, so no failed
+    /// fetch lets an older yes count over it.
     #[tokio::test]
-    async fn a_card_that_holds_the_whole_pull_request_says_why() {
-        let raise = "agent-fleet ask <task>";
-        let in_chat = "answered this card in the chat; the yes is a press on the board";
-        for (question, word, parts) in [
+    async fn a_failing_checkout_never_passes_over_a_card_that_is_no_yes() {
+        let machine = Config::default();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let checkout = || -> Result<std::path::PathBuf> {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            bail!("git fetch: no route to host")
+        };
+        let ask = asked(&machine, &checkout, "o/r", 7, HEAD);
+        let passes = async |events: Vec<crate::event::Event>, mode| {
+            let (state, mut proven) = (State::fold(&events), HashSet::new());
+            operators_yes(&ask, mode, &state, "main", HEAD, &mut proven, &|_| {})
+                .await
+                .is_ok()
+        };
+        let mut pairs = 0;
+        for newer in QUESTIONS {
+            for word in WORDS {
+                if ["yes", "withdrawn without"].contains(&word) {
+                    continue;
+                }
+                for older in QUESTIONS {
+                    for older_word in WORDS {
+                        for mode in [MergeMode::Visible, MergeMode::Ask] {
+                            let mut events = a_card("a1", older, older_word, 0);
+                            events.extend(a_card("a2", newer, word, 10));
+                            let at = format!("{older} {older_word}, then {newer} {word}: {mode:?}");
+                            assert!(!passes(events, mode).await, "{at}");
+                            pairs += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(pairs, 5 * 6 * 40 * 2);
+        let proofs = || calls.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(proofs(), 0, "a proof was asked for a card that is no yes");
+        // The counter does see the proof that a yes at another head asks for.
+        assert!(!passes(a_card("a1", "another head", "yes", 0), MergeMode::Ask).await);
+        assert_eq!(proofs(), 1);
+    }
+
+    /// Each refusal names the card, and where a new one is needed says why and how to raise it.
+    #[tokio::test]
+    async fn a_refusal_names_the_card_that_holds() {
+        let raise = "Raise a new one: `agent-fleet ask <task>";
+        let in_chat = "answered it in the chat; the yes is a press on the board";
+        let table: [(&str, &str, &[&str]); 7] = [
+            ("this head", "open", &["has not answered it yet"]),
+            ("this head", "no", &["was not an approval"]),
             (
-                "two heads",
-                "no",
-                ["was not an approval", "more than one full head", raise],
+                "this head",
+                "yes being changed",
+                &["is changing the answer: retry"],
             ),
+            ("this head", "withdrawn with words", &[in_chat, raise]),
             (
                 "no head",
                 "withdrawn with words",
-                [in_chat, "names no full head", raise],
+                &[in_chat, "names no full head", raise],
             ),
+            ("two heads", "no", &["more than one full head", raise]),
             (
-                "this head",
-                "withdrawn with words",
-                [in_chat, raise, "o/r#7"],
+                "another head",
+                "no",
+                &["It is at abcdef01", "an earlier card", raise],
             ),
-        ] {
+        ];
+        for (question, word, parts) in table {
             let state = State::fold(&a_card("a1", question, word, 0));
             let said = held(&state, "o/r", 7, HEAD).await.unwrap_err().to_string();
-            for part in parts {
-                assert!(said.contains(part), "{said}");
+            for part in ["#7: card a1: "].iter().chain(parts) {
+                assert!(said.contains(part), "{part}: {said}");
             }
         }
     }
@@ -807,7 +865,7 @@ mod server_tests {
                     assert!(state.asks["a1"].pending().is_some(), "{at}");
                     let said = held(mode, &state).await.unwrap_err();
                     assert!(
-                        said.contains("is changing the answer on its card: retry"),
+                        said.contains("is changing the answer: retry"),
                         "{at}: {said}"
                     );
                     let mut sent = state.clone();

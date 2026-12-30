@@ -1914,11 +1914,11 @@ none away. Read now, written by nothing yet: an older binary refuses a `[merge]`
   `--ref owner/repo#n`. The yes is the operator's approved (`approve`) answer to one, not an
   agent's, whose question names exactly one full 40-hex head and, where it names a pull request
   (the first `owner/repo#n`), the one of `--ref`. Any other card of the rule approves no merge;
-  `ask` warns of one. The newest card that speaks of this head or of the whole pull request
-  decides, and the merge passes only if it is a yes at this head (or, under `visible`, if no card
-  of the rule stands at all). A card that names no one merge speaks of the whole pull request, unless its answer is a yes, which approves nothing. An
-  answer in its Undo time is no yes. The yes holds over clean merges of the base, by the proof a
-  `READY` is carried by; a change of the PR's own lines ends it.
+  `ask` warns of one. The newest card decides. Any word but a yes holds the merge, whatever head
+  the card names: open, a no, or an answer in its Undo time. A yes counts only at this head; one
+  that names another head, or no one merge, is passed over. Under `visible` a pull request with no
+  card of the rule passes. A refusal names the card by its ask id. The yes holds over clean merges
+  of the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it.
   The answer to a merge card, and a withdrawal with the operator's words, stay while the PR is
   open (`ask.answered`), 30 days where the hub does not know it.
 - A merge card withdrawn with the operator's words from the chat (`ask.withdrawn`'s `answer`) is
