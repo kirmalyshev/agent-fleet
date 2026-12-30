@@ -100,6 +100,9 @@ pub struct PermissionAsks {
     /// It asked for a sandbox it did not get, so it asks at each command (#2890).
     #[serde(default)]
     pub unsandboxed: bool,
+    /// It asks nothing and has no guard: its host said so (#2894).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unguarded: bool,
 }
 
 /// The last start on a host that asked for a sandbox it did not get (#2890).

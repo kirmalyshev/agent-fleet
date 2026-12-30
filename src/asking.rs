@@ -251,6 +251,28 @@ mod tests {
     }
 
     #[test]
+    fn one_with_no_question_and_no_guard_is_named_while_it_lives() {
+        let (mut s, _) = case();
+        let named = |s: &State| {
+            let found = crate::doctor::findings(s, after(120)).into_iter();
+            found.filter(|f| f.kind == "unguarded").collect::<Vec<_>>()
+        };
+        assert!(named(&s).is_empty());
+        s.apply(&signal(66, "permission", None));
+        s.apply(&signal(70, "unguarded", None));
+        // It ends no stop.
+        assert_eq!(s.episodes[A].cause, EpisodeCause::Permission);
+        let found = named(&s);
+        assert_eq!(found.len(), 1);
+        let detail = &found[0].detail;
+        for word in ["on h", "no question", "no guard", "worktree", "lower level"] {
+            assert!(detail.contains(word), "{word}: {detail}");
+        }
+        s.agents.get_mut(A).unwrap().life = "another".into();
+        assert!(named(&s).is_empty());
+    }
+
+    #[test]
     fn a_tell_of_it_is_marked() {
         let mut s = asked(3, "Bash");
         let tell = serde_json::json!({ "to": LEAD, "kind": "INFO",
