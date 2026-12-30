@@ -371,10 +371,14 @@ pub(super) fn scan_cmds_full<T>(
                     w = &w[1..];
                     while let Some(a) = w.first() {
                         if a.starts_with('-') {
-                            if f == "env"
-                                && matches!(a.as_str(), "-i" | "--ignore-environment" | "-")
-                            {
-                                assigns.push(super::mux_stop::CLEARED_ENV.to_string());
+                            let taken = if f == "env" {
+                                super::mux_stop::env_cleared(a, w.get(1), &mut assigns)
+                            } else {
+                                0
+                            };
+                            if taken > 0 {
+                                w = &w[taken.min(w.len())..];
+                                continue;
                             }
                             // Options that take a value lose it too: `sudo -u bob`, `exec -a x`,
                             // `env -u FOO`, `timeout -k 2`.

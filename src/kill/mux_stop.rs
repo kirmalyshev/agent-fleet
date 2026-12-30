@@ -8,8 +8,56 @@ use std::path::{Path, PathBuf};
 use super::hook::{base, resolved, scan_cmds_full};
 use crate::scratch_host::disposable_of_its_own;
 
-/// What the scanner puts among the assignments of a command run under `env -i`.
-pub(super) const CLEARED_ENV: &str = "-i";
+/// What the scanner puts among the assignments of a command run under `env -i`; `-u<NAME>`
+/// stands there for one `env` unset.
+const CLEARED_ENV: &str = "-i";
+
+/// What the option `word` of `env` takes from the command: all of the environment, or one
+/// variable, with what `assigns` set of it before. Returns the words read, 0 for an option that
+/// takes nothing away.
+pub(super) fn env_cleared(word: &str, next: Option<&String>, assigns: &mut Vec<String>) -> usize {
+    let unset = |name: &str, assigns: &mut Vec<String>| {
+        assigns.retain(|a| a.split_once('=').is_none_or(|(k, _)| k != name));
+        assigns.push(format!("-u{name}"));
+    };
+    let clear = |assigns: &mut Vec<String>| {
+        assigns.clear();
+        assigns.push(CLEARED_ENV.to_string());
+    };
+    if matches!(word, "-" | "--ignore-environment") {
+        clear(assigns);
+        return 1;
+    }
+    if let Some(name) = word.strip_prefix("--unset=") {
+        unset(name, assigns);
+        return 1;
+    }
+    if word == "--unset" {
+        next.inspect(|name| unset(name, assigns));
+        return 2;
+    }
+    let Some(flags) = word.strip_prefix('-').filter(|f| !f.starts_with('-')) else {
+        return 0;
+    };
+    // `-iv`, `-uNAME`, `-iu NAME`: a letter that takes a value takes the rest of the word.
+    for (at, flag) in flags.char_indices() {
+        match flag {
+            'i' => clear(assigns),
+            'u' => {
+                let joined = &flags[at + 1..];
+                if !joined.is_empty() {
+                    unset(joined, assigns);
+                    return 1;
+                }
+                next.inspect(|name| unset(name, assigns));
+                return 2;
+            }
+            'C' | 'S' => return 0,
+            _ => {}
+        }
+    }
+    1
+}
 
 const TMUX_REFUSAL: &str = "agent-fleet: this ends a multiplexer server, or all of it, with \
 every agent on it. Your own throwaway tmux server: tmux -S \"$TMPDIR/s\" kill-server \
@@ -20,6 +68,9 @@ const HERDR_REFUSAL: &str = "agent-fleet: this stops herdr, with every agent in 
 herdr of your own, started with the same HOME: env -i HOME=\"$TMPDIR/h\" PATH=\"$PATH\" herdr \
 server stop. To end one agent: agent-fleet retire <agent>. The real one needs a person: ask \
 your lead.";
+const UNIT_REFUSAL: &str = "agent-fleet: this stops a unit or a login that agents run in, and \
+every agent in it. status and show are free. To end one agent: agent-fleet retire <agent>. \
+Stopping it needs a person: ask your lead.";
 const UPDATE_REFUSAL: &str = "agent-fleet: herdr update changes the program every agent runs \
 in. Ask your lead.";
 
@@ -40,11 +91,11 @@ pub(super) fn refusal(line: &str, env: Env<'_>) -> Option<String> {
         let why = match base(&w[0]) {
             "tmux" => call.tmux(args).then_some(TMUX_REFUSAL),
             "herdr" => call.herdr(args),
-            "systemctl" => systemctl_ends(args).then_some(TMUX_REFUSAL),
+            "systemctl" => systemctl_ends(args).then_some(UNIT_REFUSAL),
             "loginctl" => args
                 .iter()
-                .any(|a| a == "terminate-user" || a == "kill-user")
-                .then_some(TMUX_REFUSAL),
+                .any(|a| LOGIN_ENDS.contains(&a.as_str()))
+                .then_some(UNIT_REFUSAL),
             _ => None,
         }?;
         said.set(Some(why));
@@ -53,7 +104,15 @@ pub(super) fn refusal(line: &str, env: Env<'_>) -> Option<String> {
     Some(format!("{}\nBlocked: {hit}", said.get()?))
 }
 
-/// A stop of the unit that holds the fleet's tmux server.
+const LOGIN_ENDS: &[&str] = &[
+    "terminate-user",
+    "kill-user",
+    "terminate-session",
+    "kill-session",
+    "terminate-seat",
+];
+
+/// A stop of a unit that agents run in.
 fn systemctl_ends(args: &[String]) -> bool {
     const ENDS: &[&str] = &[
         "stop",
@@ -64,10 +123,21 @@ fn systemctl_ends(args: &[String]) -> bool {
         "disable",
         "mask",
     ];
-    args.iter().any(|a| ENDS.contains(&a.as_str()))
-        && args
-            .iter()
-            .any(|a| a.starts_with("agent-fleet") && (a.contains("tmux") || a.contains('*')))
+    args.iter().any(|a| ENDS.contains(&a.as_str())) && args.iter().any(|a| holds_agents(a))
+}
+
+/// The unit of the fleet's tmux server, the memory slices agents run in (`platform/linux.rs`),
+/// and the user's manager, slice and login sessions, or a glob that may name one.
+fn holds_agents(unit: &str) -> bool {
+    let ours = ["agent-fleet", "af", "user", "session", "*"];
+    unit.starts_with("agent-fleet") && unit.contains("tmux")
+        || unit.contains('*') && ours.iter().any(|p| unit.starts_with(p))
+        || unit == "af.slice"
+        || unit == "user.slice"
+        // `$(id -u)` cuts the name after the `@`.
+        || unit.starts_with("user@")
+        || (unit.starts_with("af-") || unit.starts_with("user-")) && unit.ends_with(".slice")
+        || unit.starts_with("session-") && unit.ends_with(".scope")
 }
 
 /// Whose server a tmux command talks to.
@@ -101,7 +171,13 @@ impl Call<'_> {
 
     /// What the hook's environment passes on to this command.
     fn inherited(&self, key: &str) -> Option<String> {
-        (!self.cleared()).then(|| (self.env)(key)).flatten()
+        let unset = self
+            .assigns
+            .iter()
+            .any(|a| a.strip_prefix("-u") == Some(key));
+        (!self.cleared() && !unset)
+            .then(|| (self.env)(key))
+            .flatten()
     }
 
     /// `word` as the shell would give it: `None` for what only the shell can say.

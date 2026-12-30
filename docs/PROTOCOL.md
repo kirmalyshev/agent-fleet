@@ -3720,8 +3720,11 @@ proven the agent's own passes: `-S` to a socket in a disposable folder of its ow
 that is neither `default` nor `agent-fleet-*`. It refuses `herdr server stop`, `herdr session
 stop|delete` (of any session) and `herdr update`; the stops pass only as `env -i HOME=<a
 disposable folder that exists> … herdr …`, with no `HERDR_*` and no other `XDG_CONFIG_HOME` on
-the line. It refuses `systemctl stop|restart|kill|disable|mask` of `agent-fleet-*tmux*` (or a
-glob) and `loginctl terminate-user|kill-user`. A command that only asks (`--help`, `-h`), and one
+the line. It refuses `systemctl stop|restart|kill|disable|mask` of a unit agents run in:
+`agent-fleet-*tmux*`, `af.slice` and `af-*.slice`, `user@<uid>.service`, `user.slice` and
+`user-*.slice`, `session-*.scope`, or a glob that may name one (`status` and `show` pass); and
+`loginctl terminate-user|kill-user|terminate-session|kill-session|terminate-seat`. What `env -i`
+or `env -u` takes from a command does not count for it. A command that only asks (`--help`, `-h`), and one
 for another machine, passes. It reads the typed line, not what a script or a test runs. Not
 refused: ending one window or pane of another agent, `agent-fleet setup --remove`, a reboot.
 
