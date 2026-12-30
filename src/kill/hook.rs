@@ -30,6 +30,12 @@ fn heredoc_marker(w: &str) -> Option<Option<String>> {
     }
 }
 
+/// Whether a `#` after `prev`, outside quotes and here-documents, opens a comment: only at the
+/// start of a word, so not in `a#b`, `$#` or `${#a}` (#2944).
+fn comment_starts(prev: Option<char>) -> bool {
+    matches!(prev, None | Some(' ' | '\t' | '\n' | ';' | '&' | '|' | '('))
+}
+
 fn commands(line: &str) -> Vec<Vec<String>> {
     let (mut cmds, mut cmd, mut word) = (Vec::new(), Vec::new(), String::new());
     let mut quoted = false;
@@ -46,6 +52,8 @@ fn commands(line: &str) -> Vec<Vec<String>> {
     let mut unclosed = false;
     // Parentheses deep in `((…))`, where `<<` is a shift.
     let mut arith = 0u32;
+    // The character before this one, and whether a backtick is open: it ends a comment.
+    let (mut prev, mut ticked) = (None, false);
     let mut end_word = |cmd: &mut Vec<String>,
                         word: &mut String,
                         quoted: &mut bool,
@@ -99,24 +107,35 @@ fn commands(line: &str) -> Vec<Vec<String>> {
         let Some(c) = chars.next() else {
             break;
         };
+        let before = prev.replace(c);
+        ticked ^= c == '`';
         match c {
-            '\'' => {
-                quoted = true;
-                for c in chars.by_ref() {
-                    if c == '\'' {
-                        break;
-                    }
-                    word.push(c);
-                }
+            '#' if word.is_empty() && !quoted && comment_starts(before) => {
+                while chars
+                    .next_if(|&c| c != '\n' && !(ticked && c == '`'))
+                    .is_some()
+                {}
             }
-            '"' => {
-                quoted = true;
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => break,
-                        '\\' => word.extend(chars.next()),
-                        _ => word.push(c),
+            // A quote that is never closed quotes nothing: what follows is read as commands
+            // too. There is no later one of its kind, so this goes back once a kind.
+            '\'' | '"' => {
+                let (back, len) = (chars.clone(), word.len());
+                let mut closed = false;
+                while let Some(q) = chars.next() {
+                    match q {
+                        q if q == c => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' if c == '"' => word.extend(chars.next()),
+                        _ => word.push(q),
                     }
+                }
+                if closed {
+                    quoted = true;
+                } else {
+                    word.truncate(len);
+                    chars = back;
                 }
             }
             '\\' => word.extend(chars.next()),
@@ -1313,6 +1332,8 @@ mod tests {
                 "x=$(command cat <<\"EOF\"\n(a) `b` 'c\nEOF\n) <<< y",
                 "git commit -m \"a << b\" && echo '<<EOF' <<\\EOF",
                 "sh -c 'echo $((1<<2))' | find . -exec cat <<EOF {} \\;",
+                "ls # don't <<EOF\necho ${#a} $# a#b '# x' # say \"hi\n# `y",
+                "x=`date # it's` && echo \"a # b\" $'don\\'t' 'open",
             ] {
                 for (end, _) in line.char_indices().chain([(line.len(), ' ')]) {
                     let part = &line[..end];
@@ -1360,11 +1381,62 @@ mod tests {
         });
     }
 
+    #[test]
+    fn what_follows_a_comment_or_an_open_quote_is_judged() {
+        within(20, || {
+            for line in [
+                "ls # plain\nkill 1",
+                "ls # don't\nkill 1",
+                "# don't\nkill 1",
+                "ls # don't\nkill 1\n# it's",
+                "ls # say \"hi\nkill 1",
+                "ls # `x\nkill 1",
+                "ls # <<EOF\nkill 1\nEOF",
+                "ls;# don't\nkill 1",
+                "(ls) && # don't\nkill 1",
+                "x=`date # it's`; kill 1",
+                "cat <<EOF # it's\nbody\nEOF\nkill 1",
+                // No comment: the line goes on.
+                "echo a#b; kill 1",
+                "echo $# ${#a}; kill 1",
+                "echo \\# x; kill 1",
+                "echo '# x'; kill 1",
+                "echo \"a # b\"; kill 1",
+                "echo \\ # x; kill 1",
+                // Never closed: what follows may as well be commands.
+                "echo 'x\nkill 1",
+                "echo \"x\nkill 1",
+                "echo a#don't\nkill 1",
+                "echo 'a \"b; kill 1",
+            ] {
+                assert!(raw_kill(line).is_some(), "{line:?}");
+            }
+            for line in [
+                "ls # kill 1",
+                "# kill 1",
+                "ls # a; kill 1",
+                "git commit -m \"don't kill 1\"",
+                "git commit -m 'a # b\nkill 1'",
+                "cat <<'EOF'\n# don't\nkill 1\nEOF",
+                "python3 - <<'E'\n# it's\nkill 1\nE",
+            ] {
+                assert_eq!(raw_kill(line), None, "{line:?}");
+            }
+        });
+    }
+
     /// 100 kB of the shapes that cost the reader most. The limit is far above what it takes.
     #[test]
     fn a_long_line_is_read_in_time() {
         within(60, || {
-            for unit in ["echo a; ", "cat <<EOF\n", "echo $((1<<2))\n", "x "] {
+            for unit in [
+                "echo a; ",
+                "cat <<EOF\n",
+                "echo $((1<<2))\n",
+                "x ",
+                "# don't\n",
+                "a 'b \"c ",
+            ] {
                 let line = unit.repeat(100_000 / unit.len());
                 let at = std::time::Instant::now();
                 raw_kill(&line);
