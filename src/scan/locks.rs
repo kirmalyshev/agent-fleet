@@ -751,10 +751,15 @@ mod tests {
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         std::fs::write(&file, "x").unwrap();
-        let claim = claim_by_time(started_beside_files(sleeper.id()), mtime(&file), Utc::now());
+        let (started, written) = (started_beside_files(sleeper.id()), mtime(&file));
+        let now = Utc::now();
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
-        assert_eq!(claim, Claim::Ours);
+        assert_eq!(
+            claim_by_time(started, written, now),
+            Claim::Ours,
+            "started {started:?}, file written {written:?}, now {now:?}"
+        );
     }
 
     #[test]
