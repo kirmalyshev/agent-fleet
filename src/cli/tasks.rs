@@ -1183,9 +1183,7 @@ where
                 let card = addressee.is_none() && new_fact.is_none();
                 look_back(ctx, now, s, &ctx.task_id(task), question, card).await?;
             }
-            let merge_card = rule
-                .as_deref()
-                .is_some_and(|r| r.trim().eq_ignore_ascii_case("merge approval"));
+            let merge_card = crate::state::is_merge_approval(rule.as_deref());
             if addressee.is_none()
                 && merge_card
                 && let Some((repo, pr)) = reference

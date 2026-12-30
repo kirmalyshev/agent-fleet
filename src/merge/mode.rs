@@ -9,10 +9,7 @@ use chrono::{DateTime, Utc};
 
 use super::{Ask, Config, carried, config, fleet_toml, of_base};
 use crate::fleet_config::MergeMode;
-use crate::state::{AskState, State};
-
-/// The `--rule` of the only card that says yes to a merge.
-const RULE: &str = "merge approval";
+use crate::state::{AskState, MERGE_APPROVAL as RULE, State, head_named};
 
 /// The `[merge]` of the base branch read once more, right before the merge: the gate takes
 /// minutes. A read that fails refuses only where a mode was already set.
@@ -40,25 +37,14 @@ struct Card {
     yes: Option<bool>,
 }
 
-/// The first 40-hex word of `text`.
-fn head_named(text: &str) -> Option<String> {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .find(|w| w.len() == 40 && w.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase)
-}
-
 /// The operator's merge cards, those of [`RULE`] whose `--ref` is this pull request, the newest
 /// first. An answer that another agent gave is not the operator's. One withdrawn with the
 /// operator's words from the chat marks the change and is no yes; with none, the lead took back
 /// its own judgement and it leaves nothing.
 fn cards(s: &State, repo: &str, pr: u64) -> Vec<Card> {
     let about = |a: &crate::state::Ask| {
-        let rule = a.rule.as_deref();
-        a.addressee.is_none()
-            && rule.is_some_and(|r| r.trim().eq_ignore_ascii_case(RULE))
-            && a.reference
-                .as_deref()
-                .is_some_and(|r| s.refers_to_pr(r, repo, pr))
+        s.merge_card_pr(a)
+            .is_some_and(|(r, n)| n == pr && r.eq_ignore_ascii_case(repo))
     };
     let mut out: Vec<Card> = s
         .asks
@@ -262,10 +248,86 @@ mod tests {
         assert_eq!(found[0].yes, None);
     }
 
-    #[test]
-    fn only_a_full_head_names_a_head() {
-        assert_eq!(head_named("Merge o/r#7 at 0123456?"), None);
-        assert_eq!(head_named(&format!("at {}.", HEAD)).as_deref(), Some(HEAD));
+    /// #2898: the Inbox marks a card exactly where its approval passes the merge, and any other
+    /// answer to it does not.
+    #[tokio::test]
+    async fn a_card_with_the_mark_is_one_whose_approval_passes() {
+        let refs = [
+            Some("o/r#7"),
+            Some("O/R#pr7"),
+            Some("o/r#8"),
+            Some("o/r"),
+            Some("#7"),
+            None,
+        ];
+        let rules = [Some(RULE), Some(" Merge Approval "), Some("money"), None];
+        let questions = [
+            format!("Merge o/r#7 at {HEAD}?"),
+            format!("Merge {}?", HEAD.to_uppercase()),
+            "Merge o/r#7 at 0123456?".to_string(),
+        ];
+        let machine = Config::default();
+        let cfg = of_base("[merge]\nmode = \"ask\"\n", &machine).unwrap();
+        let checkout = || -> Result<std::path::PathBuf> { panic!("no carry is asked for") };
+        let mut marked = 0;
+        for reference in refs {
+            for rule in rules {
+                for to in [None, Some("coordinator")] {
+                    for question in &questions {
+                        let raised = serde_json::json!({"id": "a1", "v": 1,
+                            "ts": "2026-12-01T00:00:00Z", "project": "p", "type": "ask.raised",
+                            "actor": {"kind": "agent", "id": "agent:h/s/lead"},
+                            "data": {"question": question, "reference": reference,
+                                     "addressee": to, "rule": rule}});
+                        for approve in [true, false] {
+                            let answered = serde_json::json!({"id": "a2", "re": "a1", "v": 1,
+                                "ts": "2026-12-01T00:01:00Z", "project": "p",
+                                "actor": {"kind": "human", "id": "human:board"},
+                                "type": "ask.answered",
+                                "data": {"answer": "x", "approve": approve, "msg": "m1",
+                                         "approves": approve.then_some(question)}});
+                            let events = [&raised, &answered]
+                                .map(|v| serde_json::from_value(v.clone()).unwrap());
+                            let state = State::fold(&events);
+                            let mark = (state.inbox().into_iter())
+                                .find(|i| i.id == "a1")
+                                .and_then(|i| i.merge);
+                            // The pull request the mark names, else the one asked about.
+                            let (repo, pr) =
+                                (mark.as_ref()).map_or(("o/r", 7), |m| (m.repo.as_str(), m.pr));
+                            let ask = Ask {
+                                gh: "/no-gh",
+                                repo,
+                                pr,
+                                sha: HEAD,
+                                allow_pin_rewind: None,
+                                skip_review: None,
+                                caller: None,
+                                hub: None,
+                                hub_now: None,
+                                machine: &machine,
+                                checkout: &checkout,
+                                tick: std::time::Duration::ZERO,
+                                gh_limit: std::time::Duration::from_secs(5),
+                            };
+                            let mut proven = HashSet::new();
+                            let head = mark.as_ref().map_or(HEAD, |m| m.head.as_str());
+                            let passes =
+                                hold(&ask, &cfg, Some(&state), "main", head, &mut proven, &|_| {})
+                                    .await;
+                            assert_eq!(
+                                passes.is_ok(),
+                                mark.is_some() && approve,
+                                "{raised} {approve}: {passes:?}"
+                            );
+                            marked += usize::from(mark.is_some());
+                        }
+                    }
+                }
+            }
+        }
+        // Three references, two spellings of the rule, two questions, two answers.
+        assert_eq!(marked, 24);
     }
 }
 

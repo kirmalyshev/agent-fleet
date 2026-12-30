@@ -633,11 +633,10 @@ impl State {
     /// ended. Longer than `ANSWER_KEPT` for a merge card alone, so that a no is not forgotten
     /// (#2823).
     pub(super) fn answer_kept_for(&self, ask: &Ask) -> Option<chrono::Duration> {
-        let rule = ask.rule.as_deref().map(str::trim).unwrap_or_default();
         let Some(reference) = ask
             .reference
             .as_deref()
-            .filter(|_| rule.eq_ignore_ascii_case("merge approval"))
+            .filter(|_| is_merge_approval(ask.rule.as_deref()))
         else {
             return Some(ANSWER_KEPT);
         };
@@ -691,6 +690,9 @@ pub struct InboxItem {
     /// a section of its own unless it blocks work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gone: Option<AskerGone>,
+    /// The merge an approval of it is a yes to (#2898): the board offers the approval only here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<MergeAsked>,
 }
 
 /// A question that outlived its asker (#1415).
@@ -1158,6 +1160,7 @@ impl State {
                     blocks: self.ask_blocks(ask),
                     lead: self.ask_lead(ask),
                     gone: self.asker_gone(ask),
+                    merge: self.merge_asked(ask),
                 }),
                 AskState::Pending(p) => Some(InboxItem {
                     id: id.clone(),
@@ -1169,6 +1172,7 @@ impl State {
                     blocks: p.prior.is_none() && self.ask_blocks(&p.ask),
                     lead: self.ask_lead(&p.ask),
                     gone: p.prior.is_none().then(|| self.asker_gone(&p.ask)).flatten(),
+                    merge: self.merge_asked(&p.ask),
                 }),
                 AskState::Answered(a) => Some(InboxItem {
                     id: id.clone(),
@@ -1180,6 +1184,7 @@ impl State {
                     blocks: false,
                     lead: self.ask_lead(&a.ask),
                     gone: None,
+                    merge: self.merge_asked(&a.ask),
                 }),
                 AskState::Withdrawn(_) => None,
             })

@@ -8992,6 +8992,42 @@ console.log("ok");
         assert_eq!(h.state.msgs().len(), 1, "sent once");
     }
 
+    /// #2898: what is approved stays with its own press through a hold, an Undo and a change,
+    /// from an approval to "Not yet" and back.
+    #[test]
+    fn an_approval_and_a_no_do_not_mix_through_undo_and_change() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let (yes, no) = ("Approve this merge", "Not yet — the phone page first");
+        let pending = |h: &Hub| h.state.asks[&ask].pending().map(|p| p.approve);
+        let stands = |h: &Hub| {
+            let a = h.state.asks[&ask].answered().unwrap();
+            (a.answer.clone(), a.approve, a.approves.is_some())
+        };
+        let first = h.hold(&ask, yes, true, None, "p1", t0).unwrap();
+        assert_eq!(pending(&h), Some(true));
+        h.undo(&ask, &held(&first), t0 + secs(1)).unwrap();
+        h.hold(&ask, no, false, None, "p2", t0 + secs(2)).unwrap();
+        assert_eq!(pending(&h), Some(false));
+        h.send_due(t0 + secs(7));
+        assert_eq!(stands(&h), (no.into(), false, false));
+
+        let back = h
+            .hold(&ask, yes, true, Some(no), "p3", t0 + secs(10))
+            .unwrap();
+        h.undo(&ask, &held(&back), t0 + secs(11)).unwrap();
+        assert_eq!(stands(&h), (no.into(), false, false), "the no stands again");
+        h.hold(&ask, yes, true, Some(no), "p4", t0 + secs(12))
+            .unwrap();
+        h.send_due(t0 + secs(17));
+        assert_eq!(stands(&h), (yes.into(), true, true));
+
+        h.hold(&ask, no, false, Some(yes), "p5", t0 + secs(20))
+            .unwrap();
+        h.send_due(t0 + secs(25));
+        assert_eq!(stands(&h), (no.into(), false, false));
+    }
+
     /// #1741: a tick already held in the log goes out with the answer at its deadline.
     #[test]
     fn a_held_tick_is_sent_with_its_answer() {
