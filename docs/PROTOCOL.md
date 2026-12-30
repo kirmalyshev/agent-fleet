@@ -6037,6 +6037,11 @@ worktrees with unpushed and dirty work and what they run; tasks; findings, with 
 of each pid a finding names; resources with their holder, queue and rules; and the board's Inbox.
 Every action asks first and shows its outcome line.
 
+**Rules** (`src/tui/rules.rs`, #2823) shows `GET /board/goals/rules?project=` and writes nothing. It
+asks for each project the board lists (`State::projects_shown`), each by itself, only while the tab
+is open, every 10 s. A project the hub refuses says why in the hub's words. The last answer stays
+while the hub is away. A merge mode this build does not know stands as the hub wrote it.
+
 **Everything the CLI does.** `:` opens a command line that runs the CLI itself: this binary, with
 the screen's `--instance`, `--hub`, `--token-file`, `--as`, `--project` and `--host-name`, in the
 background. So each action writes the same events, with the same checks and refusals, as the
