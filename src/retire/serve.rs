@@ -339,7 +339,8 @@ async fn prompt_gone(
         return None;
     }
     let agent = &r.agent;
-    crate::idle::not_at_prompt(host, state, agent)
+    let by_lead = state.retire(id)?.by.starts_with("agent:");
+    crate::idle::not_at_prompt(host, state, agent, by_lead)
         .await
         .map(|why| format!("{agent}: {why}"))
 }

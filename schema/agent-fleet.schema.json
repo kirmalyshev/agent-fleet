@@ -13365,6 +13365,23 @@
           ],
           "type": "object"
         },
+        "PromptSaid": {
+          "description": "The last prompt a program said it was given, and whether a person gave it.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "person": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "at",
+            "person"
+          ],
+          "type": "object"
+        },
         "Prompted": {
           "oneOf": [
             {
@@ -13415,6 +13432,14 @@
             }
           ],
           "properties": {
+            "begun": {
+              "description": "When the turn that ended at the first question began. `None`: not known, which the\ncleanup by itself reads as a person's.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "first": {
               "description": "The messages unread at the first question.",
               "items": {
@@ -13433,6 +13458,11 @@
               },
               "description": "How many prompts met each unread message, by its id.",
               "type": "object"
+            },
+            "person": {
+              "default": false,
+              "description": "A prompt a person gave began that turn.",
+              "type": "boolean"
             },
             "since": {
               "description": "The first question.",
@@ -17631,6 +17661,13 @@
             "$ref": "#/$defs/Place"
           },
           "type": "array"
+        },
+        "prompt_said": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PromptSaid"
+          },
+          "description": "The last prompt each up agent's program said it was given (#2891).",
+          "type": "object"
         },
         "prompts": {
           "additionalProperties": {

@@ -284,7 +284,7 @@ pub(crate) async fn watch_keys(host: &Host, s: &State) {
     let now = Utc::now();
     for (id, a) in s.agents.iter().filter(|(_, a)| a.host == host.cfg.host) {
         if let Some(p) = at_prompt(s, id, now) {
-            alone_since(host, id, a.pane.as_deref(), p.first).await;
+            alone_since(host, s, id, a.pane.as_deref(), p.first).await;
         }
     }
 }
@@ -292,10 +292,11 @@ pub(crate) async fn watch_keys(host: &Host, s: &State) {
 /// `Keys::alone_since` of `agent` in `pane`, read now.
 async fn alone_since(
     host: &Host,
+    s: &State,
     agent: &str,
     pane: Option<&str>,
     first: DateTime<Utc>,
-) -> DateTime<Utc> {
+) -> (DateTime<Utc>, bool) {
     let shell = match pane {
         Some(pane) => crate::retire::shell_of(&host.cfg.mux, pane).await,
         None => None,
@@ -308,18 +309,31 @@ async fn alone_since(
     let by_fleet = input.is_some_and(|at| crate::quiet::fleet_typed(&targets, at));
     let now = Utc::now();
     let mut keys = host.keys.lock().unwrap();
-    keys.alone_since(agent, first, input, by_fleet, now)
+    let begun = s.prompts.get(agent).and_then(|p| p.begun);
+    keys.alone_since(agent, first, input, by_fleet, now, begun)
 }
 
 /// Why the `task.ended` rule's close of `agent` must not go on for what only this host can
 /// see of its prompts (#2891). `None` also for an agent at rest that is at none.
-pub(crate) async fn not_at_prompt(host: &Host, s: &State, agent: &str) -> Option<String> {
+pub(crate) async fn not_at_prompt(
+    host: &Host,
+    s: &State,
+    agent: &str,
+    by_lead: bool,
+) -> Option<String> {
     let now = Utc::now();
     let a = s.agents.get(agent)?;
     let Some(p) = at_prompt(s, agent, now) else {
         return (a.state == AgentState::Blocked).then(|| "it is at no prompt".to_string());
     };
-    let alone = alone_since(host, agent, a.pane.as_deref(), p.first).await;
+    let (alone, began) = alone_since(host, s, agent, a.pane.as_deref(), p.first).await;
+    if !by_lead && (began || s.person_began(agent)) {
+        return Some(
+            "a person began the turn that ended at its prompt, or that cannot be told: only \
+             a lead above retires it"
+                .into(),
+        );
+    }
     if now - alone < PROMPT_STAND {
         return Some(format!(
             "a person typed in its window, or that cannot be told, at or before {} UTC",
@@ -415,7 +429,8 @@ pub(crate) fn ended_keeps(
     // #2891: at a prompt it reads nothing and answers nothing, so what only waits for that,
     // from the fleet or from its own leads, keeps it no longer; nor does a level that leads
     // nobody.
-    if stood(s, id, now) {
+    // By itself the cleanup leaves what a person may still be talking with.
+    if stood(s, id, now) && (by_lead || !s.person_began(id)) {
         let chain = s.chain(id);
         let own = |from: &str| from.starts_with("host:") || chain.contains(&s.current(from));
         let level = s.roles.get(id).map(|r| r.level);
@@ -566,7 +581,7 @@ pub fn due(
         let replaced = s.superseded(id).is_some();
         // At a prompt long enough (#2891) it needs no task to have ended, only none open. Where
         // the words of a file say the state, they close nothing.
-        let at_prompt = stood(s, id, now) && !unproven(a.kind.as_deref());
+        let at_prompt = stood(s, id, now) && !unproven(a.kind.as_deref()) && !s.person_began(id);
         let finished = (at_prompt || replaced || !mine.is_empty())
             && mine.iter().all(|t| t.state().is_terminal());
         // #903: with `auto_retire` on, a task that ended is the retire ask, the way a
@@ -1056,7 +1071,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
             if act == crate::idle::Act::RetireEnded
                 && at_prompt(state, &agent, Utc::now()).is_some()
             {
-                if let Some(why) = not_at_prompt(host, state, &agent).await {
+                if let Some(why) = not_at_prompt(host, state, &agent, false).await {
                     eprintln!("agent-fleet host: idle: {agent} is not retired: {why}");
                     continue;
                 }
@@ -5175,6 +5190,41 @@ mod prompt_tests {
             Some(A),
         ));
         assert!(missing(&leads, 800).contains("it is a lead"));
+    }
+
+    /// #2891: who began the turn that ended at the first question. A person's: they may still
+    /// be talking with it, so only a lead above who asks takes it.
+    #[test]
+    fn the_cleanup_leaves_the_turn_a_person_began_to_its_lead() {
+        // The turn runs from second 30 to 60; its prompt signal lands at 35.
+        let begun_by = |doorbell: Option<&str>, brief: &str| {
+            let mut s = blocked();
+            s.spawns.get_mut("sp").unwrap().request.brief = brief.into();
+            s.prompts.clear();
+            s.apply(&state(62, AgentState::Working));
+            s.agents.get_mut(A).unwrap().since = after(30);
+            let signal = serde_json::json!({ "agent": A, "program": "claude",
+                "signal": "prompt", "detail": doorbell });
+            let signal = serde_json::from_value(signal).unwrap();
+            let signal = crate::event::Known::AgentSignal(signal);
+            let mut signal = crate::state::prompts_tests::at(35, "host:h", signal);
+            // Within `BRIEF_WITHIN` of the life, whose id is of the moment the test runs.
+            let life = State::ulid_ts(&s.agents[A].life);
+            signal.ts = life;
+            s.apply(&signal);
+            s.prompt_said.get_mut(A).unwrap().at = after(35);
+            s.apply(&state(64, AgentState::Blocked));
+            s
+        };
+        let person = begun_by(None, "");
+        assert!(!taken(&person, 800), "a person's prompt");
+        assert_eq!(missing(&person, 800), "", "its lead's ask");
+        assert!(taken(&begun_by(Some("01X"), ""), 800), "a ring");
+        assert!(taken(&begun_by(None, "do the task"), 800), "the brief");
+        let mut unknown = blocked();
+        unknown.prompts.get_mut(A).unwrap().begun = None;
+        assert!(!taken(&unknown, 800), "not known");
+        assert_eq!(missing(&unknown, 800), "");
     }
 
     #[test]
