@@ -638,6 +638,44 @@ pub mod ask_wire {
 const UNKNOWN_PR_KEPT: chrono::Duration = chrono::Duration::days(30);
 
 impl State {
+    /// The closed asks whose time in the state is up at `now`. On a merge card a word that holds
+    /// stays past its own time while a yes to the same pull request, not newer than it, stands
+    /// (#2898): without the word that yes would count again. A yes is kept by no other card, so
+    /// no two keep each other.
+    pub(super) fn asks_to_forget(&self, now: DateTime<Utc>) -> Vec<String> {
+        let is_over = |a: &AskState| {
+            let (ask, since) = match a {
+                AskState::Answered(a) => (&a.ask, a.acked.unwrap_or(a.at)),
+                AskState::Withdrawn(w) if w.answer.is_some() => (&w.ask, w.at),
+                AskState::Withdrawn(w) => return now - w.at > ANSWER_KEPT,
+                AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => return false,
+            };
+            // The age first: this runs on every event.
+            let age = now - since;
+            age > ANSWER_KEPT && (self.answer_kept_for(ask)).is_some_and(|kept| age > kept)
+        };
+        let mut over: Vec<(&String, &AskState)> =
+            self.asks.iter().filter(|(_, a)| is_over(a)).collect();
+        if over
+            .iter()
+            .any(|(_, a)| !self.merge_prs(a.ask()).is_empty())
+        {
+            let yeses: Vec<(DateTime<Utc>, Vec<String>)> = (self.asks.iter())
+                .filter(|(id, _)| !over.iter().any(|(gone, _)| gone == id))
+                .filter_map(|(_, a)| Some((a.merge_yes_at()?, self.merge_prs(a.ask()))))
+                .collect();
+            over.retain(|(_, a)| {
+                let prs = self.merge_prs(a.ask());
+                !a.merge_word().is_some_and(|(at, word)| {
+                    word != MergeWord::Yes
+                        && (yeses.iter())
+                            .any(|(yes, of)| *yes <= at && of.iter().any(|pr| prs.contains(pr)))
+                })
+            });
+        }
+        over.into_iter().map(|(id, _)| id.clone()).collect()
+    }
+
     /// How long the answer of `ask` stays once read; `None`: as long as its pull request has not
     /// ended. Longer than `ANSWER_KEPT` for a merge card alone, so that a no is not forgotten
     /// (#2823).

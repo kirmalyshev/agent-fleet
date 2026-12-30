@@ -4,7 +4,9 @@
 
 use std::collections::BTreeSet;
 
-use super::{Ask, State};
+use chrono::{DateTime, Utc};
+
+use super::{Answered, Ask, AskState, State};
 use crate::event::{AskRaised, MergeAsked, MergeYes};
 
 /// The `--rule` of the only card that says yes to a merge.
@@ -94,6 +96,74 @@ impl MergeYes {
     }
 }
 
+/// What the operator has said on a merge card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum MergeWord {
+    /// Nothing that counts: open, or a first press that an Undo can still take back.
+    NotYet,
+    /// A new answer waits for its Undo time (#1269): neither it nor the one before counts.
+    Changing,
+    Yes,
+    No,
+    /// The marked option with the operator's words behind it: no yes.
+    YesWithNote,
+    /// Withdrawn with the operator's words from the chat: never a yes, whatever they say, as the
+    /// yes is a press on the board. It holds like a no.
+    InChat,
+}
+
+impl Answered {
+    /// What this answer says on a merge card; `None`: an agent gave it, not the operator.
+    fn merge_word(&self) -> Option<MergeWord> {
+        let is_yes = match &self.ask.merge_yes {
+            Some(mark) if mark.is_yes_with_note(&self.answer) => {
+                return self.by.is_none().then_some(MergeWord::YesWithNote);
+            }
+            // The answer itself is looked at too: a hub that knows no mark wrote what the post
+            // said.
+            Some(mark) => self.approve && mark.is_yes(&self.answer),
+            None => self.approve,
+        };
+        let word = if is_yes {
+            MergeWord::Yes
+        } else {
+            MergeWord::No
+        };
+        self.by.is_none().then_some(word)
+    }
+}
+
+impl AskState {
+    /// The operator's word on a merge card and its time, by which the newest decides. Each state
+    /// by its name: one added later says here what it means for a merge. `None`: it leaves
+    /// nothing, as the lead took back its own judgement, or an agent answered.
+    pub(crate) fn merge_word(&self) -> Option<(DateTime<Utc>, MergeWord)> {
+        match self {
+            AskState::Open(a) | AskState::Passed(super::Passed { ask: a, .. }) => {
+                Some((a.since, MergeWord::NotYet))
+            }
+            AskState::Pending(p) => Some(match p.prior {
+                Some(_) => (p.at, MergeWord::Changing),
+                None => (p.at, MergeWord::NotYet),
+            }),
+            AskState::Answered(a) => Some((a.at, a.merge_word()?)),
+            AskState::Withdrawn(w) => (w.answer.is_some()).then_some((w.at, MergeWord::InChat)),
+        }
+    }
+
+    /// The time of the yes that counts on this card, or would again after an Undo.
+    pub(crate) fn merge_yes_at(&self) -> Option<DateTime<Utc>> {
+        let (at, word) = match self {
+            AskState::Pending(p) => {
+                let prior = p.prior.as_ref()?;
+                (prior.at, prior.merge_word()?)
+            }
+            said => said.merge_word()?,
+        };
+        (word == MergeWord::Yes).then_some(at)
+    }
+}
+
 /// What a merge card asks of one pull request.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum MergeAbout {
@@ -119,6 +189,22 @@ impl State {
             (slug.split_once('/'))
                 .is_some_and(|(owner, repo)| !owner.is_empty() && !repo.is_empty())
         })
+    }
+
+    /// The pull requests of which [`Self::merge_about`] says that `ask` is a merge card, by their
+    /// key in the state.
+    pub(crate) fn merge_prs(&self, ask: &Ask) -> Vec<String> {
+        if ask.addressee.is_some() || !is_merge_approval(ask.rule.as_deref()) {
+            return Vec::new();
+        }
+        match &ask.merge_yes {
+            Some(mark) => (mark.merges.iter())
+                .map(|m| Self::verdict_key(&m.repo, m.pr))
+                .collect(),
+            None => (self.owned_pr(ask.reference.as_deref()).into_iter())
+                .map(|(repo, pr)| Self::verdict_key(repo, pr))
+                .collect(),
+        }
     }
 
     /// What `ask` puts to the operator of the merge of `repo#pr`; `None`: it is no merge card of

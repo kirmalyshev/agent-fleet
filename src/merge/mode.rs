@@ -9,7 +9,9 @@ use chrono::{DateTime, Utc};
 
 use super::{Ask, Config, carried, config, fleet_toml, of_base};
 use crate::fleet_config::MergeMode;
-use crate::state::{AskState, MERGE_APPROVAL as RULE, MergeAbout as About, State};
+use crate::state::{
+    AskState, MERGE_APPROVAL as RULE, MergeAbout as About, MergeWord as Word, State,
+};
 
 /// The `[merge]` of the base branch read once more, right before the merge: the gate takes
 /// minutes. A read that fails refuses only where a mode was already set.
@@ -27,23 +29,6 @@ pub(super) async fn again(a: &Ask<'_>, base: &str, admitted: &Config) -> Result<
     }
 }
 
-/// What the operator has said on a merge card.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Word {
-    /// Nothing that counts: open, or a first press that an Undo can still take back.
-    NotYet,
-    /// A new answer waits for its Undo time (#1269): neither it nor the one before counts.
-    Changing,
-    Answered {
-        yes: bool,
-    },
-    /// The marked option with the operator's words behind it: no yes (#2898).
-    YesWithNote,
-    /// Withdrawn with the operator's words from the chat: never a yes, whatever they say, as the
-    /// yes is a press on the board. It holds like a no.
-    InChat,
-}
-
 /// The operator's answered or open card about the merge of this pull request.
 #[derive(Debug)]
 struct Card {
@@ -59,57 +44,23 @@ struct Card {
 /// operator's words from the chat holds like a no; with none, the lead took back
 /// its own judgement and it leaves nothing.
 fn cards(s: &State, repo: &str, pr: u64) -> Vec<Card> {
-    let about = |a: &crate::state::Ask, question: &str| s.merge_about(a, question, repo, pr);
-    // Each state by its name: one added later says here what it means for a merge.
     let card = |(id, ask): (&String, &AskState)| {
-        let (about, at, word) = match ask {
-            AskState::Open(a) | AskState::Passed(crate::state::Passed { ask: a, .. }) => {
-                (about(a, &a.question)?, a.since, Word::NotYet)
-            }
-            AskState::Pending(p) => {
-                let word = match p.prior {
-                    Some(_) => Word::Changing,
-                    None => Word::NotYet,
-                };
-                (about(&p.ask, &p.ask.question)?, p.at, word)
-            }
-            AskState::Answered(a) => {
-                if a.by.is_some() {
-                    return None;
-                }
-                // An approval is of the exact question text it names.
-                let question = a.approves.as_deref().unwrap_or(&a.ask.question);
-                let word = match &a.ask.merge_yes {
-                    // The answer itself is looked at too: a hub that knows no mark wrote what
-                    // the post said.
-                    Some(mark) if mark.is_yes_with_note(&a.answer) => Word::YesWithNote,
-                    Some(mark) => Word::Answered {
-                        yes: a.approve && mark.is_yes(&a.answer),
-                    },
-                    None => Word::Answered { yes: a.approve },
-                };
-                (about(&a.ask, question)?, a.at, word)
-            }
-            AskState::Withdrawn(w) => {
-                w.answer.as_ref()?;
-                (about(&w.ask, &w.ask.question)?, w.at, Word::InChat)
-            }
+        let (at, word) = ask.merge_word()?;
+        // An approval is of the exact question text it names.
+        let question = match ask {
+            AskState::Answered(a) => a.approves.as_deref().unwrap_or(&a.ask.question),
+            other => &other.ask().question,
         };
         Some(Card {
             id: id.clone(),
-            about,
+            about: s.merge_about(ask.ask(), question, repo, pr)?,
             at,
             word,
         })
     };
     let mut out: Vec<Card> = s.asks.iter().filter_map(card).collect();
     // Of two at one time the yes counts last.
-    out.sort_by_key(|c| {
-        (
-            std::cmp::Reverse(c.at),
-            c.word == Word::Answered { yes: true },
-        )
-    });
+    out.sort_by_key(|c| (std::cmp::Reverse(c.at), c.word == Word::Yes));
     out
 }
 
@@ -127,16 +78,11 @@ async fn card_for(
 ) -> Option<Card> {
     for card in cards {
         let decides = match (card.word, &card.about) {
-            (
-                Word::NotYet
-                | Word::Changing
-                | Word::InChat
-                | Word::YesWithNote
-                | Word::Answered { yes: false },
-                _,
-            ) => true,
-            (Word::Answered { yes: true }, About::Whole(_)) => false,
-            (Word::Answered { yes: true }, About::One(x)) => {
+            (Word::NotYet | Word::Changing | Word::InChat | Word::YesWithNote | Word::No, _) => {
+                true
+            }
+            (Word::Yes, About::Whole(_)) => false,
+            (Word::Yes, About::One(x)) => {
                 x.eq_ignore_ascii_case(head) || carried(a, base, head, x, proven, say).await.is_ok()
             }
         };
@@ -229,11 +175,11 @@ async fn operators_yes(
     };
     let id = &newest.id;
     let refused = match newest.word {
-        Word::Answered { yes: true } => {
+        Word::Yes => {
             say(format!("#{n}: the operator's yes is on record (card {id})"));
             return Ok(());
         }
-        Word::Answered { yes: false } => "the operator's answer was not an approval",
+        Word::No => "the operator's answer was not an approval",
         Word::YesWithNote => {
             "the operator's yes came with a note, so it is no yes yet: do what the note says and ask again"
         }
@@ -865,5 +811,153 @@ mod tests {
         events.extend(card("a2", 10, Some(all), &[(7, &moved)]));
         assert_eq!(passes(&events, 7, &moved).await, Ok(()));
         assert!(passes(&events, 8, &h8).await.is_err());
+    }
+
+    /// #2898: a word that holds a merge is not forgotten while an older card about the same pull
+    /// request stands: here a yes to #7 and #8, whose #8 stays open. #7 closes for longer than an
+    /// answer stays, or the state knows nothing of it for 30 days, and then it is open again.
+    #[tokio::test]
+    async fn a_newer_word_is_not_forgotten_while_an_older_yes_stands() {
+        const DAY: i64 = 24 * 60;
+        let start: DateTime<Utc> = "2026-12-01T00:00:00Z".parse().unwrap();
+        let event = |id: &str, re: Option<&str>, kind: &str, minute: i64, data| {
+            let who = match kind {
+                "ask.raised" | "ask.withdrawn" => ("agent", "agent:h/s/lead"),
+                "pr.state" => ("host", "host:h"),
+                _ => ("human", "human:board"),
+            };
+            serde_json::from_value::<crate::event::Event>(serde_json::json!({"id": id, "re": re,
+                "v": 1, "project": "p", "type": kind, "data": data,
+                "actor": {"kind": who.0, "id": who.1},
+                "ts": start + chrono::Duration::minutes(minute)}))
+            .unwrap()
+        };
+        // A card about `prs`, raised at `minute` and answered a minute later.
+        let card = |id: &str, minute: i64, word: &str, prs: &[u64], marked: bool| {
+            let question = format!("Merge o/r#{} at {HEAD}?", prs[0]);
+            let mut data = serde_json::json!({"question": question, "rule": RULE,
+                "reference": format!("o/r#{}", prs[0]), "options": ["yes", "no"]});
+            if marked {
+                let merges: Vec<_> = (prs.iter())
+                    .map(|pr| serde_json::json!({"repo": "o/r", "pr": pr, "head": HEAD}))
+                    .collect();
+                data["merge_yes"] = serde_json::json!({"option": "yes", "merges": merges});
+            }
+            let raised = event(id, None, "ask.raised", minute, data);
+            let (kind, data) = match word {
+                "chat" => (
+                    "ask.withdrawn",
+                    serde_json::json!({"reason": "r", "answer": "no"}),
+                ),
+                word => (
+                    "ask.answered",
+                    serde_json::json!({"answer": word, "approve": word == "yes",
+                        "approves": (word == "yes").then_some(question), "msg": format!("m-{id}")}),
+                ),
+            };
+            let said = event(&format!("{id}-1"), Some(id), kind, minute + 1, data);
+            vec![raised, said]
+        };
+        let pr = |n: u64, state: &str, minute: i64| {
+            let data = serde_json::json!({"repo": "o/r", "pr": n, "state": state, "head": HEAD});
+            event(&format!("pr{n}-{minute}"), None, "pr.state", minute, data)
+        };
+        let machine = Config::default();
+        let checkout = || -> Result<std::path::PathBuf> { bail!("no head is carried here") };
+        let ask = asked(&machine, &checkout, "o/r", 7, HEAD);
+        let passes = async |state: &State| {
+            let mut out = Vec::new();
+            for mode in [MergeMode::Ask, MergeMode::Visible] {
+                let mut proven = HashSet::new();
+                let got = operators_yes(&ask, mode, state, "main", HEAD, &mut proven, &|_| {});
+                out.push(got.await.is_ok());
+            }
+            out
+        };
+        // The state folded in one go, and the one read back from a snapshot after every event.
+        let folded = |events: &[crate::event::Event]| {
+            let whole = State::fold(events);
+            let mut read_back = State::default();
+            for e in events {
+                read_back.apply(e);
+                let wire = serde_json::to_value(&read_back).unwrap();
+                read_back = serde_json::from_value(wire).unwrap();
+            }
+            assert_eq!(whole.asks, read_back.asks);
+            whole
+        };
+        for word in ["no", "yes \u{2014} fix the title first", "chat"] {
+            for marked in [true, false] {
+                for known in [true, false] {
+                    let at = format!("{word}, marked {marked}, #7 known {known}");
+                    let mut events = vec![pr(8, "open", 0)];
+                    if known {
+                        events.push(pr(7, "open", 0));
+                    }
+                    events.extend(card("a1", 10, "yes", &[7, 8], true));
+                    events.extend(card("a2", 20, word, &[7], marked));
+                    let later = if known { 3 * DAY } else { 32 * DAY };
+                    if known {
+                        events.push(pr(7, "closed", 30));
+                    }
+                    events.push(pr(8, "open", later));
+                    events.push(pr(7, "open", later + 1));
+                    assert_eq!(passes(&folded(&events)).await, [false, false], "{at}");
+                    // The yes alone would pass: it is the newer word that holds.
+                    let without: Vec<_> = (events.iter())
+                        .filter(|e| !e.id.starts_with("a2"))
+                        .cloned()
+                        .collect();
+                    assert_eq!(passes(&folded(&without)).await, [true, true], "{at}");
+                    // All go once every pull request has ended, in one pass.
+                    events.push(pr(7, "merged", later + 2));
+                    events.push(pr(8, "closed", later + 3));
+                    events.push(pr(9, "open", later + 4));
+                    assert!(folded(&events).asks.is_empty(), "{at}");
+                }
+            }
+        }
+
+        // Three cards: a yes is kept by no card, whatever stands, and a no to it goes with it;
+        // the no to #7 stays, as the first yes does. The ids say nothing of the order.
+        let mut events = vec![pr(8, "open", 0)];
+        events.extend(card("c", 10, "yes", &[7, 8], true));
+        events.extend(card("d", 15, "no", &[7], false));
+        events.extend(card("a", 20, "yes", &[7, 9], true));
+        events.extend(card("b", 30, "no", &[9], false));
+        events.extend([pr(7, "closed", 40), pr(9, "closed", 40)]);
+        events.push(pr(8, "open", 3 * DAY));
+        let left = folded(&events);
+        assert_eq!(left.asks.keys().collect::<Vec<_>>(), ["c", "d"]);
+
+        // An older no is kept by no newer yes; one of the same minute is, as it wins there.
+        for (minute, left) in [(10, vec!["a2"]), (20, vec!["a1", "a2"])] {
+            let mut events = vec![pr(8, "open", 0)];
+            events.extend(card("a1", minute, "no", &[7], true));
+            events.extend(card("a2", 20, "yes", &[7, 8], true));
+            events.push(pr(7, "closed", 30));
+            events.push(pr(8, "open", 3 * DAY));
+            let state = folded(&events);
+            assert_eq!(state.asks.keys().collect::<Vec<_>>(), left);
+        }
+
+        // The yes is being changed when the no's own time is up; an Undo brings the yes back.
+        let mut events = vec![pr(8, "open", 0)];
+        events.extend(card("a1", 10, "yes", &[7, 8], true));
+        events.extend(card("a2", 20, "no", &[7], true));
+        events.push(pr(7, "closed", 30));
+        let at = 3 * DAY;
+        let until = start + chrono::Duration::minutes(at + 5);
+        let held = serde_json::json!({"answer": "no", "replaces": "yes", "press": "p",
+            "until": until});
+        events.push(event("h", Some("a1"), "answer.held", at, held));
+        events.push(pr(8, "open", at + 1));
+        assert!(folded(&events).asks["a1"].pending().is_some());
+        let undone = serde_json::json!({"held": "h"});
+        events.push(event("u", Some("a1"), "answer.undone", at + 2, undone));
+        events.push(pr(7, "open", at + 3));
+        let state = folded(&events);
+        assert!(state.asks["a1"].answered().is_some_and(|a| a.approve));
+        assert_eq!(passes(&state).await, [false, false]);
     }
 }
