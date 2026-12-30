@@ -1452,7 +1452,7 @@ review lifecycle or a naming names) as well: its `ready` does not lift it. Each 
 at a sha stays open (`other_changes` beside the kept verdict) until a `ready` lifts it or the head
 moves: a writer lifts its own, the root any, and the reviewer any that is not a hold. Each needs the sha to be the one the implementer's newest READY names, and
 is sent once per kind, recipient and sha (a hold: per writer too; a same-kind tell naming the sha in
-the recipient's mail or this host's spool stops it). A `READY` written after an open `changes` at its sha is passed to that verdict's writer too (`READY again <time> from <implementer> at <sha>: ...`, #1386): no new reader starts, so the writer reads again; a writer that is gone leaves it to the `READY`'s lead, which is told instead. It needs no `gh`. The root coordinator is never told.
+the recipient's mail or this host's spool stops it). A `READY` written after an open `changes` at its sha is passed to that verdict's writer too (`READY again <time> from <implementer> at <sha>: ...`, #1386): no new reader starts, so the writer reads again; a writer that is gone leaves it to the `READY`'s lead, which is told instead, with what lifts that `changes`: a new reviewer (`agent-fleet spawn <owner/repo> --reviews <key>`) or a new head, and for a hold the root or a new head. That lead's own `ready` does not. It needs no `gh`. The root coordinator is never told.
 
 The tick tells how a PR ended (#3051), once, to whoever sent its last READY (a plain worker, or the
 lead that wrote it): `MERGED`, ref `<repo>#<pr>`, `merged at <sha> by <agent> (<time>)`, or `outside
@@ -5578,7 +5578,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    refused verdict is kept with why — naming the lifecycle's reviewer at that sha, the sha move, or
    that no reviewer exists there, saying who may give the verdict, and naming the `agent-fleet reviewer` command — and
    `merge` refuses naming its writer, as it does a kept
-   `changes`, no verdict at all, or a hub it cannot read. A READY at another sha still counts —
+   `changes` (with, for each open one, what lifts it: its writer, or, that one gone, a new reviewer or a new head), no verdict at all, or a hub it cannot read. A READY at another sha still counts —
    it is "carried" — when every commit on the head's first-parent chain down to that sha is a
    two-parent merge with nothing hand-edited in: the other parent an ancestor of `origin/<base>`
    and the merge's tree equal to `git merge-tree --write-tree`'s own answer, or to the rebuilt

@@ -814,6 +814,25 @@ impl State {
                 .any(|author| self.chain(author).contains(&by))
     }
 
+    /// What lifts `by`'s open CHANGES on `open` (the PR `key`), in words that name only what the
+    /// fold accepts: a writer who is gone gives no verdict any more (#2830).
+    pub fn how_lifted(&self, open: &crate::pr_lifecycle::OpenPr, by: &str, key: &str) -> String {
+        let ready = format!("runs `agent-fleet verdict {key} READY <sha>`");
+        let up = self.agents.contains_key(by) || self.is_root(by);
+        match (self.holds(open, by), up) {
+            (false, true) => format!("answer it, then {by} {ready}"),
+            (false, false) => format!(
+                "{by} is gone: start a new reviewer with `agent-fleet spawn <owner/repo> --reviews {key}`, or push a new head"
+            ),
+            (true, true) => {
+                format!("answer it, then {by} or the root {ready}; nobody else lifts it")
+            }
+            (true, false) => {
+                format!("{by} is gone: the root {ready}, or push a new head; nobody else lifts it")
+            }
+        }
+    }
+
     /// The writers of `<repo>#<pr>`'s open CHANGES that are holds (`holds`) against `writer`:
     /// a hold is lifted only by its own writer or the root (#1377).
     fn held_against(&self, repo: &str, pr: u64, writer: &str) -> Vec<String> {

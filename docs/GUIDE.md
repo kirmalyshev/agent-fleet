@@ -2981,7 +2981,8 @@ any profile, and then needs `--reason` too.
    the root, or of a reviewer spawned or named for the PR, also lifts the others written before
    it, except a hold (#1377): a `CHANGES` by a lead of the task or by the root, which only its
    writer or the root lifts. The author and the reviewer are told of a hold, and `merge` names
-   each open `CHANGES`.
+   each open `CHANGES` and what lifts it: where its writer is gone, a new reviewer (`agent-fleet
+   spawn <owner/repo> --reviews <owner/repo>#<pr>`) or a new head.
    `merge` waits, before the gate, for everybody asked to review that commit who is up or
    starting and has not answered, for 30 minutes at most once that agent is up, and says for whom
    and until when (#2830). `--skip-review <reason>`, or retiring that reviewer, goes on at once. A
