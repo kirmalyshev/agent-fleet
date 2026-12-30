@@ -10,7 +10,7 @@ use super::{
     Ask, Config, Detach, Merged, NotOpen, Pr, checkout, head_matches, machine_config, merged_line,
     pr_view, run_detaching, terminal_done,
 };
-use super::{GateStep, Place, UpdateFirst, merge_work};
+use super::{GateStep, Place, StillRead, UpdateFirst, merge_work};
 use crate::event::{Envelope, Known, MergeStarted, MergeWait, MergeWaiting};
 
 /// The `merge.requested` ids this host should act on, each once: (to run, to answer
@@ -435,7 +435,13 @@ pub fn serve(
                 request: &id,
                 on: &on,
             };
+            // The hub as read after a wait for reviewers.
+            let mut fresh: Option<crate::state::State> = None;
             let out = loop {
+                let ask = Ask {
+                    hub: Some(fresh.as_ref().unwrap_or(&view.state)),
+                    ..ask.clone()
+                };
                 let say = |l| said.lock().unwrap().push(l);
                 let out = run_detaching(&ask, Some(&detach), None, &say).await;
                 match out {
@@ -457,7 +463,23 @@ pub fn serve(
                                 None => return,
                             }
                         }
-                        Err(e) => break Err(e),
+                        Err(e) => match e.downcast::<StillRead>() {
+                            // With no guard either: a restart meanwhile finds the request again.
+                            Ok(read) if read.waits() => {
+                                drop(busy);
+                                let tell = |text| on(GateStep::Waits(MergeWait::Other { text }));
+                                let now = read.wait(&ask, &tell).await;
+                                if now.is_some() {
+                                    fresh = now;
+                                }
+                                match host.busy_guard(work()) {
+                                    Some(again) => busy = again,
+                                    None => return,
+                                }
+                            }
+                            Ok(read) => break Err(read.into()),
+                            Err(e) => break Err(e),
+                        },
                     },
                     out => break out,
                 }
