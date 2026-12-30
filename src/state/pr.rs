@@ -30,7 +30,7 @@ pub(crate) struct Reading {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ReviewTaken {
     Reading(Vec<String>),
-    Answered(Vec<String>),
+    Reviewed(Vec<String>),
 }
 
 /// What keeps a worker's READY from taking a PR over from its implementer.
@@ -141,7 +141,7 @@ impl State {
     }
 
     /// Who already has the review of `<repo>#<pr>` at its newest READY, and that sha: whoever
-    /// reads it and is still waited for, else whoever answered there. `None` where another
+    /// reads it and is still waited for, else whoever reviewed it there. `None` where another
     /// reviewer is of use: no READY, nobody asked, or all of them gone or silent past their time.
     pub(crate) fn review_taken(
         &self,
@@ -162,7 +162,7 @@ impl State {
             return Some((sha, ReviewTaken::Reading(reading)));
         }
         let mut answered: Vec<String> = (open.asked.iter())
-            .filter(|a| a.answered(&[sha.as_str()]) && author(open, &a.agent).is_none())
+            .filter(|a| open.reviewed_by(&a.agent, &sha) && author(open, &a.agent).is_none())
             .map(|a| a.agent.clone())
             .collect();
         if let ReviewState::Reviewed { sha: at, by, .. } = &open.review
@@ -171,7 +171,7 @@ impl State {
         {
             answered.push(by.clone());
         }
-        (!answered.is_empty()).then_some((sha, ReviewTaken::Answered(answered)))
+        (!answered.is_empty()).then_some((sha, ReviewTaken::Reviewed(answered)))
     }
 
     /// `agent`, asked at `asked`, as somebody a merge waits for; `None` when it is gone, was
@@ -3209,7 +3209,7 @@ mod tests {
         let names = |rv: &[&str]| rv.iter().map(|r| r.to_string()).collect::<Vec<_>>();
         let taken = |s: &State, now| s.review_taken("o/r", 7, now);
         let reads = |rv: &[&str]| Some((PR_SHA.to_string(), ReviewTaken::Reading(names(rv))));
-        let answered = |rv: &[&str]| Some((PR_SHA.to_string(), ReviewTaken::Answered(names(rv))));
+        let answered = |rv: &[&str]| Some((PR_SHA.to_string(), ReviewTaken::Reviewed(names(rv))));
         let mut s = leads();
         assert_eq!(taken(&s, Utc::now()), None, "no pull request");
         s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
@@ -3249,8 +3249,45 @@ mod tests {
         let read = ReviewTaken::Reading(names(&RV[1..]));
         assert_eq!(taken(&moved, Utc::now()), Some((next.into(), read)));
         assert_eq!(taken(&moved, late), None);
-        s.apply(&verdict_by_agent(RV[0], PR_SHA));
+        s.apply(&posted(RV[0], PR_SHA));
         assert_eq!(taken(&s, Utc::now()), answered(&RV));
+    }
+
+    /// #2830: one that says it does not review is waited for no longer, and has reviewed nothing:
+    /// only whoever posted is named, and where nobody did a queued reviewer starts.
+    #[test]
+    fn a_reviewer_that_stopped_has_not_reviewed() {
+        let (with_spawn, own, _) = running_review();
+        let (id, spawn) = with_spawn.spawns.iter().next().unwrap();
+        let mut s = leads();
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, PR_SHA));
+        let request = Known::SpawnRequested(Box::new(spawn.request.clone()));
+        let mut req = ev(ActorKind::Host, request);
+        req.id = id.clone();
+        s.apply(&req.into_event());
+        s.apply(&agent_up(&own));
+        let stop = Known::MsgSent(crate::event::MsgSent {
+            to: "agent:h/s/lead".into(),
+            kind: "BLOCKED".into(),
+            reference: "o/r#7".into(),
+            text: "HEAD is aaaa1111aaaa1111, not 01234567: not reviewed".into(),
+            closes: Vec::new(),
+            group: None,
+            answer_by: None,
+        });
+        let stop = from(&own, stop).into_event();
+        s.apply(&stop);
+        let asked = &s.open_pr("o/r", 7).unwrap().asked;
+        assert!(asked[0].agent == own && asked[0].answered(&[PR_SHA]));
+        assert_eq!(s.review_taken("o/r", 7, Utc::now()), None);
+
+        s.apply(&agent_up(RV[0]));
+        s.apply(&naming("agent:h/s/lead", RV[0]));
+        let taken = |s: &State| s.review_taken("o/r", 7, Utc::now()).map(|(_, t)| t);
+        let second = || vec![RV[0].to_string()];
+        assert_eq!(taken(&s), Some(ReviewTaken::Reading(second())));
+        s.apply(&posted(RV[0], PR_SHA));
+        assert_eq!(taken(&s), Some(ReviewTaken::Reviewed(second())));
     }
 
     #[test]
@@ -5104,6 +5141,8 @@ mod tests {
         // leaves its attempt running.
         s.apply(&agent_up(&reviewer));
         assert!(waited(&s, PR_SHA, Utc::now()).is_empty());
+        // Nor is the sha reviewed: a queued reviewer is still of use.
+        assert_eq!(s.review_taken("o/r", 7, Utc::now()), None);
         let (mut twice, ..) = running_review();
         twice.apply(&agent_up(&reviewer));
         assert_eq!(waited(&twice, PR_SHA, Utc::now()).len(), 1);

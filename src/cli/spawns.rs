@@ -259,7 +259,7 @@ fn review_not_needed(s: &State, slug: &str, pr: u64, now: chrono::DateTime<Utc>)
             let who = who.join(" and ");
             format!("not started: {who} already {verb} {slug}#{pr} at {at}")
         }
-        ReviewTaken::Answered(who) => {
+        ReviewTaken::Reviewed(who) => {
             let who = who.join(" and ");
             format!("not started: {slug}#{pr} is already reviewed at {at} by {who}")
         }

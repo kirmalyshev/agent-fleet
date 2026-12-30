@@ -130,7 +130,8 @@ impl Asked {
         self.said.drain(..over);
     }
 
-    /// Whether it gave a review or a verdict at one of `shas`.
+    /// Whether it gave a review or a verdict at one of `shas`, or said that it gives none: nobody
+    /// waits for it. Whether it reviewed is `OpenPr::reviewed_by`.
     pub(crate) fn answered(&self, shas: &[&str]) -> bool {
         (self.said.iter()).any(|s| shas.iter().any(|sha| same_sha(s, sha)))
     }
@@ -872,6 +873,20 @@ fn settle_review(open: &mut OpenPr) {
 }
 
 impl OpenPr {
+    /// Whether `agent` reviewed `sha`: a posted review, or a verdict that counts. Not the same as
+    /// `Asked::answered`, which says that no merge waits for it: one that says it does not review
+    /// has answered too.
+    pub(crate) fn reviewed_by(&self, agent: &str, sha: &str) -> bool {
+        let mut posts = self.recorded_reviews.iter().chain(&self.review_posts);
+        let verdict = match &self.verdict {
+            VerdictState::Ready { sha: at, by, .. } | VerdictState::Changes { sha: at, by, .. } => {
+                same_sha(at, sha) && (by == agent || self.other_changes.contains_key(agent))
+            }
+            VerdictState::None | VerdictState::Refused { .. } => false,
+        };
+        verdict || posts.any(|p| p.by == agent && same_sha(&p.sha, sha))
+    }
+
     /// Whether a CHANGES waits for its fix: the kept verdict is one at the READY's sha, or was
     /// written since that READY at what was the live head, which no READY names yet. One from
     /// before the READY of another sha is answered by that READY; one at an old sha says nothing.
