@@ -1,0 +1,390 @@
+//! One question on the whole screen, and the answer to it: picked or typed, asked back, sent on
+//! `y` only, and at most once.
+
+use super::*;
+use crate::state::InboxItem;
+
+/// An answer as it goes to the hub.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Answer {
+    pub(super) text: String,
+    /// Typed, and for which option; a picked one has nothing to give back.
+    typed: Option<Option<String>>,
+}
+
+/// Where the answer to the open question is.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Step {
+    Reading,
+    /// Words are typed, of their own or for the option that asks for them.
+    Writing(Option<String>),
+    /// Asked back: only `y` sends.
+    Asking(Answer),
+    Sending(Answer),
+    Sent(Answer),
+}
+
+pub(super) enum Move {
+    /// An option that needs no words.
+    Pick(Answer),
+    Write(Option<String>),
+    /// The words are done.
+    Say(Answer),
+    Yes,
+    /// Any other key: nothing goes out.
+    No,
+    Sent,
+    Failed,
+}
+
+impl Step {
+    /// The transition table. `None`: refused, and nothing changes.
+    pub(super) fn next(&self, m: Move) -> Option<Step> {
+        // Words not sent go back to their field.
+        let back = |a: &Answer| match &a.typed {
+            Some(option) => Step::Writing(option.clone()),
+            None => Step::Reading,
+        };
+        Some(match (self, m) {
+            (Step::Reading, Move::Pick(a)) => Step::Asking(a),
+            (Step::Reading, Move::Write(option)) => Step::Writing(option),
+            (Step::Writing(_), Move::Say(a)) => Step::Asking(a),
+            (Step::Writing(_), Move::No) => Step::Reading,
+            (Step::Asking(a), Move::Yes) => Step::Sending(a.clone()),
+            (Step::Asking(a), Move::No) => back(a),
+            (Step::Sending(a), Move::Sent) => Step::Sent(a.clone()),
+            (Step::Sending(a), Move::Failed) => back(a),
+            _ => return None,
+        })
+    }
+}
+
+/// The question on the screen. It is held by its id, so a refresh never puts another one under
+/// the person's keys.
+pub(super) struct Open {
+    pub(super) item: InboxItem,
+    pub(super) step: Step,
+    pub(super) scroll: usize,
+    /// How far it can scroll, as last drawn.
+    last: std::cell::Cell<usize>,
+    /// The words typed so far.
+    pub(super) words: String,
+    /// Why the last answer did not go out.
+    pub(super) refused: Option<String>,
+}
+
+impl Open {
+    fn go(&mut self, m: Move) -> bool {
+        match self.step.next(m) {
+            Some(next) => {
+                self.step = next;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Opens `item`, with the words left in its field before.
+pub(super) fn open(app: &mut App, item: InboxItem) {
+    let words = app.drafts.remove(&item.id).unwrap_or_default();
+    app.note = None;
+    app.open = Some(Open {
+        item,
+        step: Step::Reading,
+        scroll: 0,
+        last: Default::default(),
+        words,
+        refused: None,
+    });
+}
+
+/// Back to the list, on this question; words not sent are kept for it.
+fn close(app: &mut App) -> Option<String> {
+    let o = app.open.take()?;
+    if !o.words.trim().is_empty() && !matches!(o.step, Step::Sent(_)) {
+        app.drafts.insert(o.item.id.clone(), o.words);
+    }
+    app.choose(Tab::Inbox, &o.item.id);
+    Some(o.item.id)
+}
+
+/// Takes in what the hub says of the open question now.
+pub(super) fn refreshed(app: &mut App) {
+    let Some(o) = &mut app.open else { return };
+    let now = app.state.inbox().into_iter().find(|i| i.id == o.item.id);
+    if let Some(now) = now {
+        o.item = now;
+    }
+}
+
+/// Why no answer to it may go out: it was answered or taken back while it was on the screen.
+fn settled(app: &App, o: &Open) -> Option<&'static str> {
+    match app.state.inbox().iter().find(|i| i.id == o.item.id) {
+        None => Some("Nothing sent: this question no longer waits for you."),
+        Some(i) if !is_open(i) => Some("Nothing sent: it is already answered."),
+        Some(_) => None,
+    }
+}
+
+/// The open questions in order, and where `id` stands among them.
+fn place(s: &State, id: &str) -> (Vec<InboxItem>, Option<usize>) {
+    let mut all = s.inbox_ordered();
+    all.retain(is_open);
+    let at = all.iter().position(|i| i.id == id);
+    (all, at)
+}
+
+/// The next open question after this one; from the last one, the first.
+fn next(app: &mut App) {
+    let Some(o) = &app.open else { return };
+    let (mut all, at) = place(&app.state, &o.item.id);
+    all.rotate_left(at.map_or(0, |at| at + 1));
+    let id = o.item.id.clone();
+    match all.into_iter().find(|i| i.id != id) {
+        Some(item) => {
+            close(app);
+            open(app, item);
+        }
+        None => app.say("No other question waits for you."),
+    }
+}
+
+/// A key while a question is open.
+pub(super) fn key(app: &mut App, code: KeyCode) {
+    let Some(o) = &app.open else { return };
+    match (&o.step, code) {
+        // Nothing but its end moves an answer under way.
+        (Step::Sending(_), _) => {}
+        (Step::Asking(_), KeyCode::Char('y')) => {
+            let why = settled(app, o);
+            let o = app.open.as_mut().expect("open above");
+            match why {
+                Some(why) => {
+                    o.refused = Some(why.into());
+                    o.go(Move::No);
+                }
+                None => {
+                    o.go(Move::Yes);
+                }
+            }
+        }
+        (Step::Asking(_), _) => {
+            app.open.as_mut().expect("open above").go(Move::No);
+        }
+        (Step::Writing(option), _) => {
+            let option = option.clone();
+            write(app.open.as_mut().expect("open above"), code, option)
+        }
+        (Step::Reading | Step::Sent(_), _) => read(app, code),
+    }
+}
+
+fn write(o: &mut Open, code: KeyCode, option: Option<String>) {
+    match code {
+        KeyCode::Esc => {
+            o.go(Move::No);
+        }
+        KeyCode::Enter if !o.words.trim().is_empty() => {
+            let words = o.words.trim();
+            let text = match &option {
+                Some(option) => format!("{option} — {words}"),
+                None => words.to_string(),
+            };
+            o.refused = None;
+            o.go(Move::Say(Answer {
+                text,
+                typed: Some(option),
+            }));
+        }
+        KeyCode::Backspace => {
+            o.words.pop();
+        }
+        KeyCode::Char(c) => o.words.push(c),
+        _ => {}
+    }
+}
+
+fn read(app: &mut App, code: KeyCode) {
+    let Some(o) = &mut app.open else { return };
+    let can = is_open(&o.item) && matches!(o.step, Step::Reading);
+    match code {
+        KeyCode::Esc => {
+            close(app);
+        }
+        KeyCode::Down | KeyCode::Char('j') => o.scroll = (o.scroll + 1).min(o.last.get()),
+        KeyCode::Up | KeyCode::Char('k') => o.scroll = o.scroll.saturating_sub(1),
+        KeyCode::PageDown => o.scroll = (o.scroll + 10).min(o.last.get()),
+        KeyCode::PageUp => o.scroll = o.scroll.saturating_sub(10),
+        KeyCode::Char('n') => next(app),
+        KeyCode::Char('?') => app.mode = Mode::Help,
+        KeyCode::Char('w') if can => {
+            o.refused = None;
+            o.go(Move::Write(None));
+        }
+        KeyCode::Char(c @ '1'..='9') if can => {
+            let at = c as usize - '1' as usize;
+            let Some(option) = o.item.ask.options.get(at).cloned() else {
+                return;
+            };
+            o.refused = None;
+            o.go(match needs_words(&o.item.ask, &option) {
+                true => Move::Write(Some(option)),
+                false => Move::Pick(Answer {
+                    text: option,
+                    typed: None,
+                }),
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Text put in from the clipboard: its line ends are no `Enter`.
+pub(super) fn paste(app: &mut App, text: &str) {
+    let text = text.replace("\r\n", "\n").replace(['\r', '\n'], " ");
+    match (&mut app.mode, &mut app.open) {
+        (Mode::Input(_, buf), _) => buf.push_str(&text),
+        (Mode::Normal, Some(o)) if matches!(o.step, Step::Writing(_)) => o.words.push_str(&text),
+        _ => {}
+    }
+}
+
+/// The answer on its way: the question's id and what is sent.
+pub(super) fn sending(app: &App) -> Option<(String, Answer)> {
+    let o = app.open.as_ref()?;
+    match &o.step {
+        Step::Sending(a) => Some((o.item.id.clone(), a.clone())),
+        _ => None,
+    }
+}
+
+/// What the hub said to the answer.
+pub(super) fn answered(app: &mut App, got: Result<String>) {
+    let Some(o) = &mut app.open else { return };
+    match got {
+        Ok(_) => {
+            if o.go(Move::Sent) {
+                o.words.clear();
+                app.loaded = None;
+            }
+        }
+        Err(e) => {
+            if o.go(Move::Failed) {
+                o.refused = Some(why_not(&e));
+            }
+        }
+    }
+}
+
+/// A lost reply is not a refusal: the answer may have arrived. The hub takes the same one once.
+fn why_not(e: &anyhow::Error) -> String {
+    let lost = match e.downcast_ref::<crate::client::Refused>() {
+        Some(r) => r.message.is_empty(),
+        None => {
+            (e.chain().filter_map(|c| c.downcast_ref::<reqwest::Error>())).any(|e| !e.is_connect())
+        }
+    };
+    if lost {
+        return format!(
+            "Not confirmed as sent: {e:#}. You may send it again: the same answer counts once."
+        );
+    }
+    match e.downcast_ref::<crate::client::Refused>() {
+        Some(r) => format!("Not sent: {}.", r.message.trim_end_matches('.')),
+        None => format!("Not sent: {e:#}."),
+    }
+}
+
+/// What stands above the keys: what was refused, what is typed or asked back, what became of it.
+fn status(app: &App, o: &Open) -> Vec<Line<'static>> {
+    let mut out: Vec<Line> = Vec::new();
+    if let Some(why) = &o.refused {
+        out.push(Line::styled(why.clone(), waits()));
+    }
+    let to = receiver(&app.state, &o.item);
+    match &o.step {
+        Step::Reading => {}
+        Step::Writing(option) => {
+            let head = match option {
+                Some(o) => format!("{}: ", parts(o).0),
+                None => "Your words: ".into(),
+            };
+            out.push(Line::from(vec![
+                Span::styled(head, Style::new().bold()),
+                Span::raw(o.words.clone()),
+                Span::styled("█", dim()),
+            ]));
+        }
+        Step::Asking(a) => {
+            // A picked one is on the screen whole; typed words are read here once more.
+            let said = match a.typed {
+                None => parts(&a.text).0,
+                Some(_) => &a.text,
+            };
+            let ask = Span::styled(format!("Send “{said}” to {to}?   "), waits());
+            let keys = keys_line(&[("y", "send"), ("any other key", "do not send")]);
+            out.push(Line::from([vec![ask], keys.spans].concat()));
+        }
+        Step::Sending(_) => out.push(Line::raw(format!("Sending to {to} …"))),
+        Step::Sent(_) => out.push(Line::styled(format!("Sent to {to}."), Style::new().bold())),
+    }
+    let note = app.fresh_note().filter(|_| out.is_empty());
+    out.extend(note.map(|n| Line::raw(n.to_string())));
+    out
+}
+
+fn keys_of(o: &Open) -> Line<'static> {
+    keys_line(match &o.step {
+        Step::Writing(_) => &[("Enter", "read it back"), ("Esc", "stop writing")],
+        Step::Asking(_) | Step::Sending(_) => &[],
+        _ => &[
+            ("↑ ↓", "scroll"),
+            ("n", "next question"),
+            ("Esc", "back"),
+            ("?", "all keys"),
+        ],
+    })
+}
+
+/// The question over the whole screen.
+pub(super) fn draw_open(f: &mut Frame, app: &App, o: &Open, on: &str, now: DateTime<Utc>) {
+    let area = f.area();
+    let width = area.width as usize;
+    let mut foot = vec![Line::styled("─".repeat(width), dim())];
+    let said: Vec<Line> = (status(app, o).iter())
+        .flat_map(|l| wrap(l, width, 0))
+        .collect();
+    // The end of a long text is where the person writes.
+    let most = (area.height as usize / 2).max(3);
+    foot.extend(said.iter().skip(said.len().saturating_sub(most)).cloned());
+    if said.is_empty() || !matches!(o.step, Step::Asking(_) | Step::Sending(_)) {
+        if !said.is_empty() {
+            foot.push(Line::raw(""));
+        }
+        foot.push(keys_of(o));
+    }
+    let [head, body, low] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(3),
+        Constraint::Length(foot.len() as u16),
+    ])
+    .areas(area);
+    let (all, at) = place(&app.state, &o.item.id);
+    let of = at.map_or(String::new(), |at| format!(" {} of {}", at + 1, all.len()));
+    let lines = reading(&app.state, &o.item, now, width, true);
+    let room = body.height as usize;
+    let last = lines.len().saturating_sub(room);
+    o.last.set(last);
+    let from = o.scroll.min(last);
+    let more = if from < last { "   ↓ more below" } else { "" };
+    let title = Line::from(vec![
+        Span::styled(format!("{on}Inbox"), Style::new().bold()),
+        Span::raw(format!(" › question{of}")),
+        Span::styled(more, waits()),
+    ]);
+    f.render_widget(Paragraph::new(title), head);
+    let shown: Vec<Line> = lines.into_iter().skip(from).take(room).collect();
+    f.render_widget(Paragraph::new(shown), body);
+    f.render_widget(Paragraph::new(foot), low);
+}

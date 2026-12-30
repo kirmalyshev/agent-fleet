@@ -1,4 +1,6 @@
 use super::*;
+
+mod inbox;
 use crate::state::Agent;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -275,6 +277,8 @@ fn the_board_draws_agents_and_their_findings() {
         },
     );
     let app = App {
+        tab: Tab::Agents,
+        known: true,
         found: findings(&state, now),
         state,
         warn: Some("hub unreachable; local replica".into()),
@@ -291,12 +295,11 @@ fn the_board_draws_agents_and_their_findings() {
         .map(|c| c.symbol())
         .collect();
     for want in [
-        "agent-fleet demo",
-        "1 findings",
+        "No question waits for you.",
         "hub unreachable",
         "builder",
         "idle",
-        "q Quit",
+        "q quit",
     ] {
         assert!(screen.contains(want), "missing {want:?}");
     }
@@ -600,6 +603,7 @@ async fn every_action_builds_a_command_the_cli_parses() {
     let hung = app.found.iter().position(|f| f.subject == "h:30").unwrap();
     app.tables[Tab::Findings as usize].select(Some(hung));
     let blocker = app.state.blockers.keys().next().unwrap().clone();
+    assert!(app.choose(Tab::Tasks, "task:p/0"));
     let cases = [
         (
             Tab::Agents,
@@ -639,7 +643,7 @@ async fn every_action_builds_a_command_the_cli_parses() {
             "",
             "resource unlimit native --host h".into(),
         ),
-        (Tab::Asks, ':', "self-update", "self-update".into()),
+        (Tab::Inbox, ':', "self-update", "self-update".into()),
         (Tab::Agents, 'S', "o/r#5", "spawn o/r#5".into()),
         (
             Tab::Agents,
@@ -659,7 +663,7 @@ async fn every_action_builds_a_command_the_cli_parses() {
     }
     // The second task waits for the first and has the blocker.
     app.tab = Tab::Tasks;
-    app.tables[Tab::Tasks as usize].select(Some(1));
+    assert!(app.choose(Tab::Tasks, "task:p/1"));
     for (key, rest, want) in [
         ('B', "fixed", format!("unblock {blocker} --note fixed")),
         ('p', "task:p/9", "dep add task:p/1 task:p/9".into()),
@@ -683,19 +687,6 @@ async fn every_action_builds_a_command_the_cli_parses() {
         line(&app, "").join(" "),
         "tell agent:h/s/lead NOTE tui look at #3"
     );
-    // An ask: approved through the board's endpoint after `y`.
-    app.tab = Tab::Asks;
-    action(&mut app, 'A', &fleet).await;
-    let Mode::Input(what, _) = std::mem::replace(&mut app.mode, Mode::Normal) else {
-        panic!("no input")
-    };
-    entered(&mut app, &fleet, what, "yes".into());
-    let Mode::Confirm(_, pending) = std::mem::replace(&mut app.mode, Mode::Normal) else {
-        panic!("no confirm")
-    };
-    assert!(act(&fleet, pending).await.starts_with("answered "));
-    let ask = app.state.asks.keys().next().unwrap().clone();
-    assert_eq!(fleet.0.lock().unwrap()[0], (ask, "yes true".to_string()));
 }
 
 #[test]
@@ -725,6 +716,7 @@ fn the_command_line_reads_at_once_asks_before_a_write_and_dry_runs_a_spawn() {
         "block -h",
         "dev ls",
         "ask ls",
+        "goals",
     ] {
         assert_eq!(plan(w(read)), Ok(Plan::Read(w(read))));
     }
@@ -908,7 +900,11 @@ fn screen<F: Fleet>(app: &App, fleets: &[F]) -> String {
 #[test]
 fn the_agents_tab_lists_sessions_outside_the_fleet_under_it_and_counts_them_as_none() {
     let fleets = [Told(Default::default())];
-    let mut app = App::new();
+    let mut app = App {
+        tab: Tab::Agents,
+        known: true,
+        ..App::new()
+    };
     assert!(!screen(&app, &fleets).contains(crate::ui::OUTSIDE_TITLE));
     for pid in 0..40u32 {
         app.state.unmanaged.insert(
@@ -931,7 +927,7 @@ fn the_agents_tab_lists_sessions_outside_the_fleet_under_it_and_counts_them_as_n
         out.contains("/w/x0") && out.contains("more: agent-fleet ps"),
         "{out}"
     );
-    assert!(out.contains("0 agents, 0 working"), "{out}");
+    assert!(out.contains("No agent is up."), "{out}");
     assert_eq!(app.rows(), 0, "no row of theirs can be selected");
     app.tab = Tab::Tasks;
     assert!(!screen(&app, &fleets).contains(crate::ui::OUTSIDE_TITLE));
@@ -960,11 +956,11 @@ async fn all_instances_each_show_their_own_state_and_a_down_hub_breaks_none() {
     assert!(text[2].1.starts_with("replica: "), "{text:?}");
     let shown = screen(&app, &fleets);
     assert!(
-        shown.contains("agent-fleet alpha · http://alpha"),
+        shown.contains("alpha · No question waits for you."),
         "{shown}"
     );
     assert!(shown.contains(" beta  no state"), "{shown}");
-    assert!(shown.contains("[ ] Instance"), "{shown}");
+    assert!(shown.contains("[ ] instance"), "{shown}");
 
     // To the down one: its error, and none of alpha's rows under its name.
     assert!(press(&mut app, &fleets, KeyCode::Char(']')).await);
@@ -974,7 +970,7 @@ async fn all_instances_each_show_their_own_state_and_a_down_hub_breaks_none() {
     assert_eq!(app.warn.as_deref(), Some("beta: connection refused"));
     let shown = screen(&app, &fleets);
     assert!(
-        shown.contains("agent-fleet beta") && !shown.contains("builder"),
+        shown.contains("beta · The fleet cannot be read.") && !shown.contains("builder"),
         "{shown}"
     );
     assert!(shown.contains("beta: connection refused"), "{shown}");
@@ -1077,10 +1073,10 @@ async fn an_action_goes_to_the_instance_on_screen() {
     // A key action: `d` on the first task, `y`. The prompt names the instance.
     app.tab = Tab::Tasks;
     press(&mut app, &fleets, KeyCode::Char('d')).await;
-    assert!(screen(&app, &fleets).contains("beta: mark done task:p/0?"));
+    assert!(screen(&app, &fleets).contains("beta: mark done task:p/1?"));
     press(&mut app, &fleets, KeyCode::Char('y')).await;
     assert!(fleets[0].did.lock().unwrap().is_empty());
-    assert_eq!(*fleets[1].did.lock().unwrap(), ["task:p/0"]);
+    assert_eq!(*fleets[1].did.lock().unwrap(), ["task:p/1"]);
     assert!(
         app.note
             .as_ref()
@@ -1197,38 +1193,16 @@ async fn the_strip_wraps_so_every_instance_is_named() {
 }
 
 #[test]
-fn the_asks_tab_shows_the_inbox_and_a_finding_its_processes() {
+fn a_finding_shows_its_processes() {
     let mut app = App {
-        tab: Tab::Asks,
+        tab: Tab::Findings,
+        known: true,
         state: fleet_state(),
         ..App::new()
     };
     app.found = findings(&app.state, Utc::now());
-    let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
-    let screen = |term: &Terminal<TestBackend>| -> String {
-        term.backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect()
-    };
-    term.draw(|f| draw(f, &app, std::slice::from_ref(&Stub), Utc::now()))
-        .unwrap();
-    for want in [
-        "6 Asks",
-        "open",
-        "ship it?",
-        // #1239: the recommended option is marked on it, not repeated below.
-        "1. yes  ← recommended",
-        "A Approve",
-    ] {
-        assert!(screen(&term).contains(want), "missing {want:?}");
-    }
-    app.tab = Tab::Findings;
     let hung = app.found.iter().position(|f| f.subject == "h:30").unwrap();
     app.tables[Tab::Findings as usize].select(Some(hung));
-    term.draw(|f| draw(f, &app, std::slice::from_ref(&Stub), Utc::now()))
-        .unwrap();
-    assert!(screen(&term).contains("proc 31: hung: no output"));
+    let shown = screen(&app, std::slice::from_ref(&Stub));
+    assert!(shown.contains("proc 31: hung: no output"), "{shown}");
 }

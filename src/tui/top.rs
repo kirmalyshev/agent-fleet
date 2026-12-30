@@ -6,7 +6,7 @@ use super::*;
 pub(super) struct Summary {
     pub(super) name: String,
     pub(super) text: String,
-    pub(super) color: Color,
+    pub(super) style: Style,
     /// `(host, path)` of each worktree its agents work in: no instance removes one another
     /// instance's agent works in.
     pub(super) busy: Vec<(String, String)>,
@@ -25,7 +25,7 @@ pub(super) fn summary(
             return Summary {
                 name,
                 text: "no state".into(),
-                color: Color::Red,
+                style: waits(),
                 busy: Vec::new(),
             };
         }
@@ -46,13 +46,13 @@ pub(super) fn summary(
         Some(_) => Summary {
             name,
             text: format!("replica: {counts}"),
-            color: Color::Yellow,
+            style: waits(),
             busy,
         },
         None => Summary {
             name,
             text: counts,
-            color: if found == 0 { Color::Green } else { DIM },
+            style: Style::new(),
             busy,
         },
     }
@@ -64,7 +64,7 @@ pub(super) fn strip(app: &App, width: usize) -> Vec<Line<'_>> {
     if !app.multi() {
         return Vec::new();
     }
-    let mut lines = vec![Line::from(Span::styled("[ ] ", Style::new().fg(DIM)))];
+    let mut lines = vec![Line::from(Span::styled("[ ] ", dim()))];
     for (i, sum) in app.instances.iter().enumerate() {
         let style = if i == app.on {
             Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
@@ -73,7 +73,7 @@ pub(super) fn strip(app: &App, width: usize) -> Vec<Line<'_>> {
         };
         let entry = [
             Span::styled(format!(" {} ", sum.name), style),
-            Span::styled(format!(" {}   ", sum.text), Style::new().fg(sum.color)),
+            Span::styled(format!(" {}   ", sum.text), sum.style),
         ];
         let w: usize = entry.iter().map(Span::width).sum();
         let last = lines.last_mut().expect("one line at least");
@@ -83,4 +83,105 @@ pub(super) fn strip(app: &App, width: usize) -> Vec<Line<'_>> {
         lines.last_mut().expect("one line at least").extend(entry);
     }
     lines
+}
+
+/// "3 questions wait for you · 1 alarm only you can fix", a zero left out; the instance's name
+/// before it under `tui --all`. Until a state was read it promises nothing.
+pub(super) fn headline(app: &App, instance: &str) -> Line<'static> {
+    let mut spans = Vec::new();
+    if app.multi() {
+        spans.push(Span::styled(format!("{instance} · "), Style::new().bold()));
+    }
+    if !app.known {
+        spans.push(match app.warn {
+            None => Span::raw("Reading the fleet …"),
+            Some(_) => Span::styled("The fleet cannot be read.", waits()),
+        });
+        return Line::from(spans);
+    }
+    let alarms = app.found.iter().filter(|f| f.only_you()).count();
+    spans.push(match waiting(&app.state) {
+        0 => Span::raw(NOTHING_WAITS),
+        1 => Span::styled("1 question waits for you", Style::new().bold()),
+        n => Span::styled(format!("{n} questions wait for you"), Style::new().bold()),
+    });
+    if alarms > 0 {
+        let s = if alarms == 1 { "" } else { "s" };
+        spans.push(Span::raw(" · "));
+        spans.push(Span::styled(
+            format!("{alarms} alarm{s} only you can fix"),
+            alarm(),
+        ));
+    }
+    Line::from(spans)
+}
+
+pub(super) const NOTHING_WAITS: &str = "No question waits for you.";
+
+/// The tabs with their numbers, the Inbox with how many wait; in as many lines as they need.
+pub(super) fn tab_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::default()];
+    for (i, (tab, name)) in TABS.iter().enumerate() {
+        let waits = match tab {
+            Tab::Inbox => waiting(&app.state),
+            _ => 0,
+        };
+        let count = if waits > 0 {
+            format!(" {waits}")
+        } else {
+            String::new()
+        };
+        let style = if *tab == app.tab {
+            Style::new().reversed().bold()
+        } else {
+            Style::new()
+        };
+        let entry = Span::styled(format!(" {} {name}{count} ", i + 1), style);
+        if lines
+            .last()
+            .is_some_and(|l| l.width() + entry.width() > width)
+        {
+            lines.push(Line::default());
+        }
+        let last = lines.last_mut().expect("one line at least");
+        last.extend([entry, Span::raw(" ")]);
+    }
+    lines
+}
+
+/// What an empty tab says: that nothing is there, or that nothing is known.
+pub(super) fn nothing(app: &App) -> &'static str {
+    match app.tab {
+        _ if !app.known && app.warn.is_some() => "Not known: the fleet cannot be read.",
+        _ if !app.known => "Reading …",
+        Tab::Inbox => NOTHING_WAITS,
+        Tab::Agents => "No agent is up.",
+        Tab::Worktrees => "No worktree.",
+        Tab::Tasks => "No open task.",
+        Tab::Findings => "No finding.",
+        Tab::Resources => "Nothing is shared or limited.",
+        Tab::Hosts => "No machine reports.",
+        Tab::Flow if app.flow.is_empty() => "Nothing was read about reviews yet.",
+        Tab::Flow => "Nothing waits for a reviewer.",
+        Tab::Usage => "No agent was measured yet.",
+    }
+}
+
+/// Three to five keys for the chosen row, then the general ones; the rest are in the help.
+pub(super) fn footer(app: &App) -> Line<'static> {
+    let mut keys: Vec<(&str, &str)> = match app.tab {
+        Tab::Inbox if app.rows() > 0 => vec![("Enter", "open and answer")],
+        Tab::Inbox => vec![],
+        Tab::Agents => vec![("t", "tell"), ("f", "its pane"), ("R", "role")],
+        Tab::Worktrees => vec![("x", "remove"), ("K", "kill what it left")],
+        Tab::Tasks => vec![("n", "new"), ("a", "assign"), ("d", "done")],
+        Tab::Findings => vec![("Enter", "go to it"), ("K", "kill")],
+        Tab::Resources => vec![("L", "add a limit"), ("U", "remove it")],
+        Tab::Hosts | Tab::Flow | Tab::Usage => vec![],
+    };
+    if app.multi() {
+        keys.push(("[ ]", "instance"));
+    }
+    keys.extend([("?", "all keys"), ("q", "quit")]);
+    keys_line(&keys)
 }

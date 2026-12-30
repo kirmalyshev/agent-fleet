@@ -1,0 +1,863 @@
+//! The Inbox, the open question and its answer, on invented questions.
+
+use super::*;
+use crate::event::{
+    Actor, ActorKind, AgentRole, AnswerHeld, AskAnswered, AskRaised, AskWithdrawn, Envelope, Event,
+    Level, TaskCreated,
+};
+use question::Step as At;
+
+/// A hub that keeps what it is sent and says what it is told to.
+pub(super) struct Hub {
+    pub(super) state: std::sync::Mutex<State>,
+    pub(super) got: std::sync::Mutex<Vec<(String, String, bool)>>,
+    pub(super) refuses: std::sync::Mutex<Option<anyhow::Error>>,
+}
+
+impl Hub {
+    pub(super) fn new(state: State) -> [Hub; 1] {
+        [Hub {
+            state: std::sync::Mutex::new(state),
+            got: Default::default(),
+            refuses: Default::default(),
+        }]
+    }
+
+    fn got(&self) -> Vec<(String, bool)> {
+        let got = self.got.lock().unwrap();
+        got.iter()
+            .map(|(_, text, yes)| (text.clone(), *yes))
+            .collect()
+    }
+}
+
+impl Fleet for Hub {
+    async fn snapshot(&self) -> Result<(State, Option<String>)> {
+        Ok((self.state.lock().unwrap().clone(), None))
+    }
+    async fn task(&self, _: &str, _: Known, _: Option<String>) -> Result<String> {
+        unreachable!()
+    }
+    async fn tell(&self, _: &str, _: &str) -> Result<String> {
+        unreachable!()
+    }
+    async fn answer(&self, ask: &str, text: &str, approve: bool) -> Result<String> {
+        self.got
+            .lock()
+            .unwrap()
+            .push((ask.into(), text.into(), approve));
+        match self.refuses.lock().unwrap().take() {
+            Some(e) => Err(e),
+            None => Ok("e1".into()),
+        }
+    }
+    fn cli(&self) -> Vec<String> {
+        ["sh", "-c", "echo one; echo two", "agent-fleet"]
+            .map(str::to_string)
+            .to_vec()
+    }
+    fn instance(&self) -> &str {
+        "demo"
+    }
+    fn hub(&self) -> String {
+        String::new()
+    }
+    fn host(&self) -> String {
+        "studio".into()
+    }
+}
+
+pub(super) fn agent(name: &str) -> String {
+    format!("agent:studio/shop/{name}")
+}
+
+fn event(by: &str, minutes: i64, body: Known, task: Option<&str>) -> Event {
+    let by = Actor {
+        kind: ActorKind::Agent,
+        id: agent(by),
+    };
+    let e = Envelope::new(by, "shop", body);
+    let mut e = task.map_or(e.clone(), |t| e.task(t)).into_event();
+    e.ts = Utc::now() - chrono::Duration::minutes(minutes);
+    e
+}
+
+fn ask(question: &str, options: &[&str]) -> AskRaised {
+    AskRaised {
+        addressee: None,
+        passes: vec![],
+        note_options: vec![],
+        not_urgent: false,
+        rule: None,
+        why: None,
+        lead: None,
+        reference: None,
+        question: question.into(),
+        options: options.iter().map(|s| s.to_string()).collect(),
+        recommendation: None,
+        context: None,
+        cause: None,
+    }
+}
+
+const GOAL: &str = "Visitors see what a plan costs in a year";
+const PLAN: &str = "Which plan should the pricing page show first?";
+const BUTTON: &str = "What should the order button say?";
+const MERGE: &str = "Merge the new price table at 1f2e3d4c?";
+
+/// Four open questions; the one about the plan blocks another task and is not the oldest.
+pub(super) fn events() -> Vec<Event> {
+    let role = |name: &str, level| {
+        let agent = agent(name);
+        let role = AgentRole {
+            agent,
+            level: Some(level),
+            lead: None,
+            domain: None,
+        };
+        event("coordinator", 400, Known::AgentRole(role), None)
+    };
+    let task = |by: &str, id: &str, title: &str| {
+        let t = TaskCreated {
+            title: title.into(),
+            url: None,
+        };
+        event(by, 300, Known::TaskCreated(t), Some(id))
+    };
+    let plan = AskRaised {
+        context: Some(
+            "Both versions are built. Yearly first shows the lower price; monthly first is what \
+             visitors see today.\n- example.com/preview/yearly: the lower price is on top\n\
+             - example.com/preview/monthly: as it is today\nNothing is public until you choose."
+                .into(),
+        ),
+        recommendation: Some("Yearly first".into()),
+        rule: Some("product choice".into()),
+        ..ask(
+            PLAN,
+            &[
+                "Yearly first — the saving is shown next to the price",
+                "Monthly first — keep it as it is today",
+                "Something else — say what to change",
+            ],
+        )
+    };
+    let merge = AskRaised {
+        rule: Some("Merge approval".into()),
+        reference: Some("acme/shop#101".into()),
+        ..ask(MERGE, &["Yes, merge", "No, wait"])
+    };
+    let dep = Known::DepAdded(crate::event::Dep {
+        on: "task:shop/88".into(),
+    });
+    vec![
+        role("coordinator", Level::RootCoordinator),
+        role("prices-lead", Level::DomainLead),
+        role("checkout-lead", Level::DomainLead),
+        role("search-lead", Level::DomainLead),
+        task(
+            "prices-lead",
+            "task:shop/88",
+            "Compare the plans side by side",
+        ),
+        task("prices-lead", "task:shop/90", "Publish the pricing page"),
+        event("prices-lead", 290, dep, Some("task:shop/90")),
+        event(
+            "prices-lead",
+            285,
+            Known::TaskAssigned(crate::event::TaskAssigned {
+                agent: agent("prices-lead"),
+                lead: None,
+                expect: None,
+            }),
+            Some("task:shop/88"),
+        ),
+        event(
+            "coordinator",
+            295,
+            Known::GoalCreated(crate::event::GoalCreated {
+                goal: "goal:yearly-price".into(),
+                project: "shop".into(),
+                text: GOAL.into(),
+                known: None,
+                proposed: false,
+            }),
+            None,
+        ),
+        event(
+            "prices-lead",
+            292,
+            Known::TaskGoalSet(crate::event::TaskGoalSet {
+                goal: Some("goal:yearly-price".into()),
+            }),
+            Some("task:shop/88"),
+        ),
+        event(
+            "checkout-lead",
+            180,
+            Known::AskRaised(ask(BUTTON, &[])),
+            None,
+        ),
+        event(
+            "prices-lead",
+            130,
+            Known::AskRaised(plan),
+            Some("task:shop/88"),
+        ),
+        event("prices-lead", 60, Known::AskRaised(merge), None),
+        event(
+            "search-lead",
+            20,
+            Known::AskRaised(AskRaised {
+                not_urgent: true,
+                ..ask(
+                    "Delete the 2024 import files?",
+                    &["Yes, delete them", "Keep them"],
+                )
+            }),
+            None,
+        ),
+    ]
+}
+
+pub(super) fn with_agents(mut s: State) -> State {
+    for name in ["coordinator", "prices-lead", "checkout-lead", "search-lead"] {
+        let mut one = one_agent();
+        let mut a = one.agents.remove("agent:h/s/builder").unwrap();
+        a.host = "studio".into();
+        s.agents.insert(agent(name), a);
+    }
+    s
+}
+
+fn id_of(s: &State, question: &str) -> String {
+    let found = s.asks.iter().find(|(_, a)| a.ask().question == question);
+    found.unwrap().0.clone()
+}
+
+pub(super) async fn keys(app: &mut App, hub: &[Hub; 1], keys: &str) {
+    for c in keys.chars() {
+        let code = match c {
+            '⏎' => KeyCode::Enter,
+            '⎋' => KeyCode::Esc,
+            '↓' => KeyCode::Down,
+            '↑' => KeyCode::Up,
+            c => KeyCode::Char(c),
+        };
+        assert!(press(app, hub, code).await, "{c} ended the app");
+    }
+}
+
+/// Sends what is under way, as the main loop does between keys.
+pub(super) async fn send(app: &mut App, hub: &[Hub; 1]) {
+    let (ask, a) = question::sending(app).expect("an answer under way");
+    let got = hub[0].answer(&ask, &a.text, false).await;
+    question::answered(app, got);
+}
+
+pub(super) async fn started() -> (App, [Hub; 1]) {
+    let hub = Hub::new(with_agents(State::fold(&events())));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    (app, hub)
+}
+
+fn drawn(app: &App, hub: &[Hub; 1], w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| draw(f, app, hub, Utc::now())).unwrap();
+    let cells = term.backend().buffer().content();
+    let line = |l: &[ratatui::buffer::Cell]| l.iter().map(|c| c.symbol()).collect::<String>();
+    let lines = cells.chunks(w as usize).map(line);
+    lines.map(|l| l.trim_end().to_string() + "\n").collect()
+}
+
+fn step(app: &App) -> &At {
+    &app.open.as_ref().expect("a question open").step
+}
+
+const SIZES: [(u16, u16); 2] = [(80, 24), (120, 40)];
+
+#[tokio::test]
+async fn it_opens_on_what_waits_and_says_how_much() {
+    let (app, hub) = started().await;
+    for (w, h) in SIZES {
+        let shown = drawn(&app, &hub, w, h);
+        for want in [
+            "4 questions wait for you",
+            " 1 Inbox 4 ",
+            " 9 Usage",
+            "› Which plan should the pricing page show",
+            "Blocks work",
+            "Not urgent",
+            "prices-lead",
+            "1  Yearly first · the saving is shown next to the price   recommended",
+            "For: Visitors see what a plan costs in a year",
+            "Enter open and answer",
+            "? all keys",
+            "q quit",
+        ] {
+            assert!(shown.contains(want), "{w}x{h} lacks {want:?}\n{shown}");
+        }
+        assert!(
+            !shown.contains("alarm") && !shown.contains("demo"),
+            "{shown}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_promised_before_the_fleet_was_read() {
+    let hub = Hub::new(State::default());
+    let mut app = App::new();
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Reading the fleet") && !shown.contains("waits for you"));
+    app.instances = vec![summary(
+        "demo".into(),
+        &Err(anyhow::anyhow!("")),
+        Utc::now(),
+    )];
+    loaded(
+        &mut app,
+        0,
+        Err(anyhow::anyhow!("no route to the hub")),
+        Utc::now(),
+    );
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("cannot be read") && shown.contains("no route to the hub"));
+    assert!(!shown.contains("waits for you"), "{shown}");
+    refresh(&mut app, &hub).await;
+    assert!(drawn(&app, &hub, 80, 24).contains("No question waits for you."));
+}
+
+#[tokio::test]
+async fn an_option_goes_out_in_three_presses_and_once() {
+    let (mut app, hub) = started().await;
+    keys(&mut app, &hub, "⏎").await;
+    for (w, h) in SIZES {
+        let shown = drawn(&app, &hub, w, h);
+        for want in [
+            "Inbox › question 1 of 4",
+            "prices-lead asks you, 2h ago · blocks work",
+            "For: Visitors see what a plan costs in a year",
+            "- example.com/preview/monthly: as it is today",
+            "3  Something else",
+            "w  Answer in your own words",
+            "n next question",
+            "Esc back",
+        ] {
+            assert!(shown.contains(want), "{w}x{h} lacks {want:?}\n{shown}");
+        }
+        assert!(!shown.contains("Approve"), "not a merge card\n{shown}");
+    }
+    keys(&mut app, &hub, "1").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    let asked = "Send “Yearly first” to prices-lead?   y send   any other key do not send";
+    assert!(shown.contains(asked), "{shown}");
+    assert!(hub[0].got().is_empty(), "nothing goes before y");
+    // Each y after the first finds nothing to send.
+    keys(&mut app, &hub, "yyy1y").await;
+    assert!(drawn(&app, &hub, 80, 24).contains("Sending to prices-lead"));
+    send(&mut app, &hub).await;
+    keys(&mut app, &hub, "y1yyw").await;
+    assert!(question::sending(&app).is_none());
+    assert!(drawn(&app, &hub, 80, 24).contains("Sent to prices-lead."));
+    let sent = "Yearly first — the saving is shown next to the price";
+    assert_eq!(hub[0].got(), [(sent.to_string(), false)]);
+}
+
+#[tokio::test]
+async fn any_other_key_sends_nothing() {
+    let (mut app, hub) = started().await;
+    for other in ["n", "Y", "⏎", "⎋", "2", "q"] {
+        keys(&mut app, &hub, "⏎1").await;
+        assert!(matches!(step(&app), At::Asking(_)));
+        keys(&mut app, &hub, other).await;
+        assert_eq!(*step(&app), At::Reading, "{other}");
+        keys(&mut app, &hub, "⎋").await;
+        assert!(app.open.is_none());
+    }
+    assert!(hub[0].got().is_empty());
+}
+
+#[tokio::test]
+async fn an_option_that_asks_for_words_is_never_sent_bare() {
+    let (mut app, hub) = started().await;
+    keys(&mut app, &hub, "⏎3").await;
+    assert!(matches!(step(&app), At::Writing(Some(_))));
+    keys(&mut app, &hub, "⏎").await;
+    assert!(matches!(step(&app), At::Writing(_)), "no words yet");
+    keys(&mut app, &hub, "both, 1 and 2⏎").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("both, 1 and 2” to prices-lead?"), "{shown}");
+    keys(&mut app, &hub, "y").await;
+    send(&mut app, &hub).await;
+    let sent = "Something else — say what to change — both, 1 and 2";
+    assert_eq!(hub[0].got(), [(sent.to_string(), false)]);
+}
+
+#[tokio::test]
+async fn words_stay_in_the_field_when_they_do_not_go_out() {
+    let (mut app, hub) = started().await;
+    keys(&mut app, &hub, "⏎wYearly, but larger⏎y").await;
+    *hub[0].refuses.lock().unwrap() = Some(
+        crate::client::Refused {
+            status: reqwest::StatusCode::CONFLICT,
+            message: "it is passed on".into(),
+        }
+        .into(),
+    );
+    send(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Not sent: it is passed on."), "{shown}");
+    assert!(shown.contains("Your words: Yearly, but larger█"), "{shown}");
+    // Left and opened again, they are still there; so they are after a no.
+    keys(&mut app, &hub, "⎋⎋⏎w").await;
+    assert!(drawn(&app, &hub, 80, 24).contains("Your words: Yearly, but larger█"));
+    keys(&mut app, &hub, "⏎n").await;
+    assert_eq!(app.open.as_ref().unwrap().words, "Yearly, but larger");
+    assert_eq!(hub[0].got().len(), 1);
+}
+
+#[tokio::test]
+async fn a_lost_reply_is_not_called_a_refusal() {
+    let (mut app, hub) = started().await;
+    // A server that takes the request and says nothing.
+    let deaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", deaf.local_addr().unwrap());
+    let get = |at: String| {
+        let http = reqwest::Client::new();
+        async move {
+            let sent = http.get(at).timeout(Duration::from_millis(50)).send().await;
+            anyhow::Error::from(sent.unwrap_err())
+        }
+    };
+    for (e, want) in [
+        (get(at.clone()).await, "Not confirmed as sent"),
+        (
+            {
+                drop(deaf);
+                get(at).await
+            },
+            "Not sent",
+        ),
+    ] {
+        keys(&mut app, &hub, "⏎1y").await;
+        *hub[0].refuses.lock().unwrap() = Some(e);
+        send(&mut app, &hub).await;
+        let shown = drawn(&app, &hub, 80, 24);
+        assert!(shown.contains(want), "{want}\n{shown}");
+        assert_eq!(*step(&app), At::Reading, "it can be picked again");
+        keys(&mut app, &hub, "⎋").await;
+    }
+}
+
+#[tokio::test]
+async fn an_answer_given_or_a_question_taken_back_meanwhile_stops_the_send() {
+    let base = events();
+    let plan = (base
+        .iter()
+        .find(|e| e.id == id_of(&State::fold(&base), PLAN)))
+    .unwrap();
+    let after = |body: Known, kind: ActorKind, by: &str| {
+        let actor = Actor {
+            kind,
+            id: by.into(),
+        };
+        let e = Envelope::new(actor, "shop", body).re(&plan.id).into_event();
+        let all: Vec<Event> = base.iter().cloned().chain([e]).collect();
+        with_agents(State::fold(&all))
+    };
+    let held = after(
+        Known::AnswerHeld(
+            serde_json::from_value::<AnswerHeld>(serde_json::json!({
+                "answer": "Monthly first", "press": "p1", "until": Utc::now() + chrono::Duration::seconds(5),
+            }))
+            .unwrap(),
+        ),
+        ActorKind::Human,
+        crate::event::BOARD_ACTOR,
+    );
+    let answered = after(
+        Known::AskAnswered(
+            serde_json::from_value::<AskAnswered>(serde_json::json!({
+                "answer": "Monthly first", "msg": "m1",
+            }))
+            .unwrap(),
+        ),
+        ActorKind::Human,
+        crate::event::BOARD_ACTOR,
+    );
+    let withdrawn = after(
+        Known::AskWithdrawn(
+            serde_json::from_value::<AskWithdrawn>(serde_json::json!({
+                "reason": "decided",
+            }))
+            .unwrap(),
+        ),
+        ActorKind::Agent,
+        &agent("prices-lead"),
+    );
+    for (now, want) in [
+        (held, "Nothing sent: it is already answered."),
+        (answered, "Nothing sent: it is already answered."),
+        (withdrawn, "Nothing sent: this question no longer waits"),
+    ] {
+        let hub = Hub::new(with_agents(State::fold(&base)));
+        let mut app = App::new();
+        refresh(&mut app, &hub).await;
+        keys(&mut app, &hub, "⏎1").await;
+        *hub[0].state.lock().unwrap() = now;
+        refresh(&mut app, &hub).await;
+        let shown = drawn(&app, &hub, 80, 24);
+        assert!(shown.contains(PLAN), "the same question stays\n{shown}");
+        keys(&mut app, &hub, "y").await;
+        assert!(question::sending(&app).is_none(), "{want}");
+        let shown = drawn(&app, &hub, 80, 24);
+        assert!(shown.contains(want), "{want}\n{shown}");
+        assert!(hub[0].got().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_long_question_scrolls_to_its_last_line() {
+    let long: Vec<String> = (0..40).map(|n| format!("- fact {n}")).collect();
+    let raised = Known::AskRaised(AskRaised {
+        context: Some(long.join("\n")),
+        ..ask("Long?", &["First", "Last one"])
+    });
+    let hub = Hub::new(State::fold(&[event("prices-lead", 5, raised, None)]));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    keys(&mut app, &hub, "⏎").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(
+        shown.contains("↓ more below") && !shown.contains("Last one"),
+        "{shown}"
+    );
+    for _ in 0..60 {
+        keys(&mut app, &hub, "↓").await;
+        drawn(&app, &hub, 80, 24);
+    }
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(
+        shown.contains("2  Last one") && !shown.contains("more below"),
+        "{shown}"
+    );
+    keys(&mut app, &hub, "↑").await;
+    assert!(
+        drawn(&app, &hub, 80, 24).contains("more below"),
+        "one press is one line"
+    );
+}
+
+#[tokio::test]
+async fn n_goes_on_and_esc_goes_back_and_never_ends_the_app() {
+    let (mut app, hub) = started().await;
+    keys(&mut app, &hub, "⏎n").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(
+        shown.contains(BUTTON) && shown.contains("question 2 of 4"),
+        "{shown}"
+    );
+    keys(&mut app, &hub, "nnn").await;
+    assert!(
+        drawn(&app, &hub, 80, 24).contains(PLAN),
+        "round to the first"
+    );
+    keys(&mut app, &hub, "n⎋").await;
+    assert_eq!(app.chosen(), Some(id_of(&app.state, BUTTON)));
+    keys(&mut app, &hub, "⎋⎋").await;
+    assert!(app.open.is_none() && app.tab == Tab::Inbox);
+    assert!(!press(&mut app, &hub, KeyCode::Char('q')).await);
+}
+
+#[tokio::test]
+async fn nothing_opens_over_a_question() {
+    // A command that ends with a longer output, or a spawn behind `y`, waits for `o`.
+    let (mut app, hub) = started().await;
+    keys(&mut app, &hub, "⏎1").await;
+    let done = Done {
+        args: w2("spawn o/r#5 --dry-run"),
+        ok: true,
+        out: "one\ntwo\n".into(),
+        then: Some(w2("spawn o/r#5")),
+        on: None,
+        at: 0,
+    };
+    finished(&mut app, done);
+    assert!(matches!(app.mode, Mode::Normal) && app.jobs.is_empty());
+    keys(&mut app, &hub, "y").await;
+    assert!(app.jobs.is_empty() && question::sending(&app).is_some());
+}
+
+#[tokio::test]
+async fn a_line_end_in_pasted_words_sends_nothing() {
+    let (mut app, hub) = started().await;
+    keys(&mut app, &hub, "⏎w").await;
+    question::paste(&mut app, "one\ny\r\ntwo");
+    assert!(matches!(step(&app), At::Writing(_)));
+    assert_eq!(app.open.as_ref().unwrap().words, "one y two");
+}
+
+/// The transition table: from each step, the moves it takes; every other is refused.
+#[test]
+fn the_steps_of_an_answer() {
+    use question::Move;
+    let (app, a) = {
+        let mut app = App {
+            state: with_agents(State::fold(&events())),
+            ..App::new()
+        };
+        let first = app.state.inbox_ordered().remove(0);
+        question::open(&mut app, first);
+        question::key(&mut app, KeyCode::Char('1'));
+        let At::Asking(a) = step(&app).clone() else {
+            panic!("not asked back")
+        };
+        (app, a)
+    };
+    drop(app);
+    let moves = || {
+        [
+            Move::Pick(a.clone()),
+            Move::Write(None),
+            Move::Say(a.clone()),
+            Move::Yes,
+            Move::No,
+            Move::Sent,
+            Move::Failed,
+        ]
+    };
+    for (from, takes) in [
+        (At::Reading, [true, true, false, false, false, false, false]),
+        (
+            At::Writing(None),
+            [false, false, true, false, true, false, false],
+        ),
+        (
+            At::Asking(a.clone()),
+            [false, false, false, true, true, false, false],
+        ),
+        (
+            At::Sending(a.clone()),
+            [false, false, false, false, false, true, true],
+        ),
+        (At::Sent(a.clone()), [false; 7]),
+    ] {
+        let taken = moves().map(|m| from.next(m).is_some());
+        assert_eq!(taken, takes, "{from:?}");
+    }
+}
+
+/// The examples of `needsNote` in the board's own test hold here too.
+#[test]
+fn the_board_and_the_terminal_ask_for_words_on_the_same_options() {
+    let test = include_str!("../../../web/test/inbox.test.ts");
+    let listed = |name: &str| -> Vec<String> {
+        let from = &test[test.find(name).unwrap()..];
+        let from = &from[from.find("for (const option of [").unwrap()..];
+        let list = &from[..from.find("\n  ])").unwrap()];
+        let line = |l: &str| Some(l.trim().strip_prefix('\'')?.strip_suffix("',")?.to_string());
+        list.lines().filter_map(line).collect()
+    };
+    let bare = State::fold(&events());
+    let a = bare.asks[&id_of(&bare, BUTTON)].ask();
+    let (needs, plain) = (
+        listed("an option that asks for a note needs one"),
+        listed("a plain pick needs none"),
+    );
+    assert!(needs.len() > 10 && plain.len() > 10);
+    for o in &needs {
+        assert!(needs_words(a, o), "needs words: {o}");
+    }
+    for o in &plain {
+        assert!(!needs_words(a, o), "a plain pick: {o}");
+    }
+    let marked = crate::state::Ask {
+        note_options: vec!["Yes".into()],
+        ..a.clone()
+    };
+    assert!(needs_words(&marked, "Yes") && !needs_words(a, "Yes"));
+}
+
+#[test]
+fn the_words_are_the_boards() {
+    let page = [
+        include_str!("../../../web/src/PhoneInbox.tsx"),
+        include_str!("../../../web/src/inbox.ts"),
+    ]
+    .concat();
+    for word in [BLOCKS, NOT_URGENT, ANSWERED, WHY_YOU] {
+        assert!(page.contains(word), "the board does not say {word:?}");
+    }
+}
+
+#[tokio::test]
+async fn red_is_only_what_the_person_alone_can_fix() {
+    let (mut app, hub) = started().await;
+    let found = |kind| crate::doctor::finding(kind, "studio:1", "detail".into());
+    let red = |app: &App| {
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| draw(f, app, &hub, Utc::now())).unwrap();
+        let cells = term.backend().buffer().content().to_vec();
+        let red = cells.iter().filter(|c| c.fg == Color::Red);
+        red.map(|c| c.symbol()).collect::<String>()
+    };
+    app.found = ["hung", "orphan", "duplicate", "breach"]
+        .map(found)
+        .to_vec();
+    for (tab, name) in TABS {
+        app.tab = tab;
+        assert_eq!(red(&app), "", "{name}");
+    }
+    app.tab = Tab::Inbox;
+    app.found.push(found("battery"));
+    assert_eq!(red(&app), "1 alarm only you can fix");
+}
+
+/// Reads on a light and on a dark ground: no cell has a fixed colour, and only the chosen row
+/// and the tab on screen are swapped.
+#[tokio::test]
+async fn no_tab_has_a_ground_of_its_own() {
+    let (mut app, hub) = started().await;
+    app.found = findings(&app.state, Utc::now());
+    for (tab, name) in TABS {
+        app.tab = tab;
+        for (w, h) in SIZES {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, &app, &hub, Utc::now())).unwrap();
+            for c in term.backend().buffer().content() {
+                assert_eq!(c.bg, Color::Reset, "{name}");
+                assert!(!matches!(
+                    c.fg,
+                    Color::Indexed(_) | Color::Black | Color::White
+                ));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn agents_and_tasks_begin_with_what_is_blocked_and_a_refresh_keeps_the_choice() {
+    let (mut app, hub) = started().await;
+    let set = |s: &mut State, name: &str, to: AgentState| {
+        s.agents.get_mut(&agent(name)).unwrap().state = to;
+    };
+    {
+        let mut s = hub[0].state.lock().unwrap();
+        set(&mut s, "checkout-lead", AgentState::Idle);
+        set(&mut s, "search-lead", AgentState::Blocked);
+    }
+    refresh(&mut app, &hub).await;
+    let order = |app: &App, tab| {
+        let ids = app.ids(tab).into_iter();
+        ids.map(|id| short(&id).to_string()).collect::<Vec<_>>()
+    };
+    let want = ["search-lead", "coordinator", "prices-lead", "checkout-lead"];
+    assert_eq!(order(&app, Tab::Agents), want);
+    let tasks = app.ids(Tab::Tasks);
+    assert_eq!(
+        tasks,
+        ["task:shop/90", "task:shop/88"],
+        "the blocked one first"
+    );
+
+    // The choice stays on the agent when it moves, and the key still means it.
+    app.tab = Tab::Agents;
+    assert!(app.choose(Tab::Agents, &agent("prices-lead")));
+    set(
+        &mut hub[0].state.lock().unwrap(),
+        "prices-lead",
+        AgentState::Blocked,
+    );
+    refresh(&mut app, &hub).await;
+    assert_eq!(order(&app, Tab::Agents)[0], "prices-lead");
+    assert_eq!(app.chosen(), Some(agent("prices-lead")));
+    keys(&mut app, &hub, "t").await;
+    assert!(matches!(&app.mode, Mode::Input(Input::Tell(a), _) if *a == agent("prices-lead")));
+    app.mode = Mode::Normal;
+    for (w, wide) in [(80, false), (120, true)] {
+        let shown = drawn(&app, &hub, w, 24);
+        assert!(shown.contains("checkout-lead") && shown.contains("blocked"));
+        assert_eq!(
+            shown.contains("BRANCH") && shown.contains("HOST"),
+            wide,
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn the_help_fits_the_smallest_screen_and_names_every_tab() {
+    let shown = drawn(
+        &App {
+            mode: Mode::Help,
+            ..App::new()
+        },
+        &Hub::new(State::default()),
+        80,
+        24,
+    );
+    for line in HELP.lines() {
+        assert!(line.chars().count() <= 76, "{line}");
+        assert!(shown.contains(line.trim_end()), "cut: {line}\n{shown}");
+    }
+    for (i, (_, name)) in TABS.iter().enumerate() {
+        assert!(HELP.contains(&format!("\n{} {name}", i + 1)), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn every_footer_is_whole_and_short_at_80_columns() {
+    let (mut app, _) = started().await;
+    for (tab, name) in TABS {
+        app.tab = tab;
+        let line = footer(&app);
+        assert!(line.width() <= 80, "{name}");
+        let text = line.to_string();
+        assert!(
+            text.contains("? all keys") && text.contains("q quit"),
+            "{name}"
+        );
+        assert!(
+            line.spans
+                .iter()
+                .filter(|s| s.style.add_modifier.contains(Modifier::BOLD))
+                .count()
+                <= 5
+        );
+    }
+}
+
+#[test]
+fn an_empty_tab_says_what_is_not_there() {
+    let hub = Hub::new(State::default());
+    for (tab, want) in [
+        (Tab::Findings, "No finding."),
+        (Tab::Worktrees, "No worktree."),
+        (Tab::Tasks, "No open task."),
+        (Tab::Agents, "No agent is up."),
+    ] {
+        let mut app = App { tab, ..App::new() };
+        assert!(!drawn(&app, &hub, 80, 24).contains(want), "not read yet");
+        app.known = true;
+        assert!(drawn(&app, &hub, 80, 24).contains(want), "{want}");
+    }
+}
+
+#[test]
+fn text_is_wrapped_at_words_and_cut_with_a_mark() {
+    let line = Line::from(vec!["one two ".bold(), "three four".into()]);
+    let got: Vec<String> = wrap(&line, 10, 2).iter().map(Line::to_string).collect();
+    assert_eq!(got, ["one two", "  three", "  four"]);
+    let long: Vec<String> = (wrap(&Line::raw("a".repeat(25)), 10, 0).iter())
+        .map(Line::to_string)
+        .collect();
+    assert_eq!(long.concat(), "a".repeat(25));
+    assert!(long.iter().all(|l| l.len() <= 10));
+    assert_eq!(wrap(&Line::raw(""), 10, 0).len(), 1);
+    assert_eq!(
+        (cut("prices-lead", 7), cut("short", 7)),
+        ("prices…".into(), "short".into())
+    );
+}

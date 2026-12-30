@@ -26,9 +26,8 @@ pub(super) fn plan(args: Vec<String>) -> Result<Plan, String> {
             dry.push("--dry-run".into());
             Plan::DryRun(dry, args)
         }
-        "ps" | "stats" | "proc" | "instances" | "state" | "ui" | "spawn" | "help" | "api" => {
-            Plan::Read(args)
-        }
+        "ps" | "stats" | "proc" | "instances" | "state" | "ui" | "spawn" | "help" | "api"
+        | "goals" => Plan::Read(args),
         _ if has("--help") || has("-h") => Plan::Read(args),
         "doctor" if !has("--apply") => Plan::Read(args),
         "task" if matches!(w(1), "ls" | "show") => Plan::Read(args),
@@ -131,7 +130,8 @@ pub(super) fn finished(app: &mut App, d: Done) {
     };
     let open = !d.ok || d.out.trim().lines().count() > 1 || out.then.is_some();
     app.last = Some(out.clone());
-    if open && matches!(app.mode, Mode::Normal) {
+    // Nothing comes between an open question and the `y` that answers it.
+    if open && app.is_free() {
         app.mode = Mode::Output(out, 0);
     }
 }
@@ -187,7 +187,10 @@ pub(super) fn complete(app: &mut App, buf: &mut String, instance: &str) {
     }
 }
 
-pub(super) const COMMANDS: [&str; 20] = [
+pub(super) const COMMANDS: [&str; 23] = [
+    "goal",
+    "goals",
+    "read",
     "task",
     "dep",
     "block",

@@ -5696,7 +5696,7 @@ when it has neither; they wrap so that none is cut off. It starts on the `--inst
 under when that one is listed; `[` and `]` switch, and the tabs then show only that instance,
 empty until its own state is read. Every action, answer and `:` command goes to the instance on
 screen (its `--instance`); its prompt and outcome start with the instance's name, its output
-title names it, and the footer lists `[ ] Instance`. A spawn's dry run keeps its spawn behind `y`
+title names it, and the footer lists `[ ] instance`. A spawn's dry run keeps its spawn behind `y`
 only while its instance is on screen. A worktree is not removed while an agent of any instance
 works in it. With one instance listed, `--all` is the single screen. Without `--all`, the screen
 is the single instance's, as above.
@@ -5704,8 +5704,12 @@ is the single instance's, as above.
 `f` focuses an agent's pane only from inside its herdr session: a pane id names a pane of one
 session.
 
-**Asks.** The Asks tab is the board's Inbox: `a` answers and `A` approves an open question
-through `POST /board/answer`, so it needs the shared token, as the board does.
+**Inbox.** The first tab is the board's Inbox. An open question is answered through
+`POST /board/answer`, so it needs the shared token, as the board does. The answer is a step at a
+time (`tui::question::Step`): read, written, asked back, sent on `y`, and only the hub's word ends
+it. While it is on its way no key does anything, and a question answered or withdrawn meanwhile is
+not answered again. A reply that never came reads "Not confirmed as sent", and the same answer sent
+again counts once.
 
 Two actions are local to the machine: removing a worktree no agent works in, and killing the
 processes left in one (only those still running there, so a reused pid is never hit).

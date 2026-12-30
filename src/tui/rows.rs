@@ -2,51 +2,93 @@
 
 use super::*;
 
-pub(super) fn agents(app: &App, now: DateTime<Utc>) -> View<'_> {
+/// Blocked first, then stuck, working and idle; by name within each.
+pub(super) fn agents_in_order(s: &State) -> Vec<(&String, &crate::state::Agent)> {
+    let mut v: Vec<_> = s.agents.iter().collect();
+    v.sort_by_key(|(id, a)| match a.state {
+        AgentState::Blocked => 0,
+        _ if s.episodes.contains_key(*id) => 1,
+        AgentState::Working => 2,
+        AgentState::Idle | AgentState::Done => 3,
+        AgentState::Unknown => 4,
+    });
+    v
+}
+
+/// Where a task that has not ended stands: `None` for one that has.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stands {
+    Blocked,
+    InWork,
+    NotStarted,
+}
+
+fn stands(s: &State, id: &str, t: &crate::state::Task) -> Option<Stands> {
+    if t.state().is_terminal() {
+        return None;
+    }
+    let held = s.blockers.values().any(|b| b.task.as_deref() == Some(id));
+    let waits =
+        (t.blocked_by.iter().filter_map(|on| s.tasks.get(on))).any(|on| !on.state().is_terminal());
+    Some(match t.state() {
+        TaskState::InputRequired => Stands::Blocked,
+        _ if held || waits => Stands::Blocked,
+        TaskState::Working => Stands::InWork,
+        _ => Stands::NotStarted,
+    })
+}
+
+/// The tasks that have not ended: blocked, in work, not started; by name within each.
+pub(super) fn tasks_in_order(s: &State) -> Vec<(&String, &crate::state::Task)> {
+    let mut v: Vec<_> = (s.tasks.iter())
+        .filter_map(|(id, t)| Some((stands(s, id, t)?, id, t)))
+        .collect();
+    v.sort_by_key(|(stands, id, _)| (*stands, *id));
+    v.into_iter().map(|(_, id, t)| (id, t)).collect()
+}
+
+/// From this width on a table shows its further columns.
+const WIDE: u16 = 120;
+
+pub(super) fn agents(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let s = &app.state;
+    let wide = width >= WIDE;
     let owned = |id: &str| {
-        s.tasks
-            .iter()
+        (s.tasks.iter())
             .find(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
-            .map(|(k, _)| short(k).to_string())
+            .map(|(k, t)| format!("{} {}", short(k), t.title))
             .unwrap_or_default()
     };
-    let rows = s
-        .agents
-        .iter()
+    let all = agents_in_order(s);
+    let rows = (all.iter())
         .map(|(id, a)| {
-            let wt = worktree_of(s, a).map(|(_, w)| w.state.branch.clone().unwrap_or_default());
-            let (cpu, mem) = a
-                .usage
-                .as_ref()
-                .map_or((String::new(), String::new()), |u| {
-                    (
-                        u.cpu_pct.map(|c| format!("{c}%")).unwrap_or_default(),
-                        u.rss_kb.map(mb).unwrap_or_default(),
-                    )
-                });
-            let n = app.findings_for(id).len();
-            let role = s.roles.get(id).map(|r| r.level.short()).unwrap_or_default();
-            let stuck = s
-                .episodes
-                .get(id)
-                .map(|st| format!("·{}", st.cause.kind().name()))
-                .unwrap_or_default();
-            Row::new(vec![
-                Cell::from(short(id).to_string()),
-                Cell::from(a.host.clone()),
-                Cell::from(format!("{}{}", state_name(a.state), stuck)).fg(agent_color(a.state)),
-                Cell::from(ago(now, a.since)),
-                Cell::from(role),
-                Cell::from(cpu),
-                Cell::from(mem),
-                Cell::from(owned(id)),
-                Cell::from(wt.unwrap_or_default()),
-                Cell::from(if n > 0 { format!("{n}") } else { String::new() }).fg(Color::Red),
-            ])
+            let state = match s.episodes.get(*id) {
+                Some(st) => format!("{}, {}", state_name(a.state), st.cause.kind().name()),
+                None => state_name(a.state),
+            };
+            let mut cells = vec![
+                Cell::from(cut(short(id), 24)),
+                Cell::from(cut(&state, 18)).style(agent_style(a.state)),
+                Cell::from(age(now, a.since)),
+            ];
+            if wide {
+                let wt = worktree_of(s, a).and_then(|(_, w)| w.state.branch.clone());
+                let role = s
+                    .roles
+                    .get(*id)
+                    .map(|r| r.level.short())
+                    .unwrap_or_default();
+                cells.extend([
+                    Cell::from(role),
+                    Cell::from(cut(&a.host, 14)),
+                    Cell::from(cut(&wt.unwrap_or_default(), 22)),
+                ]);
+            }
+            cells.push(Cell::from(owned(id)));
+            Row::new(cells)
         })
         .collect();
-    let about = match s.agents.iter().nth(app.at()) {
+    let about = match all.get(app.at()).copied() {
         None => vec![],
         Some((id, a)) => {
             let mut l = vec![Line::from(vec![
@@ -86,21 +128,17 @@ pub(super) fn agents(app: &App, now: DateTime<Utc>) -> View<'_> {
         }
     };
     (
-        vec![
-            "AGENT", "HOST", "STATE", "FOR", "ROLE", "CPU", "MEM", "TASK", "BRANCH", "!",
-        ],
-        vec![
-            Constraint::Length(18),
-            Constraint::Length(12),
-            Constraint::Length(8),
-            Constraint::Length(7),
-            Constraint::Length(9),
-            Constraint::Length(5),
-            Constraint::Length(6),
-            Constraint::Length(14),
-            Constraint::Min(16),
-            Constraint::Length(2),
-        ],
+        match wide {
+            true => vec!["AGENT", "STATE", "FOR", "ROLE", "HOST", "BRANCH", "TASK"],
+            false => vec!["AGENT", "STATE", "FOR", "TASK"],
+        },
+        match wide {
+            true => [24, 18, 5, 9, 14, 22].map(Constraint::Length).to_vec(),
+            false => [24, 18, 5].map(Constraint::Length).to_vec(),
+        }
+        .into_iter()
+        .chain([Constraint::Min(16)])
+        .collect(),
         rows,
         about,
     )
@@ -125,11 +163,7 @@ pub(super) fn outside_group(
         Some((a, b)) if note.len() > width as usize => vec![format!("{a};"), b.to_string()],
         _ => vec![note.to_string()],
     };
-    lines.extend(
-        parts
-            .into_iter()
-            .map(|p| Line::styled(p, Style::new().fg(DIM))),
-    );
+    lines.extend(parts.into_iter().map(|p| Line::styled(p, dim())));
     let room = (height as usize).saturating_sub(lines.len());
     if all.is_empty() || room == 0 {
         return Vec::new();
@@ -151,45 +185,35 @@ pub(super) fn outside_group(
     if shown < all.len() {
         lines.push(Line::styled(
             format!("  and {} more: agent-fleet ps", all.len() - shown),
-            Style::new().fg(DIM),
+            dim(),
         ));
     }
     lines
 }
 
-pub(super) fn tasks(app: &App, now: DateTime<Utc>) -> View<'_> {
+pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let s = &app.state;
-    let rows = s
-        .tasks
-        .iter()
+    let all = tasks_in_order(s);
+    // The short name says enough of the project where the room is small.
+    let name = if width >= WIDE { 34 } else { 20 };
+    let rows = (all.iter())
         .map(|(id, t)| {
-            let color = match t.state() {
-                TaskState::Working => Color::Green,
-                TaskState::InputRequired => Color::Yellow,
-                TaskState::Failed => Color::Red,
-                _ => DIM,
+            let (word, style) = match stands(s, id, t) {
+                Some(Stands::Blocked) => ("Blocked", waits()),
+                Some(Stands::InWork) => ("In work", Style::new().fg(Color::Green)),
+                _ => ("Not started", dim()),
             };
-            let blockers = s
-                .blockers
-                .values()
-                .filter(|b| b.task.as_deref() == Some(id))
-                .count();
             Row::new(vec![
-                Cell::from(id.trim_start_matches("task:").to_string()),
-                Cell::from(state_name(t.state())).fg(color),
-                Cell::from(ago(now, t.since)),
-                Cell::from(t.owner_or_finisher().map(short).unwrap_or("-").to_string()),
-                Cell::from(if blockers > 0 {
-                    blockers.to_string()
-                } else {
-                    String::new()
-                })
-                .fg(Color::Red),
+                Cell::from(cut(id.trim_start_matches("task:"), name)),
+                Cell::from(word).style(style),
+                Cell::from(age(now, t.since)),
+                Cell::from(cut(t.owner_or_finisher().map_or("-", short), 16)),
                 Cell::from(t.title.clone()),
             ])
         })
         .collect();
-    let about = s.tasks.iter().nth(app.at()).map_or(vec![], |(id, t)| {
+    let about = all.get(app.at()).map_or(vec![], |(id, t)| {
+        let id = *id;
         let mut l = vec![Line::from(vec![
             Span::styled(id.clone(), Style::new().bold()),
             Span::raw(format!(
@@ -209,7 +233,7 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>) -> View<'_> {
                     b.what,
                     b.owner.as_deref().unwrap_or("-")
                 ),
-                Style::new().fg(Color::Red),
+                waits(),
             ));
         }
         if !t.blocked_by.is_empty() {
@@ -219,13 +243,12 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>) -> View<'_> {
         l
     });
     (
-        vec!["TASK", "STATE", "FOR", "OWNER", "B", "TITLE"],
+        vec!["TASK", "STATE", "FOR", "OWNER", "TITLE"],
         vec![
-            Constraint::Length(28),
-            Constraint::Length(15),
-            Constraint::Length(7),
+            Constraint::Length(name as u16),
+            Constraint::Length(11),
+            Constraint::Length(5),
             Constraint::Length(16),
-            Constraint::Length(2),
             Constraint::Min(20),
         ],
         rows,

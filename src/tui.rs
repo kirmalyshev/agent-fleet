@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
-use ratatui::crossterm::event::{self, Event as Key, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event as Key, KeyCode, KeyEventKind,
+    KeyModifiers,
+};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -29,13 +33,16 @@ use crate::ui::ago;
 mod command;
 mod help;
 mod inbox;
+mod question;
 mod rows;
+mod text;
 mod top;
 
 use command::*;
 use help::*;
 use inbox::*;
 use rows::*;
+use text::*;
 use top::*;
 
 /// What the screen needs from the CLI: reads with a note on where they came from, and writes.
@@ -79,32 +86,30 @@ pub trait Fleet {
 const REFRESH: Duration = Duration::from_secs(2);
 /// The flow folds the log on the hub: read only while the Flow tab is shown.
 const FLOW_REFRESH: Duration = Duration::from_secs(300);
-const ZEBRA: Color = Color::Indexed(236);
-const DIM: Color = Color::Indexed(244);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Inbox,
     Agents,
     Worktrees,
     Tasks,
     Findings,
     Resources,
-    Asks,
     Hosts,
     Flow,
     Usage,
 }
 
 const TABS: [(Tab, &str); 9] = [
-    (Tab::Agents, "1 Agents"),
-    (Tab::Worktrees, "2 Worktrees"),
-    (Tab::Tasks, "3 Tasks"),
-    (Tab::Findings, "4 Findings"),
-    (Tab::Resources, "5 Resources"),
-    (Tab::Asks, "6 Asks"),
-    (Tab::Hosts, "7 Hosts"),
-    (Tab::Flow, "8 Flow"),
-    (Tab::Usage, "9 Usage"),
+    (Tab::Inbox, "Inbox"),
+    (Tab::Agents, "Agents"),
+    (Tab::Worktrees, "Worktrees"),
+    (Tab::Tasks, "Tasks"),
+    (Tab::Findings, "Findings"),
+    (Tab::Resources, "Resources"),
+    (Tab::Hosts, "Hosts"),
+    (Tab::Flow, "Flow"),
+    (Tab::Usage, "Usage"),
 ];
 
 /// An action waiting for `y`.
@@ -114,11 +119,6 @@ enum Pending {
     Task(String, Box<Known>, &'static str, Option<String>),
     /// A CLI command, run in the background.
     Run(Vec<String>),
-    Answer {
-        ask: String,
-        text: String,
-        approve: bool,
-    },
 }
 
 /// The `x` of one worktree, run between keys: the check before the question, then, after `y`,
@@ -231,7 +231,7 @@ fn stepped(app: &mut App, got: Stepped) {
         app.jobs.remove(i);
     }
     match got {
-        Stepped::Ask(ask, next) if next.at == app.on && matches!(app.mode, Mode::Normal) => {
+        Stepped::Ask(ask, next) if next.at == app.on && app.is_free() => {
             app.note = None;
             app.mode = Mode::Confirm(ask, Pending::Remove(next));
         }
@@ -267,7 +267,6 @@ fn agent_in(app: &App, host: &str, path: &str) -> bool {
 enum Input {
     Tell(String),
     Command,
-    Answer { ask: String, approve: bool },
 }
 
 /// A command's whole output, and for a spawn's dry run the spawn `y` starts.
@@ -300,6 +299,12 @@ struct Done {
 
 struct App {
     tab: Tab,
+    /// The instance on screen was read once; until then nothing is said of what waits.
+    known: bool,
+    /// The question on the whole screen.
+    open: Option<question::Open>,
+    /// Words typed for a question and not sent, by its id.
+    drafts: BTreeMap<String, String>,
     tables: [TableState; 9],
     state: State,
     found: Vec<Finding>,
@@ -338,20 +343,31 @@ fn state_name<T: serde::Serialize>(v: T) -> String {
         .unwrap_or_default()
 }
 
-fn agent_color(s: AgentState) -> Color {
+fn agent_style(s: AgentState) -> Style {
     match s {
-        AgentState::Working => Color::Green,
-        AgentState::Blocked => Color::Red,
-        AgentState::Unknown => Color::Yellow,
-        AgentState::Idle | AgentState::Done => Color::Reset,
+        AgentState::Working => Style::new().fg(Color::Green),
+        AgentState::Blocked => waits(),
+        AgentState::Unknown => dim(),
+        AgentState::Idle | AgentState::Done => Style::new(),
     }
 }
 
-fn kind_color(kind: &str) -> Color {
-    match kind {
-        "hung" | "orphan" | "duplicate" | "breach" => Color::Red,
-        "heavy" | "unpushed" | "forgotten" | "queued" | "refused" | "quota" => Color::Yellow,
-        _ => DIM,
+/// Red only where nobody but the person can fix it, as on the board.
+fn kind_style(f: &Finding) -> Style {
+    match f.kind {
+        _ if f.only_you() => alarm(),
+        "hung" | "orphan" | "duplicate" | "breach" | "heavy" | "unpushed" | "forgotten"
+        | "queued" | "refused" | "quota" => Style::new().fg(Color::Yellow),
+        _ => dim(),
+    }
+}
+
+/// How long ago in one unit: "2h", where `ago` says "2h10m".
+fn age(now: DateTime<Utc>, ts: DateTime<Utc>) -> String {
+    let s = ago(now, ts);
+    match s.split_once('h') {
+        Some((hours, _)) => format!("{hours}h"),
+        None => s,
     }
 }
 
@@ -367,7 +383,10 @@ impl App {
     fn new() -> App {
         let (tx, rx) = mpsc::channel();
         App {
-            tab: Tab::Agents,
+            tab: Tab::Inbox,
+            known: false,
+            open: None,
+            drafts: BTreeMap::new(),
             tables: Default::default(),
             state: State::default(),
             found: Vec::new(),
@@ -416,6 +435,7 @@ impl App {
         }
         self.on = (self.on + if forward { 1 } else { n - 1 }) % n;
         self.state = State::default();
+        self.known = false;
         self.found.clear();
         self.flow.clear();
         self.warn = None;
@@ -433,20 +453,62 @@ impl App {
         self.tables[self.tab as usize].selected().unwrap_or(0)
     }
 
-    fn rows(&self) -> usize {
-        match self.tab {
-            Tab::Agents => self.state.agents.len(),
-            Tab::Worktrees => self.worktree_keys().len(),
-            Tab::Tasks => self.state.tasks.len(),
-            Tab::Findings => self.found.len(),
-            Tab::Resources => {
-                self.state.resources.len() + self.state.limits.len() + self.state.quotas.len()
-            }
-            Tab::Asks => self.state.inbox().len(),
-            Tab::Hosts => self.state.hosts.len(),
-            Tab::Flow => self.flow.values().map(|f| f.waiting.len()).sum(),
-            Tab::Usage => usage_agents(&self.state).len(),
+    /// The rows of `tab` by what they are about, in the order shown. Every key acts on the one
+    /// chosen, and a refresh keeps the choice on it.
+    fn ids(&self, tab: Tab) -> Vec<String> {
+        let s = &self.state;
+        match tab {
+            Tab::Inbox => s.inbox_ordered().into_iter().map(|i| i.id).collect(),
+            Tab::Agents => (agents_in_order(s).into_iter())
+                .map(|(id, _)| id.clone())
+                .collect(),
+            Tab::Worktrees => self.worktree_keys(),
+            Tab::Tasks => (tasks_in_order(s).into_iter())
+                .map(|(id, _)| id.clone())
+                .collect(),
+            Tab::Findings => (self.found.iter())
+                .map(|f| format!("{} {}", f.kind, f.subject))
+                .collect(),
+            Tab::Resources => (s.resources.keys())
+                .chain(s.limits.keys())
+                .chain(s.quotas.keys())
+                .cloned()
+                .collect(),
+            Tab::Hosts => s.hosts.keys().cloned().collect(),
+            Tab::Flow => (self.flow.iter())
+                .flat_map(|(p, f)| f.waiting.iter().map(move |w| format!("{p}#{}", w.pr)))
+                .collect(),
+            Tab::Usage => (usage_agents(s).into_iter())
+                .map(|(id, _)| id.clone())
+                .collect(),
         }
+    }
+
+    fn rows(&self) -> usize {
+        self.ids(self.tab).len()
+    }
+
+    fn chosen(&self) -> Option<String> {
+        self.ids(self.tab).into_iter().nth(self.at())
+    }
+
+    /// Puts the choice of `tab` on the row about `id`; false: there is none.
+    fn choose(&mut self, tab: Tab, id: &str) -> bool {
+        let at = self.ids(tab).iter().position(|i| i == id);
+        if at.is_some() {
+            self.tables[tab as usize].select(at);
+        }
+        at.is_some()
+    }
+
+    /// Nothing is open that a question or an output would cover.
+    fn is_free(&self) -> bool {
+        matches!(self.mode, Mode::Normal) && self.open.is_none()
+    }
+
+    fn fresh_note(&self) -> Option<&str> {
+        let (note, at) = self.note.as_ref()?;
+        (at.elapsed() < Duration::from_secs(6)).then_some(note)
     }
 
     /// Worktrees, then orphaned directories (gone, but processes still run there).
@@ -489,7 +551,10 @@ impl App {
 /// the single-instance screen; with several (`tui --all`), `[` and `]` switch between them.
 pub async fn run<F: Fleet>(fleets: &[F], on: usize) -> Result<()> {
     let mut term = ratatui::init();
+    // Else a line end in pasted words is an `Enter`, and a `y` after it sends them.
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let result = main_loop(&mut term, fleets, on).await;
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -501,7 +566,7 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
             .map(|f| Summary {
                 name: f.instance().to_string(),
                 text: "reading".into(),
-                color: DIM,
+                style: Style::new(),
                 busy: Vec::new(),
             })
             .collect(),
@@ -512,6 +577,7 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
     let mut reading: Vec<_> = fleets.iter().map(|_| None).collect();
     let mut flowing = None;
     let mut removing = None;
+    let mut answering = None;
     let mut flow_at: Option<(usize, Instant)> = None;
     loop {
         if flowing.is_none()
@@ -546,6 +612,18 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
             removing = None;
             stepped(&mut app, got);
         }
+        if answering.is_none()
+            && let Some((ask, a)) = question::sending(&app)
+        {
+            let fleet = &fleets[app.on];
+            answering = Some(Box::pin(
+                async move { fleet.answer(&ask, &a.text, false).await },
+            ));
+        }
+        if let Some(got) = answering.as_mut().and_then(|f| f.now_or_never()) {
+            answering = None;
+            question::answered(&mut app, got);
+        }
         if app.loaded.is_none_or(|t| t.elapsed() >= REFRESH) {
             app.loaded = Some(Instant::now());
             for (r, f) in reading.iter_mut().zip(fleets) {
@@ -565,8 +643,13 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        let Key::Key(k) = event::read()? else {
-            continue;
+        let k = match event::read()? {
+            Key::Key(k) => k,
+            Key::Paste(text) => {
+                question::paste(&mut app, &text);
+                continue;
+            }
+            _ => continue,
         };
         if k.kind != KeyEventKind::Press {
             continue;
@@ -609,26 +692,33 @@ fn loaded(app: &mut App, i: usize, got: Result<(State, Option<String>)>, now: Da
     if i != app.on {
         return;
     }
+    let chosen = TABS.map(|(tab, _)| {
+        let at = app.tables[tab as usize].selected();
+        (tab, at.and_then(|at| app.ids(tab).into_iter().nth(at)))
+    });
     match got {
         Ok((s, warn)) => {
             app.found = findings(&s, now);
+            // What only the person can fix comes first.
+            app.found.sort_by_key(|f| !f.only_you());
             app.state = s;
             app.warn = warn;
+            app.known = true;
         }
         Err(e) => app.warn = Some(format!("{e:#}")),
     }
-    for tab in TABS.map(|(t, _)| t) {
-        let saved = app.tab;
-        app.tab = tab;
-        let n = app.rows();
+    for (tab, id) in chosen {
+        if id.is_some_and(|id| app.choose(tab, &id)) {
+            continue;
+        }
+        let n = app.ids(tab).len();
         let t = &mut app.tables[tab as usize];
-        t.select(if n == 0 {
-            None
-        } else {
-            Some(t.selected().unwrap_or(0).min(n - 1))
+        t.select(match n {
+            0 => None,
+            n => Some(t.selected().unwrap_or(0).min(n - 1)),
         });
-        app.tab = saved;
     }
+    question::refreshed(app);
 }
 
 /// Handles a key in any mode; every action goes to the instance on screen. `false` quits.
@@ -685,6 +775,7 @@ async fn press<F: Fleet>(app: &mut App, fleets: &[F], code: KeyCode) -> bool {
             }
             _ => app.mode = Mode::Input(what, buf),
         },
+        Mode::Normal if app.open.is_some() => question::key(app, code),
         Mode::Normal if app.multi() && matches!(code, KeyCode::Char('[' | ']')) => {
             app.switch(code == KeyCode::Char(']'))
         }
@@ -717,13 +808,6 @@ fn entered(app: &mut App, fleet: &impl Fleet, what: Input, buf: String) {
                 Pending::Run(args.to_vec()),
             );
         }
-        Input::Answer { ask, approve } => {
-            let verb = if approve { "approve" } else { "answer" };
-            app.mode = Mode::Confirm(
-                format!("{verb} {}: {text}?", short(&ask)),
-                Pending::Answer { ask, text, approve },
-            );
-        }
         Input::Command => match words(&text).and_then(plan) {
             Err(e) => app.say(e),
             Ok(Plan::Read(args)) => start(app, fleet, args, None),
@@ -738,7 +822,7 @@ fn entered(app: &mut App, fleet: &impl Fleet, what: Input, buf: String) {
 /// Handles a key in the normal mode. `false` quits.
 async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
     match code {
-        KeyCode::Char('q') | KeyCode::Esc => return false,
+        KeyCode::Char('q') => return false,
         KeyCode::Char('?') => app.mode = Mode::Help,
         KeyCode::Down | KeyCode::Char('j') => app.select(1),
         KeyCode::Up | KeyCode::Char('k') => app.select(-1),
@@ -753,6 +837,11 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
         }
         KeyCode::Char(c @ '1'..='9') => app.tab = TABS[(c as u8 - b'1') as usize].0,
         KeyCode::Enter if app.tab == Tab::Findings => jump(app),
+        KeyCode::Enter if app.tab == Tab::Inbox => {
+            if let Some(item) = app.state.inbox_ordered().into_iter().nth(app.at()) {
+                question::open(app, item);
+            }
+        }
         KeyCode::Char(c) => action(app, c, fleet).await,
         _ => {}
     }
@@ -770,34 +859,25 @@ fn jump(app: &mut App) {
         .next()
         .unwrap_or_default()
         .to_string();
-    if let Some(i) = app.state.agents.keys().position(|a| *a == subject) {
-        app.tab = Tab::Agents;
-        app.tables[Tab::Agents as usize].select(Some(i));
-    } else if let Some(i) = app.worktree_keys().iter().position(|k| *k == subject) {
-        app.tab = Tab::Worktrees;
-        app.tables[Tab::Worktrees as usize].select(Some(i));
-    } else if let Some(i) = (app.state.resources.keys())
-        .chain(app.state.limits.keys())
-        .chain(app.state.quotas.keys())
-        .position(|k| *k == subject)
-    {
-        app.tab = Tab::Resources;
-        app.tables[Tab::Resources as usize].select(Some(i));
+    for tab in [Tab::Agents, Tab::Worktrees, Tab::Resources] {
+        if app.choose(tab, &subject) {
+            app.tab = tab;
+            return;
+        }
     }
+    app.say("It is about nothing in these tabs.");
 }
 
 async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     let at = app.at();
     match (app.tab, c) {
         (Tab::Agents, 't') => {
-            let agent = app.state.agents.keys().nth(at).cloned();
-            if let Some(agent) = agent {
+            if let Some(agent) = app.chosen() {
                 app.mode = Mode::Input(Input::Tell(agent.clone()), String::new());
             }
         }
         (Tab::Agents, 'R' | 'H') => {
-            let agent = app.state.agents.keys().nth(at).cloned();
-            if let Some(agent) = agent {
+            if let Some(agent) = app.chosen() {
                 let a = short(&agent);
                 command(
                     app,
@@ -811,7 +891,8 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
         }
         (Tab::Tasks, 'n') => command(app, "task add "),
         (Tab::Tasks, 'a' | 'b' | 'B' | 'p' | 'P') => {
-            let Some((task, t)) = app.state.tasks.iter().nth(at) else {
+            let chosen = app.chosen();
+            let Some((task, t)) = chosen.and_then(|id| app.state.tasks.get_key_value(&id)) else {
                 return;
             };
             let blocker = app
@@ -864,28 +945,20 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                 Pending::Run(args.to_vec()),
             );
         }
-        (Tab::Asks, 'a' | 'A') => {
-            let Some(item) = app.state.inbox_ordered().into_iter().nth(at) else {
-                return;
-            };
-            if item.answer.is_some() {
-                return app.say("answered — change it on the board");
-            }
-            let what = Input::Answer {
-                ask: item.id,
-                approve: c == 'A',
-            };
-            app.mode = Mode::Input(what, String::new());
-        }
         (Tab::Agents, 'f') => {
-            let Some((id, a)) = app.state.agents.iter().nth(at) else {
+            let chosen = app.chosen();
+            let Some((id, a)) = chosen
+                .and_then(|id| Some((app.state.agents.get(&id)?, id)))
+                .map(|(a, id)| (id, a))
+            else {
                 return;
             };
-            let msg = focus(fleet, id, &a.host, a.pane.as_deref()).await;
+            let msg = focus(fleet, &id, &a.host, a.pane.as_deref()).await;
             app.say(msg);
         }
         (Tab::Tasks, 'd' | 'x' | 'u') => {
-            let Some((task, t)) = app.state.tasks.iter().nth(at) else {
+            let chosen = app.chosen();
+            let Some((task, t)) = chosen.and_then(|id| app.state.tasks.get_key_value(&id)) else {
                 return;
             };
             let (task, attempt) = (task.clone(), t.attempt().map(str::to_string));
@@ -1004,10 +1077,6 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
             Err(e) => format!("{verb} failed: {e:#}"),
         },
         Pending::Run(_) => unreachable!("runs in the background"),
-        Pending::Answer { ask, text, approve } => match fleet.answer(&ask, &text, approve).await {
-            Ok(id) => format!("answered {}: {id}", short(&ask)),
-            Err(e) => format!("answer failed: {e:#}"),
-        },
         Pending::Remove(_) => unreachable!("runs between keys"),
     }
 }
@@ -1118,106 +1187,107 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
 }
 
 fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
-    let fleet = &fleets[app.on];
-    let alerts: Vec<&Finding> = app
-        .found
-        .iter()
-        .filter(|f| matches!(f.kind, "orphan" | "hung" | "duplicate" | "breach"))
-        .take(3)
-        .collect();
-    let strip = strip(app, f.area().width as usize);
-    let [head, alert, tabs, table, detail, foot] = Layout::vertical([
-        Constraint::Length(1 + strip.len() as u16),
-        Constraint::Length(alerts.len() as u16 + u16::from(app.warn.is_some())),
-        Constraint::Length(2),
-        Constraint::Min(5),
-        Constraint::Length(7),
-        Constraint::Length(2),
-    ])
-    .areas(f.area());
+    let on = app.label(fleets[app.on].instance());
+    match &app.open {
+        Some(o) => question::draw_open(f, app, o, &on, now),
+        None => draw_tabs(f, app, &on, fleets[app.on].instance(), now),
+    }
+    match &app.mode {
+        Mode::Help => help(f),
+        Mode::Output(out, scroll) => output(f, out, *scroll),
+        _ => {}
+    }
+}
 
-    let s = &app.state;
-    let working = s
-        .agents
-        .values()
-        .filter(|a| a.state == AgentState::Working)
-        .count();
-    let open = s
-        .tasks
-        .values()
-        .filter(|t| !t.state().is_terminal())
-        .count();
-    let summary = Line::from(vec![
-        Span::styled(
-            format!("agent-fleet {}", fleet.instance()),
-            Style::new().bold(),
-        ),
-        Span::raw(format!(
-            " · {} · {} agents, {working} working · {open} open tasks · {} worktrees · ",
-            fleet.hub(),
-            s.agents.len(),
-            s.worktrees.len()
-        )),
-        Span::styled(
-            format!("{} findings", app.found.len()),
-            Style::new().fg(if app.found.is_empty() {
-                Color::Green
-            } else {
-                Color::Yellow
-            }),
-        ),
-        Span::raw(format!(
-            " · {} undelivered · {} unread",
-            s.msgs().len(),
-            s.unread().len()
-        )),
-    ]);
-    let mut top = vec![summary];
-    top.extend(strip);
-    f.render_widget(Paragraph::new(top), head);
+/// The lines under the tabs: what is asked or typed, else what just happened, and the keys.
+fn foot(app: &App, on: &str) -> Vec<Line<'static>> {
+    match &app.mode {
+        Mode::Confirm(q, _) => {
+            let mut line = vec![Span::styled(format!("{on}{q}   "), waits())];
+            line.extend(keys_line(&[("y", "yes"), ("any other key", "no")]).spans);
+            vec![Line::from(line)]
+        }
+        Mode::Input(what, buf) => {
+            let (prompt, keys) = match what {
+                Input::Tell(agent) => (
+                    format!("tell {}: ", short(agent)),
+                    vec![("Enter", "send"), ("Esc", "cancel")],
+                ),
+                Input::Command => (
+                    ":".to_string(),
+                    vec![("Tab", "complete"), ("Enter", "run"), ("Esc", "cancel")],
+                ),
+            };
+            let note = app.note.as_ref().filter(|_| matches!(what, Input::Command));
+            let mut lines = vec![Line::from(vec![
+                Span::styled(format!("{on}{prompt}"), Style::new().bold()),
+                Span::raw(buf.clone()),
+                Span::styled("█", dim()),
+            ])];
+            lines.extend(note.map(|(n, _)| Line::raw(n.clone())));
+            lines.push(keys_line(&keys));
+            lines
+        }
+        _ => {
+            let mut lines = Vec::new();
+            if !app.jobs.is_empty() {
+                lines.push(Line::raw(format!("running: {}", app.jobs.join(" · "))));
+            }
+            lines.extend(app.fresh_note().map(|n| Line::raw(n.to_string())));
+            lines.push(footer(app));
+            lines
+        }
+    }
+}
 
-    let mut lines: Vec<Line> = Vec::new();
+fn draw_tabs(f: &mut Frame, app: &App, on: &str, instance: &str, now: DateTime<Utc>) {
+    let area = f.area();
+    let width = area.width as usize;
+    let mut top = vec![headline(app, instance)];
+    top.extend(strip(app, width));
     if let Some(w) = &app.warn {
-        lines.push(Line::styled(w.clone(), Style::new().fg(Color::Yellow)));
+        top.extend(
+            wrap(&Line::styled(w.clone(), waits()), width, 0)
+                .into_iter()
+                .take(2),
+        );
     }
-    for a in &alerts {
-        lines.push(Line::styled(
-            format!("{}: {} · {}", a.kind, home(&a.subject), a.detail),
-            Style::new().fg(Color::Red),
-        ));
-    }
-    f.render_widget(Paragraph::new(lines), alert);
-
-    let tab_line = Line::from(
-        TABS.iter()
-            .flat_map(|(t, name)| {
-                let style = if *t == app.tab {
-                    Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-                } else {
-                    Style::new().fg(DIM)
-                };
-                [Span::styled(format!(" {name} "), style), Span::raw("  ")]
-            })
-            .collect::<Vec<_>>(),
-    );
-    f.render_widget(Paragraph::new(vec![Line::raw(""), tab_line]), tabs);
+    top.extend(tab_lines(app, width));
+    top.push(Line::raw(""));
+    let rule = || Line::styled("─".repeat(width), dim());
+    let mut low = vec![rule()];
+    let under = foot(app, on);
+    low.extend(under.iter().flat_map(|l| wrap(l, width, 0)));
+    let most = (area.height as usize / 3).max(3);
+    low.truncate(most);
 
     let (header, widths, rows, about) = match app.tab {
-        Tab::Agents => agents(app, now),
+        Tab::Inbox => inbox(app, now, area.width),
+        Tab::Agents => agents(app, now, area.width),
         Tab::Worktrees => worktrees(app, now),
-        Tab::Tasks => tasks(app, now),
+        Tab::Tasks => tasks(app, now, area.width),
         Tab::Findings => found(app),
         Tab::Resources => resources(app, now),
-        Tab::Asks => asks(app, now),
         Tab::Hosts => hosts(app, now),
         Tab::Flow => flow(app),
         Tab::Usage => usage(app, now),
     };
-    let rows: Vec<Row> = rows
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| if i % 2 == 1 { r.bg(ZEBRA) } else { r })
-        .collect();
+    let left = (area.height).saturating_sub((top.len() + low.len()) as u16);
+    // The Inbox gives the question all that its list does not need, and half at the least.
+    let list = match app.tab {
+        Tab::Inbox => (rows.len().max(1) as u16 + 2).min(left / 2),
+        _ => left - (left / 3).max(7).min(left / 2),
+    };
+    let [head, table, detail, bottom] = Layout::vertical([
+        Constraint::Length(top.len() as u16),
+        Constraint::Length(list),
+        Constraint::Min(0),
+        Constraint::Length(low.len() as u16),
+    ])
+    .areas(area);
+    f.render_widget(Paragraph::new(top), head);
+    f.render_widget(Paragraph::new(low), bottom);
+
     let empty = rows.is_empty();
     // The sessions outside the fleet go right under the agents, apart from the table: no
     // row of theirs can be selected, so no key reaches one.
@@ -1238,100 +1308,30 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
         f.render_widget(Paragraph::new(group), under.intersection(table));
         table.height = own;
     }
-    let t = Table::new(rows, widths)
-        .header(Row::new(header).style(Style::new().fg(DIM)))
-        .row_highlight_style(Style::new().fg(Color::Black).bg(Color::White))
-        .highlight_symbol("› ");
-    let mut ts = app.tables[app.tab as usize].clone();
-    f.render_stateful_widget(t, table.inner(ratatui::layout::Margin::new(0, 0)), &mut ts);
+    let title = match app.tab {
+        Tab::Inbox => Style::new().bold(),
+        _ => dim(),
+    };
+    // The chosen row is the terminal's own two colours, swapped, whatever its cells have.
+    let chosen = Style::new()
+        .fg(Color::Reset)
+        .bg(Color::Reset)
+        .remove_modifier(Modifier::DIM)
+        .reversed()
+        .bold();
     if empty {
-        let none = Rect {
-            y: table.y + 1,
-            height: 1,
-            ..table
-        };
-        f.render_widget(Paragraph::new("  nothing here").fg(DIM), none);
+        f.render_widget(Paragraph::new(nothing(app)), table);
+    } else {
+        let t = Table::new(rows, widths)
+            .header(Row::new(header).style(title))
+            .row_highlight_style(chosen)
+            .highlight_symbol("› ");
+        let mut ts = app.tables[app.tab as usize].clone();
+        f.render_stateful_widget(t, table, &mut ts);
     }
-
-    let rule = "─".repeat(detail.width as usize);
-    let mut text = vec![Line::styled(rule.clone(), Style::new().fg(DIM))];
+    let mut text = vec![rule()];
     text.extend(about);
     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), detail);
-
-    let on = app.label(fleet.instance());
-    let keys = match (&app.mode, app.tab) {
-        (Mode::Confirm(q, _), _) => Line::styled(
-            format!("{on}{q}  y yes · any other key no"),
-            Style::new().fg(Color::Yellow).bold(),
-        ),
-        (Mode::Input(what, buf), _) => {
-            let (prompt, hint) = match what {
-                Input::Tell(agent) => (format!("tell {}: ", short(agent)), "Enter send"),
-                Input::Command => (":".to_string(), "Tab complete · Enter run"),
-                Input::Answer { ask, approve } => (
-                    format!(
-                        "{} {}: ",
-                        if *approve { "approve" } else { "answer" },
-                        short(ask)
-                    ),
-                    "Enter send",
-                ),
-            };
-            let note = app.note.as_ref().filter(|_| matches!(what, Input::Command));
-            Line::from(vec![
-                Span::styled(format!("{on}{prompt}"), Style::new().bold()),
-                Span::raw(buf.clone()),
-                Span::styled("█", Style::new().fg(DIM)),
-                Span::styled(format!("   {hint} · Esc cancel   "), Style::new().fg(DIM)),
-                Span::styled(
-                    note.map(|(n, _)| n.clone()).unwrap_or_default(),
-                    Style::new().fg(Color::Cyan),
-                ),
-            ])
-        }
-        (_, tab) => {
-            let note = app
-                .note
-                .as_ref()
-                .filter(|(_, t)| t.elapsed() < Duration::from_secs(6))
-                .map(|(n, _)| format!("{n}   "))
-                .unwrap_or_default();
-            let jobs = if app.jobs.is_empty() {
-                String::new()
-            } else {
-                format!("running: {}   ", app.jobs.join(" · "))
-            };
-            let own = match tab {
-                Tab::Agents => "t Tell · f Focus · R Role · H Handoff · ",
-                Tab::Worktrees => "x Remove · K Kill · ",
-                Tab::Tasks => {
-                    "n New · a Assign · d Done · u Release · x Cancel · b Block · B Unblock · p/P Dep · "
-                }
-                Tab::Findings => "Enter Go to · K Kill · ",
-                Tab::Resources => "L Limit · U Unlimit · ",
-                Tab::Asks => "a Answer · A Approve · ",
-                Tab::Hosts | Tab::Flow | Tab::Usage => "",
-            };
-            let switch = if app.multi() { "[ ] Instance · " } else { "" };
-            Line::from(vec![
-                Span::styled(jobs, Style::new().fg(Color::Yellow)),
-                Span::styled(note, Style::new().fg(Color::Cyan)),
-                Span::raw(format!(
-                    "{own}: Command · S Spawn · c Coordinator · o Output · {switch}? Help · q Quit"
-                )),
-            ])
-        }
-    };
-    f.render_widget(
-        Paragraph::new(vec![Line::styled(rule, Style::new().fg(DIM)), keys]),
-        foot,
-    );
-
-    match &app.mode {
-        Mode::Help => help(f),
-        Mode::Output(out, scroll) => output(f, out, *scroll),
-        _ => {}
-    }
 }
 
 type View<'a> = (
@@ -1365,7 +1365,7 @@ fn worktrees(app: &App, now: DateTime<Utc>) -> View<'_> {
                     let n =
                         |v: u32, c: Color| {
                             Cell::from(if v > 0 { v.to_string() } else { "·".into() })
-                                .fg(if v > 0 { c } else { DIM })
+                                .fg(if v > 0 { c } else { Color::Reset })
                         };
                     Row::new(vec![
                         Cell::from(st.branch.clone().unwrap_or_else(|| "(detached)".into())),
@@ -1381,11 +1381,11 @@ fn worktrees(app: &App, now: DateTime<Utc>) -> View<'_> {
                     let p = procs
                         .unwrap_or_else(|| unreachable!("orphan keys come from worktree_procs"));
                     Row::new(vec![
-                        Cell::from("worktree gone").fg(Color::Red),
+                        Cell::from("worktree gone").fg(Color::Yellow),
                         Cell::from(""),
                         Cell::from("—"),
                         Cell::from("—"),
-                        Cell::from(ran).fg(Color::Red),
+                        Cell::from(ran).fg(Color::Yellow),
                         Cell::from("—"),
                         Cell::from(home(&p.path)),
                     ])
@@ -1480,12 +1480,21 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
             );
             Row::new(vec![
                 Cell::from(name.clone()),
-                Cell::from(load).fg(if load_bad { Color::Red } else { Color::Green }),
+                Cell::from(load).fg(if load_bad {
+                    Color::Yellow
+                } else {
+                    Color::Green
+                }),
                 Cell::from(mem),
-                Cell::from(format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total)))
-                    .fg(if disk_bad { Color::Red } else { DIM }),
+                Cell::from(format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total))).fg(
+                    if disk_bad {
+                        Color::Yellow
+                    } else {
+                        Color::Reset
+                    },
+                ),
                 Cell::from(ago(now, h.ts)),
-                Cell::from(if bad { "OVER" } else { "" }).fg(Color::Red),
+                Cell::from(if bad { "OVER" } else { "" }).fg(Color::Yellow),
             ])
         })
         .collect();
@@ -1519,7 +1528,7 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
             if !pressure.is_empty() {
                 l.push(Line::styled(
                     format!("over spawn limits: {}", pressure.join("; ")),
-                    Style::new().fg(Color::Red),
+                    waits(),
                 ));
             }
             if let Some(d) = &h.disk {
@@ -1557,7 +1566,7 @@ fn found(app: &App) -> View<'_> {
         .iter()
         .map(|f| {
             Row::new(vec![
-                Cell::from(f.kind).fg(kind_color(f.kind)),
+                Cell::from(f.kind).style(kind_style(f)),
                 Cell::from(home(&f.subject)),
                 Cell::from(f.detail.clone()),
             ])
@@ -1581,7 +1590,7 @@ fn found(app: &App) -> View<'_> {
                     "proc {pid}: {verdict}{}",
                     why.map(|w| format!(": {w}")).unwrap_or_default()
                 ),
-                Style::new().fg(DIM),
+                dim(),
             ));
         }
         l
@@ -1628,7 +1637,7 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
                 Cell::from(holder),
                 Cell::from(age),
                 Cell::from(queue).fg(if r.waiting.is_empty() {
-                    DIM
+                    Color::Reset
                 } else {
                     Color::Yellow
                 }),
@@ -1652,7 +1661,7 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
                 l.max,
                 l.resources.join(" / ")
             )),
-            Cell::from(until).fg(DIM),
+            Cell::from(until).style(dim()),
             Cell::from(String::new()),
         ])
     }));
@@ -1671,12 +1680,12 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
                 windows
             })
             .fg(if q.exhausted_at(now) {
-                Color::Red
+                Color::Yellow
             } else {
                 Color::Reset
             }),
             Cell::from(ago(now, q.read_at)),
-            Cell::from(q.plan.clone().unwrap_or_default()).fg(DIM),
+            Cell::from(q.plan.clone().unwrap_or_default()).style(dim()),
         ])
     }));
     let at = app.at();
@@ -1851,7 +1860,7 @@ fn usage(app: &App, now: DateTime<Utc>) -> View<'_> {
                 Cell::from(short(id).to_string()),
                 Cell::from(a.host.clone()),
                 Cell::from(u.rss_kb.map(mb).unwrap_or_default()).fg(if heavy {
-                    Color::Red
+                    Color::Yellow
                 } else {
                     Color::Reset
                 }),
@@ -1913,12 +1922,7 @@ fn usage(app: &App, now: DateTime<Utc>) -> View<'_> {
 fn finding_lines<'a>(app: &'a App, subject: &str) -> Vec<Line<'a>> {
     app.findings_for(subject)
         .into_iter()
-        .map(|f| {
-            Line::styled(
-                format!("{}: {}", f.kind, f.detail),
-                Style::new().fg(kind_color(f.kind)),
-            )
-        })
+        .map(|f| Line::styled(format!("{}: {}", f.kind, f.detail), kind_style(f)))
         .collect()
 }
 

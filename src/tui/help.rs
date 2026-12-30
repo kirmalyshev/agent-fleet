@@ -2,42 +2,35 @@
 
 use super::*;
 
+/// Every tab and every key, no line over 76 letters.
+pub(super) const HELP: &str = "\
+agent-fleet tui
+
+↑ ↓ or j k   move               PgUp PgDn   ten rows
+← → or 1-9   tabs               r   read again now (it does every 2 s)
+Esc   back        q   quit      [ ]   the other instance (tui --all)
+
+1 Inbox      Enter opens a question: 1-9 pick, w your own words, n next
+2 Agents     t tell, f its pane, R role, H hand over
+3 Worktrees  x remove a free one, K kill what a removed one left running
+4 Tasks      n new, a assign, d done, u release, x cancel, b block,
+             B unblock, p wait for another task, P no longer
+5 Findings   Enter goes to what it is about, K kills a hung process
+6 Resources  L add a limit, U remove the chosen one
+7 Hosts      load, memory and disk of each machine
+8 Flow       pull requests that wait for a reviewer
+9 Usage      memory and processor time of each agent
+
+:   any command of agent-fleet; Tab completes it
+S   spawn, tried first      c   tell the coordinator      o   last output
+
+Every action asks first. Any key closes this.";
+
 pub(super) fn help(f: &mut Frame) {
-    let text = vec![
-        Line::styled("agent-fleet tui", Style::new().bold()),
-        Line::raw(""),
-        Line::raw("↑↓ / j k      move            PgUp PgDn   ten rows"),
-        Line::raw("← → / 1-6     tabs            r           refresh now (it refreshes every 2 s)"),
-        Line::raw("[ ]           the previous or next instance (tui --all); actions go to it"),
-        Line::raw(""),
-        Line::raw(
-            "Agents        t tell · f focus its herdr pane · R role · H handoff --to <profile>",
-        ),
-        Line::raw(
-            "Worktrees     x remove one no agent or spawn holds (the repo's retire script, else",
-        ),
-        Line::raw("                git worktree remove) · K kill what a removed one left running"),
-        Line::raw("Tasks         n new (task add) · a assign · d done · u release · x cancel"),
-        Line::raw("              b block · B unblock · p dep add · P dep rm"),
-        Line::raw("Findings      Enter go to its subject · K kill a hung or orphaned process"),
-        Line::raw("Resources     L add a capacity rule · U remove the selected rule"),
-        Line::raw("Asks          the board's Inbox: a answer · A approve"),
-        Line::raw(""),
-        Line::raw(":             any CLI command, run as `agent-fleet <command>` (Tab completes):"),
-        Line::raw(
-            "              task, dep, block, unblock, role, spawn, handoff, tell, kill, resource,",
-        ),
-        Line::raw("              self-update, doctor --apply, stats, ui, proc <pid>, ps …"),
-        Line::raw(
-            "S spawn (its dry run first) · c tell the coordinator · o the last command's output",
-        ),
-        Line::raw(""),
-        Line::raw("Every action asks first. Findings are `agent-fleet doctor`'s."),
-        Line::raw(""),
-        Line::styled("any key closes this", Style::new().fg(DIM)),
-    ];
+    let mut text: Vec<Line> = HELP.lines().map(Line::raw).collect();
+    text[0] = Line::styled("agent-fleet tui", Style::new().bold());
     let area = f.area();
-    let w = 92.min(area.width);
+    let w = 78.min(area.width);
     let h = (text.len() as u16 + 2).min(area.height);
     let r = Rect {
         x: area.x + (area.width - w) / 2,
@@ -45,7 +38,7 @@ pub(super) fn help(f: &mut Frame) {
         width: w,
         height: h,
     };
-    f.render_widget(ratatui::widgets::Clear, r);
+    f.render_widget(ratatui::widgets::Clear, area);
     f.render_widget(
         Paragraph::new(text).block(ratatui::widgets::Block::bordered()),
         r,

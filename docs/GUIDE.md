@@ -1916,11 +1916,17 @@ first:** an older version does not see the chat and may start a second coordinat
 
 ## Watch and steer the fleet: `agent-fleet tui`
 
-`agent-fleet tui` shows the whole fleet on one screen and refreshes every 2 s. The top lines
-count agents, tasks, worktrees, findings and undelivered messages; below them, in red, up to
-three hung or orphaned processes, duplicate work or capacity breaches. Pick a tab with `1`–`7` or
-`←`/`→`, move with `↑`/`↓` or `j`/`k`, and read the selected row's details in the bottom panel.
-The footer lists the keys of the current tab; `?` shows them all, `q` quits.
+`agent-fleet tui` opens on what waits for you and refreshes every 2 s. The top line says how many
+questions wait for you and, in red, how many alarms only you can fix; everything else the fleet or
+a lead handles, and it stands under Findings. Pick a tab with `1`–`9` or `←`/`→`, move with `↑`/`↓`
+or `j`/`k`, and read the selected row's details below the list. The footer has the first keys of
+the tab; `?` shows them all, `q` quits. `Esc` goes back and never ends the screen.
+
+To answer a question: `Enter` opens it on the whole screen, `1` to `9` pick an option, `y` sends it.
+Before the `y` nothing goes out, and the line says what goes to whom; any other key sends nothing.
+`w` writes your own words, and an option that asks for words opens the field too. When the hub
+refuses or does not answer, the screen says so and your words stay in the field. `n` goes to the
+next question. There is no Undo here yet: a sent answer is changed on the board.
 
 `agent-fleet tui --all` watches every instance on this machine (`agent-fleet instances`). The
 lines under the title name each one with its agents, working agents and findings, `replica` when
@@ -1929,16 +1935,20 @@ its hub is down and its replica stands in, or `no state`; the one on screen is h
 it: its prompt starts with the instance's name. A hub that is slow or down holds up none of the
 others.
 
-![The Agents tab: state, role, CPU, memory, task and branch of each agent](images/tui-agents.png)
+![The Inbox: the questions that wait, what blocks work first, and the chosen one below](images/tui-inbox.png)
+
+![An open question: the option picked with a number, asked back before it is sent](images/tui-question.png)
 
 | Tab | Shows | Keys |
 |---|---|---|
-| 1 Agents | State, time in it, role, CPU, memory, task, branch | `t` send a message (`tell`), `f` focus its herdr pane, `R` set or clear its role, `H` hand it off (`handoff --to`) |
-| 2 Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
-| 3 Tasks | State, time in it, owner, open blockers, title | `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `p` / `P` add / remove a dependency |
-| 4 Findings | What `doctor` found: hung, orphaned, stuck or blocked work, and what `proc` says of each process | `Enter` go to the agent, worktree or resource, `K` kill a hung or orphaned process (`kill`, with its own checks) |
-| 5 Resources | Locks the hosts report, who holds and who waits, capacity rules, quotas | `L` add a capacity rule, `U` remove the selected one |
-| 6 Asks | The board's Inbox: questions from leads and the coordinator, open first, with their options | `a` answer, `A` approve |
+| 1 Inbox | The board's questions for you, in its order and words: "Blocks work" first, then the oldest, "Not urgent", "Answered" | `Enter` open; then `1`–`9` pick, `w` your own words, `n` the next one, `Esc` back |
+| 2 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch | `t` send a message (`tell`), `f` focus its herdr pane, `R` set or clear its role, `H` hand it off (`handoff --to`) |
+| 3 Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
+| 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title | `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `p` / `P` add / remove a dependency |
+| 5 Findings | What `doctor` found, what only you can fix first and in red; what `proc` says of each process | `Enter` go to the agent, worktree or resource, `K` kill a hung or orphaned process (`kill`, with its own checks) |
+| 6 Resources | Locks the hosts report, who holds and who waits, limits, quotas | `L` add a limit, `U` remove the selected one |
+| 7 Hosts | Each machine's load, memory, free disk, and whether it is over a limit | |
+| 8 Flow | The pull requests that wait for a reviewer, oldest first, and why; each project's time from ready to merged | |
 | 9 Usage | What each agent's process tree holds, heaviest first: memory, CPU, processes, sample age; the selected row's host load, memory, swap and disk | |
 | Everywhere | | `:` run any CLI command (Tab completes), `S` spawn, `c` tell the coordinator, `o` the last command's output |
 
@@ -1947,11 +1957,11 @@ CLI, with the same checks and refusals. A command that only reads (`stats`, `doc
 `ui` …) runs at once; every other asks first, and `spawn` shows its dry run first. The keys fill
 the command line from the selected row, for you to finish and run.
 
-![The Asks tab: a lead's open question with its options and recommendation](images/tui-asks.png)
+![The Agents tab: what is blocked first, then who works on what](images/tui-agents.png)
 
 ![The Worktrees tab: unpushed and uncommitted work per worktree](images/tui-worktrees.png)
 
-![The Findings tab: a hung process, its kill command and what proc says of each pid](images/tui-findings.png)
+![The Findings tab: what only you can fix first, then a hung process and its kill command](images/tui-findings.png)
 
 ![The help screen](images/tui-help.png)
 
