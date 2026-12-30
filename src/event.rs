@@ -2857,7 +2857,7 @@ pub struct AgentSignal {
     /// The agent program, e.g. `claude`; a plain string, so a new program needs no schema change.
     pub program: String,
     /// What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,
-    /// `question`, `asked` (the tool a permission is asked for), `sandbox` (why it has none; no `detail`: it has one), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,
+    /// `question`, `asked` (the tool a permission is asked for), `sandbox` (why it has none; no `detail`: it has one), `unguarded` (it asks nothing and has no guard), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,
     /// `turn_end`.
     pub signal: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

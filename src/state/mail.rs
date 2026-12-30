@@ -859,7 +859,8 @@ impl State {
         quiet: bool,
         untried: &dyn Fn(&str) -> Option<String>,
     ) -> Vec<(String, MsgSent)> {
-        type Group<'a> = (String, Vec<(&'a String, &'a Msg)>);
+        // The recipient's state, and each tell with why it was not rung.
+        type Group<'a> = (String, Vec<(&'a String, &'a Msg, Option<String>)>);
         let mut groups: BTreeMap<(&str, &str), Group> = BTreeMap::new();
         for (id, m, delivered) in self
             .queued()
@@ -898,7 +899,8 @@ impl State {
             // An agent that just turned idle or blocked has had no chance to read yet: give it
             // `UNREAD_ESCALATE` from the delivery (which working<->idle flaps do not reset).
             let grace = delivered.is_some_and(|d| now - d >= UNREAD_ESCALATE);
-            let why = match a.state {
+            let mut unrung = None;
+            let is = match a.state {
                 AgentState::Working if now - a.since >= WORKING_HUNG => {
                     let t = now - a.since;
                     format!(
@@ -921,47 +923,55 @@ impl State {
                         && !m.silent()
                         && now - m.since.max(a.since) >= UNREAD_ESCALATE =>
                 {
-                    let state = match a.state {
-                        AgentState::Blocked => "blocked",
-                        _ => "idle",
-                    };
-                    match untried(id) {
-                        Some(why) => format!("{state} (not rung: {why})"),
-                        None => format!("{state} (ring not delivered)"),
+                    unrung = Some(match untried(id) {
+                        Some(why) => format!(" (not rung: {why})"),
+                        None => " (ring not delivered)".into(),
+                    });
+                    match a.state {
+                        AgentState::Blocked => "blocked".into(),
+                        _ => "idle".into(),
                     }
                 }
                 AgentState::Blocked | AgentState::Idle | AgentState::Done => continue,
             };
             groups
                 .entry((m.from.as_str(), to))
-                .or_insert_with(|| (why, Vec::new()))
+                .or_insert_with(|| (is, Vec::new()))
                 .1
-                .push((id, m));
+                .push((id, m, unrung));
         }
         groups
             .into_iter()
-            .map(|((from, to), (why, mut tells))| {
-                tells.sort_by_key(|(id, m)| (m.since, *id));
-                let line = |(_, m): &(&String, &Msg)| {
+            .map(|((from, to), (is, mut tells))| {
+                tells.sort_by_key(|(id, m, _)| (m.since, *id));
+                // One reason for all is said once; else each tell's line has its own.
+                let same = tells.iter().all(|t| t.2 == tells[0].2);
+                let why = match &tells[0].2 {
+                    Some(unrung) if same => format!("{is}{unrung}"),
+                    _ => is.clone(),
+                };
+                let line = |(_, m, unrung): &(&String, &Msg, Option<String>)| {
                     let age = now - m.since;
                     format!(
-                        "{} {} ({}h{:02}m): {}",
+                        "{} {} ({}h{:02}m){}: {}",
                         m.kind,
                         m.reference,
                         age.num_hours(),
                         age.num_minutes() % 60,
+                        unrung.as_deref().filter(|_| !same).unwrap_or_default(),
                         m.text
                     )
                 };
                 // The oldest that fit one written event; the rest go back on a later pass.
                 let lines: Vec<(&String, String)> = tells.iter().map(|t| (t.0, line(t))).collect();
                 tells.truncate(digest_fit(&lines).max(1));
-                let text = if let [(_, m)] = tells.as_slice() {
+                let text = if let [(_, m, unrung)] = tells.as_slice() {
                     let age = now - m.since;
                     format!(
-                        "[unread {}h{:02}m: {to} is {why} and has not read it] {} {}: {}",
+                        "[unread {}h{:02}m: {to} is {is}{} and has not read it] {} {}: {}",
                         age.num_hours(),
                         age.num_minutes() % 60,
+                        unrung.as_deref().unwrap_or_default(),
                         m.kind,
                         m.reference,
                         m.text
@@ -974,13 +984,13 @@ impl State {
                         lines.join("\n")
                     )
                 };
-                let first = tells[0];
+                let first = &tells[0];
                 let letter = MsgSent {
                     to: from.into(),
                     kind: UNREAD.into(),
                     reference: first.1.reference.clone(),
                     text,
-                    closes: tells[1..].iter().map(|(id, _)| (*id).clone()).collect(),
+                    closes: tells[1..].iter().map(|(id, ..)| (*id).clone()).collect(),
                     group: None,
                 };
                 (first.0.clone(), letter)
@@ -3017,6 +3027,26 @@ mod tests {
             s.escalations("h", now, false, &|_| None).is_empty(),
             "all three marked"
         );
+    }
+
+    /// #2972: in one letter each tell has its own reason, not that of the oldest.
+    #[test]
+    fn a_letter_about_a_held_and_a_rung_tell_gives_each_its_own_reason() {
+        let now = Utc::now();
+        let mut s = esc_state("idle", 30, now);
+        for id in ["held", "rung"] {
+            esc_tell(&mut s, id, now);
+        }
+        let msg = s.mail["held"].msg.clone();
+        s.mail.insert("held".into(), crate::tell::Mail::sent(msg));
+        let held = |_: &str| Some("it waits for a digest".to_string());
+        let got = s.escalations("h", now, false, &held);
+        assert_eq!(got.len(), 1);
+        let lines: Vec<&str> = got[0].1.text.lines().collect();
+        assert!(lines[0].contains("is idle and has not read 2"), "{lines:?}");
+        let of = |id: &str| *lines.iter().find(|l| l.contains(id)).unwrap();
+        assert!(of("x#held").contains("(not rung: it waits for a digest)"));
+        assert!(!of("x#rung").contains("digest"), "{lines:?}");
     }
 
     #[test]

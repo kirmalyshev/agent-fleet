@@ -178,7 +178,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `tree.claim` | agent, host, tree — a worktree the agent made on `host` (often not its own, over ssh), claimed as its own (#884); written by `agent-fleet claim-tree <host> <path>`; folded only from the agent it names, into `State.tree_claims` (kept 30 days); `retire` names the trees an agent claims on other hosts, claimed within the last 30 days, in its answer and removes nothing on a claim | | agent |
 | | `proc.killed` | host, pids[] (pid, started) — the process tree an agent's `agent-fleet kill` signalled: the named pids and every descendant the process table showed before the signal (#143). Folded only from an agent actor whose id names `host`, into `State.killed` keyed `<host>:<pid>` (a later record of a key replaces it; at most 512, oldest out; dropped on the agent's `agent.down`). `kill` reads it: a process whose pid and start match a record of the caller is the caller's own leftover, killable whatever its cwd. Written by `agent-fleet kill` after it signals: the pids it approved and signalled, plus what ran under them in the process table it read before the signal (at most 256, each with that table's start). A same-uid agent can post this as itself, naming any pid with its live start, so it is a claim of the same class as a forged host proof (#547): it never lifts the guards the judge keeps before it (another agent's process tree, a login shell, a service manager, a daemon) | | agent |
 | | `agent.stuck` | agent, cause?, detail, until?, session? — no `cause` clears the record. One for an agent that is not up, naming another session than the agent's current one (#477), or a `cause` written before the agent last started working, is dropped | | host |
-| | `agent.signal` | agent, program, signal, detail? — a stop kind (`rate_limit`, `quota`, `error`, `account`, `permission`, `question`, `context_full`, `compacting`) stops the agent; `compacted` ends a `compacting` stop only; `idle`, `asked` and `sandbox` change no stop; `prompt`, `turn_end`, `resumed` and unmapped ones end the stop. Dropped: of an agent that is not up, or written before the current incarnation's `agent.up` | | agent, host |
+| | `agent.signal` | agent, program, signal, detail? — a stop kind (`rate_limit`, `quota`, `error`, `account`, `permission`, `question`, `context_full`, `compacting`) stops the agent; `compacted` ends a `compacting` stop only; `idle`, `asked`, `sandbox` and `unguarded` change no stop; `prompt`, `turn_end`, `resumed` and unmapped ones end the stop. Dropped: of an agent that is not up, or written before the current incarnation's `agent.up` | | agent, host |
 | update | `update.requested` | host?, target? — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; `target` names the `origin/main` head it asks for; written by `agent-fleet self-update` as `host:<this machine>` (no `target`: the head is read when the host answers), and by a host's own timer for itself | | host |
 | | `update.result` | host, outcome — `{status: current, commit}` (the binary already runs it, or the request's `target` is the commit it runs — answered however old the request), `{status: skipped, running, target}` (the pull changed nothing the binary is built from; it still runs `running`), `{status: replaced, commit}`, `{status: failed, running?, error}`; a legacy `{host, ok, commit?, error?}` is still read and folds as `replaced`/`failed` — folded only from the host actor it names, only for a host the request asks (any host when it names none), first answer per host | re = the request | host |
 | sweep | `sweep.requested` | host? — every host (or only `host`) runs its disk sweep now, with the same proofs, past its timers and pressure triggers, stale target caches going however much room the disk has (reviewers' scratch cargo targets keep their free-space gate; Docker prune and the repos' `[sweep] clean` keep their own free-space gates); written by `agent-fleet sweep`, which refuses a second ask within 5 min of the last one that reaches the same host, and, in a herdr pane whose agent cannot be named, refuses rather than write as the host; only a host acts on it, for itself, at most an hour after it | | agent, host, human |
@@ -1243,7 +1243,7 @@ the tell is retransmitted as usual. The recipient's host writes, once, a `msg.se
 with kind `UNREAD`, `re` = the tell, the tell's ref, and the text `[unread <age>: <recipient> is
 <idle|blocked|working with no turn boundary for <age>> and has not read it] <TYPE> <ref>: <text>`.
 Several such tells from one sender to one recipient go back as ONE letter, `re` = the oldest and
-`closes` = the others, with one line per tell in the text. A letter takes the oldest tells that fit one event; the rest go back on a later pass. The tell stays queued; that one event
+`closes` = the others, with one line per tell in the text; where they were not rung for different reasons, each line has its own. For a tell held for the coordinator's digest the reason names the digest and its window in seconds, also right after a start of the host (#2972). A letter takes the oldest tells that fit one event; the rest go back on a later pass. The tell stays queued; that one event
 only marks every tell it names (state `escalated`, dropped with the tell), and its id is derived
 from the tells' ids and `UNREAD`, so a retry of the same set is the same event, and a letter for tells already handed back is dropped. Status reports, informational tells (`ACK`, `INFO`, `FYI`) and the
 fleet's own `DEADLETTER` and `UNREAD` never go back. A `DONE`, `MERGED`, `READY` or `REPORT`
@@ -2213,6 +2213,7 @@ how many worktrees may hold any of a set of resources at once.
 | `comeback` | the return after a crash waits for memory or load, with what and since when (#2215); or, by `agent-fleet doctor` for an instance whose multiplexer is herdr: the return is on and herdr's config (`HERDR_CONFIG_PATH`, else `herdr/config.toml` in the user's config folder) does not say `resume_agents_on_restore = false` under `[session]`, or cannot be read |
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
 | `sandbox` | the last start on a host that asked for `--mode auto` had no sandbox (#2890): its host read `Terminal sandbox unavailable: <why>` at the start of agy's `--log-file` and wrote `agent.signal` `sandbox` with the reason. Such an agent runs and asks at each command: who leads it is told once (`INFO`, reference `asks:<agent>`), its first prompt counts as `asking`, and `doctor` names the host. A later start whose log asks for the mode and says nothing of the sandbox, once it has worked, writes `sandbox` with no `detail`, which clears it; `doctor` says it for 7 days after its record. The fleet changes no system setting. A hub from before this reads the signal as unnamed, which ends a stop |
+| `unguarded` | an agy at its widest level (`--dangerously-skip-permissions`) in a checkout of its own, where no guard hook is written (#2894): it runs with no question and no guard. Its host sees it by the start's record (`asks_nothing`) and the folder's `.git`, writes `agent.signal` `unguarded` once a life, and tells who leads it once (`INFO`, reference `unguarded:<agent>`). Named with its host while that life lasts. It is not refused: the profile says so. A hub from before this reads the signal as unnamed, which ends a stop |
 | `asking` | an agent that keeps asking for permissions (#2894): 3 prompts of one life within 15 min, or one that has stood 15 min, over the refusals and rings in between. A prompt is claude's `permission` signal, or, for a program that signals none, a new `blocked` after its first turn. A question to a person (`AskUserQuestion`, `ExitPlanMode`) and the coordinator are not counted. Its host tells its lead once a life (`INFO`, reference `asks:<agent>`), with the level its profile starts it at; `ps` shows `permission x3`. Nothing is changed or restarted |
 | `update` | a host's latest self-update that it answered `ok:false` (for 170 minutes, and for as long as the host's `host.health` still names the commit the failure reports: nothing asks it again until `origin/main` moves; the hub keeps, past its usual day, the update a host answered last if that answer failed on its current commit; a host that has not sent `host.health` for a day is gone, not failing), or that a live host (`host.health` in the last 3 min) has not answered 125 min after it was asked (the wait for another update's lock, 35 min, a seat in the heavy queue, 20, the lock again, 35, plus a build, 30, plus git). A request already older than 15 min when the host process started was ignored by it, not left unanswered. A later success clears it. Subject `host:<host>`, with who asked and the error |
 | `scan` | a live host, its multiplexer neither down nor away, whose `scanned_at` is 30 min old or more (six scan periods), or that started that long ago, lists its `programs` and has sent none: a remote handoff onto it cannot tell. Subject the host. `doctor` run on that host also names what holds the time, once it has for 30 min: each worktree whose git does not answer and that has no record (subject `<host>:<tree>`, with its repository, since when, and what ends it: a look for work still needed, a repair, else `git worktree remove`/`prune`), and each repository that cannot list its worktrees (subject `<host>:<repo>`). The host's scan keeps them in `scan-held.json` in its data dir, written when they change and removed when nothing holds; a line whose folder is gone, or since which a scan has passed, is not said, and an unreadable file says nothing |
@@ -2240,7 +2241,12 @@ machine with `--host <host>`, which writes `giveup.requested` and waits for the 
 on the tree's host: `ownerless.json` stands in for the proof that the fleet made the tree. It
 takes the operator's answer, the one asked about the tree, or the root coordinator; the tree must
 still have no owner, have nothing to lose, and run nothing but idle shells untouched for a day, or never typed into since they started.
-Nothing to lose (#2348) is: every commit on a remote, no `keep`, rebase or bisect, and a status
+A tree whose commit the repository it reviewed holds and that has nothing else to lose is asked
+about by nobody (#2882): no tell, no card, and an open card is replaced by one without it or
+withdrawn; the idle cleanup takes it. A pass waits 10 s for all its trees together to find that
+out; a tree whose look has not ended is asked about no further until a later pass hears it, and
+no second look starts beside it.
+Nothing to lose (#2348) is: every commit on a remote or in the repository it reviewed, no `keep`, rebase or bisect, and a status
 that is empty, or names only tracked files deleted from the work tree and untracked directories
 that the `.gitignore` files of `HEAD` ignore (the build output; a name such as `build` or
 `target` proves nothing). A tree that is not clean needs more: its last commit at least an hour old, no
@@ -2500,7 +2506,7 @@ reflog names a branch: then the reflog's branches alone are judged (#2768). A re
 detached tree (a host's reviewer, or a `reviewer` spawn with no issue by a lead or the root) is
 also judged when it proves it holds nothing: HEAD detached, no uncommitted or untracked file, the
 HEAD commit on a remote ref, listed by the remote (`git ls-remote`, a PR's ref included; no answer
-in 20 s proves nothing), the head of the recorded PR of another repository, or in a merged PR, and
+in 20 s proves nothing), in the repository it reviewed (below), or in a merged PR, and
 no commit of the HEAD reflog outside those. The PR it reviewed then does not keep it; another open
 PR on its branches does (#2830). An implementer's own detached tree (not run in place, not
 borrowed) that is not in the default branch, as after a squash merge, is proved the same way at its
@@ -2512,6 +2518,16 @@ refused is asked again an hour later. The lead of an agent kept this way is rung
 The same lookup runs again right before the retire closes a pane. A person's `retire` and the
 `review.recorded` rule do not ask it. The idle pass asks it beside its loop and takes a late answer
 on a later pass.
+**The repository it reviewed** (#2882): a commit on no remote of its tree is also saved when the
+repository of a reviewed pull request holds it. The records say which pull requests to ask about
+(a host's spawn of a reviewer, a recorded review or a named reviewer, by the tree's agent or at
+that sha); the proof is that repository's own remote, asked at that moment (`git ls-remote`): the
+commit is, or is an ancestor of, the head it lists now for such a pull request or for a branch. A
+head not here is fetched without writing a ref, and no ref of this clone counts. A pull request
+rewritten since lists the old commit no more: the tree stays. So it does when the remote does not
+answer, which the reason says, and when `origin` is a folder of the machine. `retire`, the sweep of
+dead and idle trees and the give-up ask this one proof; uncommitted or hidden changes, commits on
+top, a stash, the reflog and a lock are judged as before.
 Only the rule's own asks count, so a
 `retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
 does (#913) — the same locked retire, which stops on uncommitted work and rings the lead. A retire
@@ -2810,7 +2826,7 @@ the host re-reads it each minute.
   long (`agent.down`, or the last spawn activity of an agent never up — request,
   `spawn.started` or result; a newer spawn means it may come back, and an up agent's or an
   unnamed tree is never touched), its HEAD has no
-  commit on no remote ref or is the tip of one of the repo's merged or closed PRs for its
+  commit on no remote ref, or is in the repository it reviewed (#2882), or is the tip of one of the repo's merged or closed PRs for its
   branch, or is behind the head of a merged one (below; an open PR keeps it), and every process rooted in it is the shell of a pane
   no agent runs in, childless — a login shell (argv[0] `-<shell>`) or one with no argument,
   as the mux starts it on Linux — and any other process keeps it. A spawn whose
@@ -3823,7 +3839,8 @@ holds `AGENT_FLEET_WIDE` (not empty) and the payload's `permission_mode` is `byp
 or absent, `hook bash` also refuses, each time naming the allowed form (`src/kill/wide.rs`):
 a delete (`rm`, `rmdir`, `unlink`, `shred`, `find` that deletes, `rsync --del…`) outside the
 tree (`CLAUDE_PROJECT_DIR`) and the scratch (`TMPDIR`), or of the tree, its `.git` or the scratch
-whole, links followed and globs matched on the disk; `TMPDIR` counts only when it is not `/`,
+whole, links followed and globs matched on the disk; of `rsync` every plain word after the first
+is judged, since only `rsync` knows which options take a value; `TMPDIR` counts only when it is not `/`,
 `/tmp`, `/var/tmp` and holds neither the tree nor `HOME`; a delete over `ssh` or through `xargs`;
 `git push` that forces, deletes, mirrors, prunes, takes all branches or reaches the remote's
 default branch (where none is known, as for a URL: `main`, `master` and the default of each remote), and a bare push the config sends
@@ -3946,6 +3963,11 @@ reads a missing `decision` as `allow`, which would approve what it would ask abo
 of its own (an agent in place) no file is written. The folder the guards judge by is the call's
 top-level `cwd`. A hook over 30 s passes, and nothing keeps the
 agent from editing the file.
+Started at its widest level (`Asking::widest`, in any spelling of the flag), the line begins with
+`AGENT_FLEET_WIDE=1 AGENT_FLEET_TREE=<tree> AGENT_FLEET_SCRATCH=<scratch>`, and the guard refuses
+what it refuses a widened claude. The marks stand in that line and not in the pane, so nothing
+else has them. With `--agy` alone the tree is `AGENT_FLEET_TREE`, `$CLAUDE_PROJECT_DIR` in a line
+is refused as unreadable, and `TMPDIR` counts only where it is `AGENT_FLEET_SCRATCH`.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
@@ -4436,7 +4458,11 @@ main does not already hold (`in_main`), agentless for 24 h, raises one `ORPHAN` 
 root coordinator with `ref` `<host>:<path>` (#455). It carries the `agent-fleet ask` (task
 `orphan-<host>-<path words>`; trees whose keys differ only in punctuation share it, each ask
 naming its own `--context`) that puts the worktree to the operator (push, remove it, or keep
-it); nothing pushes it. Agentless is `Worktree.orphaned`, set when the tree's last worker
+it); nothing pushes it. A tree whose commits the repository it reviewed holds, with nothing else
+unique, raises none (#2882). When the ask is already open, the host tells the coordinator once
+(`INFO`, `ref` the same key) with the `agent-fleet ask withdraw` to run: the hub takes a
+withdrawal from the asker, not from a host. While the host does not know yet whether the tree has
+something unique, it sends neither. Agentless is `Worktree.orphaned`, set when the tree's last worker
 goes down and kept across changes to its data, and moved to the time of each `agent.usage` that
 puts a worker's cwd in the tree (#477): one that leaves without a down leaves it counting from
 its last sight; a tree no worker was seen in counts from its

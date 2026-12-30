@@ -1502,10 +1502,11 @@ that the pid is gone.
 
 Whatever goes wrong in the move (no `busctl`, no service manager, a manager that does not answer),
 the command runs, with no limit; after two failures in a row an agent's commands do not try for a
-minute, and the host logs why. With no user service manager (a container), with the older layout
-of control groups (v1 or hybrid), and on macOS, there is no limit, and `setup` and `doctor` say
-so. A manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the
-kernel itself to end it whole (`memory.oom.group`).
+minute, and the host logs why. With no user service manager (a container), with the older layout of
+control groups (v1 or hybrid), and on macOS, there is no limit: `setup --check` and `doctor` say
+so. `setup` itself warns only where `[limits]` is switched on and cannot work, or cannot be read. A
+manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the kernel
+itself to end it whole (`memory.oom.group`).
 
 A command ended for memory shows only `Killed` and exit 137, so `hook unread` tells the agent at
 its next tool call: a limit ended it, run it smaller or in parts. It names the agent's own limit
@@ -1635,7 +1636,8 @@ show each tell twice.
   branch; `git reset` or `git clean` in another repository; `gh pr merge`, `gh repo archive`,
   whatever `gh` deletes and `gh api` that writes; a `find` that would delete the worktree's `.git`
   with the rest; removing another worktree, `git branch -D`,
-  `git stash drop` and `clear`; and whatever the guard cannot read in such a place. A shell line
+  `git stash drop` and `clear`; `rsync --delete` where any plain word after the first lies outside,
+  since it may be the destination (write an option's value as `--option=value`); and whatever the guard cannot read in such a place. A shell line
   of `Monitor` is judged too, and a hook that cannot run refuses the call.
   **What it does not see:** sending and paying (a mail, a message, a paid or foreign service is an
   ordinary command to it); what a script, a `make`, `npm` or `just` target or a build deletes or
@@ -1666,9 +1668,18 @@ show each tell twice.
   `agent-fleet` off or cannot be read (`agy plugin enable agent-fleet`), or where the
   repository's `.agents/plugins.json` excludes it. Nor is an `agy` older than 1.6.5, the oldest
   seen to load such a plugin, or one whose `--version` cannot be read (`agy update`). An agent in
-  place, in a checkout of its own, gets no such folder. Holes: agy lets a call pass when its hook
-  takes over 30 s; the agent can edit the files; the plugin switched off while agy runs stays off
-  unseen; and the version asked is of the host's `agy`, not of one a profile's own PATH finds.
+  place, in a checkout of its own, gets no such folder; one that is started there with
+  `--dangerously-skip-permissions` runs with no question and no guard, so its lead is told once and
+  `doctor` names it with its host: use a worktree, or a lower level. Holes: agy lets a call pass
+  when its hook takes over 30 s (#2941); the agent can edit the files (#2948); the plugin switched
+  off while agy runs stays off unseen; and the version asked is of the host's `agy`, not of one a
+  profile's own PATH finds.
+  An `agy` whose profile starts it with `--dangerously-skip-permissions` is also refused what a
+  widened `claude` is (above), judged by its own worktree and scratch folder. Each start writes the
+  hook of its own level anew, and one that cannot be written keeps `agy` from starting. The same
+  holes hold there, and with no question asked they weigh more: a hook over its 30 s lets the call
+  pass (#2941), the agent can edit the plugin (#2948), and `agy`'s own tools that write or delete
+  files are not asked about.
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.
   The same `hooks` block works in Devin's user config, `~/.config/devin/config.json`, for every
