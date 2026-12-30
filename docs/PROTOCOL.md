@@ -3786,9 +3786,14 @@ folder in `GROK_HOME` for each run (`sandbox-blocked[-dir].<pid>`, the pid of th
 wraps Grok, in the host's pid namespace); the host removes those of
 ended processes when it removes an agent's scratch and before a grok spawn.
 
-Antigravity's guard is `.agents/hooks.json` in the agent's tree (matcher `*`, kept out of git by
-`info/exclude`), written by a spawn before agy starts; agy does not start where it cannot be
-written, where the path goes through a symlink, or where the repository has that file of its own.
+Antigravity's guard is a plugin of the fleet's in the agent's tree,
+`.agents/plugins/agent-fleet/` (`plugin.json` and `hooks.json`, matcher `*`; that folder alone is
+kept out of git by `info/exclude`), written by a spawn before agy starts. agy does not start where
+it cannot be written, where the path goes through a symlink, where that folder holds anything that
+is not the fleet's, or where `~/.gemini/config/config.json` has `plugins.agent-fleet.enabled`
+false or cannot be read, or where the repository's `plugins.json` excludes it. Nor does an agy
+older than 1.6.5 start, or one whose version cannot be read. A repository's own
+`.agents/hooks.json` is left alone.
 It runs `<agent-fleet's full path> hook bash --agy`, and prints a refusal itself when that does
 not end with 0, since agy passes a call whose hook fails. With `--agy` the call is
 `toolCall.name` and `toolCall.args`: `run_command` (`CommandLine`) and `send_command_input`
@@ -3797,7 +3802,8 @@ argument, and an unknown tool whose name holds `command`, `terminal`, `shell` or
 (`command_status` excepted) are refused; every other tool passes. A refusal is
 `{"decision":"deny","reason":…}` on stdout with exit 0. A call that passes prints nothing: agy
 reads a missing `decision` as `allow`, which would approve what it would ask about. In a checkout
-of its own (an agent in place) no file is written. A hook over 30 s passes, and nothing keeps the
+of its own (an agent in place) no file is written. The folder the guards judge by is the call's
+top-level `cwd`. A hook over 30 s passes, and nothing keeps the
 agent from editing the file.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see

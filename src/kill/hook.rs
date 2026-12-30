@@ -493,7 +493,8 @@ pub(crate) fn from_agy(stdin: &str) -> Result<Option<String>, &'static str> {
     if command.trim().is_empty() && tool == "run_command" {
         return Err(AGY_UNKNOWN_CALL);
     }
-    let cwd = args["Cwd"].as_str().or_else(|| v["cwd"].as_str());
+    // `run_command` carries no folder of its own (seen on agy 1.6.5): the call's `cwd` is it.
+    let cwd = v["cwd"].as_str();
     Ok(Some(
         serde_json::json!({
             "tool_name": "Bash",
@@ -1804,6 +1805,10 @@ mod tests {
             let read = call(tool, args).unwrap().unwrap();
             assert!(hook(&read).is_some(), "{tool}: {read}");
         }
+        // The folder the guards judge by stands beside `toolCall`, not in its arguments.
+        let read = call("run_command", json!({"CommandLine": "ls", "Cwd": "/else"}));
+        let read: serde_json::Value = serde_json::from_str(&read.unwrap().unwrap()).unwrap();
+        assert_eq!(read["cwd"], "/w");
         // Keys that are a bare Enter.
         assert!(
             call("send_command_input", json!({"Input": "\n"}))

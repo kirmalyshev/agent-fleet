@@ -7294,6 +7294,12 @@ profile = "devin"
     ) -> (Vec<(String, Value)>, SpawnResult) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
+        // agy's spawn asks its version: this stand-in answers, never the machine's program.
+        if kind == "agy" {
+            let bin = crate::tmpdir::base().unwrap().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            crate::write_script(&bin.join("agy"), "#!/bin/sh\necho 1.6.5\n");
+        }
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
         // Only claude needs its browser tools left on here (its browser-off args read a config
