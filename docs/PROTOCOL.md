@@ -3985,7 +3985,8 @@ card and for the cleanup by itself, in two cases (`src/work_ended.rs`):
   finished by another agent. While one is nobody's it stays, whoever released it, with one
   exception: a lead above it, or the coordinator, took the task (`task.unassigned` by that agent);
   then a lead's `retire` goes through, and the cleanup by itself waits. This is judged again right
-  before the close.
+  before the close, while the agent is up: for one whose pane a restarted host closed already, the
+  proofs of the tree decide.
 
 By itself the cleanup also leaves such an agent when a lead above it, or the coordinator, sent it a
 `GO`, `FIX`, `ASK` or `REVIEW` after that, read or not: its next work may come by a tell alone.

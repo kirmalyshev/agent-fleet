@@ -962,7 +962,8 @@ pub(crate) fn merged_pr_keeps(
     by_lead: bool,
     merged: &MergedPrs,
 ) -> Option<String> {
-    if crate::idle::stood(state, agent, chrono::Utc::now()) {
+    // One that is down has no pane to keep, and what the state knew of its life is gone.
+    if !state.agents.contains_key(agent) || crate::idle::stood(state, agent, chrono::Utc::now()) {
         return None;
     }
     let own = match crate::work_ended::ended(state, agent, by_lead) {

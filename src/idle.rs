@@ -5204,6 +5204,18 @@ mod prompt_tests {
         let not_asked = |_: &str, _: &str| Err(anyhow::anyhow!("not asked"));
         let kept = crate::retire::merged_pr_keeps(&s, A, true, &not_asked);
         assert_eq!(kept, None);
+        // Nor once its pane is closed, when a host that restarted looks again.
+        let mut down = s;
+        let gone = serde_json::json!({ "type": "agent.down", "data": { "agent": A } });
+        down.apply(&crate::state::prompts_tests::at(
+            800,
+            "host:h",
+            serde_json::from_value(gone).unwrap(),
+        ));
+        assert!(!down.agents.contains_key(A));
+        assert_eq!(crate::retire::stale(&down, &ask), None);
+        let kept = crate::retire::merged_pr_keeps(&down, A, true, &not_asked);
+        assert_eq!(kept, None);
     }
 
     /// #2891, the second case: at rest at no prompt, finished, leads nobody, its lead's word
@@ -5707,6 +5719,37 @@ mod work_ended_tests {
                 });
                 let why = kept.unwrap_or_else(|| panic!("{by}, {what}: it may go"));
                 assert!(why.contains("no task that ended"), "{by}, {what}: {why}");
+            }
+        }
+    }
+
+    /// A host that restarts after the pane closed takes the open retire up again: the agent is
+    /// down, what the state kept of its life is gone, and the tree's own proofs decide.
+    #[test]
+    fn one_whose_pane_closed_is_asked_for_no_ended_work_again() {
+        let mut merged = fleet();
+        ready(&mut merged);
+        ended(&mut merged, Some(LATER));
+        tree(&mut merged, HEAD);
+        let mut given = fleet();
+        assign(&mut given, 2, LEAD, A);
+        release(&mut given, 20, A);
+        assign(&mut given, 21, LEAD, B);
+        // It has nothing that ended: only a prompt lets it go, and that ends with its life.
+        let prompt = fleet();
+        for (what, mut s) in [("merged", merged), ("given", given), ("prompt", prompt)] {
+            rest(&mut s);
+            for by in [LEAD, "host:h"] {
+                let ask = asked_by(&s, by);
+                let mut down = s.clone();
+                down.apply(&ev(91, "host:h", "agent.down", json!({ "agent": A })));
+                assert!(!down.agents.contains_key(A));
+                let not_asked = |_: &str, _: &str| Err(anyhow::anyhow!("not asked"));
+                let looks = (
+                    crate::retire::stale(&down, &ask),
+                    crate::retire::merged_pr_keeps(&down, A, by == LEAD, &not_asked),
+                );
+                assert_eq!(looks, (None, None), "{what}, {by}");
             }
         }
     }

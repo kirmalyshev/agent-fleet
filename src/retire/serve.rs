@@ -234,8 +234,10 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     {
         return Some(format!("{agent}: {why}"));
     }
-    // #2797: what ended its work still stands. At a prompt it needs nothing that ended.
+    // #2797: what ended its work still stands. At a prompt it needs nothing that ended. One that
+    // is down (a host restarted after the pane closed) has no pane to keep: its tree's proofs decide.
     if ended_rule
+        && up.is_some()
         && !crate::idle::stood(state, agent, chrono::Utc::now())
         && let Err(why) = crate::work_ended::ended(state, agent, by_lead)
     {
