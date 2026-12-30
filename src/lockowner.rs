@@ -98,7 +98,7 @@ fn told(reason: &str, up: impl Fn(&str) -> bool, wrote: impl Fn(u32) -> Option<C
             Some((_, Some(Claim::Unknown))) | None => unknown(),
         };
     }
-    // The fleet's opening with an end this version does not know.
+    // The fleet's opening around something else than an agent's id, or with another end.
     if crate::treelock::is_fleets(reason) {
         return unknown();
     }
@@ -172,6 +172,10 @@ mod tests {
             of("agent-fleet: later", None),
             unknown("agent-fleet: later")
         );
+        let forged = of(&crate::treelock::reason("agent:h/s/\u{1b}[31ma"), None);
+        assert_eq!(forged, unknown("agent-fleet: agent:h/s/[31ma is up"));
+        let long = of(&crate::treelock::reason(&"a".repeat(5000)), None).said();
+        assert!(long.chars().count() < 200, "{long}");
     }
 
     #[test]

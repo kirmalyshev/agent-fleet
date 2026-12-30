@@ -1304,6 +1304,11 @@ mod tests {
                 "claude agent a (pid ? start 1)".into(),
                 "; locked, and it cannot be told by whom: claude agent a (pid ? start 1)".into(),
             ),
+            (
+                crate::treelock::reason("agent:h/s/\u{1b}[31ma"),
+                "; locked, and it cannot be told by whom: agent-fleet: agent:h/s/[31ma is up"
+                    .into(),
+            ),
             // A give-up lifts the fleet's own: nothing to say.
             (
                 crate::treelock::reason("agent:h/s/gone"),
@@ -1313,7 +1318,7 @@ mod tests {
             std::fs::write(&lock, &asks).unwrap();
             assert!(!kept(&path), "{asks}");
             assert!(line().ends_with(&said), "{asks}: {}", line());
-            assert_eq!(listed(&line()), [path.clone()]);
+            assert_eq!(listed(&line()), std::slice::from_ref(&path));
         }
     }
 
