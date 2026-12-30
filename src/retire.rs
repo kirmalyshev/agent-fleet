@@ -2210,7 +2210,7 @@ pub(crate) fn repo_name(tree: &Path) -> Option<String> {
 
 /// Take one extra tree: Ok(what it freed, its repository, what was saved of it), Err(why it stays). A process inside, commits on no
 /// remote (unless HEAD is in a merged PR), dirt written since `assess` without a decision, or
-/// a submodule with work keep it. `git worktree remove --force` then `prune`: never a bare delete.
+/// a submodule with work keep it. `git worktree remove --force` takes its record too: never a bare delete.
 async fn take_extra(
     plan: &Plan<'_>,
     x: &Path,

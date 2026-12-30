@@ -104,15 +104,26 @@ pub(crate) fn unfinished_add(repo: &Path) -> PathBuf {
 /// `git worktree add` has just begun (#2997). A locked one stays, a person's or git's own for an
 /// add under way; a caller lifts the fleet's first (`release_gone`).
 pub fn forget_gone(repo: &Path, tree: Option<&str>, branch: &str) {
-    let list = git(repo, &["worktree", "list", "--porcelain"]).unwrap_or_default();
     let on = format!("branch refs/heads/{branch}");
+    forget(repo, |path, block| {
+        tree == Some(path) || block.lines().any(|l| l == on)
+    });
+}
+
+/// `forget_gone` for every tree of `repo` that is gone: a clean of the whole repository.
+pub fn forget_all_gone(repo: &Path) {
+    forget(repo, |_, _| true);
+}
+
+/// `named` is asked with the path of a tree and its block of `git worktree list --porcelain`.
+fn forget(repo: &Path, named: impl Fn(&str, &str) -> bool) {
+    let list = git(repo, &["worktree", "list", "--porcelain"]).unwrap_or_default();
     for block in list.split("\n\n").skip(1) {
         let Some((path, None)) = entry(block) else {
             continue;
         };
-        let named = tree == Some(path) || block.lines().any(|l| l == on);
         // With no `--force`: git refuses one that was locked meanwhile.
-        if named && matches!(Path::new(path).try_exists(), Ok(false)) {
+        if named(path, block) && matches!(Path::new(path).try_exists(), Ok(false)) {
             let _ = git(repo, &["worktree", "remove", path]);
         }
     }

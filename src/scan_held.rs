@@ -92,9 +92,8 @@ pub fn findings(
                             "git does not answer in this worktree of {repo}, which has no \
                              record, since {since}: it holds the host's scan time still. Look \
                              whether it holds work you still need. Then repair it so that \
-                             `git -C {path} status` works, or end it with `{remove}` \
-                             (after its folder is deleted: \
-                             `git -C {quoted} worktree prune`)"
+                             `git -C {path} status` works, or end it with this, \
+                             which also works once its folder is deleted: `{remove}`"
                         ),
                     )
                 }
@@ -121,6 +120,51 @@ mod tests {
     use chrono::Duration;
 
     use super::*;
+
+    /// #2997: the line it gives a person ends the record of a tree whose git does not answer,
+    /// after its folder is deleted, and leaves that of a tree another git is adding.
+    #[test]
+    fn the_line_it_gives_works_once_the_folder_is_deleted() {
+        for broken in ["index", "HEAD"] {
+            let dir = tempfile::tempdir().unwrap();
+            let at = dir.path().canonicalize().unwrap();
+            let (repo, tree) = (at.join("re po"), at.join("w x"));
+            std::fs::create_dir(&repo).unwrap();
+            let git = |args: &[&str]| crate::git::command(&repo, args).output().unwrap();
+            let name = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let commit = ["commit", "-q", "--allow-empty", "-m", "x"];
+            assert!(git(&["init", "-q"]).status.success());
+            assert!(
+                git(&["config", "maintenance.auto", "false"])
+                    .status
+                    .success()
+            );
+            assert!(git(&[&name[..], &commit].concat()).status.success());
+            let path = tree.to_str().unwrap();
+            assert!(
+                git(&["worktree", "add", "-q", "--detach", path])
+                    .status
+                    .success()
+            );
+            let record = crate::scan::worktree_gitdir(path).unwrap();
+            std::fs::write(record.join(broken), "junk").unwrap();
+            let status = crate::git::command(&tree, &["status"]).output().unwrap();
+            assert!(!status.status.success(), "{broken}: it answers");
+
+            let start = DateTime::<Utc>::UNIX_EPOCH + Duration::days(100);
+            let found = vec![(repo.display().to_string(), Some(path.to_string()))];
+            write(&at, found, None, start).unwrap();
+            let said = findings(&at, "h", None, start + SCAN_HELD).remove(0).detail;
+            std::fs::remove_dir_all(&tree).unwrap();
+            let begun = crate::treelock::unfinished_add(&repo);
+            let line = said.rsplit('`').nth(1).unwrap();
+            let ran = std::process::Command::new("sh").args(["-c", line]).output();
+            assert!(ran.unwrap().status.success(), "{broken}: {line}");
+            let list = git(&["worktree", "list"]).stdout;
+            assert!(!String::from_utf8_lossy(&list).contains(path), "{broken}");
+            assert!(begun.exists(), "{broken}: {line}");
+        }
+    }
 
     #[test]
     fn a_held_tree_is_named_after_the_limit_until_it_answers_or_is_gone() {
