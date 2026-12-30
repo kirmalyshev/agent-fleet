@@ -82,7 +82,7 @@ fn a_program_that_waits_to_be_stopped() {
 /// parent after the other. The watcher is not under it, and cleans.
 #[test]
 fn the_watcher_outlives_a_stop_of_the_test_and_all_under_it() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = watch::short_dir();
     let folder = tmp.path().join("watched");
     let mut test = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "a_program_that_waits_to_be_stopped"])
