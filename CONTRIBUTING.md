@@ -134,6 +134,7 @@ installers goes there.
 | `src/state/giveups.rs` | The reducer's give-ups asked through the hub (#1830): each `giveup.requested` and the one answer of the host it names. |
 | `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised, the broadcast loop window (`LOOP_WINDOW`). |
 | `src/state/peers.rs` | The reducer's tells across hubs (#2570): who asked whom, the phase table from `sent` to `answered`, and which records are dropped. |
+| `src/state/prompts.rs` | The reducer's clock of an agent at its program's prompts (#2891): since its first question, over the gaps in which nothing got done, and the messages no ring brings again. |
 | `src/state/org.rs` | The reducer's org chart and renames: lead chains, the root and the coordinator role, where a report or an outcome goes, the fleet tree, and `agent.renamed` with its aliases. |
 | `src/state/pr.rs` | The reducer's pull requests: `pr.state` observations, the fold of each PR's lifecycle (`apply_pr_lifecycle`), the implementer, reviewer and verdict checks, the PR and sha a tell names (`pr_of`, `sha_of`), and what a reviewer spawn's `why` carries (`made`, `made_parts`, `task_of`). |
 | `src/state/proofs.rs` | The reducer's process proofs: the queries and writers of orphan proofs, keeps and service claims over `proof.rs`'s machine, and the keep that covers a process. |
@@ -178,7 +179,7 @@ installers goes there.
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: config, replica, the scan (`scan_once` and its steps, called in order); starts the presence and delivery loops. |
 | `src/host_loops.rs` | What `agent-fleet host` runs: the host's own loops, and beside them those built on the host: `watch`, `update`, `tick`, and `requests_loop`, which every 5 s lets each context serve what was asked of this host. |
-| `src/quiet.rs` | How long a finished agent's pane has stood still: the clock the `task.ended` retire asks. |
+| `src/quiet.rs` | How long a finished agent's pane has stood still: the clock the `task.ended` retire asks. And what was seen of a person's keys at the window of an agent at a prompt. |
 | `src/hostseal.rs` | The host's token kept from its agents on Linux (#547): `host-install`, the root launcher `host-launch` (token into a possessor-only session keyring, drop to the user, exec), and the host's one-time `adopt`. |
 | `src/host/typing.rs` | Who may type into a pane now (#2714): the typing lock, in memory and on `typing.flock`, and the mark on a pane whose agent is being briefed. |
 | `src/host/delivery.rs` | The host's tell delivery: the delivery loop and each tell's ring, the rings kept across a restart (`unseen-rings.json`), the pane mailbox and `hook mail`, retransmits (`MAX_RINGS`, `retransmit_after`), dead-letter ids, the doorbell text. |

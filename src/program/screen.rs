@@ -245,6 +245,18 @@ pub(crate) fn prompt_reader(kind: &str) -> Option<fn(&str) -> Option<AgentState>
     }
 }
 
+/// Whether a prompt of `kind`'s own program stands on `screen` (#2891): a permission or trust
+/// question, or a question it puts to a person. A limit's choice is none.
+pub(crate) fn prompt_open(kind: &str, screen: &str) -> bool {
+    use crate::event::StuckCause::{Account, Quota, RateLimit};
+    let limit = crate::stuck::stuck_cause(Some(kind), screen, None, chrono::Utc::now())
+        .is_some_and(|c| matches!(c.kind, Quota | RateLimit | Account));
+    let blocking = blocking_screen(Some(kind), screen)
+        .is_some_and(|c| c != crate::program::codex::SWITCH_PICKER_CAUSE);
+    let own = prompt_reader(kind).is_some_and(|read| read(screen) == Some(AgentState::Blocked));
+    !limit && (dialog_open(screen) || blocking || own)
+}
+
 /// What the screen alone proves of a `kind` agent's state; `None` when it proves nothing.
 pub(crate) fn state_on_screen(kind: &str, screen: &str) -> Option<AgentState> {
     match Program::of(kind)?.screen.state {

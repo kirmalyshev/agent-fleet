@@ -2210,7 +2210,7 @@ pub(crate) async fn pane_rows(mux: &Mux) -> Option<Vec<serde_json::Value>> {
     list[key].as_array().cloned()
 }
 
-async fn shell_of(mux: &Mux, pane: &str) -> Option<u32> {
+pub(crate) async fn shell_of(mux: &Mux, pane: &str) -> Option<u32> {
     let target = serde_json::json!({ "pane_id": pane });
     let info = crate::mux::herdr_call(mux, "pane.process_info", target)
         .await
@@ -4063,7 +4063,9 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     // also of a lead, which needs no --replace-lead for a close of what is no longer its own.
     let replaced = h.state.superseded(&sp.request.agent);
     let standing = standing_lead(h.state, &sp.request.agent);
-    if standing && h.replace_lead.is_none() {
+    let idle_lead = h.rule
+        && crate::idle::lead_at_prompt_may_go(h.state, &sp.request.agent, chrono::Utc::now());
+    if standing && h.replace_lead.is_none() && !idle_lead {
         return Ok(done(
             RetireOutcome::Refused,
             "standing lead; leads are not retired",
@@ -6030,6 +6032,41 @@ mod tests {
             let data = std::env::temp_dir();
             let d = run_here(&lead_here(&state, &sp, Some("broken pane"), &data)).await;
             assert!(d.ok, "{level:?}: {}", d.text);
+        }
+    }
+
+    /// #2891: a domain lead that leads nobody, long at a prompt: a rule's retire takes it over
+    /// a clean tree, and leaves a changed file and a commit that is nowhere else.
+    #[tokio::test]
+    async fn a_lead_long_at_a_prompt_goes_by_rule_only_over_a_clean_tree() {
+        for work in ["", "a changed file", "a commit"] {
+            let f = fx();
+            let origin = f.co.parent().unwrap().join("origin.git");
+            let origin = origin.to_str().unwrap();
+            sh(&f.co, &["init", "-q", "--bare", origin]);
+            sh(&f.co, &["remote", "add", "origin", origin]);
+            sh(&f.co, &["push", "-q", "origin", "main"]);
+            let (mut sp, mut state) = standing_in_place(crate::event::Level::DomainLead);
+            sp.request.worktree = Some(f.wt().into());
+            let id = sp.request.agent.clone();
+            let mut up = up_in(&id, f.wt()).agents.get(&id).unwrap().clone();
+            up.state = crate::event::AgentState::Blocked;
+            up.since = chrono::Utc::now() - chrono::Duration::minutes(20);
+            up.pane = Some("p1".into());
+            state.agents.insert(id.clone(), up);
+            state.spawns.insert("sp".into(), sp.clone());
+            match work {
+                "a changed file" => f.dirty(),
+                "a commit" => sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "here only"]),
+                _ => {}
+            }
+            let (sock, _calls) = herdr_holders(f.co.parent().unwrap(), &[("p1", "lead")]);
+            let data = f.co.parent().unwrap().to_path_buf();
+            let mut here = lead_here(&state, &sp, None, &data);
+            here.rule = true;
+            here.sock = Some(sock);
+            let d = run_here(&here).await;
+            assert_eq!(d.ok, work.is_empty(), "{work}: {}", d.text);
         }
     }
 

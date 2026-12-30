@@ -288,6 +288,8 @@ pub(crate) struct Host {
     parked: Mutex<std::collections::BTreeSet<String>>,
     /// What each pane up for the task.ended retire showed, and since when (#1390).
     pub(crate) quiet: Mutex<crate::quiet::Quiet>,
+    /// What was seen of a person at the window of each agent at a prompt (#2891).
+    pub(crate) keys: Mutex<crate::quiet::Keys>,
     /// Lists a repository's open PRs for a rule's retire (#1444): `worktree::open_heads`; a
     /// test's says none.
     pub(crate) open_heads: Mutex<OpenHeads>,
@@ -775,6 +777,7 @@ impl Host {
             briefed: Default::default(),
             typing_file_said: Default::default(),
             quiet: Default::default(),
+            keys: Default::default(),
             open_heads: Mutex::new(Arc::new(if cfg!(test) {
                 |_: &str| Ok(Vec::new())
             } else {
@@ -3414,6 +3417,70 @@ impl Host {
         }
     }
 
+    /// Looks at the terminal of each agent of this host at a prompt, so that a person's keys
+    /// are seen before a ring types over their time (#2891).
+    async fn watch_keys(&self, s: &State) {
+        let now = chrono::Utc::now();
+        for (id, a) in s.agents.iter().filter(|(_, a)| a.host == self.cfg.host) {
+            if let Some(p) = crate::idle::at_prompt(s, id, now) {
+                self.alone_since(id, a.pane.as_deref(), p.first).await;
+            }
+        }
+    }
+
+    /// `Keys::alone_since` of `agent` in `pane`, read now.
+    async fn alone_since(
+        &self,
+        agent: &str,
+        pane: Option<&str>,
+        first: chrono::DateTime<chrono::Utc>,
+    ) -> chrono::DateTime<chrono::Utc> {
+        let shell = match pane {
+            Some(pane) => crate::retire::shell_of(&self.cfg.mux, pane).await,
+            None => None,
+        };
+        let input = shell
+            .and_then(crate::platform::terminal_input)
+            .map(chrono::DateTime::<chrono::Utc>::from);
+        let name = crate::agent_id::short(agent);
+        let targets = [name, pane.unwrap_or(name)];
+        let by_fleet = input.is_some_and(|at| crate::quiet::fleet_typed(&targets, at));
+        let now = chrono::Utc::now();
+        let mut keys = self.keys.lock().unwrap();
+        keys.alone_since(agent, first, input, by_fleet, now)
+    }
+
+    /// Why the `task.ended` rule's close of `agent` must not go on for what only this host can
+    /// see of its prompts (#2891). `None` also for an agent at rest that is at none.
+    pub(crate) async fn not_at_prompt(&self, s: &State, agent: &str) -> Option<String> {
+        let now = chrono::Utc::now();
+        let a = s.agents.get(agent)?;
+        let Some(p) = crate::idle::at_prompt(s, agent, now) else {
+            return (a.state == AgentState::Blocked).then(|| "it is at no prompt".to_string());
+        };
+        let alone = self.alone_since(agent, a.pane.as_deref(), p.first).await;
+        if now - alone < crate::idle::PROMPT_STAND {
+            return Some(format!(
+                "a person typed in its window, or that cannot be told, at or before {} UTC",
+                alone.format("%H:%M")
+            ));
+        }
+        if a.state != AgentState::Blocked {
+            return None;
+        }
+        let shown = match a.pane.as_deref() {
+            Some(pane) => crate::stuck::screen_of(self, pane).await,
+            None => None,
+        };
+        let Some(screen) = shown else {
+            return Some("its screen cannot be read".into());
+        };
+        let kind = a.kind.as_deref().unwrap_or_default();
+        let stands = crate::program::screen::prompt_open(kind, &screen)
+            && !crate::stuck::at_limit(s, agent, &screen, now);
+        (!stands).then(|| "no prompt of its program is on its screen".to_string())
+    }
+
     /// A program whose own prompt outranks herdr's status (`screen::prompt_reader`): `blocked`
     /// while the prompt stands, and what the screen shows once it is gone.
     async fn prompt_screens(&self, s: &State) {
@@ -3447,6 +3514,7 @@ impl Host {
     /// works. A pane with a dialog open is left to herdr.
     pub(crate) async fn program_screens(&self, s: &State) {
         self.prompt_screens(s).await;
+        self.watch_keys(s).await;
         let now = chrono::Utc::now();
         let tz = *chrono::Local::now().offset();
         let panes: Vec<(String, String, u64, AgentState, String)> = self
