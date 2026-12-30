@@ -673,6 +673,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
             text: brief_head(&state, &goal, true)?.trim_end().into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
         let tell = Envelope::new(e.actor.clone(), &e.project, Known::MsgSent(tell));
         ctx.write(tell).await?;

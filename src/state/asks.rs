@@ -1109,7 +1109,7 @@ impl State {
     /// Whether the term of a reminder to `to` is over. It begins when the tell that carries the
     /// question was delivered, or at `from` where no tell is known, and begins again when a turn
     /// of `to` ends. Three terms after `from` it is over whatever the tell and the turn say.
-    fn term_over(
+    pub(super) fn term_over(
         &self,
         tell: Option<&str>,
         from: DateTime<Utc>,
@@ -1145,17 +1145,38 @@ impl State {
         }
     }
 
-    /// The question that the tell `d` puts to somebody: `agent-fleet ask` names it as the ref,
-    /// `tell <x> ASK` only in the words of [`how_to_answer`].
-    pub(super) fn ask_carried<'a>(&self, d: &'a crate::event::MsgSent) -> Option<&'a str> {
+    /// The open question that the tell `d` of `by` puts to its recipient: `agent-fleet ask` names
+    /// it as the ref, `tell <x> ASK` only in the words of [`how_to_answer`]. One that `by` did not
+    /// raise, or that is not for the recipient, is only talked about (#2967): a lead that asks the
+    /// coordinator about its agent's ask names that one as the ref and its own in the words.
+    pub(super) fn ask_carried<'a>(
+        &self,
+        by: &str,
+        d: &'a crate::event::MsgSent,
+    ) -> Option<&'a str> {
         if d.kind != "ASK" {
             return None;
         }
-        if self.asks.contains_key(&d.reference) {
-            return Some(&d.reference);
-        }
-        let (_, tail) = d.text.rsplit_once("[ask ")?;
-        tail.split_once(':').map(|(id, _)| id)
+        let name = |id: &str| self.running_now(self.recipient(id).unwrap_or(id));
+        let to = name(&d.to);
+        let put = |id: &str| {
+            matches!(self.asks.get(id), Some(AskState::Open(a))
+                if name(&a.by) == name(by)
+                    && (self.asked_of(a).is_some_and(|x| name(x) == to)
+                        || self.answerer(a).as_ref() == Some(&to)
+                        // `agent-fleet ask` goes to the coordinator when the addressee is not
+                        // up, also past a project lead that waits on it then.
+                        || self.coordinator() == Some(to.as_str())
+                            && (self.asked_of(a))
+                                .is_some_and(|x| !self.agents.contains_key(&name(x)))))
+        };
+        let quoted = (d.text.rsplit_once("[ask "))
+            .and_then(|(_, tail)| tail.split_once(':'))
+            .map(|(id, _)| id);
+        [Some(d.reference.as_str()), quoted]
+            .into_iter()
+            .flatten()
+            .find(|id| put(id))
     }
 
     /// A host rang `to` about `ask` by the tell `tell`.
@@ -1795,6 +1816,7 @@ mod tests {
             text: text.into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let kind = match re {
             Some(_) => ActorKind::Host,
@@ -2768,6 +2790,7 @@ mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         let mid = m.id.clone();
@@ -2940,6 +2963,7 @@ mod tests {
                 text: "b".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         msg.actor.id = "human:board".into();
@@ -3006,6 +3030,7 @@ mod tests {
                 text: "b".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         msg.actor.id = crate::event::BOARD_ACTOR.into();

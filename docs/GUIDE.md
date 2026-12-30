@@ -82,6 +82,10 @@ agent-fleet task done task:repo/123
 Agents run the same commands themselves: they claim tasks, raise blockers, ask you questions
 and message each other.
 
+A question from one agent to another (`ASK`, `QUESTION`) waits for an answer, not only for a read:
+after 10 minutes the hub rings the agent that owes it once (`STILL-WAITING`, with the command that
+answers), and later tells the one who asked, once, why none came (`UNANSWERED`).
+
 **Status:** early (0.1.0). It runs a real fleet every day, but the CLI, the config and the
 protocol can still change without notice.
 

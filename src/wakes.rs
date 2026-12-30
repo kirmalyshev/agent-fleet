@@ -243,6 +243,7 @@ mod tests {
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
     }
@@ -307,6 +308,7 @@ mod tests {
                     text: "disk sweep (floor): freed 0.0 GB".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             ),
             ev(

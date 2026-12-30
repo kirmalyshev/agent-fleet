@@ -2684,6 +2684,7 @@ mod tests {
                 text: "old news".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         tell.ts -= chrono::Duration::days(6);

@@ -210,6 +210,7 @@ mod tests {
 
     fn to_late(host: &Host, kind: &str, re: &str) -> Envelope<Known> {
         host.presence(Known::MsgSent(MsgSent {
+            answer_by: None,
             to: "agent:h/s/late".into(),
             kind: kind.into(),
             reference: "r".into(),
@@ -357,6 +358,7 @@ mod tests {
         };
         let sent = |from: &str, to: &str, kind: &str| {
             let body = Known::MsgSent(MsgSent {
+                answer_by: None,
                 to: to.into(),
                 kind: kind.into(),
                 reference: "r".into(),

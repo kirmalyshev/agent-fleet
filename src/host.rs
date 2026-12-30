@@ -1325,6 +1325,7 @@ impl Host {
             text: text.into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         if !self
             .publish(Envelope::new(
@@ -1353,6 +1354,7 @@ impl Host {
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let sent = self.publish(self.presence(m)).await;
         if !sent {
@@ -4892,6 +4894,7 @@ pub(crate) mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
     }
@@ -6329,6 +6332,7 @@ pub(crate) mod tests {
             text: "hi".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         }));
         let id = tell.id.clone();
         assert!(host.publish(tell).await);
@@ -6342,6 +6346,7 @@ pub(crate) mod tests {
             text: "landed".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         }));
         let landed = echoed.id.clone();
         assert!(host.publish(echoed.clone()).await);
@@ -6417,6 +6422,7 @@ pub(crate) mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event();
@@ -6509,6 +6515,7 @@ pub(crate) mod tests {
                     text: "x".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event();
