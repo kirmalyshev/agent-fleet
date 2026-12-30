@@ -149,6 +149,7 @@ pub(super) fn complete(app: &mut App, buf: &mut String, instance: &str) {
         (s.agents.keys().map(|a| short(a).to_string()))
             .chain([crate::event::COORDINATOR.to_string()])
             .chain(s.tasks.keys().cloned())
+            .chain(app.goals.rows.iter().map(|g| g.id.clone()))
             .chain(s.blockers.keys().cloned())
             .chain(s.limits.values().map(|l| l.name.clone()))
             .chain(

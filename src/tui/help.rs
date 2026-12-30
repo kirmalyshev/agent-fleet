@@ -11,6 +11,7 @@ agent-fleet tui
 r   read again now              Esc   back      q   quit, from the tabs
 
 1 Inbox      Enter opens a question: 1-9 pick, w your own words, n next
+2 Goals      L give it to a lead; who leads it, what is done, if it moves
 3 Agents     t tell, f its pane, R role, H hand over
 4 Tasks      n new, a assign, d done, u release, x cancel, b block,
              B unblock, p wait for another task, P no longer
@@ -23,7 +24,6 @@ r   read again now              Esc   back      q   quit, from the tabs
 :   any command of agent-fleet; Tab completes it
 S   spawn, tried first      c   tell the coordinator      o   last output
 [ ]   other instance (tui --all)
-
 Every action asks first. Any key closes this.";
 
 pub(super) fn help(f: &mut Frame) {

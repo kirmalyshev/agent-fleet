@@ -33,9 +33,40 @@ pub(super) fn is_open(i: &InboxItem) -> bool {
     i.answer.is_none() && i.pending.is_none()
 }
 
-/// How many questions wait for the person.
-pub(super) fn waiting(s: &State) -> usize {
-    s.inbox().iter().filter(|i| is_open(i)).count()
+/// One row of the Inbox.
+pub(super) enum Entry<'a> {
+    Question(Box<InboxItem>),
+    Goal(&'a GoalAsk),
+}
+
+impl Entry<'_> {
+    pub(super) fn id(&self) -> &str {
+        match self {
+            Entry::Question(i) => &i.id,
+            Entry::Goal(g) => &g.id,
+        }
+    }
+
+    /// The name it stands under.
+    pub(super) fn group(&self) -> &'static str {
+        match self {
+            Entry::Question(i) if is_open(i) => "Questions",
+            Entry::Question(_) => ANSWERED,
+            Entry::Goal(_) => "Goals",
+        }
+    }
+}
+
+/// The questions that wait, what the goals ask, and what is answered: that last, so that it
+/// never moves a goal off the screen.
+pub(super) fn entries(app: &App) -> Vec<Entry<'_>> {
+    let items = app.state.inbox_ordered().into_iter();
+    let (open, answered): (Vec<_>, Vec<_>) = items.partition(is_open);
+    let question = |i| Entry::Question(Box::new(i));
+    (open.into_iter().map(question))
+        .chain(app.goals.asks.iter().map(Entry::Goal))
+        .chain(answered.into_iter().map(question))
+        .collect()
 }
 
 /// The board's word for where a question stands; an open one that blocks nothing has none.
@@ -288,13 +319,18 @@ pub(super) fn reading(
 
 /// The list and, below it, the chosen question.
 pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
-    let items = app.state.inbox_ordered();
+    let items = entries(app);
     // Between the columns, and the mark of the chosen row.
     let room = (width as usize).saturating_sub(16 + 5 + BLOCKS.len() + 3 + 2);
     let rows = items
         .iter()
-        .map(|i| {
-            let word = word(i);
+        .map(|e| {
+            let i = match e {
+                Entry::Question(i) => i,
+                Entry::Goal(g) => return g.cells(now, room),
+            };
+            // The name over the answered ones says it.
+            let word = Some(word(i)).filter(|w| *w != ANSWERED).unwrap_or("");
             let style = if word == BLOCKS { waits() } else { dim() };
             Row::new(vec![
                 Cell::from(cut(&i.ask.question.replace('\n', " "), room)),
@@ -304,7 +340,12 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             ])
         })
         .collect();
-    let about = (items.get(app.at())).map_or(vec![], |i| {
+    let below = || goals_below(app, now, width as usize);
+    let about = (items.get(app.at())).map_or_else(below, |e| {
+        let i = match e {
+            Entry::Question(i) => i,
+            Entry::Goal(g) => return g.reading(width as usize),
+        };
         let mut l = Vec::new();
         // The row has cut it, so it is whole here.
         if cut(&i.ask.question, room) != i.ask.question || i.ask.question.contains('\n') {
@@ -315,7 +356,7 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
         l
     });
     (
-        vec!["Questions", "", "", ""],
+        vec![""; 4],
         vec![
             Constraint::Min(20),
             Constraint::Length(16),

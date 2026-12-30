@@ -333,15 +333,7 @@ impl<'a> Index<'a> {
                 tasks,
                 since: current,
             });
-        let rank = if n > 0 {
-            0
-        } else if proposed {
-            1
-        } else if marks.does_not_move || marks.no_lead.is_some() {
-            2
-        } else {
-            3
-        };
+        let rank = State::goal_rank(n, g, marks);
         Row {
             id: id.into(),
             project: g.project.clone(),

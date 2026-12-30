@@ -262,7 +262,7 @@ pub(super) async fn started() -> (App, [Hub; 1]) {
     (app, hub)
 }
 
-fn drawn(app: &App, hub: &[Hub; 1], w: u16, h: u16) -> String {
+pub(super) fn drawn(app: &App, hub: &[Hub; 1], w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| draw(f, app, hub, Utc::now())).unwrap();
     let cells = term.backend().buffer().content();
@@ -275,7 +275,7 @@ fn step(app: &App) -> &At {
     &app.open.as_ref().expect("a question open").step
 }
 
-const SIZES: [(u16, u16); 2] = [(80, 24), (120, 40)];
+pub(super) const SIZES: [(u16, u16); 2] = [(80, 24), (120, 40)];
 
 #[tokio::test]
 async fn it_opens_on_what_waits_and_says_how_much() {
@@ -283,7 +283,7 @@ async fn it_opens_on_what_waits_and_says_how_much() {
     for (w, h) in SIZES {
         let shown = drawn(&app, &hub, w, h);
         for want in [
-            "4 questions wait for you",
+            "4 wait for you",
             " 1 Inbox 4 ",
             " 7 Health",
             "› Which plan should the pricing page show",
@@ -329,7 +329,7 @@ async fn nothing_is_promised_before_the_fleet_was_read() {
     // Said once, on the page: the line above leaves a zero out.
     let shown = drawn(&app, &hub, 80, 24);
     assert_eq!(
-        shown.matches("No question waits for you.").count(),
+        shown.matches("Nothing waits for you.").count(),
         1,
         "{shown}"
     );

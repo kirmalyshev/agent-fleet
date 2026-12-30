@@ -85,7 +85,7 @@ pub(super) fn strip(app: &App, width: usize) -> Vec<Line<'_>> {
     lines
 }
 
-/// "3 questions wait for you · 1 alarm only you can fix: see 7 Health", a zero left out; the instance's
+/// "4 wait for you · 1 goal does not move · 1 alarm only you can fix: see 7 Health", a zero left out; the instance's
 /// name before it under `tui --all`. `None`: there is nothing to say. Until a state was read it says so.
 pub(super) fn headline(app: &App, instance: &str) -> Option<Line<'static>> {
     let mut said = Vec::new();
@@ -99,10 +99,16 @@ pub(super) fn headline(app: &App, instance: &str) -> Option<Line<'static>> {
             n => Some(Span::styled(format!("{n} {more}"), style)),
         };
         said.extend(count(
-            waiting(&app.state),
-            "question waits for you",
-            "questions wait for you",
+            app.goals.waits,
+            "waits for you",
+            "wait for you",
             Style::new().bold(),
+        ));
+        said.extend(count(
+            app.goals.standing_still(),
+            "goal does not move",
+            "goals do not move",
+            Style::new(),
         ));
         let at = &PAGES[Tab::Findings.page()];
         let see = format!("see {} {}", at.number, at.name);
@@ -128,7 +134,7 @@ pub(super) fn headline(app: &App, instance: &str) -> Option<Line<'static>> {
     (!line.spans.is_empty()).then_some(line)
 }
 
-pub(super) const NOTHING_WAITS: &str = "No question waits for you.";
+pub(super) const NOTHING_WAITS: &str = "Nothing waits for you.";
 
 /// The tabs with their numbers, the Inbox with how many wait, and under a tab of several lists
 /// their names; in as many lines as they need.
@@ -148,7 +154,7 @@ pub(super) fn tab_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     };
     let here = app.tab.page();
     for (i, page) in PAGES.iter().enumerate() {
-        let count = match (page.lists, waiting(&app.state)) {
+        let count = match (page.lists, app.goals.waits) {
             ([Tab::Inbox], n) if n > 0 => format!(" {n}"),
             _ => String::new(),
         };
@@ -174,6 +180,7 @@ pub(super) fn nothing(app: &App) -> &'static str {
         _ if !app.known && app.warn.is_some() => "Not known: the fleet cannot be read.",
         _ if !app.known => "Reading …",
         Tab::Inbox => NOTHING_WAITS,
+        Tab::Goals => "No goal yet. `:goal add` makes one.",
         Tab::Agents => "No agent is up.",
         Tab::Worktrees => "No worktree.",
         Tab::Tasks => "No open task.",
@@ -189,11 +196,12 @@ pub(super) fn nothing(app: &App) -> &'static str {
 /// Three to five keys for the chosen row, then the general ones; the rest are in the help.
 pub(super) fn footer(app: &App, host: &str) -> Line<'static> {
     let mut keys: Vec<(&str, &str)> = match app.tab {
-        Tab::Inbox => match app.state.inbox_ordered().get(app.at()) {
-            Some(i) if is_open(i) => vec![("Enter", "open and answer")],
-            Some(_) => vec![("Enter", "open")],
-            None => vec![],
+        Tab::Inbox => match entries(app).get(app.at()) {
+            Some(Entry::Question(i)) if is_open(i) => vec![("Enter", "open and answer")],
+            Some(Entry::Question(_)) => vec![("Enter", "open")],
+            Some(Entry::Goal(_)) | None => vec![],
         },
+        Tab::Goals => vec![("L", "give to a lead")],
         Tab::Agents => vec![("t", "tell"), ("f", "its pane"), ("R", "role")],
         Tab::Worktrees => vec![("x", "remove"), ("K", "kill what it left")],
         Tab::Tasks => vec![("n", "new"), ("a", "assign"), ("d", "done")],

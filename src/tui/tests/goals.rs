@@ -1,0 +1,382 @@
+//! The goals, their marks and what they ask of the person, on invented ones.
+
+use super::inbox::*;
+use super::*;
+use crate::event::{
+    Actor, ActorKind, AgentRole, BOARD_ACTOR, BlockerRaised, Event, GoalAccepted,
+    GoalChangeProposed, GoalCloseProposed, GoalConfirmed, GoalCreated, GoalGiven, GoalSaid,
+    GoalWaitAdded, Level, TaskAssigned, TaskCreated, TaskGoalSet,
+};
+
+const DAY: i64 = 24 * 60;
+
+struct Log(Vec<Event>);
+
+impl Log {
+    fn say(&mut self, by: &str, minutes: i64, body: Known, task: Option<&str>) {
+        let mut e = event(by, minutes, body, task);
+        if by == BOARD_ACTOR {
+            e.actor = Actor {
+                kind: ActorKind::Human,
+                id: by.into(),
+            };
+        }
+        self.0.push(e);
+    }
+
+    /// A goal the person said yes to; `lead` answers for it.
+    fn goal(&mut self, name: &str, project: &str, text: &str, lead: Option<&str>, minutes: i64) {
+        let goal = format!("goal:{name}");
+        let created = GoalCreated {
+            goal: goal.clone(),
+            project: project.into(),
+            text: text.into(),
+            known: Some("an order goes through on a phone in under a minute.".into()),
+            proposed: false,
+        };
+        self.say("coordinator", minutes, Known::GoalCreated(created), None);
+        let yes = GoalAccepted {
+            goal: goal.clone(),
+            version: 1,
+        };
+        self.say(BOARD_ACTOR, minutes, Known::GoalAccepted(yes), None);
+        if let Some(lead) = lead {
+            let role = AgentRole {
+                agent: agent(lead),
+                level: Some(Level::DomainLead),
+                lead: None,
+                domain: None,
+            };
+            self.say("coordinator", minutes, Known::AgentRole(role), None);
+            let given = GoalGiven {
+                goal: goal.clone(),
+                lead: agent(lead),
+            };
+            self.say("coordinator", minutes, Known::GoalGiven(given), None);
+            let version = 1;
+            let confirmed = GoalConfirmed { goal, version };
+            self.say(lead, minutes, Known::GoalConfirmed(confirmed), None);
+        }
+    }
+
+    fn task(&mut self, goal: &str, id: &str, title: &str, stands: &str) {
+        let t = Some(id);
+        let created = TaskCreated {
+            title: title.into(),
+            url: None,
+        };
+        self.say("coordinator", 100, Known::TaskCreated(created), t);
+        let on = TaskGoalSet {
+            goal: Some(format!("goal:{goal}")),
+        };
+        self.say("coordinator", 100, Known::TaskGoalSet(on), t);
+        let body = match stands {
+            "work" => Known::TaskAssigned(TaskAssigned {
+                agent: agent("checkout-lead"),
+                lead: None,
+                expect: None,
+            }),
+            "blocked" => Known::BlockerRaised(BlockerRaised {
+                what: "the rates are not known".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+            }),
+            "done" => Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+                reason: None,
+            }),
+            _ => return,
+        };
+        self.say("coordinator", 90, body, t);
+    }
+}
+
+/// `inbox::events` and six goals of two projects: one asks to be closed, one has no lead, one a
+/// lead that is gone, one does not move, one has a wait on the person, one asks for new words.
+pub(super) fn goal_events() -> Vec<Event> {
+    let mut l = Log(events());
+    l.goal(
+        "one-page",
+        "storefront",
+        "A customer can pay on one page, without an account and without going back.",
+        Some("checkout-lead"),
+        2 * DAY,
+    );
+    for n in 0..9 {
+        l.task("one-page", &format!("task:shop/{n}"), "A step", "done");
+    }
+    l.task("one-page", "task:shop/10", "Card field", "work");
+    l.task("one-page", "task:shop/11", "Guest order", "work");
+    l.task(
+        "one-page",
+        "task:shop/12",
+        "Tax rates for two countries",
+        "blocked",
+    );
+    let question = Known::AskRaised(ask("May a guest order without an address?", &["Yes", "No"]));
+    l.say("checkout-lead", 50, question, Some("task:shop/10"));
+    let said = GoalSaid {
+        goal: "goal:one-page".into(),
+        text: "Address, delivery and card are on one page now.".into(),
+    };
+    l.say("checkout-lead", 120, Known::GoalSaid(said), None);
+
+    let fast = "Product pages open in under a second on a phone with a slow connection.";
+    l.goal("fast", "storefront", fast, Some("search-lead"), 2 * DAY);
+    let close = GoalCloseProposed {
+        goal: "goal:fast".into(),
+        version: 1,
+        reached: vec!["0.8 s in the slowest of 200 tries".into()],
+        left: None,
+    };
+    l.say("search-lead", 300, Known::GoalCloseProposed(close), None);
+
+    let returns = "Returns work without writing to support.";
+    l.goal("returns", "storefront", returns, None, DAY);
+    let up = "The site is never down for a release.";
+    l.goal("never-down", "storefront", up, Some("release-lead"), DAY);
+    let see = "Someone who cannot see can buy without help.";
+    l.goal("see", "storefront", see, Some("prices-lead"), 6 * DAY);
+
+    let find = "A customer finds a product even with a spelling mistake.";
+    l.goal("find", "search", find, Some("search-lead"), DAY);
+    let wait = GoalWaitAdded {
+        goal: "goal:find".into(),
+        what: "the word list from the shop floor".into(),
+        on: "operator".into(),
+        pr: None,
+        since: None,
+    };
+    l.say("search-lead", 200, Known::GoalWaitAdded(wait), None);
+    let words = GoalChangeProposed {
+        goal: "goal:find".into(),
+        on: 1,
+        text: Some("A customer finds a product in any of three languages.".into()),
+        known: None,
+        again: None,
+        why: "two of three shops need it".into(),
+    };
+    l.say("search-lead", 190, Known::GoalChangeProposed(words), None);
+    l.0
+}
+
+pub(super) async fn with_goals() -> (App, [Hub; 1]) {
+    let hub = Hub::new(with_agents(State::fold(&goal_events())));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    (app, hub)
+}
+
+fn goal_row<'a>(app: &'a App, name: &str) -> &'a GoalRow {
+    let id = format!("goal:{name}");
+    app.goals.rows.iter().find(|g| g.id == id).expect("a goal")
+}
+
+#[tokio::test]
+async fn the_goals_say_who_leads_how_far_and_if_they_move() {
+    let (mut app, hub) = with_goals().await;
+    app.tab = Tab::Goals;
+    assert!(app.choose(Tab::Goals, "goal:one-page"));
+    for (w, h) in SIZES {
+        let shown = drawn(&app, &hub, w, h);
+        for want in [
+            "GOAL",
+            "  storefront\n",
+            "  search\n",
+            "› A customer can pay on one page",
+            "9 of 12",
+            "nobody",
+            "gone",
+            "no task",
+            "A customer can pay on one page, without an account",
+            "Reached when: an order goes through on a phone in under a minute.",
+            "1 waits for you · 2 in work · 1 blocked: Tax rates for two countries",
+            "checkout-lead, 2h ago: “Address, delivery and card",
+            "L give to a lead",
+        ] {
+            assert!(shown.contains(want), "{w}x{h} lacks {want:?}\n{shown}");
+        }
+    }
+    assert!(app.choose(Tab::Goals, "goal:see"));
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("It has not moved for 6d."), "{shown}");
+    assert!(app.choose(Tab::Goals, "goal:never-down"));
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Its lead release-lead is gone."), "{shown}");
+    assert!(app.choose(Tab::Goals, "goal:returns"));
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Nobody leads it."), "{shown}");
+}
+
+/// The numbers are the state's own, and the top line, the tab and the board have the same one.
+#[tokio::test]
+async fn a_goal_that_waits_counts_once_everywhere() {
+    let (app, hub) = with_goals().await;
+    let s = &app.state;
+    // Five questions, a goal called reached, a wait and new words.
+    assert_eq!((s.waits_for_operator(), app.goals.waits), (8, 8));
+    for g in &app.goals.rows {
+        let c = s.goal_counts(&g.id);
+        assert_eq!((g.done, g.in_work), (c.done, c.in_work), "{}", g.id);
+        assert_eq!(g.blocked.len(), c.blocked, "{}", g.id);
+        assert_eq!(g.waits, s.goal_waits_for_operator(&g.id), "{}", g.id);
+    }
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(
+        shown.starts_with("8 wait for you · 1 goal does not move"),
+        "{shown}"
+    );
+    assert!(shown.contains(" 1 Inbox 8 "), "{shown}");
+    // An answer that was pressed no longer waits for the person, though its Undo runs.
+    answer_plan(&hub, "Yearly first — the saving is shown next to the price");
+    let after = goals_of(&hub[0].state.lock().unwrap(), Utc::now());
+    assert_eq!(after.waits, 7);
+}
+
+/// What waits first, then what needs a look, then what moved last; by project.
+#[tokio::test]
+async fn the_goals_stand_in_the_boards_order() {
+    let (app, _) = with_goals().await;
+    let ids: Vec<&str> = app.goals.rows.iter().map(|g| &g.id[5..]).collect();
+    let at = |name| ids.iter().position(|i| *i == name).unwrap();
+    assert!(at("one-page") < at("returns") && at("fast") < at("returns"));
+    assert!(at("returns") < at("see"), "{ids:?}");
+    for (i, g) in app.goals.rows.iter().enumerate() {
+        let first = app.goals.rows.iter().position(|o| o.project == g.project);
+        let apart = app.goals.rows[first.unwrap()..i].iter();
+        assert!(apart.into_iter().all(|o| o.project == g.project), "{ids:?}");
+    }
+}
+
+#[tokio::test]
+async fn what_a_goal_asks_stands_in_the_inbox_before_the_answered() {
+    let (mut app, hub) = with_goals().await;
+    answer_plan(&hub, "Yearly first — the saving is shown next to the price");
+    refresh(&mut app, &hub).await;
+    let groups: Vec<_> = entries(&app).iter().map(Entry::group).collect();
+    let want = [&["Questions"; 4][..], &["Goals"; 3], &["Answered"]].concat();
+    assert_eq!(groups, want);
+    let shown = drawn(&app, &hub, 120, 40);
+    let find = |w: &str| {
+        shown
+            .find(w)
+            .unwrap_or_else(|| panic!("lacks {w}\n{shown}"))
+    };
+    assert!(find("  Questions\n") < find("  Goals\n") && find("  Goals\n") < find("  Answered\n"));
+    let shown = drawn(&app, &hub, 80, 24);
+    // The end stands even where the goal is cut.
+    assert!(shown.contains("…: reached?"), "{shown}");
+    for (what, wants) in [
+        ("goal:fast close", "Is it reached? search-lead says yes."),
+        ("goal:fast close", "- 0.8 s in the slowest of 200 tries"),
+        ("goal:find change", "new words: “A customer finds a product"),
+        ("goal:find change", "Why: two of three shops need it"),
+    ] {
+        assert!(app.choose(Tab::Inbox, what), "{what}");
+        let shown = drawn(&app, &hub, 80, 40);
+        assert!(shown.contains(wants), "{what} lacks {wants}\n{shown}");
+    }
+    let wait = app.goals.asks.iter().find(|a| {
+        let id = a.id.strip_prefix("goal:find ");
+        id.is_some_and(|w| w != "change")
+    });
+    let wait = wait.expect("the wait").id.clone();
+    assert!(app.choose(Tab::Inbox, &wait));
+    let shown = drawn(&app, &hub, 80, 40);
+    assert!(shown.contains("Waits for you: the word list from the shop floor"));
+}
+
+/// The names between the rows are no rows: every key that moves lands on a real one, and a
+/// refresh keeps the choice on it.
+#[tokio::test]
+async fn a_name_between_the_rows_is_never_chosen() {
+    let (mut app, hub) = with_goals().await;
+    for tab in [Tab::Inbox, Tab::Goals] {
+        app.tab = tab;
+        app.tables[tab as usize].select(Some(0));
+        let names: Vec<String> = groups(&app).into_iter().map(|(_, n)| n).collect();
+        assert!(names.len() >= 2, "{names:?}");
+        let n = app.rows();
+        let moves = [
+            KeyCode::Down,
+            KeyCode::PageDown,
+            KeyCode::PageUp,
+            KeyCode::Up,
+        ];
+        for code in (0..n).flat_map(|_| moves).chain(vec![KeyCode::Down; n]) {
+            assert!(press(&mut app, &hub, code).await);
+            let shown = drawn(&app, &hub, 80, 24);
+            let row = shown.lines().find(|l| l.starts_with("› ")).expect("a row");
+            let row = row.trim_start_matches("› ").to_string();
+            assert!(!names.contains(&row), "{row}");
+            let chosen = app.chosen();
+            refresh(&mut app, &hub).await;
+            assert_eq!(app.chosen(), chosen);
+            // The row on the screen is the one the keys act on.
+            if tab == Tab::Goals {
+                let g = goal_row(&app, &chosen.unwrap()[5..]);
+                assert!(row.starts_with(&g.text[..20]), "{row}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn l_gives_the_goal_with_a_command_the_cli_parses() {
+    let (mut app, hub) = with_goals().await;
+    app.tab = Tab::Goals;
+    assert!(app.choose(Tab::Goals, "goal:returns"));
+    keys(&mut app, &hub, "L").await;
+    let args = line(&app, "checkout-lead");
+    assert_eq!(args.join(" "), "goal give goal:returns checkout-lead");
+    let argv = std::iter::once("agent-fleet".to_string()).chain(args);
+    assert!(crate::Cli::try_parse_from(argv).is_ok());
+    // It asks before it runs.
+    keys(&mut app, &hub, "checkout-lead⏎").await;
+    assert!(matches!(app.mode, Mode::Confirm(_, Pending::Run(_))));
+}
+
+#[tokio::test]
+async fn with_nothing_to_answer_the_goals_stand_below() {
+    let mut l = Log(events().into_iter().take(4).collect());
+    let returns = "Returns work without writing to support.";
+    l.goal("returns", "shop", returns, Some("prices-lead"), 60);
+    let hub = Hub::new(with_agents(State::fold(&l.0)));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Nothing waits for you."), "{shown}");
+    assert!(
+        shown.contains(returns) && shown.contains("prices-lead"),
+        "{shown}"
+    );
+}
+
+/// A goal nobody said yes to is shown and, as on the board, not counted.
+#[tokio::test]
+async fn a_new_goal_is_shown_and_not_counted() {
+    let mut l = Log(events().into_iter().take(4).collect());
+    let created = GoalCreated {
+        goal: "goal:gifts".into(),
+        project: "shop".into(),
+        text: "A customer can send a gift.".into(),
+        known: None,
+        proposed: true,
+    };
+    l.say("coordinator", 30, Known::GoalCreated(created), None);
+    let hub = Hub::new(with_agents(State::fold(&l.0)));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    assert_eq!(app.goals.waits, 0);
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("send a gift: start it?"), "{shown}");
+    assert!(
+        !shown.contains("for you ·") && shown.contains(" 1 Inbox   2"),
+        "{shown}"
+    );
+    app.tab = Tab::Goals;
+    assert!(drawn(&app, &hub, 80, 24).contains("new goal"));
+}

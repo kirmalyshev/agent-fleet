@@ -31,6 +31,7 @@ use crate::sweep::Keep;
 use crate::ui::ago;
 
 mod command;
+mod goals;
 mod help;
 mod inbox;
 mod question;
@@ -39,6 +40,7 @@ mod text;
 mod top;
 
 use command::*;
+use goals::*;
 use help::*;
 use inbox::*;
 use rows::*;
@@ -90,6 +92,7 @@ const FLOW_REFRESH: Duration = Duration::from_secs(300);
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Inbox,
+    Goals,
     Agents,
     Tasks,
     Worktrees,
@@ -101,8 +104,9 @@ enum Tab {
 }
 
 /// Every list, in the order of `Tab`.
-const TABS: [(Tab, &str); 9] = [
+const TABS: [(Tab, &str); 10] = [
     (Tab::Inbox, "Inbox"),
+    (Tab::Goals, "Goals"),
     (Tab::Agents, "Agents"),
     (Tab::Tasks, "Tasks"),
     (Tab::Worktrees, "Worktrees"),
@@ -121,11 +125,16 @@ struct Page {
     lists: &'static [Tab],
 }
 
-const PAGES: [Page; 5] = [
+const PAGES: [Page; 6] = [
     Page {
         number: '1',
         name: "Inbox",
         lists: &[Tab::Inbox],
+    },
+    Page {
+        number: '2',
+        name: "Goals",
+        lists: &[Tab::Goals],
     },
     Page {
         number: '3',
@@ -365,8 +374,10 @@ struct App {
     open: Option<question::Open>,
     /// Words typed for a question and not sent, by its id.
     drafts: BTreeMap<String, String>,
-    tables: [TableState; 9],
+    tables: [TableState; 10],
     state: State,
+    /// Read off `state` at each refresh.
+    goals: Goals,
     found: Vec<Finding>,
     warn: Option<String>,
     note: Option<(String, Instant)>,
@@ -449,6 +460,7 @@ impl App {
             drafts: BTreeMap::new(),
             tables: Default::default(),
             state: State::default(),
+            goals: Goals::default(),
             found: Vec::new(),
             warn: None,
             note: None,
@@ -495,6 +507,7 @@ impl App {
         }
         self.on = (self.on + if forward { 1 } else { n - 1 }) % n;
         self.state = State::default();
+        self.goals = Goals::default();
         self.known = false;
         self.found.clear();
         self.flow.clear();
@@ -518,7 +531,8 @@ impl App {
     fn ids(&self, tab: Tab) -> Vec<String> {
         let s = &self.state;
         match tab {
-            Tab::Inbox => s.inbox_ordered().into_iter().map(|i| i.id).collect(),
+            Tab::Inbox => entries(self).iter().map(|e| e.id().to_string()).collect(),
+            Tab::Goals => self.goals.rows.iter().map(|g| g.id.clone()).collect(),
             Tab::Agents => (agents_in_order(s).into_iter())
                 .map(|(id, _)| id.clone())
                 .collect(),
@@ -779,6 +793,7 @@ fn loaded(app: &mut App, i: usize, got: Result<(State, Option<String>)>, now: Da
             app.found = findings(&s, now);
             // What only the person can fix comes first.
             app.found.sort_by_key(|f| !f.only_you());
+            app.goals = goals_of(&s, now);
             app.state = s;
             app.warn = warn;
             app.known = true;
@@ -906,14 +921,13 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
         }
         KeyCode::Char(c @ '1'..='9') => match PAGES.iter().find(|p| p.number == c) {
             Some(p) => app.tab = p.lists[0],
-            None if c == '2' => app.say("Goals are not here yet."),
             None if c == '5' => app.say("Rules are not here yet."),
             None => {}
         },
         KeyCode::Enter if app.tab == Tab::Findings => jump(app),
         KeyCode::Enter if app.tab == Tab::Inbox => {
-            if let Some(item) = app.state.inbox_ordered().into_iter().nth(app.at()) {
-                question::open(app, item);
+            if let Some(Entry::Question(item)) = entries(app).into_iter().nth(app.at()) {
+                question::open(app, *item);
             }
         }
         KeyCode::Char(c) => action(app, c, fleet).await,
@@ -982,6 +996,11 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                         format!("handoff {a} --to ")
                     },
                 );
+            }
+        }
+        (Tab::Goals, 'L') => {
+            if let Some(goal) = app.chosen() {
+                command(app, &format!("goal give {goal} "));
             }
         }
         (Tab::Tasks, 'n') => command(app, "task add "),
@@ -1351,6 +1370,7 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
 
     let (header, widths, rows, about) = match app.tab {
         Tab::Inbox => inbox(app, now, area.width),
+        Tab::Goals => goals(app, now, area.width),
         Tab::Agents => agents(app, now, area.width),
         Tab::Worktrees => worktrees(app, now),
         Tab::Tasks => tasks(app, now, area.width),
@@ -1360,10 +1380,19 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
         Tab::Flow => flow(app),
         Tab::Usage => usage(app, now),
     };
+    // Names between the rows: none is a row of `ids`, so none can be chosen and no key reaches one.
+    let mut rows = rows;
+    let names = groups(app);
+    let shown_at = |at: usize| at + names.iter().filter(|(before, _)| *before <= at).count();
+    for (at, name) in names.iter().rev() {
+        let name = Cell::from(name.clone()).style(Style::new().bold());
+        rows.insert(*at, Row::new(vec![name]));
+    }
+    let titled = usize::from(header.iter().any(|h| !h.is_empty()));
     let left = (area.height).saturating_sub((top.len() + low.len()) as u16);
     // The Inbox gives the question all that its list does not need, and half at the least.
     let list = match app.tab {
-        Tab::Inbox => (rows.len().max(1) as u16 + 2).min(left / 2),
+        Tab::Inbox => ((rows.len().max(1) + titled + 1) as u16).min(left / 2),
         _ => left - (left / 3).max(7).min(left / 2),
     };
     let [head, table, detail, bottom] = Layout::vertical([
@@ -1396,10 +1425,6 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
         f.render_widget(Paragraph::new(group), under.intersection(table));
         table.height = own;
     }
-    let title = match app.tab {
-        Tab::Inbox => Style::new().bold(),
-        _ => dim(),
-    };
     // The chosen row is the terminal's own two colours, swapped, whatever its cells have.
     let chosen = Style::new()
         .fg(Color::Reset)
@@ -1410,11 +1435,13 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
     if empty {
         f.render_widget(Paragraph::new(nothing(app)), table);
     } else {
-        let t = Table::new(rows, widths)
-            .header(Row::new(header).style(title))
-            .row_highlight_style(chosen)
-            .highlight_symbol("› ");
+        let mut t = Table::new(rows, widths);
+        if titled > 0 {
+            t = t.header(Row::new(header).style(dim()));
+        }
+        let t = t.row_highlight_style(chosen).highlight_symbol("› ");
         let mut ts = app.tables[app.tab as usize].clone();
+        ts.select(ts.selected().map(shown_at));
         f.render_stateful_widget(t, table, &mut ts);
     }
     let mut text = vec![rule()];

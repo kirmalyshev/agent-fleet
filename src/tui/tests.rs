@@ -1,5 +1,6 @@
 use super::*;
 
+mod goals;
 mod inbox;
 use crate::state::Agent;
 use ratatui::Terminal;
@@ -353,7 +354,7 @@ fn a_rule_row_puts_expiry_in_for_and_explains_itself() {
     .map(ev)
     .collect();
     let state = State::fold(&events);
-    let mut tables: [TableState; 9] = Default::default();
+    let mut tables: [TableState; 10] = Default::default();
     tables[Tab::Resources as usize].select(Some(1));
     let mut app = App {
         tab: Tab::Resources,
@@ -950,7 +951,7 @@ async fn all_instances_each_show_their_own_state_and_a_down_hub_breaks_none() {
     assert!(text[2].1.starts_with("replica: "), "{text:?}");
     let shown = screen(&app, &fleets);
     assert!(
-        shown.starts_with("alpha ") && shown.contains("No question waits for you."),
+        shown.starts_with("alpha ") && shown.contains("Nothing waits for you."),
         "{shown}"
     );
     assert!(shown.contains(" beta  no state"), "{shown}");
