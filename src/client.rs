@@ -635,6 +635,13 @@ pub(crate) fn stalled_replay(spool: &Path) -> Option<String> {
     crate::lock::is_held(&spool.with_extension("flush")).then_some(said)
 }
 
+/// What a look for one event in the hub's log came to (`Client::find_event`).
+#[derive(Debug)]
+pub enum Found {
+    Event(Box<Event>),
+    Not,
+}
+
 /// The hub's verdict on one replayed event, as `spool.verdicts.jsonl` keeps it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Verdict {
@@ -1713,6 +1720,35 @@ impl Client {
                 matches!(&e.body, crate::event::Body::Known(k) if types.contains(&k.type_name()))
             }));
         }
+    }
+
+    /// Looks for the event `id` of type `ty` after the event `after`, in at most `pages` pages.
+    /// A hub that does not know `after` does not have it either; one that gives no answer is an
+    /// error.
+    pub async fn find_event(&self, id: &str, ty: &str, after: &str, pages: usize) -> Result<Found> {
+        let mut cursor = after.to_string();
+        for _ in 0..pages {
+            let path = format!("/events?types={ty}&after={cursor}");
+            let page: Vec<Event> = match self.get(&path).await {
+                Ok(res) => res.json().await?,
+                Err(err)
+                    if err
+                        .downcast_ref::<Refused>()
+                        .is_some_and(|r| r.status == StatusCode::GONE) =>
+                {
+                    return Ok(Found::Not);
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(last) = page.last() else {
+                return Ok(Found::Not);
+            };
+            cursor = last.id.clone();
+            if let Some(e) = page.into_iter().find(|e| e.id == id) {
+                return Ok(Found::Event(Box::new(e)));
+            }
+        }
+        Ok(Found::Not)
     }
 
     /// Follows `GET /events/stream` from `after`, calling `f` for each event until the stream ends.

@@ -2824,10 +2824,27 @@
                   "const": "gate",
                   "type": "string"
                 },
+                "place": {
+                  "description": "This merge's place in the line for the gate, 1 the next (#2979). Read by every\nreader; no host writes it yet.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "pr": {
                   "format": "uint64",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "since": {
+                  "description": "When this merge was asked for, which its place goes by. As `place`.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -12030,10 +12047,27 @@
                   "const": "gate",
                   "type": "string"
                 },
+                "place": {
+                  "description": "This merge's place in the line for the gate, 1 the next (#2979). Read by every\nreader; no host writes it yet.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "pr": {
                   "format": "uint64",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "since": {
+                  "description": "When this merge was asked for, which its place goes by. As `place`.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [

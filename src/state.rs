@@ -6893,7 +6893,7 @@ mod tests {
         let update = MergeWait::SelfUpdate {
             target: "a".repeat(40),
         };
-        let gate = MergeWait::Gate { pr: 6 };
+        let gate = MergeWait::gate(6);
         let starts = |id: &str| {
             by(
                 "host:box",
