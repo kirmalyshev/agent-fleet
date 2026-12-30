@@ -1,0 +1,376 @@
+//! The clock of an agent at its program's prompts (#2891): since its first question, over the
+//! gaps in which nothing it did got anywhere. An agent whose program asks before `agent-fleet
+//! read` meets one question per ring, and each denial would else start the time anew. The log
+//! holds no tool call, so "got nowhere" is what it does hold: a message that was unread at the
+//! first question still is, no commit, no new task, no tell or read of its own, no person's
+//! prompt, and each turn in between shorter than [`PROMPT_GAP_WORK`]. In doubt the clock starts
+//! anew, and the agent stays.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Duration, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::event::AgentState;
+use crate::state::State;
+
+/// The longest turn between two prompts that counts as none of its work: a ring, the read it
+/// asks for and the denial take seconds, and a turn that wrote something takes longer.
+pub(crate) const PROMPT_GAP_WORK: Duration = Duration::minutes(2);
+
+/// How often a ring for one message may end at a prompt before it is not rung again.
+pub(crate) const PROMPT_RINGS: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "at", rename_all = "snake_case")]
+pub enum PromptPhase {
+    Blocked,
+    /// A turn since the last prompt, or since the rest after it (`prompted` false).
+    Working {
+        since: DateTime<Utc>,
+        prompted: bool,
+    },
+    Rest,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Prompted {
+    /// The first question.
+    pub since: DateTime<Utc>,
+    pub life: String,
+    #[serde(flatten)]
+    pub phase: PromptPhase,
+    /// The messages unread at the first question.
+    pub first: Vec<String>,
+    /// How many prompts met each unread message, by its id.
+    pub met: BTreeMap<String, u32>,
+}
+
+/// The one transition table: the clock of `was` once its agent is seen in `state` at `ts` with
+/// `unread` messages. `progress`: it has a new task or told something since the first question.
+fn next(
+    was: Option<Prompted>,
+    state: AgentState,
+    ts: DateTime<Utc>,
+    life: &str,
+    unread: &[String],
+    progress: bool,
+) -> Option<Prompted> {
+    use PromptPhase::{Blocked, Rest, Working};
+    let was = was.filter(|p| p.life == life);
+    let holds = |p: &Prompted| !progress && p.first.iter().any(|id| unread.contains(id));
+    let short = |since: DateTime<Utc>| ts - since < PROMPT_GAP_WORK;
+    let to = |mut p: Prompted, phase| {
+        p.phase = phase;
+        Some(p)
+    };
+    let fresh = || Prompted {
+        since: ts,
+        life: life.to_string(),
+        phase: Blocked,
+        first: unread.to_vec(),
+        met: unread.iter().map(|id| (id.clone(), 1)).collect(),
+    };
+    match state {
+        AgentState::Blocked => {
+            let Some(mut p) = was else {
+                return Some(fresh());
+            };
+            let goes_on = match p.phase {
+                Blocked => return Some(p),
+                Working { since, .. } => short(since) && holds(&p),
+                Rest => holds(&p),
+            };
+            if !goes_on {
+                return Some(fresh());
+            }
+            for id in unread {
+                *p.met.entry(id.clone()).or_default() += 1;
+            }
+            to(p, Blocked)
+        }
+        AgentState::Working => {
+            let p = was?;
+            match p.phase {
+                Working { .. } => Some(p),
+                Blocked | Rest if holds(&p) => {
+                    let prompted = p.phase == Blocked;
+                    to(
+                        p,
+                        Working {
+                            since: ts,
+                            prompted,
+                        },
+                    )
+                }
+                Blocked | Rest => None,
+            }
+        }
+        AgentState::Idle | AgentState::Done => {
+            let p = was?;
+            let goes_on = match p.phase {
+                Rest => return Some(p),
+                Blocked => holds(&p),
+                // A turn that met no prompt got past it.
+                Working { since, prompted } => prompted && short(since) && holds(&p),
+            };
+            if goes_on { to(p, Rest) } else { None }
+        }
+        AgentState::Unknown => None,
+    }
+}
+
+impl State {
+    /// Whether `id` took a task or told something since `since`.
+    fn progressed(&self, id: &str, since: DateTime<Utc>) -> bool {
+        self.reports.get(id).is_some_and(|r| r.since > since)
+            || self
+                .tasks
+                .values()
+                .any(|t| t.owner() == Some(id) && t.assigned_at().is_some_and(|at| at > since))
+    }
+
+    fn unread_ids(&self, id: &str, at: DateTime<Utc>) -> Vec<String> {
+        let unread = self.unread_for(id, at);
+        unread.into_iter().map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Moves `agent`'s clock after an event that told its state.
+    pub(super) fn prompt_move(&mut self, agent: &str, ts: DateTime<Utc>) {
+        let Some(a) = self.agents.get(agent) else {
+            return;
+        };
+        let was = self.prompts.get(agent);
+        if was.is_none() && a.state != AgentState::Blocked {
+            return;
+        }
+        let progress = was.is_some_and(|p| self.progressed(agent, p.since));
+        let (state, life) = (a.state, a.life.clone());
+        let unread = self.unread_ids(agent, ts);
+        let was = self.prompts.remove(agent);
+        if let Some(now) = next(was, state, ts, &life, &unread, progress) {
+            self.prompts.insert(agent.to_string(), now);
+        }
+    }
+
+    /// Ends the clock of each agent of `host` that works in the tree at `path`: by the cwd its
+    /// program reports, else the one first seen, else the one it was spawned into.
+    pub(super) fn prompt_tree_moved(&mut self, host: &str, path: &str) {
+        let in_it = |dir: &str| dir == path || dir.starts_with(&format!("{path}/"));
+        let ids: Vec<String> = self
+            .prompts
+            .keys()
+            .filter(|id| {
+                let a = self.agents.get(id).filter(|a| a.host == host);
+                let cwd = a.and_then(|a| a.usage.as_ref()?.cwd.as_deref());
+                let spawned = self
+                    .spawn_of(id)
+                    .and_then(|s| s.result()?.worktree.as_deref());
+                let first = self.first_cwd.get(id.as_str()).map(String::as_str);
+                a.is_some() && cwd.or(first).or(spawned).is_some_and(in_it)
+            })
+            .cloned()
+            .collect();
+        for id in ids {
+            self.prompts.remove(&id);
+        }
+    }
+
+    /// Since when `id`, in the state it is in, has stood at its prompts: at a prompt the first
+    /// question of this run of them, else the start of the prompt itself; at rest after one,
+    /// only while the clock holds. `None`: it is at neither.
+    pub(crate) fn at_prompts_since(&self, id: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let a = self.agents.get(id)?;
+        let p = self
+            .prompts
+            .get(id)
+            .filter(|p| p.life == a.life && !self.progressed(id, p.since));
+        match a.state {
+            AgentState::Blocked => Some(p.map_or(a.since, |p| p.since.min(a.since))),
+            AgentState::Idle | AgentState::Done => {
+                let p = p?;
+                let unread = self.unread_ids(id, now);
+                p.first
+                    .iter()
+                    .any(|m| unread.contains(m))
+                    .then_some(p.since)
+            }
+            AgentState::Working | AgentState::Unknown => None,
+        }
+    }
+
+    /// Whether the message `id` met enough prompts of `agent` that no ring brings it again.
+    pub(crate) fn rung_out(&self, agent: &str, id: &str) -> bool {
+        self.prompts
+            .get(agent)
+            .and_then(|p| p.met.get(id))
+            .is_some_and(|n| *n >= PROMPT_RINGS)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::event::{
+        Actor, ActorKind, AgentState, AgentStateChanged, AgentUp, Envelope, Event, Known, MsgRead,
+        MsgSent,
+    };
+
+    pub(crate) const A: &str = "agent:h/s/a";
+    pub(crate) const LEAD: &str = "agent:h/s/lead";
+
+    pub(crate) fn t0() -> DateTime<Utc> {
+        "2026-12-29T23:00:00Z".parse().unwrap()
+    }
+
+    pub(crate) fn at(secs: i64, who: &str, body: Known) -> Event {
+        let kind = match who.starts_with("host:") {
+            true => ActorKind::Host,
+            false => ActorKind::Agent,
+        };
+        let id = who.to_string();
+        let mut e = Envelope::new(Actor { kind, id }, "p", body).into_event();
+        e.ts = t0() + Duration::seconds(secs);
+        e
+    }
+
+    pub(crate) fn role(agent: &str, level: crate::event::Level, lead: Option<&str>) -> Event {
+        crate::state::tests::role_led(agent, level, lead)
+    }
+
+    pub(crate) fn state(secs: i64, state: AgentState) -> Event {
+        at(
+            secs,
+            "host:h",
+            Known::AgentState(AgentStateChanged {
+                agent: A.into(),
+                state,
+                session: None,
+                bg_job: None,
+            }),
+        )
+    }
+
+    pub(crate) fn told(secs: i64, from: &str, kind: &str) -> Event {
+        at(
+            secs,
+            from,
+            Known::MsgSent(MsgSent {
+                to: A.into(),
+                kind: kind.into(),
+                reference: "x".into(),
+                text: "do it".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+    }
+
+    /// The issue's agent: started as a domain lead by `LEAD`, told something, at its first
+    /// prompt 60 s after it came up.
+    pub(crate) fn case() -> (State, String) {
+        let mut s = State::default();
+        for id in [LEAD, A] {
+            s.apply(&at(
+                0,
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: id.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some(format!("w:{id}")),
+                }),
+            ));
+        }
+        for (id, level, lead) in [
+            (LEAD, crate::event::Level::DomainLead, None),
+            (A, crate::event::Level::DomainLead, Some(LEAD)),
+        ] {
+            s.apply(&crate::state::tests::role_led(id, level, lead));
+        }
+        let tell = told(10, LEAD, "TASK");
+        let id = tell.id.clone();
+        s.apply(&tell);
+        s.apply(&state(30, AgentState::Working));
+        s.apply(&state(60, AgentState::Blocked));
+        (s, id)
+    }
+
+    /// Ring, prompt, denial, ring, prompt, denial, rest.
+    fn denied_twice(s: &mut State, between: impl FnOnce(&mut State)) {
+        use AgentState::{Blocked, Done, Working};
+        s.apply(&state(80, Working));
+        s.apply(&state(90, Done));
+        between(s);
+        s.apply(&state(380, Working));
+        s.apply(&state(400, Blocked));
+        s.apply(&state(420, Working));
+        s.apply(&state(430, Done));
+    }
+
+    fn since(s: &State) -> Option<i64> {
+        let at = t0() + Duration::seconds(780);
+        s.at_prompts_since(A, at).map(|t| (t - t0()).num_seconds())
+    }
+
+    #[test]
+    fn the_clock_runs_from_the_first_question_over_denied_rings() {
+        let (mut s, tell) = case();
+        denied_twice(&mut s, |_| {});
+        assert_eq!(since(&s), Some(60));
+        // Two rings ended at a prompt: this message is not rung again, a new one is.
+        assert!(s.rung_out(A, &tell));
+        let new = told(500, LEAD, "TASK");
+        s.apply(&new);
+        assert!(!s.rung_out(A, &new.id));
+        // It rings, and ends at a prompt: once. Twice, and it is silent too.
+        for (n, from) in [(1, 800), (2, 1100)] {
+            assert!(!s.rung_out(A, &new.id), "before ring {n}");
+            s.apply(&state(from, AgentState::Working));
+            s.apply(&state(from + 20, AgentState::Blocked));
+            s.apply(&state(from + 40, AgentState::Working));
+            s.apply(&state(from + 50, AgentState::Done));
+        }
+        assert!(s.rung_out(A, &new.id));
+    }
+
+    /// #2891: what got somewhere starts the time anew, and rings again.
+    #[test]
+    fn work_that_got_somewhere_ends_the_clock() {
+        type Between = fn(&mut State, &str);
+        let cases: [(&str, Between); 4] = [
+            ("a read", |s, tell| {
+                let mut read = at(200, A, Known::MsgRead(MsgRead {}));
+                read.re = Some(tell.into());
+                s.apply(&read);
+            }),
+            ("a commit", |s, _| {
+                let tree = |secs, head: &str| {
+                    let d = serde_json::json!({ "host": "h", "repo": "o/r", "path": "/w/a",
+                        "branch": "a", "head": head, "dirty": 0, "unpushed": 0, "files": [], "last_commit": "2026-12-29T22:00:00Z" });
+                    let d = serde_json::from_value(d).unwrap();
+                    at(secs, "host:h", Known::WorktreeState(d))
+                };
+                s.apply(&tree(20, "111"));
+                s.first_cwd.insert(A.into(), "/w/a".into());
+                s.apply(&tree(200, "222"));
+            }),
+            ("three minutes of work", |s, _| {
+                s.apply(&state(100, AgentState::Working));
+                s.apply(&state(100 + 180, AgentState::Done));
+            }),
+            ("a turn with no prompt", |s, _| {
+                s.apply(&state(100, AgentState::Working));
+                s.apply(&state(110, AgentState::Done));
+            }),
+        ];
+        for (what, between) in cases {
+            let (mut s, tell) = case();
+            denied_twice(&mut s, |s| between(s, &tell));
+            assert_ne!(since(&s), Some(60), "{what}");
+            assert!(!s.rung_out(A, &tell), "{what}");
+        }
+    }
+}

@@ -25,6 +25,8 @@ use crate::event::RetireOutcome;
 use crate::lock::Held;
 use crate::sweep::{Keep, Phrase};
 
+pub(crate) mod bare;
+use bare::{BarePane, Proof, close_bare, open_window};
 mod kept;
 pub(crate) mod mux_left;
 mod serve;
@@ -259,18 +261,32 @@ fn heads_reviewed_elsewhere(sp: &crate::state::Spawn, tree: &Path, sha: &str) ->
     advertises(tree, &remote, &[&crate::forge::pr_ref(&slug, pr)], sha)
 }
 
-/// #2830: what a reviewer's detached tree proves to hold nothing of its own. `Err` names the
-/// part that is missing; no answer from git or from the remote is a missing part. `elsewhere`
-/// asks another repository ([`heads_reviewed_elsewhere`]), after the tree's own remote.
-fn reviewer_tree(
+/// Whose detached tree [`detached_tree`] proves, which says what its HEAD reflog may hold.
+#[derive(Clone, Copy)]
+enum Holder<'a> {
+    /// It changes nothing: every commit of the reflog is on a remote or under HEAD (#2830).
+    Reviewer,
+    /// It worked on branches of its own, which may be squash-merged and deleted since: the
+    /// reflog is read as `repos_pushed` reads it ([`own_only`]), with the merged PRs' heads
+    /// and what a noted bundle holds (#2838).
+    Implementer(MergedHeads<'a>),
+}
+
+/// #2830, #2838: what a detached tree of an agent's own proves to hold nothing of its own. `Err`
+/// names the part that is missing; no answer from git or from the remote is a missing part.
+/// `elsewhere` asks another repository ([`heads_reviewed_elsewhere`]), after the tree's own
+/// remote.
+fn detached_tree(
     tree: &Path,
     elsewhere: &dyn Fn(&str) -> Option<bool>,
     merged: &MergedHead<'_>,
+    holder: Holder<'_>,
 ) -> Result<(), String> {
     if git(tree, &["rev-parse", "--abbrev-ref", "HEAD"]).is_none_or(|s| s.trim() != "HEAD") {
         return Err("its HEAD is not proved detached".into());
     }
-    match changes(tree, "origin/main", "", true) {
+    let reviewer = matches!(holder, Holder::Reviewer);
+    match changes(tree, "origin/main", "", reviewer) {
         Ok(found) => {
             if let Some(c) = found.first() {
                 return Err(format!("it has uncommitted or untracked work: {}", c.path));
@@ -301,6 +317,9 @@ fn reviewer_tree(
             });
         }
     }
+    if let Holder::Implementer(heads) = holder {
+        return implementers_reflog(tree, heads);
+    }
     let unread = "its HEAD reflog cannot be read";
     let (_, log) = head_log(tree).ok_or(unread)?;
     log.map_err(|_| unread)?;
@@ -326,6 +345,35 @@ fn reviewer_tree(
             crate::pr_lifecycle::short_sha(one)
         )),
     }
+}
+
+/// The reflog part of [`detached_tree`] for an implementer. A commit no bundle holds is named.
+fn implementers_reflog(tree: &Path, heads: MergedHeads<'_>) -> Result<(), String> {
+    let Some(own) = own_only(tree, heads).map_err(|why| why.to_string())? else {
+        return Ok(());
+    };
+    let one = git_fed(
+        tree,
+        &[
+            "rev-list",
+            "--missing=allow-any",
+            "--stdin",
+            "--format=%h %s",
+            "-1",
+        ],
+        &own.input,
+    )
+    .ok_or("git could not name what only its HEAD reflog holds")?;
+    let one = one.lines().find(|l| !l.starts_with("commit "));
+    let silent = match own.asked {
+        Ok(()) => String::new(),
+        Err(e) => format!("; GitHub did not say whether a merged PR has it: {e}"),
+    };
+    Err(format!(
+        "only its HEAD reflog or refs/worktree holds commit {}{silent}; a `retire` of the agent \
+         by name writes it to a bundle first",
+        one.unwrap_or("?")
+    ))
 }
 
 /// `wt`'s initialized submodules, None when it has none, else whether each is `pushed_clean`:
@@ -925,32 +973,40 @@ pub(crate) fn open_pr_keeps(
     let unnamed = || Some("the branch of its worktree cannot be named".to_string());
     let current = current.filter(|b| !b.is_empty());
     // #2768: a tree detached on merged work is judged by the branches its reflog names.
-    let own_reviewer =
-        !sp.request.in_place && !crate::state::borrowed(state, sp) && state.reviewer_record(sp);
-    if current.is_none() && !own_reviewer && !tree.as_deref().is_some_and(detached_in_default) {
+    let own_tree = !sp.request.in_place && !crate::state::borrowed(state, sp);
+    let own_reviewer = own_tree && state.reviewer_record(sp);
+    if current.is_none() && !own_tree && !tree.as_deref().is_some_and(detached_in_default) {
         return unnamed();
     }
     let detached = current.is_none();
-    // #2830: a reviewer's own detached tree that proves it holds nothing names no branch, and
-    // the pull request it reviewed does not keep it.
-    let mut reviewed = false;
+    // #2830, #2838: a detached tree of the agent's own that proves it holds nothing needs no
+    // commit in the default branch, as after a squash merge. A reviewer's then names no branch,
+    // and the pull request it reviewed does not keep it.
+    let mut proved = false;
     if detached
-        && own_reviewer
+        && own_tree
         && let Some(t) = &tree
+        && (own_reviewer || !detached_in_default(t))
     {
         let repo = &sp.request.repo;
         let merged = |t: &Path, sha: &str| merged_head(t, repo, sha);
         let elsewhere = |sha: &str| heads_reviewed_elsewhere(sp, t, sha);
-        match reviewer_tree(t, &elsewhere, &merged) {
-            Ok(()) => reviewed = true,
+        let heads = |t: &Path| merged_heads(t, ONE_RETIRE);
+        let (holder, whose) = match own_reviewer {
+            true => (Holder::Reviewer, "a reviewer's"),
+            false => (Holder::Implementer(&heads), "its own detached"),
+        };
+        match detached_tree(t, &elsewhere, &merged, holder) {
+            Ok(()) => proved = true,
             Err(why) if !detached_in_default(t) => {
                 return Some(format!(
-                    "the branch of its worktree cannot be named, and as a reviewer's tree {why}"
+                    "the branch of its worktree cannot be named, and as {whose} tree {why}"
                 ));
             }
             Err(_) => {}
         }
     }
+    let reviewed = proved && own_reviewer;
     branches.extend(current);
     // A shared checkout's reflog (in place, or a reviewer in its author's tree) is not this
     // agent's history.
@@ -964,8 +1020,9 @@ pub(crate) fn open_pr_keeps(
         }
     }
     if detached && !reviewed {
-        let in_default = tree.as_deref().is_some_and(detached_in_default);
-        if !in_default || !branches.iter().any(|b| is_own_branch(b)) {
+        // With no branch of its own to judge, no open pull request can be ruled out.
+        let judged = proved || tree.as_deref().is_some_and(detached_in_default);
+        if !judged || !branches.iter().any(|b| is_own_branch(b)) {
             return unnamed();
         }
     }
@@ -1708,6 +1765,9 @@ pub struct Plan<'a> {
     /// The tree is a reviewer's (`State::reviewer_record`): it changes nothing, so a submodule whose HEAD
     /// its remote advertises (a PR head under `refs/pull/`) holds no work.
     pub reviewer: bool,
+    /// The tree is the retiring agent's own, neither run in place nor borrowed: detached on a
+    /// head that is pushed or merged, it may go (`detached_tree`).
+    pub own: bool,
     /// `[retire] transcripts = "delete"` leftovers of a claude agent (`transcripts::for_agent`):
     /// the exact `<root>/<enc>` folders — the projects dir's transcript folder and the
     /// per-uid scratch dir — each removed after the tree is gone, and only while no path the
@@ -1874,6 +1934,7 @@ pub async fn sweep(
         unproven: &found.kept,
         merged,
         reviewer: false,
+        own: false,
         transcripts: &[],
         devin: &[],
         protect: None,
@@ -2034,8 +2095,9 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
                 ],
             )
             .is_some_and(|n| n.trim() != "0")
-            // #2830: but not a reviewer's proved one, whose commits are its pull request's.
-            && !(plan.reviewer && reviewer_tree(tree, &|_| Some(false), plan.merged).is_ok())
+            // #2830, #2838: but not a proved one of the agent's own, whose commits are its
+            // pull request's.
+            && !proved_detached(plan, tree)
         {
             return Err(Keep::work(format!(
                 "{} has commits {} (a detached HEAD or a rebase in progress), which `git worktree remove` would lose; branch them, or add a `retire` hook",
@@ -2048,6 +2110,17 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
     } else {
         Ok(vec![])
     }
+}
+
+/// [`detached_tree`] for `read`, of a reviewer's tree or the retiring agent's own.
+fn proved_detached(plan: &Plan<'_>, tree: &Path) -> bool {
+    let heads = |t: &Path| merged_heads(t, ONE_RETIRE);
+    let holder = match (plan.reviewer, plan.own) {
+        (true, _) => Holder::Reviewer,
+        (false, true) => Holder::Implementer(&heads),
+        (false, false) => return false,
+    };
+    detached_tree(tree, &|_| Some(false), plan.merged, holder).is_ok()
 }
 
 /// The panes a retire closes, as `clear_to_close` reads them.
@@ -2210,7 +2283,7 @@ pub(crate) async fn pane_rows(mux: &Mux) -> Option<Vec<serde_json::Value>> {
     list[key].as_array().cloned()
 }
 
-async fn shell_of(mux: &Mux, pane: &str) -> Option<u32> {
+pub(crate) async fn shell_of(mux: &Mux, pane: &str) -> Option<u32> {
     let target = serde_json::json!({ "pane_id": pane });
     let info = crate::mux::herdr_call(mux, "pane.process_info", target)
         .await
@@ -2325,7 +2398,7 @@ async fn dead_owner_panes(
     wt: &str,
     state: &crate::state::State,
     agent: &str,
-) -> Vec<(u32, String)> {
+) -> Vec<BarePane> {
     if state.agents.contains_key(agent) || state.agents.returning(agent) {
         return Vec::new();
     }
@@ -2343,45 +2416,16 @@ async fn dead_owner_panes(
     {
         return Vec::new();
     }
-    let repo = serde_json::json!({ "cwd": plan.checkout });
-    let Ok(list) = crate::mux::herdr_call(mux, "worktree.list", repo).await else {
+    let owners = vec![crate::agent_id::short(agent).to_string()];
+    let Some((window, true)) = open_window(mux, plan.checkout, Path::new(wt), &owners).await else {
         return Vec::new();
     };
-    let Some(row) = list["worktrees"].as_array().and_then(|l| {
-        l.iter().find(|w| {
-            w["path"]
-                .as_str()
-                .is_some_and(|p| crate::scan::real(p) == tree)
-        })
-    }) else {
-        return Vec::new();
-    };
-    let Some(window) = row["open_workspace_id"].as_str() else {
-        return Vec::new();
-    };
-    let windows = crate::mux::herdr_call(mux, "workspace.list", serde_json::json!({})).await;
-    let label = windows.ok().and_then(|l| {
-        l["workspaces"]
-            .as_array()?
-            .iter()
-            .find(|w| w["workspace_id"].as_str() == Some(window))?["label"]
-            .as_str()
-            .map(str::to_string)
-    });
-    let owner = std::collections::HashSet::from([crate::agent_id::short(agent)]);
-    let named = [row["label"].as_str(), label.as_deref()]
-        .into_iter()
-        .flatten()
-        .any(|l| crate::sweep::owner_window(l, &owner, Path::new(wt)));
-    if !named {
-        return Vec::new();
-    }
     let branch = branch_of(Path::new(wt));
     let branch = (!branch.is_empty()).then_some(branch.as_str());
     let ended = ended_at(state, agent, branch, chrono::Utc::now());
     let mut out = Vec::new();
     for r in pane_rows(mux).await.into_iter().flatten() {
-        let bare = r["agent"].is_null() && r["workspace_id"].as_str() == Some(window);
+        let bare = r["agent"].is_null() && r["workspace_id"].as_str() == Some(&window);
         let Some(pane) = r["pane_id"].as_str().filter(|_| bare) else {
             continue;
         };
@@ -2393,7 +2437,16 @@ async fn dead_owner_panes(
             && crate::sweep::idle_shell(procs, pid, &BTreeSet::from([pid]))
             && crate::sweep::untyped_since(crate::platform::terminal_input(pid), ended)
         {
-            out.push((pid, pane.to_string()));
+            out.push(BarePane {
+                pane: pane.to_string(),
+                workspace: window.clone(),
+                shell: pid,
+                proof: Proof::Owned {
+                    since: ended,
+                    checkout: plan.checkout.to_path_buf(),
+                    owners: owners.clone(),
+                },
+            });
         }
     }
     out
@@ -2407,7 +2460,7 @@ async fn bare_holders(
     procs: &crate::scan::Procs,
     left: &BTreeSet<u32>,
     closing: &[&str],
-) -> Option<Vec<String>> {
+) -> Option<Vec<BarePane>> {
     let rows = pane_rows(mux).await?;
     let workspaces: BTreeSet<&str> = rows
         .iter()
@@ -2428,17 +2481,23 @@ async fn bare_holders(
             continue;
         };
         if let Some(pid) = shell_of(mux, pane).await {
-            shells.insert(pid, pane.to_string());
+            let workspace = r["workspace_id"].as_str().unwrap_or_default();
+            shells.insert(pid, (pane.to_string(), workspace.to_string()));
         }
     }
     let pids: BTreeSet<u32> = shells.keys().copied().collect();
     let mut out = Vec::new();
     for &pid in left {
-        let pane = shells.get(&pid)?;
+        let (pane, workspace) = shells.get(&pid)?;
         if !crate::sweep::idle_shell(procs, pid, &pids) || !at_empty_prompt(mux, pane).await {
             return None;
         }
-        out.push(pane.clone());
+        out.push(BarePane {
+            pane: pane.clone(),
+            workspace: workspace.clone(),
+            shell: pid,
+            proof: Proof::EmptyPrompt,
+        });
     }
     Some(out)
 }
@@ -2468,7 +2527,8 @@ pub async fn close_idle_shells(
         };
         if let Some(pid) = shell_of(mux, pane).await {
             if r["agent"].is_null() {
-                bare.insert(pid, pane.to_string());
+                let workspace = r["workspace_id"].as_str().unwrap_or_default();
+                bare.insert(pid, (pane.to_string(), workspace.to_string()));
             } else {
                 taken.insert(pid);
             }
@@ -2496,7 +2556,13 @@ pub async fn close_idle_shells(
             ));
         }
         match bare.get(&pid) {
-            Some(pane) => panes.push(pane.clone()),
+            // Both tests above as one time: nothing typed since the later of the two.
+            Some((pane, workspace)) => panes.push(BarePane {
+                pane: pane.clone(),
+                workspace: workspace.clone(),
+                shell: pid,
+                proof: Proof::Untyped(started.map_or(untouched, |at| at.max(untouched))),
+            }),
             // Under a multiplexer or a pane's shell, it is in a pane after all.
             None if lineage
                 .iter()
@@ -2509,7 +2575,7 @@ pub async fn close_idle_shells(
             None => outside.push(pid),
         }
     }
-    close_bare(&panes, Some(mux), wt)
+    close_bare(&panes, Some(mux), wt, None)
         .await
         .map_err(|e| format!("{e:#}"))?;
     Ok(outside)
@@ -2583,7 +2649,7 @@ async fn clear_to_close(
     plan: &Plan<'_>,
     wt: &str,
     c: &Closing<'_>,
-) -> std::result::Result<Vec<String>, String> {
+) -> std::result::Result<Vec<BarePane>, String> {
     let refused = match plan.script {
         Some(REPO_RETIRE) => script_refuses(plan.checkout, plan.script)
             .or_else(|| removal_refuses(wt, plan.reviewer)),
@@ -2621,8 +2687,8 @@ async fn clear_to_close(
             }
             _ => Vec::new(),
         };
-        for (shell, _) in &dead {
-            left.remove(shell);
+        for p in &dead {
+            left.remove(&p.shell);
         }
         // `finish` stops these, after every check (#2014).
         for s in own_services(plan.protect.as_deref(), wt) {
@@ -2642,12 +2708,12 @@ async fn clear_to_close(
                 && !left.is_empty()
                 && let Some(mut panes) = bare_holders(mux, &procs, &left, &c.panes).await
             {
-                panes.extend(dead.into_iter().map(|(_, pane)| pane));
+                panes.extend(dead);
                 return Ok(panes);
             }
         }
         if left.is_empty() {
-            return Ok(dead.into_iter().map(|(_, pane)| pane).collect());
+            return Ok(dead);
         }
         // A short-lived one (a status line, a scan's `git`) is gone by the next look.
         if tokio::time::Instant::now() >= end {
@@ -2663,19 +2729,6 @@ async fn clear_to_close(
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-}
-
-/// Closes the bare panes `clear_to_close` proved, before the agent's own.
-async fn close_bare(panes: &[String], sock: Option<&Mux>, wt: &str) -> Result<()> {
-    for p in panes {
-        let Some(mux) = sock else { break };
-        crate::mux::herdr_call(mux, "pane.close", serde_json::json!({ "pane_id": p }))
-            .await
-            .with_context(|| {
-                format!("refusing to retire {wt}: pane {p} did not close; nothing removed")
-            })?;
-    }
-    Ok(())
 }
 
 /// Whether a retire of `wt` with `decide` goes on: real changes and no decision stop it here,
@@ -2876,8 +2929,9 @@ pub async fn guarded_panes(
     wt: &str,
     decide: Option<Decide>,
     wait: Duration,
-    panes: &[String],
+    panes: &[BarePane],
     sock: &Mux,
+    names: bare::PaneNames<'_>,
 ) -> Result<(Outcome, Clean)> {
     let tree = Path::new(wt);
     if !tree.exists() {
@@ -2889,13 +2943,7 @@ pub async fn guarded_panes(
         Ready::Kept => Ok((Outcome::Kept, Clean::default())),
         Ready::Refused(why) => Ok((Outcome::Refused(why), Clean::default())),
         Ready::Go => {
-            for p in panes {
-                crate::mux::herdr_call(sock, "pane.close", serde_json::json!({ "pane_id": p }))
-                    .await
-                    .with_context(|| {
-                        format!("refusing to retire {wt}: pane {p} did not close; nothing removed")
-                    })?;
-            }
+            close_bare(panes, Some(sock), wt, Some(names)).await?;
             finish(plan, wt, decide, &b).await.with_context(|| {
                 format!("the panes are closed but {wt} was not removed; retry with `agent-fleet retire --worktree {wt}`")
             })
@@ -3675,6 +3723,7 @@ pub async fn hold(
         unproven: &[],
         merged: &none_merged,
         reviewer: false,
+        own: false,
         transcripts: &[],
         devin: &[],
         protect: None,
@@ -3792,10 +3841,15 @@ fn superseded_up_in<'a>(
 
 /// The pane close of one still-up `agent`: the error a caller reports as its refusal,
 /// phrased for its own context.
-async fn close_pane(agent: &str, pane: Option<&str>, sock: Option<&Mux>) -> Result<()> {
+async fn close_pane(
+    state: &crate::state::State,
+    agent: &str,
+    pane: Option<&str>,
+    sock: Option<&Mux>,
+) -> Result<()> {
     let step = pane_step(true, pane, sock).map_err(|e| anyhow::anyhow!("{agent}: {e}"))?;
     if let Some((p, s)) = step {
-        close_leftover(agent, p, s, true)
+        close_leftover(state, agent, p, s, true)
             .await
             .map_err(|e| anyhow::anyhow!("{agent}: pane {p} did not close: {e:#}"))?;
     }
@@ -3806,6 +3860,7 @@ async fn close_pane(agent: &str, pane: Option<&str>, sock: Option<&Mux>) -> Resu
 /// keeps the tree. `Ok` only when the pane is closed or already gone; every other answer
 /// (`close_leftover` says "left open" for a pane another agent holds) is the error.
 pub(crate) async fn close_pane_only(
+    state: &crate::state::State,
     agent: &str,
     pane: Option<&str>,
     sock: Option<&Mux>,
@@ -3814,7 +3869,7 @@ pub(crate) async fn close_pane_only(
     else {
         return Ok(());
     };
-    let said = close_leftover(agent, p, s, false)
+    let said = close_leftover(state, agent, p, s, false)
         .await
         .map_err(|e| anyhow::anyhow!("{agent}: pane {p} did not close: {e:#}"))?;
     if said == "pane closed" || said.starts_with("no pane to close") {
@@ -3835,8 +3890,8 @@ fn pane_of(state: &crate::state::State, agent: &str, recorded: Option<&str>) -> 
 /// Closes the pane of an agent that is up, only when the multiplexer names that very agent in
 /// it. A pane id is given out again after the multiplexer restarted: it may be another agent's
 /// or a person's by now (#2851). A pane that is gone is no proof either.
-async fn close_up(agent: &str, pane: &str, sock: &Mux) -> Result<()> {
-    match close_leftover(agent, pane, sock, false).await? {
+async fn close_up(state: &crate::state::State, agent: &str, pane: &str, sock: &Mux) -> Result<()> {
+    match close_leftover(state, agent, pane, sock, false).await? {
         said if said == "pane closed" => Ok(()),
         said => bail!("{said}"),
     }
@@ -3849,16 +3904,16 @@ async fn close_up(agent: &str, pane: &str, sock: &Mux) -> Result<()> {
 /// gone answers `*_not_found`, which is the goal met. `own_workspace`: the workspace was the
 /// fleet's for this agent, so it closes after the pane. The text for the retire's answer.
 async fn close_leftover(
+    state: &crate::state::State,
     agent: &str,
     pane: &str,
     sock: &Mux,
     own_workspace: bool,
 ) -> Result<String> {
-    let name = crate::agent_id::short(agent);
     let workspace;
     match crate::mux::herdr_call(sock, "agent.get", serde_json::json!({ "target": pane })).await {
         Ok(info) => match info["agent"]["name"].as_str() {
-            Some(n) if n == name => {
+            Some(n) if state.retire_takes(agent, pane, n) => {
                 workspace = info["agent"]["workspace_id"].as_str().map(str::to_string);
             }
             Some(other) => return Ok(format!("pane {pane} holds {other} now, left open")),
@@ -4063,7 +4118,9 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     // also of a lead, which needs no --replace-lead for a close of what is no longer its own.
     let replaced = h.state.superseded(&sp.request.agent);
     let standing = standing_lead(h.state, &sp.request.agent);
-    if standing && h.replace_lead.is_none() {
+    let idle_lead = h.rule
+        && crate::idle::lead_at_prompt_may_go(h.state, &sp.request.agent, chrono::Utc::now());
+    if standing && h.replace_lead.is_none() && !idle_lead {
         return Ok(done(
             RetireOutcome::Refused,
             "standing lead; leads are not retired",
@@ -4168,7 +4225,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 return Ok(d);
             }
             if let Some((p, s)) = step {
-                close_up(&sp.request.agent, p, s)
+                close_up(h.state, &sp.request.agent, p, s)
                     .await
                     .with_context(|| format!("{agent}: pane {p} did not close"))?;
                 closed = "pane closed".into();
@@ -4180,10 +4237,15 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             {
                 // #699: a downed agent's recorded pane may still be open at a shell — the
                 // same leftover a handoff could not close.
-                closed =
-                    close_leftover(&sp.request.agent, p, s, !sp.request.in_place && !sp.adopted)
-                        .await
-                        .with_context(|| format!("{agent}: pane {p} did not close"))?;
+                closed = close_leftover(
+                    h.state,
+                    &sp.request.agent,
+                    p,
+                    s,
+                    !sp.request.in_place && !sp.adopted,
+                )
+                .await
+                .with_context(|| format!("{agent}: pane {p} did not close"))?;
             }
             stopped = stop_detached(h.state, h.host, &sp.request.agent).await;
         }
@@ -4437,6 +4499,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         unproven: &extra.kept,
         merged: &merged,
         reviewer: h.state.reviewer_record(sp),
+        own: !sp.request.in_place && !crate::state::borrowed(h.state, sp),
         transcripts: &transcripts,
         devin: &devin,
         protect: Some(protect_for(h.state, h.host, Some(&sp.request.agent))),
@@ -4514,14 +4577,16 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                     cleared: Cleared::default(),
                 });
             }
-            close_bare(&bare, h.sock.as_ref(), &wt).await?;
+            close_bare(&bare, h.sock.as_ref(), &wt, None).await?;
             for (id, pane) in &superseded {
-                close_pane(id, *pane, h.sock.as_ref()).await.map_err(|e| {
-                    anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed")
-                })?;
+                close_pane(h.state, id, *pane, h.sock.as_ref())
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed")
+                    })?;
             }
             if let Some((p, s)) = step
-                && let Err(e) = close_up(&sp.request.agent, p, s).await
+                && let Err(e) = close_up(h.state, &sp.request.agent, p, s).await
             {
                 bail!(
                     "refusing to retire {wt}: {agent} is up and its pane {p} did not close ({e:#}); nothing removed"
@@ -4607,12 +4672,12 @@ async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
         return Ok(d);
     }
     for (id, pane) in &superseded {
-        close_pane(id, *pane, h.sock.as_ref())
+        close_pane(h.state, id, *pane, h.sock.as_ref())
             .await
             .map_err(|e| anyhow::anyhow!("{e:#}; nothing closed"))?;
     }
     if let Some((p, s)) = step {
-        close_up(agent, p, s)
+        close_up(h.state, agent, p, s)
             .await
             .with_context(|| format!("{agent}: pane {p} did not close"))?;
     }
@@ -4982,7 +5047,12 @@ async fn run_unrecorded_rechecked(
 }
 
 /// Closes the pane of an `Unrecorded` agent, or says why nothing is removed.
-async fn close_unrecorded(u: &Unrecorded, sock: Option<&Mux>, wt: &str) -> Result<()> {
+async fn close_unrecorded(
+    state: &crate::state::State,
+    u: &Unrecorded,
+    sock: Option<&Mux>,
+    wt: &str,
+) -> Result<()> {
     let (p, s) = match (u.pane.as_deref(), sock) {
         (Some(p), Some(s)) => (p, s),
         (None, _) => bail!(
@@ -4994,7 +5064,7 @@ async fn close_unrecorded(u: &Unrecorded, sock: Option<&Mux>, wt: &str) -> Resul
             u.agent
         ),
     };
-    close_up(&u.agent, p, s).await.with_context(|| {
+    close_up(state, &u.agent, p, s).await.with_context(|| {
         format!(
             "refusing to retire {wt}: {} is up and its pane {p} did not close; nothing removed",
             u.agent
@@ -5190,7 +5260,7 @@ async fn close_then_leave(l: &Leave<'_>) -> Result<Done> {
     }
     let mut closed = "no pane to close".to_string();
     if let Some((p, s)) = step {
-        close_up(l.agent, p, s)
+        close_up(l.state, l.agent, p, s)
             .await
             .with_context(|| format!("{short}: pane {p} did not close"))?;
         closed = "pane closed".into();
@@ -5198,7 +5268,7 @@ async fn close_then_leave(l: &Leave<'_>) -> Result<Done> {
         && !l.state.agents.returning(l.agent)
         && let (Some(p), Some(s)) = (l.pane, l.sock)
     {
-        closed = close_leftover(l.agent, p, s, false)
+        closed = close_leftover(l.state, l.agent, p, s, false)
             .await
             .with_context(|| format!("{short}: pane {p} did not close"))?;
     }
@@ -5348,7 +5418,7 @@ async fn try_path(
             if let Some(d) = refused_by(recheck).await {
                 return Ok(d);
             }
-            close_unrecorded(u, sock, h.wt).await?;
+            close_unrecorded(h.state, u, sock, h.wt).await?;
             notes = stop_detached(h.state, h.host, &u.agent).await;
         }
         // No repository to ask where its `stash` writes: the default place is looked in.
@@ -5655,6 +5725,7 @@ async fn try_path(
             unproven: &extra.kept,
             merged: &merged,
             reviewer,
+            own: false,
             transcripts: &transcripts,
             protect: Some(protect_for(h.state, h.host, retiring)),
             agent: retiring,
@@ -5671,7 +5742,7 @@ async fn try_path(
         }
         for (id, pane) in &superseded {
             let sock = up.and_then(|(_, s)| s);
-            close_pane(id, *pane, sock)
+            close_pane(h.state, id, *pane, sock)
                 .await
                 .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed"))?;
         }
@@ -5690,6 +5761,7 @@ async fn try_path(
         unproven: &extra.kept,
         merged: &merged,
         reviewer,
+        own: false,
         transcripts: &transcripts,
         devin: &devin,
         protect: Some(protect_for(h.state, h.host, retiring)),
@@ -5709,7 +5781,7 @@ async fn try_path(
                     if let Some(d) = refused_by(recheck).await {
                         return Ok(d);
                     }
-                    close_unrecorded(u, sock, &wt).await?;
+                    close_unrecorded(h.state, u, sock, &wt).await?;
                     let clean = Clean {
                         stopped: stop_detached(h.state, h.host, &u.agent).await.join("; "),
                         ..Clean::default()
@@ -5738,8 +5810,8 @@ async fn try_path(
                         let why = format!("refusing to retire {wt}: {e}; nothing removed");
                         return Ok(done(RetireOutcome::Refused, why));
                     }
-                    close_bare(&bare, sock, &wt).await?;
-                    close_unrecorded(u, sock, &wt).await?;
+                    close_bare(&bare, sock, &wt, None).await?;
+                    close_unrecorded(h.state, u, sock, &wt).await?;
                     // The retiring agent's detached jobs go before the tree (#449).
                     let notes = stop_detached(h.state, h.host, &u.agent).await;
                     // No record is left for the host's close-retire to try again.
@@ -6033,6 +6105,41 @@ mod tests {
         }
     }
 
+    /// #2891: a domain lead that leads nobody, long at a prompt: a rule's retire takes it over
+    /// a clean tree, and leaves a changed file and a commit that is nowhere else.
+    #[tokio::test]
+    async fn a_lead_long_at_a_prompt_goes_by_rule_only_over_a_clean_tree() {
+        for work in ["", "a changed file", "a commit"] {
+            let f = fx();
+            let origin = f.co.parent().unwrap().join("origin.git");
+            let origin = origin.to_str().unwrap();
+            sh(&f.co, &["init", "-q", "--bare", origin]);
+            sh(&f.co, &["remote", "add", "origin", origin]);
+            sh(&f.co, &["push", "-q", "origin", "main"]);
+            let (mut sp, mut state) = standing_in_place(crate::event::Level::DomainLead);
+            sp.request.worktree = Some(f.wt().into());
+            let id = sp.request.agent.clone();
+            let mut up = up_in(&id, f.wt()).agents.get(&id).unwrap().clone();
+            up.state = crate::event::AgentState::Blocked;
+            up.since = chrono::Utc::now() - chrono::Duration::minutes(20);
+            up.pane = Some("p1".into());
+            state.agents.insert(id.clone(), up);
+            state.spawns.insert("sp".into(), sp.clone());
+            match work {
+                "a changed file" => f.dirty(),
+                "a commit" => sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "here only"]),
+                _ => {}
+            }
+            let (sock, _calls) = herdr_holders(f.co.parent().unwrap(), &[("p1", "lead")]);
+            let data = f.co.parent().unwrap().to_path_buf();
+            let mut here = lead_here(&state, &sp, None, &data);
+            here.rule = true;
+            here.sock = Some(sock);
+            let d = run_here(&here).await;
+            assert_eq!(d.ok, work.is_empty(), "{work}: {}", d.text);
+        }
+    }
+
     #[tokio::test]
     async fn the_callers_hook_keeps_commits_on_no_branch() {
         let f = fx();
@@ -6223,6 +6330,7 @@ mod tests {
                 unproven: &[],
                 merged: &none_merged,
                 reviewer: false,
+                own: false,
                 transcripts: &[],
                 devin: &[],
                 protect: Some(Box::new(|_: &crate::scan::Procs, _: u32| false)),
@@ -6639,6 +6747,74 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
     }
 
+    /// #2864: the one name rule of a retire's pane close, a row per kind of name and of what
+    /// the fold says. A `-prev` pane is closed only for the succession cut off after its rename.
+    #[tokio::test]
+    async fn a_retire_takes_a_prev_pane_only_where_its_own_agent_is_up_in_it() {
+        const OWN: &[(&str, &str)] = &[("p1", "t-1")];
+        const PREV: &[(&str, &str)] = &[("p1", "t-1-prev")];
+        const PREV_2: &[(&str, &str)] = &[("p1", "t-1-prev-2")];
+        const NEXT: &[(&str, &str)] = &[("p1", "t-1-next")];
+        const OTHER: &[(&str, &str)] = &[("p1", "x-9")];
+        let id = "agent:h/s/t-1";
+        let prev = "agent:h/s/t-1-prev";
+        // The pane the agent asked about is up in, and the pane its predecessor is up in under
+        // a folded succession.
+        for (case, holders, up, earlier, closes) in [
+            ("its own name", OWN, None, None, true),
+            ("another agent", OTHER, Some("p1"), None, false),
+            ("a successor's name", NEXT, Some("p1"), None, false),
+            ("cut off", PREV, Some("p1"), None, true),
+            ("cut off, a later -prev", PREV_2, Some("p1"), None, true),
+            (
+                "folded, predecessor up",
+                PREV,
+                Some("p2"),
+                Some("p1"),
+                false,
+            ),
+            (
+                "folded, both in the pane",
+                PREV,
+                Some("p1"),
+                Some("p1"),
+                false,
+            ),
+            (
+                "predecessor down, up elsewhere",
+                PREV,
+                Some("p2"),
+                None,
+                false,
+            ),
+            ("down, its spawn's pane", PREV, None, None, false),
+        ] {
+            let f = fx();
+            let mut s = crate::state::State::default();
+            for (agent, pane) in [(id, up), (prev, earlier)] {
+                if let Some(pane) = pane {
+                    add_up(&mut s, agent, f.wt());
+                    let mut a = s.agents.get(agent).unwrap().clone();
+                    a.pane = Some(pane.into());
+                    s.agents.insert(agent.into(), a);
+                }
+            }
+            if earlier.is_some() {
+                s.successors.insert(prev.into(), id.into());
+            }
+            let (sock, calls) = herdr_holders(f.co.parent().unwrap(), holders);
+            let got = close_pane_only(&s, id, Some("p1"), Some(&sock)).await;
+            assert_eq!(got.is_ok(), closes, "{case}: {got:?}");
+            let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close p1");
+            assert_eq!(closed, closes, "{case}");
+        }
+        // The other way round: a predecessor's retire never takes its successor's pane.
+        let dir = tempfile::tempdir().unwrap();
+        let (sock, _) = herdr_holders(dir.path(), OWN);
+        let got = close_pane_only(&Default::default(), prev, Some("p1"), Some(&sock)).await;
+        assert!(got.is_err(), "{got:?}");
+    }
+
     /// #566: a release closes the pane and leaves the workspace; a pane another agent holds is
     /// left open and is a refusal, never a release.
     #[tokio::test]
@@ -6649,7 +6825,7 @@ mod tests {
             f.co.parent().unwrap(),
             r#"{"id":"fleet","result":{"agent":{"name":"t-1","pane_id":"p1","workspace_id":"w9"}}}"#,
         );
-        close_pane_only(agent, Some("p1"), Some(&sock))
+        close_pane_only(&Default::default(), agent, Some("p1"), Some(&sock))
             .await
             .unwrap();
         assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
@@ -6658,7 +6834,7 @@ mod tests {
             dir2.path(),
             r#"{"id":"fleet","result":{"agent":{"name":"x-9","pane_id":"p1","workspace_id":"w9"}}}"#,
         );
-        let e = close_pane_only(agent, Some("p1"), Some(&other))
+        let e = close_pane_only(&Default::default(), agent, Some("p1"), Some(&other))
             .await
             .unwrap_err()
             .to_string();
@@ -8709,8 +8885,17 @@ profile = "p"
             for sp in s.spawns.values_mut() {
                 sp.by = "agent:h/s/me".into();
             }
-            let why = open_pr_keeps(&s, id, &heads(&[])).expect("no reviewer");
-            assert!(why.contains("cannot be named"), "{why}");
+            // #2838: an implementer's passes on its own remote's word; another repository's PR
+            // head is a proof a reviewer alone has.
+            let kept = open_pr_keeps(&s, id, &heads(&[]));
+            match of {
+                "o/r" => assert_eq!(kept, None),
+                _ => assert!(
+                    kept.as_ref()
+                        .is_some_and(|w| w.contains("its own detached tree")),
+                    "{kept:?}"
+                ),
+            }
         }
     }
 
@@ -8771,6 +8956,152 @@ profile = "p"
         }
     }
 
+    /// [`reviewer_in`]'s tree for an agent that is no reviewer: an implementer detached on a
+    /// head the remote lists only under a pull request's ref, as after a squash merge.
+    fn implementer_on(f: &Fx) -> (crate::state::State, crate::state::Spawn, String) {
+        let (mut s, mut sp, head) = reviewer_in(f, "o/r");
+        sp.by = "agent:h/s/me".into();
+        sp.request.why = "t".into();
+        s.spawns.insert("e1".into(), sp.clone());
+        (s, sp, head)
+    }
+
+    /// A commit only the HEAD reflog of the tree holds, which stays detached on `head`.
+    fn reflog_only(f: &Fx, head: &str) -> String {
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "wip"]);
+        let sha = git(&f.wt, &["rev-parse", "HEAD"]).unwrap();
+        sh(&f.wt, &["switch", "-q", "--detach", head]);
+        sha.trim().to_string()
+    }
+
+    /// #2838: an implementer detached on a squash-merged head goes; an open PR on a branch its
+    /// reflog names still keeps it.
+    #[test]
+    fn an_implementers_detached_tree_on_a_merged_head_is_judged_by_its_reflogs_branches() {
+        let f = fx();
+        let (s, _, _) = implementer_on(&f);
+        let id = "agent:h/s/t-1";
+        assert_eq!(open_pr_keeps(&s, id, &heads(&[])), None);
+        assert_eq!(open_pr_keeps(&s, id, &heads(&["elsewhere"])), None);
+        let why = open_pr_keeps(&s, id, &heads(&["feat"])).expect("open");
+        assert!(why.contains("o/r#7 is open on its branch feat"), "{why}");
+    }
+
+    #[test]
+    fn an_implementers_detached_tree_with_something_of_its_own_stays_and_says_what() {
+        type Spoil = fn(&Fx, &str) -> String;
+        let cases: [Spoil; 4] = [
+            |f, _| {
+                sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "own"]);
+                "on no remote".into()
+            },
+            |f, _| {
+                std::fs::write(f.wt.join("a.txt"), "changed\n").unwrap();
+                "uncommitted or untracked work: a.txt".into()
+            },
+            // In no bundle: named, with its subject.
+            |f, head| {
+                let sha = reflog_only(f, head);
+                format!("holds commit {} wip", &sha[..7])
+            },
+            // The remote does not answer.
+            |f, _| {
+                sh(&f.co, &["remote", "set-url", "origin", "/nowhere/at/all"]);
+                "did not answer".into()
+            },
+        ];
+        for spoil in cases {
+            let f = fx();
+            let (s, _, head) = implementer_on(&f);
+            let said = spoil(&f, &head);
+            let why = open_pr_keeps(&s, "agent:h/s/t-1", &heads(&[])).expect("kept");
+            assert!(why.contains("its own detached tree"), "{why}");
+            assert!(why.contains(&said), "{said}: {why}");
+        }
+    }
+
+    /// With no branch in its reflog there is none to judge, so no open PR can be ruled out.
+    #[test]
+    fn an_implementers_proved_tree_with_no_branch_in_its_reflog_stays() {
+        let f = fx();
+        let (s, _, head) = implementer_on(&f);
+        sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+        sh(&f.co, &["worktree", "add", "-q", "--detach", f.wt(), &head]);
+        let why = open_pr_keeps(&s, "agent:h/s/t-1", &heads(&[])).expect("kept");
+        assert_eq!(why, "the branch of its worktree cannot be named");
+    }
+
+    /// A commit in a noted, whole bundle is held (#1891); a bundle that is gone or of another
+    /// size holds nothing.
+    #[test]
+    fn a_bundled_commit_is_held_only_while_its_bundle_is_whole() {
+        let id = "agent:h/s/t-1";
+        for spoil in ["none", "cut", "gone"] {
+            let f = fx();
+            let (s, _, head) = implementer_on(&f);
+            reflog_only(&f, &head);
+            let data = f.co.parent().unwrap().join("data");
+            let bundle = kept::keep(&f.wt, &data, "t-1").unwrap().expect("bundled");
+            match spoil {
+                "cut" => std::fs::write(&bundle, "cut").unwrap(),
+                "gone" => std::fs::remove_file(&bundle).unwrap(),
+                _ => {}
+            }
+            let why = open_pr_keeps(&s, id, &heads(&[]));
+            assert_eq!(why.is_none(), spoil == "none", "{spoil}: {why:?}");
+        }
+    }
+
+    /// The reflog of an implementer is read with the merged PRs' heads: a branch squash-merged
+    /// and deleted since holds nothing. GitHub silent, it does.
+    #[test]
+    fn an_implementers_reflog_counts_merged_heads_and_no_answer_keeps() {
+        let f = fx();
+        let (_, _, head) = implementer_on(&f);
+        let merged_one = reflog_only(&f, &head);
+        let prove = |heads: MergedHeads<'_>| {
+            let merged = |_: &Path, _: &str| false;
+            let holder = Holder::Implementer(heads);
+            detached_tree(&f.wt, &|_| Some(false), &merged, holder)
+        };
+        assert_eq!(prove(&|_| Ok(vec![merged_one.clone()])), Ok(()));
+        let why = prove(&|_| Err("gh is silent".into())).unwrap_err();
+        assert!(why.contains("GitHub did not say"), "{why}");
+        assert!(why.contains("gh is silent"), "{why}");
+    }
+
+    /// #2838: the retire by name too, also with the early commit only its reflog holds, which
+    /// is in a bundle before the tree goes.
+    #[tokio::test]
+    async fn an_implementers_detached_tree_is_retired_by_name() {
+        for early_commit in [false, true] {
+            let f = fx();
+            let (mut s, sp, head) = implementer_on(&f);
+            if early_commit {
+                reflog_only(&f, &head);
+            }
+            unstoppable(&mut s, "agent:h/s/t-1");
+            crate::spawn::tests::fleet_toml(&f.co);
+            let (sock, _) = herdr(f.co.parent().unwrap());
+            let machine = f.co.parent().unwrap().join("machine");
+            std::fs::create_dir(&machine).unwrap();
+            let repos = format!("[repos]\n\"o/r\" = \"{}\"\n", f.co.display());
+            std::fs::write(machine.join("fleet.toml"), repos).unwrap();
+            let recheck = || None;
+            let mut here = here_with(&f, &s, &sp, sock, &recheck);
+            here.machine = Some(machine);
+            let d = run_here(&here).await;
+            assert_eq!(
+                d.outcome,
+                RetireOutcome::Retired,
+                "{early_commit}: {}",
+                d.text
+            );
+            assert!(!f.wt.exists(), "{early_commit}: {}", d.text);
+            assert_eq!(bundles(&f).len(), usize::from(early_commit), "{}", d.text);
+        }
+    }
+
     /// #2830: another repository's PR head is proved by that repository alone, as the record
     /// names it, and it is not asked while the tree's own remote lists the commit.
     #[test]
@@ -8801,7 +9132,10 @@ profile = "p"
             &["push", "-q", "origin", &format!("{head}:refs/pull/1/head")],
         );
         let asked = |_: &str| panic!("the other repository was asked");
-        assert_eq!(reviewer_tree(&f.wt, &asked, &none_merged), Ok(()));
+        assert_eq!(
+            detached_tree(&f.wt, &asked, &none_merged, Holder::Reviewer),
+            Ok(())
+        );
         let id = "agent:h/s/t-1";
         let gone = |f: &Fx| {
             let other = f.co.parent().unwrap().join("other.git");
@@ -9224,6 +9558,54 @@ profile = "p"
         let (d, closed, _) = over_a_second_pane(standing_in, "host % \n\n", true).await;
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
         assert_eq!(closed, ["pane.close p2", "pane.close p1"]);
+    }
+
+    /// #2864: the pane gets a program while the retire's last question is answered, after it
+    /// was listed: it stays, with the agent's own, and the tree with them.
+    #[tokio::test]
+    async fn a_pane_that_gets_a_program_during_the_last_question_refuses_the_retire() {
+        let f = fx();
+        let (s, sp) = no_hook_spawn(&f);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let own = standing_in(elsewhere.path());
+        let bare: Shell = std::sync::Arc::new(std::sync::Mutex::new(Some(standing_in(&f.wt))));
+        let (sock, calls) = herdr_two_panes(f.co.parent().unwrap(), own.id(), bare.clone(), "$ ");
+        let started = std::sync::Mutex::new(None);
+        let last = || {
+            use std::io::Write as _;
+            let mut bare = bare.lock().unwrap();
+            let shell = bare.as_mut().unwrap();
+            let pid = shell.id();
+            writeln!(shell.stdin.as_mut().unwrap(), "sleep 30").unwrap();
+            while started.lock().unwrap().is_none() {
+                let procs = crate::scan::Procs::read();
+                *started.lock().unwrap() = procs.tree(pid).into_iter().find(|p| *p != pid);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            None
+        };
+        let mut here = here_with(&f, &s, &sp, sock, &last);
+        here.rule = true;
+        let d = run_here(&here).await;
+        let program = started.lock().unwrap().unwrap();
+        // SAFETY: what this test made its own shell start.
+        unsafe { libc::kill(program as i32, libc::SIGKILL) };
+        end(own);
+        if let Some(c) = bare.lock().unwrap().take() {
+            end(c);
+        }
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert!(
+            d.text.contains("pane p2 stays: its shell is not idle"),
+            "{}",
+            d.text
+        );
+        let closed = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("pane.close"));
+        assert!(!closed && f.wt.exists());
     }
 
     /// #1444: the retiring pane's own processes are no reason to refuse.
@@ -12310,41 +12692,59 @@ profile = "p"
 
     #[tokio::test]
     async fn the_sweeps_retire_closes_the_proved_shell_panes_then_stashes_and_removes() {
-        // Go: the pane is closed first, the dirt stashed, the tree removed.
-        let f = fx();
-        f.dirty();
-        let (sock, calls) = herdr(f.co.parent().unwrap());
-        let (outcome, _) = guarded_panes(
-            &f.plan(),
-            f.wt(),
-            Some(Decide::Stash),
-            WAIT,
-            &["p9".into()],
-            &sock,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(outcome, Outcome::Stashed(_)), "{outcome:?}");
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
-        assert!(!f.wt.exists());
-        // A refusal closes nothing: the pane and the tree are left alone.
-        let f = fx();
-        sh(&f.wt, &["checkout", "-q", "--detach"]);
-        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "no branch"]);
-        let (sock, calls) = herdr(f.co.parent().unwrap());
-        let (outcome, _) = guarded_panes(
-            &no_hook(&f),
-            f.wt(),
-            Some(Decide::Stash),
-            WAIT,
-            &["p9".into()],
-            &sock,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
-        assert!(calls.lock().unwrap().is_empty());
-        assert!(f.wt.exists());
+        use bare::tests::{Panes, held, mux, start_a_program};
+        let none = || std::collections::HashMap::new();
+        // Go: the pane is closed first, the dirt stashed, the tree removed. A refusal closes
+        // nothing, and a pane that got a program since it was listed stays with the tree.
+        for case in ["go", "no branch", "busy"] {
+            let f = fx();
+            match case {
+                "no branch" => {
+                    sh(&f.wt, &["checkout", "-q", "--detach"]);
+                    sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "no branch"]);
+                }
+                _ => f.dirty(),
+            }
+            let h = held(&f.wt);
+            let listed = BarePane {
+                pane: "p9".into(),
+                workspace: h.workspace.into(),
+                shell: h.child.id(),
+                proof: Proof::EmptyPrompt,
+            };
+            let panes = Panes::default();
+            panes.lock().unwrap().insert("p9", h);
+            let (sock, calls) = mux(f.co.parent().unwrap(), panes.clone());
+            if case == "busy" {
+                start_a_program(panes.lock().unwrap().get_mut("p9").unwrap());
+            }
+            let plan = match case {
+                "no branch" => no_hook(&f),
+                _ => f.plan(),
+            };
+            let got = guarded_panes(
+                &plan,
+                f.wt(),
+                Some(Decide::Stash),
+                WAIT,
+                &[listed],
+                &sock,
+                &none,
+            )
+            .await;
+            let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close p9");
+            assert_eq!(closed, case == "go", "{case}");
+            assert_eq!(f.wt.exists(), case != "go", "{case}");
+            match (case, got) {
+                ("go", Ok((Outcome::Stashed(_), _))) => {}
+                ("no branch", Ok((Outcome::Refused(_), _))) => {}
+                ("busy", Err(e)) => {
+                    let e = format!("{e:#}");
+                    assert!(e.contains("pane p9 stays: its shell is not idle"), "{e}");
+                }
+                (_, got) => panic!("{case}: {:?}", got.map(|g| g.0)),
+            }
+        }
     }
 
     #[tokio::test]
@@ -13890,7 +14290,14 @@ pub(crate) mod dev_service_tests {
             .await
             .unwrap();
 
-        let closed = close_leftover("agent:h/s/mine", "t3chat-mine", &port, false).await;
+        let closed = close_leftover(
+            &Default::default(),
+            "agent:h/s/mine",
+            "t3chat-mine",
+            &port,
+            false,
+        )
+        .await;
         assert!(closed.is_err(), "{closed:?}");
         assert!(
             seen.lock()

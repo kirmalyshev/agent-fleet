@@ -13365,6 +13365,89 @@
           ],
           "type": "object"
         },
+        "Prompted": {
+          "oneOf": [
+            {
+              "properties": {
+                "at": {
+                  "const": "blocked",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A turn since the last prompt, or since the rest after it (`prompted` false).",
+              "properties": {
+                "at": {
+                  "const": "working",
+                  "type": "string"
+                },
+                "prompted": {
+                  "type": "boolean"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at",
+                "since",
+                "prompted"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "const": "rest",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "type": "object"
+            }
+          ],
+          "properties": {
+            "first": {
+              "description": "The messages unread at the first question.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "life": {
+              "type": "string"
+            },
+            "met": {
+              "additionalProperties": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "description": "How many prompts met each unread message, by its id.",
+              "type": "object"
+            },
+            "since": {
+              "description": "The first question.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "since",
+            "life",
+            "first",
+            "met"
+          ],
+          "type": "object"
+        },
         "ProofState": {
           "description": "The state, with each state's data on that state. `Orphan` is killable proof;\n`ReportOnly` is the same scan visibility for a stray in a live tree and never permits a\nkill. `Kept` and `Service` are live claims that win over a scan proof of the same process.",
           "oneOf": [
@@ -17540,6 +17623,13 @@
             "$ref": "#/$defs/Place"
           },
           "type": "array"
+        },
+        "prompts": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Prompted"
+          },
+          "description": "The clock of each agent that met a prompt of its program (#2891).",
+          "type": "object"
         },
         "proofs": {
           "additionalProperties": {

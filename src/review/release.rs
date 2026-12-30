@@ -158,6 +158,7 @@ pub(crate) async fn run(
             Some(why) => why,
             None => {
                 match crate::retire::close_pane_only(
+                    state,
                     &d.agent,
                     d.pane.as_deref(),
                     Some(&host.cfg.mux),

@@ -31,7 +31,7 @@ pub(super) const AGY: Program = Program {
     newline: Some("\n"),
     screen: ProgramScreen {
         blocking: None,
-        state: StateReader::Plain(agy_screen),
+        state: StateReader::Prompt(agy_screen),
         input_box,
         typed: Some(typed),
         box_closed: true,
@@ -76,21 +76,20 @@ pub(super) const AGY: Program = Program {
         // model the agents run.
         gate: Gate::Floors(Floors {
             stale: chrono::Duration::minutes(10),
+            // Plans differ: an account may report its week alone (#2874), or its 5 hours.
+            group: "gemini ",
             windows: &[
                 Floor {
                     window: "gemini 5h",
                     label: "Gemini 5-hour",
                     min_left: 50.0,
                     near_reset: Some(chrono::Duration::minutes(30)),
-                    // An account may report its week alone (#2874).
-                    may_be_absent: Some("gemini "),
                 },
                 Floor {
                     window: "gemini week",
                     label: "Gemini weekly",
                     min_left: 15.0,
                     near_reset: None,
-                    may_be_absent: None,
                 },
             ],
         }),
@@ -116,9 +115,12 @@ fn input_box(screen: &str) -> bool {
 }
 
 /// What an agy screen says: its input box (`>` between two rules) with `esc to cancel` in the
-/// footer under it is `Working`; an empty box is `Idle`. `None`: no box, or text typed in it.
-/// agy's blocked screens are not read (none observed).
+/// footer under it is `Working`; an empty box is `Idle`; one of its permission questions is
+/// `Blocked`. `None`: no box, or text typed in it.
 pub(crate) fn agy_screen(screen: &str) -> Option<AgentState> {
+    if asks_permission(screen) {
+        return Some(AgentState::Blocked);
+    }
     let lines: Vec<&str> = screen.lines().collect();
     let rule = |l: &str| l.starts_with(&"─".repeat(10));
     let top = (1..lines.len().saturating_sub(1)).rev().find(|&i| {
@@ -131,6 +133,29 @@ pub(crate) fn agy_screen(screen: &str) -> Option<AgentState> {
     } else {
         None
     }
+}
+
+/// Its permission questions. herdr calls the pane `done` under some of them (#2891).
+const QUESTIONS: [&str; 2] = ["Run this command?", "Allow access to this file?"];
+
+/// Whether a permission question stands at the bottom of `screen`: the question, the cursor on
+/// a numbered option below it, its footer, and no rule of the input box after it. The words in
+/// ordinary output have the box below them.
+fn asks_permission(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(at) = lines.iter().rposition(|l| QUESTIONS.contains(&l.trim())) else {
+        return false;
+    };
+    let below = &lines[at + 1..];
+    let cursor = |l: &&str| {
+        l.strip_prefix("> ")
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    below.iter().any(cursor)
+        && below
+            .iter()
+            .any(|l| l.contains("esc to cancel") || l.contains("↑/↓ Navigate"))
+        && !below.iter().any(|l| l.starts_with(&"─".repeat(10)))
 }
 
 /// agy's box: `>` between two rules, empty or holding what was typed.
@@ -554,6 +579,30 @@ mod tests {
         );
     }
 
+    /// #2891: its two permission questions, and the same words in its output above the box.
+    /// The command one is as a pane showed it; the file one is built like it.
+    #[test]
+    fn agy_reads_its_permission_questions() {
+        let footer = "  ↑/↓ Navigate · tab Amend\nesc to cancel    Gemini · ⚑ 1 needs you\n";
+        let command = format!(
+            "Requesting permission for:\n   agent-fleet read\n\nRun this command?\n> 1. Yes, run \
+             command\n  2. Yes, and always allow\n  3. No\n  4. No, cancel\n\n{footer}"
+        );
+        let file = format!(
+            "File access\n   /tmp/x\n\nAllow access to this file?\n  1. Yes\n> 2. Yes, \
+             always\n  3. No\n\n{footer}"
+        );
+        for screen in [command, file] {
+            assert_eq!(agy_screen(&screen), Some(AgentState::Blocked), "{screen}");
+        }
+        let rule = "─".repeat(40);
+        let said = format!(
+            "  It asks:\nRun this command?\n> 1. Yes\n  esc to cancel\n{rule}\n>\n{rule}\n  ? for \
+             shortcuts\n"
+        );
+        assert_eq!(agy_screen(&said), Some(AgentState::Idle));
+    }
+
     #[test]
     fn agy_trusts_its_worktree_and_keeps_the_rest_of_its_settings() {
         let d = tempfile::tempdir().unwrap();
@@ -705,8 +754,9 @@ mod tests {
         for output in ["{}".to_string(), report(Vec::new())] {
             refused(gate(&output, now), "no agy quota/login report on this host");
         }
-        let none = "agy quota report has no Gemini weekly bucket";
-        refused(of(vec![bucket("5h", 1.0)]), none);
+        // #2876: the 5 hours alone decide too.
+        assert_eq!(of(vec![bucket("5h", 1.0)]), None);
+        let none = "agy quota report has no gemini bucket";
         let other = json!({"status": "SUCCESS", "command": {"data": {"groups": [
             {"name": "Claude and GPT models", "buckets": [bucket("weekly", 1.0)]}
         ]}}});

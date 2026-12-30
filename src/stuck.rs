@@ -190,7 +190,7 @@ fn task_closed(s: &State, id: &str) -> bool {
 /// typed `Stop` (`program` set), or for Devin, which has no hooks, the account-level quota
 /// read (`agent.quota` exhausted) while it sits idle. A screen-read record (`program` unset)
 /// is the check's own output, not an input — it names no cause of its own.
-fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Cause> {
+pub(crate) fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Cause> {
     match s.episodes.get(id) {
         // A record speaks for the turn it arrived in: anything older than the last
         // working stretch is a replay, not a live cause.

@@ -107,6 +107,9 @@ pub(crate) enum StateReader {
     Unread,
     /// It does, for a multiplexer that knows no state of its own (tmux).
     Plain(fn(&str) -> Option<AgentState>),
+    /// As `Plain`, and its `Blocked`, the program's own prompt, outranks herdr's status, which
+    /// does not follow all of them (#2891).
+    Prompt(fn(&str) -> Option<AgentState>),
     /// It outranks herdr's status too, which does not follow the program's limit notice: Devin
     /// at a rate limit, Codex at its usage limit.
     Notice(ScreenReader),
@@ -227,15 +230,38 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
 pub(crate) fn screen_reader(kind: &str) -> Option<ScreenReader> {
     match Program::of(kind)?.screen.state {
         StateReader::Notice(read) | StateReader::LimitOnly(read) => Some(read),
-        StateReader::Plain(_) | StateReader::Words(_) | StateReader::Unread => None,
+        StateReader::Plain(_)
+        | StateReader::Prompt(_)
+        | StateReader::Words(_)
+        | StateReader::Unread => None,
     }
+}
+
+/// The reader of a `kind` whose own prompt outranks herdr's status (`StateReader::Prompt`).
+pub(crate) fn prompt_reader(kind: &str) -> Option<fn(&str) -> Option<AgentState>> {
+    match Program::of(kind)?.screen.state {
+        StateReader::Prompt(read) => Some(read),
+        _ => None,
+    }
+}
+
+/// Whether a prompt of `kind`'s own program stands on `screen` (#2891): a permission or trust
+/// question, or a question it puts to a person. A limit's choice is none.
+pub(crate) fn prompt_open(kind: &str, screen: &str) -> bool {
+    use crate::event::StuckCause::{Account, Quota, RateLimit};
+    let limit = crate::stuck::stuck_cause(Some(kind), screen, None, chrono::Utc::now())
+        .is_some_and(|c| matches!(c.kind, Quota | RateLimit | Account));
+    let blocking = blocking_screen(Some(kind), screen)
+        .is_some_and(|c| c != crate::program::codex::SWITCH_PICKER_CAUSE);
+    let own = prompt_reader(kind).is_some_and(|read| read(screen) == Some(AgentState::Blocked));
+    !limit && (dialog_open(screen) || blocking || own)
 }
 
 /// What the screen alone proves of a `kind` agent's state; `None` when it proves nothing.
 pub(crate) fn state_on_screen(kind: &str, screen: &str) -> Option<AgentState> {
     match Program::of(kind)?.screen.state {
         StateReader::Unread => None,
-        StateReader::Plain(read) => read(screen),
+        StateReader::Plain(read) | StateReader::Prompt(read) => read(screen),
         StateReader::Words(words) => words.read(screen),
         StateReader::Notice(read) | StateReader::LimitOnly(read) => {
             read(screen, Utc::now(), *chrono::Local::now().offset()).map(|s| s.state)

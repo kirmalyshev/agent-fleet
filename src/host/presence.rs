@@ -313,6 +313,10 @@ impl Host {
 
     /// Whether `pane`'s screen still shows a notice that blocks its `kind` of program.
     async fn notice_stands(&self, pane: &str, kind: Option<&str>) -> bool {
+        if let Some(read) = kind.and_then(crate::program::screen::prompt_reader) {
+            let shown = crate::stuck::screen_of(self, pane).await;
+            return shown.and_then(|t| read(&t)) == Some(AgentState::Blocked);
+        }
         let Some(read) = kind.and_then(crate::program::screen::screen_reader) else {
             return false;
         };
@@ -1337,7 +1341,27 @@ impl Host {
     /// Publishes a state change, then records it: a waiter that sees the record can rely on the
     /// event being in the log.
     async fn observe(&self, pane: &str, epoch: u64, state: AgentState) {
+        // herdr's `done` or `idle` does not end a prompt the screen still shows (#2891): a
+        // stretch broken here would start the time at it over.
+        if matches!(state, AgentState::Done | AgentState::Idle) && self.prompt_stands(pane).await {
+            return;
+        }
         self.observe_from(pane, epoch, None, state).await;
+    }
+
+    /// Whether `pane` is held `blocked` and its program's own prompt is still on its screen.
+    async fn prompt_stands(&self, pane: &str) -> bool {
+        let held = self.panes.read().agents().find_map(|(p, l)| {
+            (p == pane && l.state == AgentState::Blocked).then(|| l.agent.clone())
+        });
+        let Some(agent) = held else { return false };
+        let kind = self
+            .view()
+            .ok()
+            .and_then(|v| v.state.agents.get(&agent)?.kind.clone());
+        kind.as_deref()
+            .is_some_and(|k| crate::program::screen::prompt_reader(k).is_some())
+            && self.notice_stands(pane, kind.as_deref()).await
     }
 
     /// `observe`; a screen verdict names the `was` it was reached from and is dropped when the

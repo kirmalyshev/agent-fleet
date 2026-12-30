@@ -1407,8 +1407,8 @@ pub(crate) fn recorded_reset(stop: &crate::state::Program) -> DateTime<Utc> {
 /// Why `kind` cannot start on `host` for lack of quota or login. Most kinds are blocked only by
 /// their generic exhausted state. One with `Floors` (agy) is stricter because its account is
 /// shared per host and its CLI tells us each bucket: no fresh login/quota row, a logged-out
-/// probe, a bucket under its floor, or a missing one (unless its floor `may_be_absent`) all
-/// refuse the spawn.
+/// probe, a report with no bucket of the floors' group or with one of a window no floor knows,
+/// and a bucket under its floor all refuse the spawn.
 pub(crate) fn quota_block_reason(
     state: &State,
     host: &str,
@@ -1454,18 +1454,24 @@ pub(crate) fn quota_block_reason(
     if q.windows.is_empty() && q.exhausted {
         return Some(format!("{kind} is not logged in"));
     }
+    let known = |name: &str| floors.windows.iter().any(|f| f.window == name);
+    let mut group = q
+        .windows
+        .iter()
+        .filter(|w| w.name.starts_with(floors.group))
+        .peekable();
+    if group.peek().is_none() {
+        let name = floors.group.trim_end();
+        return Some(format!("{kind} quota report has no {name} bucket"));
+    }
+    if let Some(w) = group.find(|w| !known(&w.name)) {
+        return Some(format!(
+            "{kind} quota report has an unknown bucket: {}",
+            w.name
+        ));
+    }
     floors.windows.iter().find_map(|floor| {
-        let Some(w) = q.windows.iter().find(|w| w.name == floor.window) else {
-            let Some(group) = floor.may_be_absent else {
-                return Some(format!("{kind} quota report has no {} bucket", floor.label));
-            };
-            let known = |name: &str| floors.windows.iter().any(|f| f.window == name);
-            return q
-                .windows
-                .iter()
-                .find(|w| w.name.starts_with(group) && !known(&w.name))
-                .map(|w| format!("{kind} quota report has an unknown bucket: {}", w.name));
-        };
+        let w = q.windows.iter().find(|w| w.name == floor.window)?;
         let left = 100.0 - w.used_pct;
         let near = |within| w.resets_at.is_some_and(|reset| reset - now <= within);
         if left >= floor.min_left || floor.near_reset.is_some_and(near) {
@@ -3765,6 +3771,106 @@ mod tests {
         mixed.exhausted = true;
         s.quotas.insert("h:agy".into(), mixed);
         assert_eq!(quota_block_reason(&s, "h", "agy", now), None);
+    }
+
+    /// #2876: every Gemini window an agy report has gets the floor of its length, and one it
+    /// lacks is not asked for. All rows run before any fails the test.
+    #[test]
+    fn agy_goes_by_the_windows_its_report_has() {
+        let now = Utc::now();
+        let far = now + chrono::Duration::hours(2);
+        let near = now + chrono::Duration::minutes(10);
+        let w = |name: &str, left: f64, reset| QuotaWindow {
+            name: name.into(),
+            used_pct: 100.0 - left,
+            resets_at: Some(reset),
+        };
+        let five = |left| w("gemini 5h", left, far);
+        let week = |left| w("gemini week", left, far);
+        let other = |left| w("claude/gpt 5h", left, far);
+        let new = || w("gemini 3h", 100.0, far);
+        let gate = |windows: Vec<QuotaWindow>, age: i64, exhausted: bool| {
+            let read_at = now - chrono::Duration::minutes(age);
+            let mut s = State::default();
+            s.quotas.insert(
+                "h:agy".into(),
+                crate::state::Quota {
+                    windows,
+                    plan: None,
+                    exhausted,
+                    read_at,
+                    ts: read_at,
+                    exhausted_since: None,
+                },
+            );
+            quota_block_reason(&s, "h", "agy", now)
+        };
+        let of = |windows| gate(windows, 0, false);
+        let five_low = "agy Gemini 5-hour quota has 49% left and resets too far out";
+        let week_low = "agy Gemini weekly quota has 14% left";
+        let none = "agy quota report has no gemini bucket";
+        let unknown = "agy quota report has an unknown bucket: gemini 3h";
+        let rows = [
+            ("both", of(vec![five(50.0), week(15.0)]), None),
+            (
+                "both, 5h under",
+                of(vec![five(49.0), week(15.0)]),
+                Some(five_low),
+            ),
+            (
+                "both, week under",
+                of(vec![five(50.0), week(14.0)]),
+                Some(week_low),
+            ),
+            ("5h only, over", of(vec![five(50.0)]), None),
+            ("5h only, under", of(vec![five(49.0)]), Some(five_low)),
+            (
+                "5h only, under, reset near",
+                of(vec![w("gemini 5h", 49.0, near)]),
+                None,
+            ),
+            ("week only, over", of(vec![week(15.0)]), None),
+            ("week only, under", of(vec![week(14.0)]), Some(week_low)),
+            ("no window", of(vec![]), Some(none)),
+            ("claude/gpt only", of(vec![other(100.0)]), Some(none)),
+            (
+                "claude/gpt spent beside gemini",
+                of(vec![week(15.0), other(0.0)]),
+                None,
+            ),
+            ("unknown alone", of(vec![new()]), Some(unknown)),
+            (
+                "unknown beside 5h",
+                of(vec![five(100.0), new()]),
+                Some(unknown),
+            ),
+            (
+                "unknown beside week",
+                of(vec![week(100.0), new()]),
+                Some(unknown),
+            ),
+            (
+                "unknown beside both",
+                of(vec![five(100.0), week(100.0), new()]),
+                Some(unknown),
+            ),
+            (
+                "stale",
+                gate(vec![five(100.0), week(100.0)], 11, false),
+                Some("agy quota report is stale"),
+            ),
+            (
+                "signed out",
+                gate(vec![], 0, true),
+                Some("agy is not logged in"),
+            ),
+        ];
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter(|(_, got, want)| got.as_deref() != *want)
+            .map(|(row, got, want)| format!("{row}: got {got:?}, want {want:?}"))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

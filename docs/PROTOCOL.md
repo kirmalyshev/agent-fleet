@@ -524,7 +524,7 @@ minutes, with stdin closed so a logged-out CLI cannot wait for an authentication
 `--log-file` pointed at the null device so the probe itself does not fill agy's log directory.
 agy's rows are normalized to
 `gemini 5h`, `gemini week`, `claude/gpt 5h` and `claude/gpt week`, those the report has (an
-account may have no 5-hour bucket); a bucket of another window keeps its name. Epoch reset times
+account may lack one); a bucket of another window keeps its name. Epoch reset times
 mean the bucket has not started and are omitted. An authentication failure is a report with no windows and
 `exhausted: true`. Unlike the file/cache reads, a successful agy probe is published even when its
 numbers are unchanged: its `read_at` is the probe time and is the freshness fact spawn routing
@@ -1664,6 +1664,12 @@ kept under (`<name>-prev`, then `-prev-2`; cut to herdr's 32 characters). One fo
   (`<name>-next`, `-next-N`): it was spawned under one, whose scratch dir is its own (#1634). An
   alias given by hand stays on the name. Its later reports, still under the
   name, are read as `prev`'s by session or pane.
+A succession cut off after its pane rename leaves the pane named `-prev` while the records still
+say the name. A retire closes such a pane only where the fold has that agent itself up in that
+very pane and no earlier session in it; everywhere else, a down agent's recorded pane included, it
+wants the exact name, as the `-prev` holder may be a live predecessor (#2864). The close of the
+pane a replacement replaced takes either name.
+
 - On the name stay the role, the agents led, tasks, tells, asks, keeps and the standing-lead slot.
 - `from`'s records take the name, as `rename` moves them, and `from` becomes an alias of it.
 - An unread tell the earlier session was rung for counts as not rung; a read one stays read.
@@ -2428,7 +2434,12 @@ also judged when it proves it holds nothing: HEAD detached, no uncommitted or un
 HEAD commit on a remote ref, listed by the remote (`git ls-remote`, a PR's ref included; no answer
 in 20 s proves nothing), the head of the recorded PR of another repository, or in a merged PR, and
 no commit of the HEAD reflog outside those. The PR it reviewed then does not keep it; another open
-PR on its branches does (#2830). A finished reviewer with a tree of its own whose retire was
+PR on its branches does (#2830). An implementer's own detached tree (not run in place, not
+borrowed) that is not in the default branch, as after a squash merge, is proved the same way at its
+HEAD, and its reflog as `git worktree remove` is judged: commits under a branch, a tag, a merged
+PR's head or a noted bundle are held, any other keeps it and is named. Its reflog's branches are
+all judged against the open PRs, and with none of its own there it stays (#2838). A retire by name
+writes such a commit to a bundle first. A finished reviewer with a tree of its own whose retire was
 refused is asked again an hour later. The lead of an agent kept this way is rung `IDLE` as before.
 The same lookup runs again right before the retire closes a pane. A person's `retire` and the
 `review.recorded` rule do not ask it. The idle pass asks it beside its loop and takes a late answer
@@ -2448,7 +2459,7 @@ already wrote is still served, on the bound it was judged by. A `DONE` alone doe
 of a job, so its lead is rung `IDLE`; it goes by hand only with the person's yes (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
 `told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
 lead is still rung `IDLE`, and it goes by hand only with the person's yes) — a tell left unanswered for 2 h while the pane sat
-idle and every task ended stops counting, and no longer holds it (#913). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), with no word on closing it. An agent in a pane with no spawn record and no role (started by hand)
+idle and every task ended stops counting, and no longer holds it (#913). A domain-lead or root-coordinator is never auto-retired (but for one long at a prompt that leads nobody, below), nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), with no word on closing it. An agent in a pane with no spawn record and no role (started by hand)
 is **outside the fleet tree** — the tree is the root coordinator plus every agent whose lead
 chain (its role's lead, else its spawn record's) reaches the root: its lead gets one `UNMANAGED`
 ring and `doctor` lists it
@@ -3910,6 +3921,30 @@ the host also asks its settings (`auto_retire`, `exempt`, a program read from a 
 (an empty input box, no list of sessions, no background shell). A host older than this rule skips
 those last two. A refusal there does not stop the cleanup's own ask later.
 
+**An agent long at its program's prompt** (#2891) cannot read, answer or finish anything, so the
+cleanup and a lead's `retire` with no card take it when it has no open task, its tree is clean and
+everything in it is pushed, and it has stood there for 10 minutes (and 30 s for a step of the
+clock). It needs no task that ended. These then keep it no longer: an unread message, or an
+unanswered word, from its own lead chain (a `host:` message never counts); its level, when no
+agent that is up, starting or due back has it as lead and it is not the root coordinator. An open
+task, unique work, an open PR, another sender's message and an agent the fleet did not start keep
+it as before, and `[idle]` `exempt`, `auto_retire` and a program read from a file still do.
+
+A prompt is `blocked` whose word from the program is a permission prompt or a question to a
+person, or none; a limit, an error or an account's stop is not one, and `unknown` is not.
+The time runs from the first question. It goes on over a gap to the next one, and over the rest
+after a denial, only while a message unread at the first question still is, and there was no new
+task, commit, tell or read of its own and no prompt a person typed, and each turn between met a
+prompt and took under 2 minutes (`PROMPT_GAP_WORK`). Else the next question starts it anew. The
+log holds no tool call: one approved prompt followed by under 2 minutes of work, with the message
+still unread, counts as nothing done. The host also reads the pane's terminal: a key of a person
+since the first question, or a time that cannot be read, starts the 10 minutes there (the fleet's
+own typing does not), and a host that began to watch later counts from then. Right before the pane
+closes it reads the prompt on the screen again; nothing is typed or pressed.
+
+A message whose rings twice ended at such a prompt, with nothing done between, is not rung again:
+it stays unread, and rings again once the agent gets past a prompt. A new message rings.
+
 `agent-fleet retire` of an agent on another host (#1390) prints the `retire.requested` id and
 returns once the hub took the request: the host runs it when it gets there. `retire --result <id>`
 prints its answer and the other hosts' tree lines, and fails while there is none; a request is
@@ -4292,7 +4327,13 @@ with every pane up, as does a process table it cannot read; one that leaves with
 not count. A retire a rule asked closes, with the agent's pane and before it, a bare shell pane
 (no agent in it) of the same workspace whose shell is in the tree, idle (the sweep's proof) and
 at an empty prompt (its last line ends in `$`, `%`, `#` or `❯`), only when such panes hold all
-of those processes. What `git worktree remove` would refuse on (a locked tree, work only the
+of those processes. Every bare pane a retire or the sweep closes is asked again right before its
+own close (#2864): no agent in it, the same window and shell, the shell idle and in the tree (read
+from the process table last), and what listed it (an empty prompt; or nothing typed since, and for
+a down agent's or the sweep's the pane still tied to an owner of the tree). The first that is not
+proved, or gets no answer, stays and ends the retire: the answer names it and any pane already
+closed, and the tree is not removed. A gap of milliseconds stays between the question and the
+close. What `git worktree remove` would refuse on (a locked tree, work only the
 tree holds) is read at the same point. Before
 the tree goes, a retire waits for the closed pane's processes to leave it, then stops the
 retiring agent's own leftovers itself — TERM, then KILL after 5 s — and the provable test
@@ -4425,11 +4466,13 @@ the old host, so a profile pinned elsewhere cannot take the handoff.
 
 Quota means more than "not already at zero" for agy, because the account is shared by every agy
 on the host. An agy spawn is refused when the host has no fresh quota/login report (10 min), the
-probe says the CLI is logged out, the Gemini 5-hour bucket has under 50% remaining with its reset
-more than 30 min away, or the Gemini weekly bucket is missing or has under 15% remaining. A report
-with no Gemini 5-hour bucket is judged by the week alone, unless it has a Gemini bucket of a
-window the fleet does not know (it may be that one, renamed). The Claude/GPT buckets in the same
-report do not gate a Gemini agy spawn. Every agy spawn is launched with
+probe says the CLI is logged out, or a Gemini bucket of the report is under the floor of its
+length: a 5-hour bucket with under 50% remaining and its reset more than 30 min away, a weekly one
+with under 15% remaining. A bucket the report does not have is not asked for, so an account with
+only a 5-hour bucket, or only a weekly one, is judged by that one. The spawn is also refused when
+the report has no Gemini bucket at all, or has a Gemini bucket of a window the fleet does not know
+(it may be a known one, renamed). The Claude/GPT buckets in the same report do not gate a Gemini
+agy spawn. Every agy spawn is launched with
 `--log-file <host data dir>/agy/<agent>.log`; a profile may not choose another path, because
 the host can watch only the log it assigns. The host reads that file for the program's own
 `Individual quota reached` line.
