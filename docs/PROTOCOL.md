@@ -1664,6 +1664,12 @@ kept under (`<name>-prev`, then `-prev-2`; cut to herdr's 32 characters). One fo
   (`<name>-next`, `-next-N`): it was spawned under one, whose scratch dir is its own (#1634). An
   alias given by hand stays on the name. Its later reports, still under the
   name, are read as `prev`'s by session or pane.
+A succession cut off after its pane rename leaves the pane named `-prev` while the records still
+say the name. A retire closes such a pane only where the fold has that agent itself up in that
+very pane and no earlier session in it; everywhere else, a down agent's recorded pane included, it
+wants the exact name, as the `-prev` holder may be a live predecessor (#2864). The close of the
+pane a replacement replaced takes either name.
+
 - On the name stay the role, the agents led, tasks, tells, asks, keeps and the standing-lead slot.
 - `from`'s records take the name, as `rename` moves them, and `from` becomes an alias of it.
 - An unread tell the earlier session was rung for counts as not rung; a read one stays read.
@@ -2428,7 +2434,12 @@ also judged when it proves it holds nothing: HEAD detached, no uncommitted or un
 HEAD commit on a remote ref, listed by the remote (`git ls-remote`, a PR's ref included; no answer
 in 20 s proves nothing), the head of the recorded PR of another repository, or in a merged PR, and
 no commit of the HEAD reflog outside those. The PR it reviewed then does not keep it; another open
-PR on its branches does (#2830). A finished reviewer with a tree of its own whose retire was
+PR on its branches does (#2830). An implementer's own detached tree (not run in place, not
+borrowed) that is not in the default branch, as after a squash merge, is proved the same way at its
+HEAD, and its reflog as `git worktree remove` is judged: commits under a branch, a tag, a merged
+PR's head or a noted bundle are held, any other keeps it and is named. Its reflog's branches are
+all judged against the open PRs, and with none of its own there it stays (#2838). A retire by name
+writes such a commit to a bundle first. A finished reviewer with a tree of its own whose retire was
 refused is asked again an hour later. The lead of an agent kept this way is rung `IDLE` as before.
 The same lookup runs again right before the retire closes a pane. A person's `retire` and the
 `review.recorded` rule do not ask it. The idle pass asks it beside its loop and takes a late answer
@@ -4272,7 +4283,13 @@ with every pane up, as does a process table it cannot read; one that leaves with
 not count. A retire a rule asked closes, with the agent's pane and before it, a bare shell pane
 (no agent in it) of the same workspace whose shell is in the tree, idle (the sweep's proof) and
 at an empty prompt (its last line ends in `$`, `%`, `#` or `❯`), only when such panes hold all
-of those processes. What `git worktree remove` would refuse on (a locked tree, work only the
+of those processes. Every bare pane a retire or the sweep closes is asked again right before its
+own close (#2864): no agent in it, the same window and shell, the shell idle and in the tree (read
+from the process table last), and what listed it (an empty prompt; or nothing typed since, and for
+a down agent's or the sweep's the pane still tied to an owner of the tree). The first that is not
+proved, or gets no answer, stays and ends the retire: the answer names it and any pane already
+closed, and the tree is not removed. A gap of milliseconds stays between the question and the
+close. What `git worktree remove` would refuse on (a locked tree, work only the
 tree holds) is read at the same point. Before
 the tree goes, a retire waits for the closed pane's processes to leave it, then stops the
 retiring agent's own leftovers itself — TERM, then KILL after 5 s — and the provable test
