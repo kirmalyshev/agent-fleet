@@ -149,18 +149,21 @@ fn input_box(screen: &str) -> bool {
         })
 }
 
-/// The message waiting in a Devin input box, read off the screen: the box is the
-/// rule-bounded block directly above the model footer, the message the
-/// lines from `❭` on. `None` when no box can be located; `Some("")` for an empty box.
+/// The message waiting in a Devin input box, read off the screen: the footer is the
+/// line directly under the screen's last rule, and the box the rule-bounded block directly
+/// above it, the message the lines from `❭` on. `None` when no box can be located;
+/// `Some("")` for an empty box.
 pub(crate) fn queued_text(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
     let rule = |l: &str| l.starts_with(&"─".repeat(10));
     let hold = ["Guide Devin while it works", "Ask Devin to build features"];
-    let f = (1..lines.len()).rev().find(|&i| {
-        rule(lines[i - 1]) && !lines[i].starts_with(char::is_whitespace) && devin_footer(lines[i])
-    })?;
-    let t = (0..f - 1).rev().find(|&i| rule(lines[i]))?;
-    let body = &lines[t + 1..f - 1];
+    let bottom = (0..lines.len()).rev().find(|&i| rule(lines[i]))?;
+    let f = bottom + 1;
+    if f >= lines.len() || !devin_footer(lines[f]) {
+        return None;
+    }
+    let t = (0..bottom).rev().find(|&i| rule(lines[i]))?;
+    let body = &lines[t + 1..bottom];
     let s = body.iter().position(|l| l.trim_start().starts_with('❭'))?;
     let first = body[s]
         .trim_start()
@@ -282,9 +285,9 @@ pub(crate) fn reset_at(line: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> 
     })
 }
 
-/// Devin's model footer, old or new. The new one opens with the model and need not show usage.
+/// Devin's model footer, old or new, known by its shape once its place is known.
 fn devin_footer(line: &str) -> bool {
-    line.contains("Context: ") || (line.starts_with("SWE-") && line.contains(" · "))
+    !line.starts_with(char::is_whitespace) && (line.contains(" · ") || line.contains("Context: "))
 }
 
 /// Devin's footer: either `Context: N / M tokens (P%)` or `… Nk (P%)`.
@@ -595,6 +598,13 @@ mod tests {
         assert!(queued_text("no box here").is_none());
     }
 
+    fn new_footer_screen(model: &str, input: &str) -> String {
+        let rule = "─".repeat(40);
+        format!(
+            "output\n{rule}\n❭ {input}\n{rule}\n{model} · bypass                                   67k (26%)\n"
+        )
+    }
+
     #[test]
     fn a_resting_devin_with_the_new_footer_has_an_empty_input_box() {
         let screen = "──────────────── … ─ Require explicit, operator-authorized G… ─\n❭ Ask Devin to build features, fix bugs, or work on your code\n─────────────────────────────────────────────────────────────────\nSWE-2.1 Medium · bypass                                   163k (62%)\n";
@@ -603,8 +613,62 @@ mod tests {
             devin_context_pct(screen.lines().last().unwrap()),
             Some(62.0)
         );
-        let working = "──────────────\n❭ Guide Devin while it works\n──────────────\nSWE-2.1 Medium · bypass ctrl+o details · opt+t thinking\n";
+    }
+
+    #[test]
+    fn a_working_devin_3000_18_13_footer_comes_from_a_live_screen() {
+        // The last six lines of a live working pane of devin 3000.18.13, read with
+        // `agent-fleet peek`; its task title is stripped and long spaces squeezed.
+        let working = concat!(
+            "\n",
+            "⠤⠄ Thinking · 2m 38s (esc twice to interrupt)\n",
+            "──────────────────────────────────────── <task title> ─\n",
+            "❭ Guide Devin while it works\n",
+            "────────────────────────────────────────\n",
+            "SWE-2.1 Medium · bypass                                   67k (26%)\n",
+        );
         assert_eq!(queued_text(working).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn the_new_footer_returns_a_draft_and_a_queued_message() {
+        let draft = new_footer_screen("SWE-2.1 Medium", "half a sentence");
+        assert_eq!(queued_text(&draft).as_deref(), Some("half a sentence"));
+
+        let rule = "─".repeat(40);
+        let queued = format!(
+            "○ do the thing\n{rule}\n❭ Press Enter to send queued\n{rule}\nSWE-2.1 Medium · bypass                                   67k (26%)\n"
+        );
+        assert_eq!(queued_text(&queued).as_deref(), Some("do the thing"));
+    }
+
+    #[test]
+    fn the_new_footer_reads_another_model_and_never_a_quoted_box() {
+        let other = new_footer_screen("GPT-5.2 Codex", "Ask Devin to build features");
+        assert_eq!(queued_text(&other).as_deref(), Some(""));
+        assert_eq!(devin_context_pct(other.lines().last().unwrap()), Some(26.0));
+
+        let rule = "─".repeat(40);
+        let quoted = format!(
+            "{rule}\n❭ a draft in a quoted box\n{rule}\nSWE-2.1 Medium · bypass                                   67k (26%)\noutput quoting it\n{rule}\nnot the model footer\n"
+        );
+        assert_eq!(queued_text(&quoted), None);
+
+        let indented = format!(
+            "{rule}\n❭ Ask Devin to build features\n{rule}\n  SWE-2.1 Medium · bypass                                   67k (26%)\n"
+        );
+        assert_eq!(queued_text(&indented), None);
+    }
+
+    #[test]
+    fn the_short_footer_is_full_at_ninety_percent() {
+        for pct in [90, 99, 100] {
+            let line =
+                format!("SWE-2.1 Medium · bypass                                   180k ({pct}%)");
+            assert!((LINES.context_full)(&line), "{line}");
+        }
+        let line = "SWE-2.1 Medium · bypass                                   178k (89%)";
+        assert!(!(LINES.context_full)(line));
     }
 
     fn varint(mut v: u64, out: &mut Vec<u8>) {
