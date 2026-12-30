@@ -1,0 +1,253 @@
+//! An agent that keeps asking for permissions (#2894): the rule, and what the fleet says of it.
+//! It finds and tells; it changes nothing. A prompt counts where its program asks for a
+//! permission: a question it puts to a person does not, nor does a screen before the agent
+//! first worked, nor anything of the coordinator.
+
+use chrono::{DateTime, Duration, Utc};
+
+use crate::event::{AgentState, Level};
+use crate::program::Program;
+use crate::state::{EpisodeCause, State};
+
+/// The prompts of one agent life that are too many when they fall within [`WINDOW`].
+pub(crate) const TIMES: usize = 3;
+/// How far back prompts are counted, and how long one may stand.
+pub(crate) const WINDOW: Duration = Duration::minutes(15);
+/// How far apart a program's word of a question and the prompt it made can arrive.
+const SAME: Duration = Duration::minutes(1);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Asks {
+    /// Prompts within [`WINDOW`].
+    pub times: usize,
+    /// How long the one that waits now has waited, when that is [`WINDOW`] or more.
+    pub standing: Option<Duration>,
+}
+
+impl Asks {
+    pub(crate) fn words(&self) -> String {
+        match self.standing {
+            Some(d) => format!("has waited {} min at a permission prompt", d.num_minutes()),
+            None => format!(
+                "asked for permission {} times in {} min",
+                self.times,
+                WINDOW.num_minutes()
+            ),
+        }
+    }
+}
+
+/// The prompts of `id`'s life within [`WINDOW`], questions left out.
+pub(crate) fn times(s: &State, id: &str, now: DateTime<Utc>) -> usize {
+    let life = s.agents.get(id).map(|a| &a.life);
+    let Some(p) = s.permission_asks.get(id).filter(|p| life == Some(&p.life)) else {
+        return 0;
+    };
+    let question = |t: DateTime<Utc>| p.questions.iter().any(|q| (t - *q).abs() <= SAME);
+    p.at.iter()
+        .filter(|t| now - **t <= WINDOW && !question(**t))
+        .count()
+}
+
+/// Whether `id` asks too often: [`TIMES`] prompts within [`WINDOW`], or one that has stood
+/// that long, over the refusals and rings in between (`State::at_prompts_since`).
+pub(crate) fn too_often(s: &State, id: &str, now: DateTime<Utc>) -> Option<Asks> {
+    let a = s.agents.get(id)?;
+    let coordinator = s
+        .roles
+        .get(id)
+        .is_some_and(|r| r.level == Level::RootCoordinator);
+    if coordinator {
+        return None;
+    }
+    let times = times(s, id, now);
+    let program = a.kind.as_deref().and_then(Program::of);
+    let cause = s.episodes.get(id).map(|e| e.cause);
+    let permission = match cause {
+        Some(EpisodeCause::Permission) => true,
+        Some(_) => false,
+        // A program that says nothing of its prompts: a block after its first turn.
+        None => !program.is_some_and(|p| p.asking.signalled) && a.worked.is_some(),
+    };
+    let asked_a_question = s
+        .permission_asks
+        .get(id)
+        .is_some_and(|p| p.questions.iter().any(|q| (a.since - *q).abs() <= SAME));
+    let standing = (a.state == AgentState::Blocked && permission && !asked_a_question)
+        .then(|| s.at_prompts_since(id, now))
+        .flatten()
+        .map(|since| now - since)
+        .filter(|d| *d >= WINDOW);
+    (times >= TIMES || standing.is_some()).then_some(Asks { times, standing })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{AgentSignal, Event, Known};
+    use crate::state::ASKS_REF;
+    use crate::state::prompts_tests::{A, LEAD, at, case, state, t0};
+
+    fn signal(secs: i64, signal: &str, tool: Option<&str>) -> Event {
+        let detail = tool.map(str::to_string);
+        at(
+            secs,
+            "host:h",
+            Known::AgentSignal(AgentSignal {
+                agent: A.into(),
+                program: "claude".into(),
+                signal: signal.into(),
+                detail,
+            }),
+        )
+    }
+
+    fn after(secs: i64) -> DateTime<Utc> {
+        t0() + Duration::seconds(secs)
+    }
+
+    /// An agent that worked and met `n` prompts, each answered, a minute apart.
+    fn asked(n: i64, tool: &str) -> State {
+        let (mut s, _) = case();
+        for i in 0..n {
+            let from = 100 + i * 60;
+            s.apply(&signal(from, "asked", Some(tool)));
+            s.apply(&state(from, AgentState::Blocked));
+            s.apply(&signal(from + 6, "permission", None));
+            s.apply(&state(from + 20, AgentState::Working));
+        }
+        s
+    }
+
+    #[test]
+    fn three_permission_prompts_in_fifteen_minutes_are_too_many() {
+        assert_eq!(too_often(&asked(2, "Bash"), A, after(300)), None);
+        let s = asked(3, "Bash");
+        let got = too_often(&s, A, after(300)).unwrap();
+        assert_eq!((got.times, got.standing), (3, None));
+        assert_eq!(got.words(), "asked for permission 3 times in 15 min");
+        // The first falls out of the window.
+        assert_eq!(too_often(&s, A, after(100 + 6 + 15 * 60 + 1)), None);
+    }
+
+    #[test]
+    fn a_question_to_a_person_is_no_prompt_for_a_permission() {
+        for tool in ["AskUserQuestion", "ExitPlanMode"] {
+            assert_eq!(too_often(&asked(5, tool), A, after(600)), None, "{tool}");
+        }
+    }
+
+    #[test]
+    fn one_prompt_standing_fifteen_minutes_is_too_long() {
+        let (mut s, _) = case();
+        s.apply(&signal(66, "permission", None));
+        assert_eq!(too_often(&s, A, after(60 + 14 * 60)), None);
+        let got = too_often(&s, A, after(60 + 16 * 60)).unwrap();
+        assert_eq!(got.standing, Some(Duration::minutes(16)));
+        assert_eq!(got.words(), "has waited 16 min at a permission prompt");
+        // A question standing as long is none.
+        let (mut s, _) = case();
+        s.apply(&signal(60, "asked", Some("AskUserQuestion")));
+        s.apply(&signal(66, "permission", None));
+        assert_eq!(too_often(&s, A, after(60 + 16 * 60)), None);
+    }
+
+    #[test]
+    fn the_coordinator_a_new_life_and_the_word_asked_alone() {
+        let mut s = asked(3, "Bash");
+        s.roles.get_mut(A).unwrap().level = Level::RootCoordinator;
+        assert_eq!(too_often(&s, A, after(300)), None);
+        let mut s = asked(3, "Bash");
+        s.agents.get_mut(A).unwrap().life = "another".into();
+        assert_eq!(too_often(&s, A, after(300)), None);
+        // The word of what is asked ends no stop.
+        let (mut s, _) = case();
+        s.apply(&signal(66, "permission", None));
+        s.apply(&signal(70, "asked", Some("Bash")));
+        assert_eq!(s.episodes[A].cause, EpisodeCause::Permission);
+    }
+
+    #[test]
+    fn a_program_that_signals_no_prompt_is_counted_by_its_blocks() {
+        let (mut s, _) = case();
+        s.agents.get_mut(A).unwrap().kind = Some("agy".into());
+        // The block `case` left it at was met while it was still one that signals.
+        for i in 0..3 {
+            s.apply(&state(100 + i * 60, AgentState::Working));
+            s.apply(&state(120 + i * 60, AgentState::Blocked));
+        }
+        assert_eq!(times(&s, A, after(300)), 3);
+        assert!(too_often(&s, A, after(300)).is_some());
+    }
+
+    #[test]
+    fn ps_says_the_stop_that_stands_over_how_often_it_asked() {
+        let mut s = asked(3, "Bash");
+        let row = |s: &State| {
+            let out = crate::ui::ps(s, after(300), &Default::default());
+            out.lines().find(|l| l.starts_with(A)).unwrap().to_string()
+        };
+        assert!(row(&s).contains("permission x3"), "{}", row(&s));
+        s.apply(&state(290, AgentState::Working));
+        s.apply(&signal(295, "rate_limit", None));
+        let row = row(&s);
+        assert!(
+            row.contains("rate_limit") && !row.contains("permission x"),
+            "{row}"
+        );
+    }
+
+    #[test]
+    fn a_tell_of_it_is_marked() {
+        let mut s = asked(3, "Bash");
+        let tell = serde_json::json!({ "to": LEAD, "kind": "INFO",
+            "ref": format!("{ASKS_REF}{A}"), "text": "x" });
+        let tell = Known::MsgSent(serde_json::from_value(tell).unwrap());
+        s.apply(&at(400, "host:h", tell));
+        assert!(s.permission_asks[A].told);
+    }
+
+    #[test]
+    fn a_level_is_read_from_the_arguments() {
+        let claude = Program::of("claude").unwrap().asking;
+        let args = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(claude.level(&args(&["--model", "x"])), "none");
+        for a in [
+            &["--permission-mode", "auto"][..],
+            &["--permission-mode=auto"],
+        ] {
+            assert_eq!(claude.level(&args(a)), "--permission-mode auto");
+        }
+        let two = args(&[
+            "--permission-mode",
+            "auto",
+            "--dangerously-skip-permissions",
+        ]);
+        assert_eq!(claude.level(&two), "unknown");
+        // A value the list does not have is said as written, never as no level.
+        for value in ["bypassPermissions", "dontAsk", "plan"] {
+            let said = format!("--permission-mode {value}");
+            assert_eq!(claude.level(&args(&["--permission-mode", value])), said);
+            let joined = format!("--permission-mode={value}");
+            assert_eq!(claude.level(&args(&[&joined])), said);
+        }
+    }
+
+    /// Each program reads the levels it has, the ones a file answers for too.
+    #[test]
+    fn each_program_reads_its_levels() {
+        for program in crate::program::all() {
+            let asking = program.asking;
+            assert!(
+                !asking.levels.is_empty(),
+                "{}: say its permission levels in `asking.levels`, or in the `levels` of its file \
+                 (docs/EXTENDING.md); if it has none, except it in this test and say why",
+                program.kind
+            );
+            for level in asking.levels {
+                let args: Vec<String> = level.iter().map(|a| a.to_string()).collect();
+                assert_eq!(asking.level(&args), level.join(" "), "{}", program.kind);
+            }
+        }
+    }
+}

@@ -196,6 +196,9 @@ pub struct State {
     /// The clock of each agent that met a prompt of its program (#2891).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prompts: BTreeMap<String, Prompted>,
+    /// The permission prompts of each agent's life (#2894).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub permission_asks: BTreeMap<String, PermissionAsks>,
     /// The last prompt each up agent's program said it was given (#2891).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prompt_said: BTreeMap<String, PromptSaid>,
@@ -1709,6 +1712,7 @@ impl State {
         self.waiting.remove(agent);
         self.idle.remove(agent);
         self.prompts.remove(agent);
+        self.permission_asks.remove(agent);
         self.prompt_said.remove(agent);
         self.reports.remove(agent);
         self.told.remove(agent);
@@ -2444,7 +2448,15 @@ impl State {
             Known::AgentSignal(d)
                 if d.signal == "compacting" && Compaction::of(&d.program) == Compaction::After => {}
             Known::AgentSignal(d) if d.signal == "context_reset" => self.note_reset(&d.agent, ts),
+            // Before the prompt it names: no word of a stop, so it ends none.
+            Known::AgentSignal(d) if d.signal == "asked" => {
+                let tool = d.detail.as_deref().unwrap_or_default();
+                self.note_asked(&d.agent, &d.program, tool, ts);
+            }
             Known::AgentSignal(d) => {
+                if d.signal == "permission" {
+                    self.note_prompt(&d.agent, ts);
+                }
                 if d.signal == "prompt" {
                     self.prompt_signal(&d.agent, d.detail.is_some(), ts);
                 }
@@ -2662,6 +2674,7 @@ impl State {
                 }
                 if e.actor.kind == ActorKind::Host {
                     self.note_cards(d);
+                    self.note_asks_told(&d.reference);
                 }
                 if d.kind == "HANDOFF?"
                     && let Some((target, _)) = self.spawn_entry_of(&d.reference)

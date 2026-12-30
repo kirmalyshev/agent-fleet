@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::event::AgentState;
+use crate::program::Program;
 use crate::state::State;
 
 /// The longest turn between two prompts that counts as none of its work: a ring, the read it
@@ -77,6 +78,33 @@ pub struct Prompted {
     pub first: Vec<String>,
     /// How many prompts met each unread message, by its id.
     pub met: BTreeMap<String, u32>,
+}
+
+/// The permission prompts of one agent life (#2894): what `asking` counts.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PermissionAsks {
+    pub life: String,
+    /// When each prompt began, the newest [`KEPT`].
+    #[serde(default)]
+    pub at: Vec<DateTime<Utc>>,
+    /// When its program said that a question, not a permission, waits.
+    #[serde(default)]
+    pub questions: Vec<DateTime<Utc>>,
+    /// A tell of this life went out.
+    #[serde(default)]
+    pub told: bool,
+}
+
+/// What a tell of them starts its reference with.
+pub(crate) const ASKS_REF: &str = "asks:";
+
+/// How many times are kept: more than the rule counts to.
+const KEPT: usize = 8;
+
+fn keep(list: &mut Vec<DateTime<Utc>>, at: DateTime<Utc>) {
+    list.push(at);
+    let over = list.len().saturating_sub(KEPT);
+    list.drain(..over);
 }
 
 /// The one transition table: the clock of `was` once its agent is seen in `state` at `ts` with
@@ -159,6 +187,42 @@ fn next(
 }
 
 impl State {
+    fn asks_of(&mut self, agent: &str) -> Option<&mut PermissionAsks> {
+        let life = self.agents.get(agent)?.life.clone();
+        let asks = self.permission_asks.entry(agent.to_string()).or_default();
+        if asks.life != life {
+            *asks = PermissionAsks {
+                life,
+                ..Default::default()
+            };
+        }
+        Some(asks)
+    }
+
+    /// A permission prompt of `agent` began.
+    pub(super) fn note_prompt(&mut self, agent: &str, ts: DateTime<Utc>) {
+        if let Some(asks) = self.asks_of(agent) {
+            keep(&mut asks.at, ts);
+        }
+    }
+
+    /// `program` of `agent` asks to use `tool`; a question tool makes the prompt a question.
+    pub(super) fn note_asked(&mut self, agent: &str, program: &str, tool: &str, ts: DateTime<Utc>) {
+        let question = Program::of(program).is_some_and(|p| p.asking.questions.contains(&tool));
+        if question && let Some(asks) = self.asks_of(agent) {
+            keep(&mut asks.questions, ts);
+        }
+    }
+
+    /// The tell with `reference` went out.
+    pub(super) fn note_asks_told(&mut self, reference: &str) {
+        if let Some(id) = reference.strip_prefix(ASKS_REF)
+            && let Some(asks) = self.asks_of(id)
+        {
+            asks.told = true;
+        }
+    }
+
     /// Whether `id` took a task or told something since `since`.
     fn progressed(&self, id: &str, since: DateTime<Utc>) -> bool {
         self.reports.get(id).is_some_and(|r| r.since > since)
@@ -182,6 +246,20 @@ impl State {
         if was.is_none() && a.state != AgentState::Blocked {
             return;
         }
+        // A program that signals its prompts is counted by those. Another is counted by each
+        // new block after its first turn.
+        let signalled = a.kind.as_deref().and_then(Program::of);
+        if a.state == AgentState::Blocked
+            && a.since == ts
+            && a.worked.is_some()
+            && !signalled.is_some_and(|p| p.asking.signalled)
+        {
+            self.note_prompt(agent, ts);
+        }
+        let Some(a) = self.agents.get(agent) else {
+            return;
+        };
+        let was = self.prompts.get(agent);
         let progress = was.is_some_and(|p| self.progressed(agent, p.since));
         let (state, life) = (a.state, a.life.clone());
         let unread = self.unread_ids(agent, ts);

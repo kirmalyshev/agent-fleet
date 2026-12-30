@@ -317,6 +317,20 @@ pub fn outside(s: &State) -> Vec<&crate::state::Unmanaged> {
     all
 }
 
+/// The stop's kind, and how often it asked when that is too often (#2894).
+fn stuck_column(s: &State, id: &str, now: DateTime<Utc>) -> String {
+    let cause = s.episodes.get(id).map(|st| &st.cause);
+    // A quota, an account or an error that stands says more than how often it asked.
+    let asks = matches!(cause, None | Some(crate::state::EpisodeCause::Permission))
+        .then(|| crate::asking::too_often(s, id, now))
+        .flatten();
+    match asks {
+        Some(a) if a.times >= crate::asking::TIMES => format!("permission x{}", a.times),
+        Some(_) => "permission".into(),
+        None => cause.map(|c| c.kind().name()).unwrap_or_default().into(),
+    }
+}
+
 pub fn ps(s: &State, now: DateTime<Utc>, checkouts: &crate::broadcast::Checkouts) -> String {
     ps_in(s, now, checkouts, &[])
 }
@@ -362,10 +376,7 @@ pub fn ps_in(
                 (AgentState::Done, None) if a.bg_job => "done (bg job)".to_string(),
                 _ => state_name(a.state),
             },
-            s.episodes
-                .get(id)
-                .map(|st| st.cause.kind().name())
-                .unwrap_or(""),
+            stuck_column(s, id, now),
             ago(now, a.since),
             // The whole process tree, as the host last sampled it; blank before a sample.
             a.usage

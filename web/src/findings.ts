@@ -9,6 +9,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   // Agents
   stale: ["the agent's lead", "Idle, done or blocked this long; the detail says what to do with it: give it work or retire it."],
   stalled: ["the agent's lead", "Its host read why it stopped and told its lead (see the detail); the lead answers or reassigns it."],
+  asking: ["the agent's lead", "It keeps asking for permissions; its host told its lead once, who looks in its pane. Nothing is changed or restarted."],
   held: ["the agent's lead", "It waits on something outside the fleet; its lead follows it up and asks you only if a person is needed."],
   heavy: ["the agent's lead", "Over the memory or CPU limit; reported, nothing is stopped."],
   context: ["the agent's lead", "Past the context limit; the detail has the handoff, or it rotates."],

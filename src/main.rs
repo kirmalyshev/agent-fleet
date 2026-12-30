@@ -9,6 +9,7 @@ mod test_watch;
 
 mod adopt;
 mod agent_id;
+mod asking;
 mod asklog;
 mod assess;
 mod batch;
