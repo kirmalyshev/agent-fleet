@@ -18,6 +18,11 @@ use std::time::Duration;
 
 /// How long one git may take.
 const LIMIT: Duration = Duration::from_secs(60);
+/// The name of a copy's folder begins so.
+const COPIES: &str = "agent-fleet-index-";
+/// How long after its last change a copy's folder is of no look that still runs: each git of one
+/// ends within `LIMIT`, and `update-index` changes the folder.
+const LEFT_AFTER: Duration = Duration::from_secs(3600);
 /// How many files one `update-index` is given: its arguments have a limit.
 const BATCH: usize = 200;
 /// How many files a sentence names.
@@ -119,7 +124,7 @@ fn copy_in(tree: &Path, base: &Path, limit: Duration) -> Result<Option<Copy>, St
     let failed = |e: std::io::Error| format!("a copy of its index: {e}");
     let copy = Copy {
         at: tempfile::Builder::new()
-            .prefix("agent-fleet-index-")
+            .prefix(COPIES)
             .tempdir_in(base)
             .map_err(failed)?,
         marked,
@@ -141,6 +146,32 @@ fn copy_in(tree: &Path, base: &Path, limit: Duration) -> Result<Option<Copy>, St
         run(tree, args, Some(&copy.index()), limit)?;
     }
     Ok(Some(copy))
+}
+
+/// Removes the copies' folders of `uid` directly in `base` that a process which ended in the middle
+/// of a look left there (#2966), by their name alone. How many went; a failure is logged.
+pub(crate) fn remove_left(base: &Path, uid: u32) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let mut went = 0;
+    for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        // The folder's own time: the index in it is as old as the one it is a copy of.
+        let left = entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(COPIES.as_bytes())
+            && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| {
+                let age = m.modified().ok().and_then(|t| t.elapsed().ok());
+                m.is_dir() && m.uid() == uid && age.is_some_and(|a| a > LEFT_AFTER)
+            });
+        if !left {
+            continue;
+        }
+        match crate::tmpdir::remove(&entry.path()) {
+            Ok(()) => went += 1,
+            Err(e) => eprintln!("agent-fleet host: {}: {e}", entry.path().display()),
+        }
+    }
+    went
 }
 
 fn gone(e: &std::io::Error) -> bool {
@@ -351,5 +382,67 @@ mod tests {
         std::fs::write(tree.join(".git/index"), "junk").unwrap();
         assert!(changed(&tree).is_err());
         assert_eq!(left(), 0);
+    }
+
+    #[test]
+    fn only_an_old_copy_of_this_user_is_removed() {
+        // SAFETY: getuid only reads the process's real user id.
+        let me = unsafe { libc::getuid() };
+        let base = tempfile::tempdir().unwrap();
+        let at = |name: &str| base.path().join(name);
+        let age = |path: &Path, secs: u64| {
+            let then = std::time::SystemTime::now() - Duration::from_secs(secs);
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(then)
+                .unwrap();
+        };
+        let folder = |name: &str, secs: u64| {
+            std::fs::create_dir(at(name)).unwrap();
+            std::fs::write(at(name).join("index"), "x").unwrap();
+            age(&at(name).join("index"), 90 * 86400);
+            age(&at(name), secs);
+        };
+        folder("agent-fleet-index-old", 3700);
+        folder("agent-fleet-index-new", 3500);
+        folder("agent-fleet-other", 90 * 86400);
+        folder("my-agent-fleet-index-1", 90 * 86400);
+        std::fs::write(at("agent-fleet-index-file"), "x").unwrap();
+        age(&at("agent-fleet-index-file"), 90 * 86400);
+        folder("target", 90 * 86400);
+        std::os::unix::fs::symlink(at("target"), at("agent-fleet-index-link")).unwrap();
+        let names = || -> BTreeSet<String> {
+            let list = std::fs::read_dir(base.path()).unwrap();
+            list.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        };
+        let before = names();
+        assert_eq!(remove_left(base.path(), me + 1), 0, "another user's");
+        assert_eq!(names(), before);
+        assert_eq!(remove_left(base.path(), me), 1);
+        let mut left = before;
+        left.remove("agent-fleet-index-old");
+        assert_eq!(names(), left);
+        assert!(at("target/index").exists());
+    }
+
+    /// The name is the one `copy_in` gives.
+    #[test]
+    fn a_copy_left_behind_is_found_by_its_name() {
+        let (_dir, tree) = repo();
+        git(&tree, &["update-index", "--assume-unchanged", "a"]);
+        let base = tempfile::tempdir().unwrap();
+        let copy = copy_in(&tree, base.path(), LIMIT).unwrap().unwrap();
+        let left = copy.at.keep();
+        // SAFETY: getuid only reads the process's real user id.
+        let me = unsafe { libc::getuid() };
+        assert_eq!(remove_left(base.path(), me), 0, "a look may still run");
+        let then = std::time::SystemTime::now() - Duration::from_secs(3700);
+        std::fs::File::open(&left)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+        assert_eq!(remove_left(base.path(), me), 1);
+        assert!(!left.exists());
     }
 }

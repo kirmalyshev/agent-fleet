@@ -132,6 +132,34 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     });
 }
 
+/// #1901: a host that is slow to say the coordinator's end is waited for, and the person hears so.
+#[test]
+fn remove_waits_for_a_slow_host_to_say_that_the_coordinator_ended() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    home.stop_the_host();
+    let said = std::thread::scope(|scope| {
+        let removed = scope.spawn(|| home.remove_in_a_terminal());
+        // It goes on only once the wait is said, or is over: no sooner on a slow machine.
+        soon("the wait", || {
+            let screen = home.tmux_of_a_person(&["capture-pane", "-p", "-J", "-t", "person"]);
+            let waits = "waiting up to 300 s for the host to confirm that the coordinator ended";
+            let over = "closed the host's pane";
+            (screen.contains(waits) || screen.contains(over)).then_some(())
+        });
+        // It is gone where `--remove` did not wait for it.
+        if home.at("data/setup.json").exists() {
+            home.let_the_host_go_on();
+        }
+        removed.join().unwrap()
+    });
+    let (ok, ps) = home.agent_fleet(&["ps"]);
+    assert!(ok && !ps.contains("/fleet/coordinator"), "{said}\n{ps}");
+    assert!(said.contains("waiting up to 300 s for the host"), "{said}");
+    assert!(!said.contains("did not confirm"), "{said}");
+}
+
 /// #2151: with no terminal `--remove` says which coordinator it would close, and closes
 /// nothing: one that `setup` started, and one a person started by hand as `/me`.
 #[test]
@@ -267,11 +295,9 @@ fn a_coordinator_somebody_else_asked_for_is_not_taken() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     tmux(&["kill-window", "-t", "fleet:coordinator"]);
-    let gone = (0..60).any(|_| {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        !home.agent_fleet(&["ps"]).1.contains(&id)
+    soon("it is gone", || {
+        (!home.agent_fleet(&["ps"]).1.contains(&id)).then_some(())
     });
-    assert!(gone, "{}", home.agent_fleet(&["ps"]).1);
     // The host is held still: `setup` runs between the other's request and the coordinator's first
     // report, when it must neither ask for a second one nor take that one for its own.
     tmux(&["send-keys", "-t", "fleet:host", "C-z"]);
@@ -391,7 +417,7 @@ fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
     };
     // `setup` looks for the host's report for as long as it waits at all, however slow the machine.
     let look = "AGENT_FLEET_TEST_REPORT_LOOK_S";
-    home.env.push((look, "100"));
+    home.env.push((look, "300"));
     // A model the person chose is said.
     let file = home.at("cfg/fleet.toml");
     let machine = std::fs::read_to_string(&file).unwrap();
