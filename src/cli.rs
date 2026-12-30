@@ -1871,11 +1871,11 @@ pub(crate) enum HookCmd {
     Bash {
         /// The call is Grok Build's: one whose tool or command this does not recognise is
         /// refused, not passed.
-        #[arg(long)]
+        #[arg(long, group = "payload")]
         grok: bool,
         /// The call is Antigravity's: a refusal is JSON on stdout with exit 0, and a call that
         /// passes prints nothing.
-        #[arg(long, conflicts_with = "grok")]
+        #[arg(long, group = "payload")]
         agy: bool,
     },
     /// Claude Code status-line command: records the `rate_limits` it is fed for the host to
