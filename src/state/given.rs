@@ -655,7 +655,9 @@ mod tests {
         let e = tell(by, "coordinator", kind, reference);
         s.apply(&e);
         let window = chrono::Duration::seconds(crate::fleet_config::DEFAULT_TELL_DIGEST_SEC as i64);
-        s.tell_digest("h", e.ts, window).held.contains(&e.id)
+        s.tell_digest("h", e.ts, window, &|_| false)
+            .held
+            .contains(&e.id)
     }
 
     /// A chat's work with `A` started for it, on its first task.
