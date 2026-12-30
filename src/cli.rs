@@ -799,7 +799,8 @@ pub(crate) enum Cmd {
         title: Option<String>,
         /// Start the reviewer of this PR, `<owner/repo>#<pr>`, and name it (`agent-fleet
         /// reviewer`): a lead or the root only. TARGET is then a repository, the profile defaults
-        /// to `reviewer`, and the agent gets its own new worktree and branch.
+        /// to `reviewer`, and the agent gets its own new worktree and branch. TARGET is the PR's
+        /// own repository; another one is refused where the host can start the reviewer there.
         #[arg(long, value_name = "PR", conflicts_with_all = ["branch", "in_place"])]
         reviews: Option<String>,
         /// Extra context for the rules and the `@@SCOPE@@` token.

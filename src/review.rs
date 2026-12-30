@@ -1142,6 +1142,70 @@ pub fn route<'a>(
     })
 }
 
+/// `slug` as `repos` spells it, with the profile `rv` its config defines: what `route` asks.
+fn loaded_in<'a>(
+    repos: &'a BTreeMap<String, Repo>,
+    rv: &str,
+    slug: &str,
+) -> Option<(&'a str, RouteProfile)> {
+    let (r, x) = repos.iter().find(|(r, _)| r.eq_ignore_ascii_case(slug))?;
+    Some((r, x.cfg.profiles.get(rv)?.into()))
+}
+
+/// Where the tree of a reviewer that a lead asks for in another repository than the PR's belongs.
+#[derive(Debug, PartialEq)]
+pub enum Belongs {
+    /// Where it was asked for: the PR's own repository, or one the host does not serve or has not
+    /// reported yet.
+    Here,
+    /// In the PR's repository, as the host spells it: it can start a reviewer there.
+    ThePrs(String),
+    /// Where it was asked for, though the host serves the PR's repository: why that one starts no
+    /// reviewer.
+    HereSince(String),
+}
+
+/// Asked of `route`, as for a reviewer the host starts by itself (#2882). `asked`: the repository
+/// of the spawn, and its profile `rv` there. `checkouts`: this machine's, where the PR
+/// repository's fleet.toml is read; with none of it here only the host's report speaks.
+pub fn belongs(
+    s: &State,
+    host: &str,
+    (asked, rv, profile): (&str, &str, &crate::fleet_config::Profile),
+    pr_repo: &str,
+    checkouts: &BTreeMap<String, std::path::PathBuf>,
+    machine: Option<&Path>,
+) -> Belongs {
+    let same = |r: &&String| r.eq_ignore_ascii_case(pr_repo);
+    let served = s.hosts.get(host).and_then(|h| h.repos.iter().find(same));
+    let Some(served) = served.filter(|_| !asked.eq_ignore_ascii_case(pr_repo)) else {
+        return Belongs::Here;
+    };
+    let Some((slug, dir)) = checkouts.iter().find(|(r, _)| same(r)) else {
+        return Belongs::ThePrs(served.clone());
+    };
+    let repos = match load(dir, machine) {
+        Ok((repo, _)) => BTreeMap::from([(slug.clone(), repo)]),
+        Err(e) => {
+            let why = format!("{e:#}").replace('\n', " ");
+            return Belongs::HereSince(format!("the fleet.toml of {served} does not load: {why}"));
+        }
+    };
+    let at = route(s, (host, asked), pr_repo, |k| {
+        if k.eq_ignore_ascii_case(asked) {
+            return Some((asked, profile.into()));
+        }
+        loaded_in(&repos, rv, k)
+    });
+    if at.is_some_and(|r| r.repo.eq_ignore_ascii_case(pr_repo)) {
+        return Belongs::ThePrs(served.clone());
+    }
+    Belongs::HereSince(match loaded_in(&repos, rv, pr_repo) {
+        None => format!("the fleet.toml of {served} has no review profile `{rv}`"),
+        Some(_) => format!("its profile `{rv}` is pinned to a host that does not serve {served}"),
+    })
+}
+
 fn want(
     s: &State,
     w: &WorkerFacts,
@@ -1157,13 +1221,8 @@ fn want(
     let Route {
         repo: spawn_repo,
         profile: prof,
-    } = route(s, (&w.host, &w.repo), slug, |k| {
-        repos
-            .iter()
-            .find(|(r, _)| r.eq_ignore_ascii_case(k))
-            .and_then(|(r, x)| Some((r.as_str(), x.cfg.profiles.get(rv)?.into())))
-    })
-    .expect("due() only wants a reviewer the worker repository's profile names");
+    } = route(s, (&w.host, &w.repo), slug, |k| loaded_in(repos, rv, k))
+        .expect("due() only wants a reviewer the worker repository's profile names");
     let sha8 = &sha[..sha.len().min(8)];
     let name = reviewer_name(s, &prof.prefix, worker, slug, pr, sha);
     if let Some(why) = name_problem(&name) {
@@ -3828,6 +3887,52 @@ mod tests {
                 .contains("You work in your own light review worktree"),
             "{}",
             w.request.brief
+        );
+    }
+
+    /// #2882: a lead's `spawn o/r --reviews other/repo#7` asks the same `route`: refused only
+    /// where the host serves the PR's repository and can start the reviewer there.
+    #[test]
+    fn a_reviewer_belongs_in_the_prs_repository_where_the_host_can_start_it_there() {
+        let mut s = State::default();
+        health(&mut s, "h", &["o/r", "Other/Repo"], &[]);
+        health(&mut s, "far", &["o/r"], &[]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".agent-fleet/fleet.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let here = BTreeMap::from([("other/repo".to_string(), dir.path().to_path_buf())]);
+        let cfg = FleetConfig::parse(TOML).unwrap();
+        let ask = |host: &str, asked: &str, here: &BTreeMap<_, _>| {
+            let rv = &cfg.profiles["sonnet"];
+            belongs(&s, host, (asked, "sonnet", rv), "other/repo", here, None)
+        };
+        let prs = Belongs::ThePrs("Other/Repo".into());
+        std::fs::write(&file, TOML).unwrap();
+        assert_eq!(ask("h", "o/r", &here), prs);
+        assert_eq!(ask("h", "OTHER/repo", &here), Belongs::Here, "the PR's own");
+        assert_eq!(ask("far", "o/r", &here), Belongs::Here, "not served there");
+        assert_eq!(ask("new", "o/r", &here), Belongs::Here, "no report yet");
+        assert_eq!(ask("h", "o/r", &BTreeMap::new()), prs, "no checkout here");
+
+        let since = |toml: &str| {
+            std::fs::write(&file, toml).unwrap();
+            match ask("h", "o/r", &here) {
+                Belongs::HereSince(why) => why,
+                b => panic!("{b:?}"),
+            }
+        };
+        let why = since(&TOML.replace("sonnet", "haiku"));
+        assert_eq!(
+            why,
+            "the fleet.toml of Other/Repo has no review profile `sonnet`"
+        );
+        let why = since("session = [");
+        let head = "the fleet.toml of Other/Repo does not load: ";
+        assert!(why.starts_with(head) && !why.contains('\n'), "{why}");
+        let why = since(&TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"far\""));
+        assert!(
+            why.contains("pinned to a host that does not serve"),
+            "{why}"
         );
     }
 
