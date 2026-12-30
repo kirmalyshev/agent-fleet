@@ -53,6 +53,7 @@ pub struct MergeView {
     pub mergeable: String,
     /// The merge commit, once merged.
     pub commit: Option<String>,
+    pub title: Option<crate::event::ForgeTitle>,
 }
 
 /// The branch a PR's head is on.

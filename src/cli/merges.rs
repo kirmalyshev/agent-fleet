@@ -798,6 +798,7 @@ async fn merge_one(
     match merged {
         Ok(m) => {
             println!("{}", merge::merged_line(&repo, pr, &m));
+            let seen = m.seen(&repo, pr);
             if let Some(done) = merge::terminal_done(&repo, pr, m, skip_review) {
                 let body = Known::MergeDone(done);
                 if let Err(e) = async {
@@ -808,6 +809,7 @@ async fn merge_one(
                 {
                     eprintln!("merged, but merge.done was not logged: {e:#}");
                 }
+                write_seen(ctx, seen).await;
             } else {
                 eprintln!("{}", merge::queued_note(&repo, pr, sha));
             }
@@ -825,12 +827,25 @@ async fn merge_one(
                 {
                     eprintln!("merge.done was not logged: {e:#}");
                 }
+                write_seen(ctx, gone.seen(&repo)).await;
             }
             eprintln!("{e:#}");
             std::process::exit(1);
         }
     }
     Ok(())
+}
+
+/// The `pr.state` of a merge, one try: refused, the PR is merged all the same.
+async fn write_seen(ctx: &Ctx, seen: Option<event::PrState>) {
+    let Some(seen) = seen else { return };
+    let write = async {
+        let e = Envelope::new(ctx.me().await?, &ctx.cli.project, Known::PrState(seen));
+        ctx.write(e).await
+    };
+    if let Err(e) = write.await {
+        eprintln!("merged, but its title was not logged: {e:#}");
+    }
 }
 
 /// [`merge::Ask::tick`] of the merge command: 1 s, or the shorter one a test sets, so that it need
