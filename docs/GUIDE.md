@@ -55,7 +55,8 @@ One of its first lines says since when this computer has a fleet. That is writte
 `fleet-since.json` in the data folder, for every instance under your account: by `setup`, or by the
 host at its first start. A restart or an update does not change it; `setup --remove` of the last
 instance ends it. A computer whose home folder is shared with another one shares the file too: the
-first of the two to start a fleet sets the time for both. No cleanup reads it yet.
+first of the two to start a fleet sets the time for both. What was there before stays
+([what the fleet leaves alone](#what-was-there-before-the-fleet)).
 
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
 an empty quota), agent-fleet reads its screen, names the cause and sends a message to the agent's
@@ -668,6 +669,38 @@ the scan lifts it once the agent is proven gone. A tree the agent added with its
 not locked: the agent removes it itself. When the tree of an up agent vanishes anyway
 (`rm -rf`), its lead is told at once.
 
+### What was there before the fleet
+
+A worktree or a running program that was on the computer before the fleet stays until you say yes:
+the fleet neither removes the one nor stops the other by itself.
+
+- **A worktree** counts by when it was made, not by when it was last used: the earliest of the birth
+  of git's folder for it, that folder's `commondir` and its first reflog entry. One the fleet or an
+  agent of it made is the fleet's, whatever its times say: a record from its making stands beside it.
+  An agent that takes over a worktree of yours does not make it the fleet's.
+- **A program** counts by its start, and one that started within 10 seconds of the line counts as
+  older. After a restart of the computer your programs are new ones, and the rules for new ones hold.
+- **Clones and folders in the temporary folders** and in Claude's scratchpads count by their birth. On a
+  Mac one that keeps an older date, as unpacked files do, counts as born then, so it may stay.
+- An age nobody can read counts as older.
+- Build output and caches go as before, also in an old worktree: they can be made again.
+
+No agent is asked about such a worktree, and none can remove it with the fleet's commands, also when
+an agent took it over. It stands on the card of worktrees nobody claimed, and "give up" there is your
+yes. You remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
+deletes the files it ignores, such as `.env`. `agent-fleet dev clean` leaves old ones and names them.
+
+**A fleet from before this rule** (its `doctor` line reads "no record of when the fleet started
+here") does not know what was there before it. There nothing is protected by its age: the 3 days hold
+for every worktree. `git worktree lock` keeps one.
+
+**When the file cannot be read**, everything counts as older: no worktree is deleted and no program
+stopped, only build output, caches and the temporary files of retired agents still go. One card says
+so. `agent-fleet setup` is the way out: from then on what is there stays, and what comes later is
+cleaned up again.
+
+### Worktrees nobody owns
+
 A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
 its branch: the disk sweep and `dev clean` share this one rule. The disk sweep takes one without a
 branch in a temporary folder, and any in Claude's scratch folder, after 6 hours already, under the
@@ -894,7 +927,8 @@ inside the tree keep it as before. Nothing removes a bundle; `doctor` says their
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
-give up each. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
+give up each. One from [before the fleet](#what-was-there-before-the-fleet) goes to the card at
+once. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody.
 
 A tree a killed gate left, with tracked files deleted and its build output showing as untracked,
@@ -923,6 +957,10 @@ roots; each reports the count and bytes freed.
 
 `setup` says this in short before it starts anything. All of it:
 
+- What was on the computer before the fleet stays until the person says yes: worktrees, by when they
+  were made, and running programs, by when they started. The rules below are for what comes later. A
+  fleet from before there was this rule does not know what was there before it: there the 3 days hold
+  for every worktree, and `agent-fleet doctor` says "no record of when the fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
   3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
   program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
@@ -938,7 +976,8 @@ roots; each reports the count and bytes freed.
   alone. To keep one: run it in a terminal window that stays open, not in the background.
 - When the disk is nearly full: build caches, which fill again by themselves.
 
-[Clean up worktrees](#clean-up-worktrees) has every condition.
+[Clean up worktrees](#clean-up-worktrees) has every condition, and
+[what was there before the fleet](#what-was-there-before-the-fleet) how its age is told.
 
 ### Where saved changes are
 

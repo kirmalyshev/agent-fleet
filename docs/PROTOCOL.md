@@ -2237,7 +2237,9 @@ directory. The likely maker is the agent whose own name the directory has, else 
 whose name claims it, under its name now. The lead asked is the maker's own, else an up domain
 lead of the repository, else whoever the maker's tells escalate to. A tree carded because nobody
 was there to ask is asked about once somebody is. A tree in use goes on no card: one with something other than a shell
-running in it, or whose `worktree.state` changed in the last hour. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up` (from another
+running in it, or whose `worktree.state` changed in the last hour. A tree from before the fleet, or
+of unknown age (#2968), is asked of no agent: it is carded at once, and only the operator's give up
+lets an agent remove it. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up` (from another
 machine with `--host <host>`, which writes `giveup.requested` and waits for the answer),
 on the tree's host: `ownerless.json` stands in for the proof that the fleet made the tree. It
 takes the operator's answer, the one asked about the tree, or the root coordinator; the tree must
@@ -2608,7 +2610,8 @@ escalation instead, and a `SLOW` notice for its task starts at its lead. Only a 
 it is delivered, and that once — its unread tells are never re-rung. It is never auto-retired —
 `agent-fleet retire --worktree <path>` removes its tree by hand, under the same locks, refusals
 and leftover stops a recorded retire runs — a main checkout, a live agent's tree and one a
-spawn in flight claims still refuse, and so does any tree the fleet cannot prove it made (no
+spawn in flight claims still refuse, so does one from before the fleet unless a person runs it at a
+terminal (#2968), and so does any tree the fleet cannot prove it made (no
 spawn record names it, the spawn's marker is not in its git admin dir, and no `worktree.state`
 record heads it at a sha a fleet PR ended on); a pane the hub has
 no agent for must be closed by hand first.
@@ -3804,7 +3807,7 @@ another agent's tree or not. TERM, then KILL after `--grace` seconds. Each refus
 `agent-fleet hook bash` is a PreToolUse hook for Claude Code (tool `Bash`) and Devin CLI (tool
 `exec`, which also reads hooks from `.claude/settings.json`) that refuses (exit 2) a shell command
 running a raw `kill`, `pkill` or `killall`, also behind `sudo`, `xargs`, `timeout`, `sh -c`,
-`eval`, `find -exec` or `ssh <host>`. `kill -0` and `kill -l` pass. It also refuses a herdr
+`eval`, `find -exec`, `env -S` (`--split-string`) or `ssh <host>`. `kill -0` and `kill -l` pass. It also refuses a herdr
 write (`herdr pane send-text|send-keys|run`, `herdr agent prompt|send-keys`) whose target pane
 another agent holds, as herdr answers `agent.get` (every write in the line, all lookups within a
 second; `--session <name>` asks that session's socket: `<root>/herdr.sock` for `default`,
@@ -3841,6 +3844,14 @@ command), and a repo the command redirects with `--git-dir` or a `GIT_DIR` assig
 (`--work-tree` and `GIT_WORK_TREE` name only where files land, so the pane's own repo stays
 guarded). The HEAD movers it does not match pass too: `pull --rebase`,
 `merge`, `cherry-pick`, `branch -f`, `update-ref`.
+
+A line with a `#` is read three ways, as only the shell knows where a comment starts, and the
+commands of all three are judged in one list. A move refused only for a `cd` that stands after it
+passes (#2959): each reading by itself, and the list without what stands later, must put every
+move outside such a checkout. The refusal stays where the text does not say what runs first or
+in which shell: a loop, a function, `eval`, `source`, `trap` or `alias` (their words count in a
+comment too), `$(…)` or a backtick in a line with a `"`, the same move at two places, or a `cd`
+in a subshell, a pipe or on a condition.
 
 `hook bash` also refuses a command that ends a whole multiplexer server, and every agent on it
 (#2946), found as a raw `kill` is, and in every command of a `tmux a \; b` line. It asks no hub
