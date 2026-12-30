@@ -81,6 +81,7 @@ mod page_source;
 mod pane;
 mod pane_failures;
 mod pane_input;
+mod pane_keeper;
 mod pane_setup;
 mod pane_shell;
 mod pane_writer;

@@ -223,6 +223,7 @@ installers goes there.
 | `src/peers.rs` | What two hubs share (#2570): the peer files, the kinds that cross and the frames of the link. |
 | `src/pane_input.rs` | What a browser types into a pane and how it is written, for the hub's own panes and a host's: the messages, the one typing task, the composer's paste and Enter. The caller's `Gate` is asked before each write. |
 | `src/pane_failures.rs` | The typing calls that failed, for the log of the hub and the host (#2879): how each failed and how often, never what was typed. |
+| `src/pane_keeper.rs` | Types for one page's name into one pane (#2879): runs the tables of `pane_writer.rs`, lives on between two sockets of the page, and says the last word when the program ends in order. |
 | `src/pane_writer.rs` | What a machine remembers of a page that types into one of its panes (#2879): the tables of its writer and of its socket, so that a page can send again what has no answer and nothing is typed twice. |
 | `src/cli/panes.rs` | `panes on\|off` and `panes typing on\|off`: turning on is a person's. |
 | `src/remote_pane.rs` | What the hub and a host share for a pane on another machine: `panes.toml`, the pane token, finding a pane by its id. |

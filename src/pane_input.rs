@@ -88,7 +88,7 @@ impl Input {
     }
 }
 
-fn printable(text: &str) -> bool {
+pub(crate) fn printable(text: &str) -> bool {
     !text.chars().any(char::is_control)
 }
 
@@ -284,7 +284,7 @@ fn at_prompt() -> String {
 }
 
 /// Everything numbered up to `n` is written to the pane, or was refused by a message before this one.
-fn confirmed(n: u64) -> String {
+pub(crate) fn confirmed(n: u64) -> String {
     json!({ "type": "typed", "n": n }).to_string()
 }
 
@@ -300,7 +300,7 @@ enum Call<'a> {
 }
 
 /// Of what waited behind a call that was given up.
-const BEHIND: &str = "what was typed before it did not go through";
+pub(crate) const BEHIND: &str = "what was typed before it did not go through";
 /// Of what was held and is not typed into a question: its writer did nothing wrong. Said of all
 /// that waited behind it too, as a page shows the last refusal.
 const ASKS_NOW: &str = "the pane did not answer for a moment and the agent asks something now: \

@@ -1,0 +1,987 @@
+//! Types for one page's name into one pane (#2879): asks the tables of [`crate::pane_writer`]
+//! before each step and says each input's end to the page's newest socket. It lives on between
+//! two sockets of the page, so that what is sent again is not typed twice.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::mux::view::{Broke, Fault, Proof};
+use crate::pane_input::{BEHIND, Fate, Input, confirmed, printable, refused_keys};
+use crate::pane_writer::{Event, LineEvent, Page, Span, Told, Writer};
+
+/// One typed input of a page that has a name.
+pub(crate) struct Numbered {
+    pub(crate) n: u64,
+    /// When it was typed, in ms of this machine's wall clock.
+    pub(crate) pressed: u64,
+    /// The page kept it back or sends it again.
+    pub(crate) kept: bool,
+    pub(crate) input: Input,
+}
+
+pub(crate) enum Word {
+    Opened {
+        line: u64,
+        out: mpsc::UnboundedSender<String>,
+    },
+    Input {
+        line: u64,
+        input: Numbered,
+    },
+    Heard {
+        line: u64,
+        n: u64,
+    },
+    Closed {
+        line: u64,
+    },
+    Stop {
+        why: String,
+    },
+    /// The program ends in order: the call under way ends, the page gets its last word.
+    Last {
+        done: oneshot::Sender<()>,
+    },
+}
+
+/// What the keeper asks of the pane.
+pub(crate) trait Hand: Sync {
+    /// One try of part `part` of `input`; with `free`, only after the pane was without a question
+    /// for that long.
+    fn once(
+        &self,
+        input: &Input,
+        part: usize,
+        until: Instant,
+        free: Option<Duration>,
+    ) -> impl Future<Output = Result<(), Fault>> + Send;
+    /// The next part is another call. Whether the multiplexer types a call only once.
+    fn new_call(&self) -> bool;
+    /// Since when the agent is known to ask something, by the clock of `now`.
+    fn asks_since(&self) -> Option<u64>;
+    /// The wall clock, in ms.
+    fn now(&self) -> u64;
+}
+
+/// How long things may take; a test's are shorter.
+#[derive(Clone, Copy)]
+pub(crate) struct Times {
+    /// From the press to the last try.
+    pub(crate) holds: Duration,
+    /// Between two tries.
+    pub(crate) pause: Duration,
+    /// A wait this long goes into no question at all.
+    pub(crate) long: Duration,
+    /// How long the pane was without one before.
+    pub(crate) free: Duration,
+    /// What the call under way has when the program ends.
+    pub(crate) last: Duration,
+    /// How often the clock is looked at, and by how much it jumps after a sleep.
+    pub(crate) tick: Duration,
+    pub(crate) slept: Duration,
+}
+
+impl Times {
+    pub(crate) const REAL: Times = Times {
+        holds: Duration::from_secs(60),
+        pause: Duration::from_millis(50),
+        long: Duration::from_millis(300),
+        free: Duration::from_millis(500),
+        last: Duration::from_millis(500),
+        tick: Duration::from_secs(1),
+        slept: Duration::from_secs(5),
+    };
+}
+
+/// What waits in the queue of the page's newest socket.
+enum Queued {
+    Input(Numbered),
+    Heard(u64),
+}
+
+/// The end of some inputs that were not typed, for a page that sends them again.
+struct End {
+    span: Span,
+    why: String,
+    fate: Fate,
+}
+
+const TOO_LATE: &str = "it came too late";
+
+struct Keeper<'a, H> {
+    hand: &'a H,
+    times: Times,
+    page: Page,
+    out: Option<(u64, mpsc::UnboundedSender<String>)>,
+    queue: VecDeque<Queued>,
+    /// The ends of the one gap that the page has not heard of.
+    gap: Vec<End>,
+    /// The shortest way of an input on this socket, press to here.
+    way: Option<u64>,
+    /// What is queued came in behind a call that was held.
+    is_behind: bool,
+    /// A held call was typed after the pane was free for long enough, and the queue is not
+    /// empty since: what is in it needs one look.
+    is_proved: bool,
+    /// The two clocks as last looked at.
+    clocks: (Instant, u64),
+    /// Up to when what was pressed is refused: the machine slept then.
+    slept: Option<u64>,
+    last: Option<oneshot::Sender<()>>,
+}
+
+/// Ends when `words` does, or with the program's last word.
+pub(crate) async fn keep(
+    hand: impl Hand,
+    times: Times,
+    page: Page,
+    line: u64,
+    out: mpsc::UnboundedSender<String>,
+    mut words: mpsc::Receiver<Word>,
+) {
+    let clocks = (Instant::now(), hand.now());
+    let mut keeper = Keeper {
+        hand: &hand,
+        times,
+        page,
+        out: Some((line, out)),
+        queue: VecDeque::new(),
+        gap: Vec::new(),
+        way: None,
+        is_behind: false,
+        is_proved: false,
+        clocks,
+        slept: None,
+        last: None,
+    };
+    let mut tick = tokio::time::interval(times.tick);
+    loop {
+        keeper.queued(&mut words, &mut tick).await;
+        if keeper.last.is_some() {
+            return keeper.last_word();
+        }
+        tokio::select! {
+            word = words.recv() => match word {
+                Some(word) => keeper.hear(word),
+                None => return,
+            },
+            _ = tick.tick() => keeper.look_at_clocks(),
+        }
+    }
+}
+
+impl<H: Hand> Keeper<'_, H> {
+    fn say(&self, text: String) {
+        if let Some((_, out)) = &self.out {
+            let _ = out.send(text);
+        }
+    }
+
+    fn step(&mut self, event: Event, why: &str) {
+        if let Ok(Some((span, told))) = self.page.step(event) {
+            self.told(span, told, why);
+        }
+    }
+
+    /// Says the end of `span`, and keeps it for a page that did not get it.
+    fn told(&mut self, span: Span, told: Told, why: &str) {
+        let fate = match told {
+            Told::Typed => return self.say(confirmed(span.last)),
+            Told::NotSent => Fate::NotSent,
+            Told::MayHaveArrived => Fate::MayHaveArrived,
+            Told::TooLate => Fate::TooLate,
+        };
+        let end = End {
+            span,
+            why: why.into(),
+            fate,
+        };
+        self.say(end.text(span));
+        self.gap.push(end);
+    }
+
+    fn hear(&mut self, word: Word) {
+        match word {
+            Word::Opened { line, out } => {
+                let Ok(told) = self.page.line_step(LineEvent::Opened { line }) else {
+                    return;
+                };
+                self.drop_line();
+                self.out = Some((line, out));
+                if let Some((span, told)) = told {
+                    self.told(span, told, GONE);
+                }
+                // A page that comes back is told what it may have missed.
+                for end in &self.gap {
+                    self.say(end.text(end.span));
+                }
+                // After them: it covers what was refused before it.
+                if let Some(settled) = self.settled() {
+                    self.say(confirmed(settled));
+                }
+            }
+            Word::Input { line, input } if self.is_newest(line) => {
+                let way = self.hand.now().saturating_sub(input.pressed);
+                if !input.kept {
+                    self.way = Some(self.way.map_or(way, |least| least.min(way)));
+                }
+                self.queue.push_back(Queued::Input(input));
+            }
+            Word::Heard { line, n } if self.is_newest(line) => {
+                self.queue.push_back(Queued::Heard(n));
+            }
+            Word::Closed { line } => {
+                let at = self.hand.now();
+                if let Ok(told) = self.page.line_step(LineEvent::Closed { line, at }) {
+                    if let Some((span, told)) = told {
+                        self.told(span, told, GONE);
+                    }
+                    self.drop_line();
+                }
+            }
+            Word::Stop { why } => self.step(Event::Stop { why: why.clone() }, &why),
+            Word::Last { done } => self.last = Some(done),
+            Word::Input { .. } | Word::Heard { .. } => {}
+        }
+    }
+
+    fn is_newest(&self, line: u64) -> bool {
+        self.out.as_ref().is_some_and(|(newest, _)| *newest == line)
+    }
+
+    /// The page still has what waited, and sends it again.
+    fn drop_line(&mut self) {
+        self.out = None;
+        self.queue.clear();
+        self.way = None;
+        (self.is_behind, self.is_proved) = (false, false);
+    }
+
+    fn settled(&self) -> Option<u64> {
+        match self.page.writer() {
+            Writer::Idle { settled }
+            | Writer::GivenUp { settled }
+            | Writer::Stopped { settled, .. } => Some(*settled),
+            Writer::Writing { .. } | Writer::Held { .. } => None,
+        }
+    }
+
+    /// A clock that jumped: the machine slept, and what was typed before it is refused.
+    fn look_at_clocks(&mut self) {
+        let (then, wall) = self.clocks;
+        self.clocks = (Instant::now(), self.hand.now());
+        let ran = then.elapsed().as_millis() as u64;
+        let slept = self.times.slept.as_millis() as u64;
+        if self.clocks.1.saturating_sub(wall) > ran + slept {
+            self.slept = Some(self.clocks.1);
+            self.step(Event::Slept, TOO_LATE);
+        }
+    }
+
+    fn is_late(&self, pressed: u64) -> bool {
+        let now = self.hand.now();
+        // One from the future is of a clock that was set back since.
+        let old =
+            (now.checked_sub(pressed)).is_none_or(|ms| ms > self.times.holds.as_millis() as u64);
+        old || self.slept.is_some_and(|at| pressed < at)
+    }
+
+    /// Types what is queued, one write after the other.
+    async fn queued(&mut self, words: &mut mpsc::Receiver<Word>, tick: &mut tokio::time::Interval) {
+        while self.last.is_none()
+            && let Some(next) = self.queue.pop_front()
+        {
+            let input = match next {
+                Queued::Heard(n) => {
+                    let line = self.out.as_ref().map_or(0, |(line, _)| *line);
+                    if self.page.step(Event::Heard { n, line }).is_ok() {
+                        self.gap.clear();
+                    }
+                    continue;
+                }
+                Queued::Input(input) => input,
+            };
+            if self.settled().is_some_and(|settled| input.n <= settled) {
+                self.say_again(input.n);
+                continue;
+            }
+            let write = self.joined(input);
+            self.write(write, words, tick).await;
+        }
+        if self.queue.is_empty() {
+            (self.is_behind, self.is_proved) = (false, false);
+        }
+    }
+
+    /// An input that has its end already says it again.
+    fn say_again(&self, n: u64) {
+        let of = |end: &&End| (end.span.first..=end.span.last).contains(&n);
+        let text = match self.gap.iter().find(of) {
+            Some(end) => end.text(Span { first: n, last: n }),
+            None => confirmed(n),
+        };
+        self.say(text);
+    }
+}
+
+const GONE: &str = "the page's connection broke";
+const PASTED: &str = "it was pasted into the pane, but Enter was not typed";
+
+/// The calls one input is typed with: a message is pasted, then its Enter.
+fn parts(input: &Input) -> usize {
+    match input {
+        Input::Send { .. } => 2,
+        _ => 1,
+    }
+}
+
+impl End {
+    fn text(&self, span: Span) -> String {
+        let mut said = refused_keys(&self.why, self.fate);
+        said["from"] = span.first.into();
+        said["n"] = span.last.into();
+        said.to_string()
+    }
+}
+
+/// One write: inputs that go in together.
+struct Write {
+    span: Span,
+    /// Of the oldest of them.
+    pressed: u64,
+    kept: bool,
+    input: Input,
+}
+
+impl<H: Hand> Keeper<'_, H> {
+    /// `first` with what was typed right behind it, as one write. Enter and every control key
+    /// stay their own, so a program cannot read a burst ending in one as a paste.
+    fn joined(&mut self, first: Numbered) -> Write {
+        let mut write = Write {
+            span: Span {
+                first: first.n,
+                last: first.n,
+            },
+            pressed: first.pressed,
+            kept: first.kept,
+            input: first.input,
+        };
+        while let Input::Text { text } = &mut write.input
+            && printable(text)
+            && let Some(Queued::Input(more)) = self.queue.front()
+            && more.n == write.span.last + 1
+            && let Input::Text { text: added } = &more.input
+            && printable(added)
+        {
+            text.push_str(added);
+            write.span.last = more.n;
+            write.pressed = write.pressed.min(more.pressed);
+            write.kept |= more.kept;
+            self.queue.pop_front();
+        }
+        write
+    }
+
+    /// What the pane must be before `write` goes in, by how it waited.
+    fn free(&self, write: &Write, tried: bool) -> Option<Duration> {
+        let age = self.hand.now().saturating_sub(write.pressed);
+        let waited = age.saturating_sub(self.way.unwrap_or(0));
+        let long = self.times.long.as_millis() as u64;
+        if !(write.kept || tried || self.is_behind || waited >= long) {
+            return None;
+        }
+        if waited >= long {
+            return Some(match self.is_proved && !tried {
+                true => Duration::ZERO,
+                false => self.times.free,
+            });
+        }
+        // The answer to a question that was known as it was typed.
+        let knew = (self.hand.asks_since()).is_some_and(|since| since <= write.pressed);
+        (!knew).then_some(Duration::ZERO)
+    }
+
+    async fn write(
+        &mut self,
+        write: Write,
+        words: &mut mpsc::Receiver<Word>,
+        tick: &mut tokio::time::Interval,
+    ) {
+        let Some(line) = self.out.as_ref().map(|(line, _)| *line) else {
+            return;
+        };
+        let (span, late) = (write.span, self.is_late(write.pressed));
+        let why = match self.page.writer() {
+            Writer::Stopped { why, .. } => why.clone(),
+            Writer::Idle { settled } if late && span.first == settled + 1 => TOO_LATE.into(),
+            _ => BEHIND.into(),
+        };
+        self.step(Event::Take { span, line, late }, &why);
+        let age = Duration::from_millis(self.hand.now().saturating_sub(write.pressed));
+        let until = Instant::now() + self.times.holds.saturating_sub(age);
+        let mut once = self.hand.new_call();
+        let (mut part, mut tried) = (0, false);
+        let mut last_why = BEHIND.to_string();
+        loop {
+            let id = match self.page.writer() {
+                Writer::Writing { call, .. } => call.id,
+                Writer::Held { .. } => {
+                    self.rest(words, tick).await;
+                    // It may have ended meanwhile.
+                    if !matches!(self.page.writer(), Writer::Held { .. }) {
+                        return;
+                    }
+                    if self.last.is_some() {
+                        // It was not typed: the page sends it to the next program.
+                        self.step(Event::LineGone { line }, &last_why);
+                        return;
+                    }
+                    let is_over = Instant::now() >= until || self.is_late(write.pressed);
+                    let next = if is_over {
+                        Event::TimeOver
+                    } else {
+                        Event::Retry
+                    };
+                    self.step(next, &last_why);
+                    continue;
+                }
+                _ => return,
+            };
+            let free = self.free(&write, tried);
+            let Some(ended) = self
+                .one_try(&write.input, part, until, free, words, tick)
+                .await
+            else {
+                return;
+            };
+            let event = match &ended {
+                Ok(()) if part + 1 < parts(&write.input) => {
+                    part += 1;
+                    once = self.hand.new_call();
+                    // The rest is another call; what is in the pane stays there.
+                    self.step(Event::Unsure { id, once: true }, PASTED);
+                    if matches!(self.page.writer(), Writer::Held { .. }) {
+                        self.step(Event::Retry, PASTED);
+                    }
+                    last_why = PASTED.into();
+                    continue;
+                }
+                Ok(()) => Event::Typed { id },
+                Err(fault) => match fault.proof {
+                    Proof::Unsent => Event::Unsent { id },
+                    Proof::Unsure if fault.broke == Some(Broke::NoAnswer) => {
+                        Event::Unanswered { id }
+                    }
+                    Proof::Unsure => Event::Unsure { id, once },
+                    Proof::Refused | Proof::Late => Event::Refused { id },
+                },
+            };
+            if let Err(fault) = &ended {
+                last_why = match part {
+                    0 => fault.why.clone(),
+                    _ => format!("{PASTED}: {}", fault.why),
+                };
+            }
+            self.is_proved |= ended.is_ok() && free == Some(self.times.free);
+            self.is_behind |= tried || free.is_some();
+            self.step(event, &last_why);
+            tried = true;
+        }
+    }
+
+    /// One try, while the page's words are heard. `None`: typing was stopped, and with it the try.
+    async fn one_try(
+        &mut self,
+        input: &Input,
+        part: usize,
+        until: Instant,
+        free: Option<Duration>,
+        words: &mut mpsc::Receiver<Word>,
+        tick: &mut tokio::time::Interval,
+    ) -> Option<Result<(), Fault>> {
+        let hand = self.hand;
+        let mut trying = std::pin::pin!(hand.once(input, part, until, free));
+        let mut end = None;
+        loop {
+            // The program ends: the call has a moment, and then nobody knows.
+            if self.last.is_some() && end.is_none() {
+                end = Some(Instant::now() + self.times.last);
+            }
+            let over = async {
+                match end {
+                    Some(end) => tokio::time::sleep_until(end.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                ended = &mut trying => return Some(ended),
+                Some(word) = words.recv() => {
+                    self.hear(word);
+                    if matches!(self.page.writer(), Writer::Stopped { .. }) {
+                        return None;
+                    }
+                }
+                _ = tick.tick() => self.look_at_clocks(),
+                () = over => return Some(Err(Fault::unanswered())),
+            }
+        }
+    }
+
+    /// The pause between two tries.
+    async fn rest(&mut self, words: &mut mpsc::Receiver<Word>, tick: &mut tokio::time::Interval) {
+        let end = Instant::now() + self.times.pause;
+        while self.last.is_none() && matches!(self.page.writer(), Writer::Held { .. }) {
+            tokio::select! {
+                () = tokio::time::sleep_until(end.into()) => return,
+                Some(word) = words.recv() => self.hear(word),
+                _ = tick.tick() => self.look_at_clocks(),
+            }
+        }
+    }
+
+    /// Up to where all is settled, and that nothing after it was typed or will be: the page sends
+    /// that to the next program. After a gap it is refused instead, with no last word.
+    fn last_word(mut self) {
+        while let Writer::GivenUp { .. } = self.page.writer()
+            && let Some(next) = self.queue.pop_front()
+        {
+            let Some(line) = self.out.as_ref().map(|(line, _)| *line) else {
+                break;
+            };
+            match next {
+                Queued::Heard(n) => {
+                    let _ = self.page.step(Event::Heard { n, line });
+                }
+                Queued::Input(input) => {
+                    let (first, late) = (input.n, false);
+                    let span = Span { first, last: first };
+                    self.step(Event::Take { span, line, late }, BEHIND);
+                }
+            }
+        }
+        if let Writer::Idle { settled } = self.page.writer() {
+            self.say(json!({ "type": "last", "n": settled }).to_string());
+        }
+        if let Some(done) = self.last.take() {
+            let _ = done.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use serde_json::Value;
+
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Does {
+        Types,
+        Unsent,
+        /// Typed, and nobody hears so.
+        Lost,
+        /// Typed after this many ms.
+        Slow(u64),
+        Hangs,
+        Refuses,
+    }
+
+    /// A pane: does what is next in `does`, else types.
+    struct Pane {
+        does: Mutex<VecDeque<Does>>,
+        typed: Mutex<String>,
+        free: Mutex<Vec<Option<Duration>>>,
+        asks: Mutex<Option<u64>>,
+        started: Instant,
+        jumped: AtomicU64,
+    }
+
+    impl Hand for &'static Pane {
+        async fn once(
+            &self,
+            input: &Input,
+            part: usize,
+            _: Instant,
+            free: Option<Duration>,
+        ) -> Result<(), Fault> {
+            self.free.lock().unwrap().push(free);
+            tokio::time::sleep(free.unwrap_or_default()).await;
+            let does = self.does.lock().unwrap().pop_front();
+            let types = || {
+                let text = match (input, part) {
+                    (Input::Text { text } | Input::Send { text, .. }, 0) => text,
+                    _ => "\r",
+                };
+                self.typed.lock().unwrap().push_str(text);
+            };
+            match does.unwrap_or(Does::Types) {
+                Does::Types => types(),
+                Does::Slow(ms) => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    types();
+                }
+                Does::Lost => {
+                    types();
+                    return Err(Fault::new(Proof::Unsure, "lost"));
+                }
+                Does::Unsent => return Err(Fault::new(Proof::Unsent, "away")),
+                Does::Refuses => return Err("no".into()),
+                Does::Hangs => std::future::pending().await,
+            }
+            Ok(())
+        }
+        fn new_call(&self) -> bool {
+            false
+        }
+        fn asks_since(&self) -> Option<u64> {
+            *self.asks.lock().unwrap()
+        }
+        fn now(&self) -> u64 {
+            100_000
+                + self.started.elapsed().as_millis() as u64
+                + self.jumped.load(Ordering::Relaxed)
+        }
+    }
+
+    const TIMES: Times = Times {
+        holds: Duration::from_millis(600),
+        pause: Duration::from_millis(5),
+        long: Duration::from_millis(100),
+        free: Duration::from_millis(200),
+        last: Duration::from_millis(60),
+        tick: Duration::from_millis(10),
+        slept: Duration::from_millis(500),
+    };
+
+    struct Rig {
+        pane: &'static Pane,
+        words: mpsc::Sender<Word>,
+        line: u64,
+        said: mpsc::UnboundedReceiver<String>,
+    }
+
+    fn rig(does: &[Does]) -> Rig {
+        rig_with(does, TIMES)
+    }
+
+    fn rig_with(does: &[Does], times: Times) -> Rig {
+        let pane: &'static Pane = Box::leak(Box::new(Pane {
+            does: Mutex::new(does.iter().copied().collect()),
+            typed: Mutex::default(),
+            free: Mutex::default(),
+            asks: Mutex::default(),
+            started: Instant::now(),
+            jumped: AtomicU64::new(0),
+        }));
+        let (words, heard) = mpsc::channel(2_000);
+        let (out, said) = mpsc::unbounded_channel();
+        tokio::spawn(keep(pane, times, Page::new(1, 0, 0), 1, out, heard));
+        Rig {
+            pane,
+            words,
+            line: 1,
+            said,
+        }
+    }
+
+    impl Rig {
+        async fn say(&self, n: u64, text: &str) {
+            self.pressed(n, text, self.pane.now(), false).await;
+        }
+
+        async fn pressed(&self, n: u64, text: &str, pressed: u64, kept: bool) {
+            let input = Numbered {
+                n,
+                pressed,
+                kept,
+                input: Input::Text { text: text.into() },
+            };
+            let line = self.line;
+            self.words.send(Word::Input { line, input }).await.unwrap();
+        }
+
+        async fn heard(&self, n: u64) {
+            let line = self.line;
+            self.words.send(Word::Heard { line, n }).await.unwrap();
+        }
+
+        async fn comes_back(&mut self) {
+            let (out, said) = mpsc::unbounded_channel();
+            self.said = said;
+            self.line += 1;
+            let line = self.line;
+            self.words.send(Word::Opened { line, out }).await.unwrap();
+        }
+
+        /// The next message as `typed 3`, `4-5 not_sent` or `last 3`; empty at the end.
+        async fn next(&mut self) -> String {
+            let next = tokio::time::timeout(Duration::from_secs(10), self.said.recv());
+            let Some(text) = next.await.expect("nothing was said") else {
+                return String::new();
+            };
+            let v: Value = serde_json::from_str(&text).unwrap();
+            match v["type"].as_str().unwrap() {
+                "refused" => format!("{}-{} {}", v["from"], v["n"], v["fate"].as_str().unwrap()),
+                other => format!("{other} {}", v["n"]),
+            }
+        }
+
+        async fn ends(&self) {
+            let (done, ended) = oneshot::channel();
+            self.words.send(Word::Last { done }).await.unwrap();
+            ended.await.unwrap();
+        }
+
+        fn typed(&self) -> String {
+            self.pane.typed.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_not_sent_is_tried_again_and_nothing_goes_past_it() {
+        let mut rig = rig(&[Does::Unsent, Does::Unsent]);
+        rig.say(1, "a").await;
+        rig.say(2, "\r").await;
+        rig.say(3, "b").await;
+        while rig.next().await != "typed 3" {}
+        assert_eq!(rig.typed(), "a\rb");
+    }
+
+    /// The answer was lost with the page's socket: the page sends it again, joined otherwise.
+    #[tokio::test]
+    async fn what_a_page_sends_again_is_typed_once() {
+        let mut rig = rig(&[Does::Slow(40)]);
+        rig.say(1, "a").await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig.comes_back().await;
+        for (n, text) in [(1, "a"), (2, "b"), (3, "c")] {
+            rig.pressed(n, text, rig.pane.now(), true).await;
+        }
+        while rig.next().await != "typed 3" {}
+        assert_eq!(rig.typed(), "abc");
+        // Again, all of it settled.
+        rig.comes_back().await;
+        rig.pressed(2, "b", rig.pane.now(), true).await;
+        assert_eq!(rig.next().await, "typed 3");
+        assert_eq!(rig.next().await, "typed 2");
+        assert_eq!(rig.typed(), "abc");
+    }
+
+    /// The call under way is not made again for a page that is gone.
+    #[tokio::test]
+    async fn nothing_is_tried_again_for_a_page_that_is_away() {
+        let rig = rig(&[Does::Unsent; 1_000]);
+        rig.say(1, "a").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let line = rig.line;
+        rig.words.send(Word::Closed { line }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let tries = rig.pane.free.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(rig.pane.free.lock().unwrap().len(), tries);
+        assert!(tries > 1);
+    }
+
+    #[tokio::test]
+    async fn after_a_gap_nothing_is_typed_until_the_page_heard_of_it() {
+        for (does, fate) in [
+            (Does::Refuses, "not_sent"),
+            (Does::Lost, "may_have_arrived"),
+        ] {
+            let mut rig = rig(&[does]);
+            rig.say(1, "a").await;
+            rig.say(2, "\r").await;
+            assert_eq!(rig.next().await, format!("1-1 {fate}"));
+            assert_eq!(rig.next().await, "2-2 not_sent");
+            rig.say(3, "b").await;
+            assert_eq!(rig.next().await, "3-3 not_sent");
+            // A page that missed all of it.
+            rig.comes_back().await;
+            for said in [
+                &format!("1-1 {fate}"),
+                "2-2 not_sent",
+                "3-3 not_sent",
+                "typed 3",
+            ] {
+                assert_eq!(rig.next().await, *said);
+            }
+            rig.heard(3).await;
+            rig.say(4, "c").await;
+            assert_eq!(rig.next().await, "typed 4");
+            let before = if matches!(does, Does::Lost) { "a" } else { "" };
+            assert_eq!(rig.typed(), format!("{before}c"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hole_an_old_input_and_one_from_before_a_sleep_are_refused() {
+        let mut rig1 = rig(&[]);
+        rig1.say(2, "b").await;
+        assert_eq!(rig1.next().await, "2-2 not_sent");
+
+        let mut rig2 = rig(&[]);
+        rig2.pressed(1, "a", rig2.pane.now() - 700, false).await;
+        assert_eq!(rig2.next().await, "1-1 too_late");
+
+        // In Held, and what waits behind it.
+        let mut rig3 = rig(&[Does::Unsent; 1_000]);
+        rig3.say(1, "a").await;
+        rig3.say(2, "\r").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        rig3.pane.jumped.store(550, Ordering::Relaxed);
+        assert_eq!(rig3.next().await, "1-1 not_sent");
+        assert_eq!(rig3.next().await, "2-2 not_sent");
+        for rig in [rig1, rig2, rig3] {
+            assert_eq!(rig.typed(), "");
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_ends_the_call_and_answers_what_still_comes() {
+        let mut rig = rig(&[Does::Hangs]);
+        rig.say(1, "a").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let why = "off".to_string();
+        rig.words.send(Word::Stop { why }).await.unwrap();
+        assert_eq!(rig.next().await, "1-1 may_have_arrived");
+        rig.say(2, "b").await;
+        assert_eq!(rig.next().await, "2-2 not_sent");
+        assert_eq!(rig.typed(), "");
+    }
+
+    #[tokio::test]
+    async fn the_last_word_covers_what_was_not_typed_and_is_not_said_after_a_gap() {
+        // The call ends as typed; what waits goes to the next program.
+        let mut rig1 = rig(&[Does::Slow(30)]);
+        rig1.say(1, "\r").await;
+        rig1.say(2, "b").await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig1.ends().await;
+        assert_eq!(rig1.next().await, "typed 1");
+        assert_eq!(rig1.next().await, "last 1");
+        assert_eq!(
+            (rig1.next().await.as_str(), rig1.typed().as_str()),
+            ("", "\r")
+        );
+
+        // Surely nothing of it was sent.
+        let mut rig2 = rig(&[Does::Unsent; 1_000]);
+        rig2.say(1, "\r").await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig2.ends().await;
+        assert_eq!(rig2.next().await, "last 0");
+
+        // Nobody knows: a gap.
+        let mut rig3 = rig(&[Does::Hangs]);
+        rig3.say(1, "\r").await;
+        rig3.say(2, "b").await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig3.ends().await;
+        assert_eq!(rig3.next().await, "1-1 may_have_arrived");
+        assert_eq!(rig3.next().await, "2-2 not_sent");
+        assert_eq!(rig3.next().await, "", "no last word");
+    }
+
+    #[tokio::test]
+    async fn what_was_held_asks_for_a_pane_without_a_question() {
+        let (look, free) = (Some(Duration::ZERO), Some(TIMES.free));
+        // Live, kept for a moment, kept for long, and what came in behind that.
+        let mut rig1 = rig(&[]);
+        rig1.say(1, "\r").await;
+        assert_eq!(rig1.next().await, "typed 1");
+        rig1.pressed(2, "\r", rig1.pane.now(), true).await;
+        assert_eq!(rig1.next().await, "typed 2");
+        let old = rig1.pane.now() - 200;
+        rig1.pressed(3, "\r", old, true).await;
+        rig1.pressed(4, "\r", old, true).await;
+        while rig1.next().await != "typed 4" {}
+        assert_eq!(*rig1.pane.free.lock().unwrap(), [None, look, free, look]);
+
+        // The answer to a question known at the press, and one that came up later.
+        let mut rig2 = rig(&[]);
+        rig2.say(1, "\r").await;
+        assert_eq!(rig2.next().await, "typed 1");
+        let now = rig2.pane.now();
+        *rig2.pane.asks.lock().unwrap() = Some(now - 5);
+        rig2.pressed(2, "\r", now, true).await;
+        assert_eq!(rig2.next().await, "typed 2");
+        rig2.pressed(3, "\r", now - 20, true).await;
+        assert_eq!(rig2.next().await, "typed 3");
+        assert_eq!(*rig2.pane.free.lock().unwrap(), [None, None, look]);
+    }
+
+    /// 600 inputs over a line that breaks again and again, with a pane that is away now and then,
+    /// slow, or both: all arrive, once and in order.
+    #[tokio::test]
+    async fn six_hundred_inputs_arrive_once_and_in_order_over_a_line_that_breaks() {
+        for seed in 1..=8_u64 {
+            let mut state = seed;
+            let mut dice = move |sides: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % sides
+            };
+            let does: Vec<Does> = (0..2_000)
+                .map(|_| match dice(12) {
+                    0 | 1 => Does::Unsent,
+                    2 => Does::Slow(1),
+                    _ => Does::Types,
+                })
+                .collect();
+            // Time enough for all the waits: what is too old is another test's.
+            let holds = Duration::from_secs(20);
+            let mut rig = rig_with(
+                &does,
+                Times {
+                    holds,
+                    free: Duration::from_millis(5),
+                    ..TIMES
+                },
+            );
+            let mut want = String::new();
+            let mut open: VecDeque<(u64, String, u64)> = VecDeque::new();
+            let answered = |open: &mut VecDeque<(u64, String, u64)>, text: &str| {
+                let v: Value = serde_json::from_str(text).unwrap();
+                assert_eq!(v["type"], "typed", "{text}");
+                let n = v["n"].as_u64().unwrap();
+                open.retain(|(m, ..)| *m > n);
+            };
+            for n in 1..=600 {
+                let text = match dice(6) {
+                    0 => "\r".to_string(),
+                    _ => format!("{n},"),
+                };
+                want += &text;
+                let pressed = rig.pane.now();
+                rig.pressed(n, &text, pressed, false).await;
+                open.push_back((n, text, pressed));
+                while let Ok(text) = rig.said.try_recv() {
+                    answered(&mut open, &text);
+                }
+                match dice(25) {
+                    0 => {
+                        rig.comes_back().await;
+                        for (n, text, pressed) in &open {
+                            rig.pressed(*n, text, *pressed, true).await;
+                        }
+                    }
+                    1..=5 => tokio::time::sleep(Duration::from_millis(1)).await,
+                    _ => {}
+                }
+            }
+            while !open.is_empty() {
+                let text = tokio::time::timeout(Duration::from_secs(10), rig.said.recv());
+                answered(&mut open, &text.await.unwrap().unwrap());
+            }
+            assert_eq!(rig.typed(), want, "seed {seed}");
+        }
+    }
+}
