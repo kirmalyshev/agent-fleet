@@ -161,6 +161,7 @@ installers goes there.
 | `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
 | `src/checkpoint.rs` | The folded state of the hub, or of a host (`checkpoint/host.rs`, #3019), saved beside its log, so a start folds only the events after it (#1374). |
+| `src/held_checkout.rs` | What keeps a connected checkout behind its default branch (#3062): the processes in it, an idle shell left out, and the record of the hold for the notice and `doctor`. |
 | `src/host_start.rs` | How long a host's last start took and in which part, for `doctor` (#3019). |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
 | `src/service_unit.rs` | The systemd user units of `setup --service`: their names and folder, and whether tmux's unit is on its way or down while its server does not answer. |

@@ -1423,6 +1423,14 @@ impl Budget {
     }
 }
 
+/// `checkout-held`: a connected checkout the sweep could not pull for more than a day (#3062);
+/// `held` is `held_checkout::long_held`'s answer.
+pub fn held_checkout_findings(held: Vec<(String, String)>) -> Vec<Finding> {
+    held.into_iter()
+        .map(|(repo, said)| finding("checkout-held", repo, said))
+        .collect()
+}
+
 /// `fleet-toml`: a connected checkout whose `.agent-fleet/fleet.toml` has no local edit but
 /// differs from the default branch's (`origin/HEAD`, as of the last fetch): the host reads the
 /// working tree, so the change on the default branch does nothing until the checkout is pulled (#258).
