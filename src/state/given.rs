@@ -18,7 +18,7 @@ use crate::event::{BOARD_ACTOR, Known, TaskState};
 /// The kind of the tell the board's prompt sends.
 pub const BOARD_TASK: &str = "TASK";
 /// The kind of the tell that links its recipient.
-const PASSES: &str = "GO";
+pub(crate) const PASSES: &str = "GO";
 /// The reports that come all day and touch no task and no board work, nine events in ten:
 /// `finished_at` is not worked out after them. A type not named here is worked out.
 const PASSED_OVER: [&str; 11] = [
