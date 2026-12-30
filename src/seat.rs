@@ -335,8 +335,8 @@ pub(crate) fn launched(data_dir: &Path, attempt: &str, thread: &str) -> Result<(
 }
 
 /// The chat of a move under way that no claim has seated yet: known by the hook that ran in it,
-/// else by the host's note of its launch.
-pub(crate) fn starting(data_dir: &Path, session: &str) -> Option<(Place, String)> {
+/// else by the host's note of its launch. With the move's attempt.
+pub(crate) fn starting(data_dir: &Path, session: &str) -> Option<(String, Place, String)> {
     let Read::Seat(Seat {
         attempt,
         at: At::Starting { place, .. },
@@ -350,7 +350,7 @@ pub(crate) fn starting(data_dir: &Path, session: &str) -> Option<(Place, String)
         let note: Claim = serde_json::from_slice(&note).ok()?;
         (note.attempt == attempt).then_some(note.thread)
     })?;
-    (place.session == session).then_some((place, thread))
+    (place.session == session).then_some((attempt, place, thread))
 }
 
 /// The chat gives up waiting to be seated. Under the lock the host seats under: either it is
