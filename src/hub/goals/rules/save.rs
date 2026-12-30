@@ -412,15 +412,24 @@ fn is_the_change(
 ) -> Result<bool> {
     let from = d.git(checkout, &["merge-base", &base.commit, head])?;
     let from = from.trim();
-    let args = [
-        "diff-tree",
-        "-r",
-        "--name-only",
-        "--no-commit-id",
-        from,
-        head,
-    ];
-    if d.git(checkout, &args)?.lines().ne([FILE]) {
+    let args = ["diff-tree", "-r", "--no-commit-id", from, head];
+    let changed = d.git(checkout, &args)?;
+    let mut lines = changed.lines();
+    // One line, of the one file: `:<old mode> <new mode> <old> <new> <what>\t<path>`. A file made
+    // executable, or a link, is more than the line asked for.
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return Ok(false);
+    };
+    let Some((modes, path)) = line.trim_start_matches(':').split_once('\t') else {
+        return Ok(false);
+    };
+    let mut modes = modes.split(' ');
+    let kept = match (modes.next(), modes.next()) {
+        (Some("000000"), Some(new)) => new == "100644",
+        (Some(old), Some(new)) => old == new,
+        _ => false,
+    };
+    if path != FILE || !kept {
         return Ok(false);
     }
     let after = d.git(checkout, &["show", &format!("{head}:{FILE}")])?;

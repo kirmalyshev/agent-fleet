@@ -64,7 +64,7 @@ export function usePress(token: string) {
 export type Press = ReturnType<typeof usePress>;
 
 /** A press the hub did not take. `again`: a button to repeat it, where the first one is gone or moved. */
-export function Failed({press, again = true, lead, onClose}: {press: Press; again?: boolean; lead?: string; onClose?: () => void}) {
+export function Failed({press, again = true, lead, onClose, typed, resend}: {press: Press; again?: boolean; lead?: string; onClose?: () => void; /** The words in the field now, and how a press with them is sent: “Try again” never sends older ones. */ typed?: string; resend?: (body: PressBody) => void}) {
   const {isMobile} = useAppShellMobile();
   if (press.state.at !== 'failed') return null;
   const {error, newest} = press.state;
@@ -73,7 +73,11 @@ export function Failed({press, again = true, lead, onClose}: {press: Press; agai
   if (has && onClose) {
     return <Banner status="error" title={`Not given: ${short(has[1]!)} leads this goal already.`} endContent={<Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Close" onClick={onClose} />} />;
   }
-  return <NotSaved lead={lead} error={error} words={newest && `The words now, version ${newest.version}: “${newest.text}”`} onRetry={again ? press.retry : undefined} />;
+  const {body} = press.state;
+  const words = 'words' in body && body.words && resend ? typed : undefined;
+  // With the field emptied there is nothing to send again: the buttons beside it say the rest.
+  const retry = !again || words === '' ? undefined : words === undefined ? press.retry : () => resend!({...body, words} as PressBody);
+  return <NotSaved lead={lead} error={error} words={newest && `The words now, version ${newest.version}: “${newest.text}”`} onRetry={retry} />;
 }
 
 /** The hub's reasons that a person cannot act on as they are worded. Any other stays as it says it.
@@ -412,7 +416,7 @@ export function ChangeAsked({goal, change, token, now}: {goal: GoalPage; change:
         </VStack>
         <Text display="block" wordBreak="break-word" style={{maxWidth: '75ch'}}><b>Why: </b>{change.why}</Text>
         <CompareWords diff={change.diff} labels={[`Now, version ${change.on}`, `After your yes, version ${change.on + 1}`]} />
-        <Failed press={press} />
+        <Failed press={press} typed={words.trim()} resend={send} />
         {isNo ? (
           <VStack gap={2}>
             <TextArea label="Why not?" value={words} onChange={draft => keepWords(place, draft ? {draft} : null)} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays as it is.' : 'The goal stays as it is.'} />
@@ -473,7 +477,7 @@ export function CloseAsked({goal, closing, token, now}: {goal: GoalPage; closing
           </VStack>
         )}
         {closing.why && <Dim>{`The lead: “${closing.why}”`}</Dim>}
-        <Failed press={press} />
+        <Failed press={press} typed={words.trim()} resend={send} />
         {isNo ? (
           <VStack gap={2}>
             <TextArea label="What is missing?" value={words} onChange={draft => keepWords(place, draft ? {draft} : null)} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays open.' : 'The goal stays open.'} />

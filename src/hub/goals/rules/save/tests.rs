@@ -143,6 +143,23 @@ fn a_press_pushes_one_line_and_a_second_one_names_the_same_pull_request() {
 }
 
 #[test]
+fn a_change_of_the_files_mode_is_more_than_the_one_line() {
+    let f = Fleet::new(Some(THEIRS));
+    let (server, mut unopened) = (Fake::default(), Unopened::new());
+    let (_, head) = f.press(&server, "visible", &mut unopened).unwrap();
+    let co = f.checkout();
+    let d = Deadline(Instant::now() + LIMIT);
+    let base = base(&d, &co).unwrap();
+    let change = Change::Mode("visible");
+    assert!(is_the_change(&d, &co, &base, &head, change).unwrap());
+    git(&co, &["checkout", "-q", "-b", "run", &head]);
+    git(&co, &["update-index", "--chmod=+x", FILE]);
+    git(&co, &["commit", "-q", "-m", "run"]);
+    let run = git(&co, &["rev-parse", "HEAD"]);
+    assert!(!is_the_change(&d, &co, &base, run.trim(), change).unwrap());
+}
+
+#[test]
 fn a_branch_left_without_a_pull_request_is_taken_up_and_a_closed_ones_is_not() {
     let f = Fleet::new(Some(THEIRS));
     let (server, mut unopened) = (Fake::default(), Unopened::new());

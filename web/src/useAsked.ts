@@ -34,7 +34,7 @@ function entryOf(path: string, token: string, isStored: boolean): Kept {
 }
 
 /** Asks `path` now and at every tick, until the answer of this is called. */
-function watch(mine: Kept, path: string, token: string, everyMs: number, isStored: boolean, redraw: () => void): () => void {
+function watch(mine: Kept, path: string, token: string, everyMs: number, isStored: boolean, redraw: () => void, drops = false): () => void {
   mine.listeners.add(redraw);
   const ask = async () => {
     if (mine.isBusy || Date.now() - mine.at < everyMs) return;
@@ -49,6 +49,8 @@ function watch(mine: Kept, path: string, token: string, everyMs: number, isStore
         isRefused = true;
         mine.status = reply.status;
         mine.error = ((await reply.json().catch(() => ({}))) as {error?: string}).error;
+        // No old answer stands without a sign, where the caller shows the reason instead.
+        if (drops) mine.data = null;
         // A hub that will not give it, not one that is down: what was stored is not its answer.
         if (isStored && reply.status < 500) {
           mine.data = null;
@@ -84,25 +86,26 @@ function watch(mine: Kept, path: string, token: string, everyMs: number, isStore
 
 /** The last answer for `path`, or null until the first one lands. With `isStored`, a load of the
  * page starts from the answer the last one had (#2572). */
-export function useAsked<T>(path: string, token: string, everyMs: number, isWanted = true, isStored = false): T | null {
+export function useAsked<T>(path: string, token: string, everyMs: number, isWanted = true, isStored = false, drops = false): T | null {
   const mine = entryOf(path, token, isStored);
   const [, setSeen] = useState(0);
   useEffect(() => {
     if (!isWanted) return;
-    return watch(mine, path, token, everyMs, isStored, () => setSeen(n => n + 1));
-  }, [mine, path, token, everyMs, isWanted, isStored]);
+    return watch(mine, path, token, everyMs, isStored, () => setSeen(n => n + 1), drops);
+  }, [mine, path, token, everyMs, isWanted, isStored, drops]);
   return mine.data as T | null;
 }
 
-/** As `useAsked`, of as many paths as there are: each is asked and answered on its own. */
-export function useAskedEach<T>(paths: string[], token: string, everyMs: number): (T | null)[] {
+/** As `useAsked`, of as many paths as there are: each is asked and answered on its own. `drops`
+ * (here and there): an answer the hub refuses takes the one before it away. */
+export function useAskedEach<T>(paths: string[], token: string, everyMs: number, drops = false): (T | null)[] {
   const [, setSeen] = useState(0);
   const all = paths.join('\n');
   useEffect(() => {
     const redraw = () => setSeen(n => n + 1);
-    const stops = (all ? all.split('\n') : []).map(path => watch(entryOf(path, token, false), path, token, everyMs, false, redraw));
+    const stops = (all ? all.split('\n') : []).map(path => watch(entryOf(path, token, false), path, token, everyMs, false, redraw, drops));
     return () => stops.forEach(stop => stop());
-  }, [all, token, everyMs]);
+  }, [all, token, everyMs, drops]);
   return paths.map(path => entryOf(path, token, false).data as T | null);
 }
 

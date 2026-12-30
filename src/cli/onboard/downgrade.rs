@@ -19,7 +19,8 @@ fn refused(path: &[String]) -> bool {
     let p: Vec<&str> = path.iter().map(String::as_str).collect();
     matches!(
         p.as_slice(),
-        ["classes" | "roles" | "decide", ..]
+        ["classes" | "roles" | "decide" | "widen", ..]
+            | ["profiles", _, "widen", ..]
             | ["merge", "mode", ..]
             | ["merge", "repos", _, "mode", ..]
             | ["review", "also" | "readers" | "one_more_for", ..]
@@ -554,6 +555,67 @@ goal-lead = "strong"
 [profiles.opus]
 kind = "claude"
 "#;
+
+    /// The keys a table reads, as its own refusal of another names them.
+    fn keys<T: serde::de::DeserializeOwned>() -> Vec<String> {
+        let why = toml::from_str::<T>("zz_no = 1").err().unwrap().to_string();
+        let (_, known) = why.split_once("expected").expect(&why);
+        known
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(String::from)
+            .collect()
+    }
+
+    /// Every key of these tables is one [`OLDER`] reads, listed here, or one [`refused`] takes
+    /// out. A new key goes into `refused`, not into these lists.
+    #[test]
+    fn every_key_an_older_release_refuses_is_known() {
+        use crate::fleet_config as c;
+        let tables = [
+            (
+                "",
+                keys::<c::FleetConfig>(),
+                "session base max_load_per_core min_disk_free_gb min_memory_free_gb \
+                 max_swap_used_gb brief ready retire retire_patches review_brief vars profiles \
+                 rules orphan_pr chores idle slow tells hub log phones sweep coordinator \
+                 coordinator_tick doctor priority heavy comeback repos forge limits prices update \
+                 watch_prs leads lead_limits merge mux t3code checks review",
+            ),
+            (
+                "profiles.p",
+                keys::<c::Profile>(),
+                "kind args unset_env env env_file prefix cap fallback on_quota handoff_min host \
+                 browser mcp review review_ready",
+            ),
+            (
+                "merge",
+                keys::<c::MergeConfig>(),
+                "gate host up_to_date label_checks ends_older_runs repos",
+            ),
+            ("review", keys::<c::ReviewLimits>(), "max_waiting release"),
+            ("tells", keys::<c::TellsConfig>(), "digest_sec"),
+            (
+                "coordinator",
+                keys::<c::CoordinatorConfig>(),
+                "rotate_at_tokens model mcp connectors rules cwd",
+            ),
+        ];
+        for (table, mine, read) in tables {
+            for key in mine {
+                let path: Vec<String> = (table.split('.').filter(|t| !t.is_empty()))
+                    .chain([key.as_str()])
+                    .map(String::from)
+                    .collect();
+                assert!(
+                    read.split_whitespace().any(|k| k == key) || refused(&path),
+                    "{OLDER} refuses `{}`: add it to `refused`",
+                    path.join(".")
+                );
+            }
+        }
+    }
 
     #[test]
     fn only_what_an_older_release_refuses_goes_and_comments_stay() {

@@ -229,7 +229,7 @@ function Models({projects, token}: {projects: Project[]; token: string}) {
 
 function All({names, token}: {names: string[]; token: string}) {
   const paths = names.map(GOAL_PATHS.rules);
-  const read = useAskedEach<Rules>(paths, token, 10000);
+  const read = useAskedEach<Rules>(paths, token, 10000, true);
   const paneOf = usePanes(token, true);
   const projects = names.map((name, i): Project => ({id: name, name, rules: read[i], error: !read[i] && isSettled(paths[i], token) ? (askError(paths[i], token) ?? 'the hub did not answer') : undefined}));
   const isUnread = projects.some(p => p.rules && !p.rules.writes);

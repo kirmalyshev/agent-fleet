@@ -200,7 +200,7 @@ function Claim({ask, token}: {ask: string; token: string}) {
         <Button size={size} variant="primary" label="Send" isDisabled={press.isOff || !words.trim()} onClick={() => send(words.trim())} />
         <Button size={size} variant="secondary" label="Leave it, but ask me next time" isDisabled={press.isOff} onClick={() => send()} />
       </HStack>
-      <Failed press={press} />
+      <Failed press={press} typed={words.trim()} resend={body => void press.send(body)} />
     </VStack>
   );
 }

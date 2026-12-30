@@ -20,10 +20,10 @@ import {Failed, Foot, Note, NotSaved, usePress, Window} from './GoalActs.tsx';
 import {Crumb, Dim} from './goalParts.tsx';
 
 const CHOICES: readonly (readonly [string, string, string?])[] = [
-  ['ask', 'Ask me every time'],
+  ['ask', 'Ask me every time', 'Your yes for each one'],
   ['visible', 'Ask me about what a user sees', 'You: screens and texts. Leads: the rest'],
   ['leads', 'Leads decide', 'Tests and another agent’s review still have to pass'],
-  ['never', 'The fleet does not merge'],
+  ['never', 'The fleet does not merge', 'People merge'],
 ];
 
 type Line = Rules['rows'][number] & {id: string};
@@ -50,7 +50,34 @@ function When({rules, token, value, onChange}: {rules: Rules; token: string; val
   );
 }
 
-type Press = {at: 'idle'} | {at: 'sending' | 'done'; mode: string} | {at: 'failed'; mode: string; error: string};
+/** `seen`: the pull request that stood under the Save when it was pressed. */
+type Press = {at: 'idle'} | {at: 'sending'; mode: string} | {at: 'done'; mode: string; seen: string} | {at: 'failed'; mode: string; error: string};
+
+const signOf = (waits?: Waits) => (waits ? `${waits.number} ${waits.is}` : '');
+/** A pull request of a Save that is not merged or closed. */
+const isWaiting = (waits?: Waits): waits is Waits => waits?.is === 'open' || waits?.is === 'moved';
+const wordOf = (value: string) => (value === 'you' ? 'You' : value === 'lead' ? 'Goal lead' : (CHOICES.find(([word]) => word === value)?.[1] ?? value));
+
+/** That a Save's pull request waits, for what, and how it is taken back. */
+function Waiting({waits}: {waits: Waits}) {
+  const link = <ExtLink href={waits.url} hasUnderline>{`${waits.holds ? 'pull request' : 'Pull request'} #${waits.number}`}</ExtLink>;
+  return (
+    <Text display="block">
+      {waits.holds ? (
+        <>
+          {`“${wordOf(waits.value)}” holds here already. Closing `}
+          {link}
+          {' keeps it out of the repository’s file.'}
+        </>
+      ) : (
+        <>
+          {link}
+          {` waits for “${wordOf(waits.value)}”. Closing it there takes it back.`}
+        </>
+      )}
+    </Text>
+  );
+}
 
 /** What became of a Save, where it was pressed. `mode`: the merge mode's, not a row's. */
 function Saved({waits, mode}: {waits?: Waits; mode?: true}) {
@@ -112,12 +139,12 @@ function Saved({waits, mode}: {waits?: Waits; mode?: true}) {
 /** One press that writes a merge rule: `sending` until the hub answers. */
 function useRulePress(token: string, project: string, save?: true) {
   const [press, setPress] = useState<Press>({at: 'idle'});
-  const send = async (mode: string) => {
+  const send = async (mode: string, seen = '') => {
     setPress({at: 'sending', mode});
     const error = await postRule(token, project, mode, save);
     if (error !== null) return setPress({at: 'failed', mode, error});
     askSoon(GOAL_PATHS.rules(project), token);
-    setPress({at: 'done', mode});
+    setPress({at: 'done', mode, seen});
   };
   return {press, send};
 }
@@ -128,14 +155,22 @@ function Save({rules, token, mode}: {rules: Rules; token: string; mode: string})
   const {press, send} = useRulePress(token, rules.project, true);
   // A pull request that moved since the yes is saved again, also where its mode holds already.
   const isAgain = rules.waits?.is === 'moved' && !rules.waits.mine && rules.waits.value === mode;
+  const waits = rules.waits;
+  // The choice that holds, while a pull request waits for another: the hub says how to undo it.
+  const isBack = isWaiting(waits) && waits.value !== mode && mode === rules.mode?.word;
+  // A pull request that was closed or moved since the press can be saved again at once.
+  const isGone = (waits?.is === 'closed' || waits?.is === 'moved') && press.at === 'done' && press.seen !== signOf(waits);
+  const isTaken = press.at === 'done' && press.mode === mode && !isGone;
   // Off while it runs; else for the choice that holds, and for the mode it has already taken.
-  const isOff = !mode || press.at === 'sending' || (!isAgain && (mode === rules.mode?.word || (press.at === 'done' && press.mode === mode)));
+  const isOff = !mode || press.at === 'sending' || (!isAgain && !isBack && (mode === rules.mode?.word || isTaken));
+  const save = () => void send(mode, signOf(waits));
   return (
     <VStack gap={1}>
-      <HStack><Button variant="primary" size={isMobile ? 'lg' : 'md'} label="Save" isDisabled={isOff} onClick={() => void send(mode)} /></HStack>
+      <HStack><Button variant="primary" size={isMobile ? 'lg' : 'md'} label="Save" isDisabled={isOff} onClick={save} /></HStack>
       <Text type="supporting" color="secondary">{`Opens a pull request in ${rules.project}. Saving is your yes to it.`}</Text>
-      {press.at === 'failed' && <NotSaved error={press.error} onRetry={() => void send(press.mode)} />}
+      {press.at === 'failed' && <NotSaved error={press.error} onRetry={isOff ? undefined : save} />}
       <Saved waits={rules.waits} mode />
+      {isWaiting(waits) && <Waiting waits={waits} />}
     </VStack>
   );
 }
@@ -145,6 +180,12 @@ function Asked({rules, token}: {rules: Rules; token: string}) {
   const {isMobile} = useAppShellMobile();
   // Once taken, the box goes with the next reading.
   const {press, send} = useRulePress(token, rules.project);
+  // Which of the two was pressed: “Try again” sends what it says now.
+  const [isKept, setKept] = useState(false);
+  const take = (kept: boolean) => {
+    setKept(kept);
+    void send(kept ? rules.mode!.word : rules.asked!);
+  };
   const isOff = press.at === 'sending' || press.at === 'done';
   const wanted = CHOICES.find(([word]) => word === rules.asked)?.[1];
   if (!wanted) return null;
@@ -158,11 +199,11 @@ function Asked({rules, token}: {rules: Rules; token: string}) {
         </Text>
         {rules.writes && (
           <HStack gap={2} wrap="wrap">
-            <Button size={size} variant="primary" label="Allow it" isDisabled={isOff} onClick={() => void send(rules.asked!)} />
-            <Button size={size} variant="secondary" label="Keep mine" isDisabled={isOff} onClick={() => void send(rules.mode!.word)} />
+            <Button size={size} variant="primary" label="Allow it" isDisabled={isOff} onClick={() => take(false)} />
+            <Button size={size} variant="secondary" label="Keep mine" isDisabled={isOff} onClick={() => take(true)} />
           </HStack>
         )}
-        {press.at === 'failed' && <NotSaved error={press.error} onRetry={() => void send(press.mode)} />}
+        {press.at === 'failed' && <NotSaved error={press.error} onRetry={() => take(isKept)} />}
       </VStack>
     </Card>
   );
@@ -171,22 +212,20 @@ function Asked({rules, token}: {rules: Rules; token: string}) {
 /** Where a row is set, said only where it is not the default. */
 const FROM: Partial<Record<Line['source'], string>> = {'Your settings': 'from your settings', Repository: 'from the repository', 'Repository, waits for your yes': 'from the repository, waits for your yes'};
 
+/** A row's Save, kept by the row: a late answer is its row's, whatever window is open. */
+type Sent = {isSending?: boolean; error?: string};
+
 /** Who decides one row, as a pull request of the repository. */
-function RowWindow({row, project, token, onClose}: {row: Line; project: string; token: string; onClose: () => void}) {
+function RowWindow({row, project, press, onSave, onClose}: {row: Line; project: string; press: Sent; onSave: (who: 'you' | 'lead', takes: boolean) => void; onClose: () => void}) {
   const was = row.who === 'You' ? 'you' : 'lead';
   const [who, setWho] = useState<'you' | 'lead'>(was);
   // Never ticked for the person.
   const [isUnkept, setUnkept] = useState(false);
   const takes = !!row.elsewhere && who === 'lead';
-  const [press, setPress] = useState<{isSending?: boolean; error?: string}>({});
-  const save = async () => {
-    if (who === was) return onClose();
-    setPress({isSending: true});
-    const error = await postWho(token, project, row.key!, who, takes);
-    if (error !== null) return setPress({error});
-    askSoon(GOAL_PATHS.rules(project), token);
-    onClose();
-  };
+  const waits = isWaiting(row.waits) ? row.waits : undefined;
+  // What holds, saved while a pull request waits for the other: the hub says how to undo it.
+  const isBack = !!waits && waits.value !== who && who === was;
+  const save = () => (who === was && !isBack ? onClose() : onSave(who, takes));
   return (
     <Window
       title={row.decision}
@@ -196,11 +235,12 @@ function RowWindow({row, project, token, onClose}: {row: Line; project: string; 
           {press.error !== undefined && <NotSaved error={press.error} />}
           <HStack gap={2} hAlign="end" wrap="wrap">
             <Button label="Cancel" variant="ghost" onClick={onClose} />
-            <Button label="Save" variant="primary" isLoading={press.isSending} isDisabled={press.isSending || (takes && !isUnkept)} onClick={() => void save()} />
+            <Button label="Save" variant="primary" isLoading={press.isSending} isDisabled={press.isSending || (takes && !isUnkept)} onClick={save} />
           </HStack>
-          <Note>{row.noPull && who === 'lead' ? `No pull request: ${project} says so already. Saving is your yes to it.` : `Opens a pull request in ${project}. Saving is your yes to it.`}</Note>
+          {!isBack && <Note>{row.noPull && who === 'lead' ? `No pull request: ${project} says so already. Saving is your yes to it.` : `Opens a pull request in ${project}. Saving is your yes to it.`}</Note>}
         </>
       }>
+      {waits && <Waiting waits={waits} />}
       <RadioList label="Who decides" value={who} onChange={v => setWho(v as 'you' | 'lead')}>
         <RadioListItem value="you" label="You" description="It comes to you as a question" />
         <RadioListItem value="lead" label="Goal lead" description="The lead decides, and writes down why" />
@@ -225,6 +265,23 @@ function RowWindow({row, project, token, onClose}: {row: Line; project: string; 
 function Who({rules, token}: {rules: Rules; token: string}) {
   const {isMobile} = useAppShellMobile();
   const [open, setOpen] = useState<string>();
+  const [sent, setSent] = useState<Record<string, Sent>>({});
+  const put = (id: string, next: Sent) => setSent(all => ({...all, [id]: next}));
+  const shut = (id: string) => setOpen(now => (now === id ? undefined : now));
+  const save = async (row: Line, who: 'you' | 'lead', takes: boolean) => {
+    put(row.id, {isSending: true});
+    const error = await postWho(token, rules.project, row.key!, who, takes);
+    if (error !== null) return put(row.id, {error});
+    put(row.id, {});
+    askSoon(GOAL_PATHS.rules(rules.project), token);
+    shut(row.id);
+  };
+  // Closed by the person: a refusal they saw is gone, one still to come is said on the row.
+  const cancel = (id: string) => {
+    if (!sent[id]?.isSending) put(id, {});
+    shut(id);
+  };
+  const late = (r: Line) => r.id !== open && sent[r.id]?.error !== undefined && <NotSaved error={sent[r.id]!.error!} />;
   const lines: Line[] = rules.rows.map(r => ({...r, id: r.decision}));
   const chosen = lines.find(r => r.id === open);
   const act = (r: Line) => {
@@ -245,6 +302,7 @@ function Who({rules, token}: {rules: Rules; token: string}) {
         <Text wordBreak="break-word">{r.decision}</Text>
         {from(r)}
         <Saved waits={r.waits} />
+        {late(r)}
       </VStack>
     )},
     {key: 'who', header: 'Who decides', width: proportional(1), renderCell: who},
@@ -253,7 +311,7 @@ function Who({rules, token}: {rules: Rules; token: string}) {
   return (
     <VStack gap={2}>
       <Heading level={2}>Who decides what</Heading>
-      {chosen && <RowWindow row={chosen} project={rules.project} token={token} onClose={() => setOpen(undefined)} />}
+      {chosen && <RowWindow key={chosen.id} row={chosen} project={rules.project} press={sent[chosen.id] ?? {}} onSave={(who, takes) => void save(chosen, who, takes)} onClose={() => cancel(chosen.id)} />}
       {isMobile ? (
         <VStack gap={2}>
           {lines.map(r => (
@@ -266,6 +324,7 @@ function Who({rules, token}: {rules: Rules; token: string}) {
                   {act(r)}
                 </HStack>
                 <Saved waits={r.waits} />
+                {late(r)}
               </VStack>
             </Card>
           ))}
@@ -332,7 +391,7 @@ export const Unread = () => <Text type="supporting" color="secondary" display="b
 export function RepoRules({project, token, leads}: {project: string; token: string; /** The leads that are up. */ leads: string[]}) {
   const {isMobile} = useAppShellMobile();
   const path = GOAL_PATHS.rules(project);
-  const rules = useAsked<Rules>(path, token, 10000);
+  const rules = useAsked<Rules>(path, token, 10000, true, false, true);
   const [chosen, setChosen] = useState<string>();
   const value = chosen ?? rules?.mode?.word ?? '';
   const top = useRef<HTMLDivElement>(null);
