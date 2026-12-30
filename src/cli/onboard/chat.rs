@@ -84,8 +84,8 @@ pub(super) fn say_later(data: &Path, kind: MuxKind, program: Option<&str>, said_
 pub(super) const CLEANS: &str = "\
 The fleet cleans up your project by itself:
   - Worktrees with no commit or checkout for 3 days are deleted, ignored files
-    (.env) too, once the rest is pushed. Temporary ones sooner; ended agents'
-    too, their changes saved.
+    (.env) too, once the rest is pushed. Temporary ones and those of ended
+    agents go sooner; an agent's changes are saved first.
       To keep one:  git -C <its folder> worktree lock .
   - Programs left in the background in worktrees no agent uses are stopped.
 Your main project folder is never deleted.
