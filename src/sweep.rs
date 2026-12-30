@@ -4048,7 +4048,9 @@ mod tests {
         }
         sh(&tree, &["add", "."]);
         sh(&tree, &["commit", "-qm", "files"]);
-        sh(&tree, &["update-ref", "refs/remotes/origin/files", "HEAD"]);
+        // A ref of its own: the trees' commits are one only when made in the same second.
+        let pushed = format!("refs/remotes/origin/{wt}");
+        sh(&tree, &["update-ref", &pushed, "HEAD"]);
         tree
     }
 
