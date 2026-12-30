@@ -119,7 +119,7 @@ impl Fault {
         } else if e.is::<NotTaken>() {
             Fault::new(Proof::Refused, format!("{who} did not take the input"))
         } else {
-            let why = format!("{who} did not confirm it, so it may have arrived");
+            let why = format!("{who} did not confirm it: look before you type it again");
             Fault::new(Proof::Unsure, why)
         }
     }
