@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Board} from '../src/board.ts';
-import {boardAlerts, codeParts, findingPlain, findingsSummary, groupFindings, home, matches, waitsFor} from '../src/findings.ts';
+import {boardWaits, fleetAlarm, codeParts, findingPlain, findingsSummary, groupFindings, home, matches, reportAddress, waitsFor} from '../src/findings.ts';
 
 const finding = (kind: string, subject = 'x', detail = '') => ({kind, subject, detail});
 
@@ -53,13 +53,16 @@ test('the line under the title', () => {
 const board: Board = {
   state: {
     agents: {a1: {}, lead: {}},
+    roles: {boss: {level: 'lead'}},
     episodes: {
       a1: {program: {cause: 'question', since: '2026-01-01T00:00:00Z', detail: 'y/n?'}},
       gone: {program: {cause: 'question', detail: 'from a retired agent'}},
     },
     asks: {
       carded: {by: 'lead', question: 'on a card'},
-      loose: {by: 'impl', question: 'no card'},
+      loose: {by: 'boss', question: 'no card'},
+      between: {by: 'impl', question: 'another’s', addressee: 'lead'},
+      theirs: {by: 'impl', question: 'another’s too'},
     },
     tasks: {},
     worktrees: {},
@@ -71,15 +74,19 @@ const board: Board = {
   inbox: [{id: 'carded', ask: {by: 'lead', question: 'on a card', since: '2026-01-01T00:00:00Z'}}],
 };
 
-test('the Inbox has no bars, and an ask with its card is no second one', () => {
-  assert.deepEqual(boardAlerts(board, 'inbox'), []);
-  const other = boardAlerts(board, 'agents');
-  assert.deepEqual(other.filter(a => a.wait).map(a => a.text), ['no card', 'y/n?']);
-  assert.deepEqual(other.filter(a => !a.wait).map(a => a.subject), ['c1', 'c2', 'c3']);
+test('the Inbox has no waiting bars, and an ask with its card is no second one', () => {
+  assert.deepEqual(boardWaits(board, 'inbox'), []);
+  for (const tab of ['agents', 'findings']) assert.deepEqual(boardWaits(board, tab).map(w => w.text), ['no card', 'y/n?']);
 });
 
-test('the Findings tab gets only the waiting bars: it lists the findings itself', () => {
-  assert.deepEqual(boardAlerts(board, 'findings').map(a => a.wait), [true, true]);
+test('the alarm is one line on what only the person can handle, on every tab but Findings (#2881)', () => {
+  const found = {found: 'agent-fleet found a bug in itself.', then: 'Only you can report it.', to: '#findings/bug%20x'};
+  assert.deepEqual(fleetAlarm([finding('rotate-refused'), finding('bug')], 'inbox'), found);
+  assert.deepEqual(fleetAlarm([finding('battery')], 'agents'), {found: 'One finding needs you:', then: 'A machine runs on its battery at 20% or less.', to: '#findings/battery%20x'});
+  assert.deepEqual(fleetAlarm([finding('tick')], 'agents')!.then, 'No scheduler completes coordinator tick on the coordinator\'s host, so red or conflicting PRs wake nobody.');
+  assert.deepEqual(fleetAlarm(board.findings, 'inbox'), {found: '4 things only you can fix', then: '', to: '#findings'});
+  assert.equal(fleetAlarm([finding('duplicate')], 'inbox'), null);
+  assert.equal(fleetAlarm(board.findings, 'findings'), null);
 });
 
 test('an implementer’s ask waits for its lead when up, else the root', () => {
@@ -98,4 +105,17 @@ test('an implementer’s ask waits for its lead when up, else the root', () => {
   assert.equal(waitsFor(state, 'agent:h/r/lead'), 'you');
   assert.equal(waitsFor(state, 'host:h'), 'you');
   assert.equal(waitsFor({...state, agents: {}}, 'agent:h/r/impl'), 'the coordinator');
+});
+
+test('the public report of a bug takes no word from its detail (#2881)', () => {
+  const orphan = 'fleet bug: marked to live agent agent:bigbox/shop/cart-lead yet proved an orphan — pid 42 quarterly merger notes';
+  for (const [detail, words] of [
+    [orphan, 'a process marked to a live agent was proved an orphan'],
+    ['secretshop is in an impossible state, see bigbox', 'a bug agent-fleet caught in itself'],
+  ]) {
+    const url = new URL(reportAddress(detail!));
+    assert.equal(url.origin + url.pathname, 'https://github.com/kirmalyshev/agent-fleet/issues/new');
+    assert.equal(url.searchParams.get('body'), `agent-fleet reports: ${words}.\n\nAdd what you may share: the finding stands on your board under Findings.`);
+    for (const word of ['cart', 'bigbox', '42', 'quarterly', 'merger', 'secretshop', 'impossible state']) assert.ok(!url.href.includes(word) && !decodeURIComponent(url.href).includes(word), word);
+  }
 });

@@ -3,7 +3,7 @@
 import type {Item, Pending} from './inbox.ts';
 
 /** `press` is made once per press and sent again on a retry, so the hub takes it once. */
-/** `avoidable` is the card's tick as it stood at the press; left out where none was shown (#1741). */
+/** `avoidable`: true on a card sent back, else left out (#2881). */
 export type Press = {ask: string; press: string; answer: string; approve: boolean; replaces?: string; avoidable?: boolean};
 
 /** `crypto.randomUUID` needs https; a hub is often plain http. */
@@ -20,6 +20,8 @@ export type Undone = {kind: 'undone'} | {kind: 'late'; answer?: string};
 
 export type Phase = 'saving' | 'saved' | 'sent' | 'failed' | 'withdrawing' | 'withdrawn' | 'late';
 export type Answer = Press & {phase: Phase; attempt: number; held?: string; until?: string; error?: string; isOthers?: boolean;
+  /** The hub refused the press itself: sending the same one again cannot succeed. */
+  final?: boolean;
   /** When the hub last answered about it: a board asked for later than this has seen it. */
   heardAt?: number};
 
@@ -42,7 +44,7 @@ export const MOVES: Record<Move, {from: (Phase | null)[]; to: Phase | null}> = {
 export const allowed = (move: Move, phase: Phase | null) => MOVES[move].from.includes(phase);
 
 /** The answer a card folds over, or nothing when the card is open. */
-export function folded(item: Item, mine?: Answer): {answer: string; approve: boolean; held?: string; until?: string} | null {
+export function folded(item: Item, mine?: Answer): {answer: string; approve: boolean; held?: string; until?: string; avoidable?: boolean | null} | null {
   if (mine?.phase === 'failed') return null;
   if (mine?.phase === 'withdrawn' && item.pending?.held === mine.held) return null;
   if (mine && mine.phase !== 'withdrawn' && mine.phase !== 'late') return mine;
@@ -58,6 +60,13 @@ export type Deps = {
   kept?: Record<string, Answer>;
   now?: () => number;
 };
+
+/** A press the hub read and refused: the message is its reason. */
+export class Refusal extends Error {}
+
+/** The hub's reason says that the question has its answer. */
+export const isAnsweredAlready = (reason: string) =>
+  /^\S+ is already (answered|answered \(".*"\).*)$/s.test(reason) || reason.startsWith('the held answer changed since the card loaded');
 
 const UNCONFIRMED = 'The page closed before the hub confirmed it.';
 const said = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -109,7 +118,7 @@ export function answerStore({post, undo, keep, kept = {}, now = Date.now}: Deps)
           else make(press.ask, 'held', {...reply.pending, avoidable: reply.pending.avoidable ?? undefined, approve: false, isOthers: reply.pending.answer !== press.answer}, attempt);
         },
         (error: unknown) => {
-          if (born === generation) make(press.ask, 'fail', {error: said(error)}, attempt);
+          if (born === generation) make(press.ask, 'fail', {error: said(error), final: error instanceof Refusal}, attempt);
         },
       );
       return true;

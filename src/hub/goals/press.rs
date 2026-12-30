@@ -189,6 +189,9 @@ enum None_ {
     None,
 }
 
+/// What the coordinator is told where the operator names no lead; the goals' list looks for it.
+pub(super) const ASK_FOR_A_LEAD: &str = "give it to a lead";
+
 impl Action {
     /// The goal the press names, where it is about one.
     fn goal(&self) -> Option<&str> {
@@ -570,7 +573,7 @@ impl Hub {
                 if g.phase().ended() {
                     return Err(conflict("an ended goal is given to nobody"));
                 }
-                let said = "give it to a lead";
+                let said = ASK_FOR_A_LEAD;
                 let (tell, _) = self.goal_tell(&self.state, goal, &p.press, said, now, true)?;
                 self.append(checked(tell)?)?;
                 return Ok(json!({ "now": now, "said": "coordinator" }));
