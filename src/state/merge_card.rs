@@ -227,6 +227,45 @@ impl State {
         }
     }
 
+    /// The other open cards that ask for a merge the new marked card `new` asks for too, a line
+    /// each for `me`, who raised it (#2898): a no pressed late on one holds that merge. A card
+    /// whose answer is in its Undo time is none: the hub refuses its withdrawal.
+    pub(crate) fn older_merge_cards(&self, me: &str, new: &str, mark: &MergeYes) -> Vec<String> {
+        let keys = mark.merges.iter().map(|m| Self::verdict_key(&m.repo, m.pr));
+        let asked: BTreeSet<String> = keys.collect();
+        let names = |prs: Vec<&String>| {
+            let name = |key: &&String| match key.rsplit_once('#') {
+                Some((repo, n)) => n
+                    .parse()
+                    .map_or_else(|_| key.to_string(), |n| self.pr_reference(repo, n)),
+                None => key.to_string(),
+            };
+            prs.iter().map(name).collect::<Vec<_>>().join(", ")
+        };
+        let mut lines = Vec::new();
+        for (id, state) in &self.asks {
+            let AskState::Open(a) = state else { continue };
+            let prs = self.merge_prs(a);
+            let (both, left): (Vec<_>, Vec<_>) = prs.iter().partition(|k| asked.contains(*k));
+            if id == new || both.is_empty() {
+                continue;
+            }
+            let what = format!("{id} still asks for {}", names(both));
+            lines.push(if !self.may_withdraw(me, a) {
+                format!("{what}: tell {}, who asked", self.current(&a.by))
+            } else if left.is_empty() {
+                format!("{what}: agent-fleet ask withdraw {id} --reason \"replaced by {new}\"")
+            } else {
+                format!(
+                    "{what}, and for {}, which {new} leaves out: raise one card for all of them",
+                    names(left)
+                )
+            });
+        }
+        lines.sort();
+        lines
+    }
+
     /// What `ask` puts to the operator of the merge of `repo#pr`; `None`: it is no merge card of
     /// that pull request. A card with a mark speaks of the merges in it; one without is read by
     /// its reference and `question`, the text its answer is of. Under `visible` a card holds the
@@ -464,6 +503,78 @@ mod tests {
         assert!(
             include_str!("../../web/src/inbox.ts").contains(words),
             "NOTE_WORDS of the page changed: change `wants_note` too, add its cases to web/test/noteOptions.json, then put the new line here"
+        );
+    }
+
+    /// #2898: the asker of a new head's card is told of each older one still open, with the
+    /// command where the hub takes it.
+    #[test]
+    fn an_older_open_card_of_the_same_pull_request_is_named() {
+        let (old, head) = ("0123456789".repeat(4), "abcdef0123".repeat(4));
+        let (me, mine, other) = ("agent:h/s/lead", "agent:h/s/worker", "agent:h/s/other");
+        let mut s = State::default();
+        let mut apply = |kind: &str, id: &str, actor: &str, re: Option<&str>, data| {
+            let mut e = serde_json::json!({
+                "id": id, "v": 1, "ts": "2026-12-30T12:00:00Z", "project": "p", "type": kind,
+                "actor": {"kind": actor.split(':').next(), "id": actor}, "data": data,
+            });
+            if let Some(re) = re {
+                e["re"] = re.into();
+            }
+            s.apply(&serde_json::from_value(e).unwrap());
+        };
+        let role = serde_json::json!({"agent": mine, "level": "implementer", "lead": me});
+        apply("agent.role", "r1", "host:h", None, role);
+        let card = |prs: &[u64], head: &str| {
+            let merges: Vec<_> = (prs.iter())
+                .map(|pr| serde_json::json!({"repo": "o/r", "pr": pr, "head": head}))
+                .collect();
+            serde_json::json!({
+                "question": "Merge?", "reference": format!("o/r#{}", prs[0]),
+                "rule": MERGE_APPROVAL, "options": ["Yes", "No"],
+                "merge_yes": {"option": "Yes", "merges": merges},
+            })
+        };
+        let mut unmarked = card(&[7], &old);
+        unmarked["merge_yes"] = serde_json::Value::Null;
+        let mut money = unmarked.clone();
+        money["rule"] = "money".into();
+        for (id, by, data) in [
+            ("a1", me, card(&[7], &old)),
+            ("a2", me, unmarked),
+            ("a3", mine, card(&[7], &old)),
+            ("a4", me, card(&[7, 9], &old)),
+            ("a5", other, card(&[7], &old)),
+            ("a6", me, card(&[7], &old)),
+            ("a7", me, card(&[7], &old)),
+            ("a8", me, card(&[9], &old)),
+            ("a9", me, money),
+            ("new", me, card(&[7, 8], &head)),
+        ] {
+            apply("ask.raised", id, by, None, data);
+        }
+        let held =
+            serde_json::json!({"answer": "No", "press": "p1", "until": "2026-12-30T12:00:05Z"});
+        apply("answer.held", "h1", "human:board", Some("a6"), held);
+        let gone = serde_json::json!({"reason": "x"});
+        apply("ask.withdrawn", "w1", me, Some("a7"), gone);
+
+        assert!(s.asks["a6"].pending().is_some());
+        let mark = s.asks["new"].ask().merge_yes.clone().unwrap();
+        let withdraw = |id: &str| {
+            format!(
+                "{id} still asks for o/r#7: agent-fleet ask withdraw {id} --reason \"replaced by new\""
+            )
+        };
+        assert_eq!(
+            s.older_merge_cards(me, "new", &mark),
+            [
+                withdraw("a1"),
+                withdraw("a2"),
+                withdraw("a3"),
+                "a4 still asks for o/r#7, and for o/r#9, which new leaves out: raise one card for all of them".into(),
+                format!("a5 still asks for o/r#7: tell {other}, who asked"),
+            ]
         );
     }
 

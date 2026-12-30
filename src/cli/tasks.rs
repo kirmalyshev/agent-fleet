@@ -1291,6 +1291,14 @@ where
             let (client, id) = (ctx.client()?, e.id.clone());
             client.write_unspooled(&e).await?;
             println!("ask.raised {id}");
+            // Only now, so that a refused card costs no older one.
+            if let Some(mark) = &mark
+                && let Ok(s) = ctx.state().await
+            {
+                for line in s.older_merge_cards(&ctx.me().await?.id, &id, mark) {
+                    eprintln!("agent-fleet: {line}");
+                }
+            }
             if let Some(to) = waits_on {
                 ring_lead(ctx, to, &id, question, options, recommendation.as_deref()).await?;
             }

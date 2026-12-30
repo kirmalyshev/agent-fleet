@@ -1978,7 +1978,9 @@ none away. Read now, written by nothing yet: an older binary refuses a `[merge]`
   <owner/repo>#<n>@<full sha>` (one `--head` per merge) writes it: the first merge is the default of
   `--ref`, and the card is sent at once or fails, never spooled. Marked cards with other merges or
   heads are different questions: an answer at an old head is shown to the asker and refuses no card
-  at a new one (#2898).
+  at a new one. Once such a card is raised, `ask` names each older open one of the same pull request:
+  with the command that withdraws it, with its asker where the hub would refuse that, or with the pull
+  requests the new card leaves out (#2898).
 - A merge card without it is read by its `--ref owner/repo#n` and its question: the yes is the
   operator's approved (`approve`) answer to a question that names exactly one full 40-hex head and,
   where it names a pull request (the first `owner/repo#n`), the one of `--ref`. Any other card of
