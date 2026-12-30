@@ -993,8 +993,9 @@ const AGY_START: u64 = 64 * 1024;
 
 /// What the start of an agy log says of the sandbox `--mode auto` needs (#2890): `Some(Some(why))`
 /// it is not there, `Some(None)` the mode was asked for and nothing says so, `None` it says nothing
-/// of it (another mode, or not yet written).
+/// of it (another mode, or not yet written). A line still being written is no evidence.
 fn agy_sandbox(start: &str) -> Option<Option<&str>> {
+    let start = &start[..start.rfind('\n').map_or(0, |end| end + 1)];
     let asked = start.contains("--mode: overriding agent mode to auto");
     let why = start.lines().find_map(|line| {
         let (_, why) = line.split_once("Terminal sandbox unavailable:")?;
@@ -1043,9 +1044,10 @@ async fn agy_start(
             let m = sandbox_tell(state, id, &why);
             host.publish(host.presence(Known::MsgSent(m))).await;
         }
-        // Said only once it has worked: agy may not have written the rest before.
-        Some(None) if a.worked.is_some() => {
-            let stale = state.no_sandbox.contains_key(&a.host);
+        // Once it has worked its start is written: no sandbox line, or no word of the mode,
+        // is its answer too. Before that agy may not have written the rest.
+        said if a.worked.is_some() => {
+            let stale = said == Some(None) && state.no_sandbox.contains_key(&a.host);
             if stale && !publish_signal(host, id, "sandbox", None).await {
                 return;
             }
@@ -7314,5 +7316,9 @@ mod sandbox_tests {
         // Another mode, or nothing written yet: no claim.
         assert_eq!(agy_sandbox("Terminal sandbox unavailable: x\n"), None);
         assert_eq!(agy_sandbox(""), None);
+        // Half a reason is none yet.
+        let half = format!("{ASKED}Terminal sandbox unavailable: AppArmor restr");
+        assert_eq!(agy_sandbox(&half), Some(None));
+        assert_eq!(agy_sandbox(ASKED.trim_end()), None);
     }
 }

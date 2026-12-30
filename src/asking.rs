@@ -234,6 +234,23 @@ mod tests {
     }
 
     #[test]
+    fn a_host_with_no_sandbox_is_named_for_a_week() {
+        let n = crate::state::NoSandbox {
+            agent: A.into(),
+            why: "no user namespaces".into(),
+            at: after(0),
+        };
+        let week = 7 * 24 * 3600;
+        let found = crate::doctor::sandbox_finding("h", &n, after(week - 1)).unwrap();
+        assert!(
+            found.detail.ends_with("no user namespaces"),
+            "{}",
+            found.detail
+        );
+        assert!(crate::doctor::sandbox_finding("h", &n, after(week)).is_none());
+    }
+
+    #[test]
     fn a_tell_of_it_is_marked() {
         let mut s = asked(3, "Bash");
         let tell = serde_json::json!({ "to": LEAD, "kind": "INFO",
