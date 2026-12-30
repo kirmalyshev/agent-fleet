@@ -1790,9 +1790,10 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 } if reviewer == by => Some((sha.clone(), worker.clone())),
                 _ => None,
             };
-            // It said that it does not review: nobody waits for it.
-            if current.is_some() {
-                open.asked.retain(|a| a.agent != *by);
+            // That it does not review is its answer: nobody waits for it, also where a second stop
+            // leaves the attempt running.
+            if let Some((sha, _)) = &current {
+                answers(&mut open, by, sha);
             }
             if let Some((sha, worker)) = current
                 && !open.review_mismatches.iter().any(|s| same_sha(s, &sha))

@@ -4988,6 +4988,20 @@ mod tests {
             "the attempt failed rather than finished: {:?}",
             s.open_pr("o/r", 7).unwrap().review
         );
+        // #2830: nobody waits for one that said it does not review, also after a second stop, which
+        // leaves its attempt running.
+        s.apply(&agent_up(&reviewer));
+        assert!(waited(&s, PR_SHA, Utc::now()).is_empty());
+        let (mut twice, ..) = running_review();
+        twice.apply(&agent_up(&reviewer));
+        assert_eq!(waited(&twice, PR_SHA, Utc::now()).len(), 1);
+        if let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = twice.prs.get_mut("o/r#7") {
+            open.review_mismatches.push(PR_SHA.into());
+        }
+        twice.apply(&blocked(&reviewer, "o/r#7", mismatch));
+        let review = &twice.open_pr("o/r", 7).unwrap().review;
+        assert!(matches!(review, ReviewState::Running { .. }), "{review:?}");
+        assert!(waited(&twice, PR_SHA, Utc::now()).is_empty());
     }
 
     #[test]
