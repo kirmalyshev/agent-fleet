@@ -824,11 +824,13 @@ impl State {
     /// the other tells. Each tell goes back once (`escalated`) and stays queued. A recipient that
     /// is mid-turn is never bounced for it. Status reports, informational tells and the fleet's own
     /// letters never go back.
+    /// `untried`: why the host has not tried to ring a tell yet, for one it has not (#2972).
     pub fn escalations(
         &self,
         host: &str,
         now: DateTime<Utc>,
         quiet: bool,
+        untried: &dyn Fn(&str) -> Option<String>,
     ) -> Vec<(String, MsgSent)> {
         type Group<'a> = (String, Vec<(&'a String, &'a Msg)>);
         let mut groups: BTreeMap<(&str, &str), Group> = BTreeMap::new();
@@ -894,7 +896,10 @@ impl State {
                 {
                     match a.state {
                         AgentState::Blocked => "blocked (ring not delivered)".into(),
-                        _ => "idle (ring not delivered)".into(),
+                        _ => match untried(id) {
+                            Some(why) => format!("idle (not rung: {why})"),
+                            None => "idle (ring not delivered)".into(),
+                        },
                     }
                 }
                 AgentState::Blocked | AgentState::Idle | AgentState::Done => continue,
@@ -1011,12 +1016,15 @@ impl State {
     /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once
     /// per window, not once per tell. The first batch waits from its oldest tell; later batches
     /// wait until the previous digest's window ends. The digest lists sender, kind,
-    /// ref, text and event id, oldest first, and `closes` every tell it represents.
+    /// ref, text and event id, oldest first, and `closes` every tell it represents. `apart`: a
+    /// tell another letter already stands for, or that rings as itself: it is neither held nor
+    /// in the digest, so it stops no other (#2972).
     pub fn tell_digest(
         &self,
         host: &str,
         now: DateTime<Utc>,
         window: chrono::Duration,
+        apart: &dyn Fn(&str) -> bool,
     ) -> TellDigestPlan {
         let mut plan = TellDigestPlan::default();
         let Some(root) = self.coordinator() else {
@@ -1040,7 +1048,7 @@ impl State {
         let mut batch: Vec<(&String, &Msg)> = self
             .mail
             .iter()
-            .filter(|(id, m)| due(id, m))
+            .filter(|(id, m)| due(id, m) && !apart(id))
             // Nor a brake's letter: a digest left unread becomes a dead letter itself and
             // takes what it holds with it, which would release the brake (#2714).
             .filter(|(id, m)| m.msg.kind != DEADLETTER || !self.brake_letter(id))
@@ -2633,7 +2641,10 @@ mod tests {
                 tell(kind),
             ];
             let s = State::fold(&events);
-            assert!(s.escalations("h", now, false).is_empty(), "{kind}");
+            assert!(
+                s.escalations("h", now, false, &|_| None).is_empty(),
+                "{kind}"
+            );
         }
 
         let events = [
@@ -2650,7 +2661,7 @@ mod tests {
             s.mail
                 .insert(id, crate::tell::Mail::delivered(msg.msg, delivered, 1));
         }
-        assert_eq!(s.escalations("h", now, false).len(), 1, "TASK");
+        assert_eq!(s.escalations("h", now, false, &|_| None).len(), 1, "TASK");
     }
 
     /// #2823: a lead's tells for information wait and ring once; the rest ring as before.
@@ -2795,10 +2806,10 @@ mod tests {
         let now = Utc::now();
         let mut s = esc_state("working", 30, now);
         esc_tell(&mut s, "t", now);
-        assert!(s.escalations("h", now, false).is_empty());
+        assert!(s.escalations("h", now, false, &|_| None).is_empty());
         let mut s = esc_state("working", 61, now);
         esc_tell(&mut s, "t", now);
-        let got = s.escalations("h", now, false);
+        let got = s.escalations("h", now, false, &|_| None);
         assert_eq!(got.len(), 1);
         assert!(
             got[0].1.text.contains("no turn boundary for 1h01m"),
@@ -2820,7 +2831,7 @@ mod tests {
         ] {
             let mut s = esc_state(state, mins, now);
             esc_tell(&mut s, "t", now);
-            let got = s.escalations("h", now, false);
+            let got = s.escalations("h", now, false, &|_| None);
             match want {
                 None => assert!(got.is_empty(), "{state} {mins}"),
                 Some(w) => assert!(got[0].1.text.contains(w), "{state}: {}", got[0].1.text),
@@ -2834,7 +2845,10 @@ mod tests {
         let now = Utc::now();
         let mut s = esc_state("idle", 0, now);
         esc_tell_delivered(&mut s, "t", now, 0);
-        assert!(s.escalations("h", now, false).is_empty(), "just delivered");
+        assert!(
+            s.escalations("h", now, false, &|_| None).is_empty(),
+            "just delivered"
+        );
         // A tell never delivered to an idle agent is still to be rung for the first minutes,
         // then goes back to its sender once (#1217).
         for (mins, n) in [(2, 0), (10, 1), (30, 1)] {
@@ -2842,12 +2856,12 @@ mod tests {
             esc_tell(&mut s, "t", now);
             let msg = s.mail["t"].msg.clone();
             s.mail.insert("t".into(), crate::tell::Mail::sent(msg));
-            let got = s.escalations("h", now, false);
+            let got = s.escalations("h", now, false, &|_| None);
             assert_eq!(got.len(), n, "idle {mins} min");
             if n == 1 {
                 assert!(got[0].1.text.contains("is idle (ring not delivered)"));
                 s.escalated.insert("t".into());
-                assert!(s.escalations("h", now, false).is_empty(), "once");
+                assert!(s.escalations("h", now, false, &|_| None).is_empty(), "once");
             }
         }
         // Blocked: the dialog keeps the ring out, so it bounces 10 min after the later of the
@@ -2857,7 +2871,7 @@ mod tests {
             esc_tell(&mut s, "t", now);
             let msg = s.mail["t"].msg.clone();
             s.mail.insert("t".into(), crate::tell::Mail::sent(msg));
-            let got = s.escalations("h", now, false);
+            let got = s.escalations("h", now, false, &|_| None);
             assert_eq!(got.len(), n, "blocked {mins} min");
             if n == 1 {
                 assert!(got[0].1.text.contains("is blocked (ring not delivered)"));
@@ -2878,10 +2892,13 @@ mod tests {
                 since: now - chrono::Duration::minutes(30),
             }),
         );
-        assert!(s.escalations("h", now, false).is_empty(), "never delivered");
+        assert!(
+            s.escalations("h", now, false, &|_| None).is_empty(),
+            "never delivered"
+        );
         let mut s = esc_state("idle", 0, now);
         esc_tell_delivered(&mut s, "t", now, 10);
-        let got = s.escalations("h", now, false);
+        let got = s.escalations("h", now, false, &|_| None);
         assert_eq!(got.len(), 1);
         s.apply(
             &ev(ActorKind::Host, Known::MsgSent(got[0].1.clone()))
@@ -2890,7 +2907,7 @@ mod tests {
         );
         // A later tell, delivered 10 min ago, bounces once on its own.
         esc_tell_delivered(&mut s, "u", now, 10);
-        let got = s.escalations("h", now, false);
+        let got = s.escalations("h", now, false, &|_| None);
         assert_eq!(got.len(), 1);
         assert!(got[0].1.closes.is_empty() && got[0].1.text.contains("x#u"));
         s.apply(
@@ -2898,7 +2915,7 @@ mod tests {
                 .re("u")
                 .into_event(),
         );
-        assert!(s.escalations("h", now, false).is_empty());
+        assert!(s.escalations("h", now, false, &|_| None).is_empty());
     }
 
     #[test]
@@ -2912,7 +2929,7 @@ mod tests {
         s.agents
             .insert("agent:h/s/root".into(), s.agents["agent:h/s/lead"].clone());
         s.mail.insert("c".into(), other);
-        let got = s.escalations("h", now, false);
+        let got = s.escalations("h", now, false, &|_| None);
         let mut to: Vec<&str> = got.iter().map(|(_, l)| l.to.as_str()).collect();
         to.sort();
         assert_eq!(to, ["agent:h/s/lead", "agent:h/s/root"]);
@@ -2950,7 +2967,7 @@ mod tests {
         for id in ["a", "b", "c"] {
             esc_tell(&mut s, id, now);
         }
-        let got = s.escalations("h", now, false);
+        let got = s.escalations("h", now, false, &|_| None);
         assert_eq!(got.len(), 1);
         let (_, l) = &got[0];
         assert_eq!(l.closes.len(), 2);
@@ -2965,7 +2982,7 @@ mod tests {
                 .into_event(),
         );
         assert!(
-            s.escalations("h", now, false).is_empty(),
+            s.escalations("h", now, false, &|_| None).is_empty(),
             "all three marked"
         );
     }
@@ -3045,7 +3062,7 @@ mod tests {
             s.mail
                 .insert(id, crate::tell::Mail::delivered(msg.msg, delivered, 1));
         }
-        let got = s.escalations("h", now, false);
+        let got = s.escalations("h", now, false, &|_| None);
         let ids: Vec<&str> = got.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["old", "rung"], "{got:?}");
         let (_, back) = &got[0];
@@ -3065,7 +3082,7 @@ mod tests {
             back.text
         );
         assert!(
-            s.escalations("k", now, false).is_empty(),
+            s.escalations("k", now, false, &|_| None).is_empty(),
             "only the recipient's host"
         );
         // #460: stopped on its account, the agent cannot read until a human logs in.
@@ -3075,7 +3092,7 @@ mod tests {
             signalled("account", None, "claude", now).unwrap(),
         );
         let ids: Vec<String> = stopped
-            .escalations("h", now, false)
+            .escalations("h", now, false, &|_| None)
             .into_iter()
             .map(|(id, _)| id)
             .collect();
@@ -3083,7 +3100,7 @@ mod tests {
         // Mid-turn, the agent cannot read: no escalation.
         up(&mut s, "agent:h/s/a", "working");
         up(&mut s, "agent:h/s/b", "working");
-        assert!(s.escalations("h", now, false).is_empty());
+        assert!(s.escalations("h", now, false, &|_| None).is_empty());
         up(&mut s, "agent:h/s/a", "blocked");
         up(&mut s, "agent:h/s/b", "blocked");
 
@@ -3094,11 +3111,11 @@ mod tests {
                 .into_event()
         };
         s.apply(&letter(ActorKind::Agent, "old"));
-        assert_eq!(s.escalations("h", now, false).len(), 2);
+        assert_eq!(s.escalations("h", now, false, &|_| None).len(), 2);
         s.apply(&letter(ActorKind::Host, "old"));
         s.apply(&letter(ActorKind::Host, "rung"));
         assert!(
-            s.escalations("h", now, false).is_empty(),
+            s.escalations("h", now, false, &|_| None).is_empty(),
             "each goes back once"
         );
         assert!(s.unread().contains_key("old") && s.unread().contains_key("rung"));
@@ -3267,7 +3284,7 @@ mod tests {
         s.mail.insert("m".into(), crate::tell::Mail::sent(merged));
         let (id, more) = relay("n", "agent:h/s/worker", "MERGED", "merged; #2 next", now);
         s.mail.insert(id, crate::tell::Mail::sent(more));
-        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120), &|_| false);
         assert_eq!(plan.held, ["n".to_string()].into_iter().collect());
     }
 
@@ -3574,16 +3591,21 @@ mod tests {
             s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         let window = chrono::Duration::seconds(120);
-        let plan = s.tell_digest("h", now, window);
+        let plan = s.tell_digest("h", now, window, &|_| false);
         assert_eq!(plan.held.len(), 5);
         assert!(plan.digest.is_none(), "inside the window");
 
-        let remote = s.tell_digest("elsewhere", now + chrono::Duration::seconds(21), window);
+        let remote = s.tell_digest(
+            "elsewhere",
+            now + chrono::Duration::seconds(21),
+            window,
+            &|_| false,
+        );
         assert!(
             remote.held.is_empty(),
             "only the coordinator's host digests"
         );
-        let plan = s.tell_digest("h", now + chrono::Duration::seconds(21), window);
+        let plan = s.tell_digest("h", now + chrono::Duration::seconds(21), window, &|_| false);
         let (ids, digest) = plan.digest.expect("oldest crossed the window");
         assert_eq!(
             ids,
@@ -3600,6 +3622,43 @@ mod tests {
             "- agent:h/s/worker INFO owner/repo#1: first (event a-first)"
         );
         assert!(lines[5].ends_with("fifth (event z-last)"), "{lines:?}");
+    }
+
+    /// #2972: a tell that stands apart is neither held nor in the digest, and stops no other;
+    /// one alone that is left rings as itself.
+    #[test]
+    fn a_tell_apart_stops_no_digest() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "working");
+        for (id, secs) in [("a-apart", 400), ("b-new", 390), ("c-new", 380)] {
+            let since = now - chrono::Duration::seconds(secs);
+            let (id, m) = relay(id, "agent:h/s/worker", "INFO", "x", since);
+            s.mail.insert(id, crate::tell::Mail::sent(m));
+        }
+        let window = chrono::Duration::seconds(300);
+        let plan = s.tell_digest("h", now, window, &|id| id == "a-apart");
+        assert!(!plan.held.contains("a-apart"));
+        assert_eq!(plan.digest.unwrap().0, ["b-new", "c-new"]);
+        let plan = s.tell_digest("h", now, window, &|id| id != "c-new");
+        assert_eq!(plan, TellDigestPlan::default(), "one is not wrapped");
+    }
+
+    /// #2972: a ring nobody tried has not failed.
+    #[test]
+    fn the_letter_says_why_no_ring_was_tried() {
+        let now = Utc::now();
+        let mut s = esc_state("idle", 60, now);
+        esc_tell(&mut s, "t1", now);
+        let msg = s.mail["t1"].msg.clone();
+        s.mail.insert("t1".into(), crate::tell::Mail::sent(msg));
+        let held = |_: &str| Some("it waits for a digest".to_string());
+        let got = s.escalations("h", now, false, &held);
+        let text = &got[0].1.text;
+        assert!(
+            text.contains("is idle (not rung: it waits for a digest)"),
+            "{text}"
+        );
+        assert!(!text.contains("not delivered"), "{text}");
     }
 
     #[test]
@@ -3671,6 +3730,7 @@ mod tests {
             "h",
             now + chrono::Duration::seconds(60),
             chrono::Duration::seconds(120),
+            &|_| false,
         );
         let (ids, _) = plan.digest.expect("the worker's INFO is digested");
         assert_eq!(
@@ -3721,12 +3781,13 @@ mod tests {
             );
             s.mail.insert(id, crate::tell::Mail::sent(m));
         }
-        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120), &|_| false);
         assert!(plan.digest.is_none(), "READY waits for the window");
         let plan = s.tell_digest(
             "h",
             now + chrono::Duration::seconds(91),
             chrono::Duration::seconds(120),
+            &|_| false,
         );
         let (ids, _) = plan.digest.expect("one digest after the window");
         assert_eq!(ids, vec!["i1", "r1"]);
@@ -3745,7 +3806,7 @@ mod tests {
             m.reference = reference.into();
             s.mail.insert(id, crate::tell::Mail::sent(m));
         }
-        let plan = s.tell_digest("h", now, chrono::Duration::seconds(300));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(300), &|_| false);
         assert_eq!(plan.held.iter().collect::<Vec<_>>(), ["report"]);
     }
 
@@ -3766,7 +3827,7 @@ mod tests {
             id,
             crate::tell::Mail::delivered(m, now - chrono::Duration::minutes(2), 1),
         );
-        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120), &|_| false);
         assert!(plan.digest.is_none() && plan.held.is_empty(), "{plan:?}");
         let (id, m) = relay(
             "u1",
@@ -3787,7 +3848,7 @@ mod tests {
             now - chrono::Duration::minutes(3),
         );
         s.mail.insert(id, crate::tell::Mail::sent(m));
-        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120), &|_| false);
         // n1 alone is not wrapped (#456); u1 was rung lately and stays out (#803).
         assert!(plan.digest.is_none(), "{plan:?}");
         assert!(!plan.held.contains("u1"));
@@ -3796,6 +3857,7 @@ mod tests {
             "h",
             now + chrono::Duration::minutes(4),
             chrono::Duration::seconds(120),
+            &|_| false,
         );
         let (ids, _) = plan.digest.expect("all three");
         assert_eq!(ids, vec!["n1", "u0", "u1"]);
@@ -3823,7 +3885,7 @@ mod tests {
                 crate::tell::Mail::delivered(m, now - chrono::Duration::minutes(9), 1),
             );
         }
-        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120), &|_| false);
         assert!(
             !plan.held.contains("h1"),
             "a HELD already rung is news no more: {plan:?}"
@@ -3839,7 +3901,7 @@ mod tests {
             now - chrono::Duration::minutes(1),
         );
         s.mail.insert(id, crate::tell::Mail::sent(m));
-        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120), &|_| false);
         assert!(plan.held.contains("h2"), "{plan:?}");
     }
 
@@ -4010,7 +4072,7 @@ mod tests {
             let (id, m) = relay(id, from, kind, text, now - chrono::Duration::minutes(3));
             s.mail.insert(id, crate::tell::Mail::sent(m));
         }
-        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120), &|_| false);
         assert_eq!(plan.held, BTreeSet::from(["forced".into(), "bug".into()]));
         assert!(!plan.held.contains("ask"));
         assert!(
@@ -4117,7 +4179,7 @@ mod tests {
             s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         let soon = later + chrono::Duration::minutes(3);
-        let plan = s.tell_digest("h", soon, chrono::Duration::seconds(120));
+        let plan = s.tell_digest("h", soon, chrono::Duration::seconds(120), &|_| false);
         assert_eq!(plan.held, BTreeSet::from(["b1".into(), "b2".into()]));
         // An older host still digests it: in a digest is not read.
         assert!(s.move_mail("letter", crate::tell::MailEvent::Digest { digest: "d" }));
@@ -4153,7 +4215,7 @@ mod tests {
             now - chrono::Duration::minutes(3),
         );
         s.mail.insert(id, crate::tell::Mail::sent(m));
-        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120), &|_| false);
         assert!(plan.held.contains("rot"), "{plan:?}");
         let (ids, _) = plan.digest.expect("one digest after the window");
         assert!(ids.contains(&"rot".to_string()), "{ids:?}");
@@ -4183,7 +4245,7 @@ mod tests {
             );
             s.mail.insert(id, crate::tell::Mail::sent(m));
         }
-        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120), &|_| false);
         assert!(plan.held.contains("tick"), "{plan:?}");
         let (ids, _) = plan.digest.expect("one digest after five minutes");
         assert_eq!(ids, vec!["done", "tick", "ready"]);
@@ -4202,11 +4264,13 @@ mod tests {
         );
         s.mail.insert(id, crate::tell::Mail::sent(m));
         let window = chrono::Duration::seconds(120);
-        let plan = s.tell_digest("h", now, window);
+        let plan = s.tell_digest("h", now, window, &|_| false);
         assert_eq!(plan.held, BTreeSet::from(["one".to_string()]));
         assert!(plan.digest.is_none(), "inside the window");
         // The window is up and it is still alone: it rings as itself, never wrapped (#456).
-        let plan = s.tell_digest("h", now + chrono::Duration::seconds(111), window);
+        let plan = s.tell_digest("h", now + chrono::Duration::seconds(111), window, &|_| {
+            false
+        });
         assert!(plan.digest.is_none() && plan.held.is_empty(), "{plan:?}");
     }
 
@@ -4226,7 +4290,7 @@ mod tests {
         add(&mut s, "c", 300, 12_000);
         add(&mut s, "d", 200, 12_000);
         let window = chrono::Duration::seconds(120);
-        let plan = s.tell_digest("h", now, window);
+        let plan = s.tell_digest("h", now, window, &|_| false);
         // "a" leaves no room beside it: it goes direct, the oldest of the rest digest.
         assert!(!plan.held.contains("a"), "{:?}", plan.held);
         assert_eq!(plan.held.len(), 3);
@@ -4267,11 +4331,16 @@ mod tests {
             s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         for at in [6, 8, 10] {
-            let plan = s.tell_digest("h", t0 + min(at) + chrono::Duration::seconds(59), min(5));
+            let plan = s.tell_digest(
+                "h",
+                t0 + min(at) + chrono::Duration::seconds(59),
+                min(5),
+                &|_| false,
+            );
             assert_eq!(plan.held.len(), 2, "minute {at}: {plan:?}");
             assert!(plan.digest.is_none(), "minute {at}: no wake before T+11");
         }
-        let plan = s.tell_digest("h", t0 + min(11), min(5));
+        let plan = s.tell_digest("h", t0 + min(11), min(5), &|_| false);
         let (ids, _) = plan.digest.expect("one wake carries both");
         assert_eq!(ids, vec!["i6", "d7"]);
     }
@@ -4298,12 +4367,13 @@ mod tests {
             "h",
             now + chrono::Duration::minutes(2) + chrono::Duration::seconds(59),
             window,
+            &|_| false,
         );
         assert!(plan.held.contains("new"));
         assert!(plan.digest.is_none(), "five minutes since the last digest");
-        let plan = s.tell_digest("h", now + chrono::Duration::minutes(3), window);
+        let plan = s.tell_digest("h", now + chrono::Duration::minutes(3), window, &|_| false);
         assert!(plan.held.contains("new"), "and a window from its own send");
-        let plan = s.tell_digest("h", now + chrono::Duration::minutes(5), window);
+        let plan = s.tell_digest("h", now + chrono::Duration::minutes(5), window, &|_| false);
         assert!(plan.digest.is_none(), "a lone tell is never wrapped (#456)");
         assert!(
             !plan.held.contains("new"),
@@ -4325,7 +4395,7 @@ mod tests {
                 now - chrono::Duration::seconds(10),
             );
             s.mail.insert(id, crate::tell::Mail::sent(m));
-            let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+            let plan = s.tell_digest("h", now, chrono::Duration::seconds(120), &|_| false);
             assert!(plan.held.is_empty(), "{kind}: {plan:?}");
             assert!(plan.digest.is_none(), "{kind}");
         }
@@ -4339,7 +4409,7 @@ mod tests {
         );
         s.mail.insert(id, crate::tell::Mail::sent(m));
         // A busy coordinator gets it now too, as itself: a lone tell is never wrapped (#456).
-        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120), &|_| false);
         assert!(plan.digest.is_none() && plan.held.is_empty(), "{plan:?}");
     }
 

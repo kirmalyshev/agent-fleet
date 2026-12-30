@@ -1235,7 +1235,7 @@ once, never retransmitted. A calm kind (the digest's list below: a report, an `I
 is retransmitted once, in case its first ring was dropped from a queue, then rests unread: more
 rings would only repeat what the recipient most likely saw.
 A tell still unread 10 min after it was sent and 10 min after it was delivered (one never
-delivered goes back 10 min after the later of the send and the recipient's blocked, idle or done state, as `blocked (ring not delivered)` or `idle (ring not delivered)` (#1217): a ring typed and not seen on the screen is not typed again, and the fold cannot tell it from one not yet typed), while its recipient is idle, blocked or done (the letter
+delivered goes back 10 min after the later of the send and the recipient's blocked, idle or done state, as `blocked (ring not delivered)` or `idle (ring not delivered)` (#1217): a ring typed and not seen on the screen is not typed again, and the fold cannot tell it from one not yet typed; where the host has tried no ring since it started, the letter says why instead: `idle (not rung: <why>)`, #2972), while its recipient is idle, blocked or done (the letter
 says `idle` for done), or has been `working` for over 60 min without a turn boundary (likely hung), goes
 back to its sender, if the sender is up and in the fleet tree (a pane outside it is never rung,
 even back). A recipient that is working for less than that is mid-turn and cannot read: no bounce,
@@ -1344,6 +1344,11 @@ A tell that leaves no room for a second in a digest goes direct.
 The digest's `closes` lists every tell it represents; the fold moves those tells to `digested`,
 only the digest is rung, and the coordinator's one `msg.read` of it acks every tell in the batch. Its id is derived from the whole
 set like a hand-over's, so a retry or second writer is the same event.
+A tell that is dead, or in a digest the host wrote and does not fold yet, stays out of the next
+digest and holds back no other. A digest not folded 60 s after it was written never folds (the hub
+refused that event before, which is final): its tells then ring as themselves (#2972).
+A letter whose id is made from its tells (a dead letter, a dropped quiet tell, the digest of stale
+reports, an `UNREAD`) and that the host does not fold is written again once an hour, not at every pass.
 A member's `msg.read` written while the tell still waited for the window can land after the
 digest folds (`digested` reads), so every member can end read without the digest ever read.
 Such a digest stands for nothing — it is spent — and never rings, first time or again, nor
