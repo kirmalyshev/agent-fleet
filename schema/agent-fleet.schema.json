@@ -269,7 +269,7 @@
               "type": "string"
             },
             "signal": {
-              "description": "What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,\n`question`, `asked` (the tool a permission is asked for), `sandbox` (why it has none; no `detail`: it has one), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,\n`turn_end`.",
+              "description": "What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,\n`question`, `asked` (the tool a permission is asked for), `sandbox` (why it has none; no `detail`: it has one), `unguarded` (it asks nothing and has no guard), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,\n`turn_end`.",
               "type": "string"
             }
           },
@@ -12666,6 +12666,10 @@
             "told": {
               "default": false,
               "description": "A tell of this life went out.",
+              "type": "boolean"
+            },
+            "unguarded": {
+              "description": "It asks nothing and has no guard: its host said so (#2894).",
               "type": "boolean"
             },
             "unsandboxed": {

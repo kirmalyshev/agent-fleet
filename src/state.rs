@@ -2471,6 +2471,7 @@ impl State {
             Known::AgentSignal(d) if d.signal == "sandbox" => {
                 self.note_sandbox(&d.agent, d.detail.as_deref(), ts);
             }
+            Known::AgentSignal(d) if d.signal == "unguarded" => self.note_unguarded(&d.agent),
             Known::AgentSignal(d) => {
                 if d.signal == "permission" {
                     self.note_prompt(&d.agent, ts);

@@ -1611,7 +1611,9 @@ show each tell twice.
   `agent-fleet` off or cannot be read (`agy plugin enable agent-fleet`), or where the
   repository's `.agents/plugins.json` excludes it. Nor is an `agy` older than 1.6.5, the oldest
   seen to load such a plugin, or one whose `--version` cannot be read (`agy update`). An agent in
-  place, in a checkout of its own, gets no such folder. Holes: agy lets a call pass when its hook
+  place, in a checkout of its own, gets no such folder; one that is started there with
+  `--dangerously-skip-permissions` runs with no question and no guard, so its lead is told once and
+  `doctor` names it with its host: use a worktree, or a lower level. Holes: agy lets a call pass when its hook
   takes over 30 s; the agent can edit the files; the plugin switched off while agy runs stays off
   unseen; and the version asked is of the host's `agy`, not of one a profile's own PATH finds.
   An `agy` whose profile starts it with `--dangerously-skip-permissions` is also refused what a
