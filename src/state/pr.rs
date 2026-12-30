@@ -1487,7 +1487,7 @@ impl State {
 
 /// Whether `text` names the PR `key` (`<owner>/<repo>#<n>`, or `#<n>` of any repository) as a
 /// whole: `o/r#12` is named neither by `o/r#123` nor by `foo/r#12`'s tail.
-fn names_pr(text: &str, key: &str) -> bool {
+pub(super) fn names_pr(text: &str, key: &str) -> bool {
     let slug = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
     text.match_indices(key).any(|(i, m)| {
         !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit())

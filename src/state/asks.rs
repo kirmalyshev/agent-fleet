@@ -40,6 +40,9 @@ pub struct Ask {
     /// `ask.raised`'s `passes` (#1750).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<String>,
+    /// `ask.raised`'s `merge_yes` (#2898).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_yes: Option<crate::event::MergeYes>,
     /// How far the reminders of the one it waits on are (#1750, #2823).
     #[serde(flatten, default, with = "reminder_wire")]
     #[schemars(with = "reminder_wire::Wire")]
@@ -639,16 +642,20 @@ impl State {
     /// ended. Longer than `ANSWER_KEPT` for a merge card alone, so that a no is not forgotten
     /// (#2823).
     pub(super) fn answer_kept_for(&self, ask: &Ask) -> Option<chrono::Duration> {
-        let Some(reference) = ask
-            .reference
-            .as_deref()
-            .filter(|_| is_merge_approval(ask.rule.as_deref()))
-        else {
+        if !is_merge_approval(ask.rule.as_deref()) {
             return Some(ANSWER_KEPT);
-        };
-        let Some((repo, pr)) = self.referred_pr(reference) else {
-            return Some(ANSWER_KEPT);
-        };
+        }
+        let marked = ask.merge_yes.iter().flat_map(|m| &m.merges);
+        let mut prs: Vec<(&str, u64)> = marked.map(|m| (m.repo.as_str(), m.pr)).collect();
+        prs.extend(ask.reference.as_deref().and_then(|r| self.referred_pr(r)));
+        // As long as the one that needs it longest: one card may ask for several merges.
+        prs.into_iter()
+            .map(|(repo, pr)| self.pr_kept_for(repo, pr))
+            .try_fold(ANSWER_KEPT, |longest, kept| Some(longest.max(kept?)))
+    }
+
+    /// [`Self::answer_kept_for`] of one pull request a merge card asks for.
+    fn pr_kept_for(&self, repo: &str, pr: u64) -> Option<chrono::Duration> {
         let key = Self::verdict_key(repo, pr);
         if let Some(lifecycle) = self.prs.get(&key) {
             return match lifecycle {
@@ -696,9 +703,6 @@ pub struct InboxItem {
     /// a section of its own unless it blocks work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gone: Option<AskerGone>,
-    /// The merge an approval of it is a yes to (#2898): the board offers the approval only here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merge: Option<MergeAsked>,
     /// Set where the board may offer to send the card back (#2881), to who then decides: an
     /// implementer's lead, else who gets the answer. An agent asked, by a rule a chat may answer
     /// too (`decide::chat_may_close`).
@@ -1171,7 +1175,6 @@ impl State {
                     blocks: self.ask_blocks(ask),
                     lead: self.ask_lead(ask),
                     gone: self.asker_gone(ask),
-                    merge: self.merge_asked(ask),
                     send_back: self.sent_back_to(ask),
                 }),
                 AskState::Pending(p) => Some(InboxItem {
@@ -1184,7 +1187,6 @@ impl State {
                     blocks: p.prior.is_none() && self.ask_blocks(&p.ask),
                     lead: self.ask_lead(&p.ask),
                     gone: p.prior.is_none().then(|| self.asker_gone(&p.ask)).flatten(),
-                    merge: self.merge_asked(&p.ask),
                     send_back: self.sent_back_to(&p.ask),
                 }),
                 AskState::Answered(a) => Some(InboxItem {
@@ -1197,7 +1199,6 @@ impl State {
                     blocks: false,
                     lead: self.ask_lead(&a.ask),
                     gone: None,
-                    merge: self.merge_asked(&a.ask),
                     send_back: self.sent_back_to(&a.ask),
                 }),
                 AskState::Withdrawn(_) => None,
@@ -1485,6 +1486,7 @@ impl State {
                         why: d.why.clone(),
                         addressee: d.addressee.clone(),
                         passes: d.passes.clone(),
+                        merge_yes: d.merge_yes.clone(),
                         reminder: Reminder::default(),
                         since: ts,
                     }),
@@ -1640,6 +1642,7 @@ mod tests {
         AskRaised {
             addressee: None,
             passes: vec![],
+            merge_yes: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -1925,6 +1928,37 @@ mod tests {
                 assert!(!s.asks.contains_key(&card), "{rule} {reference} {end}");
             }
         }
+        // A card of several merges stays for the one that is still open.
+        for other_open in [true, false] {
+            let (mut s, card) = answered("merge approval", "o/r#8", "answered");
+            let mark = serde_json::json!({"option": "yes", "merges": [
+                {"repo": "o/r", "pr": 8, "head": "a".repeat(40)},
+                {"repo": "o/r", "pr": 7, "head": "a".repeat(40)}]});
+            match s.asks.get_mut(&card).unwrap() {
+                AskState::Answered(a) => a.ask.merge_yes = serde_json::from_value(mark).unwrap(),
+                other => panic!("{other:?}"),
+            }
+            pr(
+                &mut s,
+                if other_open {
+                    crate::event::PrPhase::Open
+                } else {
+                    merged
+                },
+                3,
+            );
+            // Over the 30 days of `o/r#8`, which the state does not know.
+            pr(
+                &mut s,
+                if other_open {
+                    crate::event::PrPhase::Open
+                } else {
+                    merged
+                },
+                31 * 24 * 60,
+            );
+            assert_eq!(s.asks.contains_key(&card), other_open);
+        }
         // Where an issue and a pull request are numbered apart, `#7` names the issue: as any
         // other card.
         let (mut s, card) = answered("merge approval", "o/r#7", "answered");
@@ -2122,6 +2156,7 @@ mod tests {
                 Known::AskRaised(AskRaised {
                     addressee: to.map(Into::into),
                     passes,
+                    merge_yes: None,
                     ..raised("q")
                 }),
             )
@@ -2673,6 +2708,7 @@ mod tests {
         let ask = agent_ev(Known::AskRaised(AskRaised {
             addressee: None,
             passes: vec![],
+            merge_yes: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -2734,6 +2770,7 @@ mod tests {
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

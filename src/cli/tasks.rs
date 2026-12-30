@@ -1001,6 +1001,7 @@ where
                 cause: None,
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 lead: None,
@@ -1248,6 +1249,7 @@ where
             let body = Known::AskRaised(AskRaised {
                 addressee: addressee.clone(),
                 passes: passes.clone(),
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule,

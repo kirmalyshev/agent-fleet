@@ -119,6 +119,7 @@ impl Host {
         self.publish(self.presence(Known::AskRaised(crate::event::AskRaised {
             addressee: None,
             passes: vec![],
+            merge_yes: None,
             note_options: vec![],
             not_urgent: false,
             rule: Some("only a person may touch what stands in a terminal".into()),

@@ -679,6 +679,17 @@
                 "null"
               ]
             },
+            "merge_yes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MergeYes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The one option that is a yes to merges, and to which (#2898). `State::refuses_merge_yes`\nsays which mark the hub takes. Read now, written once every host reads it."
+            },
             "not_urgent": {
               "description": "The asker's mark that the answer can wait (#1239): the card sits under \"Not urgent\".\nRead now, written once every host reads it.",
               "type": "boolean"
@@ -2688,6 +2699,31 @@
           ],
           "type": "object"
         },
+        "MergeAsked": {
+          "additionalProperties": false,
+          "description": "One merge the operator is asked for.",
+          "properties": {
+            "head": {
+              "description": "The full head, 40 hex: the yes is of this one.",
+              "type": "string"
+            },
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "head"
+          ],
+          "type": "object"
+        },
         "MergeDone": {
           "additionalProperties": false,
           "description": "A PR's merge lifecycle ended — `agent-fleet merge` merged it or found it no longer open.",
@@ -2865,6 +2901,27 @@
           },
           "required": [
             "why"
+          ],
+          "type": "object"
+        },
+        "MergeYes": {
+          "additionalProperties": false,
+          "description": "What a merge card's yes is: `option`, pressed as it is written, approves each of `merges` at\nexactly its head. Any other answer, the option with a note included, approves none.",
+          "properties": {
+            "merges": {
+              "items": {
+                "$ref": "#/$defs/MergeAsked"
+              },
+              "type": "array"
+            },
+            "option": {
+              "description": "The text of one of the card's options.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "option",
+            "merges"
           ],
           "type": "object"
         },
@@ -8352,6 +8409,17 @@
                 "null"
               ]
             },
+            "merge_yes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MergeYes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`ask.raised`'s `merge_yes` (#2898)."
+            },
             "not_urgent": {
               "description": "`ask.raised`'s `not_urgent` (#1239).",
               "type": "boolean"
@@ -11762,6 +11830,31 @@
           ],
           "type": "object"
         },
+        "MergeAsked": {
+          "additionalProperties": false,
+          "description": "One merge the operator is asked for.",
+          "properties": {
+            "head": {
+              "description": "The full head, 40 hex: the yes is of this one.",
+              "type": "string"
+            },
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "head"
+          ],
+          "type": "object"
+        },
         "MergeRequested": {
           "additionalProperties": false,
           "description": "`agent-fleet merge` for a repository whose fleet.toml `[merge] host` names another host asks\nthat host to run the whole merge: the verdict, pin and head checks, its gate, `gh pr merge`.",
@@ -12009,6 +12102,27 @@
               "type": "object"
             }
           ]
+        },
+        "MergeYes": {
+          "additionalProperties": false,
+          "description": "What a merge card's yes is: `option`, pressed as it is written, approves each of `merges` at\nexactly its head. Any other answer, the option with a note included, approves none.",
+          "properties": {
+            "merges": {
+              "items": {
+                "$ref": "#/$defs/MergeAsked"
+              },
+              "type": "array"
+            },
+            "option": {
+              "description": "The text of one of the card's options.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "option",
+            "merges"
+          ],
+          "type": "object"
         },
         "NameMove": {
           "description": "Whose name the replacement runs under (#1356).",

@@ -858,6 +858,7 @@ async fn raise(host: Arc<Host>, paths: Vec<String>) {
         why: Some("No maker or lead answered for these trees.".into()),
         addressee: None,
         passes: vec![],
+        merge_yes: None,
     }));
     if !host.publish(card).await {
         eprintln!("agent-fleet host: the ownerless-worktree card was not sent");
@@ -1631,6 +1632,7 @@ mod tests {
                 why: None,
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
             });
             event(id, mins, ActorKind::Host, body, None)
         };

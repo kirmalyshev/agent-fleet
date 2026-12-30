@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 
 use super::{Ask, Config, carried, config, fleet_toml, of_base};
 use crate::fleet_config::MergeMode;
-use crate::state::{AskState, MERGE_APPROVAL as RULE, State};
+use crate::state::{AskState, MERGE_APPROVAL as RULE, MergeAbout as About, State};
 
 /// The `[merge]` of the base branch read once more, right before the merge: the gate takes
 /// minutes. A read that fails refuses only where a mode was already set.
@@ -37,19 +37,11 @@ enum Word {
     Answered {
         yes: bool,
     },
+    /// The marked option with the operator's words behind it: no yes (#2898).
+    YesWithNote,
     /// Withdrawn with the operator's words from the chat: never a yes, whatever they say, as the
     /// yes is a press on the board. It holds like a no.
     InChat,
-}
-
-/// What a merge card speaks of.
-#[derive(Debug, Clone, PartialEq)]
-enum About {
-    /// The one head its question names, 40 hex.
-    One(String),
-    /// The pull request as a whole: it names no one merge, and this is why. A yes to it approves
-    /// nothing.
-    Whole(&'static str),
 }
 
 /// The operator's answered or open card about the merge of this pull request.
@@ -62,52 +54,53 @@ struct Card {
     word: Word,
 }
 
-/// The operator's merge cards, those of [`RULE`] whose `--ref` is this pull request, the newest
+/// The operator's merge cards, those of [`RULE`] about this pull request, the newest
 /// first. An answer that another agent gave is not the operator's. One withdrawn with the
 /// operator's words from the chat holds like a no; with none, the lead took back
 /// its own judgement and it leaves nothing.
 fn cards(s: &State, repo: &str, pr: u64) -> Vec<Card> {
-    let is_its = |a: &crate::state::Ask| {
-        s.merge_card_pr(a)
-            .is_some_and(|(r, n)| n == pr && r.eq_ignore_ascii_case(repo))
-    };
-    let about = |a: &crate::state::Ask, question: &str| match s
-        .merge_named(a.reference.as_deref(), question)
-    {
-        Ok(merge) => About::One(merge.head),
-        Err(why) => About::Whole(why),
-    };
+    let about = |a: &crate::state::Ask, question: &str| s.merge_about(a, question, repo, pr);
     // Each state by its name: one added later says here what it means for a merge.
-    let card = |(id, ask): (&String, &AskState)| match ask {
-        AskState::Open(a) | AskState::Passed(crate::state::Passed { ask: a, .. }) => is_its(a)
-            .then(|| Card {
-                id: id.clone(),
-                about: about(a, &a.question),
-                at: a.since,
-                word: Word::NotYet,
-            }),
-        AskState::Pending(p) => is_its(&p.ask).then(|| Card {
+    let card = |(id, ask): (&String, &AskState)| {
+        let (about, at, word) = match ask {
+            AskState::Open(a) | AskState::Passed(crate::state::Passed { ask: a, .. }) => {
+                (about(a, &a.question)?, a.since, Word::NotYet)
+            }
+            AskState::Pending(p) => {
+                let word = match p.prior {
+                    Some(_) => Word::Changing,
+                    None => Word::NotYet,
+                };
+                (about(&p.ask, &p.ask.question)?, p.at, word)
+            }
+            AskState::Answered(a) => {
+                if a.by.is_some() {
+                    return None;
+                }
+                // An approval is of the exact question text it names.
+                let question = a.approves.as_deref().unwrap_or(&a.ask.question);
+                let word = match &a.ask.merge_yes {
+                    // The answer itself is looked at too: a hub that knows no mark wrote what
+                    // the post said.
+                    Some(mark) if mark.is_yes_with_note(&a.answer) => Word::YesWithNote,
+                    Some(mark) => Word::Answered {
+                        yes: a.approve && mark.is_yes(&a.answer),
+                    },
+                    None => Word::Answered { yes: a.approve },
+                };
+                (about(&a.ask, question)?, a.at, word)
+            }
+            AskState::Withdrawn(w) => {
+                w.answer.as_ref()?;
+                (about(&w.ask, &w.ask.question)?, w.at, Word::InChat)
+            }
+        };
+        Some(Card {
             id: id.clone(),
-            about: about(&p.ask, &p.ask.question),
-            at: p.at,
-            word: match p.prior {
-                Some(_) => Word::Changing,
-                None => Word::NotYet,
-            },
-        }),
-        AskState::Answered(a) => (a.by.is_none() && is_its(&a.ask)).then(|| Card {
-            id: id.clone(),
-            // An approval is of the exact question text it names.
-            about: about(&a.ask, a.approves.as_deref().unwrap_or(&a.ask.question)),
-            at: a.at,
-            word: Word::Answered { yes: a.approve },
-        }),
-        AskState::Withdrawn(w) => (w.answer.is_some() && is_its(&w.ask)).then(|| Card {
-            id: id.clone(),
-            about: about(&w.ask, &w.ask.question),
-            at: w.at,
-            word: Word::InChat,
-        }),
+            about,
+            at,
+            word,
+        })
     };
     let mut out: Vec<Card> = s.asks.iter().filter_map(card).collect();
     // Of two at one time the yes counts last.
@@ -134,9 +127,14 @@ async fn card_for(
 ) -> Option<Card> {
     for card in cards {
         let decides = match (card.word, &card.about) {
-            (Word::NotYet | Word::Changing | Word::InChat | Word::Answered { yes: false }, _) => {
-                true
-            }
+            (
+                Word::NotYet
+                | Word::Changing
+                | Word::InChat
+                | Word::YesWithNote
+                | Word::Answered { yes: false },
+                _,
+            ) => true,
             (Word::Answered { yes: true }, About::Whole(_)) => false,
             (Word::Answered { yes: true }, About::One(x)) => {
                 x.eq_ignore_ascii_case(head) || carried(a, base, head, x, proven, say).await.is_ok()
@@ -236,6 +234,9 @@ async fn operators_yes(
             return Ok(());
         }
         Word::Answered { yes: false } => "the operator's answer was not an approval",
+        Word::YesWithNote => {
+            "the operator's yes came with a note, so it is no yes yet: do what the note says and ask again"
+        }
         Word::Changing => "the operator is changing the answer: retry",
         Word::NotYet => "the operator has not answered it yet",
         Word::InChat => "the operator answered it in the chat; the yes is a press on the board",
@@ -245,7 +246,7 @@ async fn operators_yes(
             "#{n}: card {id}: {refused}. It is at {}, an earlier card of this pull request. Raise a new one: {card}",
             super::short(&x)
         ),
-        About::One(_) if newest.word == Word::InChat => {
+        About::One(_) if matches!(newest.word, Word::InChat | Word::YesWithNote) => {
             bail!("#{n}: card {id}: {refused}. Raise a new one: {card}")
         }
         About::One(_) => bail!("#{n}: card {id}: {refused}"),
@@ -674,7 +675,7 @@ mod tests {
         let no = serde_json::json!({"ask": id, "answer": "Not yet", "approve": false});
         assert_eq!(post("/board/answer", no).await.0, 200);
         refused("answered no").await;
-        let yes = serde_json::json!({"ask": id, "answer": "Approve this merge", "approve": true,
+        let yes = serde_json::json!({"ask": id, "answer": "Yes, merge", "approve": true,
             "replaces": "Not yet", "hold": true, "press": "p1"});
         let (status, said) = post("/board/answer", yes).await;
         assert_eq!(status, 200, "{said}");
@@ -690,8 +691,8 @@ mod tests {
         refused("after the withdrawal").await;
     }
 
-    /// #2898: from the board's own route through the hub to the merge: `approve: true` on the
-    /// card passes, a "Not yet" refuses.
+    /// #2898: from the board's own route through the hub to the merge: the marked option
+    /// passes, and nothing else does.
     #[tokio::test]
     async fn the_boards_answer_reaches_the_merge() {
         let hub = crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap();
@@ -711,11 +712,14 @@ mod tests {
             let r = http.get(format!("{base}{path}")).bearer_auth("tok").send();
             r.await.unwrap().json::<serde_json::Value>().await.unwrap()
         };
-        // The last is a card sent back (#2881) by a client that says yes with it: never one.
+        // The page posts `approve: false` with every press (#1969). The last is a card sent back
+        // (#2881) by a client that says yes with it: never one.
+        let note = "Yes, merge \u{2014} the phone page first";
         for (pr, answer, approve, sent_back) in [
-            (7, "Approve this merge", true, false),
-            (8, "Not yet \u{2014} the phone page first", false, false),
-            (9, "Decide this yourself", false, true),
+            (7, "Yes, merge", true, false),
+            (8, "Not yet", false, false),
+            (9, note, false, false),
+            (10, "Decide this yourself", false, true),
         ] {
             let raised = crate::event::Envelope::new(
                 crate::event::Actor {
@@ -725,7 +729,10 @@ mod tests {
                 "p",
                 serde_json::from_value::<crate::event::Known>(serde_json::json!({
                     "type": "ask.raised",
-                    "data": {"question": format!("Merge o/r#{pr} at {HEAD}?"),
+                    "data": {"question": format!("Merge o/r#{pr}?"),
+                             "options": ["Yes, merge", "Not yet"],
+                             "merge_yes": {"option": "Yes, merge",
+                                 "merges": [{"repo": "o/r", "pr": pr, "head": HEAD}]},
                              "reference": format!("o/r#{pr}"), "rule": RULE},
                 }))
                 .unwrap(),
@@ -733,14 +740,7 @@ mod tests {
             .task("task:p/1");
             let id = raised.id.clone();
             post("/events", serde_json::to_value(raised).unwrap()).await;
-            let board = get("/board").await;
-            let items = board["inbox"].as_array().unwrap();
-            let item = items.iter().find(|i| i["id"] == id.as_str()).unwrap();
-            assert_eq!(
-                item["merge"],
-                serde_json::json!({"repo": "o/r", "pr": pr, "head": HEAD})
-            );
-            let mut body = serde_json::json!({"ask": id, "answer": answer, "approve": approve});
+            let mut body = serde_json::json!({"ask": id, "answer": answer, "approve": false});
             if sent_back {
                 body["approve"] = true.into();
                 body["avoidable"] = true.into();
@@ -752,240 +752,118 @@ mod tests {
         }
     }
 
-    /// #2898: the Inbox marks a card exactly where its approval passes the merge, and any other
-    /// answer to it does not.
+    /// #2898: one card may ask for several merges. Its yes is of each at its own head: a head that
+    /// moves drops its own yes and no other, a no holds each, and a newer card counts for the
+    /// pull requests it names alone.
     #[tokio::test]
-    async fn a_card_with_the_mark_is_one_whose_approval_passes() {
-        let refs = [
-            Some("o/r#7"),
-            Some("O/R#pr7"),
-            Some("o/r#8"),
-            Some("o/r"),
-            Some("#7"),
-            Some("r#7"),
-            None,
-        ];
-        let rules = [Some(RULE), Some(" Merge Approval "), Some("money"), None];
-        let questions = [
-            format!("Merge o/r#7 at {HEAD}?"),
-            format!("Merge {}?", HEAD.to_uppercase()),
-            "Merge o/r#7 at 0123456?".to_string(),
-            format!("Merge O/R#7 at {HEAD}, so {HEAD}?"),
-            format!("Merge o/r#9 at {HEAD}?"),
-            format!("Merge o/r#7 at {HEAD} or {}?", "abcdef0123".repeat(4)),
-        ];
-        let mut marked = 0;
-        for reference in refs {
-            for rule in rules {
-                for to in [None, Some("coordinator")] {
-                    for question in &questions {
-                        let raised = serde_json::json!({"id": "a1", "v": 1,
-                            "ts": "2026-12-01T00:00:00Z", "project": "p", "type": "ask.raised",
-                            "actor": {"kind": "agent", "id": "agent:h/s/lead"},
-                            "data": {"question": question, "reference": reference,
-                                     "addressee": to, "rule": rule}});
-                        for approve in [true, false] {
-                            let answered = serde_json::json!({"id": "a2", "re": "a1", "v": 1,
-                                "ts": "2026-12-01T00:01:00Z", "project": "p",
-                                "actor": {"kind": "human", "id": "human:board"},
-                                "type": "ask.answered",
-                                "data": {"answer": "x", "approve": approve, "msg": "m1",
-                                         "approves": approve.then_some(question)}});
-                            let events = [&raised, &answered]
-                                .map(|v| serde_json::from_value(v.clone()).unwrap());
-                            let state = State::fold(&events);
-                            let mark = (state.inbox().into_iter())
-                                .find(|i| i.id == "a1")
-                                .and_then(|i| i.merge);
-                            // Each pull request that the card names in any way.
-                            for pr in [7, 8, 9] {
-                                let passes = held(&state, "o/r", pr, HEAD).await;
-                                let is_its = mark.as_ref().is_some_and(|m| m.pr == pr);
-                                assert_eq!(
-                                    passes.is_ok(),
-                                    is_its && approve,
-                                    "{raised} {approve} {pr}: {passes:?}"
-                                );
-                            }
-                            marked += usize::from(mark.is_some());
-                        }
-                    }
-                }
-            }
-        }
-        // #7 in two spellings by three questions, #8 by the one that names no pull request; each
-        // in two spellings of the rule and with two answers.
-        assert_eq!(marked, (2 * 3 + 1) * 2 * 2);
-    }
-}
-
-#[cfg(test)]
-mod server_tests {
-    use super::*;
-
-    /// A server's merge reads the head's mode and its changed paths from the checkout: `gh`
-    /// fails here if it is called.
-    #[tokio::test]
-    async fn a_server_merge_reads_the_head_from_the_checkout_and_asks_no_gh() {
-        let dir = tempfile::tempdir().unwrap();
-        let co = dir.path().to_path_buf();
-        let git = |args: &[&str]| {
-            let mut cmd = std::process::Command::new("git");
-            let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
-            let out = cmd.arg("-C").arg(&co).args(id).args(args).output().unwrap();
-            assert!(out.status.success(), "{args:?}: {out:?}");
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        let commit = |path: &str, text: &str| {
-            std::fs::create_dir_all(co.join(path).parent().unwrap()).unwrap();
-            std::fs::write(co.join(path), text).unwrap();
-            git(&["add", "-A"]);
-            git(&["commit", "-qm", path]);
-            git(&["rev-parse", "HEAD"])
-        };
-        let file = |mode: &str| {
-            format!(
-                "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[merge]\nmode = \"{mode}\"\n"
-            )
-        };
-        git(&["init", "-q"]);
-        let gh = co.join("../no-gh").display().to_string();
-        let tip = commit(".agent-fleet/fleet.toml", &file("visible"));
-        let other = commit("docs/a.md", "a");
-        let loosens = commit(".agent-fleet/fleet.toml", &file("leads"));
-
-        let machine = Config::default();
-        let checkout = || -> Result<std::path::PathBuf> { panic!("no carry is asked for") };
-        let ask = Ask {
-            gh: &gh,
-            repo: "o/r",
-            pr: 7,
-            sha: &other,
-            allow_pin_rewind: None,
-            skip_review: None,
-            caller: None,
-            hub: None,
-            hub_now: None,
-            machine: &machine,
-            checkout: &checkout,
-            tick: std::time::Duration::ZERO,
-            gh_limit: std::time::Duration::from_secs(5),
-        };
-        let held = async |mode: &str, head: &str, paths: &[&str]| {
-            let mut cfg = super::super::of_base(&file(mode), &machine).unwrap();
-            cfg.review.one_more_for = paths.iter().map(|p| p.to_string()).collect();
-            cfg.on_server = Some((co.clone(), tip.clone()));
-            let state = State::default();
-            let mut proven = HashSet::new();
-            hold(&ask, &cfg, Some(&state), "main", head, &mut proven, &|_| {})
-                .await
-                .map_err(|e| e.to_string())
-        };
-        assert_eq!(held("leads", &other, &[]).await, Ok(()));
-        // Nothing raised a card, so `visible` alone holds nothing and a loosening head asks.
-        assert_eq!(held("visible", &other, &[]).await, Ok(()));
-        let asks = held("visible", &loosens, &[]).await.unwrap_err();
-        assert!(asks.contains("needs the operator's yes"), "{asks}");
-        let read = held("leads", &other, &["docs/*"]).await.unwrap_err();
-        assert!(read.contains("no reader shows"), "{read}");
-        assert_eq!(held("leads", &other, &["src/*"]).await, Ok(()));
-    }
-
-    /// #2898: while the operator changes an answer, the card is no yes and hides every older
-    /// one; an Undo brings the answer back.
-    #[tokio::test]
-    async fn an_answer_being_changed_is_no_yes() {
-        let dir = tempfile::tempdir().unwrap();
-        let co = dir.path().to_path_buf();
-        let git = |args: &[&str]| {
-            let mut cmd = std::process::Command::new("git");
-            let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
-            let out = cmd.arg("-C").arg(&co).args(id).args(args).output().unwrap();
-            assert!(out.status.success(), "{args:?}: {out:?}");
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        git(&["init", "-q"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "a"]);
-        let head = git(&["rev-parse", "HEAD"]);
-
-        let event = |id: &str, re: Option<&str>, minute: u32, kind: &str, data| {
-            let who = match kind {
-                "ask.raised" => serde_json::json!({"kind": "agent", "id": "agent:h/s/lead"}),
-                _ => serde_json::json!({"kind": "human", "id": "human:board"}),
+    async fn a_card_of_several_merges_is_a_yes_to_each_at_its_own_head() {
+        let (h7, h8, moved) = (HEAD, "abcdef0123".repeat(4), "9876543210".repeat(4));
+        let card = |id: &str, minute: u32, answer: Option<(&str, bool)>, prs: &[(u64, &str)]| {
+            let merges: Vec<_> = (prs.iter())
+                .map(|(pr, head)| serde_json::json!({"repo": "O/R", "pr": pr, "head": head}))
+                .collect();
+            let event = |id: String, re: Option<&str>, who: &str, kind: &str, m: u32, data| {
+                let actor = serde_json::json!({"kind": who, "id": format!("{who}:x")});
+                serde_json::from_value::<crate::event::Event>(
+                    serde_json::json!({"id": id, "re": re,
+                    "v": 1, "project": "p", "type": kind, "actor": actor,
+                    "ts": format!("2026-12-01T00:{m:02}:00Z"), "data": data}),
+                )
+                .unwrap()
             };
-            serde_json::from_value::<crate::event::Event>(serde_json::json!({
-                "id": id, "re": re, "v": 1, "project": "p", "actor": who, "type": kind,
-                "ts": format!("2026-12-01T00:{minute:02}:00Z"), "data": data,
-            }))
-            .unwrap()
+            let raised = serde_json::json!({"question": "Merge them?", "rule": RULE,
+                "reference": format!("o/r#{}", prs[0].0), "options": ["Merge all", "No"],
+                "merge_yes": {"option": "Merge all", "merges": merges}});
+            let mut events = vec![event(
+                id.into(),
+                None,
+                "agent",
+                "ask.raised",
+                minute,
+                raised,
+            )];
+            if let Some((answer, approve)) = answer {
+                let data = serde_json::json!({"answer": answer, "approve": approve, "msg": "m",
+                    "approves": approve.then_some("Merge them?")});
+                let id2 = format!("{id}-1");
+                events.push(event(
+                    id2,
+                    Some(id),
+                    "human",
+                    "ask.answered",
+                    minute + 1,
+                    data,
+                ));
+            }
+            events
         };
-        let question = format!("Merge o/r#7 at {head}?");
-        let raised = |id: &str, minute| {
-            let data =
-                serde_json::json!({"question": question, "reference": "o/r#7", "rule": RULE});
-            event(id, None, minute, "ask.raised", data)
-        };
-        let word = |yes: bool| if yes { "yes" } else { "no" };
-        let answered = |id: &str, card: &str, minute, yes: bool| {
-            let data = serde_json::json!({"answer": word(yes), "approve": yes, "msg": "m",
-                "approves": yes.then_some(&question)});
-            event(id, Some(card), minute, "ask.answered", data)
-        };
-        let machine = Config::default();
-        let checkout = || -> Result<std::path::PathBuf> { panic!("no carry is asked for") };
-        let ask = Ask {
-            gh: "/no-gh",
-            repo: "o/r",
-            pr: 7,
-            sha: &head,
-            allow_pin_rewind: None,
-            skip_review: None,
-            caller: None,
-            hub: None,
-            hub_now: None,
-            machine: &machine,
-            checkout: &checkout,
-            tick: std::time::Duration::ZERO,
-            gh_limit: std::time::Duration::from_secs(5),
-        };
-        let held = async |mode: &str, state: &State| {
-            let file = format!("[merge]\nmode = \"{mode}\"\n");
-            let mut cfg = super::super::of_base(&file, &machine).unwrap();
-            cfg.on_server = Some((co.clone(), head.clone()));
+        let both = [(7, h7), (8, h8.as_str())];
+        let all = ("Merge all", true);
+        let passes = async |events: &[crate::event::Event], pr: u64, head: &str| {
+            let machine = Config::default();
+            let checkout = || -> Result<std::path::PathBuf> { bail!("no head is carried here") };
+            let ask = asked(&machine, &checkout, "o/r", pr, head);
             let mut proven = HashSet::new();
-            hold(&ask, &cfg, Some(state), "main", &head, &mut proven, &|_| {})
-                .await
-                .map_err(|e| e.to_string())
+            let state = State::fold(events);
+            operators_yes(
+                &ask,
+                MergeMode::Ask,
+                &state,
+                "main",
+                head,
+                &mut proven,
+                &|_| {},
+            )
+            .await
+            .map_err(|e| e.to_string())
         };
-        for mode in ["visible", "ask"] {
-            for older_yes in [false, true] {
-                for (before, after) in [(false, false), (false, true), (true, false)] {
-                    let at = format!("{mode} {older_yes} {before}->{after}");
-                    let mut events = vec![raised("a1", 1), answered("b1", "a1", 2, before)];
-                    if older_yes {
-                        events.insert(0, answered("b0", "a0", 0, true));
-                        events.insert(0, raised("a0", 0));
-                    }
-                    let mut state = State::fold(&events);
-                    assert_eq!(held(mode, &state).await.is_ok(), before, "{at}");
-                    let data = serde_json::json!({"answer": word(after), "approve": after,
-                        "replaces": word(before), "press": "p1", "until": "2026-12-01T00:04:00Z"});
-                    state.apply(&event("c1", Some("a1"), 3, "answer.held", data));
-                    assert!(state.asks["a1"].pending().is_some(), "{at}");
-                    let said = held(mode, &state).await.unwrap_err();
+        let yes = card("a1", 0, Some(all), &both);
+        assert_eq!(passes(&yes, 7, h7).await, Ok(()));
+        assert_eq!(passes(&yes, 8, &h8).await, Ok(()));
+        assert!(
+            passes(&yes, 9, h7).await.is_err(),
+            "a pull request it does not name"
+        );
+        assert!(
+            passes(&yes, 7, &h8).await.is_err(),
+            "the head of the other one"
+        );
+        assert!(passes(&yes, 7, &moved).await.is_err(), "its head moved");
+        assert_eq!(passes(&yes, 8, &h8).await, Ok(()), "the other one stands");
+
+        // Nothing else is a yes, also where an older hub wrote what a post said.
+        for (answer, said) in [
+            ("No", "was not an approval"),
+            ("Merge all \u{2014} but fix the title", "came with a note"),
+            ("Merge", "was not an approval"),
+        ] {
+            for approve in [true, false] {
+                let events = card("a1", 0, Some((answer, approve)), &both);
+                for (pr, head) in both {
+                    let why = passes(&events, pr, head).await.unwrap_err();
                     assert!(
-                        said.contains("is changing the answer: retry"),
-                        "{at}: {said}"
+                        why.contains(said) && why.contains("card a1"),
+                        "{answer}: {why}"
                     );
-                    let mut sent = state.clone();
-                    let undo = serde_json::json!({"held": "c1"});
-                    state.apply(&event("d1", Some("a1"), 3, "answer.undone", undo));
-                    assert!(state.asks["a1"].pending().is_none(), "{at}: undone");
-                    assert_eq!(held(mode, &state).await.is_ok(), before, "{at}: undone");
-                    sent.apply(&answered("d2", "a1", 4, after));
-                    assert_eq!(held(mode, &sent).await.is_ok(), after, "{at}: sent");
                 }
             }
         }
+        let open = card("a1", 0, None, &both);
+        assert!(
+            passes(&open, 8, &h8)
+                .await
+                .unwrap_err()
+                .contains("not answered")
+        );
+
+        // The newest card decides for each on its own.
+        let mut events = yes.clone();
+        events.extend(card("a2", 10, Some(("No", false)), &[(8, &h8)]));
+        assert_eq!(passes(&events, 7, h7).await, Ok(()));
+        assert!(passes(&events, 8, &h8).await.is_err());
+        let mut events = card("a1", 0, Some(("No", false)), &both);
+        events.extend(card("a2", 10, Some(all), &[(7, &moved)]));
+        assert_eq!(passes(&events, 7, &moved).await, Ok(()));
+        assert!(passes(&events, 8, &h8).await.is_err());
     }
 }

@@ -1,12 +1,11 @@
-//! Which card asks the operator's yes to a merge, and to what (#2898). One rule for the merge
-//! that looks for the yes (`merge/mode.rs`) and for the Inbox that offers it.
+//! Which card asks the operator's yes to a merge, to what, and which answer is that yes (#2898).
+//! One rule for the merge that looks for the yes (`merge/mode.rs`), for the hub that takes the
+//! card and its answer, and for `ask`.
 
 use std::collections::BTreeSet;
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-
 use super::{Ask, State};
+use crate::event::{AskRaised, MergeAsked, MergeYes};
 
 /// The `--rule` of the only card that says yes to a merge.
 pub const MERGE_APPROVAL: &str = "merge approval";
@@ -16,13 +15,93 @@ pub fn is_merge_approval(rule: Option<&str>) -> bool {
     rule.is_some_and(|r| r.trim().eq_ignore_ascii_case(MERGE_APPROVAL))
 }
 
-/// The merge a yes to a card approves.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct MergeAsked {
-    pub repo: String,
-    pub pr: u64,
-    /// The full head, 40 hex: the yes is of this one.
-    pub head: String,
+/// The option words for which the board opens a note field and sends nothing bare, as
+/// `needsNote` in `web/src/inbox.ts` has them: such an option cannot be the yes to a merge, as no
+/// press sends it alone. Both sides are tested on `web/test/noteOptions.json`.
+pub(crate) fn wants_note(option: &str) -> bool {
+    let label = option.split(" \u{2014} ").next().unwrap_or(option).trim();
+    if label.ends_with('\u{2026}') || label.ends_with("...") {
+        return true;
+    }
+    let text = option.to_lowercase();
+    let letter = |c: char| c.is_alphabetic();
+    // Whether `word` stands in the text at the start of a word, and, with `whole`, ends one.
+    let has = |word: &str, whole: bool| {
+        text.match_indices(word).any(|(i, m)| {
+            !text[..i].ends_with(letter) && !(whole && text[i + m.len()..].starts_with(letter))
+        })
+    };
+    const STEMS: [&str; 26] = [
+        "заметк",
+        "правк",
+        "поправк",
+        "другой вариант",
+        "переделат",
+        "доработ",
+        "изменения",
+        "изменений",
+        "напиш",
+        "впиш",
+        "допиш",
+        "свой вариант",
+        "свою версию",
+        "свои слова",
+        "change requested",
+        "changes requested",
+        "change needed",
+        "changes needed",
+        "request changes",
+        "requesting changes",
+        "need changes",
+        "needs changes",
+        "something else",
+        "your own",
+        "in the note",
+        "with a note",
+    ];
+    const MORE: [&str; 4] = ["write it", "write them", "write your", "add a note"];
+    const WHOLE: [&str; 9] = [
+        "другое",
+        "иначе",
+        "edit first",
+        "edits first",
+        "edit needed",
+        "edits needed",
+        "edit requested",
+        "edits requested",
+        "edit it",
+    ];
+    let start = text.trim_start();
+    let first = ["other", "changes", "edit first"]
+        .iter()
+        .any(|w| (start.strip_prefix(w)).is_some_and(|rest| !rest.starts_with(letter)));
+    (first
+        || STEMS.iter().chain(&MORE).any(|w| has(w, false))
+        || WHOLE.iter().any(|w| has(w, true)))
+        && !has("без изменени", false)
+}
+
+impl MergeYes {
+    /// Whether `answer` is the marked option, to the letter: the press the page posts.
+    pub(crate) fn is_yes(&self, answer: &str) -> bool {
+        answer == self.option
+    }
+
+    /// Whether `answer` is the marked option with words behind it, as the page joins a note to
+    /// it. For the wording alone: it approves nothing.
+    pub(crate) fn is_yes_with_note(&self, answer: &str) -> bool {
+        (answer.strip_prefix(self.option.as_str())).is_some_and(|r| r.starts_with(" \u{2014} "))
+    }
+}
+
+/// What a merge card asks of one pull request.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MergeAbout {
+    /// The merge of this one head, 40 hex.
+    One(String),
+    /// The pull request as a whole: the card names no one merge, and this is why. A yes to it
+    /// approves nothing.
+    Whole(&'static str),
 }
 
 /// The full heads `text` names, each once: its 40-hex words.
@@ -42,19 +121,93 @@ impl State {
         })
     }
 
-    /// The pull request whose merge `ask` puts to the operator, also where a yes to it would
-    /// approve none ([`Self::merge_asked`]): under `visible` such a card still holds the merge.
-    pub(crate) fn merge_card_pr<'a>(&self, ask: &'a Ask) -> Option<(&'a str, u64)> {
-        (ask.addressee.is_none() && is_merge_approval(ask.rule.as_deref()))
-            .then(|| self.owned_pr(ask.reference.as_deref()))
-            .flatten()
+    /// What `ask` puts to the operator of the merge of `repo#pr`; `None`: it is no merge card of
+    /// that pull request. A card with a mark speaks of the merges in it; one without is read by
+    /// its reference and `question`, the text its answer is of. Under `visible` a card holds the
+    /// merge also where a yes to it would approve none.
+    pub(crate) fn merge_about(
+        &self,
+        ask: &Ask,
+        question: &str,
+        repo: &str,
+        pr: u64,
+    ) -> Option<MergeAbout> {
+        if ask.addressee.is_some() || !is_merge_approval(ask.rule.as_deref()) {
+            return None;
+        }
+        let same = |r: &str, n: u64| n == pr && r.eq_ignore_ascii_case(repo);
+        if let Some(mark) = &ask.merge_yes {
+            let merge = mark.merges.iter().find(|m| same(&m.repo, m.pr))?;
+            return Some(MergeAbout::One(merge.head.to_ascii_lowercase()));
+        }
+        let reference = ask.reference.as_deref();
+        let (r, n) = self.owned_pr(reference)?;
+        same(r, n).then(|| match self.merge_named(reference, question) {
+            Ok(merge) => MergeAbout::One(merge.head),
+            Err(why) => MergeAbout::Whole(why),
+        })
     }
 
-    /// The merge an approval of `ask` is a yes to; `None`: an answer to it approves no merge.
-    pub(crate) fn merge_asked(&self, ask: &Ask) -> Option<MergeAsked> {
-        self.merge_card_pr(ask)?;
-        self.merge_named(ask.reference.as_deref(), &ask.question)
-            .ok()
+    /// Why the hub takes no card with this mark (#2898); `None`: it does, or there is no mark.
+    /// The asker hears it when it raises the card, so the operator never sees one that no press
+    /// can answer.
+    pub(crate) fn refuses_merge_yes(&self, d: &AskRaised) -> Option<String> {
+        let mark = d.merge_yes.as_ref()?;
+        let why = self.wrong_mark(d, mark)?;
+        Some(format!("merge_yes: {why}"))
+    }
+
+    fn wrong_mark(&self, d: &AskRaised, mark: &MergeYes) -> Option<String> {
+        let option = &mark.option;
+        if d.addressee.is_some() || d.cause.is_some() || !is_merge_approval(d.rule.as_deref()) {
+            return Some(format!(
+                "only a card to the operator with the rule \"{MERGE_APPROVAL}\" asks for a merge"
+            ));
+        }
+        if option.is_empty() || option.trim() != option {
+            return Some("the marked option is empty, or has a space at an end".into());
+        }
+        if d.options.iter().filter(|o| *o == option).count() != 1 {
+            return Some(format!(
+                "{option:?} is not exactly one of the card's options"
+            ));
+        }
+        if d.note_options.contains(option) || wants_note(option) {
+            return Some(format!(
+                "the board sends {option:?} only with a note, and a yes with a note approves nothing: word it as a plain yes"
+            ));
+        }
+        if mark.merges.is_empty() {
+            return Some("it names no merge".into());
+        }
+        let text = [Some(d.question.as_str()), d.context.as_deref()];
+        let text = text.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let text = text.to_ascii_lowercase();
+        let mut seen = BTreeSet::new();
+        for m in &mark.merges {
+            let name = self.pr_reference(&m.repo, m.pr);
+            if self.owned_pr(Some(&name)) != Some((m.repo.as_str(), m.pr)) {
+                return Some(format!("{name} is no pull request as owner/repo#n"));
+            }
+            if m.head.len() != 40 || !m.head.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(format!("the head of {name} is not 40 hex digits"));
+            }
+            let name = name.to_ascii_lowercase();
+            if !seen.insert(name.clone()) {
+                return Some(format!("{name} is in it twice"));
+            }
+            let named = |form: &str| super::pr::names_pr(&text, form);
+            if !named(&name) && !named(&format!("{}#pr{}", m.repo.to_ascii_lowercase(), m.pr)) {
+                return Some(format!(
+                    "neither the question nor the context names {name}: the operator must see what the yes approves"
+                ));
+            }
+        }
+        let of_ref = |(repo, n): (&str, u64)| {
+            (mark.merges.iter()).any(|m| m.pr == n && m.repo.eq_ignore_ascii_case(repo))
+        };
+        (!self.owned_pr(d.reference.as_deref()).is_some_and(of_ref))
+            .then(|| "the pull request of `reference` is not among its merges".into())
     }
 
     /// The one merge that a merge card's reference and question name together, or why they name
@@ -114,5 +267,158 @@ mod tests {
         assert!(said.contains("no full head"), "{said}");
         let said = why("o/r#7", format!("Merge {head} or {other}?")).unwrap_err();
         assert!(said.contains("more than one"), "{said}");
+    }
+
+    /// The page and the hub read an option alike: one list of cases, and the page's own words as
+    /// they were when `wants_note` was written.
+    #[test]
+    fn an_option_that_opens_the_note_field_is_known_here_too() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Cases {
+            wants_note: Vec<String>,
+            plain: Vec<String>,
+        }
+        let cases: Cases =
+            serde_json::from_str(include_str!("../../web/test/noteOptions.json")).unwrap();
+        assert!(cases.wants_note.len() > 20 && cases.plain.len() > 15);
+        for option in &cases.wants_note {
+            assert!(wants_note(option), "needs a note: {option}");
+        }
+        for option in &cases.plain {
+            assert!(!wants_note(option), "a plain pick: {option}");
+        }
+        let words = r"const NOTE_WORDS = /(?<!\p{L})(?:заметк|правк|поправк|другой вариант|переделат|доработ|изменени[яй]|напиш|впиш|допиш|другое(?!\p{L})|иначе(?!\p{L})|свой вариант|свою версию|свои слова)|^\s*(?:other|changes|edit first)(?!\p{L})|(?<!\p{L})(?:edits? (?:first|needed|requested)|edit it)(?!\p{L})|(?<!\p{L})(?:changes? (?:requested|needed)|request(?:ing)? changes|needs? changes|something else|write (?:it|them|your)|your own|in the note|with a note|add a note)/iu;";
+        assert!(
+            include_str!("../../web/src/inbox.ts").contains(words),
+            "NOTE_WORDS of the page changed: change `wants_note` too, add its cases to web/test/noteOptions.json, then put the new line here"
+        );
+    }
+
+    /// Every mark the hub refuses, each one step away from one it takes.
+    #[test]
+    fn a_mark_that_does_not_fit_its_card_is_refused() {
+        let (a, b) = ("0123456789".repeat(4), "abcdef0123".repeat(4));
+        let card = |change: serde_json::Value| {
+            let mut card = serde_json::json!({
+                "question": "Merge o/r#7 and o/r#8?", "reference": "o/r#7",
+                "rule": MERGE_APPROVAL, "options": ["Yes, both", "Only the first", "Other"],
+                "merge_yes": {"option": "Yes, both", "merges": [
+                    {"repo": "o/r", "pr": 7, "head": a}, {"repo": "o/r", "pr": 8, "head": b}]},
+            });
+            for (k, v) in change.as_object().unwrap() {
+                match k.strip_prefix("yes.") {
+                    Some(k) => card["merge_yes"][k] = v.clone(),
+                    None => card[k.as_str()] = v.clone(),
+                }
+            }
+            serde_json::from_value::<AskRaised>(card).unwrap()
+        };
+        let s = State::default();
+        let one = |repo: &str, pr: u64, head: &str| serde_json::json!({"repo": repo, "pr": pr, "head": head});
+        for taken in [
+            serde_json::json!({}),
+            serde_json::json!({"merge_yes": null, "options": []}),
+            serde_json::json!({"rule": " Merge Approval ", "reference": "O/R#pr8"}),
+            serde_json::json!({"question": "Merge both?", "context": "- O/R#7 a\n- `o/r#pr8`: b"}),
+            serde_json::json!({"yes.merges": [one("O/R", 7, &a.to_uppercase())]}),
+        ] {
+            assert_eq!(s.refuses_merge_yes(&card(taken.clone())), None, "{taken}");
+        }
+        for (change, why) in [
+            (
+                serde_json::json!({"rule": "money"}),
+                "only a card to the operator",
+            ),
+            (
+                serde_json::json!({"rule": null}),
+                "only a card to the operator",
+            ),
+            (
+                serde_json::json!({"addressee": "coordinator"}),
+                "only a card to the operator",
+            ),
+            (
+                serde_json::json!({"cause": "x@h"}),
+                "only a card to the operator",
+            ),
+            (serde_json::json!({"yes.option": "Yes"}), "not exactly one"),
+            (
+                serde_json::json!({"yes.option": "yes, both"}),
+                "not exactly one",
+            ),
+            (
+                serde_json::json!({"options": ["Yes, both", "Yes, both"]}),
+                "not exactly one",
+            ),
+            (serde_json::json!({"options": []}), "not exactly one"),
+            (serde_json::json!({"yes.option": ""}), "empty"),
+            (
+                serde_json::json!({"options": ["Yes "], "yes.option": "Yes "}),
+                "a space",
+            ),
+            (
+                serde_json::json!({"yes.option": "Other"}),
+                "only with a note",
+            ),
+            (
+                serde_json::json!({"note_options": ["Yes, both"]}),
+                "only with a note",
+            ),
+            (serde_json::json!({"yes.merges": []}), "names no merge"),
+            (
+                serde_json::json!({"yes.merges": [one("o/r", 7, "0123456")]}),
+                "not 40 hex",
+            ),
+            (
+                serde_json::json!({"yes.merges": [one("o/r", 7, &"g".repeat(40))]}),
+                "not 40 hex",
+            ),
+            (
+                serde_json::json!({"yes.merges": [one("r", 7, &a)]}),
+                "no pull request",
+            ),
+            (
+                serde_json::json!({"yes.merges": [one("o/r", 0, &a)]}),
+                "no pull request",
+            ),
+            (
+                serde_json::json!({"yes.merges": [one("o/r", 7, &a), one("O/R", 7, &b)]}),
+                "twice",
+            ),
+            (
+                serde_json::json!({"question": "Merge o/r#7 and o/r#81?"}),
+                "names o/r#8",
+            ),
+            (
+                serde_json::json!({"yes.merges": [one("o/r", 8, &b)]}),
+                "`reference`",
+            ),
+            (serde_json::json!({"reference": null}), "`reference`"),
+        ] {
+            let said = s.refuses_merge_yes(&card(change.clone()));
+            let said = said.unwrap_or_else(|| panic!("taken: {change}"));
+            assert!(said.contains(why), "{change}: {said}");
+        }
+        // Where issues are numbered apart, `#7` is the issue.
+        let mut apart = State::default();
+        apart.numbers_apart.insert("o/r".into());
+        assert!(
+            apart
+                .refuses_merge_yes(&card(serde_json::json!({})))
+                .is_some()
+        );
+        let named =
+            serde_json::json!({"question": "Merge o/r#pr7, o/r#pr8?", "reference": "o/r#pr7"});
+        assert_eq!(apart.refuses_merge_yes(&card(named)), None);
+    }
+
+    /// A card raised by a binary that knows no mark reads as before, and is written back as it was.
+    #[test]
+    fn a_card_without_a_mark_reads_as_before() {
+        let old = serde_json::json!({"question": "q", "options": ["a"]});
+        let d: AskRaised = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(d.merge_yes, None);
+        assert_eq!(serde_json::to_value(&d).unwrap(), old);
     }
 }

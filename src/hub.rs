@@ -792,6 +792,9 @@ impl Hub {
                     )));
                 }
             }
+            if let Some(why) = self.state.refuses_merge_yes(d) {
+                return Err(Reject::BadRequest(why));
+            }
         }
         // The chat that handed a task in closes a question of it with the person's words
         // (#2192), and nothing else.
@@ -1549,9 +1552,14 @@ impl Hub {
         let avoidable = said.avoidable.filter(|_| !open.by.starts_with("host:"));
         // A card sent back (#2881) is no yes to what it asked, whatever the post says.
         let sent_back = avoidable == Some(true) && answer.starts_with(SENT_BACK);
+        // Where the asker marked the yes (#2898), only that option is one, whatever the post says.
+        let approve = match &open.merge_yes {
+            Some(mark) => mark.is_yes(answer),
+            None => said.approve,
+        };
         let said = Said {
             avoidable,
-            approve: said.approve && !sent_back,
+            approve: approve && !sent_back,
         };
         if let Some(a) = prior {
             let held = &a.answer;
@@ -1648,6 +1656,11 @@ impl Hub {
         } else {
             answer.to_string()
         };
+        if !approve && (open.merge_yes.as_ref()).is_some_and(|m| m.is_yes_with_note(answer)) {
+            text = format!(
+                "{text} [a yes with a note approves no merge yet: do what the note says, then ask again at the head you have]"
+            );
+        }
         if let Some(old) = prior {
             text = format!("{text} (replaces: {old})");
         }
@@ -7863,6 +7876,7 @@ console.log("ok");
             crate::state::AskState::Open(crate::state::Ask {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8056,6 +8070,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8093,6 +8108,7 @@ console.log("ok");
                 reference: None,
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 question: "who signs in?".into(),
                 options: vec!["done".into()],
                 recommendation: None,
@@ -8387,6 +8403,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8440,6 +8457,7 @@ console.log("ok");
         let ask = |to: Option<&str>, passes: Vec<String>| {
             Known::AskRaised(AskRaised {
                 passes,
+                merge_yes: None,
                 addressee: to.map(Into::into),
                 ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
             })
@@ -8508,6 +8526,7 @@ console.log("ok");
         let ask = |to: Option<&str>, passes: Vec<String>| {
             Known::AskRaised(AskRaised {
                 passes,
+                merge_yes: None,
                 addressee: to.map(Into::into),
                 ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
             })
@@ -8897,6 +8916,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8938,6 +8958,7 @@ console.log("ok");
                     Known::AskRaised(AskRaised {
                         addressee: None,
                         passes: vec![],
+                        merge_yes: None,
                         note_options: vec![],
                         not_urgent: false,
                         rule: None,
@@ -9014,6 +9035,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -9191,12 +9213,12 @@ console.log("ok");
     }
 
     /// #2898: what is approved stays with its own press through a hold, an Undo and a change,
-    /// from an approval to "Not yet" and back.
+    /// from an approval to a no and back.
     #[test]
     fn an_approval_and_a_no_do_not_mix_through_undo_and_change() {
         let (mut h, t0) = (hub(), chrono::Utc::now());
         let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
-        let (yes, no) = ("Approve this merge", "Not yet — the phone page first");
+        let (yes, no) = ("Yes, merge", "No — the phone page first");
         let pending = |h: &Hub| h.state.asks[&ask].pending().map(|p| p.approve);
         let stands = |h: &Hub| {
             let a = h.state.asks[&ask].answered().unwrap();
@@ -9224,6 +9246,115 @@ console.log("ok");
             .unwrap();
         h.send_due(t0 + secs(25));
         assert_eq!(stands(&h), (no.into(), false, false));
+    }
+
+    /// #2898: on a card whose asker marked the yes, that option alone approves, whatever the post
+    /// says: each option, bare and with a note, sent at once, held and sent, undone and changed.
+    #[test]
+    fn only_the_marked_option_approves_a_merge() {
+        let lead = "agent:h/s/lead";
+        let head = "0123456789".repeat(4);
+        let yes = "Yes, merge";
+        let options = [
+            yes,
+            "Yes, merge \u{2014} after the release",
+            "Only the first",
+            "No",
+        ];
+        let raise = |h: &mut Hub, change: serde_json::Value| {
+            let mut card = json!({"question": "Merge o/r#7?", "reference": "o/r#7",
+                "rule": "merge approval", "options": options,
+                "merge_yes": {"option": yes, "merges": [{"repo": "o/r", "pr": 7, "head": head}]}});
+            for (k, v) in change.as_object().unwrap() {
+                card[k.as_str()] = v.clone();
+            }
+            let body = Known::AskRaised(serde_json::from_value(card).unwrap());
+            let e = Envelope::new(agent(lead), "p", body).task("task:p/1");
+            h.submit(&serde_json::to_value(e).unwrap()).map(|a| a.id)
+        };
+        let mut h = hub();
+        lead_asks(&mut h, lead, Level::DomainLead);
+        // A mark that does not fit is refused at raising, with the reason: no card is made.
+        let before = h.state.asks.len();
+        match raise(&mut h, json!({ "options": ["No"] })) {
+            Err(Reject::BadRequest(why)) => assert!(why.contains("not exactly one"), "{why}"),
+            r => panic!("taken: {r:?}"),
+        }
+        assert_eq!(h.state.asks.len(), before);
+
+        let mut answers: Vec<(String, bool)> = Vec::new();
+        for option in options {
+            answers.push((option.into(), option == yes));
+            answers.push((format!("{option} \u{2014} fix the title first"), false));
+            answers.push((option.to_lowercase(), false));
+        }
+        answers.push(("yes".into(), false));
+        answers.push((format!("  {yes}\n"), true)); // the hub trims every answer
+        let t0 = chrono::Utc::now();
+        let stands = |h: &Hub, ask: &str| {
+            let a = h.state.asks[ask].answered().unwrap();
+            (a.approve, a.approves.is_some())
+        };
+        for (answer, approves) in &answers {
+            for post in [true, false] {
+                let at = format!("{answer:?}, the post says {post}");
+                let ask = raise(&mut h, json!({})).unwrap();
+                h.answer(&ask, answer, post, None).unwrap();
+                assert_eq!(stands(&h, &ask), (*approves, *approves), "{at}");
+                // The same answer again is a repeat, whatever the post says.
+                let again = h.answer(&ask, answer, !post, None).unwrap();
+                assert!(again.duplicate, "{at}");
+                let msg = &h.state.asks[&ask].answered().unwrap().msg;
+                let tell = &h.state.mail[msg].msg;
+                let noted = answer.starts_with(&format!("{yes} \u{2014} "));
+                assert_eq!(
+                    tell.text.contains("a yes with a note approves no merge"),
+                    noted,
+                    "{at}"
+                );
+
+                let ask = raise(&mut h, json!({})).unwrap();
+                let first = h.hold(&ask, answer, post, None, "p1", t0).unwrap();
+                assert_eq!(
+                    h.state.asks[&ask].pending().unwrap().approve,
+                    *approves,
+                    "{at}"
+                );
+                h.undo(&ask, &held(&first), t0 + secs(1)).unwrap();
+                assert!(h.state.asks[&ask].open().is_some(), "{at}");
+                h.hold(&ask, answer, post, None, "p2", t0 + secs(2))
+                    .unwrap();
+                h.send_due(t0 + secs(7));
+                assert_eq!(stands(&h, &ask), (*approves, *approves), "{at}");
+                // Changed to the other word, undone, and changed for good.
+                let other = if *approves { "No" } else { yes };
+                let held_answer = answer.trim();
+                let change = h
+                    .hold(&ask, other, post, Some(held_answer), "p3", t0 + secs(8))
+                    .unwrap();
+                h.undo(&ask, &held(&change), t0 + secs(9)).unwrap();
+                assert_eq!(stands(&h, &ask).0, *approves, "{at}");
+                h.hold(&ask, other, post, Some(held_answer), "p4", t0 + secs(10))
+                    .unwrap();
+                h.send_due(t0 + secs(15));
+                assert_eq!(stands(&h, &ask).0, !*approves, "{at}, changed");
+            }
+        }
+        // Sent back it is no yes, and a chat's words are none.
+        let ask = raise(&mut h, json!({})).unwrap();
+        let back = Said {
+            approve: true,
+            avoidable: Some(true),
+        };
+        h.answer(&ask, SENT_BACK, back, None).unwrap();
+        assert_eq!(stands(&h, &ask), (false, false));
+        // An agent answers none, with the very words.
+        let ask = raise(&mut h, json!({})).unwrap();
+        let body = json!({"answer": yes, "approve": true, "msg": "m"});
+        let body = Known::AskAnswered(serde_json::from_value(body).unwrap());
+        let e = Envelope::new(agent(lead), "p", body).re(&ask);
+        assert!(h.submit(&serde_json::to_value(e).unwrap()).is_err());
+        assert!(h.state.asks[&ask].open().is_some());
     }
 
     /// #1741: a tick already held in the log goes out with the answer at its deadline.
@@ -11495,6 +11626,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -11530,6 +11662,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
