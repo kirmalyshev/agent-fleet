@@ -5307,3 +5307,246 @@ mod prompt_tests {
         }
     }
 }
+
+/// #2797: what ends the work of an agent that no task of its own ended for, and whose word
+/// does not hold a retire. Folded from events.
+#[cfg(test)]
+mod work_ended_tests {
+    use super::*;
+    use crate::event::{Actor, ActorKind, Event};
+    use serde_json::{Value, json};
+
+    const A: &str = "agent:h/s/a";
+    const B: &str = "agent:h/s/b";
+    const LEAD: &str = "agent:h/s/lead";
+    const ROOT: &str = "agent:h/s/root";
+    const T: &str = "task:r/1";
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+    const LATER: &str = "2222222222222222222222222222222222222222";
+
+    fn at(min: i64) -> DateTime<Utc> {
+        "2026-12-30T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
+    }
+
+    fn ev(min: i64, by: &str, kind: &str, data: Value) -> Event {
+        let body: Known = serde_json::from_value(json!({ "type": kind, "data": data })).unwrap();
+        let kind = match by.starts_with("host:") {
+            true => ActorKind::Host,
+            false => ActorKind::Agent,
+        };
+        let mut e = Envelope::new(
+            Actor {
+                kind,
+                id: by.into(),
+            },
+            "r",
+            body,
+        )
+        .into_event();
+        e.ts = at(min);
+        e
+    }
+
+    /// `a`, spawned by the fleet, led by `lead`, at rest from minute 60 on.
+    fn fleet() -> State {
+        let mut s = State::default();
+        let req = json!({ "name": "a", "agent": A, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "a", "profile": "p", "brief": "do", "why": "t", "lead": LEAD });
+        let asked = ev(0, LEAD, "spawn.requested", req);
+        let id = asked.id.clone();
+        s.apply(&asked);
+        let mut answer = ev(
+            1,
+            "host:h",
+            "spawn.result",
+            json!({ "ok": true, "agent": A, "worktree": "/w/a", "branch": "a" }),
+        );
+        answer.re = Some(id);
+        s.apply(&answer);
+        for (id, level, lead) in [
+            (ROOT, "root-coordinator", None),
+            (LEAD, "domain-lead", Some(ROOT)),
+            (A, "implementer", Some(LEAD)),
+            (B, "implementer", Some(LEAD)),
+        ] {
+            let up = json!({ "agent": id, "host": "h", "kind": "claude", "pane": format!("w:{id}"),
+                "state": "working" });
+            s.apply(&ev(1, "host:h", "agent.up", up));
+            let mut role = json!({ "agent": id, "level": level });
+            if let Some(lead) = lead {
+                role["lead"] = lead.into();
+            }
+            s.apply(&ev(1, ROOT, "agent.role", role));
+        }
+        s
+    }
+
+    fn rest(s: &mut State) {
+        let idle = json!({ "agent": A, "state": "idle" });
+        s.apply(&ev(60, "host:h", "agent.state", idle));
+    }
+
+    fn missing(s: &State) -> String {
+        cleanup_missing(s, A, at(90)).join("; ")
+    }
+
+    fn taken(s: &State) -> bool {
+        let cfg = |_: &str| Config::default();
+        due(s, "h", at(90), &cfg, &|_| false)
+            .iter()
+            .any(|(id, a)| id == A && *a == Act::RetireEnded)
+    }
+
+    fn tree(s: &mut State, head: &str) {
+        let tree = json!({ "host": "h", "path": "/w/a", "repo": "/r", "branch": "a", "head": head,
+            "unpushed": 0, "dirty": 0, "files": [], "last_commit": at(5), "herdr": true });
+        s.apply(&ev(58, "host:h", "worktree.state", tree));
+        s.agents.get_mut(A).unwrap().usage = Some(crate::state::Usage {
+            rss_kb: None,
+            cpu_pct: None,
+            procs: None,
+            cwd: Some("/w/a".into()),
+            ts: at(58),
+            behind: None,
+        });
+    }
+
+    fn ready(s: &mut State) {
+        let text = format!("done {HEAD}");
+        let tell = json!({ "to": LEAD, "kind": "READY", "ref": "o/r#7", "text": text });
+        s.apply(&ev(20, A, "msg.sent", tell));
+    }
+
+    fn ended(s: &mut State, commit: Option<&str>) {
+        let mut done = json!({ "repo": "o/r", "pr": 7, "sha": HEAD });
+        if let Some(c) = commit {
+            done["commit"] = c.into();
+        }
+        s.apply(&ev(30, LEAD, "merge.done", done));
+    }
+
+    fn assign(s: &mut State, min: i64, by: &str, to: &str) {
+        let mut e = ev(min, by, "task.assigned", json!({ "agent": to }));
+        e.task = Some(T.into());
+        e.re = s.tasks.get(T).and_then(|t| t.attempt()).map(str::to_string);
+        s.apply(&e);
+        assert_eq!(s.owner_of(T), Some(to));
+    }
+
+    fn release(s: &mut State, min: i64, by: &str) {
+        let mut e = ev(min, by, "task.unassigned", json!({}));
+        e.task = Some(T.into());
+        e.re = s.tasks[T].attempt().map(str::to_string);
+        s.apply(&e);
+        assert_eq!(s.owner_of(T), None);
+    }
+
+    #[test]
+    fn its_own_merged_pull_request_ends_the_work_of_an_agent_with_no_task() {
+        let mut s = fleet();
+        ready(&mut s);
+        ended(&mut s, Some(LATER));
+        tree(&mut s, HEAD);
+        rest(&mut s);
+        assert_eq!(missing(&s), "");
+        assert!(taken(&s));
+    }
+
+    #[test]
+    fn with_no_task_only_its_own_merged_pull_request_ends_its_work() {
+        type Change = fn(&mut State);
+        let cases: [(&str, Change); 4] = [
+            ("no pull request", |s| tree(s, HEAD)),
+            ("still open", |s| {
+                ready(s);
+                tree(s, HEAD);
+            }),
+            ("closed, not merged", |s| {
+                ready(s);
+                ended(s, None);
+                tree(s, HEAD);
+            }),
+            ("a commit after the merge", |s| {
+                ready(s);
+                ended(s, Some(LATER));
+                tree(s, LATER);
+            }),
+        ];
+        for (what, change) in cases {
+            let mut s = fleet();
+            change(&mut s);
+            rest(&mut s);
+            assert_ne!(missing(&s), "", "{what}");
+            assert!(!taken(&s), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_task_given_back_and_held_by_another_ends_its_work() {
+        let mut s = fleet();
+        assign(&mut s, 2, LEAD, A);
+        release(&mut s, 20, A);
+        assign(&mut s, 21, LEAD, LEAD);
+        rest(&mut s);
+        assert_eq!(missing(&s), "");
+        assert!(taken(&s));
+    }
+
+    #[test]
+    fn a_task_its_lead_took_from_it_ends_its_work() {
+        let mut s = fleet();
+        assign(&mut s, 2, LEAD, A);
+        release(&mut s, 20, LEAD);
+        rest(&mut s);
+        assert_eq!(missing(&s), "");
+        assert!(taken(&s));
+    }
+
+    #[test]
+    fn a_task_given_back_that_nobody_holds_keeps_it() {
+        let mut dropped = fleet();
+        assign(&mut dropped, 2, LEAD, A);
+        release(&mut dropped, 20, A);
+        // The next owner gives it up too.
+        let mut twice = dropped.clone();
+        assign(&mut twice, 21, LEAD, B);
+        release(&mut twice, 25, B);
+        for mut s in [dropped, twice] {
+            rest(&mut s);
+            assert!(missing(&s).contains("no task that ended"));
+            assert!(!taken(&s));
+        }
+    }
+
+    fn finished_with(from: &str, kind: &str) -> State {
+        let mut s = fleet();
+        assign(&mut s, 2, LEAD, A);
+        let mut done = ev(20, A, "task.state", json!({ "state": "completed" }));
+        done.task = Some(T.into());
+        done.re = s.tasks[T].attempt().map(str::to_string);
+        s.apply(&done);
+        rest(&mut s);
+        let tell = json!({ "to": A, "kind": kind, "ref": "x", "text": "thanks" });
+        s.apply(&ev(70, from, "msg.sent", tell));
+        s
+    }
+
+    #[test]
+    fn an_unread_info_of_its_lead_holds_no_retire_of_that_lead() {
+        assert_eq!(missing(&finished_with(LEAD, "INFO")), "");
+    }
+
+    #[test]
+    fn any_other_unread_message_holds_it() {
+        for (from, kind) in [
+            (LEAD, "ASK"),
+            (LEAD, "GO"),
+            (LEAD, "FIX"),
+            (B, "INFO"),
+            (ROOT, "INFO"),
+        ] {
+            let got = missing(&finished_with(from, kind));
+            assert!(got.contains("is unread"), "{from} {kind}: {got}");
+        }
+    }
+}
