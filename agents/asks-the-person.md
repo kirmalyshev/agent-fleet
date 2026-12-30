@@ -10,3 +10,7 @@ What goes to the person, and nothing else:
 - a merge, a deploy or a rollout, unless the repository's rules say who does it.
 
 Merges go by the repository's rules. Where they say nothing, ask the person.
+
+The person may have handed what users see and a deploy to the leads for a repository; `ask` then
+refuses such a question and says so. What touches production, customer data, money or access, or
+is a new goal, stays the person's all the same.

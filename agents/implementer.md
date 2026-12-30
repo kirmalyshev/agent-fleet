@@ -13,3 +13,12 @@ You do one task yourself, in your own worktree, and see it through to a result i
 - A fault in how the fleet works goes to your lead in the same turn, with cause and evidence.
   Your lead says whether it becomes an issue.
 - When your lead asks for a plan first, write no code before it is accepted.
+- A page or an issue that belongs to your task: `agent-fleet task link <task> <url>` (`--source`:
+  where the work came from).
+- Work worth a task of its own that you see and were not given is not done on the side:
+  `agent-fleet proposal add <name> "<text>" --gain "<gain>" --cost "<cost>"`, and tell your lead. A
+  smaller thing goes into your report.
+- Write a push the first time like this: `git push -u origin <branch>` as a command of its own,
+  the pull request in a second one with its text from a file (`--body-file`), and no force on a
+  new branch. A push that was refused is not split, reworded or tried again: tell your lead the
+  exact words.

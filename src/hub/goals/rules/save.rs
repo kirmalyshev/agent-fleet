@@ -33,9 +33,9 @@ use crate::fleet_config::{FleetConfig, MergeMode};
 use crate::state::AskState;
 
 /// The first published version that reads `[merge] mode` and `[decide]` of a repository's own
-/// file. `None`
-/// until the release's number is known, and Save writes nothing until then.
-const FIRST_VERSION: Option<&str> = None;
+/// file. With
+/// `None` Save writes nothing.
+const FIRST_VERSION: Option<&str> = Some("0.1.16");
 
 /// The whole press: git, the repository's hook and the forge.
 const LIMIT: Duration = Duration::from_secs(300);
@@ -503,7 +503,16 @@ fn pull_request(
                 }
                 let text = with_key(said.unwrap_or_default(), table, key, value)?;
                 if said.is_none_or(crate::fleet_config::is_addition) {
-                    keeps_the_machines(machine, checkout, &text, (table, key))?;
+                    let kept = keeps_the_machines(machine, checkout, &text, (table, key));
+                    // With no file there, the one line would be all of it: said in plain words.
+                    if said.is_none() && kept.is_err() {
+                        bail!(
+                            "Not saved: {slug} has no settings file of its own ({FILE}), and this \
+                             one line would become all of it. Add the whole file first, with its \
+                             brief and profiles, then press Save again."
+                        );
+                    }
+                    kept?;
                 }
                 let head = commit(d, checkout, &base, &text, &title)?;
                 if !is_the_change(d, checkout, &base, &head, change)? {

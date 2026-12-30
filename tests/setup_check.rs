@@ -88,9 +88,9 @@ fn the_guide_is_printed_with_no_settings_hub_or_terminal() {
     }
 }
 
-/// #2823: until every hub and host reads a merge mode, `setup` neither names nor takes one.
+/// #2823: `setup` offers the merge mode, and a word nobody knows changes nothing.
 #[test]
-fn a_merge_mode_is_not_offered_yet() {
+fn a_merge_mode_is_offered_and_an_unknown_one_changes_nothing() {
     let t = tempfile::tempdir().unwrap();
     let setup = |arg: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
@@ -107,10 +107,10 @@ fn a_merge_mode_is_not_offered_yet() {
     };
     let (ok, help) = setup(&["--help"]);
     assert!(ok && help.contains("--agreed"), "{help}");
-    assert!(!help.contains("merg"), "{help}");
-    let (ok, said) = setup(&["--merges", "ask"]);
+    assert!(help.contains("--merges"), "{help}");
+    let (ok, said) = setup(&["--merges", "later"]);
     assert!(
-        !ok && said.contains("unexpected argument '--merges' found"),
+        !ok && said.contains("--merges takes ask, visible, leads or never, not \"later\""),
         "{said}"
     );
     assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0, "{said}");

@@ -545,24 +545,12 @@ mod tests {
         assert!(given_with(None, false).unwrap().is_none());
         let refused = given_with(Some("ask"), false).unwrap_err().to_string();
         assert_eq!(refused, "unexpected argument '--merges' found");
-        const { assert!(!WRITERS_ON) }
         let dir = tempfile::tempdir().unwrap();
         // No fleet.toml is there: a write would fail.
         for chosen in [Some("leads"), None] {
             let done = write_with(dir.path(), chosen, true, false).unwrap();
             assert_eq!(done, Done::Kept);
         }
-        let about = About {
-            dir: dir.path(),
-            repo: "o/r",
-            checkout: dir.path(),
-            state: None,
-            here: "h",
-        };
-        assert!(said(Done::NobodyChose, &about).is_empty());
-        let repos = std::collections::BTreeMap::from([("o/r".to_string(), dir.path().into())]);
-        assert!(not_set(dir.path(), &repos).is_none());
-        assert!(of_added(dir.path(), "o/r", dir.path()).is_none());
     }
 
     #[test]

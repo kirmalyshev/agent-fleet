@@ -121,7 +121,7 @@ fn with_no_goal_the_board_has_the_goals_block_all_the_same() {
 }
 
 #[test]
-fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
+fn a_goals_page_carries_its_web_links_and_offers_new_ones() {
     let mut l = Log::new();
     l.goal(LEAD, "goal:a", "Faster", false);
     assert!(l.page("goal:a").get("links").is_none());
@@ -137,7 +137,7 @@ fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
     }
     let page = l.page("goal:a");
     assert_eq!(page["links"], json!([{"url": "https://example.com/1"}]));
-    assert!(page.get("writes").is_none());
+    assert_eq!(page["writes"], true);
 }
 
 #[test]
@@ -146,10 +146,7 @@ fn the_board_sends_who_leads_a_project_and_says_when_that_one_is_gone() {
     l.goal(LEAD, "goal:a", "Faster", false);
     let b = l.board();
     assert!(b["projects"][0].get("lead").is_none());
-    assert!(
-        b.get("writes").is_none(),
-        "the switch is off: no page offers the new"
-    );
+    assert_eq!(b["writes"], true, "the page offers the new");
     let named = Known::ProjectLead(ProjectLead {
         project: "p".into(),
         lead: Some(IDLE.into()),

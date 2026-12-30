@@ -208,6 +208,17 @@ fn a_file_is_made_only_where_the_agents_start_as_before() {
     let f = Fleet::new(None);
     std::fs::write(f.dir.path().join("fleet.toml"), "[repos]\n").unwrap();
     let e = f.press(&Fake::default(), "never", &mut Unopened::new());
+    assert_eq!(
+        format!("{:#}", e.unwrap_err()),
+        "Not saved: o/shop has no settings file of its own (.agent-fleet/fleet.toml), and this one \
+         line would become all of it. Add the whole file first, with its brief and profiles, then \
+         press Save again."
+    );
+    assert_eq!(f.origin(&["branch", "--list", BRANCH]), "");
+    // With a file there, the reason stays as it was.
+    let f = Fleet::new(Some("ready = \"make\"\n"));
+    std::fs::write(f.dir.path().join("fleet.toml"), "[repos]\n").unwrap();
+    let e = f.press(&Fake::default(), "never", &mut Unopened::new());
     assert!(format!("{:#}", e.unwrap_err()).contains("which brief, profiles or rules"));
     assert_eq!(f.origin(&["branch", "--list", BRANCH]), "");
 }
