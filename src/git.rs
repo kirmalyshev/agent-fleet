@@ -225,8 +225,10 @@ pub(crate) enum Cause {
 /// What `catch_up` did with a checkout.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CaughtUp {
-    /// Not behind, or nothing to say: no script of the repository waits on it.
+    /// Not behind, or no script of the repository waits on it.
     Not,
+    /// git did not say whether it is behind.
+    Unknown,
     Moved {
         from: String,
         to: String,
@@ -272,22 +274,32 @@ where
         answer(dir, &[&off[..], args].concat()).await
     };
     let Ok(branch) = ask(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).await else {
-        return CaughtUp::Not;
+        return CaughtUp::Unknown;
     };
     fetch_bounded(dir).await;
     let count = |r: Result<String, String>| r.ok().and_then(|n| n.parse::<u64>().ok());
-    if count(ask(&["rev-list", "--count", "HEAD..origin/HEAD"]).await).unwrap_or(0) == 0
-        || ask(&["cat-file", "-e", "origin/HEAD:.agent-fleet"])
-            .await
-            .is_err()
-    {
-        return CaughtUp::Not;
+    match count(ask(&["rev-list", "--count", "HEAD..origin/HEAD"]).await) {
+        Some(0) => return CaughtUp::Not,
+        Some(_) => {}
+        None => return CaughtUp::Unknown,
+    }
+    let scripts = [
+        "ls-tree",
+        "--full-tree",
+        "origin/HEAD",
+        "--",
+        ".agent-fleet",
+    ];
+    match answer(dir, &scripts).await {
+        Ok(none) if none.is_empty() => return CaughtUp::Not,
+        Ok(_) => {}
+        Err(_) => return CaughtUp::Unknown,
     }
     let (Ok(from), Ok(head)) = (
         ask(&["rev-parse", "HEAD"]).await,
         ask(&["rev-parse", "origin/HEAD"]).await,
     ) else {
-        return CaughtUp::Not;
+        return CaughtUp::Unknown;
     };
     let held = |cause: Cause, why: String| CaughtUp::Held { cause, why };
     let on = ask(&["symbolic-ref", "--short", "HEAD"]).await.ok();
@@ -713,6 +725,24 @@ mod catch_up_tests {
             }
         );
         assert_eq!(git(&co, &["rev-parse", "HEAD"]), new);
+        assert_eq!(catch_up(&co, free).await, CaughtUp::Not);
+    }
+
+    /// What git does not say is not "not behind": the record of a hold rests on it (#3062).
+    #[tokio::test]
+    async fn a_checkout_git_cannot_answer_about_is_unknown() {
+        let (_d, co, old, _new) = behind();
+        git(&co, &["remote", "set-url", "origin", "/nowhere"]);
+        git(&co, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        assert_eq!(catch_up(&co, free).await, CaughtUp::Unknown);
+        git(&co, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+        assert_eq!(catch_up(&co, free).await, CaughtUp::Unknown);
+        assert_eq!(git(&co, &["rev-parse", "HEAD"]), old);
+        // Behind, and known to have no script that waits on it.
+        let (d, co, _old, _new) = behind();
+        let origin = d.path().join("origin");
+        git(&origin, &["rm", "-rq", ".agent-fleet"]);
+        git(&origin, &["commit", "-qm", "none"]);
         assert_eq!(catch_up(&co, free).await, CaughtUp::Not);
     }
 

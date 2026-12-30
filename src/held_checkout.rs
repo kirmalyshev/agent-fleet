@@ -100,14 +100,32 @@ pub(crate) fn holds(before: Option<&Look>, now: Option<&Look>) -> Option<(Cause,
     ))
 }
 
-/// Who can end `cause`, for the notice and for `doctor`.
+/// Who can end `cause` and how, for the notice and for `doctor`.
 fn who_clears(cause: Cause) -> &'static str {
     match cause {
         Cause::Process => {
             "Whoever runs it clears this, by ending it or leaving the folder; nobody else ends it"
         }
-        Cause::Branch | Cause::Commits | Cause::Changes | Cause::Stash | Cause::Stopped => {
-            "Whoever left that there clears this; it may be the only copy, so nobody else removes it"
+        Cause::Branch => {
+            "Whoever works on that branch clears this: put the checkout back on the default \
+             branch; its changes may be the only copy, so nobody else removes them"
+        }
+        Cause::Commits => {
+            "Whoever made them clears this: push them on a branch of their own, then put the \
+             default branch back to its remote; they may be the only copy, so nobody else \
+             removes them"
+        }
+        Cause::Changes => {
+            "Whoever left them clears this: commit them on a branch or take them away; they may \
+             be the only copy, so nobody else removes them"
+        }
+        Cause::Stash => {
+            "Whoever left it clears this: commit it on a branch or drop it; it may be the only \
+             copy, so nobody else removes it"
+        }
+        Cause::Stopped => {
+            "Whoever began it clears this: finish or abort it; what it holds may be the only \
+             copy, so nobody else does"
         }
         Cause::Gate => "It clears itself when the gate ends",
         Cause::Unreadable => "The next sweep looks again by itself",
@@ -219,6 +237,22 @@ impl Record {
     }
 }
 
+/// What `doctor` says of a hold by a process, from its own look; `why` is the last sweep's.
+fn working_now(look: Option<&Look>, why: &str) -> String {
+    let Some(look) = look else {
+        return format!("the last sweep saw {why}; what runs in it cannot be read now");
+    };
+    let seen: Vec<String> = look
+        .working
+        .iter()
+        .map(|(pid, name)| format!("{pid} ({name})"))
+        .collect();
+    if seen.is_empty() {
+        return format!("the last sweep saw {why}; now nothing is seen to");
+    }
+    format!("processes work in it: {}", seen.join(", "))
+}
+
 /// The connected checkouts held behind for more than a day, each with what `doctor` says of it.
 pub(crate) async fn long_held(
     data_dir: &Path,
@@ -240,20 +274,10 @@ pub(crate) async fn long_held(
         {
             continue;
         }
-        let mut why = hold.why.clone();
-        if hold.cause == Cause::Process {
-            let look = Look::now(&root).await.unwrap_or_default();
-            let seen: Vec<String> = look
-                .working
-                .iter()
-                .map(|(pid, name)| format!("{pid} ({name})"))
-                .collect();
-            why = if seen.is_empty() {
-                format!("the last sweep saw {why}; now nothing is seen to")
-            } else {
-                format!("processes work in it: {}", seen.join(", "))
-            };
-        }
+        let why = match hold.cause {
+            Cause::Process => working_now(Look::now(&root).await.as_ref(), &hold.why),
+            _ => hold.why.clone(),
+        };
         out.push((
             repo.clone(),
             format!(
@@ -382,6 +406,15 @@ mod tests {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         assert!(old.is_empty());
+    }
+
+    #[test]
+    fn processes_that_cannot_be_read_are_not_said_to_be_gone() {
+        let why = "process 7 (vim) works in it";
+        let unread = working_now(None, why);
+        assert!(unread.contains("cannot be read now"), "{unread}");
+        assert!(!unread.contains("nothing is seen"), "{unread}");
+        assert!(working_now(Some(&Look::default()), why).contains("nothing is seen"));
     }
 
     #[tokio::test]

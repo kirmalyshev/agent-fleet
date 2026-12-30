@@ -1657,6 +1657,8 @@ impl Host {
         let busy = || async { holds(before.as_ref(), Look::now(&root).await.as_ref()) };
         let (cause, why) = match crate::git::catch_up(dir, busy).await {
             crate::git::CaughtUp::Not => return record.free(&root),
+            // It may be held as before: what is recorded stands.
+            crate::git::CaughtUp::Unknown => return,
             crate::git::CaughtUp::Moved { from, to } => {
                 eprintln!("agent-fleet host: {repo}: fast-forwarded {root} from {from} to {to}");
                 return record.free(&root);
@@ -1963,6 +1965,14 @@ mod tests {
         assert!(second.iter().any(|(to, _)| to == LEAD), "{second:?}");
         inside.kill().unwrap();
         inside.wait().unwrap();
+        // git fails to answer: the hold and its time stand.
+        let record = || std::fs::read_to_string(host.cfg.data_dir.join("checkouts-held.json"));
+        let before = record().unwrap();
+        assert!(before.contains("since"), "{before}");
+        git_in(&co, &["remote", "set-url", "origin", "/nowhere"]);
+        git_in(&co, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        host.catch_up("o/r", &co).await;
+        assert_eq!(record().unwrap(), before);
     }
 
     /// #3062: a shell somebody left open does not hold the pull, one that runs something does.

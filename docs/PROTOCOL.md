@@ -3089,7 +3089,7 @@ the host re-reads it each minute.
   it: once a kind of cause (a process, another branch, its own commits, changes, a stash, a
   stopped git operation, a gate, something unread, the pull itself), not again while it lasts or when it comes back within 24 hours, whatever is merged
   meanwhile. Held for more than 24 hours, whatever the causes, it is `doctor`'s `checkout-held`
-  on that machine (`checkouts-held.json` in the data dir; another shape reads as nothing told).
+  on that machine; a look at which git does not say whether it is behind changes nothing (`checkouts-held.json` in the data dir; another shape reads as nothing told).
 - Leftover scratch folders (#2288): each sweep lists the folders under the session's scratch
   root whose agent is not up in `leftover-scratch.tsv` (the host's data dir, mode 0600), with
   what keeps each, and changes nothing. `[sweep] remove_leftover_scratch = true` (the machine's
