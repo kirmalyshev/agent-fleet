@@ -7718,6 +7718,7 @@ mod tests {
         let page = include_str!("../web/src/findings.ts");
         let table = &page[page.find("export const FINDING_PLAIN").unwrap()..];
         let table = &table[table.find(" = {").unwrap()..table.find("\n};\n").unwrap() + 3];
+        let only_you = crate::doctor::ONLY_YOU;
         let harness = format!(
             r#"
 const assert = (ok, name) => {{ if (!ok) throw new Error(name); }};
@@ -7731,6 +7732,8 @@ assert(!you("duplicate") && !you("hung") && !you("hog"), "the fleet's own");
 assert(/restarts nothing/.test(next("hung")), "hung: the host restarts nothing");
 assert(/only when every member is a proven orphan/.test(next("hog")), "hog: only proven orphans");
 assert(you("bug") && you("rotate"), "these need a person");
+const same = Object.keys(FINDING_PLAIN).filter(you).sort().join() === {only_you:?}.sort().join();
+assert(same, "the kinds only a person can fix differ from doctor::ONLY_YOU");
 console.log("ok");
 "#
         );
