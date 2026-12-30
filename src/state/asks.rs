@@ -212,6 +212,19 @@ pub struct Answered {
     pub rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// The `ask.answered` this is, by which a `decision.claimed` names it (#2823); `None`: kept
+    /// before that was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    /// When the person first said that the decision was theirs to make (#2823).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<DateTime<Utc>>,
+    /// What the person said it should be, with that claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_words: Option<String>,
+    /// Who was told of that claim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claimed_to: Vec<String>,
 }
 
 /// A question for a lead that one card to the operator passes on (#1750).
@@ -422,6 +435,10 @@ impl AskState {
                 by: Some((*agent).into()),
                 rule: d.rule.clone(),
                 why: d.why.clone(),
+                event: None,
+                claimed_at: None,
+                claimed_words: None,
+                claimed_to: Vec::new(),
             })),
             (_, AskMove::Answered { agent: Some(_), .. }) => None,
             (AskState::Pending(p), AskMove::Answered { d, at, .. })
@@ -440,6 +457,10 @@ impl AskState {
                     by: None,
                     rule: d.rule.clone(),
                     why: d.why.clone(),
+                    event: None,
+                    claimed_at: None,
+                    claimed_words: None,
+                    claimed_to: Vec::new(),
                 }))
             }
             // The tell of the answer in force may still be acked meanwhile.
@@ -472,6 +493,10 @@ impl AskState {
                 by: None,
                 rule: d.rule.clone(),
                 why: d.why.clone(),
+                event: None,
+                claimed_at: None,
+                claimed_words: None,
+                claimed_to: Vec::new(),
             })),
             (
                 // Pending without words too: the hub refuses to write one ([`BEING_ANSWERED`]), but a
@@ -1520,6 +1545,19 @@ impl State {
 }
 
 impl State {
+    /// Who was told of a claim: the tells of its write, which name the claimed answer in `re`.
+    pub(super) fn note_claim_told(&mut self, answer: &str, to: &str) {
+        let claimed = self.asks.values_mut().find_map(|ask| match ask {
+            AskState::Answered(a) if a.event.as_deref() == Some(answer) => Some(a),
+            _ => None,
+        });
+        if let Some(a) = claimed.filter(|a| a.claimed_at.is_some())
+            && !a.claimed_to.iter().any(|t| t == to)
+        {
+            a.claimed_to.push(to.to_string());
+        }
+    }
+
     /// The fold of the events only asks read: an ask raised, answered or withdrawn, and an
     /// answer held or undone.
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
@@ -1580,9 +1618,26 @@ impl State {
                         (self.asks.get(re)).is_some_and(|a| self.may_answer(w, a.ask()))
                     })
                     && let Some(ask) = self.asks.get_mut(re)
-                    && let Some(next) = ask.next(&AskMove::Answered { d, agent, at: ts })
+                    && let Some(mut next) = ask.next(&AskMove::Answered { d, agent, at: ts })
                 {
+                    if let AskState::Answered(a) = &mut next {
+                        a.event = Some(e.id.clone());
+                    }
                     *ask = next;
+                }
+            }
+            // The first claim counts; one of an answer that is not kept changes nothing.
+            Known::DecisionClaimed(d) if e.actor.kind == ActorKind::Human => {
+                let claimed = self.asks.values_mut().find_map(|ask| match ask {
+                    AskState::Answered(a) if a.event.is_some() && a.event == e.re => Some(a),
+                    _ => None,
+                });
+                if let Some(a) = claimed
+                    && a.by.is_some()
+                    && a.claimed_at.is_none()
+                {
+                    a.claimed_at = Some(ts);
+                    a.claimed_words = d.words.clone();
                 }
             }
             Known::AskWithdrawn(d) => {
@@ -1729,6 +1784,87 @@ mod tests {
             context: None,
             cause: None,
         }
+    }
+
+    /// #2823: `decision.claimed` marks the answer it names, once, and only a lead's.
+    #[test]
+    fn a_claimed_decision_marks_a_leads_answer_once_and_no_other() {
+        let at = |mut e: Event, m: i64| {
+            e.ts = chrono::DateTime::UNIX_EPOCH + chrono::Duration::minutes(m);
+            e
+        };
+        let lead = "agent:h/s/lead";
+        let mut s = State::default();
+        let mut card = agent_ev(Known::AskRaised(AskRaised {
+            addressee: Some(lead.into()),
+            ..raised("which?")
+        }));
+        card.actor.id = "agent:h/s/a".into();
+        let card = at(card.into_event(), 1);
+        s.apply(&card);
+        let mut answer = ev(
+            ActorKind::Agent,
+            Known::AskAnswered(AskAnswered {
+                rule: None,
+                why: None,
+                avoidable: None,
+                answer: "this one".into(),
+                approve: false,
+                approves: None,
+                msg: "m".into(),
+            }),
+        );
+        answer.actor.id = lead.into();
+        answer.re = Some(card.id.clone());
+        let answer = at(answer.into_event(), 2);
+        s.apply(&answer);
+        let claim = |re: &str, kind, m| {
+            let mut claim = ev(kind, Known::DecisionClaimed(Default::default()));
+            claim.re = Some(re.into());
+            at(claim.into_event(), m)
+        };
+        let claimed = |s: &State| s.asks[&card.id].answered().unwrap().claimed_at;
+        let before = s.clone();
+        s.apply(&claim(&card.id, ActorKind::Human, 3));
+        s.apply(&claim("unknown", ActorKind::Human, 3));
+        s.apply(&claim(&answer.id, ActorKind::Agent, 3));
+        assert_eq!(s.asks, before.asks, "none of these names a claim");
+        s.apply(&claim(&answer.id, ActorKind::Human, 4));
+        let first = claimed(&s);
+        assert_eq!(first, Some(at(answer.clone(), 4).ts));
+        s.apply(&claim(&answer.id, ActorKind::Human, 5));
+        assert_eq!(claimed(&s), first);
+
+        // The words come with the claim, and who was told with the tells that name the answer.
+        let tell = |to: &str, re: Option<&str>| {
+            let mut tell = ev(
+                ActorKind::Human,
+                Known::MsgSent(MsgSent {
+                    to: to.into(),
+                    kind: "DECIDE".into(),
+                    reference: "press:p".into(),
+                    text: "t".into(),
+                    closes: Vec::new(),
+                    group: None,
+                    answer_by: None,
+                }),
+            );
+            tell.re = re.map(str::to_string);
+            at(tell.into_event(), 6)
+        };
+        s.apply(&tell("agent:h/s/other", None));
+        s.apply(&tell("agent:h/s/other", Some(&card.id)));
+        s.apply(&tell(lead, Some(&answer.id)));
+        let kept = s.asks[&card.id].answered().unwrap();
+        assert_eq!(kept.claimed_to, [lead]);
+
+        // A snapshot from before the two fields loads.
+        let mut old = serde_json::to_value(kept).unwrap();
+        for field in ["claimed_to", "claimed_words"] {
+            old.as_object_mut().unwrap().remove(field);
+        }
+        let old: Answered = serde_json::from_value(old).unwrap();
+        assert_eq!((old.claimed_words, old.claimed_to), (None, Vec::new()));
     }
 
     #[test]
@@ -3208,6 +3344,10 @@ mod tests {
         let open = s.asks[&raised.id].clone();
         let ask = open.ask().clone();
         let given = |answer: &str, msg: &str, hold: Option<AnswerHold>| Answered {
+            event: None,
+            claimed_at: None,
+            claimed_words: None,
+            claimed_to: Vec::new(),
             rule: None,
             why: None,
             by: None,

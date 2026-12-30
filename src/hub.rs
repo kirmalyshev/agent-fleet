@@ -125,6 +125,8 @@ pub struct Hub {
     /// The machine's settings folder, and what was last read there for the Rules screens.
     machine_dir: Option<PathBuf>,
     rules_read: goals::rules::Readings,
+    /// One "Save" of Rules at a time.
+    saving: Arc<tokio::sync::Mutex<()>>,
     /// The decisions of the log (#2191); `None` while they are being read.
     book: book::ReadingBook,
     /// Commits what the writes leave waiting (#2649); `None`: each write commits itself.
@@ -432,6 +434,7 @@ impl Hub {
             quiet_tells: false,
             machine_dir: None,
             rules_read: Default::default(),
+            saving: Default::default(),
             pane_message_field: false,
         })
     }
@@ -628,6 +631,16 @@ impl Hub {
         self.not_in_fold(&e).map(str::to_string)
     }
 
+    /// With the release's switch off (`on`) every `project.ordered` is taken, as before: the
+    /// fold leaves the order as it is for one that does not move.
+    fn refuses_order(&self, on: bool, e: &event::Event) -> Option<String> {
+        let project = matches!(e.body, event::Body::Known(Known::ProjectOrdered(_)));
+        if project && !on {
+            return None;
+        }
+        self.state.refuses_order(e)
+    }
+
     /// `submit_seen` with no search made: the log is read here where it is needed.
     #[cfg(test)]
     pub fn submit_as(&mut self, raw: &Value, scope: &Scope) -> Result<Accepted, Reject> {
@@ -684,7 +697,7 @@ impl Hub {
         if let Some(why) = self.state.refuses_goal(&e.body) {
             return Err(Reject::Conflict(why));
         }
-        if let Some(why) = self.state.refuses_order(&e.clone().into_event()) {
+        if let Some(why) = self.refuses_order(crate::writers::WRITERS_ON, &e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
         self.refuses_start_text(&e)?;
@@ -1804,23 +1817,28 @@ impl Hub {
             }),
         };
         // A question that waits on an agent is closed for it too: without this it would not
-        // hear (#2823). So are those its reminders reached above it. Once each: not where one of
+        // hear (#2823). So are those its reminders reached above it; an escalated one has passed
+        // the project lead too, though it keeps no trace of that. Once each: not where one of
         // the tells above already goes there.
+        let lead = || self.state.project_lead(&open.project);
         let above = match open.reminder {
-            crate::state::Reminder::Raised { .. } => self.state.project_lead(&open.project),
+            crate::state::Reminder::Raised { .. } => [lead(), None],
             crate::state::Reminder::Escalated { .. } => {
-                self.state.coordinator().map(str::to_string)
+                [self.state.coordinator().map(str::to_string), lead()]
             }
-            _ => None,
+            _ => [None, None],
         };
-        let mut waiting: Vec<String> = self.state.answerer(open).into_iter().chain(above).collect();
-        waiting.dedup();
-        waiting.retain(|a| {
-            *a != to
-                && finder.as_ref() != Some(a)
-                && told_lead.as_ref() != Some(a)
-                && decider.as_ref() != Some(a)
-        });
+        let mut waiting: Vec<String> = Vec::new();
+        for a in (self.state.answerer(open).into_iter()).chain(above.into_iter().flatten()) {
+            let told = a == to
+                || a == open.by
+                || finder.as_ref() == Some(&a)
+                || told_lead.as_ref() == Some(&a)
+                || decider.as_ref() == Some(&a);
+            if !told && !waiting.contains(&a) {
+                waiting.push(a);
+            }
+        }
         let waits_msgs = waiting.iter().map(|agent| {
             tell(
                 agent,
@@ -3146,10 +3164,22 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/retake", post(chats::post_retake))
         .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
-        .route("/board/goals/rules", get(goals::rules::get_rules))
+        .route(
+            "/board/goals/rules",
+            get(goals::rules::get_rules).post(goals::rules::post_rules),
+        )
+        .route("/board/goals/rules/models", post(goals::rules::post_models))
+        .route(
+            "/board/goals/rules/save",
+            post(goals::rules::save::post_save),
+        )
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))
+        .route(
+            "/board/goals/proposals",
+            get(goals::proposals::get_proposals),
+        )
         .route("/board/goals/notes", get(goals::decisions::get_notes))
         .route(
             "/board/goals/decisions",
@@ -9120,6 +9150,19 @@ console.log("ok");
     }
 
     #[test]
+    fn with_the_switch_off_every_order_of_projects_is_taken() {
+        let h = hub();
+        let body = Known::ProjectOrdered(event::ProjectOrdered {
+            project: "shop".into(),
+            before: None,
+        });
+        // No coordinator writes it here, so with the switch on the hub refuses it.
+        let e = Envelope::new(agent("agent:h/s/x"), "p", body).into_event();
+        assert!(h.refuses_order(true, &e).is_some());
+        assert_eq!(h.refuses_order(false, &e), None);
+    }
+
+    #[test]
     fn a_withdrawal_decides_nothing_but_not_anyones_to_write() {
         let mut h = hub();
         let worker = "agent:h/s/worker";
@@ -10547,10 +10590,17 @@ console.log("ok");
                     tell: None,
                     at: None,
                 },
-                vec![other, root],
+                vec![other, root, project],
             ),
         ];
-        for (reminder, hear) in cases {
+        // The project lead: somebody else, the one asked, the one who asks.
+        let leads = [project, other, asker];
+        for ((reminder, mut hear), leads) in
+            (cases.into_iter()).flat_map(|c| leads.map(|l| (c.clone(), l)))
+        {
+            if leads != project {
+                hear.retain(|who| *who != project);
+            }
             let mut h = hub();
             for (who, level) in [
                 (root, Level::RootCoordinator),
@@ -10562,7 +10612,7 @@ console.log("ok");
                 h.submit(&serde_json::to_value(role).unwrap()).unwrap();
                 presence(&mut h, who, Some(AgentState::Idle));
             }
-            h.state.project_leads.insert("p".into(), project.into());
+            h.state.project_leads.insert("p".into(), leads.into());
             let q = serde_json::json!({ "question": "keep it?", "addressee": other });
             let body = Known::AskRaised(serde_json::from_value(q).unwrap());
             let e = Envelope::new(agent(asker), "p", body).task("task:p/1");
@@ -10581,7 +10631,7 @@ console.log("ok");
             let mut expected: Vec<_> = hear.iter().map(|who| (*who, "FYI")).collect();
             expected.push((asker, "ANSWER"));
             expected.sort();
-            assert_eq!(told, expected, "{reminder:?}");
+            assert_eq!(told, expected, "{reminder:?}, project lead {leads}");
         }
     }
 

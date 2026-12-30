@@ -31,7 +31,7 @@ use crate::store::{Standing, Store, UnknownCursor};
 
 mod behind_restart;
 mod comeback;
-pub(crate) use comeback::{waits as comeback_waits, would_come_back_now};
+pub(crate) use comeback::{still_coming, waits as comeback_waits, would_come_back_now};
 mod delivery;
 mod disk;
 mod failures;
@@ -263,6 +263,8 @@ pub(crate) struct Host {
     pub(crate) probe: crate::sweep::Prober,
     /// What a dead tree's retire asks instead of `real_probe`: set by a test only (#2875).
     pub(crate) dead_probe: std::sync::OnceLock<crate::sweep::Prober>,
+    /// The looks at docker of the cleanup's pass (#2882).
+    pub(crate) containers: crate::retire::containers::Looks,
     /// Reads the other instances on this machine, for the idle-tree proof; a test has none.
     pub(crate) others: OthersReader,
     /// The uploaded files not here yet (`files::Fetch`).
@@ -753,6 +755,7 @@ impl Host {
                 crate::sweep::real_probe
             },
             dead_probe: Default::default(),
+            containers: Default::default(),
             others: if cfg!(test) {
                 |_| Box::pin(async { (Ok(Vec::new()), Ok(Default::default()), Ok(Vec::new())) })
             } else {

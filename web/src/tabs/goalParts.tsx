@@ -1,5 +1,5 @@
 // What the Goals tab's pages draw alike (#2166).
-import type {ReactNode} from 'react';
+import {useEffect, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
@@ -11,7 +11,7 @@ import {Token} from '@astryxdesign/core/Token';
 import {ChevronLeft} from 'lucide-react';
 import type {Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
-import type {GoalTask, Pull} from '../goals.ts';
+import type {GoalMark, GoalRow, GoalTask, Pull} from '../goals.ts';
 import {brief, goalAddress, short} from '../goalsView.ts';
 import {TitleStart} from '../StartNew.tsx';
 import {markOf, StateMark, type Mark} from '../StateMark.tsx';
@@ -19,6 +19,18 @@ import {markOf, StateMark, type Mark} from '../StateMark.tsx';
 type Agents = Record<string, {state?: string; since?: string}>;
 export const agentsOf = (board: Board) => board.state.agents as Agents;
 export type Paneof = (agent: string) => string | null;
+
+export const SAYS: Record<Mark & (GoalMark | 'proposed'), string> = {proposed: 'new goal', asking: 'waits for you', working: 'in work', stuck: 'blocked', idle: 'nobody works on it', none: 'no task yet'};
+export const isProposed = (row: GoalRow) => row.waits?.ask === 'accept';
+/** Puts the heading that says `name` at the top, once it is drawn. */
+export function useAtHeading(name?: string) {
+  useEffect(() => {
+    if (!name) return;
+    const drawn = requestAnimationFrame(() => [...document.querySelectorAll('h2, h3, h4, h5, [role=heading]')].find(h => h.textContent === name)?.scrollIntoView());
+    return () => cancelAnimationFrame(drawn);
+  }, [name]);
+}
+export const markedAs = (row: GoalRow) => (isProposed(row) ? ('proposed' as const) : row.mark);
 
 /** Every mark as wide as the others: the working one is smaller, and the text beside it would jump. */
 export const Shape = (p: {state: Mark; label: string}) => (
@@ -46,14 +58,14 @@ export const Section = ({title, end, children}: {title: string; end?: ReactNode;
 export const TALL = {display: 'inline-flex', alignItems: 'center', minHeight: 44, minWidth: 44} as const;
 
 /** The line over a page inside the tab: back, where it is, and what can be done with it. */
-export function Crumb({project, end, goal}: {project?: string; end?: ReactNode; /** The page is one below this goal. */ goal?: string}) {
+export function Crumb({project, end, goal, root = {label: 'Goals', href: '#goals'}}: {project?: string; end?: ReactNode; /** The page is one below this goal. */ goal?: string; /** The list it is under. */ root?: {label: string; href: string}}) {
   const {isMobile} = useAppShellMobile();
   return (
     <HStack gap={2} vAlign="center" wrap="wrap">
       {isMobile ? (
-        <IconButton label={goal ? 'Back to the goal' : 'Back to Goals'} variant="secondary" icon={<Icon icon={ChevronLeft} />} href={goal ? goalAddress(goal) : '#goals'} />
+        <IconButton label={goal ? 'Back to the goal' : `Back to ${root.label}`} variant="secondary" icon={<Icon icon={ChevronLeft} />} href={goal ? goalAddress(goal) : root.href} />
       ) : (
-        <Link href="#goals" color="primary">Goals</Link>
+        <Link href={root.href} color="primary">{root.label}</Link>
       )}
       <StackItem size="fill" style={{minWidth: 0}}>
         {project && <Text color="secondary" wordBreak="break-word">{isMobile ? project : `/ ${project}`}</Text>}

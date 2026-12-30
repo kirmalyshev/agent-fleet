@@ -302,6 +302,7 @@ async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
         probe,
         pr_head,
         eyes.machine,
+        &Default::default(),
         yes,
     )
     .await;

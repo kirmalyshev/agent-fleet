@@ -1302,7 +1302,8 @@ After posting the review comment and before closing the task, record its evidenc
         request: SpawnRequested {
             class: None,
             estimate: None,
-            role: None,
+            // The host's reviewer reads (#2823).
+            role: crate::writers::WRITERS_ON.then(|| "reader".into()),
             branch,
             name,
             agent,

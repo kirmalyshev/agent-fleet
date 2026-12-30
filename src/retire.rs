@@ -27,6 +27,7 @@ use crate::lock::Held;
 use crate::sweep::{Keep, Phrase};
 
 pub(crate) mod bare;
+pub(crate) mod containers;
 use bare::{BarePane, Proof, close_bare, open_window};
 mod kept;
 pub(crate) mod mux_left;
@@ -1900,6 +1901,23 @@ pub fn script_of<'a>(
         })
 }
 
+/// Who judges `tree`, in a checkout of `repo`: its `script`, or the look that stands in for it,
+/// when the tree is proved another repository's (`reviewed::foreign`, #2882). That repository's
+/// hook knows nothing of this one's pull requests.
+pub(crate) async fn judged_by<'a>(
+    script: Option<&'a str>,
+    looks: &'a containers::Looks,
+    state: &crate::state::State,
+    agent: Option<&str>,
+    repo: &str,
+    tree: &Path,
+) -> (Option<&'a str>, Option<&'a containers::Looks>) {
+    if script.is_some() && reviewed::foreign(state, agent, repo, tree).await {
+        return (None, Some(looks));
+    }
+    (script, None)
+}
+
 /// Why `REPO_RETIRE` may not run; None for any other script.
 fn script_refuses(checkout: &Path, script: Option<&str>) -> Option<String> {
     if script != Some(REPO_RETIRE) {
@@ -1978,6 +1996,9 @@ pub struct Plan<'a> {
     pub checkout: &'a Path,
     /// fleet.toml's `retire` hook; None: `git worktree remove` (`run_hook`).
     pub script: Option<&'a str>,
+    /// The tree is another repository's (`judged_by`): its hook was set aside, so the containers
+    /// it might have judged are looked at.
+    pub unhooked: Option<&'a containers::Looks>,
     pub base: &'a str,
     pub patches: &'a Path,
     pub decide_cmd: &'a str,
@@ -2157,6 +2178,7 @@ pub async fn sweep(
         checkout: first,
         base: "origin/main",
         script: None,
+        unhooked: None,
         patches: &patches,
         decide_cmd: "",
         cache: &[],
@@ -2918,6 +2940,11 @@ async fn clear_to_close(
     wt: &str,
     c: &Closing<'_>,
 ) -> std::result::Result<Vec<BarePane>, String> {
+    if let Some(looks) = plan.unhooked
+        && let Err(why) = looks.look(Path::new(wt)).await
+    {
+        return Err(format!("{why}; nothing closed or removed"));
+    }
     let refused = match plan.script {
         Some(REPO_RETIRE) => script_refuses(plan.checkout, plan.script)
             .or_else(|| removal_refuses(wt, plan.reviewer)),
@@ -3046,6 +3073,8 @@ pub struct Clean {
     pub stashed_later: Option<PathBuf>,
     /// The patch of what `git status` did not show whoever said `delete`, and its files (#2960).
     pub hidden: Option<(PathBuf, Vec<String>)>,
+    /// What a tree whose hook was set aside may leave (`containers::Looks::look`).
+    pub unhooked: Option<String>,
     /// Bytes removing the tree freed: measured before, reported only once it is gone.
     pub freed: Option<u64>,
     /// Of `freed`, `cache_freed`, `extra_freed` and `transcripts_freed`, what was measured.
@@ -3125,6 +3154,12 @@ impl Clean {
             }
         }
         if let Some(line) = &self.slot {
+            if !out.is_empty() {
+                out += "; ";
+            }
+            out += line;
+        }
+        if let Some(line) = &self.unhooked {
             if !out.is_empty() {
                 out += "; ";
             }
@@ -3220,6 +3255,11 @@ pub async fn guarded_panes(
         Ready::Kept => Ok((Outcome::Kept, Clean::default())),
         Ready::Refused(why) => Ok((Outcome::Refused(why), Clean::default())),
         Ready::Go => {
+            if let Some(looks) = plan.unhooked
+                && let Err(why) = looks.look(tree).await
+            {
+                return Ok((Outcome::Refused(why), Clean::default()));
+            }
             close_bare(panes, Some(sock), wt, Some(names)).await?;
             finish(plan, wt, decide, &b).await.with_context(|| {
                 format!("the panes are closed but {wt} was not removed; retry with `agent-fleet retire --worktree {wt}`")
@@ -3260,6 +3300,19 @@ async fn finish_leaving(
                 Clean::default(),
             ));
         }
+    };
+    // Before anything is stopped, and again after the look that let a pane close.
+    let unhooked = match plan.unhooked {
+        None => None,
+        Some(looks) => match looks.look(tree).await {
+            Ok(line) => Some(line),
+            Err(why) => {
+                return Ok((
+                    Outcome::Refused(why.then("; nothing removed")),
+                    Clean::default(),
+                ));
+            }
+        },
     };
     let mut extra: Vec<&str> = vec![];
     let mut stashed = None;
@@ -3411,6 +3464,7 @@ async fn finish_leaving(
     // freed anything.
     match tree.try_exists() {
         Ok(false) => {
+            clean.unhooked = unhooked;
             let disk = before.filter(|s| clean.on_disk(tree, s.disk));
             clean.freed = disk.map(|s| s.disk);
             clean.measured = disk.map_or(0, |s| s.measured());
@@ -3998,6 +4052,7 @@ pub async fn hold(
     let plan = Plan {
         checkout,
         script,
+        unhooked: None,
         base,
         patches: &patches,
         decide_cmd: "agent-fleet retire --worktree <path>",
@@ -4793,13 +4848,18 @@ async fn try_here_asking(h: &Here<'_>, silent: &AtomicBool) -> Result<Done> {
                 silent,
             )
     };
+    let looks = containers::Looks::default();
+    let who = Some(sp.request.agent.as_str());
+    let own = script_of(Some(&cfg), &checkout);
+    let (script, unhooked) = judged_by(own, &looks, h.state, who, &repo, Path::new(&wt)).await;
     let cmd = format!("agent-fleet retire {agent}");
     let transcripts =
         crate::transcripts::for_agent_here(&cfg, Some(sp.request.profile.as_str()), &wt);
     let devin = crate::devin::sessions_of(&cfg, Some(sp), &wt);
     let plan = Plan {
         checkout: &checkout,
-        script: script_of(Some(&cfg), &checkout),
+        script,
+        unhooked,
         base: &cfg.base,
         patches: &patches,
         decide_cmd: &cmd,
@@ -4807,7 +4867,7 @@ async fn try_here_asking(h: &Here<'_>, silent: &AtomicBool) -> Result<Done> {
         extra: &extra.take,
         unproven: &extra.kept,
         merged: &merged,
-        reviewer: h.state.reviewer_record(sp),
+        reviewer: h.state.reviewer_record(sp) || unhooked.is_some(),
         own: !sp.request.in_place && !crate::state::borrowed(h.state, sp),
         transcripts: &transcripts,
         devin: &devin,
@@ -4825,8 +4885,7 @@ async fn try_here_asking(h: &Here<'_>, silent: &AtomicBool) -> Result<Done> {
         Ready::Refused(why) => (Outcome::Refused(why), Clean::default()),
         Ready::Go => {
             if h.rule
-                && let Some(why) =
-                    rule_refuses(Path::new(&wt), &merged, h.state.reviewer_record(sp))
+                && let Some(why) = rule_refuses(Path::new(&wt), &merged, plan.reviewer)
             {
                 let why = rule_leaves(&wt, &why);
                 return Ok(Done {
@@ -6086,6 +6145,11 @@ async fn try_path_asking(
             crate::transcripts::for_agent_here(c, maker.map(|s| s.request.profile.as_str()), &wt)
         })
         .unwrap_or_default();
+    let looks = containers::Looks::default();
+    let own = script_of(cfg.as_ref(), &repo);
+    let of = slug.as_deref().unwrap_or_default();
+    let (script, unhooked) = judged_by(own, &looks, h.state, who, of, Path::new(&wt)).await;
+    let reviewer = reviewer || unhooked.is_some();
     let retiring = me;
     if h.rule
         && up.is_some()
@@ -6112,7 +6176,8 @@ async fn try_path_asking(
         };
         let plan = Plan {
             checkout: &repo,
-            script: script_of(cfg.as_ref(), &repo),
+            script,
+            unhooked,
             base: &base,
             patches: &patches,
             decide_cmd: &cmd,
@@ -6148,7 +6213,8 @@ async fn try_path_asking(
         .map_or_else(Vec::new, |c| crate::devin::sessions_of(c, maker, &wt));
     let plan = Plan {
         checkout: &repo,
-        script: script_of(cfg.as_ref(), &repo),
+        script,
+        unhooked,
         base: &base,
         patches: &patches,
         decide_cmd: &cmd,
@@ -6720,6 +6786,7 @@ mod tests {
             Plan {
                 checkout: &self.co,
                 script: Some("x.sh"),
+                unhooked: None,
                 base: "main",
                 patches: &self.patches,
                 decide_cmd: "agent-fleet retire dv-1",
@@ -9740,6 +9807,116 @@ profile = "p"
         }
     }
 
+    #[tokio::test]
+    async fn a_foreign_tree_is_retired_by_name_past_the_hook_of_its_clone() {
+        past_the_hook(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_foreign_tree_is_retired_by_path_past_the_hook_of_its_clone() {
+        past_the_hook(false).await;
+    }
+
+    /// #2882: a tree another repository holds goes past the hook of the clone it stands in. That
+    /// hook judges every other tree, and what the fleet checks itself still keeps this one, with
+    /// the agent's pane up.
+    async fn past_the_hook(by_name: bool) {
+        use containers::tests as docker;
+        const OTHER: &str = "other/lib";
+        // What is there, whose pull request it is, whether the hook is asked, what the answer says.
+        let cases = [
+            ("nothing else", OTHER, false, "may remain"),
+            ("a compose label", OTHER, false, "container web of compose"),
+            ("a stopped mount", OTHER, false, "container web (exited)"),
+            ("the clone's own", "o/r", true, "no merged PR names"),
+            ("no answer", OTHER, true, "no merged PR names"),
+            ("not held there", OTHER, true, "no merged PR names"),
+            ("a new file", OTHER, false, "uncommitted"),
+            ("a process", OTHER, false, "has processes in it"),
+            ("a running mount", OTHER, false, "docker stop web"),
+            ("docker silent", OTHER, false, "docker did not answer"),
+        ];
+        for (case, of, asked, says) in cases {
+            let f = fx();
+            let (mut s, sp, _) = reviewer_in(&f, of);
+            let root = f.co.parent().unwrap().to_path_buf();
+            crate::spawn::tests::refusing_hook(&f.co, &root);
+            docker::DOCKER.set(None);
+            let mut process = None;
+            match case {
+                "a compose label" => {
+                    docker::fake(&root, &[docker::container("web", "running", "", f.wt())])
+                }
+                "a stopped mount" => {
+                    docker::fake(&root, &[docker::container("web", "exited", f.wt(), "")])
+                }
+                "a running mount" => {
+                    docker::fake(&root, &[docker::container("web", "running", f.wt(), "")])
+                }
+                "docker silent" => docker::install(&root, "echo no daemon >&2; exit 1"),
+                "no answer" => std::fs::remove_dir_all(root.join("other.git")).unwrap(),
+                "not held there" => {
+                    let to = root.join("other.git");
+                    let to = to.to_str().unwrap();
+                    sh(&f.co, &["push", "-qf", to, "main:refs/pull/7/head"]);
+                }
+                "a new file" => std::fs::write(f.wt.join("new.txt"), "mine").unwrap(),
+                "a process" => {
+                    // It never leaves, and the whole wait for it is not this test's.
+                    SHORT_LINGER.set(Some(Duration::from_millis(200)));
+                    process = Some(dev_service_tests::Service::start(&f.wt));
+                }
+                _ => {}
+            }
+            unstoppable(&mut s, "agent:h/s/t-1");
+            let (sock, calls) = herdr(&root);
+            let recheck = || None;
+            let d = if by_name {
+                let machine = root.join("machine");
+                std::fs::create_dir(&machine).unwrap();
+                let repos = format!("[repos]\n\"o/r\" = \"{}\"\n", f.co.display());
+                std::fs::write(machine.join("fleet.toml"), repos).unwrap();
+                let mut here = here_with(&f, &s, &sp, sock, &recheck);
+                here.machine = Some(machine);
+                run_here(&here).await
+            } else {
+                // By path the clone is named by its `origin`, and nobody may be up in the tree.
+                reviewed::tests::named_o_r(&f.co);
+                s.agents.clear();
+                s.agents
+                    .insert_away("agent:h/s/t-1".into(), chrono::Utc::now());
+                run_path(&PathArgs {
+                    state: &s,
+                    wt: f.wt(),
+                    host: "h",
+                    decide: None,
+                    machine: None,
+                    data_dir: &root,
+                    rule: false,
+                    given_up: None,
+                    persons_yes: false,
+                    prs: &|_| vec![],
+                })
+                .await
+            };
+            let at = format!("{case}, by name {by_name}: {}", d.text);
+            assert!(d.text.contains(says), "{at}");
+            assert_eq!(root.join("hook-ran").exists(), asked, "{at}");
+            let goes = ["nothing else", "a compose label", "a stopped mount"].contains(&case);
+            assert_eq!(f.wt.exists(), !goes, "{at}");
+            if !goes && !asked {
+                let closed = calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| format!("{c:?}").contains("close"));
+                assert!(!closed, "the pane stays up: {at}");
+            }
+            drop(process);
+            SHORT_LINGER.set(None);
+        }
+    }
+
     /// #2882: an older head of the pull request is under the one it has now, which is fetched
     /// from there; a branch the repository lists proves as well.
     #[test]
@@ -10995,6 +11172,7 @@ profile = "p"
         );
         let plan = Plan {
             script: Some("./x.sh retire --quick"),
+            unhooked: None,
             ..f.plan()
         };
         let got = guarded(&plan, f.wt(), None, WAIT).await;
@@ -13770,6 +13948,7 @@ profile = "p"
     fn no_hook(f: &Fx) -> Plan<'_> {
         Plan {
             script: None,
+            unhooked: None,
             ..f.plan()
         }
     }
@@ -15117,6 +15296,7 @@ pub(crate) mod dev_service_tests {
     fn plain(f: &Fx) -> Plan<'_> {
         Plan {
             script: None,
+            unhooked: None,
             protect: Some(Box::new(|_: &crate::scan::Procs, _: u32| false)),
             ..f.plan()
         }

@@ -1359,6 +1359,7 @@ impl Host {
             rep.kept.extend(pads.kept);
             rep.kept.extend(trep.kept);
             let mut dead_lead_full = crate::sweep::Report::default();
+            self.containers.begin();
             // Dead agents' own worktrees the fleet made (#438): the same due sweep retires
             // each one proved safe, a `removed`/`kept` line apiece in this report — a kept
             // one once, like the target caches'. A broken `[sweep]` is said by the "target
@@ -1567,7 +1568,15 @@ impl Host {
                     let now = Utc::now();
                     let machine = self.cfg.config_dir.as_deref();
                     let reaped = crate::worktree::reap_idle(
-                        repo, at, &own, host, now, probe, pr_head, machine,
+                        repo,
+                        at,
+                        &own,
+                        host,
+                        now,
+                        probe,
+                        pr_head,
+                        machine,
+                        &self.containers,
                     );
                     (reaped.await, size)
                 }

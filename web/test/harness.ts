@@ -147,3 +147,13 @@ export const cutTables = () =>
     const box = table.parentElement!.getBoundingClientRect();
     return box.width > 1 && table.getBoundingClientRect().right > box.right + 1;
   }).length;
+
+/** Opens the menu's folded groups, so that a tab under one can be pressed. */
+export async function unfold(page: Page) {
+  await page.getByRole('link', {name: /^Inbox/}).waitFor();
+  for (const group of [/^Work\b/, /^Health\b/]) {
+    const row = page.getByRole('button', {name: group});
+    // A phone has no side menu: its More page lists them all.
+    if ((await row.count()) && (await row.getAttribute('aria-expanded')) === 'false') await row.click();
+  }
+}

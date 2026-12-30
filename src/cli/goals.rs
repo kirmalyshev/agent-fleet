@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::cli::writes;
 use crate::event::{MAX_REACHED, over_goal_limit};
 use crate::state::{Answers, Asked, Goal, GoalPhase};
 use crate::*;
@@ -264,7 +265,7 @@ fn taken_from(state: &State, me: &str, project: &str, typed: bool) -> &'static s
 }
 
 /// The projects the fleet knows: of a connected repository, of a task, of a goal.
-fn projects<'a>(state: &'a State, repos: &'a [String]) -> BTreeSet<&'a str> {
+pub(super) fn projects<'a>(state: &'a State, repos: &'a [String]) -> BTreeSet<&'a str> {
     let of_tasks =
         (state.tasks.keys()).filter_map(|id| Some(id.strip_prefix("task:")?.split_once('/')?.0));
     (repos.iter().map(|slug| crate::state::task_project(slug)))
@@ -314,7 +315,7 @@ fn apart(a: &str, b: &str) -> usize {
 }
 
 /// The slugs of the repositories connected on this machine.
-fn connected_repos(ctx: &Ctx) -> Result<Vec<String>> {
+pub(super) fn connected_repos(ctx: &Ctx) -> Result<Vec<String>> {
     Ok(match crate::fleet_config::machine_dir(&ctx.cli.instance) {
         Some(dir) => crate::fleet_config::registered(&dir)?.into_keys().collect(),
         None => Vec::new(),
@@ -347,7 +348,7 @@ pub(crate) async fn writers_project(
 }
 
 /// Why a text of `k` is too long for the hub and the fold, with its length and the limit.
-fn too_long(k: &Known) -> Option<String> {
+pub(super) fn too_long(k: &Known) -> Option<String> {
     let (field, max) = over_goal_limit(k)?;
     let chars = |v: &serde_json::Value| v.as_str().map_or(0, |s| s.chars().count());
     let data = serde_json::to_value(k).ok()?;
@@ -469,6 +470,25 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         let said = re.as_deref().unwrap_or("chat");
         let of = (changes.clone(), corrects.clone());
         return decide(ctx, note, said, of, *new_project).await;
+    }
+    if let GoalCmd::Link {
+        goal,
+        url,
+        title,
+        source,
+        remove,
+    } = cmd
+    {
+        let link = writes::NewLink::of(url, title.as_deref(), *source, *remove);
+        return writes::goal_link(ctx, &goal_id(goal), link).await;
+    }
+    if let GoalCmd::Check {
+        goal,
+        version,
+        seen,
+    } = cmd
+    {
+        return writes::goal_check(ctx, &goal_id(goal), *version, seen.as_deref()).await;
     }
     if let GoalCmd::Before { goal, before } = cmd {
         let body = Known::GoalOrdered(GoalOrdered {
@@ -625,7 +645,9 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
             };
             (goal, Known::GoalWaitAdded(wait))
         }
-        GoalCmd::Before { .. } => unreachable!("written above"),
+        GoalCmd::Before { .. } | GoalCmd::Check { .. } | GoalCmd::Link { .. } => {
+            unreachable!("written above")
+        }
         GoalCmd::Waited { wait } => {
             let goal = (state.goals.iter())
                 .find(|(_, g)| g.waits.contains_key(wait))

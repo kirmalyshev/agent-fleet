@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import {fleet} from './fleetFixture.ts';
 import {soon} from './clock.ts';
-import {cutTables, fakeHub, overflow} from './harness.ts';
+import {cutTables, fakeHub, overflow, unfold} from './harness.ts';
 
 let data = fleet();
 const {open} = fakeHub(path => (path === '/board' ? data : undefined));
@@ -26,6 +26,7 @@ test('the tree opens what has agents, folds what is quiet, and a task with a web
 
 test('what a person opened or closed stays so across a refresh and a tab change', () =>
   open('#token=good', {}, async tab => {
+    await unfold(tab);
     await tab.getByRole('link', row(/^Tree\b/)).click();
     await tab.getByText('2 quiet worktrees').click();
     await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').waitFor();
@@ -35,7 +36,9 @@ test('what a person opened or closed stays so across a refresh and a tab change'
     data.state.tasks['task:acme/storefront#421'].title = 'A new title after the refresh';
     await tab.getByText('1 open task needs an owner').click();
     await soon(tab, tab.getByText('A new title after the refresh').waitFor());
+    await unfold(tab);
     await tab.getByRole('link', row(/^Worktrees\b/)).click();
+    await unfold(tab);
     await tab.getByRole('link', row(/^Tree\b/)).click();
     await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').waitFor();
     assert.equal(await tab.getByRole('tree').getByText('payments-reviewer').isVisible(), false);
@@ -43,6 +46,7 @@ test('what a person opened or closed stays so across a refresh and a tab change'
 
 test('a branch clicked twice between two draws keeps the second click', () =>
   open('#token=good', {}, async tab => {
+    await unfold(tab);
     await tab.getByRole('link', row(/^Tree\b/)).click();
     const branch = tab.getByText('fix/418-basket-survives-the-payment-redirect');
     const quiet = tab.getByText('2 quiet worktrees');
@@ -50,7 +54,9 @@ test('a branch clicked twice between two draws keeps the second click', () =>
       await node.click();
       await node.click();
     }
+    await unfold(tab);
     await tab.getByRole('link', row(/^Worktrees\b/)).click();
+    await unfold(tab);
     await tab.getByRole('link', row(/^Tree\b/)).click();
     await tab.getByRole('tree').getByText('payments-reviewer').waitFor();
     assert.equal(await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').isVisible(), false);
@@ -58,6 +64,7 @@ test('a branch clicked twice between two draws keeps the second click', () =>
 
 test('the filter, and what an empty tree says', async () => {
   await open('#token=good', {}, async tab => {
+    await unfold(tab);
     await tab.getByRole('link', row(/^Tree\b/)).click();
     // The Inbox has a Filter box too: typing into it while the tab changes loses the text.
     await tab.getByRole('heading', {level: 1, name: 'Tree'}).waitFor();
@@ -68,6 +75,7 @@ test('the filter, and what an empty tree says', async () => {
   });
   data = {...fleet(), state: {...fleet().state, worktrees: {}, agents: {}, tasks: {}}, worktree_of: {}};
   await open('#token=good', {}, async tab => {
+    await unfold(tab);
     await tab.getByRole('link', row(/^Tree\b/)).click();
     await tab.getByRole('heading', {name: 'No worktrees reported yet'}).waitFor();
   });
@@ -75,13 +83,16 @@ test('the filter, and what an empty tree says', async () => {
 
 test('the worktrees table: paths under ~/, quiet ones built only when opened, open again after a tab change', () =>
   open('#token=good', {viewport: {width: 1440, height: 900}}, async tab => {
+    await unfold(tab);
     await tab.getByRole('link', row(/^Worktrees\b/)).click();
     await tab.getByText('worktree deleted').waitFor();
     await tab.getByText('~/code/deleted-branch-of-the-export-job').waitFor();
     assert.equal(await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').count(), 0);
     await tab.getByText('2 quiet worktrees').click();
     await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').waitFor();
+    await unfold(tab);
     await tab.getByRole('link', row(/^Tree\b/)).click();
+    await unfold(tab);
     await tab.getByRole('link', row(/^Worktrees\b/)).click();
     await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').waitFor();
   }));
@@ -90,6 +101,7 @@ test('Agents and Worktrees link the task and show its title on hover and on focu
   open('#token=good', {viewport: {width: 1440, height: 900}}, async tab => {
     const title = tab.getByRole('tooltip').filter({hasText: 'Keep the basket'});
     for (const nav of [/^Agents\b/, /^Worktrees\b/]) {
+      await unfold(tab);
       await tab.getByRole('link', row(nav)).click();
       const link = tab.getByRole('main').getByRole('link', {name: 'acme/storefront#418'});
       assert.equal(await link.getAttribute('href'), 'https://example.com/acme/storefront/issues/418');
@@ -132,9 +144,11 @@ test('a row with many tasks shows the newest three and folds the rest', () => {
 test('a tree and a worktrees table show red only for what a person must act on', () =>
   open('#token=good', {}, async tab => {
     const red = () => tab.getByRole('main').locator('.astryx-token[data-color="red"]').allTextContents();
+    await unfold(tab);
     await tab.getByRole('link', row(/^Tree\b/)).click();
     await tab.getByRole('tree').getByText('payments-reviewer').waitFor();
     assert.deepEqual(await red(), ['bug']);
+    await unfold(tab);
     await tab.getByRole('link', row(/^Worktrees\b/)).click();
     await tab.getByText('worktree deleted').waitFor();
     // The marks are there to be looked at, and none of them is red.
