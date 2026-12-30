@@ -396,6 +396,32 @@ pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
     write_naming(ctx, me, &repo, pr, reviewer).await
 }
 
+/// Names `reviewer`, whose spawn is asked for and not up, where nobody is named yet: until then
+/// the host would start its own beside it (#2830). An earlier naming stays, as this spawn may
+/// fail. The naming is written again once the agent is up, so a fault here is only said.
+pub(crate) async fn name_the_starting(ctx: &Ctx, me: Actor, repo: &str, pr: u64, reviewer: &str) {
+    let write = async {
+        let s = ctx.state().await?;
+        if (s.open_pr(repo, pr)).is_some_and(|o| o.named_reviewer.is_some()) {
+            return Ok(());
+        }
+        let naming = Known::ReviewerNamed(event::ReviewerNamed {
+            repo: repo.to_string(),
+            pr,
+            reviewer: reviewer.to_string(),
+        });
+        ctx.write_unspooled(&Envelope::new(me, &ctx.cli.project, naming))
+            .await
+            .map(|_| ())
+    };
+    let done: Result<()> = write.await;
+    if let Err(e) = done {
+        eprintln!(
+            "warning: {repo}#{pr}: {reviewer} is named only once it is up, and the host may start its own reviewer before: {e:#}"
+        );
+    }
+}
+
 /// Write `me` naming `reviewer` and confirm that the fold keeps it.
 pub(crate) async fn write_naming(
     ctx: &Ctx,

@@ -4890,14 +4890,18 @@ the kept room only; its seat, tree and run stay. A fetch past its limit answers 
 The refusal names each spawn it keeps room for and since when. `room` keeps memory and disk for the same spawns, one in a given tree included. The host's review
 pass asks for at most one reviewer with a tree of its own per host; the others wait, unsaid, for
 the next pass, which counts it (#2830). While a PR has a named reviewer that may review it and
-is up on any host (idle, working or done; no retire open), the host starts no reviewer of its
+is up on any host (idle, working or done; no retire open), or still starting, the host starts no reviewer of its
 own and hands none the new head: it sends the named one one `REVIEW` tell for that PR and head,
 with what to post, and the review stays `Due` until that post settles it (one per reviewer, PR and
-head: a reviewer named after another is told too). Once is kept in the
+head: a reviewer named after another is told too). One that is starting is told once it is up. It
+counts as starting for 15 minutes from its request, 35 from its `spawn.started` and 5 from its ok
+answer; past that, once its spawn failed, or when its host stopped reporting, it holds nothing back. Once is kept in the
 host's memory, so a restart may say it again. A named reviewer that is gone, blocked, unreadable
 or being retired holds nothing back: the host sees to the review itself and the worker's lead gets
-one `INFO` with why. `spawn --reviews` names its reviewer only once it is up, so a READY in that
-gap still starts the host's own. The machine fleet.toml's `[doctor]` table (`heavy_rss_gb`, default 4, and `heavy_cpu_pct`,
+one `INFO` with why. `spawn --reviews` names its reviewer once its request is
+written where the PR has no named reviewer; over an earlier one only when the new one is up, as the
+spawn may fail. A `--reviews` spawn that waits in the queue names nobody until its retry writes the
+request, so the host starts its own meanwhile. The machine fleet.toml's `[doctor]` table (`heavy_rss_gb`, default 4, and `heavy_cpu_pct`,
 default 200) sets where `agent-fleet doctor` calls an agent or process group `heavy`, `temp_min_mb` (default 500) the smallest temp folder it lists as a `temp` finding (#1179), and its
 `swap_used_gb` (off unless set) the swap in use past which it reports a host (`swap`); `FleetConfig`
 denies unknown fields, so an older build refuses a machine file that carries `[doctor]`: set it only

@@ -1275,14 +1275,15 @@ fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
     );
 }
 
-/// #1268: without `--no-wait` the reviewer is named once the host answers that it is up; a spawn
-/// that failed exits non-zero and leaves the earlier naming.
+/// #2830, #1268: without `--no-wait` the reviewer is named as soon as its spawn is asked for where
+/// nobody is named, else once the host answers that it is up; a spawn that failed exits non-zero
+/// and leaves the earlier naming.
 #[test]
-fn a_waited_reviews_spawn_names_the_reviewer_only_once_it_is_up() {
+fn a_waited_reviews_spawn_names_its_reviewer_over_nobody_at_once_and_over_another_once_up() {
     use std::time::{Duration, Instant};
     let fleet = ReviewHub::start(&[]);
     // Runs the spawn of `agent`, answers it as the host, and returns how it ended.
-    let spawn = |n: u32, name: &str, ok: bool| {
+    let spawn = |n: u32, name: &str, ok: bool, over_another: bool| {
         let agent = format!("agent:h/s/{name}");
         let mut cli = fleet
             .cli()
@@ -1310,6 +1311,14 @@ fn a_waited_reviews_spawn_names_the_reviewer_only_once_it_is_up() {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        // The naming follows the request at once; over an earlier one it must not come.
+        let soon = Instant::now() + Duration::from_secs(10);
+        while fleet.named().is_empty() && Instant::now() < soon {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if over_another {
+            std::thread::sleep(Duration::from_millis(500));
+        }
         let before = fleet.named();
         let answer = if ok {
             serde_json::json!({ "agent": agent, "ok": true, "pane": "w:1", "worktree": "/w" })
@@ -1319,14 +1328,22 @@ fn a_waited_reviews_spawn_names_the_reviewer_only_once_it_is_up() {
         fleet.post(n, "host:h", "spawn.result", answer, Some(&id));
         (before, cli.wait_with_output().unwrap())
     };
-    let (before, out) = spawn(1, "o-one", true);
+    // The first fails while it is the only one named; the next that comes up takes its place.
+    let (before, out) = spawn(1, "o-none", false, false);
+    assert_eq!(before, "agent:h/s/o-none", "named while it starts");
+    assert!(!out.status.success());
+
+    let (before, out) = spawn(2, "o-one", true, true);
     let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(before, "", "named before it was up");
+    assert_eq!(
+        before, "agent:h/s/o-none",
+        "one is named: not before it is up"
+    );
     assert!(out.status.success(), "{err}");
     assert!(!err.contains("is not named"), "{err}");
     assert_eq!(fleet.named(), "agent:h/s/o-one");
 
-    let (_, out) = spawn(2, "o-two", false);
+    let (_, out) = spawn(3, "o-two", false, true);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{err}");
     assert!(err.contains("spawn failed: no pane"), "{err}");

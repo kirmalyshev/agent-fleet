@@ -791,7 +791,10 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         eprintln!("warning: {note}");
     }
     // Named once the agent is up, so a failed spawn replaces no earlier naming; with --no-wait
-    // there is no later moment to do it.
+    // there is no later moment to do it. Where nobody is named, already while it starts.
+    if let (Some((slug, pr)), false) = (&reviews, *no_wait) {
+        super::merges::name_the_starting(ctx, me.clone(), slug, *pr, &agent_id).await;
+    }
     let waited = if *no_wait {
         Ok(())
     } else {
