@@ -43,6 +43,7 @@ mod files;
 mod fonts;
 mod goals;
 mod link;
+mod owed;
 mod panes;
 mod peers;
 mod phones;
@@ -107,6 +108,9 @@ pub struct Hub {
     did: Arc<tokio::sync::Mutex<(crate::did::Tally, i64)>>,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
+    /// While a test holds this, each `/stats` fold waits after it was counted.
+    #[cfg(test)]
+    stats_hold: Arc<tokio::sync::Mutex<()>>,
     /// Events read into `freed` and `did`: a test counts what a second opening reads.
     tally_reads: u64,
     /// What this machine can show of the leads' panes (#1397).
@@ -409,6 +413,8 @@ impl Hub {
             freed: Default::default(),
             did: Default::default(),
             stats_folds: 0,
+            #[cfg(test)]
+            stats_hold: Default::default(),
             tally_reads: 0,
             local: panes::Local::default(),
             remote: Default::default(),
@@ -1233,6 +1239,7 @@ impl Hub {
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         e.ts = now;
@@ -1648,6 +1655,7 @@ impl Hub {
                     text,
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
         };
@@ -2125,6 +2133,7 @@ impl Hub {
                         ),
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     }),
                 );
                 checked(e)
@@ -2291,13 +2300,15 @@ async fn look_at_own_host_forever(hub: Shared) {
     }
 }
 
-/// How often the hub looks for due tasks.
+/// How often the hub looks for due tasks and for questions nobody answered.
 const DUE_POLL: Duration = Duration::from_secs(60);
 
 async fn ring_due_forever(hub: Shared) {
     loop {
         tokio::time::sleep(DUE_POLL).await;
-        hub.lock().unwrap().ring_due(chrono::Utc::now());
+        let (mut hub, now) = (hub.lock().unwrap(), chrono::Utc::now());
+        hub.ring_due(now);
+        hub.remind_owed(now);
     }
 }
 
@@ -2318,6 +2329,7 @@ impl Hub {
                 text: ring.text,
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let mut e = event::Envelope::new(actor, ring.project, tell).task(ring.task);
             e.ts = now;
@@ -2398,6 +2410,7 @@ fn answer_tell(to: &str, reference: &str, kind: &str, text: String) -> Known {
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     })
 }
 
@@ -4165,6 +4178,11 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
         h.stats_folds += 1;
         (h.db.clone(), h.state.clone(), h.quiet_tells)
     };
+    #[cfg(test)]
+    {
+        let hold = hub.lock().unwrap().stats_hold.clone();
+        drop(hold.blocking_lock());
+    }
     let mut fold = stats::Window::new(chrono::Utc::now(), window).quiet(quiet);
     let from = fold.read_from_ms();
     let mut read = |s: &Store| s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| fold.add(e, at));
@@ -5194,6 +5212,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             serde_json::to_value(Envelope::new(actor, "p", body)).unwrap()
         };
@@ -5414,6 +5433,7 @@ mod tests {
                 text: "make it so".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             Envelope::new(from, "p", body).into_event()
         };
@@ -5457,6 +5477,7 @@ mod tests {
                 text: "the operator, on goal:c: accepted it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             Envelope::new(board_operator(), "p", body).into_event()
         };
@@ -5576,6 +5597,7 @@ mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         serde_json::to_value(e).unwrap()
@@ -5620,6 +5642,7 @@ mod tests {
                     text: "a idle".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .re(re)
@@ -5695,6 +5718,7 @@ mod tests {
                     text: "hi".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
         };
@@ -6071,6 +6095,7 @@ mod tests {
                     text: "t".into(),
                     closes: vec![],
                     group: None,
+                    answer_by: None,
                 }),
                 None,
             )
@@ -6942,10 +6967,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("hub.db")).unwrap();
         store
-            .bulk(&(0..60_000).map(task_event).collect::<Vec<_>>())
+            .bulk(&(0..300).map(task_event).collect::<Vec<_>>())
             .unwrap();
         let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
-        let gate = shared.lock().unwrap().stats_gate.clone();
+        let (gate, hold) = {
+            let h = shared.lock().unwrap();
+            (h.stats_gate.clone(), h.stats_hold.clone())
+        };
+        let held = hold.lock().await;
         let app = router_shared(shared.clone(), Tokens::new("tok".into()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -6961,26 +6990,29 @@ mod tests {
                     .unwrap()
             }
         };
+        let folds = || shared.lock().unwrap().stats_folds;
+        let until = async |what: &str, so: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !so() {
+                assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
         let a = tokio::spawn(get(&base));
-        // B goes out only once A's fold holds the gate: it queues there and takes the result.
-        let t = Instant::now();
-        while gate.try_lock().is_ok() {
-            assert!(
-                t.elapsed() < Duration::from_secs(10),
-                "the stats fold never started"
-            );
-            std::thread::yield_now();
-        }
-        let b = get(&base);
+        until("the stats fold never started", &|| folds() == 1).await;
+        // The fold ends only once B is in flight too: B then has a handle on the gate beside
+        // the hub's, this test's and the one A's fold holds, or it runs a fold of its own.
+        let b = tokio::spawn(get(&base));
+        until("the second call never came", &|| {
+            Arc::strong_count(&gate) > 3 || folds() > 1
+        })
+        .await;
+        drop(held);
         let (a, b) = tokio::join!(a, b);
-        for r in [a.unwrap(), b] {
+        for r in [a.unwrap(), b.unwrap()] {
             assert!(r.status().is_success());
         }
-        assert_eq!(
-            shared.lock().unwrap().stats_folds,
-            1,
-            "two callers in flight must run one fold"
-        );
+        assert_eq!(folds(), 1, "two callers in flight must run one fold");
     }
 
     /// #1722: `types` narrows the read, and its cursor works on an event of any type.
@@ -7874,7 +7906,7 @@ mod tests {
         let page = include_str!("../web/src/findings.ts");
         let table = &page[page.find("export const FINDING_PLAIN").unwrap()..];
         let table = &table[table.find(" = {").unwrap()..table.find("\n};\n").unwrap() + 3];
-        let only_you = crate::doctor::ONLY_YOU;
+        let only_you = serde_json::to_string(&crate::doctor::ONLY_YOU).unwrap();
         let harness = format!(
             r#"
 const assert = (ok, name) => {{ if (!ok) throw new Error(name); }};
@@ -7888,8 +7920,9 @@ assert(!you("duplicate") && !you("hung") && !you("hog"), "the fleet's own");
 assert(/restarts nothing/.test(next("hung")), "hung: the host restarts nothing");
 assert(/only when every member is a proven orphan/.test(next("hog")), "hog: only proven orphans");
 assert(you("bug") && you("rotate"), "these need a person");
-const same = Object.keys(FINDING_PLAIN).filter(you).sort().join() === {only_you:?}.sort().join();
-assert(same, "the kinds only a person can fix differ from doctor::ONLY_YOU");
+const rows = Object.keys(FINDING_PLAIN).filter(you).map(k => [k, next(k)]);
+const same = JSON.stringify(rows.sort()) === JSON.stringify({only_you}.sort());
+assert(same, "the kinds only a person can fix, or their words, differ from doctor::ONLY_YOU");
 console.log("ok");
 "#
         );
@@ -8808,6 +8841,7 @@ console.log("ok");
                 text: "press it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent("agent:h/s/a"), "p", body);
             let got = h.submit(&serde_json::to_value(e).unwrap());
@@ -10323,6 +10357,7 @@ console.log("ok");
                 text: "fix it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         {
@@ -10405,6 +10440,7 @@ console.log("ok");
                 text: "theirs".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let task = Envelope::new(agent(&chat), "p", task);
             h.submit(&serde_json::to_value(task).unwrap()).unwrap();
@@ -10500,6 +10536,7 @@ console.log("ok");
                 text: "work".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent(from), "p", body);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -10680,6 +10717,7 @@ console.log("ok");
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent(from), "p", body);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -10732,6 +10770,7 @@ console.log("ok");
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             let e = Envelope::new(agent(from), "p", body);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -10956,6 +10995,7 @@ console.log("ok");
                     text: text.into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             );
             h.submit(&serde_json::to_value(e).unwrap())
@@ -11001,6 +11041,7 @@ console.log("ok");
                 text: "do it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         h.submit(&serde_json::to_value(go).unwrap()).unwrap();
@@ -11041,6 +11082,7 @@ console.log("ok");
                 text: "Already there.".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         h.submit(&serde_json::to_value(done).unwrap()).unwrap();
@@ -11142,6 +11184,7 @@ console.log("ok");
                     text: "t".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             );
             let post = reqwest::Client::new()

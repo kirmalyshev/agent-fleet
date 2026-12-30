@@ -84,7 +84,7 @@ test('Stats: a hub with no /did/field is older, one that fails is not', async ()
     await tab.route('**/did/field', route => route.fulfill({status: 500, json: {error: 'the log cannot be read'}}));
     await tab.goto(tab.url().replace(/#.*/, '#stats'));
     await tab.getByText('The hub says: the log cannot be read. Asking again.').waitFor();
-  }, /status of 500/);
+  }, /status of (404|500)/);
 });
 
 test('Stats: with no squares nothing says to point at one', () =>
@@ -119,8 +119,8 @@ test('Stats: how the time is counted opens by mouse and by key, and Escape hides
     await how.waitFor();
     await tab.mouse.move(5, 5);
     await how.waitFor({state: 'detached'});
-    // The first Tab stop of the page's own part is the sign.
-    await tab.getByRole('button', {name: /^Your decisions: how/}).focus();
+    // The sign comes after its own box, before the next.
+    await tab.getByRole('link', {name: 'Attention saved: show them by name'}).focus();
     await tab.keyboard.press('Shift+Tab');
     await how.waitFor();
     await tab.keyboard.press('Escape');

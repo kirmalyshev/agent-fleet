@@ -20,13 +20,13 @@ for (const [name, options] of [['390', phone], ['1440', wide]] as const) {
       assert.equal(await tasks.getByRole('listitem').count(), 3);
       assert.deepEqual(await overflow(tab), []);
       for (const [title, all, n] of [['Your decisions', 'All 12 decisions', 12], ['Tasks finished', 'All 84 tasks finished', 84], ['Agents’ folders cleaned up', 'All 35 agents’ folders cleaned up', 35], ['Questions settled by agents, not by you', 'All 21 questions and their answers', 21]] as const) {
-        await tab.getByRole('button', {name: all}).click();
+        await tab.getByRole('link', {name: all}).click();
         const list = tab.getByRole('list', {name: title});
         await list.getByRole('listitem').nth(n - 1).waitFor();
         assert.equal(await list.getByRole('listitem').count(), n);
       }
       assert.deepEqual(await overflow(tab), []);
-      await tab.getByRole('button', {name: 'The 8 that asked you'}).click();
+      await tab.getByRole('link', {name: 'The 8 that asked you'}).click();
       assert.equal(await tasks.getByRole('listitem').count(), 8);
       assert.equal(await tasks.getByText(/^asked you · /).count(), 8);
     }));
@@ -34,7 +34,7 @@ for (const [name, options] of [['390', phone], ['1440', wide]] as const) {
   test(`Stats: why a change was sent back is one press away, at ${name} px`, () =>
     hub.open('#tab=stats&token=good', options, async tab => {
       const back = tab.getByRole('list', {name: '52 of them first sent back by another agent'});
-      await back.getByRole('button', {name: 'Why it was sent back'}).first().click();
+      await back.getByRole('link', {name: 'Why it was sent back'}).first().click();
       await back.getByText('The egg is right now, the zero is not.').waitFor();
       await back.getByText('app-lead, 2026-03-22 08:10').waitFor();
       assert.deepEqual(await overflow(tab), []);

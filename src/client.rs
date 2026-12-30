@@ -27,6 +27,26 @@ pub struct Paths {
 
 pub const DEFAULT_INSTANCE: &str = "default";
 
+/// `text` with every command in it naming the fleet `instance`: typed as printed, one without the
+/// name acts on another fleet (#2180). The default fleet's commands stay as they are.
+pub(crate) fn in_fleet(text: &str, instance: &str) -> String {
+    if instance == DEFAULT_INSTANCE {
+        return text.to_string();
+    }
+    // What stands before a command in the texts; prose says "the agent-fleet repository".
+    ["`", ": ", "; ", "TMUX "]
+        .iter()
+        .fold(text.to_string(), |out, before| {
+            let named = format!("{before}agent-fleet --instance {instance} ");
+            // A command that names a fleet already keeps that name alone.
+            out.replace(&format!("{before}agent-fleet "), &named)
+                .replace(
+                    &format!("{named}--instance "),
+                    &format!("{before}agent-fleet --instance "),
+                )
+        })
+}
+
 pub(crate) fn valid_instance_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -2684,6 +2704,7 @@ mod tests {
                 text: "old news".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         tell.ts -= chrono::Duration::days(6);

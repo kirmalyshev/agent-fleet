@@ -5,7 +5,8 @@
 //! with no screen and no `SSH_CONNECTION` (herdr run as a service).
 
 use super::ctx::{Ctx, open_address, open_board, read_token, sign_in_code, signed_in_address};
-use crate::client::{DEFAULT_INSTANCE, Refused};
+use crate::client::Refused;
+pub(crate) use crate::client::in_fleet;
 use crate::event::Level;
 use crate::mux::T3Ledger;
 use crate::state::State;
@@ -91,26 +92,6 @@ pub(crate) fn screen_here() -> bool {
 fn screen(connection: Option<&str>) -> bool {
     let var = |name: &str| std::env::var(name).ok();
     connection.is_none() && !(cfg!(target_os = "linux") && headless(var))
-}
-
-/// `text` with every command in it naming the fleet `instance`: typed as printed, one without the
-/// name acts on another fleet (#2180). The default fleet's commands stay as they are.
-pub(crate) fn in_fleet(text: &str, instance: &str) -> String {
-    if instance == DEFAULT_INSTANCE {
-        return text.to_string();
-    }
-    // What stands before a command in the texts; prose says "the agent-fleet repository".
-    ["`", ": ", "; ", "TMUX "]
-        .iter()
-        .fold(text.to_string(), |out, before| {
-            let named = format!("{before}agent-fleet --instance {instance} ");
-            // A command that names a fleet already keeps that name alone.
-            out.replace(&format!("{before}agent-fleet "), &named)
-                .replace(
-                    &format!("{named}--instance "),
-                    &format!("{before}agent-fleet --instance "),
-                )
-        })
 }
 
 /// `ui` without `--url` or `--text`.

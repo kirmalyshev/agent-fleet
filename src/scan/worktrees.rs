@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 
@@ -373,6 +374,57 @@ pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Option<S
         }
     }
     Some(out)
+}
+
+/// When `tree`'s git admin dir says it was made: its birth time, else the mtime of
+/// `commondir` — a file git writes once at creation and never touches again; the dir's own
+/// mtime shifts as files land beside it and proves nothing. `None` when neither reads.
+pub fn made_at(tree: &str) -> Option<SystemTime> {
+    let gd = worktree_gitdir(tree)?;
+    #[cfg(test)]
+    if let Ok(m) = std::fs::metadata(gd.join(MADE_LONG_AGO)) {
+        return m.modified().ok();
+    }
+    std::fs::metadata(&gd).ok()?.created().ok().or_else(|| {
+        std::fs::metadata(gd.join("commondir"))
+            .ok()?
+            .modified()
+            .ok()
+    })
+}
+
+/// The earliest time anything says `tree` was made: its birth, the `commondir` git writes once
+/// and the first entry of its HEAD reflog. A tree put back from a backup is born anew, and the
+/// other two tell.
+pub(crate) fn first_made(tree: &str) -> Option<SystemTime> {
+    let gd = worktree_gitdir(tree)?;
+    let wrote = std::fs::metadata(gd.join("commondir")).and_then(|m| m.modified());
+    let log = std::fs::read(gd.join("logs/HEAD")).ok().and_then(|log| {
+        let log = String::from_utf8_lossy(&log);
+        // `<old> <new> <name> <<email>> <seconds> <zone>\t<message>`
+        let head = log.lines().next()?.split('\t').next()?;
+        let seconds = head.split_whitespace().rev().nth(1)?.parse().ok()?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+    });
+    [made_at(tree), wrote.ok(), log].into_iter().flatten().min()
+}
+
+#[cfg(test)]
+const MADE_LONG_AGO: &str = "made-long-ago";
+
+/// For a fixture that writes its history in the past: a directory's birth cannot be set.
+#[cfg(test)]
+pub(crate) fn made_long_ago(tree: &std::path::Path) {
+    let days = Duration::from_secs(30 * 24 * 3600);
+    made_then(tree, SystemTime::now() - days);
+}
+
+/// The same for a tree made at `at`: the time of the mark's file.
+#[cfg(test)]
+pub(crate) fn made_then(tree: &std::path::Path, at: SystemTime) {
+    let gd = worktree_gitdir(&tree.to_string_lossy()).unwrap();
+    let mark = std::fs::File::create(gd.join(MADE_LONG_AGO)).unwrap();
+    mark.set_modified(at).unwrap();
 }
 
 #[cfg(test)]

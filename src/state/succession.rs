@@ -598,6 +598,7 @@ pub(crate) mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             self.fold("agent:h/s/boss", body, None).id
         }

@@ -12,7 +12,7 @@ import {BARE} from './chart.tsx';
 
 const ONE_LINE: CSSProperties = {display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 1, overflow: 'hidden', overflowWrap: 'anywhere', minWidth: 0};
 const WHOLE: CSSProperties = {overflowWrap: 'anywhere', minWidth: 0};
-const finger = (narrow: boolean): CSSProperties => (narrow ? {minHeight: 44} : {});
+const finger = (narrow: boolean): CSSProperties => (narrow ? {display: 'inline-flex', alignItems: 'center', minHeight: 44} : {});
 
 /** Where a box or a small number above leads. */
 export const idOf = (kind: string) => `did-${kind}`;
@@ -25,9 +25,7 @@ export function goTo(kind: string) {
 /** A press that opens something on this page, drawn as the links beside it. */
 function Press({label, isOpen, onPress, narrow}: {label: string; isOpen: boolean; onPress: () => void; narrow: boolean}) {
   return (
-    <button type="button" aria-expanded={isOpen} onClick={onPress} style={{...BARE, ...finger(narrow), textAlign: 'start', cursor: 'pointer', textDecoration: 'underline', textUnderlineOffset: 3}}>
-      <Text type="supporting" color="secondary">{label}</Text>
-    </button>
+    <Link type="supporting" color="secondary" hasUnderline href="#stats" aria-expanded={isOpen} style={finger(narrow)} onClick={event => (event.preventDefault(), onPress())}>{label}</Link>
   );
 }
 
@@ -52,7 +50,8 @@ function Row({line, token, narrow}: {line: Line; token: string; narrow: boolean}
   const [isOpen, setOpen] = useState(false);
   const cut = isOpen ? WHOLE : ONE_LINE;
   const toggle = () => setOpen(!isOpen);
-  // A cut text of its own unfolds where it stands; a name with an address is a link.
+  // A cut text of its own unfolds where it stands; a name with an address is a link. Our own
+  // button: the library's holds a short label, not a text that is cut at one line and then wraps.
   const unfold = (child: ReactNode) => (
     <button type="button" aria-expanded={isOpen} onClick={toggle} style={{...BARE, display: 'block', maxWidth: '100%', textAlign: 'start', cursor: 'pointer'}}><span style={{...cut, ...(isOpen && {display: 'block'})}}>{child}</span></button>
   );

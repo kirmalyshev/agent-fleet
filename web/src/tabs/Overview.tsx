@@ -1,14 +1,16 @@
 // The boxes at the top of the Stats tab (#2725): what use the fleet was, seen at once. The words
 // and sums are in `overview.ts`.
+import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {Text} from '@astryxdesign/core/Text';
+import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {Info} from 'lucide-react';
 import type {HTMLAttributes} from 'react';
 import type {Box, Overview} from '../overview.ts';
-import {BARE, TipBox, useTip, type Point} from './chart.tsx';
+import {TipBox, useTip, type Point} from './chart.tsx';
 
 /** `go`: what a press on it opens; absent where its list is not on the page. */
 function BoxCard({box, narrow, tight, point, go}: {box: Box; narrow: boolean; tight: boolean; point: Point; go?: () => void}) {
@@ -30,12 +32,10 @@ function BoxCard({box, narrow, tight, point, go}: {box: Box; narrow: boolean; ti
         </VStack>
       </Card>
       {/* The whole box is the link, under the sign. */}
-      {go && <a href="#stats" aria-label={`${box.name}: show them by name`} onClick={event => { event.preventDefault(); go(); }} style={{position: 'absolute', inset: 0}} />}
+      {go && <Link href="#stats" onClick={event => { event.preventDefault(); go(); }} style={{position: 'absolute', inset: 0}}><VisuallyHidden>{`${box.name}: show them by name`}</VisuallyHidden></Link>}
       {tip && (
-        <button type="button" aria-label={`${box.name}: how we count this`} {...tip}
-          style={{...BARE, position: 'absolute', top: narrow ? 0 : 8, right: narrow ? 0 : 8, width: hit, height: hit, display: 'grid', placeItems: 'center', color: 'var(--color-text-secondary)', cursor: 'pointer'}}>
-          <Info size={16} aria-hidden="true" />
-        </button>
+        <Button label={`${box.name}: how we count this`} isIconOnly variant="ghost" icon={<Info size={16} aria-hidden="true" />} {...tip}
+          style={{position: 'absolute', top: narrow ? 0 : 8, right: narrow ? 0 : 8, width: hit, height: hit}} />
       )}
     </div>
   );
