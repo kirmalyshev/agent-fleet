@@ -11,7 +11,7 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use super::{Orca, Panes};
 use crate::mux::CALL_TIMEOUT;
-use crate::mux::view::{Held, KILLED, Output, base64};
+use crate::mux::view::{Fault, Held, KILLED, Output, Proof, base64};
 
 /// The pause between two reads.
 const EVERY: &str = "1";
@@ -64,8 +64,10 @@ impl View {
         })
     }
 
-    pub(crate) async fn occupied(&self) -> Result<(), String> {
-        let panes = panes(&self.bin).await?;
+    pub(crate) async fn occupied(&self) -> Result<(), Fault> {
+        let panes = panes(&self.bin)
+            .await
+            .map_err(|why| Fault::new(Proof::Unsure, why))?;
         let pane = named(&panes, &self.handle, &self.name)?;
         pane.kind.as_ref().ok_or("the agent left the pane")?;
         Ok(())
@@ -97,7 +99,7 @@ impl View {
         })
     }
 
-    async fn send(&self, text: &str) -> Result<(), String> {
+    async fn send(&self, text: &str) -> Result<(), Fault> {
         if text.is_empty() {
             return Ok(());
         }
@@ -107,16 +109,16 @@ impl View {
             .run(&["terminal", "send", "--terminal", &self.handle, &text])
             .await
             .map(|_| ())
-            .map_err(|_| "Orca did not take the input".into())
+            .map_err(|e| Fault::of_write(&e, "Orca"))
     }
 
-    pub(crate) async fn text(&self, text: &str) -> Result<(), String> {
+    pub(crate) async fn text(&self, text: &str) -> Result<(), Fault> {
         self.send(text).await
     }
 
     /// Always bracketed: Orca does not say whether the program asked, and only an agent is typed
     /// at, which does. No escape of the text can end the bracket early.
-    pub(crate) async fn paste(&self, text: &str) -> Result<(), String> {
+    pub(crate) async fn paste(&self, text: &str) -> Result<(), Fault> {
         if text.len() > MAX_PASTE {
             return Err("the paste is too long for Orca's CLI".into());
         }
@@ -124,7 +126,7 @@ impl View {
         self.send(&format!("\u{1b}[200~{text}\u{1b}[201~")).await
     }
 
-    pub(crate) async fn key(&self, key: &str) -> Result<(), String> {
+    pub(crate) async fn key(&self, key: &str) -> Result<(), Fault> {
         let code = match key {
             "up" => 'A',
             "down" => 'B',
