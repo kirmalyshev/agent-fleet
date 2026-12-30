@@ -176,6 +176,10 @@ pub struct State {
     /// lead: what answers a question it put to its lead (#2714).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lead_told: BTreeMap<String, DateTime<Utc>>,
+    /// The part of `told` that asks for an answer (`TellKind::asks`): what still waits for one
+    /// once its lead asks to retire it (#2891).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asked: BTreeMap<String, DateTime<Utc>>,
     /// The first `READY` each up agent sent in this incarnation: what it delivered. One
     /// implementer, one PR: the hub assigns an implementer that delivered no other task (#457).
     /// Gone when its life ends.
@@ -1705,6 +1709,7 @@ impl State {
         self.reports.remove(agent);
         self.told.remove(agent);
         self.lead_told.remove(agent);
+        self.asked.remove(agent);
         self.delivered.remove(agent);
         self.compactions.remove(agent);
         self.resets.remove(agent);
@@ -2683,6 +2688,9 @@ impl State {
                         || self.chain(&to).contains(&e.actor.id.as_str())
                     {
                         self.lead_told.insert(to.clone(), ts);
+                    }
+                    if crate::event::TellKind::parse(&d.kind).asks() {
+                        self.asked.insert(to.clone(), ts);
                     }
                     self.told.insert(to, ts);
                 }

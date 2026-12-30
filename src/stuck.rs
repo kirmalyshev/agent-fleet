@@ -272,6 +272,19 @@ pub(crate) fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -
     }
 }
 
+/// Whether a prompt of `kind`'s own program stands on `screen` (#2891): a permission or trust
+/// question, or a question it puts to a person. A limit's choice is none.
+pub(crate) fn prompt_open(kind: &str, screen: &str) -> bool {
+    use crate::event::StuckCause::{Account, Quota, RateLimit};
+    let limit = stuck_cause(Some(kind), screen, None, Utc::now())
+        .is_some_and(|c| matches!(c.kind, Quota | RateLimit | Account));
+    let blocking = crate::program::screen::blocking_screen(Some(kind), screen)
+        .is_some_and(|c| c != SWITCH_PICKER_CAUSE);
+    let own = crate::program::screen::prompt_reader(kind)
+        .is_some_and(|read| read(screen) == Some(AgentState::Blocked));
+    !limit && (crate::program::screen::dialog_open(screen) || blocking || own)
+}
+
 /// What a limit notice on a screen says beside the limit already recorded for its agent.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Limit {

@@ -1296,6 +1296,11 @@ impl TellKind {
         (Self::HighLoad, "HIGH-LOAD"),
     ];
 
+    /// A kind that asks for an answer: it waits for one until the reader reports.
+    pub fn asks(self) -> bool {
+        matches!(self, Self::Ask | Self::Question | Self::Blocked)
+    }
+
     /// The wire spelling of a named kind; `Other` has none, so naming it fails the build.
     pub const fn wire(self) -> &'static str {
         let mut i = 0;

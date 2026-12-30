@@ -209,9 +209,15 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     let waiting = up.is_some_and(|a| {
         if ended_rule {
             // `Working` is judged below, as new work.
-            crate::idle::ended_keeps(state, agent, a, chrono::Utc::now())
-                .iter()
-                .any(|k| *k != crate::recommend::Keep::Working)
+            crate::idle::ended_keeps(
+                state,
+                agent,
+                a,
+                chrono::Utc::now(),
+                r.by.starts_with("agent:"),
+            )
+            .iter()
+            .any(|k| *k != crate::recommend::Keep::Working)
         } else {
             crate::idle::waiting_work(state, agent, a)
         }
@@ -333,7 +339,7 @@ async fn prompt_gone(
         return None;
     }
     let agent = &r.agent;
-    host.not_at_prompt(state, agent)
+    crate::idle::not_at_prompt(host, state, agent)
         .await
         .map(|why| format!("{agent}: {why}"))
 }

@@ -3945,6 +3945,11 @@ since the first question, or a time that cannot be read, starts the 10 minutes t
 own typing does not), and a host that began to watch later counts from then. Right before the pane
 closes it reads the prompt on the screen again; nothing is typed or pressed.
 
+**A lead above also retires a resting lead** (#2891): a level keeps no agent that has no open
+task, leads nobody and is not the coordinator, and a tell keeps it only when it asked for an
+answer (`ASK`, `QUESTION`, `BLOCKED`) that has not come. This holds for a lead's `retire` with no
+card alone: the cleanup by itself leaves a resting lead, which may wait for its next work.
+
 A message whose rings twice ended at such a prompt, with nothing done between, is not rung again:
 it stays unread, and rings again once the agent gets past a prompt. A new message rings.
 

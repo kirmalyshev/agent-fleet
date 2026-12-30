@@ -17181,6 +17181,14 @@
           "description": "Asks answered on the board; kept for 24 h after the ack.",
           "type": "object"
         },
+        "asked": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": "The part of `told` that asks for an answer (`TellKind::asks`): what still waits for one\nonce its lead asks to retire it (#2891).",
+          "type": "object"
+        },
         "asks": {
           "additionalProperties": {
             "$ref": "#/$defs/Ask"

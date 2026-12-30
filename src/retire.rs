@@ -4118,8 +4118,8 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     // also of a lead, which needs no --replace-lead for a close of what is no longer its own.
     let replaced = h.state.superseded(&sp.request.agent);
     let standing = standing_lead(h.state, &sp.request.agent);
-    let idle_lead = h.rule
-        && crate::idle::lead_at_prompt_may_go(h.state, &sp.request.agent, chrono::Utc::now());
+    let idle_lead =
+        h.rule && crate::idle::lead_may_go(h.state, &sp.request.agent, chrono::Utc::now());
     if standing && h.replace_lead.is_none() && !idle_lead {
         return Ok(done(
             RetireOutcome::Refused,
