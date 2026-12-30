@@ -76,21 +76,20 @@ pub(super) const AGY: Program = Program {
         // model the agents run.
         gate: Gate::Floors(Floors {
             stale: chrono::Duration::minutes(10),
+            // Plans differ: an account may report its week alone (#2874), or its 5 hours.
+            group: "gemini ",
             windows: &[
                 Floor {
                     window: "gemini 5h",
                     label: "Gemini 5-hour",
                     min_left: 50.0,
                     near_reset: Some(chrono::Duration::minutes(30)),
-                    // An account may report its week alone (#2874).
-                    may_be_absent: Some("gemini "),
                 },
                 Floor {
                     window: "gemini week",
                     label: "Gemini weekly",
                     min_left: 15.0,
                     near_reset: None,
-                    may_be_absent: None,
                 },
             ],
         }),
@@ -527,8 +526,9 @@ mod tests {
         for output in ["{}".to_string(), report(Vec::new())] {
             refused(gate(&output, now), "no agy quota/login report on this host");
         }
-        let none = "agy quota report has no Gemini weekly bucket";
-        refused(of(vec![bucket("5h", 1.0)]), none);
+        // #2876: the 5 hours alone decide too.
+        assert_eq!(of(vec![bucket("5h", 1.0)]), None);
+        let none = "agy quota report has no gemini bucket";
         let other = json!({"status": "SUCCESS", "command": {"data": {"groups": [
             {"name": "Claude and GPT models", "buckets": [bucket("weekly", 1.0)]}
         ]}}});

@@ -903,6 +903,7 @@ pub(crate) async fn run_retire<'a>(
         unproven,
         merged: &super::none_merged,
         reviewer,
+        own: false,
         transcripts,
         devin,
         protect,
