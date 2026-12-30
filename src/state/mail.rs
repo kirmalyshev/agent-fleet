@@ -894,12 +894,13 @@ impl State {
                         && !m.silent()
                         && now - m.since.max(a.since) >= UNREAD_ESCALATE =>
                 {
-                    match a.state {
-                        AgentState::Blocked => "blocked (ring not delivered)".into(),
-                        _ => match untried(id) {
-                            Some(why) => format!("idle (not rung: {why})"),
-                            None => "idle (ring not delivered)".into(),
-                        },
+                    let state = match a.state {
+                        AgentState::Blocked => "blocked",
+                        _ => "idle",
+                    };
+                    match untried(id) {
+                        Some(why) => format!("{state} (not rung: {why})"),
+                        None => format!("{state} (ring not delivered)"),
                     }
                 }
                 AgentState::Blocked | AgentState::Idle | AgentState::Done => continue,
@@ -3647,18 +3648,18 @@ mod tests {
     #[test]
     fn the_letter_says_why_no_ring_was_tried() {
         let now = Utc::now();
-        let mut s = esc_state("idle", 60, now);
-        esc_tell(&mut s, "t1", now);
-        let msg = s.mail["t1"].msg.clone();
-        s.mail.insert("t1".into(), crate::tell::Mail::sent(msg));
-        let held = |_: &str| Some("it waits for a digest".to_string());
-        let got = s.escalations("h", now, false, &held);
-        let text = &got[0].1.text;
-        assert!(
-            text.contains("is idle (not rung: it waits for a digest)"),
-            "{text}"
-        );
-        assert!(!text.contains("not delivered"), "{text}");
+        for state in ["idle", "blocked"] {
+            let mut s = esc_state(state, 60, now);
+            esc_tell(&mut s, "t1", now);
+            let msg = s.mail["t1"].msg.clone();
+            s.mail.insert("t1".into(), crate::tell::Mail::sent(msg));
+            let held = |_: &str| Some("it waits for a digest".to_string());
+            let got = s.escalations("h", now, false, &held);
+            let text = &got[0].1.text;
+            let want = format!("is {state} (not rung: it waits for a digest)");
+            assert!(text.contains(&want), "{text}");
+            assert!(!text.contains("not delivered"), "{text}");
+        }
     }
 
     #[test]
