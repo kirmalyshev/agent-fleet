@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -51,11 +51,18 @@ pub(crate) enum Word {
 }
 
 /// What a page with a name says beside its inputs.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Says {
     /// `sent`: the newest number it has sent; `ended`: up to where each has its end.
-    Name { name: String, sent: u64, ended: u64 },
+    Name {
+        name: String,
+        sent: u64,
+        ended: u64,
+        /// Who opened the page: the hub's word to a host, never the page's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
     /// It knows the end of everything up to `n`, and has sent nothing newer.
     Heard { n: u64 },
 }
@@ -170,6 +177,20 @@ impl<O: PartialEq> Names<O> {
             known: false,
             said,
         })
+    }
+}
+
+/// What a page is told once it gave its name.
+pub(crate) fn named(page: Option<&Joined>) -> String {
+    let known = page.is_some_and(|p| p.known);
+    json!({ "type": "named", "on": page.is_some(), "known": known }).to_string()
+}
+
+/// What the page is told by its writer; never, for one without a name. Cancel safe.
+pub(crate) async fn said_to(page: &mut Option<Joined>) -> Option<String> {
+    match page {
+        Some(page) => page.said.recv().await,
+        None => std::future::pending().await,
     }
 }
 

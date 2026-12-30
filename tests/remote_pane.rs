@@ -985,6 +985,38 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     assert!(ended(&mut page).await["final"].is_null());
     line.mend();
     fleet.offered("the far host is back", before);
+
+    // A page that gave its name: the line goes with its answer on the way, and what it sends
+    // again on the next one is typed once, in order.
+    let named = async |page: &mut Socket, sent: u64| {
+        let name = json!({"type": "name", "name": "tab", "sent": sent, "ended": 0});
+        say(page, name).await;
+        let said = message(page, "named").await;
+        assert_eq!(said["on"], true);
+        said["known"] == true
+    };
+    let mut page = typed_view().await;
+    assert!(!named(&mut page, 0).await);
+    let first = json!({"type": "text", "text": "named-one\r", "n": 1, "after": 0});
+    say(&mut page, first.clone()).await;
+    fleet.until("typed", || got().contains("named-one").then_some(()));
+    let before = fleet.offers();
+    line.cut();
+    ended(&mut page).await;
+    line.mend();
+    fleet.offered("the far host is back again", before);
+    let mut page = typed_view().await;
+    assert!(named(&mut page, 1).await, "the host still knows it");
+    let second = json!({"type": "text", "text": "named-two\r", "n": 2, "after": 0});
+    for mut input in [first, second] {
+        input["kept"] = true.into();
+        say(&mut page, input).await;
+    }
+    while message(&mut page, "typed").await["n"] != 2 {}
+    let typed = got();
+    assert_eq!(typed.matches("named-one").count(), 1, "{typed}");
+    assert!(typed.find("named-one") < typed.find("named-two"), "{typed}");
+
     let mut page = typed_view().await;
 
     // The word goes while the view is open: nothing more is written, and the view ends for the

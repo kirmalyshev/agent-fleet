@@ -1134,6 +1134,27 @@ async fn words_reach_another_machine_only_when_its_host_says_it_types() {
     assert_eq!(next(&mut host).await, text);
     say(&mut host, json!({"type": "typed", "n": 1})).await;
     assert_eq!(next(&mut page).await, json!({"type": "typed", "n": 1}));
+    // A name goes only to a host that said it remembers, and with it who opened the page, which
+    // is not the page's to say.
+    let name = json!({"type": "name", "name": "p", "sent": 1, "ended": 1, "by": "a phone"});
+    say(&mut page, name.clone()).await;
+    let no = next(&mut page).await;
+    assert!(no["type"] == "refused" && no["n"].is_null(), "{no}");
+    let remembers = json!({"type": "remembers"});
+    say(&mut host, remembers.clone()).await;
+    assert_eq!(next(&mut page).await, remembers);
+    say(&mut page, name).await;
+    let got = next(&mut host).await;
+    assert_eq!((&got["name"], &got["by"]), (&json!("p"), &json!("board")));
+    let named = json!({"type": "named", "on": true, "known": false});
+    say(&mut host, named.clone()).await;
+    assert_eq!(next(&mut page).await, named);
+    // What the host never gets is refused under its number: it finds a hole there.
+    say(&mut page, json!({"type": "file", "file": "f", "n": 2})).await;
+    let no = next(&mut page).await;
+    assert_eq!((&no["from"], &no["n"]), (&json!(2), &json!(2)));
+    say(&mut page, json!({"type": "heard", "n": 2})).await;
+    assert_eq!(next(&mut host).await, json!({"type": "heard", "n": 2}));
 
     // Another view of the same host, as after a reconnect: what one view was told holds for no
     // other. Every kind of input is refused under its number, before the host dials and after.

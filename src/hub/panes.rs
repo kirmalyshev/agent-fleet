@@ -33,7 +33,7 @@ use crate::pane_failures::Failures;
 use crate::pane_input::{
     self, Gate, Held, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms,
 };
-use crate::pane_keeper::{Joined, Names, Owner, Real, Says, Word};
+use crate::pane_keeper::{self, Joined, Names, Owner, Real, Says, Word, said_to};
 use crate::program::Program;
 use crate::remote_pane::{Muxes, OrcaPanes, WHO_READS, find, tty_size};
 use crate::state::State;
@@ -505,14 +505,13 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
                 };
                 let Ok(sent @ Sent { .. }) = serde_json::from_str::<Sent>(&text) else {
                     let went = match serde_json::from_str::<Says>(&text) {
-                        Ok(Says::Name { name, sent, ended }) if page.is_none() => {
+                        Ok(Says::Name {
+                            name, sent, ended, ..
+                        }) if page.is_none() => {
                             page = join(&hub, &seat, &target, name, (sent, ended)).await;
                             *named.lock().unwrap_or_else(|e| e.into_inner()) =
                                 page.as_ref().map(|p| (p.line, p.words.clone()));
-                            let said = json!({
-                                "type": "named", "on": page.is_some(),
-                                "known": page.as_ref().is_some_and(|p| p.known),
-                            });
+                            let said = pane_keeper::named(page.as_ref());
                             out.send(Message::Text(said.to_string().into()))
                                 .await
                                 .is_ok()
@@ -625,14 +624,6 @@ async fn join(
     };
     let mut hub = hub.lock().unwrap_or_else(|e| e.into_inner());
     hub.pane_names.join(owner, numbers, hand)
-}
-
-/// What the page is told by its writer; never, for one without a name.
-async fn said_to(page: &mut Option<Joined>) -> Option<String> {
-    match page {
-        Some(page) => page.said.recv().await,
-        None => std::future::pending().await,
-    }
 }
 
 /// One of this machine's own panes, and what each write into it asks first.
