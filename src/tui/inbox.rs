@@ -365,11 +365,13 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
         None => goals_below(app, now, width as usize),
         Some(_) => vec![],
     };
-    let named = is_named_above(app, width as usize);
     let about = (items.get(app.at())).map_or_else(below, |e| {
         let i = match e {
             Entry::Question(i) => i,
-            Entry::Goal(g) => return g.reading(width as usize, named),
+            // Whole, as new words for it are judged by it.
+            Entry::Goal(g) => {
+                return g.reading(width as usize, is_named_above(app, width as usize));
+            }
         };
         let mut l = Vec::new();
         // The row has cut it, so it is whole here.
@@ -377,7 +379,14 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             let whole = Line::styled(i.ask.question.replace('\n', " "), Style::new().bold());
             l.extend(wrap(&whole, width as usize, 0));
         }
-        l.extend(reading(&app.state, i, now, width as usize, false, named));
+        l.extend(reading(
+            &app.state,
+            i,
+            now,
+            width as usize,
+            false,
+            app.of.is_some(),
+        ));
         l
     });
     (

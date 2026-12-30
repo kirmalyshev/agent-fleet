@@ -304,10 +304,9 @@ async fn a_goal_stands_once_over_its_own_questions() {
     let text = "A customer can pay on one page";
     assert!(app.choose(Tab::Goals, "goal:one-page"));
     keys(&mut app, &hub, "⏎").await;
-    // Whole above at 120; cut at 80, so the whole of it is still below.
-    for (w, times) in [(120, 1), (80, 2)] {
+    for w in [120, 80] {
         let shown = drawn(&app, &hub, w, 40);
-        assert_eq!(shown.matches(text).count(), times, "{w}\n{shown}");
+        assert_eq!(shown.matches(text).count(), 1, "{w}\n{shown}");
     }
     // Among all questions the row's goal is said below.
     keys(&mut app, &hub, "1").await;
