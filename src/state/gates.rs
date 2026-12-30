@@ -97,7 +97,120 @@ impl GateRun {
     }
 }
 
+/// The root-cause task a red run opens: one per run, never owned (the coordinator routes it).
+pub(crate) fn red_task(run: &str) -> String {
+    format!("gate-red-{}", run.to_lowercase())
+}
+
+const RED_TITLE: &str = "release gate red at ";
+const RED_ASKS: &str = ": find the root cause";
+
+/// The title of that task.
+pub(crate) fn red_title(sha: &str, lanes: &[String]) -> String {
+    let short = &sha[..sha.len().min(10)];
+    let lanes = if lanes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", lanes.join(", "))
+    };
+    format!("{RED_TITLE}{short}{lanes}{RED_ASKS}")
+}
+
+/// An open root-cause task and the later runs of its gate that passed (#3030). Whether their
+/// commit holds the red one is git's to say, outside the state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RedAgain {
+    pub task: String,
+    pub project: String,
+    pub gate: String,
+    pub run: String,
+    pub sha: String,
+    /// The task says a cause itself: its title was rewritten, or something is linked to it.
+    pub cause_named: bool,
+    /// Oldest first.
+    pub greens: Vec<Green>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Green {
+    pub run: String,
+    pub sha: String,
+    pub at: DateTime<Utc>,
+}
+
 impl State {
+    /// The open tasks of red runs that the same gate has passed since: same project, gate name
+    /// and lane names, ended after the red run began, every lane that was red now green (a
+    /// waived one did not pass). A run the state no longer keeps ([`MAX_GATES`]) is in none.
+    pub fn red_again(&self) -> Vec<RedAgain> {
+        let finished = |g: &GateRun| match g {
+            GateRun::Finished { .. } => Some(g.clone()),
+            GateRun::Running { .. } => None,
+        };
+        let runs: Vec<(&String, GateRun)> = (self.gates.iter())
+            .filter_map(|(id, g)| Some((id, finished(g)?)))
+            .collect();
+        let mut out = Vec::new();
+        for (run, red) in &runs {
+            let GateRun::Finished {
+                gate,
+                project,
+                since,
+                lanes,
+                sha,
+                verdict: GateVerdict::Red,
+                ..
+            } = red
+            else {
+                continue;
+            };
+            let id = format!("task:{project}/{}", red_task(run));
+            let id = self.renamed_to(&id).cloned().unwrap_or(id);
+            let Some(task) = self.tasks.get(&id).filter(|t| !t.state().is_terminal()) else {
+                continue;
+            };
+            let passes = |later: &BTreeMap<String, Lane>| {
+                later.keys().eq(lanes.keys())
+                    && lanes.iter().all(|(name, l)| {
+                        l.result != LaneResult::Red || later[name].result == LaneResult::Green
+                    })
+            };
+            let mut greens: Vec<Green> = (runs.iter())
+                .filter_map(|(other, g)| match g {
+                    GateRun::Finished {
+                        gate: g,
+                        project: p,
+                        lanes,
+                        sha,
+                        verdict: GateVerdict::Green,
+                        at,
+                        ..
+                    } if g == gate && p == project && at > since && passes(lanes) => Some(Green {
+                        run: (*other).clone(),
+                        sha: sha.clone(),
+                        at: *at,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            if greens.is_empty() {
+                continue;
+            }
+            greens.sort_by_key(|g| g.at);
+            let generated = task.title.starts_with(RED_TITLE) && task.title.ends_with(RED_ASKS);
+            out.push(RedAgain {
+                task: id,
+                project: task.project.clone(),
+                gate: gate.clone(),
+                run: (*run).clone(),
+                sha: sha.clone(),
+                cause_named: !generated || !task.links.is_empty(),
+                greens,
+            });
+        }
+        out
+    }
+
     /// The fold of `gate.started`, `gate.lane` and `gate.finished`. A lane or a finish folds
     /// only into a run of its own project that the same actor started: `re` names it.
     pub(super) fn fold_gates(&mut self, e: &Event, k: &Known) {
@@ -302,5 +415,119 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// A finished run of `gate` with these lanes, and for a red one its root-cause task.
+    fn ran(
+        s: &mut State,
+        gate: &str,
+        sha: &str,
+        lanes: &[(&str, LaneResult)],
+        red: bool,
+    ) -> String {
+        let e = ev(
+            ActorKind::Agent,
+            Known::GateStarted(GateStarted { gate: gate.into() }),
+        )
+        .into_event();
+        s.apply(&e);
+        for (name, result) in lanes {
+            s.apply(&lane(&e.id, name, *result, 1));
+        }
+        let verdict = if red {
+            GateVerdict::Red
+        } else {
+            GateVerdict::Green
+        };
+        let done = Known::GateFinished(GateFinished {
+            sha: sha.into(),
+            verdict,
+        });
+        let mut done = ev(ActorKind::Agent, done).re(&e.id).into_event();
+        done.ts = e.ts + chrono::Duration::seconds(1);
+        s.apply(&done);
+        if red {
+            let title = red_title(sha, &[]);
+            let created = Known::TaskCreated(TaskCreated { title, url: None });
+            let project = e.project.clone();
+            let task = format!("task:{project}/{}", red_task(&e.id));
+            s.apply(&ev(ActorKind::Agent, created).task(&task).into_event());
+        }
+        e.id
+    }
+
+    #[test]
+    fn only_a_later_pass_of_the_same_gate_and_lanes_is_a_candidate() {
+        use LaneResult::{Green, Red, Waived};
+        let red = [("ui", Red), ("unit", Green)];
+        let mut s = State::default();
+        ran(
+            &mut s,
+            "release",
+            "aaaaaaa",
+            &[("ui", Green), ("unit", Green)],
+            false,
+        );
+        // Ended before the red run began.
+        let first = &mut s.gates.values_mut().next().unwrap();
+        if let GateRun::Finished { at, .. } = first {
+            *at -= chrono::Duration::hours(1);
+        }
+        let run = ran(&mut s, "release", "bbbbbbb", &red, true);
+        ran(
+            &mut s,
+            "nightly",
+            "ccccccc",
+            &[("ui", Green), ("unit", Green)],
+            false,
+        );
+        ran(&mut s, "release", "ddddddd", &[("unit", Green)], false);
+        ran(
+            &mut s,
+            "release",
+            "eeeeeee",
+            &[("ui", Waived), ("unit", Green)],
+            false,
+        );
+        assert_eq!(s.red_again(), []);
+        let pass = ran(
+            &mut s,
+            "release",
+            "fffffff",
+            &[("ui", Green), ("unit", Green)],
+            false,
+        );
+        let found = s.red_again();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((&found[0].run, found[0].cause_named), (&run, false));
+        let greens: Vec<&String> = found[0].greens.iter().map(|g| &g.run).collect();
+        assert_eq!(greens, [&pass]);
+
+        // A rewritten title says a cause; an ended task is no candidate.
+        let task = found[0].task.clone();
+        s.tasks.get_mut(&task).unwrap().title = "the ui lane raced the server".into();
+        assert!(s.red_again()[0].cause_named);
+        let end = Known::TaskState(TaskStateChanged {
+            state: TaskState::Canceled,
+            reason: None,
+        });
+        s.apply(&ev(ActorKind::Agent, end).task(&task).into_event());
+        assert_eq!(s.red_again(), []);
+    }
+
+    #[test]
+    fn a_gate_with_no_lanes_matches_only_a_run_with_none() {
+        let mut s = State::default();
+        ran(&mut s, "release", "aaaaaaa", &[], true);
+        ran(
+            &mut s,
+            "release",
+            "bbbbbbb",
+            &[("unit", LaneResult::Green)],
+            false,
+        );
+        assert_eq!(s.red_again(), []);
+        ran(&mut s, "release", "ccccccc", &[], false);
+        assert_eq!(s.red_again().len(), 1);
     }
 }

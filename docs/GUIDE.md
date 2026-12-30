@@ -1003,16 +1003,30 @@ git apply <the file>.patch
 
 ### What the fleet did
 
-The Stats tab of the board draws the last 7 days (UTC), a square each, day by day, in one of four
-views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
+The Stats tab of the board covers the last 7 days (UTC). It begins with up to six boxes: the time
+saved (an estimate, see below), the questions agents settled without you, the disk space freed, the
+tasks finished, your decisions on the product, and the goals. The numbers are those of `stats
+--did`; what has not happened has no box. The sign in a box's corner says how it is counted.
+A press on a box goes to its list at the end of the page.
+
+Below, each thing is a square, day by day, in one of four views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
 space cleared (a square is 1 GB, by project only). The first three split by team or by project; a
 team is named after the agent that leads it, and what the log does not say is "not recorded". A
 change is named by its title, else by the task its author held, else by its number. A question's
 text is there only while the Inbox lists it. Under the squares, three tiles open their examples: the
 changes sent back before the merge, each task's time to its first change, and the share of tokens
-from a cheaper model. The page stores none of the rows in the browser.
+from a cheaper model.
 
-<img width="828" alt="The board's Stats tab in the dark theme, with invented figures: 299 changes of the last 7 days as a square each, day by day, coloured by team, and under them three tiles about attention, time and tokens" src="images/stats.png">
+Last, what was done by name: goals, your decisions with your answers, tasks finished, changes
+merged, agents' folders cleaned up, and the questions one agent settled for another. Each list
+shows its newest three; a press opens the rest. "Asked you" stands on a task that had a card for
+you. Tasks that ended with a report and no change are listed again with the report itself:
+some are missed, none is made up, and a task that names a pull request is left out. "Why it was
+sent back" opens the messages that sent a change back, whole, with their senders. A question, an
+answer or a report is cut to one line of 300 characters, without a path or web address at its
+start. The page stores none of these rows in the browser.
+
+<img width="828" alt="The board's Stats tab in the dark theme, with invented figures of 7 days: six boxes (time saved, attention saved, space freed, work done, your decisions, goals), and under them the changes as a square each, day by day, coloured by team" src="images/stats.png">
 
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
@@ -2805,7 +2819,10 @@ so a PR cannot change the rules that route it.
   to spawns on those repositories (each connected in `[repos]`), together with its `match`; with no
   `match` it is their own default, placed before the general one. An older build refuses a
   `fleet.toml` with `repos` in a rule, so set it only once every host that reads the file is updated. A rule's `host` says where the agent runs, for
-  work that needs a particular machine (a simulator, say). A profile can pin its own `host`
+  work that needs a particular machine (a simulator, say). With a list, `host = ["one", "two"]`, a
+  spawn that finds the first over its limits takes another of them, also when it already waits in
+  the queue. With no host named, a spawn stays on the machine you ran it on; when that one is full
+  and another has room, the refusal names it and what to type. A profile can pin its own `host`
   (useful when only one machine has the program or login); the pin is strict unless an explicit
   `--host` overrides it.
 - A profile is one agent program with its arguments, prefix and `cap` (live agents per
@@ -3115,7 +3132,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `panes` | Whether the board on the hub may show the panes of this machine's coordinator and leads, read only: `on <token file>` or `off`. Run it on the machine whose panes they are |
 | `host` | Run the host agent for one herdr session: presence, machine load/memory/disk, replica, doorbell delivery, and spawn requests for this host |
 | `host-install` | Linux, as root, once per host: keep the host's token where its agents cannot read it (see Sealed host token) |
-| `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run |
+| `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run, which the fleet ends once the same gate is green at that commit or a newer one, unless an agent has taken it |
 | `api` | Protocol metadata |
 | `ps` | What every agent is doing, with the memory (RSS) and CPU of its whole process tree as its host last sampled it, a PARKED column for an agent held on a blocker or queued for a resource, and a SEATS table of busy, parked and idle agents per profile and repository |
 | `found` | The agents that run already and the fleet does not know: T3 Code's chats and the programs the hosts' scan sees. It only reads, and prints no text of a chat |

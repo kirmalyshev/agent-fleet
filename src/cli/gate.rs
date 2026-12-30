@@ -7,7 +7,7 @@ use crate::cli::{Cmd, GateCmd};
 use crate::event::{
     Envelope, GateFinished, GateLane, GateStarted, GateVerdict, Known, LaneResult, TaskCreated,
 };
-use crate::state::{GateRun, State};
+use crate::state::{GateRun, State, red_task, red_title};
 
 /// The run `run` names, if it is one this actor started in this project and still running.
 /// An unknown, foreign or finished run is refused here with the reason, since the fold would
@@ -22,23 +22,6 @@ fn running<'a>(s: &'a State, run: &str, project: &str, me: &str) -> Result<&'a G
         GateRun::Finished { .. } => {
             bail!("gate run {run} already finished; a finished run is final")
         }
-    }
-}
-
-/// The root-cause task a red run opens: one per run, never owned (the coordinator routes it).
-pub(crate) fn red_task(run: &str) -> String {
-    format!("gate-red-{}", run.to_lowercase())
-}
-
-fn red_title(sha: &str, lanes: &[String]) -> String {
-    let short = &sha[..sha.len().min(10)];
-    if lanes.is_empty() {
-        format!("release gate red at {short}: find the root cause")
-    } else {
-        format!(
-            "release gate red at {short} ({}): find the root cause",
-            lanes.join(", ")
-        )
     }
 }
 

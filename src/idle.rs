@@ -302,6 +302,34 @@ fn few(all: &[String]) -> String {
     }
 }
 
+/// That tasks `id` held are nobody's now, by name.
+pub(crate) fn given_up(s: &State, id: &str) -> String {
+    let tasks: Vec<String> = crate::work_ended::nobodys(s, id)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    match tasks.len() {
+        0 => "the task it held ended with nobody on it".into(),
+        1 => format!("{}, which it held, is nobody's now", tasks[0]),
+        _ => format!("{}, which it held, are nobody's now", few(&tasks)),
+    }
+}
+
+/// Whether the cleanup by itself leaves `id` for good, as it stands: the fleet did not start it,
+/// a person began the turn that ended at its prompt, or nothing ended its work.
+pub(crate) fn cleanup_leaves(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+    let blocked = s
+        .agents
+        .get(id)
+        .is_some_and(|a| a.state == AgentState::Blocked);
+    !find_spawn(s, id).is_some_and(|sp| !sp.adopted)
+        || match at_prompt(s, id, now) {
+            Some(_) if !s.person_began(id) => false,
+            Some(_) if blocked => true,
+            _ => crate::work_ended::ended(s, id, false).is_err(),
+        }
+}
+
 /// What the `IDLE` of `id` tells `to`: what keeps it, by the list the cleanup judges by, and what
 /// ends it (#3004). `on`: the cleanup may take it, by its repository's settings and its program.
 fn what_keeps(
@@ -374,14 +402,11 @@ fn what_keeps(
             }
             let (what, then) = if why.ends_with(crate::work_ended::MORE) {
                 (
-                    "its work has ended, but its lead gave it more by a tell",
+                    "its work has ended, but its lead gave it more by a tell".into(),
                     "if that is done too",
                 )
             } else {
-                (
-                    "its lead took its task, which is nobody's now",
-                    "if no other work comes",
-                )
+                (given_up(s, id), "if its part is done")
             };
             let missing = cleanup_missing(s, id, to, now);
             return if missing.is_empty() {
@@ -5784,7 +5809,7 @@ mod work_ended_tests {
 
     /// The word of a host, of a person or of another agent says nothing of its work.
     #[test]
-    fn a_task_that_anyone_but_a_lead_took_and_nobody_holds_keeps_it() {
+    fn a_task_nobody_holds_keeps_it_from_the_cleanup_and_not_from_its_lead() {
         for by in ["host:h", "human:board", B] {
             let mut s = fleet();
             assign(&mut s, 2, LEAD, A);
@@ -5796,10 +5821,16 @@ mod work_ended_tests {
             e.re = s.tasks[T].attempt().map(str::to_string);
             s.apply(&e);
             rest(&mut s);
-            assert_ne!(missing(&s), "", "{by}");
             assert!(!taken(&s), "{by}");
             if s.owner_of(T).is_none() {
-                assert!(missing(&s).contains("task:r/1, which it held, is nobody's"));
+                assert_eq!(missing(&s), "", "{by}: its lead says that its part is done");
+                let why = crate::work_ended::ended(&s, A, false).unwrap_err();
+                assert!(
+                    why.contains("task:r/1, which it held, is nobody's"),
+                    "{why}"
+                );
+            } else {
+                assert_ne!(missing(&s), "", "{by}");
             }
         }
     }
@@ -6032,16 +6063,17 @@ mod work_ended_tests {
         assign(&mut took, 2, LEAD, A);
         release(&mut took, 20, LEAD);
         rest(&mut took);
-        assert!(line(&took).starts_with("its lead took its task, which is nobody's now, so"));
         let mut gave = fleet();
         assign(&mut gave, 2, LEAD, A);
         release(&mut gave, 20, A);
         rest(&mut gave);
-        assert!(
-            !line(&gave).contains("the cleanup takes it"),
-            "{}",
-            line(&gave)
-        );
+        for s in [&took, &gave] {
+            assert_eq!(
+                line(s),
+                "task:r/1, which it held, is nobody's now, so the cleanup leaves it; if its part \
+                 is done, retire it, no card needed: agent-fleet retire a"
+            );
+        }
     }
 
     #[test]
@@ -6094,9 +6126,57 @@ mod work_ended_tests {
             assert!(crate::work_ended::ended(&s, A, by_lead).is_ok());
         }
         release(&mut s, 70, B);
-        for by_lead in [true, false] {
-            assert!(crate::work_ended::ended(&s, A, by_lead).is_err());
-        }
+        assert!(crate::work_ended::ended(&s, A, false).is_err());
+        assert!(crate::work_ended::ended(&s, A, true).is_ok(), "its lead's");
+    }
+
+    /// #3010: it gave its task up itself. Its lead's retire goes, the cleanup keeps it; what else
+    /// keeps an agent still does.
+    #[test]
+    fn a_task_it_gave_up_itself_does_not_hold_its_leads_retire() {
+        let gave = || {
+            let mut s = fleet();
+            assign(&mut s, 2, LEAD, A);
+            release(&mut s, 20, A);
+            tree(&mut s, HEAD);
+            rest(&mut s);
+            s
+        };
+        let mut s = gave();
+        assert_eq!(missing(&s), "");
+        assert!(!taken(&s) && cleanup_leaves(&s, A, at(90)));
+        assert_eq!(crate::work_ended::nobodys(&s, A), [T]);
+        // The host's looks before the close.
+        assert_eq!(crate::retire::stale(&s, &asked_by(&s, LEAD)), None);
+        assert!(crate::retire::stale(&s, &asked_by(&s, "host:h")).is_some());
+        // Ended with nobody on it: nothing is left to give on.
+        let mut e = ev(70, "host:h", "task.state", json!({ "state": "completed" }));
+        e.task = Some(T.into());
+        s.apply(&e);
+        assert_eq!(missing(&s), "");
+        assert!(crate::work_ended::nobodys(&s, A).is_empty());
+
+        let mut holds = gave();
+        let mut e = ev(21, LEAD, "task.assigned", json!({ "agent": A }));
+        e.task = Some("task:r/2".into());
+        holds.apply(&e);
+        assert!(
+            missing(&holds).contains("1 open task"),
+            "{}",
+            missing(&holds)
+        );
+        let mut pr = gave();
+        ready(&mut pr);
+        assert!(missing(&pr).contains("is open"), "{}", missing(&pr));
+        let mut job = gave();
+        job.agents.get_mut(A).unwrap().bg_job = true;
+        assert!(missing(&job).contains("job"), "{}", missing(&job));
+        let mut asked = gave();
+        says(&mut asked, 70, LEAD, "ASK", true);
+        assert!(missing(&asked).contains("not answered"));
+        let mut unread = gave();
+        says(&mut unread, 70, B, "ASK", false);
+        assert!(missing(&unread).contains("unread"));
     }
 
     /// The rule's ask of `a`, written at minute 90 by `by`.
@@ -6310,7 +6390,7 @@ mod work_ended_tests {
     }
 
     #[test]
-    fn a_task_given_back_that_nobody_holds_keeps_it() {
+    fn a_task_given_back_that_nobody_holds_keeps_it_from_the_cleanup() {
         let mut dropped = fleet();
         assign(&mut dropped, 2, LEAD, A);
         release(&mut dropped, 20, A);
@@ -6320,7 +6400,7 @@ mod work_ended_tests {
         release(&mut twice, 25, B);
         for mut s in [dropped, twice] {
             rest(&mut s);
-            assert!(missing(&s).contains("no task that ended"));
+            assert_eq!(missing(&s), "", "its lead's retire goes (#3010)");
             assert!(!taken(&s));
         }
     }

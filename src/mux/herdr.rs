@@ -79,7 +79,7 @@ async fn send(sock: &Path, method: &str, params: Value) -> Result<(Value, Sub)> 
 /// tree still lands (#1387).
 fn limit(method: &str) -> std::time::Duration {
     if method == "worktree.create" {
-        std::time::Duration::from_secs(5 * 60)
+        crate::state::START_TREE
     } else {
         super::CALL_TIMEOUT
     }
