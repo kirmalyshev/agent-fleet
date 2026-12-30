@@ -276,6 +276,20 @@ fn a_dry_run_shows_the_successor_and_leaves_nothing_behind() {
     );
     assert!(warned.contains("background shells are unknown"), "{warned}");
 
+    // A profile whose args name no model: it may stand elsewhere, so none is claimed.
+    fleet.spawned(30, "roamer", "away", &tree);
+    let out = fleet.dry(
+        &[
+            &ME[..],
+            &["handoff", "roamer", "--to", "away", "--set", "EXTRA=x"],
+        ]
+        .concat(),
+    );
+    assert!(
+        text(&out.stdout).contains("\nmodel     not known: the profile's args have no --model\n"),
+        "{out:?}"
+    );
+
     // The real one says the same warnings and asks for what the dry run showed.
     let before = fleet.events();
     let log = fleet.machine.with_file_name("real.err");
