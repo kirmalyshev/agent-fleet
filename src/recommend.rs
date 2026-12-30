@@ -50,6 +50,9 @@ pub enum Keep {
     OpenAsk,
     KeptProcess,
     Resource(String),
+    /// Another agent's job, or a gone one's, holds or queues for it in the agent's own tree: a
+    /// retire takes the tree, and stops a detached job there as a leftover (#3066).
+    JobInTree(String),
     /// A standing lead, or anyone who leads an agent that is up (#201, #288).
     Lead,
     /// Tasks its own exit released and nobody has claimed since it came back (#2215).
@@ -70,6 +73,7 @@ impl std::fmt::Display for Keep {
             Self::OpenAsk => write!(f, "an ask of its is open"),
             Self::KeptProcess => write!(f, "it owns a kept process"),
             Self::Resource(r) => write!(f, "holds or queues for {r}"),
+            Self::JobInTree(r) => write!(f, "another's job for {r} is in its tree"),
             Self::Lead => write!(f, "it is a lead"),
             Self::ReleasedByExit(n) => write!(f, "{n} unfinished task(s) its exit released"),
         }
@@ -151,9 +155,12 @@ pub fn keeps(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -
         keep.push(Keep::KeptProcess);
     }
     for r in s.resources.values().filter(|r| r.host == a.host) {
-        let mut seats = r.holder.iter().chain(&r.waiting);
-        if seats.any(|h| s.charges(id, a, h)) {
+        let seats = || r.holder.iter().chain(&r.waiting);
+        if seats().any(|h| s.charges(id, a, h)) {
             keep.push(Keep::Resource(r.resource.clone()));
+        }
+        if seats().any(|h| s.others_seat_in_own_tree(id, a, h)) {
+            keep.push(Keep::JobInTree(r.resource.clone()));
         }
     }
     let level = s.roles.get(id).map(|r| r.level);
@@ -314,6 +321,64 @@ mod tests {
             let gone = charged(Some("agent:h/s/gone"), "/w/a", waits);
             assert_eq!(gone, [false, false], "nobody else is charged");
             assert_eq!(charged(None, "/w/ab", waits), [false, false]);
+        }
+    }
+
+    /// #3066: another's job in an agent's own tree keeps the agent, for its retire would take the
+    /// tree. A reviewer that borrows the tree, or an agent in place, takes none and may go.
+    #[test]
+    fn a_job_of_another_in_its_own_tree_keeps_an_agent() {
+        use crate::state::{Hold, MADE, Resource};
+        let now = Utc::now();
+        // `by`'s job stands in `cwd`; `spawn` is what the request of ID's spawn adds.
+        let kept = |by: &str, cwd: &str, waits: bool, spawn: Option<serde_json::Value>| {
+            let mut s = state(AgentState::Idle, 0, 0, true);
+            if let Some(more) = spawn {
+                let mut req = serde_json::json!({
+                    "name": "a", "agent": ID, "host": "h", "session": "s", "repo": "o/r",
+                    "branch": "b", "profile": "p", "brief": "", "why": "t"
+                });
+                let more = more.as_object().unwrap().clone();
+                req.as_object_mut().unwrap().extend(more);
+                let req = serde_json::from_value(req).unwrap();
+                let sp = crate::state::Spawn::requested(req, "host:h".into(), "e".into(), now);
+                s.spawns.insert("e".into(), sp);
+            }
+            let seat = Hold {
+                pid: 7,
+                started: None,
+                cwd: Some(cwd.into()),
+                scope: None,
+                since: now,
+                agent: Some(by.into()),
+            };
+            let (holder, waiting) = match waits {
+                true => (None, vec![seat]),
+                false => (Some(seat), vec![]),
+            };
+            let r = Resource {
+                host: "h".into(),
+                resource: "heavy".into(),
+                holder,
+                waiting,
+            };
+            s.resources.insert("h:heavy".into(), r);
+            let all = keeps(&s, ID, &s.agents[ID], now);
+            assert!(!all.contains(&Keep::Resource("heavy".into())) || by == ID);
+            all.contains(&Keep::JobInTree("heavy".into()))
+        };
+        let gone = "agent:h/s/gone";
+        for waits in [false, true] {
+            assert!(kept(gone, "/w/a/x", waits, None));
+            assert!(kept(gone, "/w/a", waits, Some(serde_json::json!({}))));
+            assert!(!kept(ID, "/w/a", waits, None), "its own is charged to it");
+            assert!(!kept(gone, "/w/ab", waits, None), "beside its tree");
+            let borrows = serde_json::json!({
+                "worktree": "/w/a", "why": format!("x READY o/r#1 at {}; {MADE}", "a".repeat(40))
+            });
+            assert!(!kept(gone, "/w/a", waits, Some(borrows)), "a borrowed tree");
+            let in_place = serde_json::json!({ "in_place": true });
+            assert!(!kept(gone, "/w/a", waits, Some(in_place)), "in place");
         }
     }
 

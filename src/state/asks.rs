@@ -1491,14 +1491,27 @@ impl State {
     pub fn charges(&self, id: &str, a: &Agent, seat: &Hold) -> bool {
         match &seat.agent {
             Some(by) => self.now_named(by) == id,
-            None => seat.cwd.as_deref().is_some_and(|c| {
-                worktree_of(self, a).is_some_and(|(_, w)| {
-                    let tree = &w.state.path;
-                    c.strip_prefix(tree.as_str())
-                        .is_some_and(|r| r.is_empty() || r.starts_with('/'))
-                })
-            }),
+            None => self.runs_in_tree_of(a, seat),
         }
+    }
+
+    /// Whether a seat of another agent, or of one that is gone, is in the tree a retire of `id`
+    /// would take: the tree is not to go from under it (#3066). A reviewer that borrows its
+    /// author's tree, and an agent in place, leave theirs standing.
+    pub fn others_seat_in_own_tree(&self, id: &str, a: &Agent, seat: &Hold) -> bool {
+        let stays = |sp: &Spawn| sp.request.in_place || borrowed(self, sp);
+        !self.charges(id, a, seat)
+            && self.runs_in_tree_of(a, seat)
+            && !find_spawn(self, id).is_some_and(stays)
+    }
+
+    fn runs_in_tree_of(&self, a: &Agent, seat: &Hold) -> bool {
+        seat.cwd.as_deref().is_some_and(|c| {
+            worktree_of(self, a).is_some_and(|(_, w)| {
+                c.strip_prefix(w.state.path.as_str())
+                    .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            })
+        })
     }
 
     /// Whether answering `ask` unblocks work: a host's escalation (a stall only a person can
