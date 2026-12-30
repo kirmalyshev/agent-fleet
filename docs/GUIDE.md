@@ -2135,7 +2135,8 @@ task (`#tasks/task=<id>`), worktree (`#worktrees/<key>`) or resource (`#resource
 address that names something no longer there says so.
 Tasks calls a task nobody started "Not started" and shows the open ones and the last week's failures;
 **Show ended** adds the others that ended. On Kanban a lead's card names the goal it leads. Findings says of each kind what it means and
-who does what, with the program's own text of each finding behind **Details**. Agents' CPU and memory
+who does what in one line; **Details** under a finding holds the rest of that kind's words and the
+program's own text of it. Agents' CPU and memory
 are on Hosts, and there too the hub's "events in the log" and "followers" are behind **Details**.
 Worktrees lists above the trees what only you can decide, each with the last agent that had the
 folder, that agent's goal and what removing it would lose ("not known" where the host's counts do not

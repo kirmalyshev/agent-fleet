@@ -68,9 +68,9 @@ test('the sweep’s own keeping is on purpose; what it could not do, and a reaso
 test('what would be lost is the host’s counts, and never nothing', () => {
   const tree = (counts: object) => ({state: {agents: {}, worktrees: {'studio:/w': {state: counts}}}, worktree_of: {}}) as unknown as Fleet;
   const lost = (reason: string, f: Fleet) => keptItems([record('/w', reason)], f, NOW)[0].lost;
-  assert.equal(lost('unpushed', tree({unpushed: 2, dirty: 0})), '2 commits nowhere else');
-  assert.equal(lost('dirty', tree({unpushed: 1, dirty: 3})), '1 commit nowhere else, 3 files not committed');
-  assert.equal(lost('dirty', tree({unpushed: 0, dirty: 0})), 'not known: the host’s last report counts nothing');
-  assert.equal(lost('has_ignored_files', tree({dirty: 1})), '1 file not committed, the rest not known: ignored files are not counted');
-  assert.equal(lost('dirty', fleet), 'not known: the host does not report this folder');
+  assert.equal(lost('unpushed', tree({unpushed: 2, dirty: 0})), 'Would be lost: 2 commits nowhere else');
+  assert.equal(lost('dirty', tree({unpushed: 1, dirty: 3})), 'Would be lost: 1 commit nowhere else, 3 files not committed');
+  assert.equal(lost('dirty', tree({unpushed: 0, dirty: 0})), 'What would be lost is not known: the host’s last report counts nothing');
+  assert.equal(lost('has_ignored_files', tree({dirty: 1})), 'Would be lost: 1 file not committed. The rest is not known: ignored files are not counted.');
+  assert.equal(lost('dirty', fleet), 'What would be lost is not known: the host does not report this folder');
 });

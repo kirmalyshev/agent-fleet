@@ -106,11 +106,12 @@ export function findingPlain(kind: string): Plain {
   return {who: words[0], next: words[1], you: !!words[2]};
 }
 
-/** What a finding means and who does what, in one line: the first sentence of its words. */
-export function findingLine(kind: string): string {
+/** A kind's words in two: `line`, the first sentence and who does what, and `rest`, every
+ * sentence after it. */
+export function findingParts(kind: string): {line: string; rest: string} {
   const {who, next} = findingPlain(kind);
   const first = /^.*?\.(?=\s|$)/.exec(next)?.[0] ?? next;
-  return who ? `${first.slice(0, -1)}. Handled by ${who}.` : first;
+  return {line: who ? `${first} Handled by ${who}.` : first, rest: next.slice(first.length).trim()};
 }
 
 /** The plain words cut at their backticks: every odd part is code. */

@@ -59,7 +59,7 @@ const From = ({item}: {item: Item}) => (
       {'Goal: '}
       {item.goal ? <Link type="supporting" hasUnderline href={goalAddress(item.goal.id)}>{headed(item.goal.text).head}</Link> : 'no record'}
     </Text>
-    <Text type="supporting" wordBreak="break-word">{`Would be lost: ${item.lost}`}</Text>
+    <Text type="supporting" wordBreak="break-word">{item.lost}</Text>
   </VStack>
 );
 

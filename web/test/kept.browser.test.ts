@@ -23,7 +23,7 @@ for (const width of [390, 1440])
       // Each of the operator's says who had it, its goal and what would go with it.
       const first = tab.locator('[data-kept]').first();
       await first.getByText('Last agent: no record').waitFor();
-      await first.getByText(/^Would be lost: /).waitFor();
+      await first.getByText(/^What would be lost is not known: /).waitFor();
       // The other lists are one line a reason, and open to 20 paths at a time.
       const line = tab.getByRole('button', {name: /^Files git cannot judge.*: 102/});
       // A row of the operator's gives its commands only when it is opened.

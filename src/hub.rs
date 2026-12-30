@@ -7156,6 +7156,33 @@ mod tests {
         let spawn =
             crate::state::Spawn::requested(asked, "you".into(), "p".into(), chrono::Utc::now());
         hub.state.spawns.insert("s1".into(), spawn);
+        // One task under a goal each, the second held under the name it had then.
+        let by_you = |n: u8, task: Option<&str>, ty: &str, data: Value| {
+            serde_json::from_value(json!({"id": format!("01J0000000000000000000001{n}"),
+                "v": 1, "ts": "2026-03-02T10:00:00Z",
+                "actor": {"kind": "human", "id": crate::event::BOARD_ACTOR},
+                "project": "p", "task": task, "type": ty, "data": data}))
+            .unwrap()
+        };
+        let mut n = 0;
+        for (goal, task, agent) in [
+            ("goal:one", "task:t1", "agent:h/s/up"),
+            ("goal:two", "task:t2", "agent:h/s/old"),
+        ] {
+            for (task, ty, data) in [
+                (
+                    None,
+                    "goal.created",
+                    json!({"goal": goal, "project": "p", "text": goal}),
+                ),
+                (Some(task), "task.created", json!({"title": "a task"})),
+                (Some(task), "task.assigned", json!({"agent": agent})),
+                (Some(task), "task.goal", json!({"goal": goal})),
+            ] {
+                n += 1;
+                hub.state.apply(&by_you(n, task, ty, data));
+            }
+        }
         hub.state
             .renamed
             .insert("agent:h/s/old".into(), "agent:h/s/new".into());
@@ -7191,6 +7218,15 @@ mod tests {
             (Some("agent:h/s/new".into()), Some("agent:h/s/old".into()))
         );
         assert!(of("/w/c").get("agent").is_none(), "no record, no field");
+        assert_eq!(
+            of("/w/a")["goal"],
+            json!({"id": "goal:one", "text": "goal:one"})
+        );
+        assert_eq!(
+            of("/w/b")["goal"],
+            json!({"id": "goal:two", "text": "goal:two"})
+        );
+        assert!(of("/w/c").get("goal").is_none());
     }
 
     /// #774: `/board` carries the first paint; a write must still show on the very next read.

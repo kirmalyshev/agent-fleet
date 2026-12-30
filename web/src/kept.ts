@@ -96,9 +96,10 @@ function wouldLose(tree: {unpushed?: number; dirty?: number} | undefined, why: s
   const counts = [
     tree?.unpushed ? `${plural(tree.unpushed, 'commit')} nowhere else` : '',
     tree?.dirty ? `${plural(tree.dirty, 'file')} not committed` : '',
-  ].filter(Boolean);
-  const unknown = !tree ? 'the host does not report this folder' : (UNCOUNTED[why] ?? (counts.length ? '' : 'the host’s last report counts nothing'));
-  return [...counts, unknown && `${counts.length ? 'the rest' : ''}${counts.length ? ' ' : ''}not known: ${unknown}`].filter(Boolean).join(', ');
+  ].filter(Boolean).join(', ');
+  const unknown = !tree ? 'the host does not report this folder' : (UNCOUNTED[why] ?? (counts ? '' : 'the host’s last report counts nothing'));
+  if (!unknown) return `Would be lost: ${counts}`;
+  return counts ? `Would be lost: ${counts}. The rest is not known: ${unknown}.` : `What would be lost is not known: ${unknown}`;
 }
 
 const quoted = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`;
