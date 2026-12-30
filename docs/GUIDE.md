@@ -1287,8 +1287,8 @@ from Homebrew's `flock` formula), and end it to release.
 
 ### Before you go back to an older version
 
-An older program does not know what a newer one let you write. Before you go back to 0.1.10 or
-older:
+An older program does not know what a newer one let you write. `agent-fleet prepare-downgrade`
+says for every key which versions refuse it. Before you go back to 0.1.10 or older:
 
 - Run `agent-fleet rules --undo --all` if you ever ran `rules --take`
   ([your own rules](#your-own-rules-and-the-programs)).
@@ -1300,6 +1300,10 @@ older:
   mode` (also under `[merge.repos]`), `[review] also`, `readers` and `one_more_for`, `[tells]
   quiet_to_leads`, `[coordinator] force_lead_handover`, `[classes]`, `[roles]`, `[decide]`.
   0.1.10 refuses a file that has any of them.
+
+0.1.11 and 0.1.12 know all of these. They refuse `[widen]` and `[profiles.<name>.widen]`, as every
+older version does: take those out before you go back to 0.1.12 or older. Going back to 0.1.12
+only, take out just those, by hand: `prepare-downgrade --apply` also takes out what 0.1.12 reads.
 
 If one stays in the machine's file, no agent starts: `spawn` refuses, and its error names the
 setting. With `[merge] mode` no merge goes through either. With `[tells] quiet_to_leads` or
@@ -2499,9 +2503,29 @@ A new fleet's Inbox also lists **First steps**: this machine reports, a reposito
 the coordinator is up, the first agent has been started. The first open step shows the command for it.
 A step stays ticked once the log has it, and the list is gone for good when all four are.
 
-On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
-More. More lists the other tabs with their counts, then sign out and the live status; light or
-dark is the button on the page's title line, beside Start new. A phone also has its own look: neutral
+The menu at the left lists Inbox, Goals, Panes, Agents and Rules; the other tabs are folded under
+**Work** and **Health**, and the group of the tab you are on stays open. Only the Inbox has a number.
+A red dot says that there is something to look at: a goal that does not move or has no lead, a
+blocked agent or task, a finding only you can fix.
+
+**Rules** (`#rules`) is one table of every project with a goal or open work: who says yes to a merge there,
+who decides what a user sees, a deploy and the shared test server, and who leads it. A project that
+cannot be read says why in its own row. A project's name opens its own screen, `#rules/<project>`
+(`#goals/rules/<project>` opens it too). The models each role starts on stand once
+under the table, the same in every project; a repository that sets one itself is named there with
+its file.
+
+Work an agent proposes waits under **Proposed by agents** at the end of the Inbox, the newest three
+and how many more each project has, outside the Inbox's number: nothing waits for it. **Start it as
+a goal** opens its words to change, then **Start** makes the goal with your yes and tells the
+coordinator to give it a lead; **Drop the goal** drops it again while no lead has it; the proposal stays decided. **No** turns it down.
+The same cards are on the project's page of proposals. A project named on a card opens its goals.
+Both presses are off until a later release.
+
+On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Goals, Coordinator,
+Panes and More. More lists Rules, then the other tabs under Work and Health, then sign out and the
+live status; light or dark is the button on the page's title line, beside Start new. A phone also has
+its own look: neutral
 greys, the system font and larger controls.
 
 The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question, per
@@ -2960,11 +2984,13 @@ any profile, and then needs `--reason` too.
    named with one of the two commands above.
 5. **Check and merge.** `agent-fleet merge` runs the repository's gate, then squash-merges. A
    red gate makes `merge` refuse and print the gate's output; the lead sends the agent back to
-   step 3. Two settings you write into `fleet.toml` yourself ask for more, and version 0.1.10 and
-   older refuse a file that has either: `[review] readers = 2` wants posted reviews of that many
-   agents ([PROTOCOL](PROTOCOL.md#what-a-repository-adds-to-the-check)), and `[merge] mode` can ask
-   for your yes, or keep the fleet from merging at all
-   ([PROTOCOL](PROTOCOL.md#who-says-yes-to-a-merge)).
+   step 3. Two settings you write into `fleet.toml` yourself ask for more: `[review] readers = 2`
+   wants posted reviews of that many agents
+   ([PROTOCOL](PROTOCOL.md#what-a-repository-adds-to-the-check)), and `[merge] mode` can ask for
+   your yes, or keep the fleet from merging at all
+   ([PROTOCOL](PROTOCOL.md#who-says-yes-to-a-merge)). Version 0.1.10 and older refuse a file with
+   `[merge] mode`, but ignore `[review] readers`, so a merge run there goes on one lead's word:
+   run merges on a host with 0.1.11 or newer.
 6. **Retire.** Closing an agent's task lets the cleanup close its pane and remove its worktree.
    An agent that has stood at its program's permission prompt for 10 minutes, with no open task
    and nothing that is not pushed, goes too: nothing it was sent can reach it there. Where you

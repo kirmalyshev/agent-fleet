@@ -68,7 +68,7 @@ pub struct Link {
 }
 
 /// Only a web address: the board shows it as a link.
-fn web_address(url: &str) -> bool {
+pub(crate) fn web_address(url: &str) -> bool {
     ["http://", "https://"]
         .iter()
         .any(|s| url.strip_prefix(s).is_some_and(|rest| !rest.is_empty()))

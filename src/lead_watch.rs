@@ -6,6 +6,9 @@
 //! The same pass rings the coordinator about work for a free lead (`lead_advice::offers`, #2576),
 //! once per free stretch of a lead: `lead_offers.json` holds what it was told. While no host has
 //! room nothing is said, and the stretch is not used up.
+//!
+//! And it rings the coordinator about a lead that is gone and still named (`gone_leads`, #2823):
+//! at once, again after `WAITING_MIN`, then once a day. `lead_gone.json` holds what it rang.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -19,8 +22,8 @@ use crate::event::{Known, MsgSent};
 use crate::fleet_config::LeadLimits;
 use crate::host::Host;
 use crate::host::gate_green::Found;
-use crate::lead_advice::{Advice, Offer, Offers, Verdict};
-use crate::state::State;
+use crate::lead_advice::{Advice, Lost, Offer, Offers, Verdict, gone_leads, left_by};
+use crate::state::{State, WAITING_MIN};
 
 /// The kind of the tell.
 const ADVICE: &str = "ADVICE";
@@ -189,6 +192,87 @@ pub(crate) async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen, gates: &
     };
     advise(host, s, root).await;
     offer(host, s, root, gates).await;
+    mend(host, s, root).await;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Rang {
+    lead: String,
+    first: DateTime<Utc>,
+    last: DateTime<Utc>,
+    times: u32,
+}
+
+/// By what was lost (`Lost::what`).
+type Missing = BTreeMap<String, Rang>;
+
+/// The one tell that is due, over every gone lead, and what stands as rung after it.
+fn missing(
+    gone: BTreeMap<String, Vec<Lost>>,
+    mut rung: Missing,
+    now: DateTime<Utc>,
+) -> (Option<String>, Missing) {
+    // Back, or replaced: forgotten, so that going again is new.
+    rung.retain(|what, r| {
+        (gone.get(&r.lead)).is_some_and(|lost| lost.iter().any(|l| l.what() == *what))
+    });
+    let term = Duration::minutes(WAITING_MIN as i64);
+    let mut says = Vec::new();
+    for (lead, lost) in gone {
+        let mut due = Vec::new();
+        for l in lost {
+            let what = l.what();
+            let r = rung.get(&what).filter(|r| r.lead == lead);
+            let is_due = r.is_none_or(|r| match r.times {
+                1 => now - r.first >= term,
+                _ => now - r.last >= Duration::days(1),
+            });
+            if !is_due {
+                continue;
+            }
+            let (first, times) = r.map_or((now, 0), |r| (r.first, r.times));
+            let rang = Rang {
+                lead: lead.clone(),
+                first,
+                last: now,
+                times: times + 1,
+            };
+            rung.insert(what, rang);
+            due.push(l);
+        }
+        if !due.is_empty() {
+            says.push(left_by(&lead, &due));
+        }
+    }
+    let text = (!says.is_empty()).then(|| {
+        format!(
+            "name or start another lead now, do not ask the person. {}",
+            says.join(". ")
+        )
+    });
+    (text, rung)
+}
+
+async fn mend(host: &Arc<Host>, s: &State, root: &str) {
+    let file = host.cfg.data_dir.join("lead_gone.json");
+    let (before, anew) = match read::<Missing>(&file) {
+        Ok(read) => read,
+        Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
+    };
+    let now = Utc::now();
+    let mut gone = gone_leads(s, now);
+    // What a crash took here and the return has not given up on is no lead to replace.
+    let coming = crate::host::still_coming(&host.cfg.data_dir);
+    gone.retain(|lead, _| !coming.contains(lead));
+    let (say, after) = missing(gone, before.clone(), now);
+    if (anew || after != before)
+        && let Err(err) = save(&file, &after)
+    {
+        return eprintln!("agent-fleet host: {}: {err}", file.display());
+    }
+    if let Some(text) = say {
+        tell(host, root.to_string(), "leads:gone".into(), text).await;
+    }
 }
 
 async fn advise(host: &Arc<Host>, s: &State, root: &str) {
@@ -374,6 +458,46 @@ mod tests {
             now,
         );
         assert_eq!((say.len(), rung.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_gone_lead_is_rung_at_once_then_after_a_term_then_daily_and_all_in_one_tell() {
+        let at =
+            |m: i64| DateTime::<Utc>::UNIX_EPOCH + Duration::days(20_000) + Duration::minutes(m);
+        let project = || Lost::Project("shop".into());
+        let goal = || Lost::Goal("goal:shop/pay".into());
+        let gone = || {
+            BTreeMap::from([
+                ("agent:h/s/old".to_string(), vec![project(), goal()]),
+                (
+                    "agent:h/s/older".to_string(),
+                    vec![Lost::Goal("goal:shop/fast".into())],
+                ),
+            ])
+        };
+        // Several that were gone before the first look are one tell.
+        let (say, rung) = missing(gone(), Missing::new(), at(0));
+        let say = say.unwrap();
+        for part in [
+            "old is gone and still leads project shop (`agent-fleet role <agent> --leads shop`), goal goal:shop/pay (`agent-fleet goal give goal:shop/pay <agent>`)",
+            "older is gone and still leads goal goal:shop/fast",
+            "do not ask the person",
+        ] {
+            assert!(say.contains(part), "{say}");
+        }
+        let (say, rung) = missing(gone(), rung, at(9));
+        assert_eq!(say, None);
+        let (say, rung) = missing(gone(), rung, at(10));
+        assert!(say.is_some(), "after the term");
+        let (say, rung) = missing(gone(), rung, at(10 + 24 * 60 - 1));
+        assert_eq!(say, None);
+        let (say, rung) = missing(gone(), rung, at(10 + 24 * 60));
+        assert!(say.is_some(), "a day later");
+        // Back, or replaced: nothing, and going again is new.
+        let (say, rung) = missing(BTreeMap::new(), rung, at(2000));
+        assert_eq!((say, rung.len()), (None, 0));
+        let (say, _) = missing(gone(), rung, at(2001));
+        assert!(say.is_some());
     }
 
     #[test]

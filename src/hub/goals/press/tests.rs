@@ -34,6 +34,16 @@ fn says(h: &mut Hub, agent: &str, body: Known) -> String {
     id
 }
 
+fn says_of(h: &mut Hub, agent: &str, task: &str, body: Known) {
+    let actor = crate::event::Actor {
+        kind: crate::event::ActorKind::Agent,
+        id: agent.into(),
+    };
+    let mut e = Envelope::new(actor, "project:p", body).task(task);
+    e.ts = now();
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+}
+
 /// What a lead says of `goal:a`.
 fn lead_says(h: &mut Hub, body: Known) -> String {
     says(h, LEAD, body)
@@ -917,4 +927,535 @@ async fn a_press_whose_commit_failed_is_taken_again() {
     // press written already.
     let again = press(&mut h, "p1", now(), not_a_goal());
     assert!(!matches!(&again, Ok(a) if a.get("duplicate").is_some()));
+}
+
+/// A question of a worker that `decider` answered, in a project whose lead is `lead`.
+fn a_leads_answer(h: &mut Hub, decider: &str, lead: Option<&str>) -> String {
+    let actor = |id: &str| crate::event::Actor {
+        kind: crate::event::ActorKind::Agent,
+        id: id.into(),
+    };
+    let raised = json!({ "question": "Keep the old form", "addressee": decider });
+    let body = Known::AskRaised(serde_json::from_value(raised).unwrap());
+    let worker = actor("agent:h/s/w");
+    let mut e = Envelope::new(worker, "project:p", body).task("task:p/1");
+    e.ts = now();
+    let ask = e.id.clone();
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    let answered = json!({ "answer": "yes", "msg": "m" });
+    let body = Known::AskAnswered(serde_json::from_value(answered).unwrap());
+    let mut e = Envelope::new(actor(decider), "project:p", body);
+    (e.ts, e.re) = (now(), Some(ask.clone()));
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    if let Some(lead) = lead {
+        h.state
+            .project_leads
+            .insert("project:p".into(), lead.into());
+    }
+    ask
+}
+
+#[test]
+fn a_leads_decision_is_claimed_once_and_those_who_made_it_hear() {
+    let mut h = hub();
+    let ask = a_leads_answer(&mut h, LEAD, Some(ROOT));
+    assert!(
+        h.press_claim(&ask, None, "p1", now(), false).is_err(),
+        "off"
+    );
+    let got = h.press_claim(&ask, None, "p1", now(), true).unwrap();
+    assert_eq!(got["told"], json!([LEAD, ROOT]));
+    let AskState::Answered(kept) = &h.state.asks[&ask] else {
+        panic!("answered");
+    };
+    assert_eq!(kept.claimed_at, Some(now()));
+    let heard = h.state.mail.values();
+    let heard: Vec<_> = (heard.filter(|m| m.msg.reference == format!("{PRESS_REF}p1")))
+        .map(|m| (m.msg.kind.as_str(), m.msg.text.as_str()))
+        .collect();
+    assert_eq!(heard.len(), 2);
+    assert_eq!(heard[0].0, "DECIDE");
+    // Who was told stands on the answer, tied by the tells' `re`.
+    assert_eq!(kept.claimed_to, [LEAD, ROOT]);
+    assert_eq!(kept.claimed_words, None);
+    assert!(heard[0].1.contains("Leave it as you decided"), "{heard:?}");
+    assert!(
+        heard[0]
+            .1
+            .contains("theirs to make: Keep the old form. Leave"),
+        "{heard:?}"
+    );
+    assert_eq!(
+        why(h.press_claim(&ask, None, "p2", now(), true)),
+        "you said that of this decision already"
+    );
+    assert_eq!(
+        why(h.press_claim("unknown", None, "p3", now(), true)),
+        "this answer is not kept any more"
+    );
+}
+
+#[test]
+fn a_claims_words_reach_the_lead_and_stay_on_the_answer() {
+    let mut h = hub();
+    let ask = a_leads_answer(&mut h, LEAD, None);
+    let long = "x".repeat(MAX_WORDS + 1);
+    let refused = why(h.press_claim(&ask, Some(&long), "p0", now(), true));
+    assert!(
+        refused.contains("say it shorter and press Send"),
+        "{refused}"
+    );
+    h.press_claim(&ask, Some(" Say Order and pay. "), "p1", now(), true)
+        .unwrap();
+    let AskState::Answered(kept) = &h.state.asks[&ask] else {
+        panic!("answered");
+    };
+    assert_eq!(kept.claimed_words.as_deref(), Some("Say Order and pay."));
+    assert_eq!(kept.claimed_to, [LEAD]);
+    let mut heard = h.state.mail.values().map(|m| m.msg.text.as_str());
+    assert!(heard.any(|t| t.contains("What they want: Say Order and pay.")));
+}
+
+#[test]
+fn a_decider_who_is_gone_is_passed_over_and_the_coordinator_hears_last() {
+    let gone = "agent:h/s/gone";
+    for (lead, told) in [
+        (Some(ROOT), ROOT),
+        (None, crate::event::COORDINATOR),
+        (Some(gone), crate::event::COORDINATOR),
+    ] {
+        let mut h = hub();
+        let ask = a_leads_answer(&mut h, gone, lead);
+        let got = h.press_claim(&ask, None, "p1", now(), true).unwrap();
+        assert_eq!(got["told"], json!([told]), "{lead:?}");
+    }
+}
+
+fn persons(h: &Hub) -> Vec<String> {
+    let all = h
+        .store
+        .of_types(&["lead.project", "project.ordered"], 0, "", 100);
+    let all = all.unwrap();
+    assert!(
+        all.iter()
+            .all(|(_, e)| e.actor.id == crate::event::BOARD_ACTOR)
+    );
+    all.into_iter()
+        .map(|(_, e)| serde_json::to_value(e).unwrap()["data"].to_string())
+        .collect()
+}
+
+#[test]
+fn the_person_names_who_leads_a_project_and_nobody_again() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    let off = h.press_lead("project:p", Some(LEAD), "p0", now(), false);
+    assert_eq!(why(off), "this release does not write that yet");
+    for (project, lead, refused) in [
+        ("project:p", "agent:h/s/worker", "has no lead's role"),
+        ("project:p", "agent:h/s/ghost", "the hub knows no agent"),
+        ("other", LEAD, "the hub has no such project"),
+    ] {
+        let got = why(h.press_lead(project, Some(lead), "p0", now(), true));
+        assert!(got.contains(refused), "{got}");
+    }
+    assert!(persons(&h).is_empty(), "a refused press writes nothing");
+    let got = h.press_lead("project:p", Some(LEAD), "p1", now(), true);
+    assert_eq!(got.unwrap()["told"], json!([LEAD]));
+    assert_eq!(h.state.project_lead("project:p").as_deref(), Some(LEAD));
+    h.press_lead("project:p", Some(LEAD), "p2", now(), true)
+        .unwrap();
+    assert_eq!(persons(&h).len(), 1, "it is so already");
+    let other = "agent:h/s/idle";
+    let got = h.press_lead("project:p", Some(other), "p3", now(), true);
+    assert_eq!(got.unwrap()["told"], json!([other, LEAD]));
+    let got = h.press_lead("project:p", None, "p4", now(), true);
+    assert_eq!(got.unwrap()["told"], json!([other]));
+    assert_eq!(h.state.project_lead("project:p"), None);
+    assert_eq!(persons(&h).len(), 3);
+    let heard = |press: &str| {
+        let mail = h.state.mail.values();
+        mail.filter(|m| m.msg.reference == format!("{PRESS_REF}{press}"))
+            .map(|m| (m.msg.kind.clone(), m.msg.to.clone(), m.msg.text.clone()))
+            .collect::<Vec<_>>()
+    };
+    let named = heard("p1");
+    assert_eq!(
+        (named[0].0.as_str(), named[0].1.as_str()),
+        ("FYI", LEAD),
+        "{named:?}"
+    );
+    assert_eq!(
+        named[0].2,
+        "the operator named you to lead the project project:p: its leads' questions come to \
+         you, and you check its new goals before the operator's yes"
+    );
+    let replaced = heard("p4");
+    assert_eq!(
+        replaced[0].2,
+        "the operator named nobody to lead the project project:p in your place"
+    );
+}
+
+/// Saved as the window opened, on a lead who is gone: nothing to refuse.
+#[test]
+fn a_gone_lead_saved_unchanged_is_not_refused() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    let gone = "agent:h/s/ghost";
+    (h.state.project_leads).insert("project:p".into(), gone.into());
+    h.press_lead("project:p", Some(gone), "p1", now(), true)
+        .unwrap();
+    assert!(persons(&h).is_empty());
+    let got = h.press_lead("project:p", None, "p2", now(), true).unwrap();
+    assert_eq!(got["told"], json!([]), "the one gone hears nothing");
+}
+
+#[test]
+fn a_saved_order_of_projects_holds_in_the_queue_whatever_the_rows_do() {
+    let mut h = hub();
+    for p in ["a", "b", "c"] {
+        let body = Known::GoalCreated(GoalCreated {
+            goal: format!("goal:{p}"),
+            project: p.into(),
+            text: "A".into(),
+            known: None,
+            proposed: false,
+        });
+        says(&mut h, ROOT, body);
+        let task = format!("task:{p}/1");
+        let created = json!({ "title": p });
+        let body = Known::TaskCreated(serde_json::from_value(created).unwrap());
+        says_of(&mut h, ROOT, &task, body);
+        let under = Known::TaskGoalSet(crate::event::TaskGoalSet {
+            goal: Some(format!("goal:{p}")),
+        });
+        says_of(&mut h, ROOT, &task, under);
+    }
+    let shown = |h: &Hub| board(&h.state, &Default::default(), None, now()).order;
+    // The projects as the queue ranks their tasks.
+    let queued = |h: &Hub| {
+        let places = crate::priority::places(&h.state);
+        let mut all: Vec<(usize, String)> = (places.iter())
+            .map(|(task, (at, _))| (*at, task[5..task.len() - 2].to_string()))
+            .collect();
+        all.sort();
+        all.into_iter().map(|(_, p)| p).collect::<Vec<_>>()
+    };
+    let was = shown(&h);
+    let named = |order: &[usize]| order.iter().map(|i| was[*i].clone()).collect::<Vec<_>>();
+    let off = h.press_order(&named(&[1, 0, 2]), now(), false);
+    assert_eq!(why(off), "this release does not write that yet");
+    let fewer = h.press_order(&named(&[1, 0]), now(), true);
+    assert_eq!(why(fewer), "the projects changed; look again");
+    // Saved as it stands: what nobody placed is placed, all but the last.
+    h.press_order(&named(&[0, 1, 2]), now(), true).unwrap();
+    assert_eq!(persons(&h).len(), 2);
+    h.press_order(&named(&[0, 1, 2]), now(), true).unwrap();
+    assert_eq!(persons(&h).len(), 2, "it is so already");
+    for order in [[1, 0, 2], [2, 1, 0], [0, 2, 1], [1, 2, 0]] {
+        h.press_order(&named(&order), now(), true).unwrap();
+        assert_eq!(shown(&h), named(&order));
+        assert_eq!(queued(&h), named(&order));
+    }
+    // A question for the person ranks its row first; the saved order stays.
+    let last = named(&[0])[0].clone();
+    let ask = json!({ "question": "which?" });
+    let ask = Known::AskRaised(serde_json::from_value(ask).unwrap());
+    says_of(&mut h, ROOT, &format!("task:{last}/1"), ask);
+    assert_eq!(shown(&h), named(&[1, 2, 0]));
+    assert_eq!(queued(&h), named(&[1, 2, 0]));
+}
+
+/// Written as the person only from a signed-in board: a command of an agent writes through
+/// `/events`, which takes no person's event, and the board takes no other token.
+#[tokio::test]
+async fn nobody_but_a_signed_in_board_writes_a_lead_or_an_order_as_the_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("hub-tokens");
+    std::fs::write(&table, "host:a hosttok\nagent:a agenttok\n").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let tokens = crate::hub::Tokens::load("tok".into(), &table).unwrap();
+    let app = crate::hub::scoped_router(hub(), tokens);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+
+    for (kind, data) in [
+        ("lead.project", json!({"project": "p", "lead": LEAD})),
+        ("project.ordered", json!({"project": "p"})),
+        ("proposal.accepted", json!({"proposal": "one"})),
+        ("proposal.declined", json!({"proposal": "one"})),
+    ] {
+        let mut e = json!({"id": crate::event::new_id(), "v": 1, "ts": now(), "type": kind,
+            "actor": {"kind": "human", "id": crate::event::BOARD_ACTOR},
+            "project": "p", "data": data});
+        // The shared token too: the hub's own computer has it.
+        for token in ["tok", "hosttok", "agenttok"] {
+            e["id"] = json!(crate::event::new_id());
+            let sent = http.post(format!("{base}/events")).bearer_auth(token);
+            let got = sent.json(&e).send().await.unwrap().status();
+            assert_eq!(got, 403, "{kind} with {token}");
+        }
+    }
+    for press in [
+        json!({"press": "p1", "do": "lead", "project": "p", "lead": LEAD}),
+        json!({"press": "p2", "do": "order", "projects": ["p"]}),
+        json!({"press": "p3", "do": "proposal", "proposal": "one", "accept": true}),
+    ] {
+        let post = || http.post(format!("{base}/board/goals")).json(&press);
+        assert_eq!(post().send().await.unwrap().status(), 401, "no sign-in");
+        let wrong = post().bearer_auth("wrong").send().await.unwrap();
+        assert_eq!(wrong.status(), 401);
+        for token in ["hosttok", "agenttok"] {
+            let got = post().bearer_auth(token).send().await.unwrap().status();
+            assert_eq!(got, 403, "{token}");
+        }
+    }
+    // The models are written to a file, not to the log: for the same ones alone.
+    let models = json!({"project": "p", "roles": {"goal-lead": "strong"}});
+    let post = || {
+        let url = format!("{base}/board/goals/rules/models");
+        http.post(url).json(&models)
+    };
+    assert_eq!(post().send().await.unwrap().status(), 401);
+    for token in ["hosttok", "agenttok"] {
+        let got = post().bearer_auth(token).send().await.unwrap().status();
+        assert_eq!(got, 403, "{token}");
+    }
+    // A row's Save opens a pull request and records the yes: the same ones, and not yet.
+    let row = json!({"project": "p", "key": "user_sees", "who": "lead"});
+    let post = || {
+        http.post(format!("{base}/board/goals/rules/save"))
+            .json(&row)
+    };
+    assert_eq!(post().send().await.unwrap().status(), 401);
+    for token in ["hosttok", "agenttok"] {
+        let got = post().bearer_auth(token).send().await.unwrap().status();
+        assert_eq!(got, 403, "{token}");
+    }
+}
+
+#[test]
+fn the_person_takes_or_turns_down_a_proposal_once() {
+    let mut h = hub();
+    for name in ["one", "two"] {
+        let made = Known::ProposalMade(crate::event::ProposalMade {
+            proposal: name.into(),
+            project: "p".into(),
+            text: "Cache the pages".into(),
+            gain: None,
+            cost: None,
+        });
+        says(&mut h, LEAD, made);
+    }
+    let waiting = |h: &Hub| {
+        let board = board(&h.state, &Default::default(), None, now());
+        serde_json::to_value(board).unwrap()["projects"][0]["proposals"].clone()
+    };
+    assert_eq!(
+        waiting(&h),
+        json!(2),
+        "a project with proposals alone shows"
+    );
+    let start = |h: &mut Hub, name: &str, press: &str, on| {
+        h.press_start(name, (None, None), press, now(), on)
+    };
+    let off = start(&mut h, "one", "p0", false);
+    assert_eq!(why(off), "this release does not write that yet");
+    let got = start(&mut h, "one", "p1", true).unwrap();
+    assert_eq!(got["goal"], json!("goal:cache-the-pages"));
+    assert_eq!(got["told"], json!([crate::event::COORDINATOR, LEAD]));
+    h.press_no("two", "p2", now(), true).unwrap();
+    assert_eq!(
+        heard(&h, "p1"),
+        [
+            (
+                crate::event::COORDINATOR.to_string(),
+                "the operator started proposal one as goal:cache-the-pages in p: \"Cache \
+                 the pages\". It is accepted: give it a lead, and ask for no further yes."
+                    .to_string()
+            ),
+            (
+                LEAD.to_string(),
+                "the operator started your proposal one as goal:cache-the-pages in p. The \
+                 coordinator gives it a lead."
+                    .to_string()
+            )
+        ]
+    );
+    assert_eq!(
+        heard(&h, "p2"),
+        [(
+            LEAD.to_string(),
+            "the operator declined your proposal two \"Cache the pages\"".to_string()
+        )]
+    );
+    // The goal has the person's yes: it is no goal that still waits for one.
+    assert_eq!(
+        *h.state.goals["goal:cache-the-pages"].phase(),
+        GoalPhase::Open
+    );
+    assert!(matches!(
+        &h.state.proposals["one"].state,
+        WorkProposalState::Accepted { goal: Some(g), .. } if g == "goal:cache-the-pages"
+    ));
+    assert!(matches!(
+        h.state.proposals["two"].state,
+        WorkProposalState::Declined { .. }
+    ));
+
+    // The very press again, as after a restart: the person's own start.
+    let retried = start(&mut h, "one", "p1", true).unwrap();
+    assert_eq!(retried.get("already"), None);
+    // Another screen presses it, with other words: the goal that is there, and nothing written.
+    let words = (Some("Other words"), None);
+    let again = h.press_start("one", words, "p3", now(), true).unwrap();
+    assert_eq!(again["goal"], json!("goal:cache-the-pages"));
+    assert_eq!(again["text"], json!("Cache the pages"));
+    assert_eq!(again["already"], json!(true));
+    assert_eq!(h.state.goals.len(), 1);
+    let no = h.press_no("one", "p4", now(), true);
+    assert_eq!(
+        why(no),
+        "this proposal is decided already: see \"Decided\" in its project"
+    );
+    let declined = start(&mut h, "two", "p5", true);
+    assert_eq!(
+        why(declined),
+        "this proposal is decided already: see \"Decided\" in its project"
+    );
+    let unknown = start(&mut h, "three", "p6", true);
+    assert_eq!(why(unknown), "there is no such proposal: reload the page");
+}
+
+fn heard(h: &Hub, press: &str) -> Vec<(String, String)> {
+    let mail = h.state.mail.values();
+    let mut heard: Vec<_> = mail
+        .filter(|m| m.msg.reference == format!("{PRESS_REF}{press}"))
+        .map(|m| (m.msg.to.clone(), m.msg.text.clone()))
+        .collect();
+    heard.sort_by_key(|(to, _)| to != crate::event::COORDINATOR);
+    heard
+}
+
+/// A hub with the proposal `one` of `LEAD`.
+fn proposed(text: &str) -> Hub {
+    let mut h = hub();
+    let made = Known::ProposalMade(crate::event::ProposalMade {
+        proposal: "one".into(),
+        project: "p".into(),
+        text: text.into(),
+        gain: None,
+        cost: None,
+    });
+    says(&mut h, LEAD, made);
+    h
+}
+
+#[test]
+fn a_start_takes_the_persons_words_and_writes_nothing_where_they_cannot_be_a_goals() {
+    let mut h = proposed("Cache the pages");
+    let empty = h.press_start("one", (Some("  "), None), "p1", now(), true);
+    assert_eq!(why(empty), "a goal needs words: write what should be true");
+    let long = "x".repeat(100_000);
+    let long = h.press_start("one", (Some(&long), None), "p2", now(), true);
+    assert_eq!(
+        why(long),
+        "these words are too long for a goal: shorten them"
+    );
+    assert!(h.state.goals.is_empty());
+    assert_eq!(h.state.proposals["one"].state, WorkProposalState::Made);
+    let words = (Some(" Pages open at once "), Some("Under a second"));
+    let got = h.press_start("one", words, "p3", now(), true).unwrap();
+    let goal = &h.state.goals[got["goal"].as_str().unwrap()];
+    assert_eq!(goal.words.text, "Pages open at once");
+    assert_eq!(goal.words.known.as_deref(), Some("Under a second"));
+    assert_eq!(goal.project, "p");
+}
+
+#[test]
+fn a_start_is_undone_only_while_nobody_has_the_goal() {
+    let mut h = proposed("Cache the pages");
+    let not = h.press_unstart("one", "p0", now(), true);
+    assert_eq!(why(not), "this proposal was not started as a goal");
+    h.press_start("one", (None, None), "p1", now(), true)
+        .unwrap();
+    let off = h.press_unstart("one", "p2", now(), false);
+    assert_eq!(why(off), "this release does not write that yet");
+    let got = h.press_unstart("one", "p3", now(), true).unwrap();
+    assert_eq!(got["goal"], json!("goal:cache-the-pages"));
+    assert!(matches!(
+        h.state.goals["goal:cache-the-pages"].phase(),
+        GoalPhase::Dropped { .. }
+    ));
+    assert!(heard(&h, "p3")[0].1.contains("give it to nobody"));
+    let again = h.press_unstart("one", "p4", now(), true).unwrap();
+    assert_eq!(again["duplicate"], json!(true));
+    // Another screen, which still shows the card: nobody would lead a dropped goal.
+    let start = h.press_start("one", (None, None), "p5", now(), true);
+    assert_eq!(
+        why(start),
+        "it was started and the goal is dropped: see \"Decided\" in its project"
+    );
+
+    let mut h = proposed("Cache the pages");
+    h.press_start("one", (None, None), "p1", now(), true)
+        .unwrap();
+    let given = Known::GoalGiven(GoalGiven {
+        goal: "goal:cache-the-pages".into(),
+        lead: LEAD.into(),
+    });
+    says(&mut h, ROOT, given);
+    let held = h.press_unstart("one", "p2", now(), true);
+    assert_eq!(
+        why(held),
+        "lead has the goal already: open it to give it up"
+    );
+    assert_eq!(
+        *h.state.goals["goal:cache-the-pages"].phase(),
+        GoalPhase::Open
+    );
+}
+
+/// The one who proposed it is gone: only the coordinator hears.
+#[test]
+fn a_gone_proposers_answer_goes_to_the_coordinator() {
+    let mut h = proposed(&"x".repeat(300));
+    h.state.proposals.get_mut("one").unwrap().by = "agent:h/s/ghost".into();
+    let got = h
+        .press_start("one", (None, None), "p1", now(), true)
+        .unwrap();
+    assert_eq!(got["told"], json!([crate::event::COORDINATOR]));
+    assert!(heard(&h, "p1")[0].1.contains("x…\""));
+    let mut h = proposed(&"x".repeat(300));
+    h.state.proposals.get_mut("one").unwrap().by = "agent:h/s/ghost".into();
+    h.press_no("one", "p1", now(), true).unwrap();
+    let start = "the operator declined agent:h/s/ghost's proposal one \"xxx";
+    assert!(heard(&h, "p1")[0].1.starts_with(start));
+}
+
+#[test]
+fn the_person_adds_a_web_link_to_a_goal() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    let add = |h: &mut Hub, url: &str, on| {
+        h.press_link("goal:a", url, Some("  Ticket "), true, now(), on)
+    };
+    let off = add(&mut h, "https://example.com/1", false);
+    assert_eq!(why(off), "this release does not write that yet");
+    let odd = add(&mut h, "javascript:alert(1)", true);
+    assert_eq!(why(odd), "a link is an http:// or https:// address");
+    add(&mut h, " https://example.com/1 ", true).unwrap();
+    let links = &h.state.goals["goal:a"].links;
+    assert_eq!(
+        serde_json::to_value(links).unwrap(),
+        json!([{"url": "https://example.com/1", "title": "Ticket", "role": "source"}])
+    );
+    for n in 2..=MAX_LINKS {
+        add(&mut h, &format!("https://example.com/{n}"), true).unwrap();
+    }
+    let full = add(&mut h, "https://example.com/more", true);
+    assert_eq!(why(full), "this goal has as many links as it can");
+    add(&mut h, "https://example.com/1", true).unwrap();
 }

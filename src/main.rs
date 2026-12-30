@@ -446,9 +446,17 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     let var = |k: &str| std::env::var(k).ok();
                     // A `Stop` with a question and no card is refused: the turn goes on, so no
                     // `turn_end` is written for it.
-                    if let Some(out) =
-                        signal::card_hook(paths, hub, token, &host, &input, var).await
-                    {
+                    let machine = fleet_config::machine_dir(&cli.instance);
+                    let card = signal::card_hook(
+                        paths,
+                        hub,
+                        token,
+                        &host,
+                        machine.as_deref(),
+                        &input,
+                        var,
+                    );
+                    if let Some(out) = card.await {
                         let _ = std::io::Write::write_all(
                             &mut std::io::stdout().lock(),
                             format!("{out}\n").as_bytes(),
@@ -626,6 +634,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     {
         return cli::onboard::chat_skill(&cli.instance, *remove);
     }
+    if let Cmd::PrepareDowngrade { apply } = cli.cmd {
+        let paths = Paths::resolve(&cli.instance)?;
+        let ctx = Ctx { cli, paths };
+        return cli::onboard::prepare_downgrade(&ctx, apply).await;
+    }
     // Before the context: no data dir is made before `setup` changes something.
     if let Cmd::Setup {
         guide: _,
@@ -694,6 +707,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::PrepareDowngrade { .. }
         | Cmd::Rules { .. }
         | Cmd::Release { .. }
         | Cmd::Setup { .. }
@@ -1986,7 +2000,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             events,
             concurrency,
         } => print!("{}", bench::run(*events, *concurrency).await?),
-        Cmd::Priority { json } => {
+        Cmd::Proposal { .. } => return cli::writes::proposal(&ctx).await,
+        Cmd::Priority {
+            cmd: Some(cli::PriorityCmd::Before { project, before }),
+            ..
+        } => return cli::writes::project_before(&ctx, project, before.as_deref()).await,
+        Cmd::Priority { json, cmd: None } => {
             let state = ctx.state().await?;
             if *json {
                 let v = cli::priority::listed(&state, now);
@@ -2247,7 +2266,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             lead,
             domain,
             clear,
+            leads,
+            no_longer_leads,
         } => {
+            if leads.is_some() || no_longer_leads.is_some() {
+                let (named, ended) = (leads.as_deref(), no_longer_leads.as_deref());
+                return cli::writes::project_lead(&ctx, agent, named, ended, now).await;
+            }
             let id = ctx.role_agent(agent).await?;
             if let (None, false) = (level, clear) {
                 print!("{}", ui::role(&ctx.state().await?, &id, now));

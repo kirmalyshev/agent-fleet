@@ -870,6 +870,23 @@ impl State {
         }
     }
 
+    /// Whether a replacement asked for `agent` may still come up.
+    pub(crate) fn handoff_under_way(&self, agent: &str, now: DateTime<Utc>) -> bool {
+        self.spawn_of(agent).is_some_and(|sp| match &sp.handoff {
+            crate::handoff::Handoff::Requested { spawn, .. } => !self.replacement_dead(spawn, now),
+            _ => false,
+        })
+    }
+
+    /// Whether nobody will answer the replacement request `spawn`.
+    fn replacement_dead(&self, spawn: &str, now: DateTime<Utc>) -> bool {
+        self.spawns.get(spawn).is_none_or(|r| {
+            r.result().is_none()
+                && !self.spawn_pending(r, now)
+                && !self.agents.contains_key(&r.request.agent)
+        })
+    }
+
     /// #503: a replacement request nobody will answer stops holding its agent's handoff open.
     /// It lapses once its record is pruned, or while it was never started past the window a
     /// host still begins a request in, its agent not up. A late answer still lands through the
@@ -879,17 +896,9 @@ impl State {
             .spawns
             .iter()
             .filter_map(|(id, sp)| match &sp.handoff {
-                crate::handoff::Handoff::Requested { spawn, .. } => {
-                    let dead = match self.spawns.get(spawn) {
-                        None => true,
-                        Some(r) => {
-                            r.result().is_none()
-                                && !self.spawn_pending(r, now)
-                                && !self.agents.contains_key(&r.request.agent)
-                        }
-                    };
-                    dead.then(|| (id.clone(), spawn.clone()))
-                }
+                crate::handoff::Handoff::Requested { spawn, .. } => self
+                    .replacement_dead(spawn, now)
+                    .then(|| (id.clone(), spawn.clone())),
                 _ => None,
             })
             .collect();
