@@ -901,6 +901,47 @@ pub struct SeatIdle {
     pub retirable: bool,
 }
 
+/// What a resting agent of `host` has committed counts as unpushed no more where the retire would
+/// call it saved (#3010): after a squash merge no remote ref holds the head of the pull request.
+/// `saved` is the retire's own proof, of an agent, its repository, its tree and that HEAD; no
+/// answer leaves the count. For what `doctor` says: a retire asks again.
+pub fn count_saved(
+    s: &mut State,
+    host: &str,
+    now: DateTime<Utc>,
+    saved: &dyn Fn(&State, &str, &str, &std::path::Path, &str) -> bool,
+) {
+    let resting = |a: &crate::state::Agent| {
+        a.host == host
+            && matches!(
+                a.state,
+                AgentState::Idle | AgentState::Done | AgentState::Blocked
+            )
+            && now - a.since >= SEAT_IDLE
+    };
+    let mut held = Vec::new();
+    for (id, a) in s.agents.iter().filter(|(_, a)| resting(a)) {
+        if let Some((key, w)) = crate::state::worktree_of(s, a)
+            && w.state.unpushed > 0
+            && let Some(sp) = s.spawn_of(id)
+            && saved(
+                s,
+                id,
+                &sp.request.repo,
+                std::path::Path::new(&w.state.path),
+                &w.state.head,
+            )
+        {
+            held.push(key.clone());
+        }
+    }
+    for key in held {
+        if let Some(w) = s.worktrees.get_mut(&key) {
+            w.state.unpushed = 0;
+        }
+    }
+}
+
 /// `seat` (#1177): the agents of a profile at its `cap` in `repo` that sit idle, done or held
 /// for `SEAT_IDLE` while work queues for a seat. A spawn for that profile is refused right now
 /// (`profile_load` at the cap), so each such agent is the seat the queued work lacks. The
@@ -4435,6 +4476,63 @@ mod tests {
                 ts: since,
                 behind: None,
             }),
+        }
+    }
+
+    /// #3010: after a squash merge no remote ref holds the head, and the retire takes the tree all
+    /// the same: `doctor` asks what the retire asks, and gives no other reason than it would.
+    #[test]
+    fn a_head_the_retire_calls_saved_is_not_unpushed_to_doctor() {
+        let (now, id) = (Utc::now(), "agent:h/s/a");
+        let rested = now - Duration::days(1);
+        let fleet = |state, since, dirty| {
+            let mut s = State::default();
+            s.agents
+                .insert(id.into(), agent(state, since, "/w/a", 0, 0));
+            s.worktrees
+                .insert("h:/w/a".into(), tree("/w/a", &[], 2, dirty, since));
+            let request = serde_json::from_value(serde_json::json!({
+                "name": "a", "agent": id, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "b", "profile": "p", "brief": "x", "why": "t",
+            }));
+            let sp =
+                crate::state::Spawn::requested(request.unwrap(), "x".into(), "p".into(), since);
+            s.spawns.insert("e1".into(), sp);
+            s
+        };
+        let stale = |s: &State| {
+            let found = findings(s, now);
+            let of = found.iter().find(|f| f.kind == "stale" && f.subject == id);
+            of.unwrap().detail.clone()
+        };
+        let mut s = fleet(AgentState::Idle, rested, 0);
+        assert!(stale(&s).contains("2 unpushed"), "{}", stale(&s));
+        let head = s.worktrees["h:/w/a"].state.head.clone();
+        count_saved(&mut s, "h", now, &|_, _, _, _, _| false);
+        assert!(stale(&s).contains("2 unpushed"), "no proof: {}", stale(&s));
+        count_saved(&mut s, "h", now, &|_, who, repo, at, sha| {
+            (who, repo, at, sha) == (id, "o/r", std::path::Path::new("/w/a"), head.as_str())
+        });
+        assert!(!stale(&s).contains("unpushed"), "{}", stale(&s));
+
+        // Uncommitted work is still said.
+        let mut s = fleet(AgentState::Idle, rested, 3);
+        count_saved(&mut s, "h", now, &|_, _, _, _, _| true);
+        let said = stale(&s);
+        assert!(
+            said.contains("3 uncommitted") && !said.contains("unpushed"),
+            "{said}"
+        );
+
+        // Nobody is asked about a tree of another machine, or of an agent that works or just did.
+        for (host, state, since) in [
+            ("other", AgentState::Idle, rested),
+            ("h", AgentState::Working, rested),
+            ("h", AgentState::Idle, now),
+        ] {
+            let mut s = fleet(state, since, 0);
+            count_saved(&mut s, host, now, &|_, _, _, _, _| panic!("asked"));
+            assert_eq!(s.worktrees["h:/w/a"].state.unpushed, 2);
         }
     }
 

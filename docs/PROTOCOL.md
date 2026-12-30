@@ -2566,7 +2566,10 @@ has claimed since it came back (#2215: released before the life it is in now beg
 during this life does not count). That last one ends when the task is claimed, finished or
 cancelled, every rule's retire looks for it again before it runs, and a `retire` by name takes
 the agent all the same. `doctor`'s `stale` recommendation reads the whole list, and
-so does a `seat` finding before it proposes a retire. The `task.ended` rule leaves the tree's
+so does a `seat` finding before it proposes a retire. For an agent of its own machine that has
+rested 15 minutes, `agent-fleet doctor` first asks of commits on no remote what the retire asks
+(#3010): a HEAD that a merged pull request or the repository it reviewed holds is not unpushed, also
+after a squash; no answer leaves the count, and so does the board's `doctor`, which has no tree to ask about. The `task.ended` rule leaves the tree's
 counts to the retire, which reads the tree live. The `review.recorded` rule leaves out those and
 open tasks (the review task closes after the post), and takes any unanswered tell. It asks once
 per idle stretch, and a `retire` by hand that was refused does not stop it; a person's `--decide`

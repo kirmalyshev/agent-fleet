@@ -3832,6 +3832,26 @@ fn merged_head_by(
     })
 }
 
+/// `doctor::count_saved` with what a retire by name asks: a merged pull request, else the repository it
+/// reviewed. GitHub is asked once for each repository, and only when an agent needs it.
+pub fn count_saved_here(
+    s: &mut crate::state::State,
+    host: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    let asked = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    let prs = |repo: &str| -> Result<Vec<crate::worktree::Pr>> {
+        (asked.borrow_mut().entry(repo.to_string()))
+            .or_insert_with(|| crate::worktree::prs(repo).ok())
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("GitHub did not answer"))
+    };
+    crate::doctor::count_saved(s, host, now, &|s, id, repo, tree, sha| {
+        merged_head_by(tree, repo, sha, prs)
+            || reviewed::saved(s, Some(id), repo, tree, sha) == Some(true)
+    });
+}
+
 /// The retiring agent's attributed leftovers beyond the tree — its detached jobs (#449):
 /// every `run --detach` group it owns, TERM then KILL by pgid, and its other marked strays
 /// (an env marker or a marked ancestor) by identity. For an in-place agent these are its
