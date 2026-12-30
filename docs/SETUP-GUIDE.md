@@ -180,7 +180,7 @@ tested and nothing is spent on a test.
 A new fleet may have more to ask than this: where they talk to the coordinator (a chat in T3 Code,
 when T3 Code is open on this computer, or herdr), and services. Then setup starts nothing and prints
 `Show this to the person and ask. Do not answer for them.` Show them all of it, do what it says,
-and run the command it names with the word of each yes added. Never pick for them.
+and run the command it names with the word of each yes and choice added. Never pick for them.
 
 With the coordinator in a chat, the person approves in T3 Code what the new chat asks, right after
 the start: tell them so before you run the command. setup waits for that; if your command is cut

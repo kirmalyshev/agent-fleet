@@ -42,7 +42,7 @@ fn an_untrusted_folder_stops_setup_before_anything_starts() {
 
     // The person answers, and the printed command is run as it stands, from elsewhere.
     let (_, again) = said
-        .split_once("yes added to it:\n")
+        .split_once("added to it:\n")
         .unwrap_or_else(|| panic!("{said}"));
     let trusted = serde_json::json!({ "projects": {
         folder.to_string_lossy(): { "hasTrustDialogAccepted": true }
