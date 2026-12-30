@@ -101,11 +101,21 @@ pub(crate) async fn sample_agent(
         ..Default::default()
     };
     let d = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name())?;
-    println!(
-        "Starting an agent on {repo}: {} (profile {}) on {}. It analyses read-only, reports and \
-         proposes; it builds only what the owner accepts, in a draft pull request.",
+    // Another host prepares the worktree by its own fleet.toml.
+    let checkout = crate::fleet_config::machine_dir(&ctx.cli.instance)
+        .filter(|_| d.host == ctx.host_name())
+        .and_then(|m| crate::fleet_config::registered(&m).ok()?.remove(&repo));
+    let ready = match &checkout {
+        Some(at) => {
+            crate::repo_scripts::check(at, Some(&cfg), crate::repo_scripts::Script::Ready).await
+        }
+        None => crate::repo_scripts::Found::Unknown,
+    };
+    let whom = format!(
+        "{} (profile {}) on {}",
         cfg.profiles[&d.profile].kind, d.profile, d.host
     );
+    println!("{}", sample_says(&repo, &whom, &ready));
     if !yes {
         use std::io::{IsTerminal, Write};
         if !std::io::stdin().is_terminal() {
@@ -129,6 +139,24 @@ pub(crate) async fn sample_agent(
     Ok(Some(sample_spawn(
         &repo, &name, &brief, &d.profile, &d.host,
     )?))
+}
+
+/// What `repo sample` says before its yes: the agent is an ordinary one, so what it is asked to
+/// leave alone is only asked, and a spawn runs the repository's own `ready` (#2895).
+fn sample_says(repo: &str, whom: &str, ready: &crate::repo_scripts::Found) -> String {
+    let first = match ready {
+        crate::repo_scripts::Found::Uses(command) => {
+            format!("the fleet first runs this repository's own `{command}`")
+        }
+        _ => "the fleet first runs this repository's own command to prepare one, if it finds one"
+            .to_string(),
+    };
+    format!(
+        "This starts an agent on {repo}: {whom}. It works in a new worktree, where {first}. It is \
+         asked to look first: change nothing, run none of the repository's commands, report and \
+         propose. Then it builds only what you accept, in a draft pull request. It is only asked: \
+         nothing holds it to that."
+    )
 }
 
 /// The brief that goes to the agent: the one in the binary, for `repo`, reporting to `lead`. A
@@ -1279,6 +1307,17 @@ mod sample_tests {
         assert_eq!(brief, Some("/b.md".into()));
         assert_eq!(host.as_deref(), Some("h"));
         assert!(no_queue);
+    }
+
+    #[test]
+    fn before_the_yes_it_says_what_runs_and_what_is_only_asked() {
+        use crate::repo_scripts::Found;
+        let said = sample_says("o/demo", "claude", &Found::Uses("./dev setup".into()));
+        assert!(said.contains("first runs this repository's own `./dev setup`"));
+        assert!(said.contains("nothing holds it to that"), "{said}");
+        assert!(!said.contains("read-only"), "{said}");
+        let said = sample_says("o/demo", "claude", &Found::Unknown);
+        assert!(said.contains("if it finds one"), "{said}");
     }
 
     #[test]
