@@ -2052,9 +2052,11 @@ fn seat_lets_remove(data: &Path) -> Result<()> {
     }
 }
 
+/// Waits until the host reports `slug`, and says so where it has not yet: one that runs reports a
+/// repository connected just now with its next heartbeat.
 async fn served(ctx: &Ctx, slug: &str) {
     let name = ctx.host_name();
-    let seen = until(REPORT_WAIT, async || {
+    let reported = async || {
         let s = state(ctx).await?;
         s.hosts
             .get(&name)?
@@ -2062,8 +2064,14 @@ async fn served(ctx: &Ctx, slug: &str) {
             .iter()
             .any(|r| r == slug)
             .then_some(())
-    })
-    .await;
+    };
+    let mut seen = reported().await;
+    if seen.is_none() {
+        say(pending(format!(
+            "waiting for this computer's host to report {slug}, up to a minute"
+        )));
+        seen = until(REPORT_WAIT, reported).await;
+    }
     match seen {
         // Nothing for a person to do or to know.
         Some(()) => {}
