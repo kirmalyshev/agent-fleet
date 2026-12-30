@@ -2726,7 +2726,7 @@ pub struct ProcessDetached {
     /// The leader's start time; absent clears the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
-    /// The session the job started in (Linux `/proc/<pid>/stat`): its processes stay its
+    /// The session the job started in (Linux `/proc/<pid>/stat`, macOS `getsid`): its processes stay its
     /// agent's once the leader exits or they leave the group, even when their environment is
     /// unreadable (#470).
     #[serde(default, skip_serializing_if = "Option::is_none")]

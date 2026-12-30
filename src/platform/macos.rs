@@ -9,8 +9,9 @@ use std::process::Command;
 use chrono::{DateTime, Utc};
 
 use super::tools::{
-    launchd_units, lsof_cwd, lsof_stdin, output, output_within, parse_lstart, parse_pmset,
-    parse_ps, parse_swapusage, parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
+    launchd_domain_pids, launchd_pids, launchd_units, lsof_cwd, lsof_stdin, output, output_within,
+    parse_lstart, parse_pmset, parse_ps, parse_swapusage, parse_vm_stat, pressure_is_high, ps_argv,
+    ps_argvs,
 };
 use super::{BootStart, Facts, Glance, Held, Memory, Proc, Services};
 
@@ -119,6 +120,12 @@ pub fn processes() -> HashMap<u32, Proc> {
             p.service = Some(unit);
         }
     }
+    // `ps` has no session here. One that cannot be told is none.
+    for (&pid, p) in &mut all {
+        // SAFETY: getsid only looks the number up.
+        let sid = unsafe { libc::getsid(pid as i32) };
+        p.sid = u32::try_from(sid).ok().filter(|&s| s > 0);
+    }
     all
 }
 
@@ -141,8 +148,8 @@ pub fn started_beside_files(pid: u32) -> Option<DateTime<Utc>> {
     started_exact(pid)
 }
 
-/// Only for a process of the same user: `ps` may read any.
-pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
+/// What the kernel says of `pid`. Only for a process of the same user: `ps` may read any.
+fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     // SAFETY: `proc_pidinfo` writes at most `want` bytes into `info`, plain integers.
     unsafe {
         let mut info: libc::proc_bsdinfo = std::mem::zeroed();
@@ -154,14 +161,17 @@ pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
             &mut info as *mut _ as *mut libc::c_void,
             want,
         );
-        if got != want {
-            return None;
-        }
-        DateTime::from_timestamp(
-            info.pbi_start_tvsec as i64,
-            (info.pbi_start_tvusec as u32).saturating_mul(1_000),
-        )
+        (got == want).then_some(info)
     }
+}
+
+/// Only for a process of the same user, as [`bsd_info`].
+pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
+    let info = bsd_info(pid)?;
+    DateTime::from_timestamp(
+        info.pbi_start_tvsec as i64,
+        (info.pbi_start_tvusec as u32).saturating_mul(1_000),
+    )
 }
 
 pub fn memory_pressed() -> bool {
@@ -213,6 +223,33 @@ pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
 
 pub fn owner(_: u32) -> Option<u32> {
     None
+}
+
+/// Those of the system's own programs, `/bin/sh` among them: what `environ` gives is empty.
+pub fn hides_environments() -> bool {
+    true
+}
+
+/// Only for a process of the same user, as [`bsd_info`].
+pub fn has_terminal(pid: u32) -> Option<bool> {
+    /// `PROC_FLAG_CONTROLT` of `sys/proc_info.h`: it has a controlling terminal.
+    const CONTROLT: u32 = 2;
+    let info = bsd_info(pid)?;
+    Some(info.pbi_flags & CONTROLT != 0 || !matches!(info.e_tdev, 0 | u32::MAX))
+}
+
+/// launchd keeps its jobs by domain, and `list` shows those of one.
+pub fn service_pids() -> Option<HashSet<u32>> {
+    let mut all = launchd_pids(&output("launchctl", &["list"])?);
+    // SAFETY: getuid has no precondition and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    for domain in [format!("gui/{uid}"), format!("user/{uid}"), "system".into()] {
+        all.extend(launchd_domain_pids(&output(
+            "launchctl",
+            &["print", &domain],
+        )?)?);
+    }
+    Some(all)
 }
 
 pub(crate) fn listening(_: u32) -> Option<Vec<super::Listening>> {
@@ -511,5 +548,46 @@ mod tests {
     fn a_base_priority_is_read_only_of_a_process_that_is_there() {
         assert!(super::base_priority(std::process::id()).is_some());
         assert_eq!(super::base_priority(u32::MAX), None);
+    }
+
+    /// #3083: a job of launchd is told from one of an agent by launchd's own word, so that word
+    /// has to name every one. Only on GitHub's Mac: it adds a job, and removes that one.
+    #[test]
+    fn launchd_names_every_job_it_runs() {
+        if std::env::var_os("GITHUB_ACTIONS").is_none() {
+            return;
+        }
+        let label = format!("test.fleet-3083.{}", std::process::id());
+        let ctl = |args: &[&str]| super::output("launchctl", args);
+        ctl(&["submit", "-l", &label, "--", "/bin/sh", "-c", "sleep 60; :"]).unwrap();
+        let ours = || {
+            let list = ctl(&["list"])?;
+            let row = list.lines().find(|l| l.ends_with(&label))?;
+            row.split('\t').next()?.parse::<u32>().ok()
+        };
+        let began = std::time::Instant::now();
+        let pid = loop {
+            match ours() {
+                Some(pid) => break Some(pid),
+                None if began.elapsed().as_secs() > 60 => break None,
+                None => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        };
+        // Before the list, so that one started in between is not missed.
+        let all = super::processes();
+        let named = super::service_pids();
+        ctl(&["remove", &label]);
+        let named = named.expect("each domain of launchd answers");
+        assert!(named.contains(&pid.expect("the job runs")));
+        // The system's own programs under pid 1: nobody else starts them. The services inside
+        // an app or a framework are named to that app alone.
+        let missing: Vec<_> = (all.iter())
+            .filter(|(pid, p)| p.ppid == 1 && !p.zombie && !named.contains(pid))
+            .filter(|(pid, _)| super::bsd_info(**pid).is_some())
+            .filter_map(|(pid, _)| super::program_path(*pid))
+            .filter(|p| p.starts_with("/System") || p.starts_with("/usr/libexec"))
+            .filter(|p| !p.to_string_lossy().contains(".xpc/"))
+            .collect();
+        assert!(missing.is_empty(), "not named: {missing:?}");
     }
 }

@@ -221,6 +221,9 @@ pub(crate) struct RefusedAdoption {
     pub(crate) at: DateTime<Utc>,
 }
 
+/// A record of a detached job: its leader's pid and start, and the agent it names.
+type DetachedKey = (u32, DateTime<Utc>, String);
+
 pub(crate) struct Host {
     pub(crate) cfg: Config,
     pub(crate) client: Client,
@@ -244,6 +247,8 @@ pub(crate) struct Host {
     /// a report is applied whole before the next one moves a pane (#535).
     panes: PaneStore,
     refused_adoptions: Mutex<BTreeMap<String, RefusedAdoption>>,
+    /// When each `proc.detached` of this host came in live, by this host's clock (#3083).
+    detached_seen: Mutex<HashMap<DetachedKey, DateTime<Utc>>>,
     /// Agent id → the herdr session it last ran (`sessions.json` in the data dir), so a pane
     /// herdr restores unnamed on that session is the agent again (#404).
     sessions: Mutex<BTreeMap<String, Session>>,
@@ -738,6 +743,7 @@ impl Host {
             scanned_at: Mutex::default(),
             panes: PaneStore::default(),
             refused_adoptions: Mutex::default(),
+            detached_seen: Mutex::default(),
             sessions,
             next_epoch: AtomicU64::new(1),
             next_report: AtomicU64::new(1),
@@ -3033,7 +3039,11 @@ impl Host {
             // The host's check of a new record (#483): the leader alive at its start and, where
             // its environment reads, marked for the record's agent. One not yet confirmable is
             // tried again next scan.
-            if !d.confirmed && scan::detached_confirmable(procs, d, scan::env_mark) {
+            let seen = match d.confirmed || scan::env_mark(d.pid).is_some() {
+                true => false,
+                false => self.saw_detached(procs, d).await,
+            };
+            if !d.confirmed && scan::detached_confirmable(procs, d, scan::env_mark, || seen) {
                 self.publish(self.presence(Known::ProcessDetached(ProcessDetached {
                     host: self.cfg.host.clone(),
                     pid: d.pid,
@@ -3072,6 +3082,47 @@ impl Host {
             })))
             .await;
         }
+    }
+
+    /// Whether a record whose leader hides its environment is confirmed all the same.
+    async fn saw_detached(&self, procs: &scan::Procs, d: &crate::state::Detached) -> bool {
+        // Elsewhere only a process that hides itself is unread (#483).
+        if !crate::platform::hides_environments() {
+            return true;
+        }
+        let key = (d.pid, d.started, d.agent.clone());
+        let arrived = self.detached_seen.lock().unwrap().get(&key).copied();
+        if arrived.is_none() {
+            return false;
+        }
+        let pid = d.pid;
+        let look = tokio::task::spawn_blocking(move || scan::Sight {
+            arrived,
+            terminal: crate::platform::has_terminal(pid),
+            services: crate::platform::service_pids(),
+            logins: crate::kill::login_shells().ok(),
+        });
+        match tokio::time::timeout(Duration::from_secs(20), look).await {
+            Ok(Ok(seen)) => scan::seen_detached(procs, d, &seen),
+            _ => false,
+        }
+    }
+
+    /// Notes when an agent's record of a detached job here came in on the live stream.
+    fn note_detached(&self, e: &Event, now: DateTime<Utc>) {
+        let Body::Known(Known::ProcessDetached(d)) = &e.body else {
+            return;
+        };
+        let Some(started) = d.started.filter(|_| d.host == self.cfg.host) else {
+            return;
+        };
+        if e.actor.kind != ActorKind::Agent {
+            return;
+        }
+        let mut seen = self.detached_seen.lock().unwrap();
+        // Some scans later it is confirmed or never will be.
+        seen.retain(|_, at| now - *at < chrono::Duration::hours(1));
+        seen.entry((d.pid, started, d.agent.clone())).or_insert(now);
     }
 
     /// `scan_once`, in order: hot groups judged, reported, and stopped when every member carries a
@@ -3449,6 +3500,7 @@ impl Host {
             .client
             .follow(cursor.as_deref(), |e| {
                 let id = e.id.clone();
+                self.note_detached(&e, Utc::now());
                 self.ingest(&[e], Some(&id))?;
                 self.wake.notify_one();
                 Ok(())
@@ -7357,6 +7409,58 @@ pub(crate) mod tests {
             zombie,
             service: None,
         }
+    }
+
+    /// #3083: when a record came in is this host's own word: a time set back on the event changes
+    /// nothing, a repeat neither, and only an agent's record of a job here is noted.
+    #[tokio::test]
+    async fn a_detached_record_is_noted_when_it_comes_in_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let now = chrono::Utc::now();
+        let started = now - chrono::Duration::minutes(1);
+        let record = |on: &str, kind: ActorKind, id: &str| {
+            let actor = Actor {
+                kind,
+                id: id.into(),
+            };
+            let mut e = Envelope::new(
+                actor,
+                "s",
+                Known::ProcessDetached(ProcessDetached {
+                    host: on.into(),
+                    pid: 4242,
+                    agent: "agent:h/s/a".into(),
+                    cmd: None,
+                    started: Some(started),
+                    sid: Some(4242),
+                    confirmed: false,
+                }),
+            );
+            // Set back to look as if it was written at once.
+            e.ts = started;
+            e.into_event()
+        };
+        let noted = || {
+            host.detached_seen
+                .lock()
+                .unwrap()
+                .values()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        host.note_detached(&record("h2", ActorKind::Agent, "agent:h/s/a"), now);
+        host.note_detached(&record("h", ActorKind::Host, "host:h"), now);
+        assert!(noted().is_empty());
+        let e = record("h", ActorKind::Agent, "agent:h/s/a");
+        host.ingest(std::slice::from_ref(&e), None).unwrap();
+        assert!(
+            noted().is_empty(),
+            "a page read after a reconnect is not live"
+        );
+        host.note_detached(&e, now);
+        host.note_detached(&e, now + chrono::Duration::seconds(5));
+        assert_eq!(noted(), [now]);
     }
 
     /// The host side of `proc.unkept`: a keep whose process is gone or a zombie is ended; a
