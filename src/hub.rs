@@ -4212,7 +4212,19 @@ async fn get_did(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response 
 }
 
 async fn read_did(hub: Shared) -> anyhow::Result<crate::did::Report> {
-    read_tally(hub, |tally, _| tally.report(chrono::Utc::now())).await
+    read_tally(hub, |tally, hub| {
+        // Only what it needs is taken under the lock; the counting is done without it.
+        let held = {
+            let hub = hub.lock().unwrap();
+            crate::did::kinds::Held::of(&hub.state, hub.book.get())
+        };
+        let now = chrono::Utc::now();
+        crate::did::Report {
+            kinds: Some(tally.kinds(&held, now)),
+            ..tally.report(now)
+        }
+    })
+    .await
 }
 
 /// `GET /did/field?days=<n>`: the rows the Stats page draws (#2573), off the same tally as

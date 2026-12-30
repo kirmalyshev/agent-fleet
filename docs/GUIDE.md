@@ -975,6 +975,15 @@ how many are open now; the questions to each lead; and the hours agents with a t
 names. A lead with none of those reasons is waiting for its team's work and has a row of its own. One that is done and whose PR is merged or closed, or that said `DONE`, waits for nobody. An hour counts once, in that order, and an agent released at `READY` holds no seat, so that wait is not in them. It counts only what the log records and says from which day.
 A question told to a lead has no id of its own, so the number says where it went, not who answered.
 
+Then what the fleet did for you, for the same periods (#2725): tasks finished, and how many of them
+never had a card for you; questions one agent asked and another settled; merged changes that were
+sent back before the merge, each once; commands that hung and were ended; handovers to a fresh
+session; agents closed and their folders cleaned up; goals reached; and your decisions on product
+choices, with the answers whose rule is none of the listed names beside them. "Apart from those
+tasks" leaves out what an agent did that held one of the tasks finished without a card, so that
+adding the rows counts nothing twice. A task opened again is not finished, and `setup`'s own test
+is in none of these.
+
 ### What the tokens went to
 
 `agent-fleet stats --tokens` prints the tokens the hosts counted (#1721): per task, per lead with
