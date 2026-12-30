@@ -2509,7 +2509,7 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
     // All of them: the first one found may be the least of what a person would lose (#2882).
     let submodules = judge_submodules(dir, None).await.err();
     let own = match only_build_output_ignored(dir, Phrase::Dirty).await {
-        Err(why) if why.to_string() == Phrase::Dirty.text() => {
+        Err(why) if why.reason() == Phrase::Dirty.text() => {
             let of = match submodules {
                 Some(_) => Submodules::Judged,
                 None => Submodules::Moved,
