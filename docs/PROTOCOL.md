@@ -3995,8 +3995,8 @@ back task until the agent has it again.
 
 An unread `INFO` of its own direct lead, or of the one that lead followed, holds no `retire` that
 this lead asks for. A status line of a host (`HELD`, `IDLE`, `SLOW`, `RATE_LIMIT`, `INFO`, `FYI`,
-`UNMANAGED`, `UNREAD`) holds neither that nor the cleanup by itself: it asks for nothing, and most
-ring nobody. Any other unread message holds both, and the cleanup by itself waits for its lead's
+`UNMANAGED`, `UNREAD`) holds neither that nor the cleanup by itself, nor the `review.recorded` retire
+of a finished reviewer: it asks for nothing, and most ring nobody. Any other unread message holds both, and the cleanup by itself waits for its lead's
 `INFO` too.
 
 **An agent long at its program's prompt** (#2891) cannot read, answer or finish anything, so the

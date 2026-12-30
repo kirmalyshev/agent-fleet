@@ -550,13 +550,14 @@ pub fn due(
             let waiting = waiting_work(s, id, a)
                 || crate::recommend::keeps(s, id, a, now).iter().any(|k| {
                     use crate::recommend::Keep;
-                    !matches!(
-                        k,
+                    match k {
                         Keep::OpenTasks(_)
-                            | Keep::Unpushed(_)
-                            | Keep::Dirty(_)
-                            | Keep::UnansweredTell
-                    )
+                        | Keep::Unpushed(_)
+                        | Keep::Dirty(_)
+                        | Keep::UnansweredTell => false,
+                        Keep::Unread => !unread_work(s, id, now).is_empty(),
+                        _ => true,
+                    }
                 });
             if !waiting && !open && !asked {
                 out.push((id.clone(), Act::RetireReviewed));
@@ -2002,6 +2003,38 @@ mod tests {
             got.is_empty(),
             "the unanswered lead message still retired the reviewer: {got:?}"
         );
+    }
+
+    /// #2797: a host's unread status line asks nothing of a finished reviewer; its call to act
+    /// and its lead's word do.
+    #[test]
+    fn an_unread_status_line_of_a_host_holds_no_finished_reviewer() {
+        const BOSS: &str = "agent:h/s/boss";
+        for (unread, goes) in [
+            (vec![], true),
+            (vec![("host:h", "FYI")], true),
+            (vec![("host:h", "STILL-WAITING")], false),
+            (vec![("host:h", "FYI"), ("host:h", "STILL-WAITING")], false),
+            (vec![(BOSS, "INFO")], false),
+        ] {
+            let (mut s, reviewer) = reviewed_reviewer();
+            for (from, kind) in &unread {
+                let told = Known::MsgSent(MsgSent {
+                    to: reviewer.clone(),
+                    kind: (*kind).into(),
+                    reference: "x".into(),
+                    text: "t".into(),
+                    closes: Vec::new(),
+                    group: None,
+                });
+                fold(&mut s, ev(from, told));
+            }
+            assert_eq!(s.unread_for(&reviewer, Utc::now()).len(), unread.len());
+            let asked = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+                .into_iter()
+                .any(|(id, act)| id == reviewer && act == Act::RetireReviewed);
+            assert_eq!(asked, goes, "{unread:?}");
+        }
     }
 
     /// #712: an open task assigned in this idle stretch is new work even before the reviewer
