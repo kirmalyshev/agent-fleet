@@ -4187,7 +4187,8 @@ async fn close_pane(
 ) -> Result<()> {
     let step = pane_step(true, pane, sock).map_err(|e| anyhow::anyhow!("{agent}: {e}"))?;
     if let Some((p, s)) = step {
-        close_leftover(state, agent, p, s, true)
+        // #3075: the workspace of an agent somebody started by hand is theirs.
+        close_leftover(state, agent, p, s, !state.adopted(agent))
             .await
             .map_err(|e| anyhow::anyhow!("{agent}: pane {p} did not close: {e:#}"))?;
     }
@@ -7278,6 +7279,31 @@ mod tests {
         let (sock, _) = herdr_holders(dir.path(), OWN);
         let got = close_pane_only(&Default::default(), prev, Some("p1"), Some(&sock)).await;
         assert!(got.is_err(), "{got:?}");
+    }
+
+    /// #3075: the retire of a successor closes the pane its predecessor kept. The workspace around
+    /// it is the fleet's only where the fleet started that predecessor.
+    #[tokio::test]
+    async fn a_kept_pane_of_a_taken_in_agent_goes_without_its_workspace() {
+        let f = fx();
+        for adopted in [true, false] {
+            let mut sp = handed_in(&f, "agent:h/s/t-1", "agent:h/s/t-0", "p1");
+            sp.adopted = adopted;
+            let mut s = crate::state::State::default();
+            s.spawns.insert("e1".into(), sp);
+            assert_eq!(s.adopted("agent:h/s/t-1"), adopted);
+            let dir = tempfile::tempdir().unwrap();
+            let (sock, calls) = herdr_replying(
+                dir.path(),
+                r#"{"id":"fleet","result":{"agent":{"name":"t-1","pane_id":"p1","workspace_id":"w9"}}}"#,
+            );
+            close_pane(&s, "agent:h/s/t-1", Some("p1"), Some(&sock))
+                .await
+                .unwrap();
+            let mut want = vec!["agent.get", "pane.close"];
+            want.extend((!adopted).then_some("workspace.close"));
+            assert_eq!(*calls.lock().unwrap(), want);
+        }
     }
 
     /// #566: a release closes the pane and leaves the workspace; a pane another agent holds is

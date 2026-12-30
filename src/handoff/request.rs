@@ -267,6 +267,18 @@ pub fn pinned_away<'a>(cfg: &'a FleetConfig, own: &str, to: &str, host: &str) ->
     (pin != host).then_some(pin)
 }
 
+/// Whether two profiles start their program with the same environment. Another one can point it
+/// to other settings (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), and so to other permissions.
+fn same_env(a: &crate::fleet_config::Profile, b: &crate::fleet_config::Profile) -> bool {
+    let names = |p: &crate::fleet_config::Profile| {
+        p.unset_env
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    a.env == b.env && a.env_file == b.env_file && names(a) == names(b)
+}
+
 /// #3075: at the first handover of an agent somebody started by hand, another profile than the
 /// one it was taken in with may ask a person less. That is a person's to choose. Its successor's
 /// record is a spawn's, so a later handover is like any other.
@@ -281,8 +293,10 @@ fn may_change_profile(
         return Ok(());
     }
     let as_much = match (cfg.profiles.get(own), cfg.profiles.get(to)) {
-        (Some(a), Some(b)) if a.kind == b.kind => crate::program::Program::of(&a.kind)
-            .is_some_and(|p| !p.asking.asks_less(&a.args, &b.args)),
+        (Some(a), Some(b)) if a.kind == b.kind && same_env(a, b) => {
+            crate::program::Program::of(&a.kind)
+                .is_some_and(|p| !p.asking.asks_less(&a.args, &b.args))
+        }
         _ => false,
     };
     if as_much {
@@ -1001,6 +1015,21 @@ mod tests {
             kind = "claude"
             args = ["--dangerously-skip-permissions"]
             prefix = "f-"
+            [profiles.env]
+            kind = "claude"
+            args = ["--permission-mode", "acceptEdits"]
+            prefix = "e-"
+            env = { CLAUDE_CONFIG_DIR = "~/.claude-b" }
+            [profiles.file]
+            kind = "claude"
+            args = ["--permission-mode", "acceptEdits"]
+            prefix = "k-"
+            env_file = { KEY = "/k" }
+            [profiles.unset]
+            kind = "claude"
+            args = ["--permission-mode", "acceptEdits"]
+            prefix = "u-"
+            unset_env = ["CLAUDE_CONFIG_DIR"]
             [profiles.other]
             kind = "codex"
             prefix = "o-"
@@ -1023,6 +1052,9 @@ mod tests {
             (Some("same"), false),
             (Some("free"), true),
             (Some("other"), true),
+            (Some("env"), true),
+            (Some("file"), true),
+            (Some("unset"), true),
             // The fallback, which is `free`.
             (None, true),
         ] {

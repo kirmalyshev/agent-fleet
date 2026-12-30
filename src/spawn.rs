@@ -1778,7 +1778,8 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
             false
         }
     };
-    if let Some(ws) = workspace {
+    // #3075: the workspace of an agent somebody started by hand is theirs, and may hold other panes.
+    if let Some(ws) = workspace.filter(|_| !old.adopted) {
         match herdr_call(sock, "workspace.close", json!({ "workspace_id": ws })).await {
             // A closed — or already gone — workspace took its panes with it, so even a pane
             // that refused its own close is gone. herdr's and tmux's do that: Orca's
@@ -2341,16 +2342,32 @@ fn may_run_on(why: &str) -> String {
     )
 }
 
-/// Why the pane of `old` is not to be closed for what may stand in its prompt line (#3075). An
-/// agent in a turn or with a shell in the background is no reason: it handed itself over.
+/// Why the pane of `old`, which somebody opened by hand, is not to be closed for what may stand in
+/// its prompt line (#3075). An agent in a turn or with a shell in the background is no reason: it
+/// handed itself over. One the log has as down may still sit in its pane, by a program not known.
+/// ponytail: a person's own pane only; every other one is #3085.
 async fn unsent(host: &Host, state: &State, old: &Spawn) -> Option<&'static str> {
-    let up = state.agents.get(&old.request.agent)?;
+    if !old.adopted {
+        return None;
+    }
+    let up = state.agents.get(&old.request.agent);
     let landed = || old.result().and_then(|r| r.pane.as_deref());
-    let pane = up.pane.as_deref().or_else(landed)?;
+    let pane = up.and_then(|a| a.pane.as_deref()).or_else(landed)?;
+    if held_by_another(host, &old.request.agent, pane).await {
+        return None;
+    }
     let params = json!({ "target": pane, "source": "visible", "format": "ansi",
         "strip_ansi": false });
     let got = herdr_call(&host.cfg.mux, "agent.read", params).await;
-    let kind = up.kind.as_deref().unwrap_or_default();
+    if let Err(e) = &got
+        && crate::mux::mux_gone(
+            e,
+            &["pane_not_found", "terminal_not_found", "agent_not_found"],
+        )
+    {
+        return None;
+    }
+    let kind = up.and_then(|a| a.kind.as_deref()).unwrap_or_default();
     let typed = got.ok().and_then(|v| {
         let screen = v["read"]["text"].as_str()?;
         crate::program::screen::typed(kind, screen)
@@ -2416,9 +2433,11 @@ pub(crate) async fn close_kept(host: &Host, state: &State) {
                 // A newcomer's pane under the same id: nothing in it is the replaced agent's.
                 Some(pane) if held_by_another(host, &old.request.agent, pane).await => true,
                 Some(pane) => {
-                    host.end_noted(&old.request.agent, pane, Duration::ZERO)
-                        .await
-                        .is_ok()
+                    unsent(host, state, old).await.is_none()
+                        && host
+                            .end_noted(&old.request.agent, pane, Duration::ZERO)
+                            .await
+                            .is_ok()
                         && close_replaced(host, old, None).await
                 }
             },
@@ -2701,11 +2720,10 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     }
                     unmoved = kept;
                     left_open = true;
-                    // Asked before anything of it is ended, and never put into `kept_panes`:
-                    // those are closed later with nothing asked again.
-                    // ponytail: a person's own pane only; every other one is #3085.
-                    if old.adopted
-                        && held_back.is_none()
+                    // Asked before the wait below, so that nothing more of it is ended over a
+                    // draft (a lead's name went over already, which ends what its program moved
+                    // out of the pane), and again right before the close.
+                    if held_back.is_none()
                         && let Some(v) = &view
                         && let Some(why) = unsent(host, &v.state, old).await
                     {
@@ -2733,6 +2751,14 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                                 }
                             }
                         }
+                    }
+                    if still.is_none()
+                        && held_back.is_none()
+                        && let Some(v) = &view
+                        && let Some(why) = unsent(host, &v.state, old).await
+                    {
+                        eprintln!("agent-fleet host: {old_agent}'s pane stays open: {why}");
+                        held_back = Some(why.into());
                     }
                     for _ in 0..3 {
                         if still.is_some() || held_back.is_some() {
@@ -2795,7 +2821,8 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 m.text.push_str(&not_proved(why));
             }
             if let Some(why) = &held_back {
-                m.text.push_str(&held_open(old_agent, why));
+                // By the name it gets: the one it has now is the successor's in a moment.
+                m.text.push_str(&held_open(&prev, why));
             }
             host.publish(host.presence(Known::MsgSent(m))).await;
         } else if let Some(mut m) = lead.as_deref().and_then(|l| {
@@ -8494,25 +8521,39 @@ profile = "devin"
     async fn a_taken_in_agents_pane_stays_open_over_an_unsent_draft() {
         let rule = "─".repeat(20);
         let screen = |typed: &str| pane_read(&format!("{rule}\n❯ {typed}\n{rule}\n"));
-        for (adopted, read, why) in [
-            (
-                true,
-                screen("half a sentence"),
-                Some("text that was not sent"),
-            ),
-            (true, err("internal"), Some("could not be read")),
-            (
-                true,
-                pane_read("Allow this command?"),
-                Some("could not be read"),
-            ),
-            (true, screen(""), None),
-            (false, screen("half a sentence"), None),
+        let draft = || screen("half a sentence");
+        let unread = Some("could not be read");
+        let unsent = Some("text that was not sent");
+        let gone = || err("pane_not_found");
+        for (case, read, why) in [
+            ("taken in", draft(), unsent),
+            ("taken in", err("internal"), unread),
+            ("taken in", pane_read("Allow this command?"), unread),
+            ("taken in", screen(""), None),
+            ("typed before the close", draft(), unsent),
+            // A lead's successor has the name by now, and the old one is `dv-7-prev`.
+            ("its name went over", draft(), unsent),
+            // The same, and this host does not see it yet: the tell names it by what it will be.
+            ("its name goes over", draft(), unsent),
+            // The log has it down while its pane lives: by a program nobody can name.
+            ("down", draft(), unread),
+            ("down and gone", gone(), None),
+            ("spawned", draft(), None),
         ] {
+            let adopted = case != "spawned";
             let dir = tempfile::tempdir().unwrap();
-            let got = json!({"result": {"agent":
-                {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
-            let script = [("agent.get", vec![got]), ("agent.read", vec![read])];
+            let got = match case {
+                "down and gone" => gone(),
+                "its name went over" => json!({"result": {"agent":
+                    {"name": "dv-7-prev", "pane_id": "w9:p1", "workspace_id": "ws9"}}}),
+                _ => json!({"result": {"agent":
+                    {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}}),
+            };
+            let reads = match case {
+                "typed before the close" => vec![screen(""), read],
+                _ => vec![read],
+            };
+            let script = [("agent.get", vec![got]), ("agent.read", reads)];
             let (host, stub) = run_hubbed(dir.path(), &script).await;
             let (old, lead) = ("agent:h/s/dv-7", "agent:h/s/me");
             let up = |agent: &str, pane: &str| {
@@ -8553,6 +8594,25 @@ profile = "devin"
             r.lead = Some(lead.into());
             r.name = "dv-7-2".into();
             r.agent = "agent:h/s/dv-7-2".into();
+            let mut called = old;
+            if case.starts_with("its name") {
+                r.takes_name = Some(true);
+                r.name = "dv-7-next".into();
+                r.agent = "agent:h/s/dv-7-next".into();
+                called = "agent:h/s/dv-7-prev";
+                let health = json!({ "host": "h", "disk_free": 1, "disk_total": 1, "agents": 1,
+                    "renames": true, "succeeds": true });
+                events.push(written(Known::HostHealth(
+                    serde_json::from_value(health).unwrap(),
+                )));
+            }
+            if case.starts_with("down") {
+                events.push(written(Known::AgentDown(AgentDown {
+                    agent: old.into(),
+                    reason: None,
+                    session: None,
+                })));
+            }
             let asked = written(Known::SpawnRequested(Box::new(r.clone())));
             let mut answered = replacement_answered(&asked, &r);
             // Long enough ago that a later pass takes the handoff up.
@@ -8564,24 +8624,49 @@ profile = "devin"
             }
             let state = host.client.state().await.unwrap();
             assert_eq!(state.adopted(old), adopted);
+            assert_eq!(state.agents.contains_key(old), !case.starts_with("down"));
             if why.is_none() {
                 down_once_closed(&host, &stub, old);
             }
 
             let successor = state.spawn_of(&r.agent).unwrap();
-            finish_up(&host, successor, true).await;
+            let finish = finish_up(&host, successor, true);
+            let follow = async {
+                let mut name_seen = case != "its name went over";
+                while !name_seen {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    for e in &host.client.events_after(None).await.unwrap() {
+                        name_seen |= matches!(&e.body, Body::Known(Known::AgentRenamed(_)));
+                        host.replica.lock().unwrap().append(e).unwrap();
+                    }
+                }
+            };
+            tokio::join!(finish, follow);
 
-            let closed = || stub.calls().contains(&"pane.close".into());
-            assert_eq!(closed(), why.is_none(), "{why:?}: {:?}", stub.calls());
-            assert_eq!(stub.calls().contains(&"agent.read".into()), adopted);
-            let Some(why) = why else { continue };
+            let called_for = |what: &str| stub.calls().contains(&what.to_string());
+            let closed = || called_for("pane.close");
+            let to_close = why.is_none() && case != "down and gone";
+            assert_eq!(closed(), to_close, "{case} {why:?}: {:?}", stub.calls());
+            assert_eq!(called_for("agent.read"), adopted, "{case}");
+            // The workspace is the fleet's only where the fleet made it.
+            assert_eq!(called_for("workspace.close"), !adopted, "{case}");
             let logged = host.replica.lock().unwrap().all().unwrap();
-            let told = logged.iter().any(|e| {
-                matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.to == lead
-                    && m.text.contains(why)
-                    && m.text.contains("agent-fleet retire agent:h/s/dv-7 --pane-only"))
-            });
-            assert!(told, "its lead hears {why:?}");
+            let said: Vec<&str> = (logged.iter())
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::MsgSent(m)) if m.to == lead => Some(m.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let Some(why) = why else {
+                assert!(!said.iter().any(|t| t.contains("left open")), "{said:?}");
+                continue;
+            };
+            let way = format!("agent-fleet retire {called} --pane-only");
+            let told = |t: &&str| t.contains(why) && t.contains(&way);
+            assert!(
+                said.iter().any(told),
+                "{case}: its lead hears {why:?}: {said:?}"
+            );
             assert!(host.kept_panes.lock().unwrap().is_empty());
             let state = host.client.state().await.unwrap();
             close_kept(&host, &state).await;

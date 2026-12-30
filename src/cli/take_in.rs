@@ -41,7 +41,7 @@ pub(crate) async fn run(ctx: &Ctx) -> Result<()> {
     let folder = state
         .first_cwd
         .get(&id)
-        .with_context(|| format!("where {name} started is not known yet: ask again in a minute"))?;
+        .with_context(|| format!("where {name} started is not known yet: its host looks every five minutes, ask again then"))?;
     let machine = fleet_config::machine_dir(&ctx.cli.instance);
     let checkouts = fleet_config::served(&ctx.paths.dir, machine.as_deref())?;
     let Some(place) = place(Path::new(folder), &checkouts).await else {
@@ -71,11 +71,11 @@ pub(crate) async fn run(ctx: &Ctx) -> Result<()> {
         .as_deref()
         .with_context(|| format!("which program {name} runs is not known"))?;
     let own = profile_of(&cfg, profile, name, kind)?;
-    let runs = running_args(ctx, &id, up.pane.as_deref(), kind).await;
+    let runs = running(ctx, &id, up.pane.as_deref(), kind).await;
     let asking = Program::of(kind).map_or(program::Asking::NONE, |p| p.asking);
     let less = runs
         .as_ref()
-        .is_none_or(|now| asking.asks_less(now, &own.args));
+        .is_none_or(|now| asking.asks_less(&now.args, &own.args) || changes_env(own, now));
 
     println!(
         "{name}: {}, in {}.",
@@ -84,12 +84,13 @@ pub(crate) async fn run(ctx: &Ctx) -> Result<()> {
     );
     println!("A later handover closes this pane and starts its successor in a new one.");
     match &runs {
-        Some(args) => println!("  as started:  {}", shown(kind, args)),
+        Some(now) => println!("  as started:  {}", shown(kind, &now.args)),
         None => println!("  as started:  {kind}, with arguments that could not be read"),
     }
     println!(
-        "  successor:   {} (profile {profile})",
-        shown(kind, &own.args)
+        "  successor:   {} (profile {profile}{})",
+        shown(kind, &own.args),
+        env_names(own)
     );
     let is_lead = state
         .roles
@@ -100,8 +101,9 @@ pub(crate) async fn run(ctx: &Ctx) -> Result<()> {
         && let Some(p) = cfg.profiles.get(&next)
     {
         println!(
-            "  without --to: {} (profile {next}, the fallback)",
-            shown(&p.kind, &p.args)
+            "  without --to: {} (profile {next}, the fallback{})",
+            shown(&p.kind, &p.args),
+            env_names(p)
         );
     }
     if less {
@@ -199,8 +201,45 @@ fn profile_of<'a>(
     bail!("{runs}, and {name} is {kind}; profiles that fit: {fit}")
 }
 
+/// The program in an agent's pane, as it was started.
+struct Running {
+    args: Vec<String>,
+    /// Its environment as the system gives it; `None` when it does not.
+    env: Option<Vec<u8>>,
+}
+
+/// Whether `profile` starts its program in another environment than `now` has: that can point it
+/// to other settings, and so to other permissions. `env` and `env_file` always count; a name of
+/// `unset_env` only where the running program has it, or its environment cannot be read.
+fn changes_env(profile: &fleet_config::Profile, now: &Running) -> bool {
+    let has = |name: &String| {
+        // One that names nothing is a hidden one: macOS gives that of a protected process so.
+        let env = now.env.as_deref().filter(|e| e.contains(&b'='));
+        env.is_none_or(|env| {
+            env.split(|&b| b == 0)
+                .filter_map(|v| v.split(|&b| b == b'=').next())
+                .any(|n| n == name.as_bytes())
+        })
+    };
+    !profile.env.is_empty() || !profile.env_file.is_empty() || profile.unset_env.iter().any(has)
+}
+
+/// The names of the variables `profile` sets or takes away, for a person to read; never a value.
+fn env_names(profile: &fleet_config::Profile) -> String {
+    let set: Vec<&str> = (profile.env.keys())
+        .chain(profile.env_file.keys())
+        .map(String::as_str)
+        .collect();
+    let unset: Vec<&str> = profile.unset_env.iter().map(String::as_str).collect();
+    let part = |word: &str, names: Vec<&str>| match names.is_empty() {
+        true => String::new(),
+        false => format!("; {word} {}", names.join(", ")),
+    };
+    part("sets", set) + &part("unsets", unset)
+}
+
 /// What the program in `pane` was started with; `None` when that cannot be read.
-async fn running_args(ctx: &Ctx, id: &str, pane: Option<&str>, kind: &str) -> Option<Vec<String>> {
+async fn running(ctx: &Ctx, id: &str, pane: Option<&str>, kind: &str) -> Option<Running> {
     let session = id.split('/').nth(1)?;
     let sock = crate::cli::peek::mux_of(ctx, session).ok()?;
     let target = json!({ "pane_id": pane? });
@@ -209,7 +248,10 @@ async fn running_args(ctx: &Ctx, id: &str, pane: Option<&str>, kind: &str) -> Op
     let procs = info["process_info"]["foreground_processes"].as_array()?;
     procs.iter().find_map(|p| {
         let argv: Vec<String> = serde_json::from_value(p["argv"].clone()).ok()?;
-        Some(restart::program_args(kind, &argv)?.to_vec())
+        let args = restart::program_args(kind, &argv)?.to_vec();
+        let pid = p["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+        let env = pid.and_then(platform::environ);
+        Some(Running { args, env })
     })
 }
 
@@ -285,6 +327,35 @@ mod tests {
             "claude --model opus \"…\""
         );
         assert_eq!(of(&["--model", "opus", "--", "go"]), "claude --model opus");
+    }
+
+    #[test]
+    fn a_profiles_environment_counts_where_the_running_program_has_another() {
+        let profile = |more: &str| -> fleet_config::Profile {
+            toml::from_str(&format!("kind = \"claude\"\n{more}")).unwrap()
+        };
+        let with = |env: Option<&[u8]>| Running {
+            args: Vec::new(),
+            env: env.map(<[u8]>::to_vec),
+        };
+        let unset = profile("unset_env = [\"CLAUDE_CONFIG_DIR\"]");
+        let set = b"HOME=/h\0CLAUDE_CONFIG_DIR=/secret\0".as_slice();
+        let not = b"HOME=/h\0X_CLAUDE_CONFIG_DIR=/x\0Y=CLAUDE_CONFIG_DIR\0".as_slice();
+        for (env, counts) in [
+            (Some(set), true),
+            (Some(not), false),
+            (None, true),
+            (Some(b"\0\0".as_slice()), true),
+        ] {
+            assert_eq!(changes_env(&unset, &with(env)), counts, "{env:?}");
+            assert!(!changes_env(&profile(""), &with(env)));
+        }
+        for env in ["env = { A = \"secret\" }", "env_file = { A = \"/secret\" }"] {
+            assert!(changes_env(&profile(env), &with(Some(not))), "{env}");
+            assert_eq!(env_names(&profile(env)), "; sets A");
+        }
+        assert_eq!(env_names(&unset), "; unsets CLAUDE_CONFIG_DIR");
+        assert_eq!(env_names(&profile("")), "");
     }
 
     #[tokio::test]
