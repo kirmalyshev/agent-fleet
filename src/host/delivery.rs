@@ -251,18 +251,18 @@ impl Host {
                 ring.held_for_digest.get_or_insert(looked);
             }
             let longest = Duration::from_secs(digest_sec).saturating_add(DIGEST_GRACE);
-            let over = |at: Instant| at.elapsed() >= longest;
+            let over = |at: Instant| window_over(at, looked, longest);
             if digest_woke.is_none_or(over)
-                && let Some((_, _, id)) = digest_plan
-                    .held
-                    .iter()
-                    .filter_map(|id| {
+                && let Some(id) = oldest_over(
+                    digest_plan.held.iter().filter_map(|id| {
                         let ring = rings.get(id)?;
-                        let held = ring.held_for_digest.filter(|at| over(*at))?;
                         let handed = matches!(ring.state, Delivery::Handed { .. });
-                        (!handed).then(|| (held, view.state.mail[id].msg.since, id.clone()))
-                    })
-                    .min()
+                        let held = ring.held_for_digest.filter(|_| !handed)?;
+                        Some((held, view.state.mail[id].msg.since, id.clone()))
+                    }),
+                    looked,
+                    longest,
+                )
                 && let Some(ring) = rings.get_mut(&id)
             {
                 eprintln!(
@@ -1367,6 +1367,24 @@ struct Ring {
     alone: bool,
     /// Since when this host has held it for the coordinator's digest, on its own clock.
     held_for_digest: Option<Instant>,
+}
+
+/// By the one time of the pass, `looked`: with the clock read anew for each tell, a window that
+/// ended in between was over for a younger one alone, and that one rang (#3068).
+fn window_over(at: Instant, looked: Instant, longest: Duration) -> bool {
+    looked.saturating_duration_since(at) >= longest
+}
+
+/// Of the tells `held` for a digest since longer than `longest`, the one that rings as itself: of
+/// those first held together the oldest by date.
+fn oldest_over(
+    held: impl Iterator<Item = (Instant, DateTime<Utc>, String)>,
+    looked: Instant,
+    longest: Duration,
+) -> Option<String> {
+    held.filter(|(at, ..)| window_over(*at, looked, longest))
+        .min()
+        .map(|(.., id)| id)
 }
 
 /// The digest's window as the log names it.
@@ -4373,6 +4391,28 @@ mod tests {
         };
         assert!(!until(rang).await, "{:?}", fake.prompts.lock().unwrap());
         assert!(digests(&host).is_empty());
+    }
+
+    /// #3068: the window ends while a pass looks at one tell after the other. Those held together
+    /// are over together, so no younger one rings for the oldest.
+    #[test]
+    fn a_window_that_ends_between_two_looks_ends_for_all_at_the_next_pass() {
+        let longest = Duration::from_secs(1);
+        let looked = Instant::now();
+        let first_held = looked.checked_sub(longest).unwrap() + Duration::from_millis(100);
+        let day = |secs| DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
+        let held = || {
+            let tells = [("oldest", day(1)), ("younger", day(2))];
+            tells.into_iter().enumerate().map(move |(n, (id, since))| {
+                // The first is looked at within the window, the second after it.
+                std::thread::sleep(Duration::from_millis(200) * n as u32);
+                (first_held, since, id.to_string())
+            })
+        };
+        assert_eq!(oldest_over(held(), looked, longest), None);
+        let next = looked + Duration::from_millis(100);
+        let rings = oldest_over(held(), next, longest);
+        assert_eq!(rings.as_deref(), Some("oldest"));
     }
 
     #[test]
