@@ -114,6 +114,57 @@ impl State {
         )
     }
 
+    /// How `<repo>#<pr>` ended, once it did.
+    pub(crate) fn ended_pr(&self, repo: &str, pr: u64) -> Option<&crate::pr_lifecycle::PrEnded> {
+        match self.prs.get(&Self::verdict_key(repo, pr))? {
+            crate::pr_lifecycle::PrLifecycle::Ended(end) => Some(end),
+            crate::pr_lifecycle::PrLifecycle::Open(_) => None,
+        }
+    }
+
+    /// Who is told what `by` said of a PR after its merge (#2830): the lead of its author and who
+    /// asked for the merge, each once and never `by` itself. For one that is gone, the agent that
+    /// took it over, else the first lead above that is up.
+    pub(crate) fn hears_late(&self, end: &crate::pr_lifecycle::PrEnded, by: &str) -> Vec<String> {
+        let up = |a: &str| self.agents.contains_key(a);
+        let lead = end.lead.clone().or_else(|| {
+            let author = end.ready_by.as_deref()?;
+            crate::state::lead_of_agent(self, author)
+        });
+        let mut out: Vec<String> = Vec::new();
+        for who in [lead, end.merged_by.clone()].into_iter().flatten() {
+            let mut now = who.as_str();
+            // A handoff chain ends; the bound is for a record that says otherwise.
+            for _ in 0..16 {
+                match self.superseded(now).filter(|_| !up(now)) {
+                    Some(next) => now = next,
+                    None => break,
+                }
+            }
+            if !up(now)
+                && let Some(above) = self.chain(now).into_iter().find(|a| up(a))
+            {
+                now = above;
+            }
+            if now != by && !out.iter().any(|a| a == now) {
+                out.push(now.to_string());
+            }
+        }
+        out
+    }
+
+    /// Who asked the fleet for the merge of `<repo>#<pr>`: the newest request that was not
+    /// refused.
+    fn merge_asker(&self, repo: &str, pr: u64) -> Option<String> {
+        self.merges
+            .values()
+            .filter(|m| m.request.pr == pr && m.request.repo.eq_ignore_ascii_case(repo))
+            .filter(|m| m.result.as_ref().is_none_or(|r| r.ok))
+            .max_by_key(|m| m.since)
+            .map(|m| m.by.clone())
+            .filter(|by| crate::event::is_agent_id(by))
+    }
+
     /// The canonical verdict state of `<repo>#<pr>`, while the PR lifecycle is open.
     pub fn verdict_of(&self, repo: &str, pr: u64) -> Option<&crate::pr_lifecycle::VerdictState> {
         Some(&self.open_pr(repo, pr)?.verdict)
@@ -675,7 +726,7 @@ impl State {
     /// it at this sha nor a lead or root (the implementer's chain, or a domain-lead or
     /// root-coordinator anywhere). `None` when it counts. A `CHANGES` is a veto — anyone's
     /// counts — so a refused writer can never lose the right to stop a merge.
-    fn verdict_refused(
+    pub(crate) fn verdict_refused(
         &self,
         writer: &str,
         d: &crate::event::ReviewVerdict,
@@ -870,6 +921,7 @@ impl State {
                     let observed = self.pr_states.get(&key).map(|o| PrEvent::Observed {
                         phase: o.state.state,
                         head: o.state.head.clone(),
+                        by: self.merge_asker(&slug, pr),
                         at: o.at,
                     });
                     one.push((
@@ -914,6 +966,7 @@ impl State {
                         PrEvent::Observed {
                             phase: d.state,
                             head: d.head.clone(),
+                            by: self.merge_asker(&d.repo, d.pr),
                             at: ts,
                         },
                     ));
@@ -1075,12 +1128,19 @@ impl State {
                 }
             }
             Known::MergeDone(d) => {
+                // The writer merged it on its own machine, or for a batch it started; a host did
+                // it for who asked.
+                let by = match crate::event::is_agent_id(&e.actor.id) {
+                    true => Some(e.actor.id.clone()),
+                    false => self.merge_asker(&d.repo, d.pr),
+                };
                 one.push((
                     Self::verdict_key(&d.repo, d.pr),
                     PrEvent::MergeDone {
                         sha: d.sha.clone(),
                         commit: d.commit.clone(),
                         skip_review: d.skip_review.clone(),
+                        by,
                         at: ts,
                     },
                 ));

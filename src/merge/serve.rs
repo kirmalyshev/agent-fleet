@@ -712,6 +712,10 @@ mod tests {
                 recorded_reviews: Vec::new(),
                 closed: false,
                 at: Utc::now(),
+                ready_by: None,
+                lead: None,
+                merged_by: None,
+                late: Vec::new(),
             }),
         );
         assert_eq!(terminal_watch_due(&state, "box"), vec!["watch".to_string()]);

@@ -364,6 +364,92 @@ pub struct PrEnded {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed: bool,
     pub at: DateTime<Utc>,
+    /// Who sent its last READY, and the lead of that READY: the writer, where a lead wrote the PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    /// Who asked for the merge; `None` for one made outside the fleet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_by: Option<String>,
+    /// What reviewers said of it too late to hold the merge (#2830): one entry per agent, sha and
+    /// kind, the newest `LATE_KEPT`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late: Vec<LatePost>,
+}
+
+/// How many late posts an ended PR keeps.
+const LATE_KEPT: usize = 20;
+
+/// A review or a CHANGES that came when the PR was merged already.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LatePost {
+    pub sha: String,
+    pub by: String,
+    pub word: LateWord,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LateWord {
+    Review { findings: u64 },
+    Changes,
+}
+
+impl PrEnded {
+    /// How `open` ended; `by` asked for the merge. A CHANGES that stands at the merged sha came
+    /// after the merge was issued, or was passed over outside the fleet: it is kept as late.
+    fn of(
+        mut open: Box<OpenPr>,
+        sha: String,
+        closed: bool,
+        by: Option<String>,
+        at: DateTime<Utc>,
+    ) -> Self {
+        remember_review(&mut open);
+        let (ready_by, lead) = match (&open.ready, lead_ready(&open)) {
+            (Some(r), _) => (Some(r.worker.clone()), r.lead.clone()),
+            (None, Some((_, _, who))) => (Some(who.to_string()), Some(who.to_string())),
+            (None, None) => (None, None),
+        };
+        let stands =
+            matches!(&open.verdict, VerdictState::Changes { sha: s, .. } if same_sha(s, &sha));
+        let late = match stands && !closed {
+            true => open.open_changes(),
+            false => Vec::new(),
+        };
+        let late = late.into_iter().map(|(by, at)| LatePost {
+            sha: sha.clone(),
+            by: by.to_string(),
+            word: LateWord::Changes,
+            at,
+        });
+        Self {
+            late: late.collect(),
+            sha,
+            commit: None,
+            skip_review: None,
+            recorded_reviews: open.recorded_reviews,
+            closed,
+            at,
+            ready_by,
+            lead,
+            merged_by: by.filter(|_| !closed),
+        }
+    }
+
+    fn keep_late(&mut self, post: LatePost) {
+        let kind = std::mem::discriminant(&post.word);
+        self.late.retain(|p| {
+            !(p.by == post.by
+                && same_sha(&p.sha, &post.sha)
+                && std::mem::discriminant(&p.word) == kind)
+        });
+        self.late.push(post);
+        let over = self.late.len().saturating_sub(LATE_KEPT);
+        self.late.drain(..over);
+    }
 }
 
 /// The lifecycle input one folded event carries. Side-effecting code never writes the state;
@@ -467,12 +553,16 @@ pub enum PrEvent {
         sha: String,
         commit: Option<String>,
         skip_review: Option<String>,
+        /// Who asked for the merge, when an agent did.
+        by: Option<String>,
         at: DateTime<Utc>,
     },
     /// A `pr.state`: how GitHub shows the PR. Only merged and closed move the lifecycle.
     Observed {
         phase: crate::event::PrPhase,
         head: Option<String>,
+        /// Who asked the fleet for the merge it shows, if anybody did.
+        by: Option<String>,
         at: DateTime<Utc>,
     },
     /// A borrowed-tree reviewer stopped on a HEAD mismatch: the attempt failed, and once per
@@ -1084,14 +1174,60 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             }
             // Reopened and merged with no READY in between.
             PrEvent::MergeDone {
-                commit: Some(_), ..
+                commit: Some(_),
+                by,
+                ..
             }
             | PrEvent::Observed {
                 phase: crate::event::PrPhase::Merged,
+                by,
                 ..
             } if ended.closed => {
                 let mut merged = ended.clone();
                 merged.closed = false;
+                merged.merged_by = by.clone();
+                return PrLifecycle::Ended(merged);
+            }
+            // The tick may see the merge before the word of who made it.
+            PrEvent::MergeDone { by: Some(by), .. }
+                if !ended.closed && ended.merged_by.is_none() =>
+            {
+                let mut merged = ended.clone();
+                merged.merged_by = Some(by.clone());
+                return PrLifecycle::Ended(merged);
+            }
+            // Too late to hold the merge, and not lost (#2830).
+            PrEvent::ReviewPosted {
+                sha,
+                findings,
+                by,
+                at,
+            } if !ended.closed => {
+                let mut merged = ended.clone();
+                merged.keep_late(LatePost {
+                    sha: sha.to_ascii_lowercase(),
+                    by: by.clone(),
+                    word: LateWord::Review {
+                        findings: *findings,
+                    },
+                    at: *at,
+                });
+                return PrLifecycle::Ended(merged);
+            }
+            PrEvent::Verdict {
+                sha,
+                verdict: crate::event::Verdict::Changes,
+                by,
+                at,
+                ..
+            } if !ended.closed => {
+                let mut merged = ended.clone();
+                merged.keep_late(LatePost {
+                    sha: sha.to_ascii_lowercase(),
+                    by: by.clone(),
+                    word: LateWord::Changes,
+                    at: *at,
+                });
                 return PrLifecycle::Ended(merged);
             }
             _ => return state,
@@ -1480,6 +1616,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             sha,
             commit,
             skip_review,
+            by,
             at,
         } => {
             // Terminal evidence ends only attempts that existed when it was written. A close
@@ -1488,18 +1625,20 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             if newer_than(&open, *at) {
                 return PrLifecycle::Open(open);
             }
-            remember_review(&mut open);
+            // `merge` writes no commit for a PR it found closed, not merged.
+            let closed = commit.is_none();
             return PrLifecycle::Ended(PrEnded {
-                sha: sha.clone(),
                 commit: commit.clone(),
                 skip_review: skip_review.clone(),
-                recorded_reviews: open.recorded_reviews.clone(),
-                // `merge` writes no commit for a PR it found closed, not merged.
-                closed: commit.is_none(),
-                at: *at,
+                ..PrEnded::of(open, sha.clone(), closed, by.clone(), *at)
             });
         }
-        PrEvent::Observed { phase, head, at } => {
+        PrEvent::Observed {
+            phase,
+            head,
+            by,
+            at,
+        } => {
             use crate::event::PrPhase;
             let closed = match phase {
                 PrPhase::Open | PrPhase::Draft => return PrLifecycle::Open(open),
@@ -1508,16 +1647,9 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 PrPhase::Closed => true,
                 PrPhase::Merged => false,
             };
-            remember_review(&mut open);
             let ready = open.ready.as_ref().map(|r| r.sha.clone());
-            return PrLifecycle::Ended(PrEnded {
-                sha: head.clone().or(ready).unwrap_or_default(),
-                commit: None,
-                skip_review: None,
-                recorded_reviews: open.recorded_reviews.clone(),
-                closed,
-                at: *at,
-            });
+            let sha = head.clone().or(ready).unwrap_or_default();
+            return PrLifecycle::Ended(PrEnded::of(open, sha, closed, by.clone(), *at));
         }
         PrEvent::ReviewerMismatch { by, at } => {
             // The reviewer of a borrowed-tree attempt stopped rather than reviewing the wrong
@@ -1941,6 +2073,7 @@ mod tests {
                 sha: OTHER.into(),
                 commit: Some("m".into()),
                 skip_review: None,
+                by: None,
                 at: at(5),
             },
         );
@@ -1949,7 +2082,7 @@ mod tests {
             ready("agent:h/s/other", OTHER, 4, true),
             PrEvent::Verdict {
                 sha: OTHER.into(),
-                verdict: crate::event::Verdict::Changes,
+                verdict: crate::event::Verdict::Ready,
                 by: "agent:h/s/lead".into(),
                 refused: None,
                 lifts_veto: false,
@@ -1957,15 +2090,115 @@ mod tests {
                 at: at(6),
                 at_head: None,
             },
-            PrEvent::ReviewPosted {
-                sha: OTHER.into(),
-                findings: 0,
-                by: "agent:h/s/rv".into(),
-                at: at(6),
-            },
         ] {
             assert_eq!(next("o/r#7", &s, &e), ended);
         }
+    }
+
+    /// #2830: a review and a CHANGES after the merge are kept on the ended PR, bounded, and move
+    /// nothing else. A PR closed without a merge keeps none.
+    #[test]
+    fn a_late_review_and_changes_stay_with_the_merged_pr() {
+        let rv = "agent:h/s/rv";
+        let posted = |by: &str, sha: &str, findings, s| PrEvent::ReviewPosted {
+            sha: sha.into(),
+            findings,
+            by: by.into(),
+            at: at(s),
+        };
+        let changes = |s| PrEvent::Verdict {
+            sha: SHA.into(),
+            verdict: crate::event::Verdict::Changes,
+            by: rv.into(),
+            refused: None,
+            lifts_veto: false,
+            held: Vec::new(),
+            at: at(s),
+            at_head: None,
+        };
+        let done = |commit: Option<&str>, by: Option<&str>| PrEvent::MergeDone {
+            sha: SHA.into(),
+            commit: commit.map(Into::into),
+            skip_review: None,
+            by: by.map(Into::into),
+            at: at(5),
+        };
+        let step = |s: &PrLifecycle, e: PrEvent| next("o/r#7", s, &e);
+        let end = |s: &PrLifecycle| match s {
+            PrLifecycle::Ended(e) => e.clone(),
+            PrLifecycle::Open(_) => panic!("open"),
+        };
+        let mut told = ready("agent:h/s/dv", SHA, 1, true);
+        if let PrEvent::Ready { lead, .. } = &mut told {
+            *lead = Some("agent:h/s/lead".into());
+        }
+        let open = step(&PrLifecycle::default(), told);
+        let merged = step(&open, done(Some("m"), Some("agent:h/s/other-lead")));
+        let bare = end(&merged);
+        assert_eq!(bare.ready_by.as_deref(), Some("agent:h/s/dv"));
+        assert_eq!(bare.lead.as_deref(), Some("agent:h/s/lead"));
+        assert_eq!(bare.merged_by.as_deref(), Some("agent:h/s/other-lead"));
+        assert_eq!(bare.late, []);
+
+        // The newest word of each kind stands, and the end itself does not move.
+        let mut late = step(&merged, posted(rv, SHA, 1, 6));
+        late = step(&late, changes(7));
+        late = step(&late, posted(rv, SHA, 2, 8));
+        let kept = end(&late);
+        let words: Vec<LateWord> = kept.late.iter().map(|p| p.word).collect();
+        assert_eq!(words, [LateWord::Changes, LateWord::Review { findings: 2 }]);
+        assert_eq!(
+            PrEnded {
+                late: Vec::new(),
+                ..kept
+            },
+            bare
+        );
+        for n in 0..30 {
+            late = step(&late, posted(&format!("agent:h/s/r{n}"), SHA, 1, 9));
+        }
+        let kept = end(&late).late;
+        assert_eq!(kept.len(), LATE_KEPT);
+        assert_eq!(kept.last().unwrap().by, "agent:h/s/r29");
+
+        // Between the merge and its `merge.done`: kept too, when it is of the merged sha.
+        let kept = end(&step(&step(&open, changes(4)), done(Some("m"), None))).late;
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].by.as_str(), kept[0].at), (rv, at(4)));
+        let moved = step(
+            &step(&open, changes(3)),
+            ready("agent:h/s/dv", OTHER, 4, true),
+        );
+        let mut other = done(Some("m"), None);
+        if let PrEvent::MergeDone { sha, .. } = &mut other {
+            *sha = OTHER.into();
+        }
+        assert_eq!(end(&step(&moved, other)).late, []);
+
+        // Seen on GitHub first: the word of who merged it is taken when it comes.
+        let seen = PrEvent::Observed {
+            phase: crate::event::PrPhase::Merged,
+            head: Some(SHA.into()),
+            by: None,
+            at: at(5),
+        };
+        let seen = step(&open, seen);
+        assert_eq!(end(&seen).merged_by, None);
+        let by = end(&step(&seen, done(Some("m"), Some("agent:h/s/x")))).merged_by;
+        assert_eq!(by.as_deref(), Some("agent:h/s/x"));
+
+        let closed = step(&open, done(None, Some("agent:h/s/x")));
+        assert_eq!(step(&closed, changes(6)), closed);
+        assert_eq!(step(&closed, posted(rv, SHA, 1, 6)), closed);
+    }
+
+    /// An ended PR as an older hub wrote it still loads.
+    #[test]
+    fn an_ended_pr_of_an_older_hub_loads() {
+        let old = serde_json::json!({ "sha": SHA, "commit": "m", "at": at(5) });
+        let read: PrEnded = serde_json::from_value(old.clone()).unwrap();
+        assert!(read.late.is_empty() && read.lead.is_none() && read.merged_by.is_none());
+        assert_eq!(serde_json::to_value(&read).unwrap(), old);
     }
 
     /// docs/STATE-MACHINES.md: every review state against every review event, compared with the
@@ -2161,6 +2394,7 @@ mod tests {
                 sha: SHA.into(),
                 commit: None,
                 skip_review: None,
+                by: None,
                 at: at(20),
             };
             assert_eq!(kind(&step(state, done)), "Ended", "{from}");
@@ -3572,6 +3806,7 @@ mod tests {
                 sha: SHA.into(),
                 commit: None,
                 skip_review: None,
+                by: None,
                 at: at(2),
             },
         );
@@ -3591,6 +3826,7 @@ mod tests {
         let observed = |phase, seconds| PrEvent::Observed {
             phase,
             head: Some(SHA.into()),
+            by: None,
             at: at(seconds),
         };
         assert_eq!(next("o/r#7", &open, &observed(PrPhase::Open, 5)), open);
@@ -3605,6 +3841,7 @@ mod tests {
                 sha: SHA.into(),
                 commit: Some("m".into()),
                 skip_review: None,
+                by: None,
                 at: at(5),
             },
         ] {
@@ -3637,6 +3874,7 @@ mod tests {
             sha: SHA.into(),
             commit: None,
             skip_review: None,
+            by: None,
             at: at(5),
         };
         assert!(matches!(next("o/r#7", &open, &done), PrLifecycle::Ended(e) if e.closed));
