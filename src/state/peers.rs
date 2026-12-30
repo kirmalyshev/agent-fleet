@@ -88,11 +88,7 @@ impl PeerTell {
 
     /// A question that nobody answered yet. A report or a reply waits for none.
     pub fn unanswered(&self) -> bool {
-        !matches!(self.phase, PeerPhase::Answered { .. })
-            && matches!(
-                TellKind::parse(&self.kind),
-                TellKind::Ask | TellKind::Question | TellKind::Blocked
-            )
+        !matches!(self.phase, PeerPhase::Answered { .. }) && TellKind::parse(&self.kind).asks()
     }
 
     /// When nothing more is waited for.
