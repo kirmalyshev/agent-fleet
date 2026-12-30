@@ -1927,8 +1927,8 @@ none away. Read now, written by nothing yet: an older binary refuses a `[merge]`
   only with a note; where there is no merge, a pull request is in it twice, a head is not 40 hex,
   or the question and context name one of the pull requests nowhere; where the question, the
   context or the marked option shows a full 40-hex commit that is the head of none of the merges,
-  or stands behind the name of another pull request than its own (a card may show no head at all;
-  any other commit is written short); where the one of `reference`
+  or has names of issues or pull requests before it on its line and none is its own pull request (a
+  card may show no head at all; any other commit is written short); where the one of `reference`
   is not among them; and on a card of another rule or for an agent. The marked option alone, to the
   letter, approves each of its merges at that head. With a note behind it it approves nothing: the
   asker does what the note says and asks again. No command writes `merge_yes` yet (#2898).

@@ -305,7 +305,7 @@ impl State {
     }
 
     /// Why the full heads a card shows are not those its mark approves: each is the head of one of
-    /// the merges, and of that one whose pull request is named before it on its line.
+    /// the merges, and where pull requests are named before it on its line, of one of those.
     fn wrong_head(&self, text: &str, mark: &MergeYes) -> Option<String> {
         let text = text.to_ascii_lowercase();
         let (mut at, mut after) = (0, 0);
@@ -329,9 +329,15 @@ impl State {
             // A break ends the line, but not between a name and a head that follows it at once.
             let line = before.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
             let line = line.rsplit('\n').next().unwrap_or(line);
-            if let Some((repo, pr)) = self.last_pr_named(line)
-                && !(of.iter())
-                    .any(|m| m.pr == pr && (repo.is_empty() || m.repo.eq_ignore_ascii_case(repo)))
+            let named = self.prs_named(line);
+            let is_named = |m: &&MergeAsked| {
+                (named.iter()).any(|(repo, pr)| {
+                    m.pr == *pr && (repo.is_empty() || m.repo.eq_ignore_ascii_case(repo))
+                })
+            };
+            // An issue may stand there too ("closes #12"): one right name is enough.
+            if let Some((repo, pr)) = named.last()
+                && !of.iter().any(is_named)
             {
                 return Some(format!(
                     "the card shows the commit {word} behind {repo}#{pr}, but it is the head of {}",
@@ -342,11 +348,11 @@ impl State {
         None
     }
 
-    /// The last pull request `line` names, as `owner/repo#n`, `owner/repo#pr<n>` or with no
+    /// The pull requests `line` names, in its order, each as `owner/repo#n`, `owner/repo#pr<n>` or with no
     /// repository, which is then empty. Not `#n` of a repository where that is the issue.
-    fn last_pr_named<'a>(&self, line: &'a str) -> Option<(&'a str, u64)> {
+    fn prs_named<'a>(&self, line: &'a str) -> Vec<(&'a str, u64)> {
         let slug = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
-        line.rmatch_indices('#').find_map(|(i, _)| {
+        let name = |(i, _): (usize, &str)| {
             let repo = &line[..i];
             let repo = &repo[repo.trim_end_matches(slug).len()..];
             let rest = &line[i + 1..];
@@ -356,7 +362,8 @@ impl State {
                 .unwrap_or(digits.len());
             let name = &line[i - repo.len()..line.len() - digits.len() + end];
             self.referred_pr(name)
-        })
+        };
+        line.match_indices('#').filter_map(name).collect()
     }
 
     /// The one merge that a merge card's reference and question name together, or why they name
@@ -591,6 +598,22 @@ mod tests {
                 "Yes".into(),
             ),
             (both, format!("- o/r#7\n  {a}\n- O/R#8:\n{b}"), "Yes".into()),
+            // Other names stand there too: an issue, or both pull requests before both heads.
+            (
+                &format!("Merge o/r#7 (closes #2898) at {a} and o/r#8 (refs x/y#12, #3) at {b}?"),
+                String::new(),
+                "Yes".into(),
+            ),
+            (
+                &format!("Merge o/r#7 and o/r#8 at {a} and {b}?"),
+                "- o/r#7 closes o/r#2898: ready".into(),
+                "Yes".into(),
+            ),
+            (
+                both,
+                format!("- For #2898, o/r#7: {a}\n- o/r#8, after #7, fixes #5\n  {b}"),
+                format!("Merge #7 (closes #2898) at {a}"),
+            ),
             // The next line is of its own: no pull request is named before the head there.
             (
                 both,
@@ -610,6 +633,25 @@ mod tests {
         ] {
             let got = said(question, &context, &option);
             assert_eq!(got, None, "{question} {context} {option}");
+        }
+        // As leads write, on a card of one merge and of both.
+        for line in [
+            format!("Merge o/r#7 (closes #2898) at {a}?"),
+            format!("- o/r#7 the phone page, Refs #2898, head {a}"),
+            format!("Merge o/r#7 for o/r#2898 at {a}?"),
+            format!("Merge o/r#7, built on #6, at {a}?"),
+            format!("- o/r#7 is #1 on the list: {a}"),
+            format!("- o/r#8 (needs #7) at {b}"),
+        ] {
+            assert_eq!(said(both, &line, "Yes"), None, "{line}");
+            let (pr, head) = if line.contains(&a) { (7, &a) } else { (8, &b) };
+            let one = serde_json::json!({
+                "question": format!("Merge o/r#{pr}?"), "context": line,
+                "reference": format!("o/r#{pr}"), "rule": MERGE_APPROVAL, "options": ["Yes"],
+                "merge_yes": {"option": "Yes", "merges": [{"repo": "o/r", "pr": pr, "head": head}]},
+            });
+            let got = s.refuses_merge_yes(&serde_json::from_value(one).unwrap());
+            assert_eq!(got, None, "one merge: {line}");
         }
         let (none, swapped) = ("the head of none of its merges", "but it is the head of");
         for (question, context, option, why) in [
@@ -664,6 +706,18 @@ mod tests {
             (
                 both.into(),
                 format!("- o/r#9 at {a}"),
+                "Yes".into(),
+                swapped,
+            ),
+            (
+                both.into(),
+                format!("- o/r#8 (closes #2898) at {a}"),
+                "Yes".into(),
+                swapped,
+            ),
+            (
+                both.into(),
+                format!("Refs #2898, head {a}"),
                 "Yes".into(),
                 swapped,
             ),
