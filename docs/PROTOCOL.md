@@ -3878,7 +3878,16 @@ kill an orphan whose working directory is known and in no worktree recorded for 
 the same standing `keep` uses for a process no worktree owns. As in `keep`, another agent's
 recorded path counts even when no fleet-known worktree holds it yet. A main checkout counts as
 recorded for another agent only by that agent's `--in-place` home: an agent first seen there by
-hand, or spawned there without `--in-place`, records nothing for itself in it. On any host it also
+hand, or spawned there without `--in-place`, records nothing for itself in it.
+
+A folder does not say whose a process is where agents share it or a person works too (#3083). So
+the marks are asked first (`Attrib::whose`: the job mark, the pane's by the time of its start, a
+`proc.detached` group, of the process or the nearest one above it that has any), by the name that
+agent has now, after a rename or a handover. An orphan that carries the mark of another agent that
+is up is refused, in the caller's own tree too. In a main checkout an orphan that carries no mark,
+or whose environment cannot be read, is refused to every agent, a lead and one that lives there
+alone included: a person ends it, or an agent once the watch reported it hung. The mark only names:
+which orphans an agent may end stays with the rules above. On any host it also
 kills a process outside every agent's tree whose working directory
 is in a linked worktree there that the caller holds, whatever its ancestry (a job the agent started
 over ssh has `sshd` for an ancestor): a tree whose latest ok spawn record on that host, or else its
@@ -4476,8 +4485,9 @@ shares the tree but not the parentage keeps proving. Nor does a process with a l
 `agent-fleet` process at or under it, or anything under such a process: a shell backgrounded
 around `agent-fleet merge … | tail` waits on it; once that child exits, the other proofs apply
 again (#377). `agent-fleet keep <pid> --why
-<reason> [--until <time>]` writes one, only for the agent whose assigned worktree the
-process runs in, or its lead (for a process no worktree owns: the caller itself, or with
+<reason> [--until <time>]` writes one, only for the agent the process's marks name (#3083), else the
+one agent whose assigned linked worktree it runs in, or its lead (for a process that is nobody's by
+either, as in a shared tree or a main checkout: the caller itself, or with
 `--for <agent>` a domain-lead or the root-coordinator). The keeper and the owner must be
 agents the hub knows up, on any host: an agent whose pane is on another host keeps, on this
 one, the job it started here over ssh. An id the hub does not know is refused. The write uses

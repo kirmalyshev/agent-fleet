@@ -228,6 +228,26 @@ pub fn marks_context(s: &crate::state::State, host: &str) -> (PaneOwners, PaneSp
     (panes, spawned)
 }
 
+/// Whose a process is by its marks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whose {
+    /// The id on the mark: `now_named` says who has that agent's work now.
+    Agent(String),
+    /// Its environment was read and names no agent the state knows.
+    Nobody,
+    /// Its environment cannot be read: it may carry a mark.
+    Unread,
+}
+
+/// Who has the work of the agent a mark names: a job outlives a rename and a handover, and
+/// keeps the id it was started with.
+pub fn now_named(s: &crate::state::State, id: &str) -> String {
+    match s.agents.contains_key(id) {
+        true => id.into(),
+        false => s.running_now(id),
+    }
+}
+
 /// One host's attribution context (#449). `env` reads a pid's `Marks` — `env_mark` in
 /// production, a fixture in tests. `owner` answers broadly — a live owner's mark, group
 /// record or tree cwd spares the process everywhere. `signal_owner` answers narrowly —
@@ -263,7 +283,7 @@ pub struct Attrib<'a> {
     /// `owner`/`signal_owner` answers memoized: a scan asks of every pid, and each answer
     /// walks the ancestors — reading every `/proc/*/environ` on the way more than once is
     /// waste.
-    cache: std::cell::RefCell<HashMap<u32, Option<String>>>,
+    cache: std::cell::RefCell<HashMap<u32, Vec<String>>>,
     signal_cache: std::cell::RefCell<HashMap<u32, Option<String>>>,
 }
 
@@ -331,25 +351,35 @@ impl<'a> Attrib<'a> {
         }
     }
 
-    /// The owner `pid`'s own evidence gives: marker, then `run --detach` group, then a cwd
-    /// inside an agent's tree — strongest first. Broad: any of them spares the process.
-    fn own(&self, pid: u32, p: &Proc) -> Option<String> {
-        if let Some(a) = (self.env)(pid)
-            .as_ref()
-            .and_then(|m| mark_owner(m, &self.panes, &self.spawned, p.started))
-        {
-            return Some(a);
-        }
-        if let Some(a) = p.pgid.and_then(|g| self.detached.get(&g)) {
-            return Some(a.clone());
-        }
-        p.cwd.as_deref().and_then(|c| {
-            self.trees
-                .iter()
-                .filter(|(t, _)| inside(c, t))
-                .max_by_key(|(t, _)| t.len())
-                .map(|(_, a)| a.clone())
+    /// Who `pid`'s own marks name: its marker, else its `run --detach` group.
+    fn mark_of(&self, pid: u32, p: &Proc) -> Option<String> {
+        (self.env)(pid)
+            .and_then(|m| mark_owner(&m, &self.panes, &self.spawned, p.started))
+            .or_else(|| p.pgid.and_then(|g| self.detached.get(&g)).cloned())
+    }
+
+    /// `pid` and what is above it, below init.
+    fn chain(procs: &Procs, pid: u32) -> impl Iterator<Item = (u32, &Proc)> {
+        let mut at = Some(pid);
+        std::iter::from_fn(move || {
+            let pid = at?;
+            let p = procs.0.get(&pid)?;
+            at = (p.ppid != pid && p.ppid > 1).then_some(p.ppid);
+            Some((pid, p))
         })
+        .take(512)
+    }
+
+    /// Whose `pid` is by its marks (#3083): those of the process or of the nearest one above it
+    /// that has any. Its folder is not asked: two agents can share one, and a person works in a
+    /// main checkout too. It names an owner and gives no right to signal (`signal_owner`).
+    pub fn whose(&self, procs: &Procs, pid: u32) -> Whose {
+        match Self::chain(procs, pid).find_map(|(at, p)| self.mark_of(at, p)) {
+            Some(a) if self.known.contains(&a) => Whose::Agent(a),
+            Some(_) => Whose::Nobody,
+            None if (self.env)(pid).is_none() => Whose::Unread,
+            None => Whose::Nobody,
+        }
     }
 
     /// The owner `pid`'s own evidence may SIGNAL for: a `AGENT_FLEET_JOB` mark, a
@@ -401,30 +431,42 @@ impl<'a> Attrib<'a> {
             .filter(|_| !self.unconfirmed.contains(&g))
     }
 
-    /// The owner of `pid` or of its nearest attributed ancestor: attribution covers the
-    /// whole subtree — a process is its owner's when it or any ancestor is attributed, so
-    /// a detached root's descendants stay the owner's however deep they run.
-    pub fn owner(&self, procs: &Procs, pid: u32) -> Option<String> {
+    /// Everybody `pid` can be of: attribution covers the whole subtree, so whom it or any
+    /// process above it names, by marker, by `run --detach` group or by a cwd inside an agent's
+    /// tree, the nearest first. Broad: any of them that is up spares it (`spared_by`).
+    pub fn owners(&self, procs: &Procs, pid: u32) -> Vec<String> {
         if let Some(hit) = self.cache.borrow().get(&pid) {
             return hit.clone();
         }
-        let mut at = pid;
-        let mut found = None;
-        for _ in 0..512 {
-            let Some(p) = procs.0.get(&at) else {
-                break;
+        let mut found: Vec<String> = Vec::new();
+        for (at, p) in Self::chain(procs, pid) {
+            let inside = |c: &str| {
+                let of = self.trees.iter().filter(|(t, _)| inside(c, t));
+                let deepest = of.clone().map(|(t, _)| t.len()).max();
+                of.filter(|(t, _)| Some(t.len()) == deepest)
+                    .map(|(_, a)| a.clone())
+                    .collect::<Vec<_>>()
             };
-            if let Some(a) = self.own(at, p) {
-                found = Some(a);
-                break;
+            let trees = p.cwd.as_deref().map(inside).unwrap_or_default();
+            for a in self.mark_of(at, p).into_iter().chain(trees) {
+                if !found.contains(&a) {
+                    found.push(a);
+                }
             }
-            if p.ppid == at || p.ppid <= 1 {
-                break;
-            }
-            at = p.ppid;
         }
         self.cache.borrow_mut().insert(pid, found.clone());
         found
+    }
+
+    /// The nearest of `owners` that is up.
+    pub fn spared_by(&self, procs: &Procs, pid: u32, up: &HashSet<String>) -> Option<String> {
+        let owners = self.owners(procs, pid);
+        owners.into_iter().find(|a| up.contains(a))
+    }
+
+    /// The nearest of `owners`, for a count that gives each process to one agent.
+    pub fn owner(&self, procs: &Procs, pid: u32) -> Option<String> {
+        self.owners(procs, pid).into_iter().next()
     }
 
     /// `owner` narrowed to what a retire may stop and an orphan proof may name: `pid` or
@@ -473,7 +515,7 @@ pub fn drop_live_owned(
             continue;
         }
         g.pids
-            .retain(|&pid| attrib.owner(procs, pid).is_none_or(|a| !up.contains(&a)));
+            .retain(|&pid| attrib.spared_by(procs, pid, up).is_none());
         g.orphaned = g.orphaned && !g.pids.is_empty();
     }
 }
@@ -509,7 +551,7 @@ pub fn live_owned_roots(
     attrib: &Attrib<'_>,
     up: &HashSet<String>,
 ) -> Vec<(u32, String)> {
-    live_roots(procs, attrib, up, |a, p, pid| a.owner(p, pid))
+    live_roots(procs, attrib, up, |a, p, pid| a.spared_by(p, pid, up))
 }
 
 /// The reparented roots a live agent may be SIGNALLED about (#449): only a
@@ -595,7 +637,7 @@ pub fn spare_live(
     attrib: &Attrib<'_>,
     up: &HashSet<String>,
 ) {
-    proved.retain(|pid, _| attrib.owner(procs, *pid).is_none_or(|a| !up.contains(&a)));
+    proved.retain(|pid, _| attrib.spared_by(procs, *pid, up).is_none());
 }
 
 /// Whether `pid` is `agent`'s own job by its own environment: an `AGENT_FLEET_JOB` mark that
@@ -1851,6 +1893,63 @@ mod tests {
         let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), Vec::new(), marks);
         assert_eq!(attrib.owner(&t, 52).as_deref(), Some("agent:h/s/r-9"));
         assert_eq!(attrib.owner(&t, 51).as_deref(), Some("agent:h/s/r-9"));
+    }
+
+    /// #3083: marks come first over the whole way up, then nothing: a folder never names. For
+    /// sparing, whoever of all of them is up counts.
+    #[test]
+    fn a_mark_above_beats_the_folder_and_any_owner_that_is_up_spares() {
+        let now = Utc::now();
+        let mut root = reparented(50, now);
+        root.cwd = Some("/elsewhere".into());
+        let mut leaf = proc(50, 0, "/w/b", false);
+        leaf.started = Some(now);
+        let t = Procs(HashMap::from([
+            (50, root),
+            (51, leaf),
+            (60, reparented(60, now)),
+            (61, reparented(61, now)),
+        ]));
+        let mark = |a: Option<&str>| {
+            Some(Marks {
+                agent: a.map(Into::into),
+                pane: None,
+            })
+        };
+        let marks = HashMap::from([
+            (50, mark(Some("agent:h/s/a"))),
+            (51, mark(None)),
+            (60, mark(None)),
+            (61, None),
+        ]);
+        let mut attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), Vec::new(), marks);
+        attrib.trees = vec![
+            ("/w/b".to_string(), "agent:h/s/b".to_string()),
+            ("/w/b".to_string(), "agent:h/s/c".to_string()),
+        ];
+        attrib.known = HashSet::from(["agent:h/s/a".to_string()]);
+        assert_eq!(attrib.whose(&t, 51), Whose::Agent("agent:h/s/a".into()));
+        assert_eq!(attrib.whose(&t, 60), Whose::Nobody);
+        assert_eq!(attrib.whose(&t, 61), Whose::Unread);
+        for up in ["agent:h/s/a", "agent:h/s/b", "agent:h/s/c"] {
+            let up = HashSet::from([up.to_string()]);
+            assert_eq!(attrib.spared_by(&t, 51, &up).as_ref(), up.iter().next());
+        }
+        let nobody = HashSet::from(["agent:h/s/d".to_string()]);
+        assert_eq!(attrib.spared_by(&t, 51, &nobody), None);
+        attrib.known.clear();
+        assert_eq!(attrib.whose(&t, 51), Whose::Nobody, "an id nobody had");
+    }
+
+    /// #3083: a job started before a handover or a rename carries the older id.
+    #[test]
+    fn a_mark_of_a_handed_over_name_is_its_successors() {
+        let mut s = crate::state::State::default();
+        let (old, new) = ("agent:h/s/lead", "agent:h/s/lead-next");
+        assert_eq!(now_named(&s, old), old, "gone, and nobody took over");
+        s.successors.insert(old.into(), new.into());
+        assert_eq!(now_named(&s, old), new);
+        assert_eq!(now_named(&s, "agent:h/s/other"), "agent:h/s/other");
     }
 
     #[test]

@@ -2719,7 +2719,7 @@ impl Host {
                 .0
                 .keys()
                 .copied()
-                .filter(|&pid| attrib.owner(procs, pid).is_some_and(|a| up.contains(&a))),
+                .filter(|&pid| attrib.spared_by(procs, pid, up).is_some()),
         );
         for (pid, why) in scan::worktree_orphans(
             procs,
