@@ -753,12 +753,10 @@ async fn main_loop<F: Fleet>(
             flowing = None;
         }
         for project in to_ask(&mut app) {
-            // Unconstrained, as the removal below: each project is a read of its own.
             let (on, name) = (app.on, project.clone());
             let fleet = &fleets[on];
             let read = async move { fleet.rules(&name).await };
-            let read = Box::pin(tokio::task::unconstrained(read));
-            asking.push((on, project, read));
+            asking.push((on, project, Box::pin(read)));
         }
         asking.retain_mut(|(on, project, read)| {
             let Some(got) = read.now_or_never() else {
