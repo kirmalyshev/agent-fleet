@@ -676,7 +676,8 @@ the fleet neither removes the one nor stops the other by itself.
   An agent that takes over a worktree of yours does not make it the fleet's.
 - **A program** counts by its start, and one that started within 10 seconds of the line counts as
   older. After a restart of the computer your programs are new ones, and the rules for new ones hold.
-- **Clones and folders in the temporary folders** and in Claude's scratchpads count by their birth.
+- **Clones and folders in the temporary folders** and in Claude's scratchpads count by their birth. On a
+  Mac one that keeps an older date, as unpacked files do, counts as born then, so it may stay.
 - An age nobody can read counts as older.
 - Build output and caches go as before, also in an old worktree: they can be made again.
 

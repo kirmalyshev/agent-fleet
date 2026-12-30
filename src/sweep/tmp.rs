@@ -521,8 +521,7 @@ mod tests {
             run(&root, uid, &[], idle()).await;
             assert!(root.join("clean").exists() && root.join("pr12.diff").exists());
         }
-        // Their times of change are old, and they were made now.
-        let _line = crate::since::tests::fleet_was_first();
+        let _line = crate::since::tests::fleet_of_ten_days();
         let rep = run(&root, uid, &[], idle()).await;
         assert!(
             !root.join("clean").exists() && !root.join("pr12.diff").exists(),

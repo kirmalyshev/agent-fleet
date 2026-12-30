@@ -167,7 +167,8 @@ pub(crate) fn before_fleet(tree: &str) -> Option<Keep> {
 }
 
 /// The same for a folder or file that is no linked worktree, by its birth: a program may give
-/// what it unpacks an older time of change.
+/// what it unpacks an older time of change. On a Mac a folder that got an old date (unpacked,
+/// copied with its dates) counts as the person's and stays; never the other way round.
 pub(crate) fn folder_before_fleet(path: &Path) -> Option<Keep> {
     let born = std::fs::symlink_metadata(path).and_then(|m| m.created());
     crate::since::here()
@@ -6462,6 +6463,29 @@ mod tests {
 
     /// #511: a full clone in a scratchpad goes only when idle and every commit, change and ref
     /// in it is safe elsewhere.
+    /// #2968: an old time of change, as an unpacked file has, makes nothing older than the fleet.
+    /// Where the file system moves the birth back with it (macOS), the file must count as older
+    /// and stay.
+    #[test]
+    fn a_folder_counts_by_its_birth_and_not_by_its_time_of_change() {
+        let _line = crate::since::tests::fleet_was_first();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        assert!(folder_before_fleet(&file).is_none());
+        ancient(&file);
+        let born = std::fs::metadata(&file).and_then(|m| m.created()).unwrap();
+        let moved = born.elapsed().unwrap() > Duration::from_secs(3600);
+        let stays = folder_before_fleet(&file).is_some();
+        match moved {
+            true => assert!(stays, "born {born:?}: older than the fleet"),
+            false => assert!(!stays, "born {born:?}: later than the fleet"),
+        }
+        // The fleet of a later day finds it older, whatever its dates.
+        let _line = crate::since::tests::fleet_comes_later();
+        assert!(folder_before_fleet(&file).is_some());
+    }
+
     #[tokio::test]
     async fn the_scratch_sweep_takes_idle_clean_clones_with_nothing_unpushed() {
         let root = tmp("t511");
@@ -6551,7 +6575,7 @@ mod tests {
             sweep_scratch_clones(&root, &[], idle_probe(), no_pr, &mut rep).await;
             assert!(good.exists(), "from before the fleet: {rep:?}");
         }
-        let _line = crate::since::tests::fleet_was_first();
+        let _line = crate::since::tests::fleet_of_ten_days();
         sweep_scratch_clones(&root, &[], idle_probe(), no_pr, &mut rep).await;
         assert!(!good.exists() && !busy.exists(), "{rep:?}");
         for d in [

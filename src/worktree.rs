@@ -3328,6 +3328,19 @@ mod tests {
         }
         let _line = since::fleet_comes_later();
         assert!(crate::sweep::before_fleet(&tree).is_none());
+        // Nor by old dates in git's folder for it, which on a Mac move its birth back too.
+        let gd = crate::scan::worktree_gitdir(&tree).unwrap();
+        let old = std::time::SystemTime::now() - 30 * IDLE;
+        for file in [gd.join("commondir"), gd.clone()] {
+            std::fs::File::open(file)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let _line = since::fleet_was_first();
+        assert!(crate::sweep::before_fleet(&tree).is_none());
+        std::fs::remove_file(gd.join("agent-fleet-birth")).unwrap();
+        assert!(crate::sweep::before_fleet(&tree).is_some());
     }
 
     #[tokio::test]
