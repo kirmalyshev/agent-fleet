@@ -31,6 +31,8 @@ struct Ask {
     passes: Vec<String>,
     to_agent: bool,
     rule: Option<String>,
+    /// Of `setup`'s test: asked by its agent, or on its task.
+    test: bool,
     /// The first answer, where an agent gave it.
     settled: Option<DateTime<Utc>>,
     answered: bool,
@@ -45,15 +47,25 @@ struct Folder {
     gone: Option<DateTime<Utc>>,
 }
 
-/// The agents and the card of `setup`'s test.
+/// What belongs to `setup`'s test. An agent does so from its `GO` until it is closed: its name may
+/// be another's later. So what it does is looked at as it happens, and not by its name afterwards.
 #[derive(Debug, Default, Clone)]
 struct SetupTest {
     /// The ids of its `TASK`s.
     given: BTreeSet<String>,
     agents: BTreeSet<String>,
-    /// When each agent was asked for, since the first test.
+    /// The agents asked for since the first test.
     spawned: BTreeSet<String>,
+    tasks: BTreeSet<String>,
     cards: BTreeSet<String>,
+    /// The changes its agents called ready.
+    prs: BTreeSet<(String, u64)>,
+}
+
+impl SetupTest {
+    fn has(&self, agent: &str) -> bool {
+        self.agents.contains(agent)
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -108,6 +120,12 @@ impl Kinds {
     pub(super) fn add(&mut self, e: &Event, k: &Known) {
         match k {
             Known::MsgSent(m) => {
+                if m.kind.eq_ignore_ascii_case("READY")
+                    && self.setup.has(&e.actor.id)
+                    && let Some((repo, n)) = crate::state::pr::pr_of(&m.reference, &m.text)
+                {
+                    self.setup.prs.insert((repo.to_ascii_lowercase(), n));
+                }
                 if m.kind == BOARD_TASK && is_setup_test(e) {
                     self.setup.given.insert(e.id.clone());
                 } else if self.setup.given.contains(&m.reference) {
@@ -115,6 +133,8 @@ impl Kinds {
                         // Its report is the id of the card it ended in, and nothing else.
                         self.setup.cards.insert(m.text.trim().to_string());
                     } else if m.kind == PASSES && self.setup.spawned.contains(&m.to) {
+                        let held = self.held.get(&m.to).into_iter().flatten();
+                        self.setup.tasks.extend(held.cloned());
                         self.setup.agents.insert(m.to.clone());
                     }
                 }
@@ -131,12 +151,16 @@ impl Kinds {
                 if let Some(task) = &e.task {
                     let held = self.held.entry(a.agent.clone()).or_default();
                     held.insert(task.clone());
+                    if self.setup.has(&a.agent) {
+                        self.setup.tasks.insert(task.clone());
+                    }
                 }
             }
             Known::AskRaised(a) => {
                 let named = a.reference.as_deref().and_then(task_of);
                 let tasks: BTreeSet<String> = e.task.clone().into_iter().chain(named).collect();
                 let to_agent = a.addressee.is_some();
+                let test = self.setup.has(&e.actor.id) || !tasks.is_disjoint(&self.setup.tasks);
                 if !to_agent && !tasks.is_empty() && self.carded.is_none() {
                     self.carded = Some(e.ts.date_naive());
                 }
@@ -145,6 +169,7 @@ impl Kinds {
                     passes: a.passes.clone(),
                     to_agent,
                     rule: a.rule.clone(),
+                    test,
                     ..Ask::default()
                 };
                 self.asks.insert(e.id.clone(), ask);
@@ -153,7 +178,7 @@ impl Kinds {
                 let ask = e.re.as_ref().and_then(|re| self.asks.get_mut(re));
                 if let Some(ask) = ask.filter(|a| !a.answered) {
                     ask.answered = true;
-                    if ask.to_agent && e.actor.kind == ActorKind::Agent {
+                    if ask.to_agent && !ask.test && e.actor.kind == ActorKind::Agent {
                         ask.settled = Some(e.ts);
                     }
                 }
@@ -168,6 +193,9 @@ impl Kinds {
                     let Some((seen, agent)) = self.hung.get(&key) else {
                         continue;
                     };
+                    if agent.as_ref().is_some_and(|a| self.setup.has(a)) {
+                        continue;
+                    }
                     if e.ts >= *seen && e.ts - *seen < HUNG_FOR {
                         self.ended
                             .entry((key.0, key.1, p.started))
@@ -176,8 +204,15 @@ impl Kinds {
                 }
             }
             Known::SpawnRequested(d) => {
-                if d.replaces.is_some() {
-                    self.handoffs.insert(e.id.clone());
+                match &d.replaces {
+                    // The test goes on with the new one, and is no handover of anybody's work.
+                    Some(old) if self.setup.has(old) => {
+                        self.setup.agents.insert(d.agent.clone());
+                    }
+                    Some(_) => {
+                        self.handoffs.insert(e.id.clone());
+                    }
+                    None => {}
                 }
                 if !self.setup.given.is_empty() && d.replaces.is_none() {
                     self.setup.spawned.insert(d.agent.clone());
@@ -194,7 +229,8 @@ impl Kinds {
             Known::RetireResult(d)
                 if matches!(d.outcome(), RetireOutcome::Retired | RetireOutcome::Stashed) =>
             {
-                if self.setup.agents.contains(&d.agent) {
+                self.setup.spawned.remove(&d.agent);
+                if self.setup.agents.remove(&d.agent) {
                     self.trees.remove(&d.agent);
                     return;
                 }
@@ -226,6 +262,9 @@ impl Kinds {
     pub(super) fn renamed_task(&mut self, from: &str, to: &str) {
         if let Some(at) = self.completed.remove(from) {
             self.completed.insert(to.to_string(), at);
+        }
+        if self.setup.tasks.remove(from) {
+            self.setup.tasks.insert(to.to_string());
         }
         let asked = self.asks.values_mut().map(|a| &mut a.tasks);
         for tasks in asked.chain(self.held.values_mut()) {
@@ -411,11 +450,11 @@ impl Tally {
                 carded.extend(tasks);
             }
         }
-        let tested: BTreeSet<&str> = (k.setup.agents.iter())
-            .filter_map(|a| k.held.get(a))
-            .flatten()
-            .map(String::as_str)
-            .collect();
+        let sent_back = || {
+            let of = |(key, _): &(&(String, u64), &super::Pr)| !k.setup.prs.contains(*key);
+            let back = self.prs.iter().filter(|(_, p)| p.sent_back).filter(of);
+            back.map(|(_, p)| p)
+        };
         let day = |at: &DateTime<Utc>| at.date_naive();
         let first = |days: &mut dyn Iterator<Item = NaiveDate>| days.min();
         let period = |days: Option<u64>| {
@@ -427,7 +466,7 @@ impl Tally {
             let count = |list: &[DateTime<Utc>]| list.iter().filter(|at| within(at)).count() as u64;
             let finished = || {
                 (k.completed.iter())
-                    .filter(|(task, at)| within(at) && !tested.contains(task.as_str()))
+                    .filter(|(task, at)| within(at) && !k.setup.tasks.contains(*task))
                     .map(|(task, _)| task.as_str())
             };
             let counted: BTreeSet<&str> = finished().filter(|t| !carded.contains(t)).collect();
@@ -450,7 +489,7 @@ impl Tally {
                     p.settled.add(!tasks.is_disjoint(&counted));
                 }
             }
-            for pr in self.prs.values().filter(|p| p.sent_back) {
+            for pr in sent_back() {
                 if pr.merged.as_ref().is_some_and(within) {
                     p.sent_back.add(on_counted(pr.worker.as_deref()));
                 }
@@ -461,10 +500,11 @@ impl Tally {
             p.decisions = held.decisions.as_ref().map(|all| {
                 let mut d = Decided::default();
                 for (_, ask) in all.iter().filter(|(at, _)| within(at)) {
-                    if k.setup.cards.contains(ask) {
+                    let asked = k.asks.get(ask);
+                    if k.setup.cards.contains(ask) || asked.is_some_and(|a| a.test) {
                         continue;
                     }
-                    let rule = k.asks.get(ask).and_then(|a| a.rule.as_deref());
+                    let rule = asked.and_then(|a| a.rule.as_deref());
                     match rule.filter(|r| crate::decide::is_listed(r)) {
                         Some(rule) => {
                             d.product += u64::from(crate::decide::is_product_choice(rule))
@@ -482,11 +522,7 @@ impl Tally {
                 tasks: first(&mut k.completed.values().map(day)),
                 cards: k.carded,
                 settled: first(&mut k.asks.values().filter_map(|a| a.settled.as_ref().map(day))),
-                sent_back: first(
-                    &mut (self.prs.values())
-                        .filter(|p| p.sent_back)
-                        .filter_map(|p| p.merged.as_ref().map(day)),
-                ),
+                sent_back: first(&mut sent_back().filter_map(|p| p.merged.as_ref().map(day))),
                 hung: first(&mut k.ended.values().map(|(at, _)| day(at))),
                 handed: first(&mut k.handed.iter().map(day)),
                 closed: first(&mut k.closed.iter().map(day)),
@@ -568,7 +604,7 @@ mod tests {
             let id = format!("01J{n:023}");
             let mut v = json!({
                 "id": id, "v": 1, "type": ty, "data": data, "project": "p",
-                "ts": format!("2026-03-{:02}T10:{n:02}:00Z", self.day),
+                "ts": format!("2026-03-{:02}T{:02}:{:02}:00Z", self.day, 10 + n / 60, n % 60),
                 "actor": {"kind": by.split(':').next().unwrap(), "id": by},
             });
             for (k, to) in on {
@@ -824,38 +860,77 @@ mod tests {
         log.add("host:h", "agent.role", role);
         let task = json!({"to": root, "kind": "TASK", "ref": "chat:1", "text": "Read"});
         let test = log.add(&chat, "msg.sent", task);
-        let spawn = json!({"name": "n", "agent": W, "host": "h", "session": "s",
-            "repo": "o/r", "branch": "b", "profile": "p", "brief": "b", "why": "w"});
-        let asked = log.add(root, "spawn.requested", spawn);
-        let up = json!({"agent": W, "ok": true, "worktree": "/w/a"});
-        log.with("host:h", "spawn.result", up, &[("re", &asked)]);
+        let spawn = |log: &mut Log, agent: &str, replaces: Option<&str>| {
+            let mut v = json!({"name": "n", "agent": agent, "host": "h", "session": "s",
+                "repo": "o/r", "branch": "b", "profile": "p", "brief": "b", "why": "w"});
+            if let Some(r) = replaces {
+                v["replaces"] = r.into();
+            }
+            let asked = log.add(root, "spawn.requested", v);
+            let up = json!({"agent": agent, "ok": true, "worktree": "/w/a"});
+            log.with("host:h", "spawn.result", up, &[("re", &asked)]);
+        };
+        let closed = |log: &mut Log, agent: &str| {
+            let v = json!({"agent": agent, "ok": true, "outcome": "retired", "text": ""});
+            log.add("host:h", "retire.result", v);
+        };
+        spawn(&mut log, W, None);
         log.give(W, "task:r/n");
         log.add(
             root,
             "msg.sent",
             json!({"to": W, "kind": "GO", "ref": test, "text": "go"}),
         );
-        let card = json!({"question": "Your fleet works.", "options": [], "rule": "product choice", "why": "w"});
-        let card = log.add(root, "ask.raised", card);
+        // All that an agent can do: it asks and is answered, has a hung command ended, has a
+        // change sent back, and is handed on; the next one does the same.
+        log.settled(W, "task:r/n");
+        log.hung(W, 70);
+        log.sent_back(W, 7, 1);
+        spawn(&mut log, X, Some(W));
+        closed(&mut log, W);
         log.with(
-            ME,
-            "ask.answered",
-            json!({"answer": "yes", "msg": "01J"}),
-            &[("re", &card)],
+            root,
+            "task.assigned",
+            json!({"agent": X}),
+            &[("task", "task:r/n")],
         );
+        log.settled(X, "task:r/n");
+        log.hung(X, 80);
+        log.sent_back(X, 8, 1);
+        let card = json!({"question": "Your fleet works.", "options": [],
+            "rule": "product choice", "why": "w"});
+        let card = log.add(root, "ask.raised", card);
+        let yes = json!({"answer": "yes", "msg": "01J"});
+        log.with(ME, "ask.answered", yes, &[("re", &card)]);
         let done = json!({"to": ME, "kind": "DONE", "ref": test, "text": card});
         log.add(root, "msg.sent", done);
         log.task("task:r/n", "completed");
-        let closed = json!({"agent": W, "ok": true, "outcome": "retired", "text": ""});
-        log.add("host:h", "retire.result", closed);
+        closed(&mut log, X);
         log.add(
             "host:h",
             "worktree.gone",
             json!({"host": "h", "path": "/w/a"}),
         );
+        let nothing = Period {
+            days: Some(7),
+            decisions: Some(Decided::default()),
+            ..Period::default()
+        };
+        assert_eq!(log.week(), nothing);
+        assert_eq!(log.report().since.settled, None);
+
+        // A later agent of the same name does work of the person.
+        log.day = 11;
+        spawn(&mut log, W, None);
+        log.give(W, "task:r/2");
+        log.settled(W, "task:r/2");
+        log.hung(W, 90);
+        log.sent_back(W, 9, 1);
+        closed(&mut log, W);
+        let one = Apart { all: 1, apart: 1 };
         let p = log.week();
-        assert_eq!((p.tasks, p.closed, p.folders), (0, 0, 0));
-        assert_eq!(p.decisions, Some(Decided::default()));
+        assert_eq!((p.settled, p.hung, p.sent_back), (one, one, one));
+        assert_eq!(p.closed, 1);
     }
 
     #[test]
