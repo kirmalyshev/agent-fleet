@@ -10,7 +10,7 @@ mod common;
 #[allow(dead_code)]
 mod setup_home;
 
-use setup_home::{soon, tmux_machine};
+use setup_home::{git, soon, tmux_machine};
 
 #[test]
 fn another_session_than_fleet_toml_names_is_refused_before_anything_starts() {
@@ -373,4 +373,54 @@ fn a_coordinator_queued_for_the_hosts_limit_is_said_with_its_reason() {
         serde_json::from_str(&home.agent_fleet(&["state", "--json"]).1).unwrap();
     assert_eq!(state["queued"].as_object().unwrap().len(), 1, "{state}");
     assert!(state["spawns"].as_object().unwrap().is_empty(), "{state}");
+}
+
+/// #2151: the lines after the yes that depend on what the person chose or has.
+#[test]
+fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
+    let Some(home) = tmux_machine() else { return };
+    // A model the person chose is said.
+    let file = home.at("cfg/fleet.toml");
+    let machine = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{machine}\n[coordinator]\nmodel = \"opus\"\n"),
+    )
+    .unwrap();
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        said.contains("the coordinator runs on the model `opus`"),
+        "{said}"
+    );
+    assert!(said.contains("✓ connected o/r ("), "{said}");
+
+    // A second repository is named as the first was, though no line says that the host serves it.
+    let two = home.at("two");
+    std::fs::create_dir(&two).unwrap();
+    git(&two, &["init", "-q"]);
+    git(
+        &two,
+        &["remote", "add", "origin", "https://github.com/o/two.git"],
+    );
+    let two = two.to_string_lossy().into_owned();
+    // A host that runs reports a new repository only with its next heartbeat; one that starts, at once.
+    home.kill_the_host();
+    let (ok, said) = home.agent_fleet(&["setup", "--repo", "o/two", "--checkout", &two]);
+    assert!(ok && said.contains("✓ connected o/two ("), "{said}");
+    let talk = "Talk to the coordinator there, in the tab Panes.";
+    assert!(said.contains(talk), "{said}");
+
+    // Its coordinator is a chat in T3 Code: that is where the person talks to it, not in Panes.
+    let seat = home.at("data/coordinator-seat.json");
+    let seated = serde_json::json!({
+        "version": 1, "attempt": "a", "state": "seated", "session": "fleet", "program": "claude",
+        "url": "http://127.0.0.1:9", "token_file": home.at("none"), "thread": "t"
+    });
+    std::fs::write(&seat, seated.to_string()).unwrap();
+    let (ok, said) = home.agent_fleet(&["setup"]);
+    std::fs::remove_file(&seat).unwrap();
+    assert!(ok && said.contains("is the chat \"coordinator\""), "{said}");
+    assert!(!said.contains(talk), "{said}");
 }
