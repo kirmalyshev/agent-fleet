@@ -172,6 +172,8 @@ tick on your own.
 
 One root-cause agent, not one per symptom. Spawn it with the failing output as its scope. Do
 not bisect by hand and do not merge around the failure. Where a rule leaves the host open, run heavy gates on the least-loaded host.
+A `gate-red-<run>` task nobody holds ends by itself once the same gate is green at its commit or a
+newer one; one an agent holds stays that agent's to end.
 
 ## Quota
 

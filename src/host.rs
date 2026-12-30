@@ -36,6 +36,7 @@ mod disk;
 mod failures;
 mod files;
 mod force;
+pub(crate) mod gate_green;
 pub(crate) mod handover;
 mod late;
 pub(crate) mod orphans;
@@ -575,7 +576,7 @@ fn unmanaged_wire(
 }
 
 /// How often the host samples agents' processes and the worktrees.
-pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(300);
+pub(crate) const SCAN_EVERY: Duration = scan::EVERY;
 /// How often the limits are looked at, and how often they are set anew though nothing changed.
 const LIMITS_EVERY: Duration = Duration::from_secs(2);
 const LIMITS_AGAIN: Duration = Duration::from_secs(30);
@@ -3668,6 +3669,18 @@ where
     );
     let scratch = crate::transcripts::scratch_root();
     eprintln!("agent-fleet host: scratch root {}", scratch.display());
+    // No temp folder is looked in: a test, or a throwaway host with a scratch root of its own.
+    if !crate::sweep::tmp_roots().is_empty() {
+        tokio::task::spawn_blocking(|| {
+            let base = std::env::temp_dir();
+            // SAFETY: getuid only reads the process's real user id.
+            let went = crate::hidden::remove_left(&base, unsafe { libc::getuid() });
+            if went > 0 {
+                let base = base.display();
+                eprintln!("agent-fleet host: removed {went} old index copies from {base}");
+            }
+        });
+    }
     let host = Arc::new(Host::new(cfg, client, replica));
     if let Err(why) = warm_up(&host, FOLD_STALL).await {
         // As the health watchdog: no `bail!`, which waits for the blocking fold (#1246).
