@@ -34,6 +34,8 @@ struct Fleet {
     /// The machine of whoever asks: its home, config and checkout. The hub's files are not in it.
     machine: PathBuf,
     hub_db: PathBuf,
+    /// The hub's process, whose environment is the one `program` gives.
+    hub_pid: u32,
     token: PathBuf,
     addr: String,
 }
@@ -90,12 +92,15 @@ impl Fleet {
             .arg(&token)
             .args(["hub", "--listen", &addr, "--db"])
             .arg(&hub_db);
-        watch.keep(socket.spawn(&mut serve, &watch));
+        let served = socket.spawn(&mut serve, &watch);
+        let hub_pid = served.id();
+        watch.keep(served);
         Self {
             _tmp: tmp,
             _watch: watch,
             machine,
             hub_db,
+            hub_pid,
             token,
             addr,
         }
@@ -399,21 +404,28 @@ fn a_dry_run_refuses_as_the_real_command_does() {
     );
 }
 
+/// The pane whose program the stand-in herdr does not show.
+const MUTE: &str = "w:60";
+
 /// A herdr that answers `pane.process_info` with a claude started with `args`, on a socket that
 /// `HERDR_SOCKET_PATH` names.
-fn herdr(sock: &Path, args: &[&str]) {
+fn herdr(sock: &Path, pid: u32, args: &[&str]) {
     let argv: Vec<&str> = std::iter::once("claude")
         .chain(args.iter().copied())
         .collect();
-    let info = serde_json::json!({ "id": "fleet", "result": { "process_info": {
-        "foreground_process_group_id": 7,
-        "foreground_processes": [{ "pid": 7, "argv": argv }] } } });
+    let info = |processes: serde_json::Value| {
+        serde_json::json!({ "id": "fleet", "result": { "process_info": {
+            "foreground_process_group_id": pid, "foreground_processes": processes } } })
+    };
+    let runs = info(serde_json::json!([{ "pid": pid, "argv": argv }]));
+    let none = info(serde_json::json!([]));
     let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
     std::thread::spawn(move || {
         for conn in listener.incoming().map_while(Result::ok) {
             let mut asked = String::new();
             BufReader::new(&conn).read_line(&mut asked).unwrap();
             assert!(asked.contains("pane.process_info"), "{asked}");
+            let info = if asked.contains(MUTE) { &none } else { &runs };
             writeln!(&conn, "{info}").unwrap();
         }
     });
@@ -425,7 +437,7 @@ fn a_lead_started_by_hand_is_taken_in_by_its_lead_and_can_then_be_handed_over() 
     let fleet = Fleet::new();
     let co = fleet.machine.join("co").canonicalize().unwrap();
     let toml = format!(
-        "{FLEET}[profiles.free]\nkind = \"claude\"\nargs = [\"--dangerously-skip-permissions\"]\nprefix = \"f-\"\n"
+        "{FLEET}[profiles.free]\nkind = \"claude\"\nargs = [\"--dangerously-skip-permissions\"]\nprefix = \"f-\"\n[profiles.codex]\nkind = \"codex\"\nprefix = \"c-\"\n"
     );
     std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
     let health = serde_json::json!({ "host": "h", "disk_free": 1, "disk_total": 2, "agents": 2,
@@ -444,8 +456,29 @@ fn a_lead_started_by_hand_is_taken_in_by_its_lead_and_can_then_be_handed_over() 
     }
     let usage = serde_json::json!({ "agent": "agent:h/s/hand", "cwd": co });
     fleet.event(30, "agent.usage", "host:h", None, usage);
+    // Three that are not taken in: where they run, where they started, and what they run with.
+    let tree = fleet.machine.join("tree");
+    for (n, name, host, cwd, pane) in [
+        (40, "abroad", "h2", &co, "w:40"),
+        (50, "lost", "h", &tree, "w:50"),
+        (60, "mute", "h", &co, MUTE),
+    ] {
+        let (agent, by) = (format!("agent:{host}/s/{name}"), format!("host:{host}"));
+        let up = serde_json::json!({ "agent": agent, "host": host, "state": "idle",
+            "kind": "claude", "pane": pane });
+        fleet.event(n, "agent.up", &by, None, up);
+        let role = serde_json::json!({ "agent": agent, "level": "domain-lead",
+            "lead": "agent:h/s/boss" });
+        fleet.event(n + 1, "agent.role", "agent:h/s/boss", None, role);
+        let usage = serde_json::json!({ "agent": agent, "cwd": cwd });
+        fleet.event(n + 2, "agent.usage", &by, None, usage);
+    }
     let sock = fleet.machine.with_file_name("herdr.sock");
-    herdr(&sock, &["--model", "opus", "--", "my own words"]);
+    herdr(
+        &sock,
+        fleet.hub_pid,
+        &["--model", "opus", "--", "my own words"],
+    );
     let run = |args: &[&str]| {
         let mut c = fleet.command(args);
         c.env("HERDR_SOCKET_PATH", &sock).env("HERDR_SESSION", "s");
@@ -461,17 +494,29 @@ fn a_lead_started_by_hand_is_taken_in_by_its_lead_and_can_then_be_handed_over() 
 
     let before = fleet.events();
     let itself = ["--as", "agent:h/s/hand"];
-    for (who, profile, why) in [
-        (itself, "small", "cannot take itself in"),
-        (ME, "none", "no profile \"none\""),
-        (ME, "free", "only a person takes hand in with this profile"),
+    for (who, name, profile, why) in [
+        (itself, "hand", "small", "cannot take itself in"),
+        (ME, "hand", "none", "no profile \"none\""),
+        (ME, "hand", "codex", "profile \"codex\" runs codex"),
+        (
+            ME,
+            "hand",
+            "free",
+            "only a person takes hand in with this profile",
+        ),
+        (ME, "abroad", "small", "abroad runs on h2: run this there"),
+        (ME, "lost", "small", "neither the connected checkout"),
+        // How it was started cannot be read: nothing says that the successor asks as much.
+        (
+            ME,
+            "mute",
+            "small",
+            "only a person takes mute in with this profile",
+        ),
     ] {
-        let out = run(&[&who[..], &["take-in", "hand", "--profile", profile]].concat());
-        assert!(!out.status.success(), "{who:?} {profile}: {out:?}");
-        assert!(
-            text(&out.stderr).contains(why),
-            "{who:?} {profile}: {out:?}"
-        );
+        let out = run(&[&who[..], &["take-in", name, "--profile", profile]].concat());
+        assert!(!out.status.success(), "{name} {profile}: {out:?}");
+        assert!(text(&out.stderr).contains(why), "{name} {profile}: {out:?}");
     }
     assert_eq!(fleet.events(), before, "a refusal wrote an event");
 

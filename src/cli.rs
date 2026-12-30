@@ -1015,8 +1015,9 @@ pub(crate) enum Cmd {
     /// hand itself over like any other. Its lead, a lead above it, the coordinator or a person runs
     /// it, never the agent itself, on the agent's machine, and so agrees that a later handover
     /// closes its pane. It prints how the agent was started and how the profile starts its
-    /// successor; where that one may ask a person less, by its arguments or its environment, only a person takes it in. The fleet still
-    /// never closes it by itself. For a pane whose name was lost: `adopt`.
+    /// successor; where that one may ask a person less, by its arguments or its environment, only a
+    /// person takes it in. The fleet still never closes it by itself. For a pane whose name was
+    /// lost: `adopt`.
     TakeIn {
         /// The agent, by its short name or full id.
         agent: String,

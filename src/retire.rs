@@ -4187,6 +4187,8 @@ async fn close_pane(
 ) -> Result<()> {
     let step = pane_step(true, pane, sock).map_err(|e| anyhow::anyhow!("{agent}: {e}"))?;
     if let Some((p, s)) = step {
+        // Again, right before the close: a person may have typed since `no_drafts`.
+        no_draft(state, agent, pane, sock).await?;
         // #3075: the workspace of an agent somebody started by hand is theirs.
         close_leftover(state, agent, p, s, !state.adopted(agent))
             .await
@@ -4415,6 +4417,67 @@ async fn earlier_pane(
         .await
         .ok()?;
     Some(pane_quiet(mux, up, pane).await.map(|()| pane.to_string()))
+}
+
+/// Why `pane`, in which a program of `kind` runs, is not to be closed for what may stand in its
+/// prompt line (#3075). Only the multiplexer's own word that it is gone means there is no draft.
+pub(crate) async fn unsent_in(mux: &Mux, kind: Option<&str>, pane: &str) -> Option<&'static str> {
+    const GONE: &[&str] = &["pane_not_found", "terminal_not_found", "agent_not_found"];
+    let params = serde_json::json!({ "target": pane, "source": "visible", "format": "ansi",
+        "strip_ansi": false });
+    let got = crate::mux::herdr_call(mux, "agent.read", params).await;
+    if got.as_ref().is_err_and(|e| crate::mux::mux_gone(e, GONE)) {
+        return None;
+    }
+    let typed = got.ok().and_then(|v| {
+        let screen = v["read"]["text"].as_str()?;
+        crate::program::screen::typed(kind.unwrap_or_default(), screen)
+    });
+    match typed {
+        Some(false) => None,
+        Some(true) => Some("its prompt line holds text that was not sent"),
+        None => Some("whether its prompt line holds unsent text could not be read"),
+    }
+}
+
+/// Refuses to close the pane an agent somebody started by hand was left in over a draft (#3075).
+/// A pane that is another agent's by now is not closed anyway.
+/// ponytail: a person's own pane only; every other one is #3085.
+async fn no_draft(
+    state: &crate::state::State,
+    agent: &str,
+    pane: Option<&str>,
+    sock: Option<&Mux>,
+) -> Result<()> {
+    let (Some(p), Some(s), true) = (pane, sock, state.adopted(agent)) else {
+        return Ok(());
+    };
+    let asked = serde_json::json!({ "target": p });
+    if let Ok(info) = crate::mux::herdr_call(s, "agent.get", asked).await
+        && !(info["agent"]["name"].as_str()).is_some_and(|n| state.retire_takes(agent, p, n))
+    {
+        return Ok(());
+    }
+    let kind = state.agents.get(agent).and_then(|a| a.kind.as_deref());
+    match unsent_in(s, kind, p).await {
+        None => Ok(()),
+        Some(why) => bail!(
+            "{agent} was started by hand and is still open in pane {p}: {why}. Once nothing in it \
+             is wanted, `agent-fleet retire {agent} --pane-only` closes it"
+        ),
+    }
+}
+
+/// `no_draft` of every pane a retire would close beside its own, before it closes the first.
+async fn no_drafts(
+    state: &crate::state::State,
+    superseded: &[(&str, Option<&str>)],
+    sock: Option<&Mux>,
+) -> Result<()> {
+    for (id, pane) in superseded {
+        no_draft(state, id, *pane, sock).await?;
+    }
+    Ok(())
 }
 
 /// Restart's checks before it types into a pane, here before one is closed: nothing typed and
@@ -4935,6 +4998,9 @@ async fn try_here_asking(h: &Here<'_>, silent: &AtomicBool) -> Result<Done> {
             if let Some(d) = refused_by(h.recheck).await {
                 return Ok(d);
             }
+            no_drafts(h.state, &superseded, h.sock.as_ref())
+                .await
+                .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed"))?;
             // Held before any pane closes: a close takes a scratch nothing holds (#1482).
             if let Err(e) = hold_scratch(h.names, h.state, &sp.request.agent, &wt) {
                 let why = format!("refusing to retire {wt}: {e}; nothing removed");
@@ -5040,6 +5106,9 @@ async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
     if let Some(d) = refused_by(h.recheck).await {
         return Ok(d);
     }
+    no_drafts(h.state, &superseded, h.sock.as_ref())
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:#}; nothing closed"))?;
     for (id, pane) in &superseded {
         close_pane(h.state, id, *pane, h.sock.as_ref())
             .await
@@ -6202,8 +6271,11 @@ async fn try_path_asking(
         if let Some(d) = refused_by(recheck).await {
             return Ok(d);
         }
+        let sock = up.and_then(|(_, s)| s);
+        no_drafts(h.state, &superseded, sock)
+            .await
+            .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed"))?;
         for (id, pane) in &superseded {
-            let sock = up.and_then(|(_, s)| s);
             close_pane(h.state, id, *pane, sock)
                 .await
                 .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed"))?;
@@ -7281,28 +7353,66 @@ mod tests {
         assert!(got.is_err(), "{got:?}");
     }
 
-    /// #3075: the retire of a successor closes the pane its predecessor kept. The workspace around
-    /// it is the fleet's only where the fleet started that predecessor.
+    /// #3075: the retire of a successor closes the pane its predecessor was left in. Where somebody
+    /// started that one by hand, not over a draft, and never the workspace around it.
     #[tokio::test]
-    async fn a_kept_pane_of_a_taken_in_agent_goes_without_its_workspace() {
-        let f = fx();
-        for adopted in [true, false] {
-            let mut sp = handed_in(&f, "agent:h/s/t-1", "agent:h/s/t-0", "p1");
-            sp.adopted = adopted;
-            let mut s = crate::state::State::default();
-            s.spawns.insert("e1".into(), sp);
-            assert_eq!(s.adopted("agent:h/s/t-1"), adopted);
-            let dir = tempfile::tempdir().unwrap();
-            let (sock, calls) = herdr_replying(
-                dir.path(),
-                r#"{"id":"fleet","result":{"agent":{"name":"t-1","pane_id":"p1","workspace_id":"w9"}}}"#,
-            );
-            close_pane(&s, "agent:h/s/t-1", Some("p1"), Some(&sock))
-                .await
-                .unwrap();
-            let mut want = vec!["agent.get", "pane.close"];
-            want.extend((!adopted).then_some("workspace.close"));
-            assert_eq!(*calls.lock().unwrap(), want);
+    async fn a_taken_in_agents_kept_pane_goes_without_its_workspace_and_not_over_a_draft() {
+        let rule = "─".repeat(20);
+        let screen = |typed: &str| Some(format!("{rule}\n❯ {typed}\n{rule}\n"));
+        let draft = || screen("half a sentence");
+        for tree_gone in [false, true] {
+            for (adopted, shows, why) in [
+                (true, draft(), Some("text that was not sent")),
+                (true, None, Some("could not be read")),
+                (true, screen(""), None),
+                (false, draft(), None),
+            ] {
+                let f = fx();
+                configure(&f);
+                let (old, new) = ("agent:h/s/dv-prev", "agent:h/s/dv");
+                f.mark(old);
+                let (mut s, _) = spawned_in(&f, old);
+                let first = s.spawns.get_mut("e1").unwrap();
+                first.adopted = adopted;
+                first.handoff = crate::handoff::Handoff::Replaced {
+                    by: new.into(),
+                    old_closed: false,
+                    name: Default::default(),
+                };
+                add_up(&mut s, old, f.wt());
+                let sp = handed_in(&f, new, old, "p2");
+                s.spawns.insert("e2".into(), sp.clone());
+                add_up(&mut s, new, f.wt());
+                for (id, pane) in [(old, "p1"), (new, "p2")] {
+                    let mut a = s.agents.get(id).unwrap().clone();
+                    a.pane = Some(pane.into());
+                    a.kind = Some("claude".into());
+                    s.agents.insert(id.into(), a);
+                }
+                assert_eq!(s.adopted(old), adopted);
+                if tree_gone {
+                    std::fs::remove_dir_all(&f.wt).unwrap();
+                }
+                let (sock, calls) = herdr_showing(
+                    f.co.parent().unwrap(),
+                    &[("p1", "dv-prev"), ("p2", "dv")],
+                    shows,
+                );
+                let got = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+                let calls = calls.lock().unwrap().clone();
+                let closed = |c: &str| calls.iter().any(|x| x == c);
+                let case = format!("adopted {adopted}, {why:?}, gone {tree_gone}: {calls:?}");
+                let text = &got.text;
+                assert_eq!(got.ok, why.is_none(), "{case}: {text}");
+                assert_eq!(closed("pane.close p1"), why.is_none(), "{case}: {text}");
+                assert_eq!(closed("pane.close p2"), why.is_none(), "{case}: {text}");
+                assert_eq!(closed("workspace.close"), !adopted, "{case}");
+                assert_eq!(f.wt.exists(), why.is_some() && !tree_gone, "{case}");
+                if let Some(why) = why {
+                    let way = format!("agent-fleet retire {old} --pane-only");
+                    assert!(text.contains(why) && text.contains(&way), "{text}");
+                }
+            }
         }
     }
 
@@ -11780,6 +11890,15 @@ profile = "p"
     /// A herdr that names the agent of each pane by `holders`, in workspace `w9`, and logs each call with its
     /// pane.
     fn herdr_holders(dir: &Path, holders: &'static [(&str, &str)]) -> (Mux, Calls) {
+        herdr_showing(dir, holders, None)
+    }
+
+    /// `herdr_holders` where every pane shows `screen`.
+    fn herdr_showing(
+        dir: &Path,
+        holders: &'static [(&str, &str)],
+        screen: Option<String>,
+    ) -> (Mux, Calls) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let sock = dir.join("holders.sock");
         let _ = std::fs::remove_file(&sock);
@@ -11805,6 +11924,9 @@ profile = "p"
                         .map(|(_, n)| *n);
                     result = serde_json::json!({ "agent": {
                         "name": name, "pane_id": pane, "workspace_id": "w9" } });
+                }
+                if m == "agent.read" {
+                    result = serde_json::json!({ "read": { "text": screen } });
                 }
                 let call = format!("{m} {}", pane.unwrap_or_default());
                 log.lock().unwrap().push(call.trim().to_string());

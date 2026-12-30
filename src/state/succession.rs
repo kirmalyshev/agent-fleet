@@ -681,6 +681,55 @@ pub(crate) mod tests {
         })
     }
 
+    /// #3075: the successor of a lead taken in has its name, role, tasks and reports, and a
+    /// spawn's own record: nothing of "started by hand" goes over to it.
+    #[test]
+    fn the_successor_of_a_taken_in_lead_is_not_taken_in() {
+        let mut f = Fleet::new();
+        let boss = "agent:h/s/boss";
+        f.up(boss, "wb");
+        let top = Known::AgentRole(AgentRole {
+            agent: boss.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        f.fold(HOST, top, None);
+        f.up(NAME, "w0");
+        f.role(NAME, Level::DomainLead, boss);
+        f.up("agent:h/s/worker", "ww");
+        f.role("agent:h/s/worker", Level::Implementer, NAME);
+        let adopted = Known::AgentAdopted(crate::event::AgentAdopted {
+            agent: NAME.into(),
+            repo: "o/r".into(),
+            profile: "p".into(),
+            worktree: None,
+            branch: None,
+            lead: Some(boss.into()),
+        });
+        f.fold(HOST, adopted, None);
+        let assigned = Known::TaskAssigned(crate::event::TaskAssigned {
+            expect: None,
+            agent: NAME.into(),
+            lead: None,
+        });
+        let mut e = f.event(boss, assigned, None);
+        e.task = Some("task:r/7".into());
+        f.s.apply(&e);
+        assert!(f.s.adopted(NAME));
+        f.due("w1");
+        let prev = f.s.prev_id(NAME).unwrap();
+        let e = f.take("w1");
+        f.s.apply(&e);
+
+        assert!(!f.s.adopted(NAME) && f.s.adopted(&prev));
+        assert_eq!(f.s.agents.get(NAME).unwrap().pane.as_deref(), Some("w1"));
+        assert_eq!(f.s.roles[NAME].level, Level::DomainLead);
+        assert_eq!(f.s.roles[NAME].lead.as_deref(), Some(boss));
+        assert_eq!(f.s.tasks["task:r/7"].owner(), Some(NAME));
+        assert_eq!(f.s.roles["agent:h/s/worker"].lead.as_deref(), Some(NAME));
+    }
+
     /// #2923: an agent past a prompt held every rename of the fleet back, and after a restart
     /// the done one ran again. Folded anew from the log, it happens once and nothing is due.
     #[test]

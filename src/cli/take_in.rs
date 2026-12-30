@@ -84,7 +84,11 @@ pub(crate) async fn run(ctx: &Ctx) -> Result<()> {
     );
     println!("A later handover closes this pane and starts its successor in a new one.");
     match &runs {
-        Some(now) => println!("  as started:  {}", shown(kind, &now.args)),
+        Some(now) => println!(
+            "  as started:  {}{}",
+            shown(kind, &now.args),
+            now.home_said(kind)
+        ),
         None => println!("  as started:  {kind}, with arguments that could not be read"),
     }
     println!(
@@ -208,20 +212,45 @@ struct Running {
     env: Option<Vec<u8>>,
 }
 
+/// The variable that moves the settings folder of a program of `kind`.
+fn home_var(kind: &str) -> Option<&'static str> {
+    Some(Program::of(kind)?.start.home?.0)
+}
+
 /// Whether `profile` starts its program in another environment than `now` has: that can point it
-/// to other settings, and so to other permissions. `env` and `env_file` always count; a name of
-/// `unset_env` only where the running program has it, or its environment cannot be read.
+/// to other settings, and so to other permissions. `env` and `env_file` always count. A name of
+/// `unset_env`, and the variable of the program's own settings folder whatever the profile says
+/// of it, count where the running program has them or its environment cannot be read.
 fn changes_env(profile: &fleet_config::Profile, now: &Running) -> bool {
-    let has = |name: &String| {
+    !profile.env.is_empty()
+        || !profile.env_file.is_empty()
+        || (profile.unset_env.iter().map(String::as_str))
+            .chain(home_var(&profile.kind))
+            .any(|name| now.may_have(name))
+}
+
+impl Running {
+    /// Whether the program has the variable `name`, or that cannot be told.
+    fn may_have(&self, name: &str) -> bool {
         // One that names nothing is a hidden one: macOS gives that of a protected process so.
-        let env = now.env.as_deref().filter(|e| e.contains(&b'='));
+        let env = self.env.as_deref().filter(|e| e.contains(&b'='));
         env.is_none_or(|env| {
             env.split(|&b| b == 0)
                 .filter_map(|v| v.split(|&b| b == b'=').next())
                 .any(|n| n == name.as_bytes())
         })
-    };
-    !profile.env.is_empty() || !profile.env_file.is_empty() || profile.unset_env.iter().any(has)
+    }
+
+    /// What is said of its environment beside its arguments: a name, never a value.
+    fn home_said(&self, kind: &str) -> String {
+        match home_var(kind) {
+            Some(var) if self.env.as_deref().is_none_or(|e| !e.contains(&b'=')) => {
+                format!("; whether {var} is set could not be read")
+            }
+            Some(var) if self.may_have(var) => format!("; {var} is set"),
+            _ => String::new(),
+        }
+    }
 }
 
 /// The names of the variables `profile` sets or takes away, for a person to read; never a value.
@@ -348,7 +377,24 @@ mod tests {
             (Some(b"\0\0".as_slice()), true),
         ] {
             assert_eq!(changes_env(&unset, &with(env)), counts, "{env:?}");
-            assert!(!changes_env(&profile(""), &with(env)));
+        }
+        // The profile says nothing of the program's own settings folder.
+        for (kind, var) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
+            let silent: fleet_config::Profile =
+                toml::from_str(&format!("kind = \"{kind}\"")).unwrap();
+            let has = format!("HOME=/h\0{var}=/secret\0");
+            for (env, counts, said) in [
+                (Some(has.as_bytes()), true, format!("; {var} is set")),
+                (Some(b"HOME=/h\0".as_slice()), false, String::new()),
+                (
+                    None,
+                    true,
+                    format!("; whether {var} is set could not be read"),
+                ),
+            ] {
+                assert_eq!(changes_env(&silent, &with(env)), counts, "{var} {env:?}");
+                assert_eq!(with(env).home_said(kind), said);
+            }
         }
         for env in ["env = { A = \"secret\" }", "env_file = { A = \"/secret\" }"] {
             assert!(changes_env(&profile(env), &with(Some(not))), "{env}");

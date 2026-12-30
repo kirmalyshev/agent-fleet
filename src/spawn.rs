@@ -2356,27 +2356,8 @@ async fn unsent(host: &Host, state: &State, old: &Spawn) -> Option<&'static str>
     if held_by_another(host, &old.request.agent, pane).await {
         return None;
     }
-    let params = json!({ "target": pane, "source": "visible", "format": "ansi",
-        "strip_ansi": false });
-    let got = herdr_call(&host.cfg.mux, "agent.read", params).await;
-    if let Err(e) = &got
-        && crate::mux::mux_gone(
-            e,
-            &["pane_not_found", "terminal_not_found", "agent_not_found"],
-        )
-    {
-        return None;
-    }
-    let kind = up.and_then(|a| a.kind.as_deref()).unwrap_or_default();
-    let typed = got.ok().and_then(|v| {
-        let screen = v["read"]["text"].as_str()?;
-        crate::program::screen::typed(kind, screen)
-    });
-    match typed {
-        Some(false) => None,
-        Some(true) => Some("its prompt line holds text that was not sent"),
-        None => Some("whether its prompt line holds unsent text could not be read"),
-    }
+    let kind = up.and_then(|a| a.kind.as_deref());
+    crate::retire::unsent_in(&host.cfg.mux, kind, pane).await
 }
 
 /// What a handoff's report says when the old pane was not closed: a forced handover held back at
