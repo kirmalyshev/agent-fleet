@@ -2245,12 +2245,12 @@ mod tests {
             // The same words twice, and each reading sees another one of them.
             "git switch b # don't\ncd MAIN\nls # it's\nx=\"$(echo \"a # b\")\"; git switch b # don't",
         ] {
-            assert_eq!(refused_in(line).1, true, "{line:?}");
+            assert!(refused_in(line).1, "{line:?}");
         }
         // No reading has the last switch: it stands in what they take for a quote.
         let line = "git switch b # note\ncd MAIN\nx=\"$(cat <<'E'\nsay \"a # b\" don't\nE\n)\" # don't\n\
                     git switch b # say \"x";
-        assert_eq!(refused_in(line).1, true);
+        assert!(refused_in(line).1);
         // A `cd` before the switch that may not have moved its shell.
         for line in [
             "sh -c 'cd WT'; git switch b # note\ncd MAIN",
@@ -2261,7 +2261,7 @@ mod tests {
             "true || cd WT; git switch b # note\ncd MAIN",
             "if false; then cd WT; fi; git switch b # note\ncd MAIN",
         ] {
-            assert_eq!(refused_in(line).0, true, "{line:?}");
+            assert!(refused_in(line).0, "{line:?}");
         }
         // The first of these readings has it right, and passes; the last one misses the `cd`.
         let line = "# don't\ncd WT\n# it's\ngit switch b";
