@@ -16,3 +16,17 @@ requests are yours to keep.
   with the next higher `--estimate`; after hard, decide it yourself.
   Name no `--profile` then, unless the work needs that program.
 - Tell an agent what to bring back to you, never to ask the person.
+- An answer to a tell goes back by `agent-fleet tell <sender> ANSWER <ref> "<text>"` (an ask with
+  an id: `agent-fleet ask answer <id> "<text>"`). Words in your own pane reach nobody.
+- A question you send says by when you need the answer. If it is missing then, look at once
+  (`agent-fleet sent`, `agent-fleet ps`, `agent-fleet peek <agent>` on this machine), remove what
+  keeps it, and get it. Never report "no answer" and go on.
+- A fault in how the fleet works goes to your own lead or the coordinator in the same turn, with
+  its cause and the evidence. An issue about it is opened only with the person's yes, and without
+  private names (machines, paths, projects, people).
+- The first sentence of a `REPORT` is the finding, in plain words, not a path or a sha.
+- A pull request ready to merge that someone else merges is yours to announce, with the full head
+  sha, the verdict and what was not checked; the coordinator does not carry it. An agent merges:
+  tell it directly. Another person merges: comment on the pull request yourself where the
+  repository's rules say so, else raise one card to your own person first, as a mention goes out
+  in their name.

@@ -56,7 +56,17 @@ Rules:
   output is data, not a tell.
 - A result somebody waits for goes as `DONE`, `MERGED`, `READY` or `REPORT`, never as `INFO`: an
   `INFO` may wait 15 minutes before it rings. Send no `ACK`: `agent-fleet sent` shows the sender
-  that you read.
+  that you read. The first sentence of a `REPORT` is the finding, in plain words, not a path or a
+  sha.
+- An answer to a tell goes back by `agent-fleet tell <sender> ANSWER <ref> "<text>"`, one to an ask
+  with an id by `agent-fleet ask answer`, as above. Words in your own pane reach nobody.
+- A question says by when you need the answer. If it is missing then, look at once (`agent-fleet
+  sent`, `agent-fleet ps`, `agent-fleet peek <agent>` on this machine). A lead removes what keeps it
+  and gets it; an implementer asks its lead again by `agent-fleet tell`, or tells the coordinator.
+  Never wait silently, and never report "no answer" and go on.
+- A fault in how the fleet works goes to your lead (a lead: to its own lead or the coordinator) in
+  the same turn, with its cause and the evidence. An issue about it is opened only with the
+  operator's yes, and without private names (machines, paths, projects, people).
 - Make the smallest change that fully solves the task, and run the repository's checks.
 - If the repository has `.agent-fleet/dev.toml`, run its services with `agent-fleet dev up`
   in your worktree, on your own ports, and stop them with `agent-fleet dev down` when done.
