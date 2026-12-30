@@ -89,6 +89,9 @@ const KNOWN: [&str; 4] = ["TMPDIR", "CLAUDE_PROJECT_DIR", "HOME", "PWD"];
 const DELETERS: [&str; 4] = ["rm", "rmdir", "unlink", "shred"];
 /// More matches of one glob than this are not looked through.
 const MATCHES: usize = 10_000;
+/// How far the reader looks ahead of a brace: a line of many costs no more than this for each,
+/// since a hook out of time passes.
+const LOOK: usize = 512;
 
 /// A line with what only the shell can say marked, and the lines its substitutions run.
 struct Read {
@@ -146,6 +149,8 @@ fn read(c: &[char], mut i: usize, until: Option<char>, r: &mut Read) -> usize {
     let mut prev = None;
     // Parentheses deep in `((…))`, and whether a `[[` is open: neither holds a comment.
     let (mut arith, mut testing) = (0u32, false);
+    // How deep in parentheses each open `case` stands: the `)` of its patterns closes none.
+    let mut cases = Vec::new();
     while i < c.len() {
         let ch = c[i];
         let next = c.get(i + 1).copied();
@@ -220,6 +225,11 @@ fn read(c: &[char], mut i: usize, until: Option<char>, r: &mut Read) -> usize {
                 i = substitution(c, i + 2, ')', r);
                 continue;
             }
+            ')' if cases.last() == Some(&depth) => {
+                r.line.push(';');
+                i += 1;
+                continue;
+            }
             ')' if until == Some(')') && depth == 0 => return i,
             '(' | ')' => {
                 depth = if ch == '(' {
@@ -244,9 +254,16 @@ fn read(c: &[char], mut i: usize, until: Option<char>, r: &mut Read) -> usize {
                 i += 2;
                 continue;
             }
+            'c' if comment_starts(before) && opens_case(&c[i..]) => cases.push(depth),
+            'e' if comment_starts(before)
+                && c[i..].starts_with(&['e', 's', 'a', 'c'])
+                && c.get(i + 4).is_none_or(|c| !c.is_alphanumeric()) =>
+            {
+                cases.pop();
+            }
             '{' => {
-                let word = c[i + 1..].iter().take_while(|c| !c.is_whitespace());
-                let word: String = word.collect();
+                let ahead = c[i + 1..].iter().take(LOOK);
+                let word: String = ahead.take_while(|c| !c.is_whitespace()).collect();
                 let list = word.find('}').map(|n| &word[..n]);
                 if let Some(list) = list.filter(|l| l.contains(',') || l.contains("..")) {
                     r.line.push(UNREAD);
@@ -840,6 +857,9 @@ impl<'a> Judge<'a> {
             return Ok(());
         }
         self.deletes += 1;
+        if w.iter().any(|a| a == "-files0-from") {
+            return unreadable(w);
+        }
         if follows || at.piped {
             return no("a find that deletes through links", "find without -L", w);
         }
@@ -849,6 +869,25 @@ impl<'a> Judge<'a> {
         } else {
             starts
         };
+        // Above the tree's `.git` it takes that too, unless its tests say which files.
+        let narrowed = expr.iter().enumerate().any(|(n, a)| match a.as_str() {
+            "-path" | "-ipath" | "-wholename" | "-regex" | "-iregex" | "-prune" | "-empty" => true,
+            "-name" | "-iname" => n == 0 || !matches!(expr[n - 1].as_str(), "!" | "-not"),
+            _ => false,
+        });
+        let git = self.tree.as_ref().map(|t| t.join(".git"));
+        if !narrowed && let Some(git) = git {
+            for s in &starts {
+                let paths = self.paths(s, at).unwrap_or_default();
+                if paths.iter().any(|p| git.starts_with(p)) {
+                    return no(
+                        "a find that would delete the tree's .git too",
+                        "the same with -name <pattern>, or with -not -path './.git*'",
+                        w,
+                    );
+                }
+            }
+        }
         // With no test it takes its start too.
         starts
             .iter()
@@ -1094,9 +1133,24 @@ impl<'a> Judge<'a> {
         let head = format!("refs/remotes/{remote}/HEAD");
         let default = git(&["symbolic-ref", "-q", "--short", &head])
             .and_then(|d| d.strip_prefix(&format!("{remote}/")).map(String::from));
+        // A place with no known default, such as a URL, may be any remote of this repository.
+        let known = match &default {
+            Some(_) => Vec::new(),
+            None => git(&["remote"])
+                .unwrap_or_default()
+                .lines()
+                // Its refs may be there with no remote of that name configured.
+                .chain(["origin"])
+                .filter_map(|r| {
+                    let head = format!("refs/remotes/{r}/HEAD");
+                    let to = git(&["symbolic-ref", "-q", "--short", &head])?;
+                    to.strip_prefix(&format!("{r}/")).map(String::from)
+                })
+                .collect(),
+        };
         let is_default = |b: &str| match &default {
             Some(d) => b == d,
-            None => b == "main" || b == "master",
+            None => b == "main" || b == "master" || known.iter().any(|d| d == b),
         };
         let refused = || no("a push to the default branch", OWN, w);
         let specs = plain.get(1..).unwrap_or_default();
@@ -1164,7 +1218,12 @@ impl<'a> Judge<'a> {
             }
         }
         let is = |a: &str, b: &str| words.first() == Some(&a) && words.get(1) == Some(&b);
-        if is("pr", "merge") || is("repo", "delete") || is("release", "delete") {
+        // `delete`, `delete-asset`, `item-delete`: whatever it is, it is gone for good.
+        let deletes = words.first() != Some(&"api")
+            && words
+                .get(1)
+                .is_some_and(|w| w.split('-').any(|p| p == "delete"));
+        if is("pr", "merge") || is("repo", "archive") || deletes {
             return no("this write to the forge", READ, w);
         }
         if words.first() != Some(&"api") {
@@ -1207,10 +1266,20 @@ fn begins(a: &str, option: &str) -> bool {
     name.len() > 2 && option.starts_with(name)
 }
 
-/// Where the `${` whose content starts at `i` closes, past those and the `$(` inside it.
+/// Does `case <word> in` stand at the start of `c`?
+fn opens_case(c: &[char]) -> bool {
+    let line: String = c.iter().take(LOOK).take_while(|c| **c != ';').collect();
+    line.strip_prefix("case")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .is_some_and(|rest| rest.split_whitespace().skip(1).any(|w| w == "in"))
+}
+
+/// Where the `${` whose content starts at `i` closes, past those and the `$(` inside it; its
+/// first `}` where that is not seen within [`LOOK`].
 fn braced(c: &[char], mut i: usize) -> usize {
+    let from = i;
     let mut open = Vec::new();
-    while i < c.len() {
+    while i < c.len().min(from + LOOK) {
         match c[i] {
             '\\' => i += 1,
             '}' if open.is_empty() => return i,
@@ -1223,7 +1292,8 @@ fn braced(c: &[char], mut i: usize) -> usize {
         }
         i += 1;
     }
-    c.len()
+    let first = c[from..].iter().position(|&x| x == '}');
+    first.map_or(c.len(), |n| from + n)
 }
 
 /// `*`, `?` and `[…]` of one part of a path. Only the last `*` met is tried again, so a name
@@ -1533,6 +1603,13 @@ mod tests {
                 "gh -R o/r pr merge 1 --squash",
                 "gh repo delete o/r --yes",
                 "gh release delete v1",
+                "gh issue delete 1 --yes",
+                "gh run delete 1",
+                "gh release delete-asset v1 x",
+                "gh secret delete X",
+                "gh project item-delete 1 --id x",
+                "gh -R o/r label delete x",
+                "gh repo archive o/r --yes",
                 "gh api -X DELETE repos/o/r/git/refs/heads/x",
                 "gh api --method=PATCH repos/o/r",
                 "gh api -XPOST repos/o/r/issues",
@@ -1546,6 +1623,8 @@ mod tests {
             &[
                 "gh pr view 1",
                 "gh pr create --fill",
+                "gh pr create --title delete --body x",
+                "gh issue list --search delete",
                 "gh release view v1",
                 "gh api repos/o/r",
                 "gh api -X GET search/issues -f q=x",
@@ -1973,6 +2052,102 @@ mod tests {
         assert_eq!(got, Ok(false));
     }
 
+    /// The same for the reader: the shapes that cost it most.
+    #[test]
+    fn a_long_line_is_read_in_time() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (unit, n) in [
+                ("{", 60_000),
+                ("${", 60_000),
+                ("${a$(}", 20_000),
+                ("case x in ", 20_000),
+                ("[", 60_000),
+                (" #a", 60_000),
+                ("'\"", 30_000),
+                ("a <<E\n", 5_000),
+            ] {
+                let _ = read_line(&unit.repeat(n), Hash::Known);
+            }
+            let _ = tx.send(());
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(15));
+        assert!(got.is_ok());
+    }
+
+    #[test]
+    fn a_case_pattern_ends_no_subshell() {
+        rig().holds(
+            &[
+                "(cd {other}; case x in x) rm -rf sub;; esac)",
+                "(cd {other}; case x in a) ls;; x) rm -rf sub;; esac)",
+                "(cd {other}; case \"$v\" in (a) ls;; x|y) rm -rf sub;; esac)",
+                "(cd {other}; case x in\n  x)\n    rm -rf sub ;;\nesac)",
+                "v=$(cd {other}; case x in x) rm -rf sub;; esac)",
+                "(cd {other}; case x in x) case y in y) ls;; esac; rm -rf sub;; esac)",
+            ],
+            &[
+                "(cd {other}; case x in x) ls;; esac); rm -rf sub",
+                "v=$(cd {other}; case x in x) ls;; esac); rm -rf sub",
+                "case x in x) rm -rf sub;; *) git status;; esac",
+                "(cd {other}; echo case in point); rm -rf sub",
+                "(cd {other}; echo just in case); rm -rf sub",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_push_to_a_place_with_no_known_default_reaches_no_remotes_default() {
+        rig().holds(
+            &[
+                "git push https://example.com/o/r trunk",
+                "git push git@example.com:o/r.git HEAD:trunk",
+                "git push ../other trunk",
+                "git push https://example.com/o/r main",
+            ],
+            &["git push https://example.com/o/r work"],
+        );
+        let r = rig();
+        let head = "refs/remotes/mine/HEAD";
+        git(
+            &r.tree,
+            &["remote", "add", "mine", "https://example.com/me/r"],
+        );
+        git(&r.tree, &["symbolic-ref", head, "refs/remotes/mine/dev"]);
+        r.holds(
+            &[
+                "git push https://example.com/o/r trunk",
+                "git push https://example.com/o/r dev",
+            ],
+            &[],
+        );
+    }
+
+    #[test]
+    fn a_deleting_find_leaves_the_git_folder() {
+        rig().holds(
+            &[
+                "find . -type f -delete",
+                "find . ! -name keep -delete",
+                "find . -not -name keep -delete",
+                "find $CLAUDE_PROJECT_DIR -mtime +1 -exec rm {} +",
+                "find .git -type f -delete",
+                "find -files0-from l -delete",
+                "find -files0-from l -name x -delete",
+            ],
+            &[
+                "find . -type f -name '*.o' -delete",
+                "find . -not -path './.git/*' -type f -delete",
+                "find . -path ./.git -prune -o -type f -exec rm {} +",
+                "find . -type d -empty -delete",
+                "find . -type d -name node_modules -prune -exec rm -rf {} +",
+                "find sub -type f -delete",
+                "find \"$TMPDIR\" -type f -mtime +1 -delete",
+                "find . -type f",
+            ],
+        );
+    }
+
     #[test]
     fn a_glob_matches_as_the_shell_does() {
         for (pattern, name, want) in [
@@ -2046,6 +2221,13 @@ mod tests {
                 "parallel rm ::: {other}/f",
                 "flock l rm -rf {other}",
                 "su -c 'rm -rf {other}'",
+                "coproc rm -rf {other}",
+                "ionice -c3 rm -rf {other}",
+                "busybox rm -rf {other}",
+                "source x; rm -rf sub",
+                "[ -d nosuch ] && cd sub; rm -rf ../other",
+                "cd sub & rm -rf ../other",
+                "cd sub | cat; rm -rf ../other",
             ],
         );
     }

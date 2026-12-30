@@ -3737,9 +3737,10 @@ tree (`CLAUDE_PROJECT_DIR`) and the scratch (`TMPDIR`), or of the tree, its `.gi
 whole, links followed and globs matched on the disk; `TMPDIR` counts only when it is not `/`,
 `/tmp`, `/var/tmp` and holds neither the tree nor `HOME`; a delete over `ssh` or through `xargs`;
 `git push` that forces, deletes, mirrors, prunes, takes all branches or reaches the remote's
-default branch (`main` and `master` where none is named), and a bare push the config sends
+default branch (where none is known, as for a URL: `main`, `master` and the default of each remote), and a bare push the config sends
 elsewhere; `git reset` and `clean` in a repository that is not its own; `gh pr merge`,
-`repo delete`, `release delete` and a writing `gh api`; `git worktree remove` of another tree,
+`repo archive`, every `delete` of `gh` and a writing `gh api`; a `find` that deletes from above the
+tree's `.git` with no `-name`, `-path`, `-regex`, `-empty` or `-prune`; `git worktree remove` of another tree,
 `git branch -D`, `git stash drop|clear`; a target, destination or repository only the shell can
 say (of variables, `TMPDIR`, `CLAUDE_PROJECT_DIR`, `HOME` and `PWD` are expanded where the line
 does not set them); a line nested more than 4 deep; and a call it cannot read. `cd`, `git -C`,
