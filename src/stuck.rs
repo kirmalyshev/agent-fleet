@@ -2866,7 +2866,8 @@ pub(crate) mod tests {
             panic!("one line for each refused lead, none for the rung one: {said:?}");
         };
         assert_eq!(unspawned, bare);
-        assert_eq!(no_record, "it has no spawn record");
+        let way = "it has no spawn record; its lead, the coordinator or a person gives it one with `agent-fleet take-in ";
+        assert!(no_record.starts_with(way), "{no_record}");
         assert_eq!(lead, "agent:h/s/a");
         assert!(why.contains("no profile \"gone\""), "{why}");
     }
