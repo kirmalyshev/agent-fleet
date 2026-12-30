@@ -230,11 +230,11 @@ test('Back gives the row the focus; coming to Goals from another tab takes none'
     assert.notEqual(await tab.evaluate(() => document.activeElement?.getAttribute('href')), `#goals/${CHECKOUT}`);
   }));
 
-test('a goal the hub does not give says so and keeps asking', () =>
+test('a goal the hub does not have says so', () =>
   open('#tab=goals&token=good', COMPUTER, async tab => {
     await tab.getByText('5 things wait for you').waitFor();
     await tab.evaluate(() => void (location.hash = 'goals/goal:not-there'));
-    await tab.getByText('The hub did not give this goal. Asking again.', {exact: true}).waitFor();
+    await tab.getByRole('heading', {name: 'There is no such goal'}).waitFor();
   }, /404/));
 
 test('a hub older than goals: the tab stays and says to update it', async () => {

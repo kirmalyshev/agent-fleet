@@ -1,4 +1,4 @@
-import {createContext, useContext, useEffect, useMemo, useRef} from 'react';
+import {createContext, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {Button} from '@astryxdesign/core/Button';
@@ -16,10 +16,11 @@ import {Cell, State, Tag} from '../Cells.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {shortId} from '../findings.ts';
 import {webUrl} from '../inbox.ts';
+import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
 import {count, offWords, partialWords, priceNote, type Sum} from '../tokens.ts';
 import {gateRows, taskChoices, taskRows, type GateRow, type TaskRow} from '../tables.ts';
-import {FACETS, NO_OWNER, NO_VIEW, readView, viewAddress, type Facet, type SortKey, type TaskView} from '../taskView.ts';
+import {FACETS, NO_OWNER, NO_VIEW, readView, stateWord, viewAddress, type Facet, type SortKey, type TaskView} from '../taskView.ts';
 import {useGrowing} from '../useGrowing.ts';
 import {Gone, Members} from './marks.tsx';
 import type {TabProps} from './tab.ts';
@@ -95,7 +96,9 @@ const titleOf = (t: Row) => (
 const blockersOf = (t: Row) =>
   t.blockers.length ? (
     <Collapsible defaultIsOpen={false} trigger={<Tag label={String(t.blockers.length)} color="yellow" />}>
-      <Text type="supporting" wordBreak="break-word">{t.blockers.join('; ')}</Text>
+      <div style={{textAlign: 'start'}}>
+        <Text type="supporting" wordBreak="break-word">{t.blockers.join('; ')}</Text>
+      </div>
     </Collapsible>
   ) : (
     '0'
@@ -110,7 +113,7 @@ const owner = (t: Row, more?: string) => (
 
 const COLUMNS: TableColumn<Row>[] = [
   {key: 'id', header: 'Task', sortable: true, width: proportional(2, {minWidth: 240}), renderCell: t => <Cell isCode>{code(t)}</Cell>},
-  {key: 'title', header: 'Title', sortable: true, width: proportional(3, {minWidth: 360}), renderCell: titleOf},
+  {key: 'title', header: 'Title', sortable: true, width: proportional(2.5, {minWidth: 300}), renderCell: titleOf},
   {key: 'state', header: 'State', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => <State state={t.state} />},
   {key: 'owner', header: 'Owner', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => owner(t)},
   {
@@ -118,7 +121,8 @@ const COLUMNS: TableColumn<Row>[] = [
     header: 'Blockers',
     sortable: true,
     align: 'end',
-    width: proportional(1, {minWidth: 120}),
+    // A blocker's words are a sentence.
+    width: proportional(1.5, {minWidth: 180}),
     renderCell: blockersOf,
   },
   {key: 'since', header: 'For', sortable: true, align: 'end', width: proportional(1, {minWidth: 120}), renderCell: t => age(Date.now() - Date.parse(t.since))},
@@ -172,7 +176,7 @@ function useFilterInAddress(card: string | null, filter: string, onFilter: (filt
 }
 
 const FACET_LABELS: Record<Facet, string> = {state: 'State', owner: 'Owner', project: 'Project'};
-const choiceLabel = (facet: Facet, value: string) => (facet !== 'owner' ? value : value === NO_OWNER ? 'No owner' : shortId(value));
+const choiceLabel = (facet: Facet, value: string) => (facet === 'state' ? stateWord(value) : facet !== 'owner' ? value : value === NO_OWNER ? 'No owner' : shortId(value));
 
 function Facets({view, choices}: {view: TaskView; choices: Record<Facet, string[]>}) {
   const {isMobile} = useAppShellMobile();
@@ -235,7 +239,11 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
   const view = useMemo(() => readView(card), [card]);
   useFilterInAddress(card, filter, onFilter);
   // The same rows across the draws of a growing table, so only the new ones are built.
-  const {rows, matched, unfiltered} = useMemo(() => taskRows(board, filter, all.isShown, Date.now(), view), [board, filter, all.isShown, view]);
+  // Ended ones are behind a press, and shown where the address or the filters ask for them.
+  const [isPressed, setPressed] = useState(() => opened.get('tasks:ended') ?? false);
+  const isAskedFor = all.isAsked || !!view.task || view.state.some(state => TERMINAL.includes(state));
+  const hasEnded = isPressed || isAskedFor;
+  const {rows, matched, unfiltered} = useMemo(() => taskRows(board, filter, all.isShown, Date.now(), view, hasEnded), [board, filter, all.isShown, view, hasEnded]);
   // The column is there only when a task shown has a number to put in it.
   const sums = rows.some(r => board.tokens?.tasks[r.id]) ? board.tokens?.tasks : undefined;
   const columns = useMemo(() => withTokens(isMobile ? PHONE_COLUMNS : COLUMNS, sums, isMobile), [isMobile, sums]);
@@ -257,9 +265,10 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
   const gates = gateRows(board, filter) as Run[];
   const total = board.task_window?.total ?? Object.keys(board.state.tasks).length;
   const open = Object.values(board.state.tasks).filter(t => !TERMINAL.includes(taskState(t) ?? '')).length;
-  const hasMore = all.isAsked || matched > rows.length || total > (board.task_window?.shipped ?? total);
+  const isEndedHidden = !hasEnded && total > open;
+  const hasMore = hasEnded && (all.isAsked || matched > rows.length || total > (board.task_window?.shipped ?? total));
   return (
-    <Page title={title} summary={`${open} open, ${total} in all.`} filter={filter} onFilter={onFilter}>
+    <Page title={title} summary={`${open} open.`} filter={filter} onFilter={onFilter}>
       {gates.length > 0 && (
         <VStack gap={2}>
           <Heading level={2}>Release gates</Heading>
@@ -269,9 +278,23 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
       {total > 0 && (
         <HStack gap={2} vAlign="center" wrap="wrap">
           <Facets view={view} choices={choices} />
-          <Text type="supporting" color="secondary" hasTabularNumbers role="status">
-            {isFiltered ? `${rows.length} of ${unfiltered} shown` : `${rows.length} shown`}
-          </Text>
+          {isFiltered && (
+            <Text type="supporting" color="secondary" hasTabularNumbers role="status">
+              {`${rows.length} of ${unfiltered} shown`}
+            </Text>
+          )}
+          {!isAskedFor && total > open && (
+            <Button
+              size="sm"
+              variant="secondary"
+              aria-pressed={isPressed}
+              label={isPressed ? 'Hide ended' : 'Show ended'}
+              onClick={() => {
+                opened.set('tasks:ended', !isPressed);
+                setPressed(!isPressed);
+              }}
+            />
+          )}
           {(isFiltered || view.sort) && <Button size="sm" variant="ghost" label="Clear" tooltip="Clear the filters and the order" onClick={clear} />}
         </HStack>
       )}
@@ -286,12 +309,12 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
           {sums && board.tokens?.priced && <Text type="supporting" color="secondary">{priceNote(board.tokens.priced)}</Text>}
         </VStack>
       ) : total === 0 ? (
-        <EmptyState headingLevel={2} title="No tasks yet" description="Agents record theirs with agent-fleet task add when they start an issue." />
+        <EmptyState headingLevel={2} title="No tasks yet" actions={<Button label="Start with a goal" variant="secondary" href="#goals" />} />
       ) : (
         <EmptyState
           headingLevel={2}
-          title={isFiltered ? 'Nothing open or recent matches' : 'Nothing open or ended in the last 7 days'}
-          description="Older tasks sit behind the show-all button below."
+          title={isFiltered ? (isEndedHidden ? 'No open task matches' : 'Nothing open or recent matches') : 'No open task'}
+          description={isEndedHidden ? 'Ended ones are behind Show ended.' : 'Older tasks sit behind the show-all button below.'}
         />
       )}
       {hasMore && (

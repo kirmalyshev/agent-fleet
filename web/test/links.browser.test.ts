@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {rest} from './fleetFixture.ts';
-import {goalsBoard, CHECKOUT, WORDS} from './goalsFixture.ts';
+import {goalPage, goalsBoard, CHECKOUT, WORDS} from './goalsFixture.ts';
 import {fakeHub} from './harness.ts';
 
 const BUSY = 'agent:studio/storefront/checkout-implementer-with-a-very-long-name';
@@ -13,6 +13,7 @@ const data = () => {
   task.goal = {goal: CHECKOUT};
   (board.state.tasks['task:acme/storefront#421'] as {goal?: {goal: string}}).goal = {goal: 'goal:ended-long-ago'};
   board.goals = goalsBoard();
+  board.goals.rows.find(r => r.id === CHECKOUT)!.lead = {agent: 'agent:mini/unplaced/export-helper'};
   board.findings = [
     {kind: 'heavy', subject: BUSY, detail: 'over the memory limit'},
     {kind: 'duplicate', subject: `${REVIEWER} + agent:mini/unplaced/gone-helper`, detail: 'two agents in one worktree'},
@@ -75,3 +76,28 @@ test('the address of a worktree and of a resource marks it, and says when it is 
     await tab.goto(tab.url().replace(/#.*/, '#resources/lock%3Anone'));
     await tab.getByText('That resource is not held any more.').waitFor();
   }));
+
+test('a lead with no task has its goal on its Kanban card, a link', () =>
+  open('#token=good', wide, async tab => {
+    await tab.goto(tab.url().replace(/#.*/, '#kanban'));
+    const goal = tab.getByText('Leads:').getByRole('link', {name: WORDS});
+    assert.equal(await goal.getAttribute('href'), `#goals/${CHECKOUT}`);
+    assert.equal(await tab.getByText('no task', {exact: true}).count(), 0);
+  }));
+
+const {open: ended} = fakeHub((path, query) => {
+  if (path === '/board') return data();
+  if (path === '/board/goals/goal' && query?.get('id') === 'goal:ended-long-ago') return {...goalPage(), id: 'goal:ended-long-ago', phase: 'reached'};
+  return undefined;
+});
+
+// A press never opens an empty page: an ended goal has its page, one the hub does not have says so.
+test('the link of an ended goal opens its page, and a goal the hub does not have says so', () =>
+  ended('#token=good', wide, async tab => {
+    await tab.goto(tab.url().replace(/#.*/, '#tasks'));
+    await tab.getByRole('link', {name: 'an ended goal'}).click();
+    await tab.getByRole('heading', {level: 1}).filter({hasText: WORDS}).waitFor();
+    await tab.getByText('Reached', {exact: true}).first().waitFor();
+    await tab.goto(tab.url().replace(/#.*/, '#goals/goal:gone'));
+    await tab.getByRole('heading', {name: 'There is no such goal'}).waitFor();
+  }, /404/));

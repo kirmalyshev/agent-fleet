@@ -16,3 +16,12 @@ export function ForGoal({task, board}: {task?: {goal?: {goal: string} | null} | 
     </Text>
   );
 }
+
+/** The goals `agent` leads that have not ended: what a lead with no task is there for. */
+export const LedGoals = ({agent, board}: {agent: string; board: Board}) =>
+  board.goals?.rows.filter(r => r.lead?.agent === agent).map(r => (
+    <Text key={r.id} type="supporting" color="secondary" display="block" wordBreak="break-word" maxLines={2}>
+      {'Leads: '}
+      <Link href={goalAddress(r.id)} type="supporting" hasUnderline>{r.text}</Link>
+    </Text>
+  ));

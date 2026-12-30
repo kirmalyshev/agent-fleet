@@ -169,9 +169,6 @@ export function DecisionsPage({project, board, token, skew, askedAt, paneOf}: {p
   const questions = (page?.open ?? []).flatMap(o => ('ask' in o ? board.inbox?.filter(i => i.id === o.ask) ?? [] : [])).filter(i => matches(filter, i.ask.question));
   const asks = (page?.open ?? []).flatMap(o => ('goal' in o && matches(filter, o.goal.text) ? [o] : []));
   const made = groups.flatMap(g => g.decisions);
-  const counts = !page ? null : filter.trim()
-    ? {open: questions.length + asks.length, made: made.filter(d => !d.struck).length, struck: made.filter(d => d.struck).length}
-    : page.counts;
 
   const group = (g: NonNullable<Decisions['groups']>[number]) => (
     <Under
@@ -192,8 +189,6 @@ export function DecisionsPage({project, board, token, skew, askedAt, paneOf}: {p
               <div ref={top} tabIndex={-1} style={{outline: 'none'}}>
                 <Heading level={isMobile ? 2 : 1} accessibilityLevel={1}>Decisions</Heading>
               </div>
-              {counts && <Text color="secondary" display="block">{`${counts.open} open, ${counts.made} made, ${counts.struck} struck out${filter.trim() ? ` with “${filter.trim()}”` : ''}. All goals of ${project}.`}</Text>}
-              {page?.chatSince && <Dim>{`Decisions made in a chat are written down from ${new Date(page.chatSince).toLocaleDateString('en-GB', {day: 'numeric', month: 'short', year: 'numeric'})}. Before that day, only answers on a card are here.`}</Dim>}
             </VStack>
           </StackItem>
           {page && <Filter value={filter} onChange={setFilter} />}

@@ -10,7 +10,7 @@ import {Cell, Tag} from '../Cells.tsx';
 import {AgentState} from '../StateMark.tsx';
 import {shortId} from '../findings.ts';
 import {Page} from '../Page.tsx';
-import {agentRows, megabytes, outsideRows, type OutsideRow} from '../tables.ts';
+import {agentRows, outsideRows, type OutsideRow} from '../tables.ts';
 import {load, save, TEAMS} from '../storage.ts';
 import {teams, type TeamRow} from '../team.ts';
 import {useGrowing} from '../useGrowing.ts';
@@ -83,13 +83,6 @@ const COLUMNS: TableColumn<Row>[] = [
       </HStack>
     ),
   },
-  {key: 'since', header: 'For', align: 'end', width: pixel(68), renderCell: a => age(Date.now() - Date.parse(a.since))},
-  {key: 'cpu', header: 'CPU', align: 'end', width: pixel(56), renderCell: a => (a.usage?.cpu_pct != null ? `${a.usage.cpu_pct}%` : '–')},
-  {key: 'memory', header: 'Memory', align: 'end', width: pixel(84), renderCell: a => (a.usage?.rss_kb != null ? megabytes(a.usage.rss_kb) : '–')},
-  {key: 'task', header: 'Task', width: proportional(1.5, {minWidth: 120}), renderCell: tasks},
-  {key: 'role', header: 'Role', width: proportional(1.3, {minWidth: 104}), renderCell: a => <Cell>{a.role}</Cell>},
-  {key: 'branch', header: 'Branch', width: proportional(1, {minWidth: 80}), renderCell: a => <Cell isCode>{a.branch}</Cell>},
-  {key: 'host', header: 'Host', width: pixel(96), renderCell: a => <Cell>{a.host}</Cell>},
   {
     key: 'findings',
     header: 'Findings',
@@ -103,6 +96,11 @@ const COLUMNS: TableColumn<Row>[] = [
       </HStack>
     ),
   },
+  {key: 'since', header: 'For', align: 'end', width: pixel(68), renderCell: a => age(Date.now() - Date.parse(a.since))},
+  {key: 'task', header: 'Task', width: proportional(1.5, {minWidth: 120}), renderCell: tasks},
+  {key: 'role', header: 'Role', width: proportional(1.3, {minWidth: 104}), renderCell: a => <Cell>{a.role}</Cell>},
+  {key: 'branch', header: 'Branch', width: proportional(1, {minWidth: 80}), renderCell: a => <Cell isCode>{a.branch}</Cell>},
+  {key: 'host', header: 'Host', width: pixel(96), renderCell: a => <Cell>{a.host}</Cell>},
 ];
 /** A phone shows the task under the agent, in view without scrolling; it has no room for branch and host. */
 const PHONE_COLUMNS: TableColumn<Row>[] = [
@@ -117,8 +115,8 @@ const PHONE_COLUMNS: TableColumn<Row>[] = [
       </Name>
     ),
   },
-  // A phone's system font can be wider than the page's own: the longest tag and the Memory header get more room.
-  ...COLUMNS.filter(c => !['id', 'task', 'branch', 'host'].includes(c.key)).map(c => (c.key === 'findings' ? {...c, width: pixel(184)} : c.key === 'memory' ? {...c, width: pixel(100)} : c)),
+  // A phone's system font can be wider than the page's own: the longest tag gets more room.
+  ...COLUMNS.filter(c => !['id', 'task', 'branch', 'host'].includes(c.key)).map(c => (c.key === 'findings' ? {...c, width: pixel(184)} : c)),
 ];
 
 type Outside = OutsideRow & Record<string, unknown>;

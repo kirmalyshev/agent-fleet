@@ -15,8 +15,8 @@ beforeEach(() => {
 const TABS = [
   ['resources', 'Resources', 'Capacity rules'],
   ['flow', 'Flow', 'PRs waiting for review'],
-  ['doorbells', 'Doorbells', 'send → working, median'],
-  ['hosts', 'Hosts', 'events in the log'],
+  ['doorbells', 'Doorbells', 'reminded more than once'],
+  ['hosts', 'Hosts', 'write, median'],
 ] as const;
 
 test('/stats and /flow are asked only by the tabs that show them, and once', () =>
@@ -24,7 +24,7 @@ test('/stats and /flow are asked only by the tabs that show them, and once', () 
     await tab.getByRole('heading', {level: 1}).waitFor();
     assert.deepEqual(asked.filter(path => path !== '/board' && !path.startsWith('/board/app/')), []);
     for (const name of [/^Doorbells\b/, /^Hosts\b/, /^Doorbells\b/]) await tab.getByRole('link', {name}).click();
-    await tab.getByText('send → working, median').waitFor();
+    await tab.getByText('time until an agent starts on a message, busy ones too').waitFor();
     assert.equal(asked.filter(path => path === '/stats').length, 1);
     assert.equal(asked.includes('/flow'), false);
     await tab.getByRole('link', {name: /^Flow\b/}).click();
@@ -297,7 +297,7 @@ for (const width of [390, 1440]) {
       await tab.getByRole('heading', {name: 'Other fleets'}).waitFor();
       await tab.getByText('2 questions wait for an answer, 1 did not arrive.', {exact: false}).waitFor();
       await tab.getByText('garage: not connected since', {exact: false}).waitFor();
-      await tab.getByText('send → working, median').waitFor();
+      await tab.getByText('time until an agent starts on a message, busy ones too').waitFor();
       // The words of the other fleet are never a link.
       assert.equal(await tab.getByRole('link', {name: /example\.com/}).count(), 0);
       assert.deepEqual(await overflow(tab), []);

@@ -26,7 +26,7 @@ import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, O
 import {Filter} from '../Filter.tsx';
 import {named, seatOf} from '../team.ts';
 import {AgentLink} from '../agentLink.tsx';
-import {ForGoal} from '../ForGoal.tsx';
+import {ForGoal, LedGoals} from '../ForGoal.tsx';
 import {Members} from './marks.tsx';
 import {TitleStart} from '../StartNew.tsx';
 
@@ -89,7 +89,7 @@ function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet:
     );
   }
   const name = task ? card.id!.replace(/^task:/, '') : member ? `${who}’s team` : who!;
-  const title = !task ? 'no task' : task.title !== card.id ? task.title : undefined;
+  const title = task && task.title !== card.id ? task.title : undefined;
   const where = task ? (who ? (agent?.host ?? 'gone') : null) : agent?.host;
   const outcome = card.col === 'done' && task ? taskState(task) : undefined;
   return (
@@ -98,6 +98,7 @@ function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet:
         <Head name={name} url={task?.url} at={card.since} agent={task ? undefined : seat} />
         {title && <Text color={task ? 'primary' : 'secondary'} wordBreak="break-word">{title}</Text>}
         <ForGoal task={task} board={board} />
+        {!task && <LedGoals agent={seat} board={board} />}
         <HStack gap={1} vAlign="center">
           {task && (who ? <AgentLink agent={seat} color="secondary" /> : <Small>no owner</Small>)}
           {where && (
@@ -272,7 +273,7 @@ export function KanbanTab({board, token, skew, askedAt}: {board: Board; token: s
         filter.trim() ? (
           <EmptyState headingLevel={2} title="Nothing matches the filter" />
         ) : (
-          <EmptyState headingLevel={2} title="No tasks and no agents" description="Tasks appear when agents run agent-fleet task add; agents as soon as a host agent sees them." />
+          <EmptyState headingLevel={2} title="No tasks yet" actions={<Button label="Start with a goal" variant="secondary" href="#goals" />} />
         )
       ) : (
         <>

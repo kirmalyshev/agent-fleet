@@ -91,34 +91,45 @@ export function lostRows(stats: Stats | null, filter: string) {
 
 export type Fact = {label: string; value: string; standsOut?: 'red' | 'orange'; href?: string};
 
+/** A span of minutes, as a person says it. */
+const span = (min: number) => (min < 60 ? `${Math.round(min)} min` : min < 2880 ? `${+(min / 60).toFixed(1)} h` : `${Math.round(min / 1440)} days`);
+const spread = (half: string, most: string) => `half within ${half}, nine of ten within ${most}`;
+
 export function doorbellFacts(stats: Stats | null): Fact[] {
   const d = stats?.log?.doorbells;
   if (!d) return [];
   return [
     {label: 'sent, last 24 h', value: `${d.sent}`},
     {label: 'delivered', value: `${d.delivered}`},
-    {label: 'read before a ring', value: `${d.read_unrung}`},
+    {label: 'read before a reminder', value: `${d.read_unrung}`},
     {label: 'waiting now', value: `${d.pending}`},
     {label: 'lost, undelivered > 10 min', value: `${d.lost}`, standsOut: d.lost > 0 ? 'red' : undefined},
     ...(d.closed == null ? [] : [{label: 'recipient closed', value: `${d.closed}`}]),
-    {label: 'send → working, median', value: dur(d.total_ms.p50)},
-    {label: 'p90, includes busy agents', value: dur(d.total_ms.p90)},
-    {label: 'ring → working, median', value: dur(d.react_ms.p50)},
-    {label: 'needed a second ring', value: `${d.retried}`},
+    {label: 'time until an agent starts on a message, busy ones too', value: d.total_ms.p50 == null ? '–' : spread(dur(d.total_ms.p50), dur(d.total_ms.p90))},
+    {label: 'time from a reminder until it starts, half within', value: dur(d.react_ms.p50)},
+    {label: 'reminded more than once', value: `${d.retried}`},
   ];
 }
+
+/** "Up for 1 day". */
+const upFor = (s: number) => {
+  const of = (n: number, unit: string) => `Up for ${n} ${unit}${n === 1 ? '' : 's'}`;
+  return s >= 86_400 ? of(Math.floor(s / 86_400), 'day') : s >= 3600 ? of(Math.floor(s / 3600), 'hour') : of(Math.floor(s / 60), 'minute');
+};
 
 export function hubFacts(stats: Stats | null): Fact[] {
   const hub = stats?.hub;
   if (!hub) return [];
   return [
-    {label: 'hub up', value: dur(hub.uptime_s * 1000)},
+    {label: 'hub', value: upFor(hub.uptime_s)},
     {label: 'hub memory', value: mb(hub.max_rss_kb)},
-    {label: 'events in the log', value: `${hub.events}`},
-    {label: 'followers', value: `${hub.followers}`},
     {label: 'write, median', value: dur(Math.round(hub.post_us.p50 / 1000))},
   ];
 }
+
+/** Numbers nobody acts on: behind "Details". */
+export const hubDetails = (stats: Stats | null): Fact[] =>
+  stats?.hub ? [{label: 'events in the log', value: `${stats.hub.events}`}, {label: 'followers', value: `${stats.hub.followers}`}] : [];
 
 /** `Waiting.state` of `src/flow.rs`, in words. */
 export const STATE_WORDS: Record<string, string> = {Ready: 'Ready', InReview: 'In review', Approved: 'Approved'};
@@ -131,20 +142,20 @@ export const LISTS = {
 export type ListKind = keyof typeof LISTS;
 
 export function flowFacts(name: string, f: Flow[string]): Fact[] {
-  const minutes = (n: number, value?: number | null) => (n ? `${value} min` : '–');
+  const {n, p50, p90} = f.lead_min;
   return [
-    {label: 'READY → merged, median, 7 d', value: minutes(f.lead_min.n, f.lead_min.p50)},
-    {label: `p90 (${plural(f.lead_min.n, 'merge')}, ${plural(f.fix_rounds, 'fix round')})`, value: minutes(f.lead_min.n, f.lead_min.p90)},
+    {label: `from ready to merged, last 7 days (${plural(n, 'merge')})`, value: n ? spread(span(p50!), span(p90!)) : '–'},
+    {label: 'rounds of fixes', value: `${f.fix_rounds}`},
     ...(['released', 'kept'] as const).flatMap(k => {
       const d = f[`lead_${k}_min`];
-      return d?.n ? [{label: `median, author ${k} (${plural(d.n, 'merge')})`, value: `${d.p50} min`}] : [];
+      return d?.n ? [{label: `where the author was ${k === 'kept' ? 'kept' : 'let go'} (${plural(d.n, 'merge')})`, value: `half within ${span(d.p50!)}`}] : [];
     }),
     ...(Object.keys(LISTS) as ListKind[]).flatMap(kind => {
       const rows = f[LISTS[kind].field];
       const standsOut = kind === 'review' && rows?.length ? ('orange' as const) : undefined;
       return rows ? [{label: LISTS[kind].label, value: `${rows.length}`, standsOut, href: `#flow/${kind}/${name}`}] : [];
     }),
-    {label: 'idle seat-hours today', value: `${(f.idle_seat_s / 3600).toFixed(1)} h`},
+    {label: 'hours agents stood idle today', value: `${(f.idle_seat_s / 3600).toFixed(1)} h`},
   ];
 }
 

@@ -58,3 +58,19 @@ test('kept since is the first time the hub remembers, and the cap is a host’s 
   assert.equal(atCap([...of('a', 499), ...of('b', 499)]), false);
   assert.equal(atCap(of('a', 500)), true);
 });
+
+test('the sweep’s own keeping is on purpose; what it could not do, and a reason no rule knows, is not', () => {
+  const of = (reason: string) => keptItems([record('/w', reason)], fleet, NOW)[0].isOnPurpose;
+  for (const reason of ['in_use', 'written_in_the_last_4_days', 'nothing_marks_it_as_an_agent_s_work']) assert.equal(of(reason), true, reason);
+  for (const reason of ['remove_failed_in_use', 'skipped_timed_out_after_120s', 'unproven_its_prs_are_unreadable', 'a_new_reason']) assert.equal(of(reason), false, reason);
+});
+
+test('what would be lost is the host’s counts, and never nothing', () => {
+  const tree = (counts: object) => ({state: {agents: {}, worktrees: {'studio:/w': {state: counts}}}, worktree_of: {}}) as unknown as Fleet;
+  const lost = (reason: string, f: Fleet) => keptItems([record('/w', reason)], f, NOW)[0].lost;
+  assert.equal(lost('unpushed', tree({unpushed: 2, dirty: 0})), '2 commits nowhere else');
+  assert.equal(lost('dirty', tree({unpushed: 1, dirty: 3})), '1 commit nowhere else, 3 files not committed');
+  assert.equal(lost('dirty', tree({unpushed: 0, dirty: 0})), 'not known: the host’s last report counts nothing');
+  assert.equal(lost('has_ignored_files', tree({dirty: 1})), '1 file not committed, the rest not known: ignored files are not counted');
+  assert.equal(lost('dirty', fleet), 'not known: the host does not report this folder');
+});

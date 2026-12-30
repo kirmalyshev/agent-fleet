@@ -11,18 +11,31 @@ import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {Board, Finding} from '../board.ts';
 import {FindingWords} from '../FindingWords.tsx';
-import {findingPlain, findingsSummary, groupFindings, matches, findingKey, reportAddress} from '../findings.ts';
+import {findingLine, findingsSummary, groupFindings, matches, findingKey, reportAddress} from '../findings.ts';
 import {Page} from '../Page.tsx';
 import {PlainWords} from '../PlainWords.tsx';
 import {Subject} from './Subject.tsx';
 import type {TabProps} from './tab.ts';
+
+/** The program's own text of one finding, built once it is opened. */
+function Details({text}: {text: string}) {
+  const [isOpen, setOpen] = useState(false);
+  return (
+    <Collapsible isOpen={isOpen} onOpenChange={setOpen} trigger={<Text type="supporting" color="secondary">Details</Text>}>
+      {isOpen && (
+        <Text display="block" textWrap="wrap" wordBreak="break-word">
+          {text}
+        </Text>
+      )}
+    </Collapsible>
+  );
+}
 
 /** Kinds a person closed: they stay closed across refreshes and tab changes. */
 const closed = new Set<string>();
 
 function Kind({kind, rows, state}: {kind: string; rows: Finding[]; state: Board['state']}) {
   const [isOpen, setOpen] = useState(!closed.has(kind));
-  const {who, next} = findingPlain(kind);
   const onOpenChange = (open: boolean) => {
     if (open) closed.delete(kind);
     else closed.add(kind);
@@ -37,16 +50,11 @@ function Kind({kind, rows, state}: {kind: string; rows: Finding[]; state: Board[
         <HStack gap={2} vAlign="center">
           <Heading level={2}>{kind}</Heading>
           <Badge label={rows.length} variant="neutral" />
-          {who && (
-            <Text type="supporting" color="secondary">
-              handled by {who}
-            </Text>
-          )}
         </HStack>
       }>
       <VStack gap={2} paddingBlockStart={1}>
-        <Text color="secondary">
-          <PlainWords text={next} />
+        <Text>
+          <PlainWords text={findingLine(kind)} />
         </Text>
         <List density="compact" edge="flush" hasDividers>
           {rows.map((row, index) => (
@@ -54,12 +62,8 @@ function Kind({kind, rows, state}: {kind: string; rows: Finding[]; state: Board[
               key={`${row.subject} ${index}`}
               align="first-line"
               startContent={<StatusDot variant="neutral" label={kind} />}
-              label={
-                <Text display="block" textWrap="wrap" wordBreak="break-word">
-                  {row.detail}
-                </Text>
-              }
-              description={<Subject subject={row.subject} state={state} />}
+              label={<Subject subject={row.subject} state={state} />}
+              description={<Details text={row.detail} />}
             />
           ))}
         </List>

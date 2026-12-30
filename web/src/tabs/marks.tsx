@@ -1,5 +1,6 @@
 // The small marks rows share: a state with its word, findings, a path cut to `~/`
 // and a long text folded.
+import {stateWord} from '../taskView.ts';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -28,8 +29,8 @@ const DOTS: Record<string, 'success' | 'warning' | 'neutral'> = {
 export function State({state}: {state: string}) {
   return (
     <HStack gap={1.5} vAlign="center">
-      <StatusDot variant={DOTS[state] ?? 'neutral'} label={state} />
-      <Text type="supporting" color="secondary">{state}</Text>
+      <StatusDot variant={DOTS[state] ?? 'neutral'} label={stateWord(state)} />
+      <Text type="supporting" color="secondary">{stateWord(state)}</Text>
     </HStack>
   );
 }

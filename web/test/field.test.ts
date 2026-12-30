@@ -36,12 +36,10 @@ test('a token square is 100,000, a disk square 1 GB', () => {
   assert.equal(show('tokens', 15_100_000), '15M');
 });
 
-test('a tile is there only with examples to open', () => {
+test('a tile is there only with something to count', () => {
   const field = fieldOf();
   assert.deepEqual(tilesOf(field).map(t => t.title), ['Your attention', 'Time', 'Tokens']);
   assert.deepEqual(tilesOf({...field, changes: [], firsts: [], tokens: {...field.tokens, rates: undefined}}), []);
-  const time = tilesOf(field)[1];
-  assert.equal(time.examples[0].name, 'Offline recipes, part 24');
 });
 
 test('no two names drawn in one view share a colour, with more names than colours', () => {

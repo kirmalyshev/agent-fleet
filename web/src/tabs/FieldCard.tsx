@@ -23,8 +23,6 @@ const LABEL = 40;
 const BETWEEN = 14;
 /** The side of a square on a phone. */
 const SMALL = 11;
-/** The examples a tile shows before it is asked for all of them. */
-const SHOWN = 20;
 
 function useWidth() {
   const box = useRef<HTMLDivElement>(null);
@@ -143,44 +141,22 @@ function Panel({mark, group, close}: {mark: Mark; group: string; close: () => vo
   );
 }
 
-function TileCard({tile, isOpen, toggle}: {tile: Tile; isOpen: boolean; toggle: () => void}) {
-  const [isAll, setAll] = useState(false);
-  return (
-    <Card padding={4}>
-      <VStack gap={1}>
-        <Text color="secondary">{tile.title}</Text>
-        <span style={{fontSize: 40, fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: 'tabular-nums'}}>{tile.big}</span>
-        <Text>{tile.said}</Text>
-        <HStack>
-          <Link type="supporting" hasUnderline href="#stats" aria-expanded={isOpen} onClick={event => (event.preventDefault(), toggle())}>{isOpen ? 'Hide the examples' : 'Show the examples'}</Link>
-        </HStack>
-        {tile.better && <Text type="supporting">{tile.better}</Text>}
-        {isOpen && (
-          <ul aria-label={`${tile.title}: examples`} style={{margin: 0, padding: 0, listStyle: 'none'}}>
-            {(isAll ? tile.examples : tile.examples.slice(0, SHOWN)).map((e, i) => (
-              <li key={i} style={{borderTop: '1px solid var(--color-border)', paddingBlock: 6}}>
-                <VStack gap={0}>
-                  {e.url ? <Link href={e.url} target="_blank" rel="noreferrer"><Text wordBreak="break-word">{e.name}</Text></Link> : <Text wordBreak="break-word">{e.name}</Text>}
-                  <Text type="supporting" color="secondary">{e.note}</Text>
-                </VStack>
-              </li>
-            ))}
-          </ul>
-        )}
-        {isOpen && !isAll && tile.examples.length > SHOWN && (
-          <HStack><Button label={`Show all ${tile.examples.length}`} variant="ghost" size="sm" onClick={() => setAll(true)} /></HStack>
-        )}
-      </VStack>
-    </Card>
-  );
-}
+const TileCard = ({tile}: {tile: Tile}) => (
+  <Card padding={4}>
+    <VStack gap={1}>
+      <Text color="secondary">{tile.title}</Text>
+      <span style={{fontSize: 40, fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: 'tabular-nums'}}>{tile.big}</span>
+      <Text>{tile.said}</Text>
+      {tile.better && <Text type="supporting">{tile.better}</Text>}
+    </VStack>
+  </Card>
+);
 
 export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
   const [view, setView] = useState<View>('work');
   const [split, setSplit] = useState<By>('team');
   const [only, setOnly] = useState<number | null>(null);
   const [picked, pick] = useState<Mark | null>(null);
-  const [opened, setOpened] = useState<string | null>(null);
   const {tip, setTip, point} = useTip();
   const narrow = useMediaQuery('(max-width: 640px)');
 
@@ -252,9 +228,7 @@ export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
             })}
           </HStack>
           <Text color="secondary">
-            {[about.one, view === 'tokens' ? 'Tokens are the pieces of text an AI reads and writes.' : '', by === 'team' ? 'A team is named after the agent that leads it.' : '',
-              !groups.length ? '' : narrow ? 'Tap one for its name.' : view === 'work' ? 'Point at one for its name, press it to open.' : view === 'questions' ? 'Point at one for its text.' : '',
-              cut.length ? `Too many to draw them all: ${cut.join(', ')} left out, the oldest or shortest.` : ''].filter(Boolean).join(' ')}
+            {[about.one, cut.length ? `Too many to draw them all: ${cut.join(', ')} left out, the oldest or shortest.` : ''].filter(Boolean).join(' ')}
           </Text>
           {view === 'tokens' && tokens.total.price && <Text type="supporting" color="secondary">A list price is not a bill: a subscription does not pay by token. “At least”: some of it has no price.</Text>}
         </VStack>
@@ -269,7 +243,7 @@ export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
       </Card>
       {tiles.length > 0 && (
         <div style={{display: 'grid', gridTemplateColumns: narrow ? 'minmax(0, 1fr)' : `repeat(${tiles.length}, minmax(0, 1fr))`, gap: 12, alignItems: 'start'}}>
-          {tiles.map(tile => <TileCard key={tile.title} tile={tile} isOpen={opened === tile.title} toggle={() => setOpened(opened === tile.title ? null : tile.title)} />)}
+          {tiles.map(tile => <TileCard key={tile.title} tile={tile} />)}
         </div>
       )}
       {tip && <TipBox tip={tip} />}

@@ -73,6 +73,7 @@ mod retire_hand;
 mod spawns;
 mod succession;
 mod sweeps;
+pub use sweeps::KeptItem;
 mod tasks;
 mod tokens;
 mod windows;

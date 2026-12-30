@@ -25,7 +25,7 @@ import {usePanes} from '../OpenPane.tsx';
 import {Page} from '../Page.tsx';
 import {openStartNew, TitleStart} from '../StartNew.tsx';
 import {markOf} from '../StateMark.tsx';
-import {isSettled, useAsked} from '../useAsked.ts';
+import {askStatus, isSettled, useAsked} from '../useAsked.ts';
 import {useGrowing} from '../useGrowing.ts';
 import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Give, Reopen, Reword, TaskGoal} from './GoalActs.tsx';
 import {ProjectFoot} from './ProjectFoot.tsx';
@@ -751,7 +751,9 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
     return (
       <VStack gap={4}>
         <Crumb />
-        {isSettled(path, token) ? (
+        {askStatus(path, token) === 404 ? (
+          <EmptyState headingLevel={1} title="There is no such goal" description="The hub has no goal at this address." />
+        ) : isSettled(path, token) ? (
           <EmptyState headingLevel={1} title="No goal to show" description="The hub did not give this goal. Asking again." />
         ) : (
           [0, 1, 2].map(i => <Skeleton key={i} height={20} width="100%" index={i} />)

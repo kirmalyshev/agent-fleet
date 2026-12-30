@@ -11,7 +11,7 @@ import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
 import type {Kept} from '../kept.ts';
 import {useAsked} from '../useAsked.ts';
-import {KeptList} from './Kept.tsx';
+import {KeptList, KeptOnPurpose} from './Kept.tsx';
 import {worktreeRows, type Group, type Row} from '../worktrees.ts';
 import {Flags, Gone, Hint, Marked, Members, Path, TaskList} from './marks.tsx';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
@@ -125,6 +125,7 @@ export function WorktreesTab({title, board, filter, onFilter, token, card}: TabP
         ) : (
           <EmptyState headingLevel={2} title="No worktrees reported yet" description="Host agents report every git worktree of the repositories their agents work in." />
         )}
+        {kept && <KeptOnPurpose kept={kept} fleet={board as Fleet} filter={filter} />}
       </VStack>
     </Page>
   );

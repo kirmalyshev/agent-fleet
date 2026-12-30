@@ -900,9 +900,9 @@ views: the changes that went in, the questions to you, the tokens (a square is 1
 space cleared (a square is 1 GB, by project only). The first three split by team or by project; a
 team is named after the agent that leads it, and what the log does not say is "not recorded". A
 change is named by its title, else by the task its author held, else by its number. A question's
-text is there only while the Inbox lists it. Under the squares, three tiles open their examples: the
-changes sent back before the merge, each task's time to its first change, and the share of tokens
-from a cheaper model. The page stores none of the rows in the browser.
+text is there only while the Inbox lists it. Under the squares, three tiles count the changes sent
+back before the merge, each task's time to its first change, and the share of tokens from a cheaper
+model. The page stores none of the rows in the browser.
 
 <img width="828" alt="The board's Stats tab in the dark theme, with invented figures: 299 changes of the last 7 days as a square each, day by day, coloured by team, and under them three tiles about attention, time and tokens" src="images/stats.png">
 
@@ -2132,7 +2132,15 @@ with no terminal there opens its row in Agents (`#agents/<agent id>`), and the n
 not up is plain text. On Tasks and Kanban, "For: <goal>" under a task opens its goal; on Tasks the
 number of a task's blockers opens their words. On Findings a finding's subject opens that agent,
 task (`#tasks/task=<id>`), worktree (`#worktrees/<key>`) or resource (`#resources/<key>`). An
-address that names something no longer there says so. While questions are open, the browser tab's title starts with their number
+address that names something no longer there says so.
+Tasks calls a task nobody started "Not started" and shows the open ones and the last week's failures;
+**Show ended** adds the others that ended. On Kanban a lead's card names the goal it leads. Findings says of each kind what it means and
+who does what, with the program's own text of each finding behind **Details**. Agents' CPU and memory
+are on Hosts, and there too the hub's "events in the log" and "followers" are behind **Details**.
+Worktrees lists above the trees what only you can decide, each with the last agent that had the
+folder, that agent's goal and what removing it would lose ("not known" where the host's counts do not
+say), and what the fleet tried to remove and could not; what it keeps on purpose is folded under the
+trees. While questions are open, the browser tab's title starts with their number
 and its icon carries a dot.
 A finding only you can handle (`agent-fleet doctor`) stands as one line above the questions, and
 above every other tab but Findings, with **Open** to that finding (several: one line with their

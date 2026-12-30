@@ -141,8 +141,10 @@ export function taskChoices(board: Board, view: TaskView): Record<Facet, string[
  * `showAll`: the open ones and those ended in the last 7 days. `matched` counts what the filters
  * leave before that cut, `unfiltered` what the cut leaves with no filter.
  */
-export function taskRows(board: Board, filter: string, showAll: boolean, now: number, view: TaskView = NO_VIEW): {rows: TaskRow[]; matched: number; unfiltered: number} {
-  const isShown = (r: TaskRow) => showAll || r.id === view.task || !TERMINAL.includes(r.state) || now - Date.parse(r.since) < WEEK_MS;
+export function taskRows(board: Board, filter: string, showAll: boolean, now: number, view: TaskView = NO_VIEW, hasEnded = true): {rows: TaskRow[]; matched: number; unfiltered: number} {
+  // What failed is never folded away: a week's failures stand with the open ones.
+  const isShown = (r: TaskRow) => r.id === view.task || !TERMINAL.includes(r.state)
+    || ((hasEnded || r.state === 'failed') && (showAll || now - Date.parse(r.since) < WEEK_MS));
   const every = everyTask(board);
   const all = every
     .filter(r => !view.task || r.id === view.task)

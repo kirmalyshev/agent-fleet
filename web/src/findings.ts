@@ -106,6 +106,13 @@ export function findingPlain(kind: string): Plain {
   return {who: words[0], next: words[1], you: !!words[2]};
 }
 
+/** What a finding means and who does what, in one line: the first sentence of its words. */
+export function findingLine(kind: string): string {
+  const {who, next} = findingPlain(kind);
+  const first = /^.*?\.(?=\s|$)/.exec(next)?.[0] ?? next;
+  return who ? `${first.slice(0, -1)}. Handled by ${who}.` : first;
+}
+
 /** The plain words cut at their backticks: every odd part is code. */
 export const codeParts = (text: string) => text.split(/`([^`]+)`/);
 

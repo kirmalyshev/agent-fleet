@@ -328,11 +328,11 @@ const Side = ({label, runs}: {label: string; runs: Run[]}) => (
   </VStack>
 );
 
-export function CompareWords({diff, labels}: {diff: Compare; labels: [string, string]}) {
+export function CompareWords({diff, labels, isChangedOnly}: {diff: Compare; labels: [string, string]; /** A field that did not change has no line. */ isChangedOnly?: boolean}) {
   const {isMobile} = useAppShellMobile();
   return (
     <VStack gap={3}>
-      {([['The goal', diff.text], ['Reached when', diff.known]] as const).map(([name, field]) => (
+      {([['The goal', diff.text], ['Reached when', diff.known]] as const).filter(([, field]) => field || !isChangedOnly).map(([name, field]) => (
         <VStack key={name} gap={1}>
           <Text weight="semibold">{field ? name : `${name}: not changed`}</Text>
           {field && (

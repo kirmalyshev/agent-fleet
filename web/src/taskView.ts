@@ -8,6 +8,9 @@ export type Facet = (typeof FACETS)[number];
 /** A facet keeps the tasks with any of its values, all of them when it has none. `q` is the text filter. */
 export type TaskView = Record<Facet, string[]> & {/** The one task the address names. */ task?: string; q: string; sort: {key: SortKey; isDescending: boolean} | null};
 
+/** A task state's word on the board, where the program's own would not do. */
+export const stateWord = (state: string) => (state === 'submitted' ? 'Not started' : state);
+
 /** The owner filter's value for a task with no owner. */
 export const NO_OWNER = '-';
 

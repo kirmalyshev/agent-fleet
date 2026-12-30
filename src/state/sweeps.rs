@@ -28,6 +28,35 @@ pub struct KeptItem {
 }
 
 impl State {
+    /// The agent that last had the tree at `path` on `host`, by the id it had then: of its spawn,
+    /// else one the hub still holds in that folder. `None`: no record.
+    pub(crate) fn last_in_tree(&self, host: &str, path: &str) -> Option<&str> {
+        let spawned = (self.spawns.values())
+            .filter(|s| s.request.host == host && s.trees().any(|t| t == path))
+            .max_by_key(|s| s.since)
+            .map(|s| s.request.agent.as_str());
+        spawned.or_else(|| {
+            let key = crate::state::worktree_key(host, path);
+            (self.agents.iter())
+                .filter(|(_, a)| crate::state::worktree_of(self, a).is_some_and(|(k, _)| *k == key))
+                .max_by_key(|(_, a)| a.since)
+                .map(|(id, _)| id.as_str())
+        })
+    }
+
+    /// The goal of the newest task `agent` holds or held, of those that are under one.
+    pub(crate) fn last_goal_of(&self, agent: &str) -> Option<(&str, &str)> {
+        (self.tasks.values())
+            .filter(|t| {
+                t.owner_or_last_owner()
+                    .is_some_and(|o| self.current(o) == agent)
+            })
+            .filter_map(|t| Some((t.since, t.goal.as_ref()?.goal.as_str())))
+            .filter_map(|(since, id)| Some((since, id, self.goals.get(id)?)))
+            .max_by_key(|(since, ..)| *since)
+            .map(|(_, id, g)| (id, g.words.text.as_str()))
+    }
+
     /// The fold of the events only sweeps' kept items read. `fold_one` calls it for these
     /// variants only.
     pub(super) fn fold_sweeps(&mut self, e: &Event, k: &Known) {

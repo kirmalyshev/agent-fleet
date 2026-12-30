@@ -278,13 +278,14 @@ test('Agents and Tasks are tables with the old columns; a phone drops Branch and
     await open('#tab=agents&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
       await tab.getByRole('table').waitFor();
       const head = () => tab.getByRole('columnheader').allInnerTexts();
-      assert.deepEqual(await head(), ['Agent', 'State', 'For', 'CPU', 'Memory', 'Task', 'Role', 'Branch', 'Host', 'Findings']);
+      assert.deepEqual(await head(), ['Agent', 'State', 'Findings', 'For', 'Task', 'Role', 'Branch', 'Host']);
       await tab.getByRole('link', {name: /^Tasks\b/}).click();
       await tab.getByRole('heading', {level: 2, name: 'Release gates'}).waitFor();
       await tab.getByRole('heading', {level: 2, name: 'Tasks'}).waitFor();
       assert.equal(await tab.getByRole('link', {name: /Cart totals/}).getAttribute('href'), 'https://github.com/acme/shop/issues/7');
       assert.equal(await tab.getByRole('link', {name: /not a web address/}).count(), 0);
       assert.equal(await tab.getByText('Ended long ago').count(), 0);
+      await tab.getByRole('button', {name: 'Show ended'}).click();
       await tab.getByRole('button', {name: 'show all 3'}).click();
       await tab.getByText('Ended long ago').waitFor();
       await tab.getByRole('button', {name: 'show the last 7 days'}).click();
@@ -332,6 +333,7 @@ test('each address of the board sends back only its own ETag', async () => {
         while (!asked.slice(from).some(a => a.sent && a.url.includes('all=1') === isAll)) await polled(tab);
       };
       await revalidated(false, 0);
+      await tab.getByRole('button', {name: 'Show ended'}).click();
       await tab.getByRole('button', {name: 'show all 3'}).click();
       await tab.getByText('Ended long ago').waitFor();
       await revalidated(true, 0);
@@ -408,7 +410,7 @@ test('on a phone a task title and its state are in view without scrolling, the c
       const [above, below] = [(await title.boundingBox())!, (await code.boundingBox())!];
       assert.ok(above.x >= 0 && above.x + above.width <= 390, `title at ${above.x}, ${above.width} wide`);
       assert.ok(below.y > above.y, 'the code is under the title');
-      for (const word of ['working', 'submitted']) {
+      for (const word of ['working', 'Not started']) {
         const state = (await tab.getByRole('table').last().getByText(word, {exact: true}).boundingBox())!;
         assert.ok(state.x + state.width <= 390, `${word} ends at ${state.x + state.width}`);
       }
