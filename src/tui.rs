@@ -733,11 +733,11 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
             stepped(&mut app, got);
         }
         if answering.is_none()
-            && let Some((ask, a)) = question::sending(&app)
+            && let Some((ask, text, approves)) = question::sending(&app)
         {
             let fleet = &fleets[app.on];
             answering = Some(Box::pin(async move {
-                fleet.answer(&ask, &a.text, a.approves()).await
+                fleet.answer(&ask, &text, approves).await
             }));
         }
         if let Some(got) = answering.as_mut().and_then(|f| f.now_or_never()) {

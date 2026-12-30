@@ -6058,9 +6058,11 @@ time (`tui::question::Step`): read, written, asked back, sent on `y`, and only t
 it. While it is on its way no key does anything, and a question answered or withdrawn meanwhile is
 not answered again. A reply that never came reads "Not confirmed as sent", and the same answer sent
 again counts once. `A` opens a field and sends what is typed there with `approve: true`; no option
-and no other words do. Words not sent are kept with the question and with what they were typed for
-(`For`), so no field opens with those of another. `y` sends only while all that is asked back is on
-the screen.
+and no other words do. On a card with `merge_yes` (#2898) the marked option is the approval instead,
+as the hub has it: its number and `A` both ask back which merges it approves, each at its head, and
+words typed there are said to approve no merge. Words not sent are kept with the question and with
+what they were typed for (`For`), so no field opens with those of another. `y` sends only while all
+that is asked back is on the screen.
 
 Two actions are local to the machine: removing a worktree no agent works in, and killing the
 processes left in one (only those still running there, so a reused pid is never hit).
