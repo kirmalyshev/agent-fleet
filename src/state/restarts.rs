@@ -101,6 +101,7 @@ mod tests {
                     agent: a.into(),
                     host: "h".into(),
                     mcp: Vec::new(),
+                    widen: None,
                 }),
             )
         };
