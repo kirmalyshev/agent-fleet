@@ -15,12 +15,14 @@ use crate::host::{Config, Host};
 /// that start `coordinator tick` against the hub this host was given.
 pub async fn run(
     cfg: Config,
+    settled: crate::since::Settled,
     client: Client,
     hub_db: PathBuf,
     tick: Vec<String>,
     instance: String,
 ) -> Result<()> {
-    crate::host::run(cfg, client, |host| loops(host, hub_db, tick, instance)).await
+    let above = |host| loops(host, hub_db, tick, instance);
+    crate::host::run(cfg, settled, client, above).await
 }
 
 /// Ends when one of them stops, which none is meant to do.
