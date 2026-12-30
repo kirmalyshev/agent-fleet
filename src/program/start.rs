@@ -51,6 +51,8 @@ pub(crate) struct At<'a> {
     /// The home directory; a test's own.
     pub home: Option<&'a Path>,
     pub level: Option<Level>,
+    /// The agent's own scratch folder, its `TMPDIR`.
+    pub scratch: Option<&'a Path>,
     /// The profile's arguments.
     pub args: &'a [String],
 }
