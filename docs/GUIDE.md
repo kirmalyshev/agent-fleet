@@ -1570,6 +1570,9 @@ show each tell twice.
 - An agent that keeps asking for permissions (3 prompts in 15 min, or one waiting 15 min) is
   told to its lead once, and shows in `ps` and `doctor`. Questions it puts to you are not counted.
   Nothing is changed: its level stays as its profile set it.
+- An Antigravity profile with `--mode auto` needs a terminal sandbox. Where the host has none,
+  the agent runs and asks at each command: its lead is told why, and `doctor` names the host
+  until a later start has one. The fleet changes no system setting.
 - Antigravity gets `hook bash` from the fleet: a spawn writes a plugin of the fleet's,
   `.agents/plugins/agent-fleet/`, into the agent's worktree and keeps that folder out of git. It
   asks about `run_command` and the keys sent to a running command, and whatever keeps it from
