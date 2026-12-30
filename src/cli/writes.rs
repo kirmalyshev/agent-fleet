@@ -218,10 +218,22 @@ pub(crate) fn answered_by(
     rule: [Option<&str>; 2],
     why: [Option<&str>; 2],
 ) -> Result<(Option<String>, Option<String>)> {
-    if rule.iter().chain(&why).all(Option::is_none) {
+    answered_by_if(writers::WRITERS_ON, rule, why)
+}
+
+/// With the release's switch off (`on`), `ask`'s own `--rule` and `--why`, the first of each
+/// pair, are left unread before `answer`, as they were; those after it are refused.
+fn answered_by_if(
+    on: bool,
+    rule: [Option<&str>; 2],
+    why: [Option<&str>; 2],
+) -> Result<(Option<String>, Option<String>)> {
+    let read = if on { &[rule, why][..] } else { &[] };
+    let none = read.iter().flatten().all(Option::is_none) && rule[1].is_none() && why[1].is_none();
+    if none {
         return Ok((None, None));
     }
-    writers::require("the rule of an answer")?;
+    writers::require_if(on, "the rule of an answer")?;
     by_row(rule, why)
 }
 
@@ -832,9 +844,26 @@ mod tests {
     }
 
     #[test]
-    fn with_the_switch_off_a_given_rule_is_refused_wherever_it_stands() {
+    fn priority_keeps_its_help_beside_the_new_commands() {
+        let cli = <crate::cli::Cli as clap::CommandFactory>::command();
+        let about = |name| {
+            cli.find_subcommand(name)
+                .unwrap()
+                .get_about()
+                .unwrap()
+                .to_string()
+        };
+        assert!(about("priority").starts_with("The one order the queues go by"));
+        assert!(!about("proposal").contains("queues"));
+    }
+
+    #[test]
+    fn with_the_switch_off_a_given_rule_is_refused_only_where_it_is_new() {
         assert_eq!(answered_by([None; 2], [None; 2]).unwrap(), (None, None));
-        for flags in [[Some("cleanup"), None], [None, Some("cleanup")]] {
+        // `ask`'s own flags before `answer`: left unread, as they were.
+        let asks_own = answered_by([Some("cleanup"), None], [Some("y"), None]);
+        assert_eq!(asks_own.unwrap(), (None, None));
+        for flags in [[None, Some("cleanup")], [Some("x"), Some("cleanup")]] {
             let refused = why(answered_by(flags, [None; 2]));
             assert_eq!(
                 refused,
@@ -942,7 +971,18 @@ mod tests {
             "p",
             known("project.ordered", json!({"project": "shop"})),
         );
-        assert_eq!(s.refuses_order(&e.into_event()), Some(held));
+        let e = e.into_event();
+        let asked = |on| {
+            let d = crate::event::ProjectOrdered {
+                project: "shop".into(),
+                before: None,
+            };
+            s.refuses_project_order(on, &e.actor, &d)
+        };
+        assert_eq!(asked(true), Some(held));
+        // Switch off: the hub takes it, as it did, and the fold leaves the order.
+        assert_eq!(asked(false), None);
+        assert_eq!(s.refuses_order(&e), None);
     }
 
     fn work(name: &str, text: &str) -> ProposalMade {

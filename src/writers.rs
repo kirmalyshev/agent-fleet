@@ -9,7 +9,7 @@ pub fn require(what: &str) -> anyhow::Result<()> {
     require_if(WRITERS_ON, what)
 }
 
-fn require_if(on: bool, what: &str) -> anyhow::Result<()> {
+pub(crate) fn require_if(on: bool, what: &str) -> anyhow::Result<()> {
     if !on {
         anyhow::bail!("this release does not write {what} yet");
     }

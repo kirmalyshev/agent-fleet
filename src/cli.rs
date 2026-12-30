@@ -1283,14 +1283,14 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 8)]
         concurrency: usize,
     },
-    /// The one order the queues go by: the open tasks of goals, the first first, and what
-    /// waits now. Changed with `goal before` and `task before`.
     /// Work an agent proposes, and what becomes of it.
     #[command(hide = !crate::writers::WRITERS_ON)]
     Proposal {
         #[command(subcommand)]
         cmd: ProposalCmd,
     },
+    /// The one order the queues go by: the open tasks of goals, the first first, and what
+    /// waits now. Changed with `goal before` and `task before`.
     #[command(disable_help_subcommand = true)]
     Priority {
         #[arg(long)]

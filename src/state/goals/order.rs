@@ -173,9 +173,20 @@ impl State {
             return None;
         };
         if let Known::ProjectOrdered(d) = k {
-            return self.project_move(&e.actor, d).err();
+            return self.refuses_project_order(crate::writers::WRITERS_ON, &e.actor, d);
         }
         self.order_move(&e.actor, e.task.as_deref(), k)?.err()
+    }
+
+    /// With the release's switch off (`on`) every `project.ordered` is taken, as before: the
+    /// fold leaves the order as it is for one that does not move.
+    pub(crate) fn refuses_project_order(
+        &self,
+        on: bool,
+        actor: &Actor,
+        d: &crate::event::ProjectOrdered,
+    ) -> Option<String> {
+        on.then(|| self.project_move(actor, d).err()).flatten()
     }
 
     /// The projects in the order they stand: the placed ones, then the rest of `page`.

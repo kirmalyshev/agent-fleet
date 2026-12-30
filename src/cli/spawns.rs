@@ -388,8 +388,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             bail!("--estimate is a judgement: say why with --reason \"<why>\"");
         }
         if !cfg.classes.is_empty() && profile.is_some() {
-            let agents = crate::cli::onboard::an_agents(ctx).await?;
-            unreasoned = Some(profile_without_reason(agents)?);
+            let on = crate::writers::WRITERS_ON;
+            let agents = on && crate::cli::onboard::an_agents(ctx).await?;
+            unreasoned = Some(profile_without_reason(on, agents)?);
         }
     }
     let profile = profile
@@ -1123,9 +1124,10 @@ fn sends_to_the_operator(text: &str) -> bool {
 }
 
 /// `--profile` without `--reason` where there are classes: a reason is asked of an agent of the
-/// fleet only (#2823). Anybody else goes through, and `why` says so.
-fn profile_without_reason(an_agent: bool) -> Result<&'static str> {
-    if an_agent {
+/// fleet only (#2823). Anybody else goes through, and `why` says so. With the release's switch
+/// off (`on`) everybody is refused, as before.
+fn profile_without_reason(on: bool, an_agent: bool) -> Result<&'static str> {
+    if !on || an_agent {
         bail!("--profile goes past the role's class: say why with --reason \"<why>\"");
     }
     Ok("profile named without a reason, not by an agent of the fleet")
@@ -1137,8 +1139,16 @@ mod unreasoned_tests {
 
     #[test]
     fn only_an_agent_of_the_fleet_owes_a_reason_for_a_profile() {
-        assert!(profile_without_reason(true).is_err());
-        let why = profile_without_reason(false).unwrap();
+        // Switch off: a person is refused as an agent is, in the words there were.
+        for an_agent in [true, false] {
+            let refused = profile_without_reason(false, an_agent).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                "--profile goes past the role's class: say why with --reason \"<why>\""
+            );
+        }
+        assert!(profile_without_reason(true, true).is_err());
+        let why = profile_without_reason(true, false).unwrap();
         assert!(why.ends_with("not by an agent of the fleet"), "{why}");
         // The pages' own examples are a person's: none of them names a reason or an estimate.
         let start = include_str!("../../docs/START.md");
