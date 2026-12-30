@@ -1085,10 +1085,11 @@ async fn agy_guard(host: &Host, state: &State, logs: &mut AgyLogs, id: &str, lif
     if logs.guard_read.contains(&key) || crate::asking::unguarded(state, id) {
         return;
     }
-    if let crate::starts::Read::Found(r) = crate::starts::read(&host.cfg.data_dir, id)
-        && r.asks_nothing
-        && std::path::Path::new(&r.folder).join(".git").is_dir()
-    {
+    // One with no record yet, or none that reads, is looked at again.
+    let crate::starts::Read::Found(r) = crate::starts::read(&host.cfg.data_dir, id) else {
+        return;
+    };
+    if r.asks_nothing && std::path::Path::new(&r.folder).join(".git").is_dir() {
         if !publish_signal(host, id, "unguarded", None).await {
             return;
         }

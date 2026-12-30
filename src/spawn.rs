@@ -12661,6 +12661,36 @@ env = { API_KEY = "sk-made-up-env" }"#,
         }
     }
 
+    /// #2985: a start's record may be written after the host first looks at the agent.
+    #[tokio::test]
+    async fn an_agy_whose_record_comes_later_is_said_once_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(None);
+        s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("agy".into());
+        let folder = dir.path().join("tree");
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        let tells = || {
+            let all = msgs(&host).into_iter();
+            all.filter(|m| m.text.contains("no guard")).count()
+        };
+        let mut logs = crate::stuck::AgyLogs::default();
+        crate::stuck::agy_logs(&host, &s, &mut logs).await;
+        assert_eq!(tells(), 0, "no record yet");
+        let record = crate::starts::Record {
+            agent: "agent:h/s/a".into(),
+            kind: "agy".into(),
+            folder: folder.to_string_lossy().into_owned(),
+            asks_nothing: true,
+            ..Default::default()
+        };
+        crate::starts::save(&host.cfg.data_dir, &record);
+        for pass in ["second", "third"] {
+            crate::stuck::agy_logs(&host, &s, &mut logs).await;
+            assert_eq!(tells(), 1, "{pass} pass");
+        }
+    }
+
     #[tokio::test]
     async fn an_agy_quota_log_line_becomes_one_signal() {
         let dir = tempfile::tempdir().unwrap();
