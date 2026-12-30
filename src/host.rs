@@ -1701,6 +1701,33 @@ impl Host {
         }
     }
 
+    /// Which worktrees are the fleet's to act on by itself, read now (#3060).
+    pub(crate) fn ground(&self, state: &State) -> crate::connected::Ground {
+        #[cfg(not(test))]
+        let list = crate::cli::ctx::connected("default");
+        #[cfg(test)]
+        let Some(list) = crate::connected::tests::pretended() else {
+            return crate::connected::Ground::every();
+        };
+        // And this host's own, a flag with no name for its repository too.
+        let list = list.and_then(|mut all| {
+            all.extend(self.cfg.checkouts_now()?.into_values());
+            all.extend(self.cfg.repos.iter().map(PathBuf::from));
+            Ok(all)
+        });
+        let here = (state.spawns.values()).filter(|s| s.request.host == self.cfg.host);
+        let spawned = here.filter_map(|s| Some(scan::real(s.fleet_made()?)));
+        crate::connected::Ground::new(list, spawned.collect())
+    }
+
+    /// Why no pass takes the tree at `path`, asked right before it would.
+    pub(crate) fn not_ours(&self, path: &str) -> Option<crate::sweep::Keep> {
+        match self.view() {
+            Ok(view) => self.ground(&view.state).keeps(path),
+            Err(e) => Some(crate::sweep::Keep::unproven(format!("no view: {e:#}"))),
+        }
+    }
+
     /// The git lock on every tree an agent here has (`treelock::keep`, #1544).
     async fn lock_trees(
         &self,
@@ -1708,9 +1735,11 @@ impl Host {
         repos: &[String],
         all: &[(String, bool)],
         owners: &HashMap<String, Vec<String>>,
+        ground: &crate::connected::Ground,
     ) {
         let host = self.cfg.host.clone();
-        let trees = locked_trees(view.state.assigned_worktrees(&host), all, owners);
+        let mut trees = locked_trees(view.state.assigned_worktrees(&host), all, owners);
+        trees.retain(|(_, tree)| ground.may_lock(tree));
         let (view, repos) = (view.clone(), repos.to_vec());
         let done = tokio::task::spawn_blocking(move || {
             crate::treelock::keep(&view.state, &host, &repos, &trees, Utc::now())
@@ -1724,8 +1753,10 @@ impl Host {
     async fn watch_trees(&self, told: &mut HashSet<String>) {
         if let Ok(view) = self.view() {
             let host = self.cfg.host.clone();
+            let ground = self.ground(&view.state);
             let done = tokio::task::spawn_blocking(move || {
-                crate::treelock::take_new(&view.state, &host, Utc::now())
+                let may = |tree: &str| ground.may_lock(tree);
+                crate::treelock::take_new(&view.state, &host, &may, Utc::now())
             });
             if let Err(e) = done.await {
                 eprintln!("agent-fleet host: worktree locks: {e}");
@@ -1836,15 +1867,20 @@ impl Host {
         if unanswered.is_empty() {
             *self.scanned_at.lock().unwrap() = Some(scan_began);
         }
-        let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| {
+        let ground = self.ground(state);
+        let ours: Vec<(String, bool)> = (all.iter())
+            .map(|(path, linked)| (path.clone(), *linked && ground.keeps(path).is_none()))
+            .collect();
+        let mut groups = scan::by_worktree(&procs, &agent_pids, &ours, |d| {
             Path::new(d).try_exists().ok()
         });
         let own = self.scan_unmanaged(&procs, state).await;
         let all = self.own_ground(all, &herdr, state, known, mine);
         let mut proved = self.host_proofs(&procs).await;
         let (assigned, up, owners, herdr_root, retired, gone, live, unheld) =
-            self.dead_trees(state, known, mine, &all, &herdr, &unanswered);
-        self.lock_trees(&view, &repo_list, &all, &owners).await;
+            self.dead_trees(state, known, mine, &all, &herdr, &unanswered, &ground);
+        self.lock_trees(&view, &repo_list, &all, &owners, &ground)
+            .await;
         let in_deleted: HashSet<u32> = groups
             .values()
             .filter(|g| g.orphaned)
@@ -1901,7 +1937,10 @@ impl Host {
                 if !linked {
                     continue;
                 }
-                if let Some(a) = scan::marked_agent(path) {
+                // A guessed mark covers a live agent's programs and proves none a gone one's.
+                if let Some(a) = scan::marked_agent(path)
+                    && (up.contains(&a) || ground.keeps(path).is_none())
+                {
                     add(path, &a);
                 }
                 if let Some(root) = &herdr_root
@@ -1951,7 +1990,7 @@ impl Host {
             &assigned,
             &all,
         );
-        self.prove_left_behind(&mut proved, state, &procs, &exclude, &all)
+        self.prove_left_behind(&mut proved, state, &procs, &exclude, &all, &ground)
             .await;
         let now = chrono::Utc::now();
         // Proof descends before the keep cover is applied: a kept process can carry proof
@@ -2494,6 +2533,7 @@ impl Host {
 
     /// `scan_once`, in order: who holds which tree, and the retired, gone, live and unheld trees
     /// the orphan proofs stand on.
+    #[allow(clippy::too_many_arguments)]
     fn dead_trees(
         &self,
         state: &State,
@@ -2502,6 +2542,7 @@ impl Host {
         all: &[(String, bool)],
         herdr: &Option<PathBuf>,
         unanswered: &HashSet<String>,
+        repos: &crate::connected::Ground,
     ) -> DeadTrees {
         // A worktree its agent retired, or that is gone from disk, can no longer stop what it
         // left: a reparented (or leader-dead) process rooted there, idle or ORPHAN_MIN old, is
@@ -2565,15 +2606,17 @@ impl Host {
                 recorded: &recorded,
                 on_disk: &on_disk,
                 unanswered,
-                marked: &crate::scan::fleet_marked,
+                // Of a tree that is gone only its repository can be asked.
+                marked: &|path, repo| {
+                    crate::scan::fleet_marked(path, repo)
+                        && (repos.keeps(path).is_none()
+                            || repo.is_some_and(|r| repos.serves(Path::new(r))))
+                },
             };
             let (retired, gone, live) = dead_worktrees(&ground);
-            (
-                retired,
-                gone,
-                live,
-                unheld_worktrees(&ground, herdr_root.as_deref()),
-            )
+            let mut unheld = unheld_worktrees(&ground, herdr_root.as_deref());
+            unheld.retain(|path| repos.keeps(path).is_none());
+            (retired, gone, live, unheld)
         };
         (
             assigned, up, owners, herdr_root, retired, gone, live, unheld,
@@ -2729,13 +2772,15 @@ impl Host {
         procs: &scan::Procs,
         exclude: &HashSet<u32>,
         all: &[(String, bool)],
+        ground: &crate::connected::Ground,
     ) {
         let spawned: Vec<(String, String)> = all
             .iter()
-            .filter(|(_, linked)| *linked)
+            .filter(|(path, linked)| *linked && ground.keeps(path).is_none())
             .filter_map(|(path, _)| Some((path.clone(), scan::marked_agent(path)?)))
             .collect();
-        let trees = scan::remember_trees(&self.cfg.data_dir, &spawned);
+        let mut trees = scan::remember_trees(&self.cfg.data_dir, &spawned);
+        trees.retain(|(t, _)| !Path::new(t).exists() || ground.keeps(t).is_none());
         let fleet = scan::Fleet::of(state, &self.cfg.host, &self.cfg.session, &trees);
         let now = Utc::now();
         let found = scan::candidates(procs, &fleet, &scan::fleet_env, exclude, now);
@@ -6093,6 +6138,53 @@ pub(crate) mod tests {
     }
 
     /// #801: a scan that every repository answered leaves its start time for `host.health`.
+    /// #3060: no program is stopped for the tree it runs in where nobody connected.
+    #[tokio::test]
+    async fn a_tree_of_a_repository_nobody_connected_proves_no_program_left_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("", false)).await;
+        let (co, ours) = repo_tree(&root, "ours");
+        let (_, theirs) = repo_tree(&root, "theirs");
+        let [ours, theirs] = [ours, theirs].map(|t| t.display().to_string());
+        for tree in [&ours, &theirs] {
+            crate::sweep::mark(tree, "agent:h/s/gone");
+        }
+        let all = [(ours.clone(), true), (theirs.clone(), true)];
+        let event = |id: &str, kind: &str, ts: &str, data: Value| {
+            serde_json::from_value::<Event>(json!({
+                "id": id, "v": 1, "project": "p", "type": kind, "data": data,
+                "actor": {"kind": "host", "id": "host:h"}, "ts": ts,
+            }))
+            .unwrap()
+        };
+        // Its agent was up and went days ago.
+        let up = json!({"agent": "agent:h/s/gone", "host": "h", "state": "idle"});
+        let state = State::fold(&[
+            event("e1", "agent.up", "2026-01-01T00:00:00Z", up),
+            event(
+                "e2",
+                "agent.down",
+                "2026-01-01T01:00:00Z",
+                json!({"agent": "agent:h/s/gone"}),
+            ),
+        ]);
+        let prove = |ground: &crate::connected::Ground| {
+            let mine = |_: &&crate::state::Worktree| true;
+            let (herdr, none) = (Some(root.clone()), HashSet::new());
+            let known = &state.worktrees;
+            let (.., retired, _, _, unheld) =
+                host.dead_trees(&state, known, mine, &all, &herdr, &none, ground);
+            (retired, unheld)
+        };
+        let _list = crate::connected::tests::pretend(Ok(vec![co]));
+        let one = vec![ours.clone()];
+        assert_eq!(prove(&host.ground(&state)), (one.clone(), one));
+        let both = vec![ours, theirs];
+        let every = crate::connected::Ground::every();
+        assert_eq!(prove(&every), (both.clone(), both), "as it was");
+    }
+
     #[tokio::test]
     async fn a_scan_records_when_it_began() {
         let dir = tempfile::tempdir().unwrap();
@@ -6326,7 +6418,7 @@ pub(crate) mod tests {
 
     /// A repo `co` with a commit also on `origin/main`, and a linked worktree `wt` at it on
     /// branch `feat`: nothing ahead, nothing uncommitted — a retire's clean candidate.
-    pub(super) fn repo_tree(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+    pub(crate) fn repo_tree(root: &Path, name: &str) -> (PathBuf, PathBuf) {
         let co = root.join(format!("{name}-co"));
         let wt = root.join(format!("{name}-wt"));
         std::fs::create_dir(&co).unwrap();

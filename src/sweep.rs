@@ -898,6 +898,7 @@ pub(crate) enum Phrase {
     FreshLeftovers,
     KeptByName,
     BeforeFleet,
+    NotConnected,
 }
 
 impl Phrase {
@@ -926,6 +927,7 @@ impl Phrase {
             Self::FreshLeftovers => "files git cannot judge, written under 24 h ago",
             Self::KeptByName => "a person keeps it: it holds a `keep`",
             Self::BeforeFleet => "from before the fleet, or of unknown age",
+            Self::NotConnected => "its repository is not connected",
         }
     }
 }

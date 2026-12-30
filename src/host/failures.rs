@@ -346,6 +346,20 @@ mod tests {
         let asks: Vec<_> = posted.iter().filter(|k| k.starts_with("ask.")).collect();
         assert_eq!(asks, ["ask.withdrawn"], "no second card");
         assert_eq!(host.stats().write_failures, faults);
+
+        // #3060: nobody is asked where nobody connected; while that cannot be read nothing of
+        // the record is lost.
+        for (list, stays) in [(Err("torn".into()), true), (Ok(vec![]), false)] {
+            let _list = crate::connected::tests::pretend(list);
+            crate::leftovers::serve(&host, &state, &mut Default::default()).await;
+            let written: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+            assert_eq!(
+                written["trees"][&tree]["stage"] == "card",
+                stays,
+                "{written}"
+            );
+        }
     }
 
     /// #1644: the entry the hub refuses spawns by stays listed among others, each try of the

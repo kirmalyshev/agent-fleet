@@ -301,6 +301,7 @@ installers goes there.
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
 | `src/signal/card.rs` | The card check of `hook signal` on `Stop`: a coordinator or a lead whose last message leaves the operator a step with no card is refused the end of the turn, once (#1538, #2565). `fixtures/` holds the turns its tests read. |
 | `src/signal/card/steps.rs` | What in a message is a step left to the operator: a question, a `! <command>`, a request to act, an item of what waits for them; from the words, English and Russian. |
+| `src/connected.rs` | Whether a worktree is the fleet's to act on by itself (#3060): its repository is connected, or the fleet or its agent made it. Every pass over the scanned repositories asks it. |
 | `src/since.rs` | Since when this machine has a fleet (#2968): the file `fleet-since.json`, its states and table, who writes it before what, and `older`, which every removal of a worktree and every stop asks (`tests/before_fleet.rs`). `src/host/unsure.rs`: the one card when it cannot be read. `src/cli/onboard/still.rs`: which instances still count after `setup --remove`. |
 | `src/scratch_host.rs` | When a host is a scratch host (its data dir is disposable) and which multiplexers it refuses (#1559). |
 | `src/shown.rs` | The tells `hook unread` printed and nothing proves shown yet (#1270): one file per agent, and what the session's transcript says of each (`Fate`). Also which tell, if any, is the prompt of the turn that just ended (#2160). |

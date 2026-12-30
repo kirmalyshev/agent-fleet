@@ -630,7 +630,8 @@ agent-fleet dev prune                     # free the slots of deleted worktrees 
 state does not know is kept until the marker is over 25 h old and no instance on this machine knows
 the agent; an instance that cannot be read keeps it, and is named.
 
-These cover the connected repositories, the checkouts the host reports, and the one you are in.
+`ls` covers the connected repositories, the checkouts the host reports, and the one you are in.
+`clean` covers the connected ones, and the one you are in when a person runs it, not an agent.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A tip on no remote that is behind the head of a merged PR
 of that branch (commits added on GitHub after the last push) is finished too. After a `git fetch` that
@@ -726,8 +727,12 @@ cleaned up again.
 
 ### Worktrees nobody owns
 
-A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
-its branch: the disk sweep and `dev clean` share this one rule. The disk sweep takes one without a
+In a connected repository a linked worktree nobody owns goes once it has been idle for 3 days,
+whoever made it and whatever its branch. Connected is what `[repos]` or a `host --repo` flag of any
+instance on this machine names. In every other repository, one you took away with `repo rm` too, the
+host removes only what the fleet or its agent made, by the record of its making, and asks nobody
+about the rest. While the list of connected repositories cannot be read, it removes no worktree at
+all. The disk sweep and `dev clean` share this one rule. The disk sweep takes one without a
 branch in a temporary folder, and any in Claude's scratch folder, after 6 hours already, under the
 same proofs of its work. All of these must hold, and one that fails or cannot be read keeps the tree:
 
