@@ -3328,6 +3328,7 @@ mod tests {
                 heavy: None,
                 homebrew: None,
                 with_cleanup: None,
+                rotate_refused: None,
                 programs: None,
             })),
         ))
@@ -3458,6 +3459,7 @@ mod tests {
                 heavy: None,
                 homebrew: None,
                 with_cleanup: None,
+                rotate_refused: None,
                 programs: None,
             })),
         );

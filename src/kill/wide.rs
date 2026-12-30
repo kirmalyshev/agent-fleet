@@ -499,6 +499,11 @@ impl<'a> Judge<'a> {
                 }
             }
             if SHELLS.contains(&first) {
+                // What `env -i` and `env -u` took away (`env_cleared`) the shell does not have;
+                // it finds `PWD` out itself.
+                let gone = |k: &str| assigns.iter().any(|a| a == "-i" || *a == format!("-u{k}"));
+                let gone = KNOWN.iter().filter(|k| **k != "PWD" && gone(k));
+                self.anew.extend(gone.map(|k| k.to_string()));
                 if let Some(s) = shell_line(w) {
                     self.collect(s, depth + 1);
                 }
@@ -1995,6 +2000,30 @@ mod tests {
                 "sudo -D sub rm -rf x",
                 "sudo -u bob rm -rf sub",
                 "sudo -uDi rm -rf sub",
+            ],
+        );
+    }
+
+    #[test]
+    fn what_env_takes_away_is_not_there() {
+        rig().holds(
+            &[
+                // The inner shell has no such name: this is `/x`.
+                "env -u TMPDIR sh -c 'rm -rf $TMPDIR/x'",
+                "env --unset=TMPDIR sh -c 'rm -rf $TMPDIR/x'",
+                "env -i bash -c 'rm -rf $TMPDIR/x'",
+                "env - sh -c 'rm -rf $TMPDIR/x'",
+                "env -i HOME=/x sh -c 'rm -rf $CLAUDE_PROJECT_DIR/sub'",
+                "env -u X GIT_DIR={other}/.git git reset",
+            ],
+            &[
+                "GIT_DIR={other}/.git env -u GIT_DIR git reset",
+                "GIT_DIR={other}/.git env -i git reset",
+                "TMPDIR=/ env -u TMPDIR rm -rf $TMPDIR/x",
+                "env -i rm -rf $TMPDIR/x",
+                "env -u X sh -c 'rm -rf $TMPDIR/x'",
+                "env -i sh -c 'rm -rf $PWD/sub'",
+                "env -i sh -c 'rm -rf sub'",
             ],
         );
     }

@@ -937,11 +937,16 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
         set,
         worktree,
         fresh,
+        dry_run,
     } = &ctx.cli.cmd
     else {
         unreachable!()
     };
-    let state = ctx.state().await?;
+    // A handoff is refused without the hub, and folding the replica may write to it.
+    let state = match dry_run {
+        true => ctx.state_waiting().await?,
+        false => ctx.state().await?,
+    };
     let Some((_, sp)) =
         state::find_spawn_entry(&state, agent).map(|(id, sp)| (id.clone(), sp.clone()))
     else {
@@ -1031,15 +1036,68 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
     for w in &warnings {
         eprintln!("warning: {w}");
     }
-    let id = ctx
-        .write(Envelope::new(
-            ctx.me().await?,
-            &sp.project,
-            Known::SpawnRequested(Box::new(req)),
-        ))
-        .await?;
+    // Everything above only reads; the dry run ends where the writing begins.
+    let dry = dry_run.then(|| handoff_dry_run(&sp.request, &req, &cfg.profiles[&to]));
+    let request = Envelope::new(
+        ctx.me().await?,
+        &sp.project,
+        Known::SpawnRequested(Box::new(req)),
+    );
+    if let Some(said) = dry {
+        ctx.client()?.check(&request)?;
+        print!("{said}");
+        return Ok(());
+    }
+    let id = ctx.write(request).await?;
     spawn::wait_result(&ctx.client()?, &id).await?;
     Ok(())
+}
+
+/// What `handoff --dry-run` prints of the request `req` that would replace `old`.
+fn handoff_dry_run(
+    old: &SpawnRequested,
+    req: &SpawnRequested,
+    prof: &crate::fleet_config::Profile,
+) -> String {
+    let model = crate::starts::model_of(&prof.args)
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "not known: the profile's args have no --model".into());
+    let name = match req.takes_name {
+        Some(true) => format!(
+            "{}, then {} once it is up",
+            req.name,
+            agent_id::short(&old.agent)
+        ),
+        _ => req.name.clone(),
+    };
+    let place = match &req.worktree {
+        Some(tree) => format!("{tree} on {}", req.branch),
+        None => format!("a new worktree on {}", req.branch),
+    };
+    let level = req.level.map_or(String::new(), |l| l.to_string());
+    format!(
+        "dry run: nothing was asked for, nothing was written
+handoff   {}
+profile   {} (kind {})
+model     {model}
+host      {}
+session   {}
+name      {name}
+place     {place}
+level     {level}
+lead      {}
+not known: the host's limits. The host checks them, and the tree on its disk once more, when it takes the request, and may still refuse
+--- brief ---
+{}
+",
+        old.agent,
+        req.profile,
+        prof.kind,
+        req.host,
+        req.session,
+        req.lead.as_deref().unwrap_or("nobody"),
+        req.brief.trim_end(),
+    )
 }
 
 /// Whether `text` tells its reader to ask the operator, rather than not to.

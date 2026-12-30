@@ -183,9 +183,11 @@ mod tests {
         callers.sort();
         // chores reads a unit's state only; this file too. platform/linux.rs sets the limits
         // of the agents' slices and drops the empty ones (#2216): no service's unit.
+        // kill/mux_stop.rs runs nothing: it reads the word in an agent's line and refuses it.
         let known = [
             "chores.rs",
             "cli/onboard/units.rs",
+            "kill/mux_stop.rs",
             "platform/linux.rs",
             "service_unit.rs",
         ];

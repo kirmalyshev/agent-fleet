@@ -858,7 +858,7 @@ pub(crate) enum Cmd {
     },
     /// Hand an agent's issue, branch and existing worktree to a new agent of `--to`
     /// (default: its profile's fallback; a domain lead whose profile has none keeps its own),
-    /// then close the replaced agent's pane and workspace.
+    /// then close the replaced agent's pane and workspace. `--dry-run` only says what it would do.
     Handoff {
         /// The agent: a name or full id with a spawn record.
         agent: String,
@@ -883,6 +883,10 @@ pub(crate) enum Cmd {
         /// while the branch is checked out in a live tree.
         #[arg(long)]
         fresh: bool,
+        /// Print what would be asked for (profile, model, host, worktree and the brief) or why it
+        /// is refused; write nothing and ask for nothing. The host may still refuse the real one.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Close an agent and retire its worktree, locked: real uncommitted changes stop the
     /// retire and are shown to you and the agent's lead until `--decide` says stash (a patch

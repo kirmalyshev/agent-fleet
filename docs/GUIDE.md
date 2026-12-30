@@ -1567,6 +1567,10 @@ show each tell twice.
   `git checkout <ref>` and its switching forms, `git switch`, `gh pr checkout`,
   `git reset <ref>` or `git rebase` (use a worktree or `gh pr diff`; restores and recoveries
   pass, and so does a target the hook cannot resolve — see `docs/PROTOCOL.md`).
+- `hook bash` refuses a command that ends a whole multiplexer server with every agent on it:
+  `tmux kill-server` and `kill-session`, `herdr server stop`, `herdr session stop` and
+  `herdr update`. An agent's own throwaway server stays free, as
+  `tmux -S "$TMPDIR/s" kill-server`; what you type in your own shell is not touched.
 - An agent that keeps asking for permissions (3 prompts in 15 min, or one waiting 15 min) is
   told to its lead once, and shows in `ps` and `doctor`. Questions it puts to you are not counted.
   Nothing is changed: its level stays as its profile set it.
@@ -2643,6 +2647,12 @@ so a PR cannot change the rules that route it.
 - A profile that no rule names is only started by hand: `agent-fleet spawn … --profile codex`.
 - `--dry-run` shows the choice and why, without starting anything. `agent-fleet stats` shows how
   each profile has done, from the events the hub already logs: speed, quality, predictability.
+- `agent-fleet handoff <agent> --dry-run` shows the same of a handoff: the profile, model, host and
+  worktree the new agent would get, its brief and the real command's warnings, or the refusal in the
+  real command's words and with its exit status. It asks for nothing and writes nothing. `--to`,
+  `--worktree`, `--fresh`, `--note` and `--set` work with it. The host's limits are not known to it: the
+  host checks them, and the tree on its disk once more, when it takes the request, and may still
+  refuse the real one.
 
 ### A model by the size of the work
 
@@ -2976,7 +2986,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only. `--role` and `--estimate` pick the model where `[classes]` is set |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
-| `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback; a domain lead whose profile has none keeps its own), then close the replaced agent's pane and workspace |
+| `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback; a domain lead whose profile has none keeps its own), then close the replaced agent's pane and workspace. `--dry-run` only says what it would do |
 | `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says stash (a patch first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>`. Its lead needs none for an agent that the cleanup would take as it is |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `worktree` | Say whose a worktree is, when the fleet has no record of it (`claim`) |

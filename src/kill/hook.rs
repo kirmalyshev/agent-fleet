@@ -351,6 +351,15 @@ pub(super) fn stripped(words: &[String]) -> (Vec<String>, &[String]) {
                 w = &w[1..];
                 while let Some(a) = w.first() {
                     if a.starts_with('-') {
+                        let taken = if f == "env" {
+                            super::mux_stop::env_cleared(a, w.get(1), &mut assigns)
+                        } else {
+                            0
+                        };
+                        if taken > 0 {
+                            w = &w[taken.min(w.len())..];
+                            continue;
+                        }
                         // Options that take a value lose it too: `sudo -u bob`, `exec -a x`,
                         // `env -u FOO`, `timeout -k 2`.
                         w = &w[if opts.contains(&a.as_str()) { 2 } else { 1 }.min(w.len())..];
@@ -721,6 +730,9 @@ pub fn hook(stdin: &str) -> Option<String> {
     let line = v["tool_input"]["command"].as_str()?;
     if let Some(hit) = raw_kill(line) {
         return Some(format!("{HOOK_REFUSAL}\nBlocked: {hit}"));
+    }
+    if let Some(why) = super::mux_stop::refusal(line, &|k| std::env::var(k).ok()) {
+        return Some(why);
     }
     let hit = agent_start(line, std::env::var("HERDR_ENV").is_ok_and(|v| v == "1"))?;
     Some(format!("{UNMANAGED_REFUSAL}\nBlocked: {hit}"))

@@ -7768,6 +7768,7 @@ console.log("ok");
             crate::state::Host {
                 session: String::new(),
                 with_cleanup: Vec::new(),
+                rotate_refused: Vec::new(),
                 disk_free: 1,
                 disk_total: 2,
                 agents: 1,
