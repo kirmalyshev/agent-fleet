@@ -124,16 +124,14 @@ pub(crate) async fn keep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let known = |id: &str| state.agents.contains_key(id);
     kill::keep_parties(&me.id, &me.id, &known).map_err(|e| anyhow::anyhow!("{e}"))?;
     // Its marks first, by the name that agent has now, then its folder (#3083).
-    let whose = {
+    let claim = {
         let attrib = scan::Attrib::of(&state, &host, &procs, Vec::new(), scan::env_mark);
-        attrib.whose(&procs, *pid)
+        kill::Claim::of(&state, &me.id, attrib.whose(&procs, *pid))
     };
-    let marked = match &whose {
-        scan::Whose::Agent(id) => Some(scan::now_named(&state, id)).filter(|id| known(id)),
-        scan::Whose::Nobody | scan::Whose::Unread => None,
-    };
-    let tree_owner = marked.or_else(|| kill::tree_owner(&assigned, &trees, &mains, &cwd));
-    if tree_owner.is_none() && whose == scan::Whose::Unread {
+    let tree_owner = claim
+        .owner(&me.id)
+        .or_else(|| kill::tree_owner(&assigned, &trees, &mains, &cwd));
+    if tree_owner.is_none() && claim == kill::Claim::Unread {
         eprintln!(
             "pid {pid}: its environment cannot be read and its folder names no one agent: kept \
              on your word"

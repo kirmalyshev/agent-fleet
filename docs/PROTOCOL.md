@@ -3884,8 +3884,9 @@ A folder does not say whose a process is where agents share it or a person works
 the marks are asked first (`Attrib::whose`: the job mark, the pane's by the time of its start, a
 `proc.detached` group, of the process or the nearest one above it that has any), by the name that
 agent has now, after a rename or a handover. An orphan that carries the mark of another agent that
-is up is refused, in the caller's own tree too. In a main checkout an orphan that carries no mark,
-or whose environment cannot be read, is refused to every agent, a lead and one that lives there
+is up is refused, in the caller's own tree too. In a main checkout, and in a worktree the caller
+has together with another agent, an orphan that carries no mark, or whose environment cannot be
+read, is refused to every agent, a lead and one that lives there
 alone included: a person ends it, or an agent once the watch reported it hung. The mark only names:
 which orphans an agent may end stays with the rules above. On any host it also
 kills a process outside every agent's tree whose working directory

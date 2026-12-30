@@ -141,18 +141,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 // Whose each is by its marks, by the name that agent has now (#3083).
                 h.claims = pids
                     .iter()
-                    .map(|&p| {
-                        let claim = match attrib.whose(&sp, p) {
-                            scan::Whose::Nobody => kill::Claim::Unmarked,
-                            scan::Whose::Unread => kill::Claim::Unread,
-                            scan::Whose::Agent(id) => match scan::now_named(s, &id) {
-                                id if id == a.id => kill::Claim::Mine,
-                                id if s.agents.contains_key(&id) => kill::Claim::Other(id),
-                                _ => kill::Claim::Gone,
-                            },
-                        };
-                        (p, claim)
-                    })
+                    .map(|&p| (p, kill::Claim::of(s, &a.id, attrib.whose(&sp, p))))
                     .collect();
                 h.marked = scan::attributed(&sp, &attrib, &a.id, &std::collections::HashSet::new())
                     .into_iter()

@@ -862,6 +862,32 @@ pub enum Claim {
     Unread,
 }
 
+impl Claim {
+    /// `whose` for the agent `me`, by the name the marked agent has now: a predecessor's job is
+    /// its successor's, after a rename and after a handover. `keep` and `kill` both ask this.
+    pub fn of(s: &crate::state::State, me: &str, whose: crate::scan::Whose) -> Self {
+        use crate::scan::Whose;
+        match whose {
+            Whose::Nobody => Self::Unmarked,
+            Whose::Unread => Self::Unread,
+            Whose::Agent(id) => match crate::scan::now_named(s, &id) {
+                id if id == me => Self::Mine,
+                id if s.agents.contains_key(&id) => Self::Other(id),
+                _ => Self::Gone,
+            },
+        }
+    }
+
+    /// The agent that is up and owns it by its marks.
+    pub fn owner(&self, me: &str) -> Option<String> {
+        match self {
+            Self::Mine => Some(me.into()),
+            Self::Other(id) => Some(id.clone()),
+            Self::Gone | Self::Unmarked | Self::Unread => None,
+        }
+    }
+}
+
 /// Whether `pid`, started at `started`, is a leftover of a tree `agent` itself killed (#143): the
 /// `proc.killed` record names this attempt and this agent.
 pub fn killed_by(
@@ -1178,12 +1204,19 @@ fn orphan_in_worktree(
     test: bool,
 ) -> std::result::Result<(), String> {
     let at = cwd(proof);
-    // In a main checkout a folder proves nothing: a person works there, and agents share it.
-    let main = at
-        .as_deref()
-        .and_then(|at| home_in(at, &homes.trees))
-        .filter(|w| homes.mains.contains(w));
-    if let Some(main) = main {
+    // Where agents share a tree, or a person works too, the folder proves nothing.
+    let tree = at.as_deref().and_then(|at| home_in(at, &homes.trees));
+    let doubt = tree.and_then(|w| {
+        if homes.mains.contains(w) {
+            Some(format!(
+                "in the main checkout {w} it may be a person's or another agent's"
+            ))
+        } else {
+            (homes.mine.as_ref() == Some(w) && homes.others.contains(w))
+                .then(|| format!("another agent has the worktree {w} too"))
+        }
+    });
+    if let Some(doubt) = doubt {
         let why = match homes.claims.get(&pid) {
             Some(Claim::Mine | Claim::Gone | Claim::Other(_)) => None,
             Some(Claim::Unread) => Some("its environment cannot be read"),
@@ -1191,9 +1224,8 @@ fn orphan_in_worktree(
         };
         if let Some(why) = why {
             return Err(format!(
-                "pid {pid} ({}) is not provably yours: {why}, and in the main checkout {main} \
-                 it may be a person's or another agent's. A person can end it, or an agent once \
-                 the watch has reported it hung",
+                "pid {pid} ({}) is not provably yours: {why}, and {doubt}. A person can end it, or \
+                 an agent once the watch has reported it hung",
                 name(t, pid)
             ));
         }
@@ -2392,6 +2424,62 @@ mod tests {
         assert_eq!(owner(&nested, "/r/.wt/x/src").as_deref(), Some("a:2"));
     }
 
+    /// #3083: whose a mark is, for the agent that asks: `keep` and `kill` both take it from here.
+    #[test]
+    fn a_claim_is_by_the_name_the_marked_agent_has_now() {
+        use crate::scan::Whose;
+        let mut s = crate::state::State::default();
+        let (me, other) = ("agent:h/s/me", "agent:h/s/other");
+        for id in [me, other] {
+            let host = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let up = crate::event::Known::AgentUp(crate::event::AgentUp {
+                agent: id.into(),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: None,
+            });
+            s.apply(&crate::event::Envelope::new(host, "s", up).into_event());
+        }
+        s.successors.insert("agent:h/s/before".into(), me.into());
+        s.renamed.insert("agent:h/s/old-name".into(), me.into());
+        let of = |who: &str, id: &str| Claim::of(&s, who, Whose::Agent(id.into()));
+        // Each case: the mark, its claim for me and for the other lead, and the owner of a keep.
+        for (mark, mine, theirs, owner) in [
+            (me, Claim::Mine, Claim::Other(me.into()), Some(me)),
+            (other, Claim::Other(other.into()), Claim::Mine, Some(other)),
+            (
+                "agent:h/s/before",
+                Claim::Mine,
+                Claim::Other(me.into()),
+                Some(me),
+            ),
+            (
+                "agent:h/s/old-name",
+                Claim::Mine,
+                Claim::Other(me.into()),
+                Some(me),
+            ),
+            ("agent:h/s/gone", Claim::Gone, Claim::Gone, None),
+        ] {
+            assert_eq!(of(me, mark), mine, "{mark}");
+            assert_eq!(of(other, mark), theirs, "{mark}");
+            assert_eq!(of(me, mark).owner(me).as_deref(), owner, "{mark}");
+            assert_eq!(of(other, mark).owner(other).as_deref(), owner, "{mark}");
+        }
+        for (whose, claim) in [
+            (Whose::Nobody, Claim::Unmarked),
+            (Whose::Unread, Claim::Unread),
+        ] {
+            let got = Claim::of(&s, me, whose);
+            assert_eq!(got.owner(me), None);
+            assert_eq!(got, claim);
+        }
+    }
+
     /// #3083: two leads at home in one main checkout. A mark says whose an orphan there is;
     /// with none, or one that cannot be read, no agent ends it, a lead neither, also when one
     /// agent alone lives there.
@@ -2434,6 +2522,30 @@ mod tests {
                 let unread = go(Some(Claim::Unread)).unwrap_err();
                 assert!(unread.contains("cannot be read"), "{unread}");
             }
+        }
+        // The same in a linked worktree that two agents have, in either order.
+        for agents in [["a:1", "a:2"], ["a:2", "a:1"]] {
+            let agents = agents.map(|id| (id.to_string(), Some("/w/one".to_string()), false));
+            let go = |agents: &[_], claim| {
+                let mut h = homes("a:1", agents, &wts, &mains);
+                h.claims.insert(701, claim);
+                judge_in(&t, ME, 701, |_| false, &h, &cwd, &|_| false)
+            };
+            assert_eq!(go(&agents, Claim::Mine), Ok(()));
+            assert_eq!(go(&agents, Claim::Gone), Ok(()));
+            assert!(go(&agents, Claim::Other("a:2".into())).is_err());
+            for claim in [Claim::Unmarked, Claim::Unread] {
+                let why = go(&agents, claim).unwrap_err();
+                assert!(
+                    why.contains("another agent has the worktree /w/one too"),
+                    "{why}"
+                );
+                assert!(!why.contains("main checkout"), "{why}");
+            }
+            // Held by its record or name too: the other agent's tree still wins.
+            let mut h = homes("a:1", &agents, &wts, &mains);
+            h.held = vec!["/w/one".into()];
+            assert!(judge_in(&t, ME, 701, |_| false, &h, &cwd, &|_| false).is_err());
         }
         // A mark gives no right by itself: a caller at home elsewhere, and no lead.
         let mut h = homes(
