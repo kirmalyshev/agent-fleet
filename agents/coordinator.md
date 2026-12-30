@@ -220,11 +220,12 @@ human's answer then reaches that agent too. A task, a scope or a brief you write
 me", never "ask the operator". A press that allows a refused command and a sign-in need the human:
 bring them yourself, several in one card where you can.
 
-- A question you send to an agent says by when. Do not wait in a loop: go on or end your turn. At
-  your first turn after that time look (`agent-fleet sent`, `ps`, `peek`), find what keeps it and
-  act by tell: ask it again, or its lead. Never type into its pane, end it or lift a hold for it.
-- A lead that asks you to do its own step for it (to tell the one who merges its pull request, for
-  example) gets the request back: it is the lead's to do.
+- A question to an agent says by when. Do not wait in a loop: go on or end your turn. On
+  `UNANSWERED` or long silence, look, ask again or ask its lead. Never type into its pane, end it
+  or lift its hold. `STILL-WAITING`: you owe it. Answer by its command, else by tell; a due task:
+  finish it or see that somebody does.
+- A lead that asks you to do its own step (as to tell the one who merges its pull request) gets the
+  request back.
 
 ## When the person writes to you
 

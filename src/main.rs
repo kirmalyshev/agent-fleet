@@ -108,6 +108,7 @@ mod roles;
 mod room;
 mod rotate;
 mod run_mode;
+mod saved;
 mod scan;
 mod scan_held;
 mod scorecard;
