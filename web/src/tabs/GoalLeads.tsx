@@ -86,8 +86,6 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
 /** One question between two agents. */
 function Question({ask, board, skew}: {ask: Between; board: Board; skew: number}) {
   const now = Date.now() + skew;
-  const {reminder} = ask;
-  const late = reminder && (reminder.read ? `Reminder read ${spelled(reminder.read, now)} ago` : 'Reminder delivered, not read');
   return (
     <InLeadsPlace
       ask={ask}
@@ -113,7 +111,6 @@ function Question({ask, board, skew}: {ask: Between; board: Board; skew: number}
           </HStack>
           {ask.escalated && <HStack><Token size="sm" color="yellow" label="Now with the coordinator" /></HStack>}
           {ask.silent && <Dim>{`${short(ask.to)} did not answer in time.`}</Dim>}
-          {late && <Dim>{late}</Dim>}
         </>
       }
     />

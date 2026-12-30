@@ -70,9 +70,9 @@ function Row({t, kind, why, menu}: {t: GoalTask; kind: Kind; why?: string; menu?
             <HStack gap={3} vAlign="center" wrap="wrap">
               {t.url && t.ref && <ExtLink href={t.url} type="supporting" style={tall}>{t.ref.slice(t.ref.indexOf('#'))}</ExtLink>}
               {t.pr && (isMobile ? <ExtLink href={t.pr.url} style={TALL}>{`PR #${t.pr.number}`}</ExtLink> : <PullLink pr={t.pr} />)}
-              {t.pr?.says && <Text type="supporting" color="secondary">{t.pr.says}</Text>}
             </HStack>
           )}
+          {t.pr?.says && <Dim>{t.pr.says}</Dim>}
         </VStack>
       </StackItem>
       {menu}
@@ -96,7 +96,7 @@ function Tasks({of, kind, row}: {of: GoalTask[]; kind: Kind; row: (t: GoalTask, 
 }
 
 const head = (text: string, hue?: string) => (
-  <Heading level={5} accessibilityLevel={3}>
+  <Heading level={4} accessibilityLevel={3}>
     <span style={hue ? {color: hue} : undefined}>{text}</span>
   </Heading>
 );

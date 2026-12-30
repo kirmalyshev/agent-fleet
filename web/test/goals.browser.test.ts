@@ -160,7 +160,7 @@ test('a question between the leads says where it stands', () => {
     await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
     await tab.getByText('What the agents wrote to each other: 2 messages', {exact: false}).click();
     await tab.getByRole('heading', {name: 'Questions between the leads 2'}).waitFor();
-    for (const words of ['Reminder read 3 min ago', 'Now with the coordinator', 'shop-lead did not answer in time.', 'The leads settle these. You can step in.']) await tab.getByText(words).first().waitFor();
+    for (const words of ['Now with the coordinator', 'shop-lead did not answer in time.', 'The leads settle these. You can step in.']) await tab.getByText(words).first().waitFor();
     await tab.getByRole('button', {name: 'Answer it yourself'}).first().click();
     await tab.getByText('Goes to checkout-lead, who asked. shop-lead is told, so the question is closed for it.').waitFor();
     await fits(tab);

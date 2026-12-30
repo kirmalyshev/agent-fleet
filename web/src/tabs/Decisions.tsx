@@ -51,13 +51,13 @@ function Press({body, label, token}: {body: {do: 'strike'; note: string} | {do: 
   );
 }
 
-/** Who said it, how it was written down, and when. */
-function said(d: Decision): string {
+/** Who said it, how it was written down, and when. `isShort`: the goal's page, without the fleet's bookkeeping. */
+function said(d: Decision, isShort?: boolean): string {
   const who = d.noted ? `said in ${d.noted.said === 'chat' ? 'chat' : 'Start new'}, written down by ${short(d.noted.by)}` : d.answeredBy ? `Answered by ${short(d.answeredBy)}` : 'You';
-  return `${who} · ${dayTime(d.at)}${d.version ? ` · made for version ${d.version}` : ''}`;
+  return `${who} · ${dayTime(d.at)}${d.version && !isShort ? ` · made for version ${d.version}` : ''}`;
 }
 
-function DecisionRow({d, token, mark, markedBy}: {d: Decision; token: string; /** Marked as no decision. */ mark?: boolean; markedBy?: string}) {
+function DecisionRow({d, token, mark, markedBy, isShort}: {isShort?: boolean; d: Decision; token: string; /** Marked as no decision. */ mark?: boolean; markedBy?: string}) {
   const {isMobile} = useAppShellMobile();
   const [hasWas, setWas] = useState(false);
   const press = mark
@@ -71,14 +71,14 @@ function DecisionRow({d, token, mark, markedBy}: {d: Decision; token: string; /*
       align="first-line"
       label={
         <VStack gap={0.5}>
-          <Dim>{d.struck ? 'Struck out: does not count' : (d.question ?? 'No question was asked')}</Dim>
+          {(d.struck || d.question || !isShort) && <Dim>{d.struck ? 'Struck out: does not count' : (d.question ?? 'No question was asked')}</Dim>}
           <Words><span style={d.struck ? {textDecoration: 'line-through', color: 'var(--color-text-secondary)'} : undefined}>{words}</span></Words>
         </VStack>
       }
       description={
         <VStack gap={0.5} hAlign="start">
           {d.changes && <Dim>{`Changes what you decided on ${day(d.changes.at)}: ${d.changes.question ? `${d.changes.question} ` : ''}${d.changes.words}`}</Dim>}
-          <Dim>{markedBy ? `${said(d)} · marked as no decision by ${short(markedBy)}` : said(d)}</Dim>
+          <Dim>{markedBy ? `${said(d)} · marked as no decision by ${short(markedBy)}` : said(d, isShort)}</Dim>
           {d.struck && <Dim>{`struck out by you · ${dayTime(d.struck.at)}`}</Dim>}
           {d.was !== undefined && <Button size={isMobile ? 'md' : 'sm'} variant="ghost" label={hasWas ? 'Hide the earlier words' : 'Show the earlier words'} aria-expanded={hasWas} onClick={() => setWas(!hasWas)} />}
           {hasWas && <Dim>{`“${d.was}”`}</Dim>}
@@ -91,13 +91,13 @@ function DecisionRow({d, token, mark, markedBy}: {d: Decision; token: string; /*
 }
 
 /** A card of decisions; the older ones are one press away. */
-function Rows({decisions, token, isWhole}: {decisions: Decision[]; token: string; isWhole?: boolean}) {
+function Rows({decisions, token, isWhole, isShort}: {decisions: Decision[]; token: string; isWhole?: boolean; isShort?: boolean}) {
   const [isOpen, setOpen] = useState(false);
   const shown = isOpen || isWhole ? decisions : decisions.slice(0, CAP);
   return (
     <Card padding={0}>
       <List hasDividers density="balanced">
-        {shown.map(d => <DecisionRow key={d.id} d={d} token={token} />)}
+        {shown.map(d => <DecisionRow key={d.id} d={d} token={token} isShort={isShort} />)}
         {decisions.length > shown.length && <ListItem label={<Text color="secondary">{`${decisions.length - shown.length} older`}</Text>} endContent={<Icon icon={ChevronDown} color="secondary" size="sm" />} onClick={() => setOpen(true)} />}
       </List>
     </Card>
@@ -120,7 +120,7 @@ export function GoalDecisions({project, decisions, all, failed, token}: {project
   if (!decisions?.length) return null;
   return (
     <Section title="Decisions" end={<Button size={isMobile ? 'md' : 'sm'} variant="secondary" label={`All ${all}`} href={decisionsAddress(project)} />}>
-      <Rows decisions={decisions} token={token} isWhole />
+      <Rows decisions={decisions} token={token} isWhole isShort />
     </Section>
   );
 }
