@@ -54,16 +54,16 @@ impl List {
     ];
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct Names {
     /// The first day; absent: the whole log.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<NaiveDate>,
     /// A list with nothing in it is not here.
     pub lists: BTreeMap<List, Rows>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct Rows {
     /// How many there are; `rows` may hold fewer.
     pub n: u64,
@@ -72,31 +72,31 @@ pub struct Rows {
 }
 
 /// One line. What the log does not say is absent.
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct Row {
     /// Its task, goal or question; for a folder its name.
     pub id: String,
     /// When it ended; of an open goal, when it was made.
     pub at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     /// The title of the task, the words of the goal, or the question.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// The answer, or the report.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub said: Option<String>,
     /// Who asked, or leads the goal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
     /// A task with a card for the person.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub asked_you: bool,
     /// The event that holds `said`, until `fill` has read it; `text` is that of `id`.
     #[serde(skip)]
@@ -104,7 +104,7 @@ pub struct Row {
 }
 
 /// One `CHANGES` that sent a change back, whole.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SentBack {
     pub at: DateTime<Utc>,
     pub by: String,
@@ -117,11 +117,20 @@ pub struct Held {
     reached: Vec<Row>,
     open: Vec<Row>,
     decisions: Vec<Row>,
+    /// The pull requests each task's title and link name.
+    named: BTreeMap<String, Vec<Pull>>,
 }
 
 impl Held {
     pub fn of(state: &State, book: Option<&Book>) -> Self {
         let mut held = Self::default();
+        for (task, t) in &state.tasks {
+            let mut pulls = pulls_in(&t.title);
+            pulls.extend(t.url.as_deref().map(pulls_in).unwrap_or_default());
+            if !pulls.is_empty() {
+                held.named.insert(task.clone(), pulls);
+            }
+        }
         for (id, goal) in &state.goals {
             let row = |at: DateTime<Utc>| Row {
                 id: id.clone(),
@@ -247,6 +256,38 @@ fn after_place(text: &str) -> Option<&str> {
     None
 }
 
+/// A pull request that free text names.
+#[derive(Debug, Clone, PartialEq)]
+enum Pull {
+    /// A link to one, of any forge.
+    Link,
+    /// `<repo>#<n>`, with or without its owner, in lower case: an issue is written so too.
+    Number(String, u64),
+}
+
+/// The pull requests `text` may name; a number alone is mostly an issue and names none.
+fn pulls_in(text: &str) -> Vec<Pull> {
+    let is_slug = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '#');
+    let number = |s: &str| {
+        let digits = s.split(|c: char| !c.is_ascii_digit()).next()?;
+        digits.parse::<u64>().ok()
+    };
+    let word = |w: &str| {
+        let link = ["/pull/", "/pulls/", "/merge_requests/"];
+        let mut after = link.iter().filter_map(|l| w.split_once(l));
+        if w.contains("://") && after.any(|(_, n)| number(n).is_some()) {
+            return Some(Pull::Link);
+        }
+        let (repo, n) = w.split(|c| !is_slug(c)).find_map(|s| {
+            let (repo, n) = s.split_once('#')?;
+            (!repo.is_empty()).then_some((repo, n))
+        })?;
+        let n = number(n.strip_prefix("pr").unwrap_or(n))?;
+        Some(Pull::Number(repo.to_ascii_lowercase(), n))
+    };
+    text.split_whitespace().filter_map(word).collect()
+}
+
 /// Whether `title` names `#<n>`, whole.
 fn names_number(title: &str, n: u64) -> bool {
     let key = format!("#{n}");
@@ -286,7 +327,7 @@ impl Tally {
                     all.cloned().collect()
                 }
                 List::Tasks => self.tasks(),
-                List::Reports => self.reports(),
+                List::Reports => self.reports(&held.named),
                 List::Folders => folders(k),
                 List::Settled => settled(k),
             };
@@ -319,8 +360,9 @@ impl Tally {
 
     /// A finished task with no change of its own: none names it, none is of an agent that held it,
     /// each of those had a folder and never work outside the default branch, and none leads
-    /// others, whose task stands for more than one thing. And one of them told how it ended.
-    fn reports(&self) -> Vec<Row> {
+    /// others, whose task stands for more than one thing. Its title and link name no pull request:
+    /// what a review found stands with the change. And one of them told how it ended.
+    fn reports(&self, named: &BTreeMap<String, Vec<Pull>>) -> Vec<Row> {
         let k = &self.kinds;
         let mut holders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (agent, tasks) in &k.held {
@@ -349,7 +391,14 @@ impl Tally {
                     && !k.readied.contains(*a)
                     && !self.leads.contains(*a)
             });
-            if !only_told || changed(&row.id, by) {
+            let names_one = named.get(&row.id).into_iter().flatten().any(|p| match p {
+                Pull::Link => true,
+                Pull::Number(repo, n) => self.prs.keys().any(|(known, pr)| {
+                    let owner = known.strip_suffix(repo.as_str());
+                    pr == n && owner.is_some_and(|o| o.is_empty() || o.ends_with('/'))
+                }),
+            });
+            if !only_told || names_one || changed(&row.id, by) {
                 return false;
             }
             let tells = || by.iter().filter_map(|a| k.tells.get(*a)).flatten();
@@ -582,6 +631,43 @@ mod tests {
             None,
             "one that had no folder proves nothing"
         );
+        let again = |log: &mut Log| {
+            worked(log);
+            spawned(log, W);
+            told(log, W, "REPORT", "Back.");
+        };
+        assert_eq!(ended(&again), None, "commits from before its second start");
+    }
+
+    /// What a review found stands with the change; its task is still one finished.
+    #[test]
+    fn a_task_that_names_a_pull_request_is_no_report() {
+        let listed = |title: &str, url: Option<&str>| {
+            let mut log = Log::new();
+            log.sent_back(X, 7, 1);
+            spawned(&mut log, W);
+            let on = [("task", "task:r/look")];
+            let made = json!({"title": title, "url": url});
+            log.with(LEAD, "task.created", made, &on);
+            log.with(LEAD, "task.assigned", json!({"agent": W}), &on);
+            told(&mut log, W, "REPORT", "Two faults.");
+            log.task("task:r/look", "completed");
+            let lists = names(&log, Some(7), None).lists;
+            assert_eq!(lists[&List::Tasks].n, 1, "{title}");
+            lists.contains_key(&List::Reports)
+        };
+        assert!(!listed("Review o/r#7", None));
+        assert!(!listed("Second review of (O/r#7): faults", None));
+        assert!(!listed("Third review of r#7", None), "its owner left out");
+        assert!(listed("Trial of other#7", None), "another repository's");
+        assert!(!listed("Look at https://git.example/a/b/pull/3.", None));
+        assert!(!listed(
+            "Look",
+            Some("https://git.example/a/b/-/merge_requests/3")
+        ));
+        assert!(listed("Why is it slow? (#7)", None), "a number is an issue");
+        assert!(listed("Trial of o/r#8", None), "no pull request it knows");
+        assert!(listed("Look", Some("https://git.example/o/r/issues/7")));
     }
 
     #[test]
@@ -643,16 +729,54 @@ mod tests {
         assert!(tally.sent_back_by("o/r", 8).is_empty());
     }
 
-    /// The numbers beside the lists are those of `stats --did`.
+    /// The page shows both side by side: each list is as long as the number of `stats --did`.
     #[test]
     fn a_list_is_as_long_as_its_number() {
         let mut log = Log::new();
-        log.give(W, "task:r/1");
-        log.settled(W, "task:r/1");
-        log.task("task:r/1", "completed");
-        let p = log.week();
+        spawned(&mut log, W);
+        for n in 1..=3 {
+            log.give(W, &format!("task:r/{n}"));
+            log.settled(W, &format!("task:r/{n}"));
+            log.task(&format!("task:r/{n}"), "completed");
+        }
+        for (rule, on) in [
+            ("product choice", "task:r/1"),
+            ("product choice", "task:r/9"),
+            ("money", "task:r/2"),
+        ] {
+            let card = json!({"question": "?", "options": [], "rule": rule, "why": "w"});
+            let id = log.with(LEAD, "ask.raised", card, &[("task", on)]);
+            let yes = json!({"answer": "yes", "msg": "01J"});
+            log.with(ME, "ask.answered", yes, &[("re", &id)]);
+        }
+        let closed = json!({"agent": W, "ok": true, "outcome": "retired", "text": ""});
+        log.add("host:h", "retire.result", closed);
+        let gone = json!({"host": "h", "path": "/w/worker"});
+        log.add("host:h", "worktree.gone", gone);
+        for goal in ["goal:a", "goal:b", "goal:c", "goal:d"] {
+            let made = json!({"goal": goal, "project": "p", "text": "Faster"});
+            log.add(ME, "goal.created", made);
+        }
+        for (goal, outcome) in [("goal:a", "reached"), ("goal:b", "dropped")] {
+            let v = json!({"goal": goal, "outcome": outcome, "why": "w"});
+            log.add(ME, "goal.closed", v);
+        }
+        let report = log.report();
+        let p = &report.periods[0];
+        let all = names(&log, Some(7), Some(List::Tasks)).lists;
+        let alone = all[&List::Tasks].rows.iter().filter(|r| !r.asked_you);
+        assert_eq!((alone.count() as u64, p.without_card), (1, 1));
         let lists = names(&log, Some(7), None).lists;
-        assert_eq!(lists[&List::Tasks].n, p.tasks);
-        assert_eq!(lists[&List::Settled].n, p.settled.all);
+        for (list, number, is) in [
+            (List::Tasks, p.tasks, 3),
+            (List::Settled, p.settled.all, 3),
+            (List::Folders, p.folders, 1),
+            (List::Decisions, p.decisions.unwrap().product, 2),
+            (List::GoalsReached, p.goals_reached, 1),
+            (List::GoalsOpen, report.goals_open, 2),
+        ] {
+            let n = lists.get(&list).map(|l| l.n);
+            assert_eq!((n, number), (Some(is), is), "{list:?}");
+        }
     }
 }
