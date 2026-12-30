@@ -19,11 +19,14 @@ check this yet: you hold it.
 - Right after each form or list, each answer word for word: `agent-fleet goal decide <goal>
   "<goal> <question>" "<answer>"` (500 characters, a longer one in several). Then `agent-fleet
   goal waited <id>` (ids: `agent-fleet goals`) and `agent-fleet wait --clear`. A new session
-  reads them first (`agent-fleet decisions <goal>`) and asks nothing twice.
+  reads them first (`agent-fleet decisions <goal>`) and asks nothing twice. Handing over in the
+  middle, write in the handover that the interview is open (`interview first`).
 - Then one card, also when you had nothing to ask: `agent-fleet ask <your task> "<goal>: is this
   what you mean?" --rule "new goal" --why "No work starts before your yes." --option "Yes, that
   is it" --option "Not yet" --context "<lines>"`. The lines, each at most 280 characters: `- Means:`,
   `- Reached when:`, `- Form of the solution:`, `- Not wanted:`, `- Open risks:`; last, alone,
   `The work starts after your yes.`
-- "Not yet": ask what is wrong, then a new card with `--new-fact "<what changed>"`.
-- Yes: write it down with `goal decide` too, `agent-fleet goal confirm`, and start.
+- Never two summary cards open. "Not yet" closes the card: ask what is wrong, then a new one with
+  `--new-fact "<what changed>"`. Where they answer in your window instead, first
+  `agent-fleet ask withdraw <ask-id> --reason "<why>"`.
+- Yes: the card is the record; `agent-fleet goal confirm <goal> <version>`, and start.
