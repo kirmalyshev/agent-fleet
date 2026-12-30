@@ -84,8 +84,9 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
   const actions = useActions();
   const [isOpen, setOpen] = useState(false);
   const {draft = '', files = []} = kept;
-  // Words and files stay only on a card that says `beside`, and a new board may have dropped the
-  // one the press made: every change sets it again, before the next board is read.
+  // Words and files stay only on a card that says `beside`, and a new board may have dropped the one
+  // the press made: what is typed or added here sets it in the same step (#3001), as a board drawn
+  // just before is read before this effect runs. The effect is for words another tab wrote.
   const hasWords = !!draft || files.length > 0;
   useLayoutEffect(() => {
     if (isOpen && hasWords && !kept.beside) setCard(ask.id, {beside: true});
@@ -107,7 +108,7 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
         {isOpen ? (
           <VStack gap={2} onKeyDown={sendFromField(send)}>
             <Text type="supporting" color="secondary" display="block" aria-hidden="true">Your answer</Text>
-            <Composer field={ask.id} hasNoSend onSend={send} text={{'aria-label': 'Your answer', rows: 2, onChange: event => setCard(ask.id, {draft: event.target.value})}} />
+            <Composer field={ask.id} isBeside hasNoSend onSend={send} text={{'aria-label': 'Your answer', rows: 2, onChange: event => setCard(ask.id, {beside: true, draft: event.target.value})}} />
             <Dim>{`Goes to ${short(ask.by)}, who asked. ${short(ask.to)} is told, so the question is closed for it.`}</Dim>
             <HStack gap={2} wrap="wrap">
               <Button size={size} variant="primary" label="Send" isDisabled={!composed(draft, files) || isUploading(files)} onClick={send} />

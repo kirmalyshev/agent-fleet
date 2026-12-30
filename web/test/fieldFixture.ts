@@ -2,6 +2,7 @@
 // of the tests and of the README's picture (`statsPicture.ts`). Every name and number is made up.
 import type {Field, Split} from '../src/field.ts';
 import type {Told} from '../src/freed.ts';
+import type {Did} from '../src/overview.ts';
 
 export const TODAY = '2026-03-22';
 export const DAYS = ['16', '17', '18', '19', '20', '21', '22'].map(d => `2026-03-${d}`);
@@ -59,3 +60,9 @@ export function diskOf(): Told {
   const total = cuts.reduce((n, c) => n + c.bytes, 0);
   return {since: `${DAYS[0]}T09:00:00Z`, cleanups: cuts.length, measured: {since: `${DAYS[0]}T09:00:00Z`, total, cleanups: cuts.length, per_cleanup: total / cuts.length, days: 7, per_day: total / 7, cuts}};
 }
+
+export const didOf = (): Did => ({kinds: {goals_open: 2, periods: [{
+  days: 7, tasks: 84, without_card: 76, settled: {all: 21, apart: 13}, sent_back: {all: 52, apart: 6}, hung: {all: 9, apart: 4},
+  handed: 11, closed: 38, folders: 35, goals_reached: 1, decisions: {product: 12, unnamed: 7},
+  saved: {lines: [{what: 'task', n: 76, each: 2}, {what: 'question', n: 13, each: 2}, {what: 'sent_back', n: 6, each: 2}, {what: 'hung', n: 4, each: 1}], minutes: 194},
+}]}});

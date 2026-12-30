@@ -42,7 +42,7 @@ Start more, then see the fleet:
 
 ```sh
 agent-fleet ps                         # every agent: working, idle or blocked, and for how long
-agent-fleet tui                        # one screen: agents, worktrees, tasks, findings, questions
+agent-fleet tui                        # one screen: questions, goals, agents, tasks, work, health
 agent-fleet doctor                     # what needs a look: stuck or hung agents, duplicate work,
                                        # runaway process groups, forgotten worktrees, unpushed commits
 agent-fleet doctor --comeback          # if the multiplexer's server ended now, who would come back
@@ -55,7 +55,8 @@ One of its first lines says since when this computer has a fleet. That is writte
 `fleet-since.json` in the data folder, for every instance under your account: by `setup`, or by the
 host at its first start. A restart or an update does not change it; `setup --remove` of the last
 instance ends it. A computer whose home folder is shared with another one shares the file too: the
-first of the two to start a fleet sets the time for both. No cleanup reads it yet.
+first of the two to start a fleet sets the time for both. What was there before stays
+([what the fleet leaves alone](#what-was-there-before-the-fleet)).
 
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
 an empty quota), agent-fleet reads its screen, names the cause and sends a message to the agent's
@@ -80,6 +81,10 @@ agent-fleet task done task:repo/123
 
 Agents run the same commands themselves: they claim tasks, raise blockers, ask you questions
 and message each other.
+
+A question from one agent to another (`ASK`, `QUESTION`) waits for an answer, not only for a read:
+after 10 minutes the hub rings the agent that owes it once (`STILL-WAITING`, with the command that
+answers), and later tells the one who asked, once, why none came (`UNANSWERED`).
 
 **Status:** early (0.1.0). It runs a real fleet every day, but the CLI, the config and the
 protocol can still change without notice.
@@ -664,6 +669,38 @@ the scan lifts it once the agent is proven gone. A tree the agent added with its
 not locked: the agent removes it itself. When the tree of an up agent vanishes anyway
 (`rm -rf`), its lead is told at once.
 
+### What was there before the fleet
+
+A worktree or a running program that was on the computer before the fleet stays until you say yes:
+the fleet neither removes the one nor stops the other by itself.
+
+- **A worktree** counts by when it was made, not by when it was last used: the earliest of the birth
+  of git's folder for it, that folder's `commondir` and its first reflog entry. One the fleet or an
+  agent of it made is the fleet's, whatever its times say: a record from its making stands beside it.
+  An agent that takes over a worktree of yours does not make it the fleet's.
+- **A program** counts by its start, and one that started within 10 seconds of the line counts as
+  older. After a restart of the computer your programs are new ones, and the rules for new ones hold.
+- **Clones and folders in the temporary folders** and in Claude's scratchpads count by their birth. On a
+  Mac one that keeps an older date, as unpacked files do, counts as born then, so it may stay.
+- An age nobody can read counts as older.
+- Build output and caches go as before, also in an old worktree: they can be made again.
+
+No agent is asked about such a worktree, and none can remove it with the fleet's commands, also when
+an agent took it over. It stands on the card of worktrees nobody claimed, and "give up" there is your
+yes. You remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
+deletes the files it ignores, such as `.env`. `agent-fleet dev clean` leaves old ones and names them.
+
+**A fleet from before this rule** (its `doctor` line reads "no record of when the fleet started
+here") does not know what was there before it. There nothing is protected by its age: the 3 days hold
+for every worktree. `git worktree lock` keeps one.
+
+**When the file cannot be read**, everything counts as older: no worktree is deleted and no program
+stopped, only build output, caches and the temporary files of retired agents still go. One card says
+so. `agent-fleet setup` is the way out: from then on what is there stays, and what comes later is
+cleaned up again.
+
+### Worktrees nobody owns
+
 A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
 its branch: the disk sweep and `dev clean` share this one rule. The disk sweep takes one without a
 branch in a temporary folder, and any in Claude's scratch folder, after 6 hours already, under the
@@ -890,7 +927,8 @@ inside the tree keep it as before. Nothing removes a bundle; `doctor` says their
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
-give up each. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
+give up each. One from [before the fleet](#what-was-there-before-the-fleet) goes to the card at
+once. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody.
 
 A tree a killed gate left, with tracked files deleted and its build output showing as untracked,
@@ -919,6 +957,10 @@ roots; each reports the count and bytes freed.
 
 `setup` says this in short before it starts anything. All of it:
 
+- What was on the computer before the fleet stays until the person says yes: worktrees, by when they
+  were made, and running programs, by when they started. The rules below are for what comes later. A
+  fleet from before there was this rule does not know what was there before it: there the 3 days hold
+  for every worktree, and `agent-fleet doctor` says "no record of when the fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
   3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
   program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
@@ -934,7 +976,8 @@ roots; each reports the count and bytes freed.
   alone. To keep one: run it in a terminal window that stays open, not in the background.
 - When the disk is nearly full: build caches, which fill again by themselves.
 
-[Clean up worktrees](#clean-up-worktrees) has every condition.
+[Clean up worktrees](#clean-up-worktrees) has every condition, and
+[what was there before the fleet](#what-was-there-before-the-fleet) how its age is told.
 
 ### Where saved changes are
 
@@ -957,8 +1000,12 @@ git apply <the file>.patch
 
 ### What the fleet did
 
-The Stats tab of the board draws the last 7 days (UTC), a square each, day by day, in one of four
-views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
+The Stats tab of the board covers the last 7 days (UTC). It begins with up to six boxes: the time
+saved (an estimate, see below), the questions agents settled without you, the disk space freed, the
+tasks finished, your decisions on the product, and the goals. The numbers are those of `stats
+--did`; what has not happened has no box. The sign in a box's corner says how it is counted.
+
+Below, each thing is a square, day by day, in one of four views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
 space cleared (a square is 1 GB, by project only). The first three split by team or by project; a
 team is named after the agent that leads it, and what the log does not say is "not recorded". A
 change is named by its title, else by the task its author held, else by its number. A question's
@@ -966,7 +1013,7 @@ text is there only while the Inbox lists it. Under the squares, three tiles open
 changes sent back before the merge, each task's time to its first change, and the share of tokens
 from a cheaper model. The page stores none of the rows in the browser.
 
-<img width="828" alt="The board's Stats tab in the dark theme, with invented figures: 299 changes of the last 7 days as a square each, day by day, coloured by team, and under them three tiles about attention, time and tokens" src="images/stats.png">
+<img width="828" alt="The board's Stats tab in the dark theme, with invented figures of 7 days: six boxes (time saved, attention saved, space freed, work done, your decisions, goals), and under them the changes as a square each, day by day, coloured by team" src="images/stats.png">
 
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
@@ -2058,11 +2105,20 @@ first:** an older version does not see the chat and may start a second coordinat
 
 ## Watch and steer the fleet: `agent-fleet tui`
 
-`agent-fleet tui` opens on what waits for you and refreshes every 2 s. The top line says how many
-questions wait for you and, in red, how many alarms only you can fix; everything else the fleet or
-a lead handles, and it stands under Findings. Pick a tab with `1`–`9` or `←`/`→`, move with `↑`/`↓`
-or `j`/`k`, and read the selected row's details below the list. The footer has the first keys of
-the tab; `?` shows them all, `q` quits. `Esc` goes back and never ends the screen.
+`agent-fleet tui` opens on what waits for you and refreshes every 2 s. The top line says how much
+waits for you (the number on the board's Inbox), how many goals do not move and, in red, how many
+alarms only you can fix; everything else the fleet or a lead handles, and it stands under Health.
+Pick a tab with its number or `←`/`→`, move with `↑`/`↓` or `j`/`k`, and read the selected row's
+details below the list; where a list is longer than its room, the line under it says how many more
+there are. Work and Health hold three lists each: `Tab` shows the next one. The last line has the
+keys that lead somewhere from the selected row; `?` shows them all, `q` quits.
+
+Four keys do the same on every row and in an open question: `g` goes to its goal, `p` to its
+herdr pane, `t` to its task, `o` opens it on the board. `Esc` goes back, one step for each, to the
+row you came from; a question you left is open again with your words in it. Where there is nothing
+to go to, the screen says so. `Esc` never ends the screen. Where no browser can be opened, as over
+ssh, `o` shows the address; it has no sign-in in it, so a new browser asks for one
+(`agent-fleet ui`).
 
 To answer a question: `Enter` opens it on the whole screen, `1` to `9` pick an option, `y` sends it.
 Before the `y` nothing goes out, and the line says what goes to whom; any other key sends nothing.
@@ -2083,21 +2139,26 @@ others.
 
 | Tab | Shows | Keys |
 |---|---|---|
-| 1 Inbox | The board's questions for you, in its order and words: "Blocks work" first, then the oldest, "Not urgent", "Answered", or "Approved" for an approval | `Enter` open; then `1`–`9` pick, `w` your own words, `A` approve with your words, `n` the next one, `Esc` back |
-| 2 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch | `t` send a message (`tell`), `f` focus its herdr pane, `R` set or clear its role, `H` hand it off (`handoff --to`) |
-| 3 Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
-| 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title | `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `p` / `P` add / remove a dependency |
-| 5 Findings | What `doctor` found, what only you can fix first and in red; what `proc` says of each process | `Enter` go to the agent, worktree or resource, `K` kill a hung or orphaned process (`kill`, with its own checks); the last line offers each only where it works |
-| 6 Resources | Locks the hosts report, who holds and who waits, limits, quotas | `L` add a limit, `U` remove the selected one |
-| 7 Hosts | Each machine's load, memory, free disk, and whether it is over a limit | |
-| 8 Flow | The pull requests that wait for a reviewer, oldest first, and why; each project's time from ready to merged | |
-| 9 Usage | What each agent's process tree holds, heaviest first: memory, CPU, processes, sample age; the selected row's host load, memory, swap and disk | |
-| Everywhere | | `:` run any CLI command (Tab completes), `S` spawn, `c` tell the coordinator, `o` the last command's output |
+| 1 Inbox | What waits for you, in the board's words: the questions, "Blocks work" first, then the oldest; what a goal asks (reached? new words? a wait on you, a new goal to start); the answered questions, "Approved" for an approval | `Enter` open a question; then `1`–`9` pick, `w` your own words, `A` approve with your words, `n` the next one, `Esc` back. What a goal asks is answered on the board: `o` |
+| 2 Goals | By project, in the board's order: who leads it, tasks done, when it last moved; below, when it is reached, what waits, what is blocked, the lead's last words | `Enter` its questions, `t` its tasks, `p` its lead's pane, `L` give it to a lead (`goal give`; the leads who are up stand there and `Tab` completes them) |
+| 3 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch; below, what holds the chosen one up | `Enter` or `p` its pane, `m` send a message (`tell`), `R` set or clear its role, `H` hand it off (`handoff --to`) |
+| 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title; a goal's own list (`t` on Goals) has its failed tasks too | `Enter` or `p` its owner's pane, `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `w` / `W` add / remove a task it waits for |
+| 6 Work: Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
+| 6 Work: Resources | Locks the hosts report, who holds and who waits, limits, quotas | `L` add a limit, `U` remove the selected one |
+| 6 Work: Flow | The pull requests that wait for a reviewer, oldest first, and why; each project's time from ready to merged | |
+| 7 Health: Findings | What `doctor` found, what only you can fix first and in red, with what to do about it; what `proc` says of each process | `Enter` go to the agent, worktree or resource, `K` kill a hung or orphaned process (`kill`, with its own checks); the last line offers each only where it works |
+| 7 Health: Machines | Each machine's load, memory, free disk, and whether it is over a limit | |
+| 7 Health: Usage | What each agent's process tree holds, heaviest first: memory, CPU, processes, sample age; the selected row's host load, memory, swap and disk | |
+| Everywhere | | `g` goal, `p` pane, `t` task, `o` on the board, `Esc` back, `:` run any CLI command (Tab completes), `S` spawn, `c` tell the coordinator, `O` the last command's output |
+
+The number 5 is kept for the rules of the projects.
 
 `:` runs the CLI itself, with the screen's flags, so every action writes the same events as the
 CLI, with the same checks and refusals. A command that only reads (`stats`, `doctor`, `proc`,
 `ui` …) runs at once; every other asks first, and `spawn` shows its dry run first. The keys fill
 the command line from the selected row, for you to finish and run.
+
+![The Goals tab: who leads each goal, how far it is and when it last moved](images/tui-goals.png)
 
 ![The Agents tab: what is blocked first, then who works on what](images/tui-agents.png)
 

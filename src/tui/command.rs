@@ -106,7 +106,7 @@ pub(super) fn start(
 }
 
 /// A background command ended: its last line is the outcome; a failure, a longer output or a
-/// dry run opens the whole output (`o` opens it again).
+/// dry run opens the whole output (`O` opens it again).
 pub(super) fn finished(app: &mut App, d: Done) {
     let cmd = d.args.join(" ");
     let (label, flag) = match &d.on {
@@ -142,7 +142,11 @@ pub(super) fn finished(app: &mut App, d: Done) {
 /// matches in the note line.
 pub(super) fn complete(app: &mut App, buf: &mut String, instance: &str) {
     let word = buf.rsplit(' ').next().unwrap_or("").to_string();
-    let mut all: Vec<String> = if buf.contains(' ') {
+    let to_lead = to_lead(app, buf).map(|g| who_can_lead(app, g));
+    let is_to_lead = to_lead.is_some();
+    let mut all: Vec<String> = if let Some(leads) = to_lead {
+        leads
+    } else if buf.contains(' ') {
         let s = &app.state;
         let profiles: Vec<String> = crate::fleet_config::find(instance)
             .map(|(c, _)| c.profiles.into_keys().collect())
@@ -150,6 +154,7 @@ pub(super) fn complete(app: &mut App, buf: &mut String, instance: &str) {
         (s.agents.keys().map(|a| short(a).to_string()))
             .chain([crate::event::COORDINATOR.to_string()])
             .chain(s.tasks.keys().cloned())
+            .chain(app.goals.rows.iter().map(|g| g.id.clone()))
             .chain(s.blockers.keys().cloned())
             .chain(s.limits.values().map(|l| l.name.clone()))
             .chain(
@@ -183,7 +188,8 @@ pub(super) fn complete(app: &mut App, buf: &mut String, instance: &str) {
     buf.push_str(&common);
     if all.len() == 1 {
         buf.push(' ');
-    } else {
+    } else if !is_to_lead {
+        // The leads stand there already.
         app.say(all.iter().take(12).cloned().collect::<Vec<_>>().join("  "));
     }
 }

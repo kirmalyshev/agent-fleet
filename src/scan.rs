@@ -684,6 +684,13 @@ fn covering_keeps_for_automation<'a>(
     )
 }
 
+/// Whether `pid` ran before the fleet, or may have: nothing the fleet does by itself signals it
+/// (#2968). One no longer in the table has nothing to spare.
+pub(crate) fn before_fleet(procs: &Procs, pid: u32) -> bool {
+    let p = procs.0.get(&pid);
+    p.is_some_and(|p| crate::since::here().older_program(p.started))
+}
+
 /// `keep_covers` with the automation rule: an `until`-less keep lapsed only because its
 /// owner is down still blocks automatic proof or stop.
 pub fn keep_covers_for_automation(
@@ -693,7 +700,8 @@ pub fn keep_covers_for_automation(
     pid: u32,
     now: DateTime<Utc>,
 ) -> bool {
-    !covering_keeps_for_automation(state, procs, host, pid, now).is_empty()
+    before_fleet(procs, pid)
+        || !covering_keeps_for_automation(state, procs, host, pid, now).is_empty()
 }
 
 /// Drop every scan proof a standing keep record or live cover spares after the proof has
@@ -741,6 +749,8 @@ pub fn finalize_orphan_proofs(
     // started at or after it, whatever its cwd. It carries no proof, so the reports
     // skip it, no hot-group stop can prove it killable, and a stale record clears below.
     spare_kept(state, procs, host, proved, now);
+    // Nor is what ran before the fleet, which is the person's (#2968).
+    proved.retain(|p, _| !before_fleet(procs, *p));
     serviced
 }
 
@@ -754,9 +764,10 @@ pub fn keep_protected_except(
     now: DateTime<Utc>,
     retiring: &str,
 ) -> bool {
-    covering_keeps_for_automation(state, procs, host, pid, now)
-        .iter()
-        .any(|k| k.agent != retiring)
+    before_fleet(procs, pid)
+        || covering_keeps_for_automation(state, procs, host, pid, now)
+            .iter()
+            .any(|k| k.agent != retiring)
 }
 
 /// `dir` with its symlinks resolved, as a process's cwd is reported (macOS's `/var` is
@@ -1562,6 +1573,35 @@ pub(crate) mod tests {
             vec![61],
             "a dead kept process covers nothing: {proved:?}"
         );
+    }
+
+    #[test]
+    fn a_program_from_before_the_fleet_is_no_orphan_and_is_spared_by_every_stop() {
+        let mut t = procs(&[(50, 1, 50, "server"), (60, 1, 60, "later")]);
+        let now = Utc::now();
+        t.0.get_mut(&50).unwrap().started = Some(now - chrono::Duration::hours(2));
+        t.0.get_mut(&60).unwrap().started = Some(now);
+        let s = crate::state::State::default();
+        let proved = || HashMap::from([(50, "x".to_string()), (60, "x".to_string())]);
+        let _line = crate::since::tests::fleet_was_first();
+        let mut left = proved();
+        finalize_orphan_proofs(&s, &t, "h", &mut left, now);
+        assert_eq!(left.into_keys().collect::<Vec<_>>(), [60]);
+        for (pid, old) in [(50, true), (60, false)] {
+            assert_eq!(keep_covers_for_automation(&s, &t, "h", pid, now), old);
+            assert_eq!(
+                keep_protected_except(&s, &t, "h", pid, now, "agent:h/s/a"),
+                old
+            );
+        }
+        t.0.get_mut(&60).unwrap().started = None;
+        assert!(before_fleet(&t, 60), "a start nobody can read");
+        t.0.get_mut(&60).unwrap().started = Some(now);
+        let _line = crate::since::tests::pretend(crate::since::Line::Unknown("x".into()));
+        let mut left = proved();
+        finalize_orphan_proofs(&s, &t, "h", &mut left, now);
+        assert!(left.is_empty(), "a line nobody can read: {left:?}");
+        assert!(keep_covers_for_automation(&s, &t, "h", 60, now));
     }
 
     #[test]

@@ -304,6 +304,7 @@ impl Host {
                 ),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             if !self.publish(self.presence(m)).await {
                 unsent.extend(agents.iter().map(|(a, _)| *a));

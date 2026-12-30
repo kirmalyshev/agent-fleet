@@ -386,7 +386,12 @@ fn a_coordinator_queued_for_the_hosts_limit_is_said_with_its_reason() {
 /// #2151: the lines after the yes that depend on what the person chose or has.
 #[test]
 fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
-    let Some(home) = tmux_machine() else { return };
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    // `setup` looks for the host's report for as long as it waits at all, however slow the machine.
+    let look = "AGENT_FLEET_TEST_REPORT_LOOK_S";
+    home.env.push((look, "100"));
     // A model the person chose is said.
     let file = home.at("cfg/fleet.toml");
     let machine = std::fs::read_to_string(&file).unwrap();
@@ -403,7 +408,7 @@ fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
         "{said}"
     );
     assert!(said.contains("✓ connected o/r ("), "{said}");
-    // The host started with it, and so has reported it.
+    // The host started with it, and so reports it within the look.
     let waits = "host to report";
     assert!(!said.contains(waits), "{said}");
 
@@ -418,10 +423,13 @@ fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
     let two = two.to_string_lossy().into_owned();
     let connect = ["setup", "--repo", "o/two", "--checkout", &two];
     // A host that runs reports a new repository only with its next heartbeat, and the run says that
-    // it waits. The wait is up to a minute: this run is ended at the line.
+    // it waits. The host is held still, so that no heartbeat comes before the line, where this run
+    // is ended.
+    home.stop_the_host();
     let mut run = home
         .command(env!("CARGO_BIN_EXE_agent-fleet"))
         .args(connect)
+        .env(look, "0")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -439,7 +447,7 @@ fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
     assert!(said.ends_with(line), "{said}");
     assert!(said.contains("✓ connected o/two ("), "{said}");
 
-    // One that starts reports what it has at once: nothing to wait for.
+    // One that starts reports what it has within the look: nothing to say.
     home.kill_the_host();
     let (ok, said) = home.agent_fleet(&connect);
     assert!(ok && !said.contains(waits), "{said}");

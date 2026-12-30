@@ -1,19 +1,19 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {diskOf, fieldOf, TODAY} from './fieldFixture.ts';
+import {didOf, diskOf, fieldOf, TODAY} from './fieldFixture.ts';
 import {BOARD} from './fixture.ts';
 import {fakeHub, overflow} from './harness.ts';
 
-const hub = fakeHub(path => ({'/board': BOARD, '/did/field': fieldOf(), '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
+const hub = fakeHub(path => ({'/board': BOARD, '/did': didOf(), '/did/field': fieldOf(), '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
 // A disk measured from the fifth day on.
 const measuredFrom = (day: string) => {
   const told = diskOf();
   return {...told, measured: {...told.measured!, since: `${day}T09:00:00Z`, cuts: told.measured!.cuts!.filter(c => c.day >= day)}};
 };
-const late = fakeHub(path => ({'/board': BOARD, '/did/field': fieldOf(), '/disk': measuredFrom('2026-03-20')})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
+const late = fakeHub(path => ({'/board': BOARD, '/did': didOf(), '/did/field': fieldOf(), '/disk': measuredFrom('2026-03-20')})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
 // A hub from before the route.
-const older = fakeHub(path => ({'/board': BOARD, '/disk': diskOf()})[path]);
-const bare = fakeHub(path => ({'/board': BOARD, '/did/field': {...fieldOf(), changes: []}, '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
+const older = fakeHub(path => ({'/board': BOARD, '/did': {}, '/disk': diskOf()})[path]);
+const bare = fakeHub(path => ({'/board': BOARD, '/did': didOf(), '/did/field': {...fieldOf(), changes: []}, '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
 
 for (const width of [390, 1440]) {
   test(`Stats: every view and tile fits, at ${width} px`, () =>
@@ -51,7 +51,7 @@ test('Stats: the squares are one tab stop, the arrows go between them, and none 
 test('Stats: a day before the disk was measured is not shown as nothing cleared', () =>
   late.open('#tab=stats&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
     await tab.getByRole('radio', {name: 'Disk'}).click();
-    await tab.getByText(/cleared from the disk since 20 Mar$/).waitFor();
+    await tab.getByText(/^Counted since 20 Mar\. One square is 1 GB\./).waitFor();
     assert.equal(await tab.getByRole('group', {name: /^(today|\d+ Mar): /}).count(), 3);
     assert.equal(await tab.getByText('0 GB').count(), 0);
   }));
@@ -91,4 +91,53 @@ test('Stats: with no squares nothing says to point at one', () =>
   bare.open('#tab=stats&token=good', {}, async tab => {
     await tab.getByText(/One square is one change\./).waitFor();
     assert.equal(await tab.getByText(/Point at one|Tap one/).count(), 0);
+  }));
+
+// A hub that has the squares and not yet the counts, and one on its first day.
+const uncounted = fakeHub(path => ({'/board': BOARD, '/did': {}, '/did/field': fieldOf(), '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
+
+for (const width of [390, 1440]) {
+  for (const colorScheme of ['light', 'dark'] as const) {
+    test(`Stats: six boxes, none a link, and nothing is cut, at ${width} px, ${colorScheme}`, () =>
+      hub.open('#tab=stats&token=good', {viewport: {width, height: 900}, colorScheme}, async tab => {
+        await tab.getByRole('group', {name: 'Time saved'}).waitFor();
+        for (const [name, said] of [['Time saved', /about\s*3\s*hours/], ['Attention saved', /21\s*questions settled without you/], ['Space freed', /GB/],
+          ['Work done', /84\s*tasks finished/], ['Your decisions', /12\s*about the product/], ['Goals', /1\s*closed\s*2 open/]] as const) {
+          const box = tab.getByRole('group', {name, exact: true});
+          assert.match(await box.innerText(), said);
+          assert.equal(await box.getByRole('link').count(), 0);
+        }
+        assert.deepEqual(await overflow(tab), []);
+      }));
+  }
+}
+
+test('Stats: how the time is counted opens by mouse and by key, and Escape hides it', () =>
+  hub.open('#tab=stats&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
+    const how = tab.getByRole('status').filter({hasText: /Our estimate, not measured.*76 tasks without a question to you.*2 min each.*194 min/s});
+    await tab.getByRole('group', {name: 'Time saved'}).hover();
+    await how.waitFor();
+    await tab.mouse.move(5, 5);
+    await how.waitFor({state: 'detached'});
+    // The first Tab stop of the page's own part is the sign.
+    await tab.getByRole('button', {name: /^Your decisions: how/}).focus();
+    await tab.keyboard.press('Shift+Tab');
+    await how.waitFor();
+    await tab.keyboard.press('Escape');
+    await how.waitFor({state: 'detached'});
+  }));
+
+test('Stats: on a phone a tap on the sign says how it is counted, inside the window', () =>
+  hub.open('#tab=stats&token=good', {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true}, async tab => {
+    await tab.getByRole('button', {name: 'Your decisions: how we count this'}).tap();
+    const how = tab.getByRole('status').filter({hasText: 'At least 12'});
+    await how.waitFor();
+    const at = (await how.boundingBox())!;
+    assert.ok(at.x >= 0 && at.x + at.width <= 390, JSON.stringify(at));
+  }));
+
+test('Stats: a hub that does not count them yet shows its squares and no box', () =>
+  uncounted.open('#tab=stats&token=good', {}, async tab => {
+    await tab.locator('[data-square]').first().waitFor();
+    assert.equal(await tab.getByRole('group', {name: /^(Time saved|Work done|Goals)$/}).count(), 0);
   }));

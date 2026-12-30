@@ -62,6 +62,9 @@ async fn reap(
     if !is_temporary(checkout, path) {
         return Err("no temporary gate tree".into());
     }
+    if let Some(why) = crate::sweep::before_fleet(&path.to_string_lossy()) {
+        return Err(why.to_string());
+    }
     let since = now - UNTOUCHED;
     let written = crate::sweep::newest_under(path, since).map_err(|e| e.to_string())?;
     let touched = crate::sweep::newest_touch(path).ok_or("no mtime")?;
@@ -104,6 +107,11 @@ mod tests {
             let (_d, co, tree) = tree_at(NAME, ago(9000));
             if killed {
                 kill_gate(&tree);
+            }
+            for line in crate::since::tests::sparing() {
+                let _line = crate::since::tests::pretend(line);
+                let why = reap(&co, &tree, probe, later()).await.unwrap_err();
+                assert!(why.contains("before the fleet") && tree.exists(), "{why}");
             }
             let line = reap(&co, &tree, probe, later()).await.unwrap();
             assert!(!tree.exists());
