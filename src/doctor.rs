@@ -2650,6 +2650,18 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if let Some(hold) = &h.held {
             out.push(held_finding(name, hold, h.commit.as_deref(), now));
         }
+        if let Some(n) = s.no_sandbox.get(name) {
+            out.push(finding(
+                "sandbox",
+                name,
+                format!(
+                    "the last start on it that asked for `--mode auto` had no sandbox, so such an \
+                     agent asks at each command ({}): {}",
+                    crate::agent_id::short(&n.agent),
+                    n.why
+                ),
+            ));
+        }
         if let Some(p) = h.machine.as_ref().and_then(|m| m.power)
             && p.percent <= crate::battery::LOW
             && let Some(words) = p.words()

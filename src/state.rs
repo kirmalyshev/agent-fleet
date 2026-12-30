@@ -199,6 +199,9 @@ pub struct State {
     /// The permission prompts of each agent's life (#2894).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub permission_asks: BTreeMap<String, PermissionAsks>,
+    /// Per host, the last start that asked for a sandbox it did not get (#2890).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub no_sandbox: BTreeMap<String, NoSandbox>,
     /// The last prompt each up agent's program said it was given (#2891).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prompt_said: BTreeMap<String, PromptSaid>,
@@ -2452,6 +2455,10 @@ impl State {
             Known::AgentSignal(d) if d.signal == "asked" => {
                 let tool = d.detail.as_deref().unwrap_or_default();
                 self.note_asked(&d.agent, &d.program, tool, ts);
+            }
+            // No word of a stop either (#2890).
+            Known::AgentSignal(d) if d.signal == "sandbox" => {
+                self.note_sandbox(&d.agent, d.detail.as_deref(), ts);
             }
             Known::AgentSignal(d) => {
                 if d.signal == "permission" {
