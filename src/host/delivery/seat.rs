@@ -211,6 +211,7 @@ mod tests {
         let (now, lines) = (says.clone(), sent.clone());
         // While this file is there, the look before a send gives the taken chat back.
         let (give_back, taken) = (dir.join("give-back"), crate::mux::taken::path(dir));
+        let fail_read = dir.join("fail-read");
         let (url, _) = crate::mux::serve(move |tool, args| {
             let (listed, mut read) = now.lock().unwrap().clone();
             let text = std::fs::read_to_string(&lines).unwrap_or_default();
@@ -230,6 +231,8 @@ mod tests {
                     };
                     json!({"nextCursor": null, "threads": threads})
                 }
+                // One read of the thread fails.
+                _ if std::fs::remove_file(&fail_read).is_ok() => return None,
                 _ => {
                     if args["limit"] == json!(1) && give_back.exists() {
                         std::fs::write(&taken, r#"{"version":1,"chats":[]}"#).unwrap();
@@ -511,6 +514,12 @@ mod tests {
         seat.as_object_mut().unwrap().remove("thread");
         std::fs::write(&file, seat.to_string()).unwrap();
         crate::seat::launched(dir.path(), "a", "mcp:chat").unwrap();
+        // A read that failed says nothing: not that it began, and so not that it stopped.
+        std::fs::write(dir.path().join("fail-read"), "").unwrap();
+        host.inventory().await.unwrap();
+        assert!(!dir.path().join("fail-read").exists(), "the read was made");
+        assert_eq!(host.cfg.mux.coordinator_away(), None, "one read failed");
+        host.say_held_up();
         for (status, away) in [
             ("idle", None),
             ("queued", None),

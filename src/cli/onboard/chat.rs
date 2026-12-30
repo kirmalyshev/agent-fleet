@@ -9,7 +9,7 @@ use anyhow::Result;
 
 use super::run;
 use super::stop::Halt;
-use crate::cli::coordinator_move::{NoCoordinator, Refused};
+use crate::cli::coordinator_move::{EarlierRuns, NoCoordinator, Refused};
 use crate::cli::ctx::Ctx;
 use crate::fleet_config::MuxKind;
 use crate::seat::{At, Read, Seat};
@@ -240,6 +240,16 @@ fn not_moved(why: &str) -> String {
     )
 }
 
+/// [`not_moved`] where an earlier coordinator may still run: `what` of it, and how to end it.
+fn earlier_runs(what: &str) -> String {
+    format!(
+        "  ! the coordinator did not move into T3 Code: {what}.\n\nYour fleet runs all the same, \
+         with the coordinator in herdr. Start no other coordinator.\nOnce the earlier one has \
+         ended, try again, in a terminal:  agent-fleet coordinator move --to t3code\n{}",
+        crate::seat_move::take_off()
+    )
+}
+
 fn home(data: &Path) -> bool {
     matches!(
         crate::seat::read(data),
@@ -271,8 +281,8 @@ pub(super) async fn move_in(ctx: &Ctx) -> Result<bool> {
         return Ok(false);
     }
     // Before it is noted as tried: once the earlier one has ended, the next `setup` moves it.
-    if let Some(why) = crate::cli::coordinator_move::refused_for_setup(ctx).await {
-        println!("\n{}", super::named(&not_moved(&why)));
+    if let Some(what) = crate::cli::coordinator_move::refused_for_setup(ctx).await {
+        println!("\n{}", super::named(&earlier_runs(&what)));
         return Ok(true);
     }
     run::note_chat_tried(data)?;
@@ -285,6 +295,11 @@ pub(super) async fn move_in(ctx: &Ctx) -> Result<bool> {
             Err(Halt::told(NONE_NOW, none_runs(&why)))
         }
         Err(e) if e.is::<Refused>() => Err(refused()),
+        Err(e) if e.is::<EarlierRuns>() => {
+            let what = e.downcast::<EarlierRuns>()?.0;
+            println!("{}", super::named(&earlier_runs(&what)));
+            Ok(true)
+        }
         Err(e) if home(data) => {
             println!("{}", super::named(&not_moved(&format!("{e:#}"))));
             Ok(true)

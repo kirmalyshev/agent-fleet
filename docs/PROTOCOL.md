@@ -3126,15 +3126,16 @@ coordinator` is refused with the same words. `setup`'s last test says it too.
 **A move asks for an earlier coordinator first (#2828).** The list of coordinators whose end was
 not proved (`unproved-coordinators.json`), which every start asks, is asked by `move --to t3code`
 before the yes, by `setup` before it notes that it tried, by the host right before `/exit`, and
-once more before the chat starts. One that may still run refuses the move in the list's own words,
-which name `coordinator forget`. Before `/exit` nothing has changed: the coordinator stays, and
+once more before the chat starts. One that may still run refuses the move: the list says what
+runs and what ends it, and the move that the coordinator that sits stays. Before `/exit` nothing has changed: the coordinator stays, and
 `setup` goes on with it in herdr and tries the move again at its next run. After it, no chat is
 started and the standing leads are told. The coordinator that is moved, and what its conversation
 was moved to, is not in its own way.
 
 **A new chat that has not begun.** T3 Code says `idle`, with no `latestRunId`, of a thread it has
 begun no run of. That is slow, not refused: after 20 s the move's log says so with the limit, and
-the running `move` or `setup` waits on, up to the claim's 30 minutes from the chat's start.
+the running `move` or `setup` waits on, up to the claim's 30 minutes from the chat's start. A read
+that fails or comes late says neither that it began nor that it stopped.
 
 **A new chat that stopped before its place.** One that began, and rests with nothing open and no
 claim, had its first request refused, or its turn or command failed. After 20 s of that the host says so in the move's log and

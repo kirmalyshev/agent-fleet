@@ -169,18 +169,17 @@ enum NewChat {
 }
 
 impl NewChat {
-    /// The one table: what a look at `now` makes of it. `None`: refused, as a chat that asked or
-    /// stopped has begun, and a look that says otherwise is a late one.
-    fn next(self, look: Look, now: Instant) -> Option<NewChat> {
+    /// The one table: what a look at `now` makes of it. Every move is listed, as the newer look
+    /// wins: one that another pass overtook is put right by the next, two seconds later.
+    fn next(self, look: Look, now: Instant) -> NewChat {
         match (self, look) {
-            (NewChat::Asks | NewChat::Rests { .. }, Look::NotBegun) => None,
             (NewChat::NotBegun { .. }, Look::NotBegun) | (NewChat::Rests { .. }, Look::Rests) => {
-                Some(self)
+                self
             }
-            (_, Look::NotBegun) => Some(NewChat::NotBegun { since: now }),
-            (_, Look::Rests) => Some(NewChat::Rests { since: now }),
-            (_, Look::Asks) => Some(NewChat::Asks),
-            (_, Look::Unknown) => Some(NewChat::Unknown),
+            (_, Look::NotBegun) => NewChat::NotBegun { since: now },
+            (_, Look::Rests) => NewChat::Rests { since: now },
+            (_, Look::Asks) => NewChat::Asks,
+            (_, Look::Unknown) => NewChat::Unknown,
         }
     }
 }
@@ -674,9 +673,7 @@ impl SeatSide {
         if new.0 != attempt {
             *new = (attempt, NewChat::Unknown);
         }
-        if let Some(next) = new.1.next(look, Instant::now()) {
-            new.1 = next;
-        }
+        new.1 = new.1.next(look, Instant::now());
     }
 
     /// What the chat a move has started does, while it is not yet seated and so not listed, with
@@ -699,8 +696,10 @@ impl SeatSide {
         let begun = match within_limit(t3.first_turn(thread)).await {
             Ok(Some(("blocked", _))) => return Look::Asks,
             Ok(Some((_, begun))) => begun,
-            // Not known: the look below asks again.
-            _ => true,
+            // The thread is not there: the look below does not find it either.
+            Ok(None) => true,
+            // Nothing is concluded from a read that failed or came late.
+            Err(_) => return Look::Unknown,
         };
         let claimed = match crate::seat::read(&self.data_dir) {
             Read::Seat(s) => crate::seat::claimed(&self.data_dir, &s.attempt).is_some(),
@@ -909,24 +908,23 @@ mod tests {
     }
 
     #[test]
-    fn a_new_chat_that_began_is_not_taken_back_to_one_that_has_not() {
+    fn a_new_chat_is_what_the_newest_look_says_since_the_first_that_said_so() {
         let (then, now) = (Instant::now(), Instant::now() + Duration::from_secs(9));
         let not_begun = |since| NewChat::NotBegun { since };
         let rests = |since| NewChat::Rests { since };
         for (from, look, to) in [
-            (NewChat::Unknown, Look::NotBegun, Some(not_begun(now))),
-            (NewChat::Unknown, Look::Rests, Some(rests(now))),
+            (NewChat::Unknown, Look::NotBegun, not_begun(now)),
+            (NewChat::Unknown, Look::Rests, rests(now)),
             // The time counts from the first look that found it so.
-            (not_begun(then), Look::NotBegun, Some(not_begun(then))),
-            (rests(then), Look::Rests, Some(rests(then))),
+            (not_begun(then), Look::NotBegun, not_begun(then)),
+            (rests(then), Look::Rests, rests(then)),
             // It began and stopped between two looks: the stop has its own time.
-            (not_begun(then), Look::Rests, Some(rests(now))),
-            (not_begun(then), Look::Asks, Some(NewChat::Asks)),
-            (not_begun(then), Look::Unknown, Some(NewChat::Unknown)),
-            (rests(then), Look::Asks, Some(NewChat::Asks)),
-            (NewChat::Asks, Look::Rests, Some(rests(now))),
-            (NewChat::Asks, Look::NotBegun, None),
-            (rests(then), Look::NotBegun, None),
+            (not_begun(then), Look::Rests, rests(now)),
+            (not_begun(then), Look::Asks, NewChat::Asks),
+            (not_begun(then), Look::Unknown, NewChat::Unknown),
+            (rests(then), Look::Asks, NewChat::Asks),
+            (NewChat::Asks, Look::Rests, rests(now)),
+            (rests(then), Look::NotBegun, not_begun(now)),
         ] {
             assert_eq!(from.next(look, now), to, "{from:?} {look:?}");
         }

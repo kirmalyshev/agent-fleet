@@ -393,8 +393,8 @@ impl super::Host {
             };
             // Before anything of it ends: a chat beside an earlier coordinator would be a second
             // one, and with this one gone nobody would be left in charge (#2828).
-            if let Some(why) = crate::ended::unproved::refusal_beside(data, held.as_ref()) {
-                return self.abort_move(seat, &why).await;
+            if let Some(what) = crate::ended::unproved::blocks_beside(data, held.as_ref()) {
+                return self.stay(seat, &seat_move::not_moved(&what)).await;
             }
             seat_move::update(data, &seat.attempt, |n| n.old = held.clone())?;
             // Already in the background, and the pane only views it: `/exit` would end nothing.
@@ -691,11 +691,14 @@ impl super::Host {
     }
 
     async fn abort_move(&self, seat: &Seat, why: &str) -> Result<()> {
+        let line = format!("given up, the coordinator stays where it was: {why}");
+        self.stay(seat, &line).await
+    }
+
+    /// Ends a move that touched nothing, with `line` in the log.
+    async fn stay(&self, seat: &Seat, line: &str) -> Result<()> {
         self.move_to(seat, At::Home)?;
-        say(
-            &self.cfg.data_dir,
-            &format!("given up, the coordinator stays where it was: {why}"),
-        );
+        say(&self.cfg.data_dir, line);
         self.finish(seat).await
     }
 
@@ -1417,9 +1420,8 @@ mod tests {
             assert!(fake.prompts.lock().unwrap().is_empty(), "no /exit: {log}");
             assert!(fake.closed.lock().unwrap().is_empty());
             assert_eq!(seat::read(dir.path()), Read::Missing, "given up");
-            assert!(log.contains("the coordinator stays where it was"), "{log}");
-            assert!(log.contains("no second coordinator is started"), "{log}");
-            assert!(log.contains(unproved::FORGET), "{log}");
+            let what = unproved::blocks_beside(dir.path(), None).unwrap();
+            assert_eq!(log, format!("{}\n", seat_move::not_moved(&what)));
             assert!(unproved::refusal(dir.path()).is_some(), "the note stays");
         }
     }
@@ -1502,7 +1504,7 @@ mod tests {
             };
             tokio::join!(sent, leaves).0.unwrap();
             let log = seat_move::said(dir.path());
-            assert!(!log.contains("no second coordinator"), "{log}");
+            assert!(!log.contains("is not moved"), "{log}");
             match runs_on {
                 false => assert_eq!(fake.prompts.lock().unwrap().len(), 1, "{log}"),
                 // It got as far as ending that one, which this pretend program cannot.
