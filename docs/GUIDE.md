@@ -2126,7 +2126,13 @@ task, a link to its page. A mark beside the name is that agent's state, the same
 shapes as in Panes and in the Agents and Tree tables: a spinner while it works, a question while it
 waits for a person, a check when done, a ring when idle, a triangle when stuck. A name whose agent
 has a terminal in Panes is a link to it; Alt+O on the card in focus goes to the lead's when the card
-names one and else the asker's. A Kanban card has **Open pane** for its agent. While questions are open, the browser tab's title starts with their number
+names one and else the asker's. A Kanban card has **Open pane** for its agent.
+On the board's other tabs, and on the Goals tab, an agent's name opens its pane in Panes; an agent
+with no terminal there opens its row in Agents (`#agents/<agent id>`), and the name of one that is
+not up is plain text. On Tasks and Kanban, "For: <goal>" under a task opens its goal; on Tasks the
+number of a task's blockers opens their words. On Findings a finding's subject opens that agent,
+task (`#tasks/task=<id>`), worktree (`#worktrees/<key>`) or resource (`#resources/<key>`). An
+address that names something no longer there says so. While questions are open, the browser tab's title starts with their number
 and its icon carries a dot.
 A finding only you can handle (`agent-fleet doctor`) stands as one line above the questions, and
 above every other tab but Findings, with **Open** to that finding (several: one line with their
