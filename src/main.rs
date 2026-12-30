@@ -55,6 +55,7 @@ mod host;
 mod host_loops;
 mod hostseal;
 mod hub;
+mod hub_file;
 mod idle;
 mod idle_state;
 mod job;
@@ -966,6 +967,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             tick.extend(["coordinator".into(), "tick".into()]);
             let instance = ctx.cli.instance.clone();
             let (client, hub_db) = (ctx.client()?, ctx.paths.hub_db());
+            let (dir, given) = (ctx.paths.dir.clone(), ctx.cli.hub.clone());
+            let named = instance.clone();
+            tokio::spawn(async move {
+                hub_file::keep(&Paths { dir }, &named, given.as_deref(), hub_file::AGAIN).await;
+            });
             host_loops::run(cfg, settled, client, hub_db, tick, instance).await?;
         }
         Cmd::Tui { all: false } => cli::ctx::screen(std::slice::from_ref(&ctx), 0).await?,
@@ -1506,6 +1512,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 println!("{line}");
             }
             missing.extend(since);
+            // Before the hub as well: with an old file the hub is not found.
+            if let Some((file, host)) = hub_file::old(&ctx.paths).await {
+                let at = format!("{}:{}", ctx.host_name(), ctx.paths.hub_file().display());
+                missing.push(doctor::hub_file_finding(at, &file, &host));
+            }
             let state = match ctx.state().await {
                 Ok(s) => s,
                 Err(e) => {
