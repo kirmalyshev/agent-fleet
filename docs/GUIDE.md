@@ -680,8 +680,9 @@ the fleet neither removes the one nor stops the other by itself.
 - An age nobody can read counts as older.
 - Build output and caches go as before, also in an old worktree: they can be made again.
 
-Such a worktree may stand on the card of worktrees nobody claimed ("give up" there is your yes). You
-remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
+No agent is asked about such a worktree, and none can remove it with the fleet's commands, also when
+an agent took it over. It stands on the card of worktrees nobody claimed, and "give up" there is your
+yes. You remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
 deletes the files it ignores, such as `.env`. `agent-fleet dev clean` leaves old ones and names them.
 
 **A fleet from before this rule** (its `doctor` line reads "no record of when the fleet started
@@ -921,7 +922,8 @@ inside the tree keep it as before. Nothing removes a bundle; `doctor` says their
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
-give up each. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
+give up each. One from [before the fleet](#what-was-there-before-the-fleet) goes to the card at
+once. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody.
 
 A tree a killed gate left, with tracked files deleted and its build output showing as untracked,

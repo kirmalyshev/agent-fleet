@@ -324,8 +324,8 @@ impl Ask {
     /// (#1830), cause `ownerless@<host>`, the agents its return after a crash did not bring
     /// back with nobody up to hear it (#2215), cause `comeback:<when>@<host>`, a held input box
     /// (#2566), cause `box:<agent>@<host>`, or a `since` line it cannot read (#2968), cause
-    /// `since@<host>`. The slow pass neither withdraws it nor rings it as an escalation, and it blocks no work. Only the host that raised it knows whether it still
-    /// stands.
+    /// `since@<host>`. The slow pass neither withdraws it nor rings it as an escalation, and it
+    /// blocks no work. Only the host that raised it knows whether it still stands.
     pub fn no_stall(&self) -> bool {
         self.cause.as_deref().is_some_and(|c| {
             ["cleanup:", "ownerless@", "comeback:", "box:", "since@"]

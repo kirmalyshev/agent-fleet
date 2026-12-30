@@ -698,6 +698,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                             data_dir: &host.cfg.data_dir,
                             rule: req.request.rule.is_some(),
                             given_up: None,
+                            persons_yes: false,
                             prs: &crate::retire::gh_prs,
                         };
                         (

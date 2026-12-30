@@ -1384,7 +1384,10 @@ pub async fn run(
         }
         let old: Vec<&Row> = sc.rows.iter().filter(old).collect();
         if !old.is_empty() {
-            out += &format!("  {} worktrees stay, each {before}:\n", old.len());
+            out += &match old.len() {
+                1 => format!("  1 worktree stays, it is {before}:\n"),
+                n => format!("  {n} worktrees stay, each {before}:\n"),
+            };
             for r in old {
                 out += &format!("      {}\n", r.path);
             }
@@ -3335,7 +3338,7 @@ mod tests {
         let fleet = Stub(std::sync::Mutex::new(Some(State::default())), true);
         let said = run(&fleet, &repos, Some(&no_owner()), true).await;
         assert!(
-            said.contains("worktrees stay, each from before the fleet"),
+            said.contains("1 worktree stays, it is from before the fleet"),
             "{said}"
         );
         assert!(

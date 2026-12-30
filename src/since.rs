@@ -282,12 +282,18 @@ fn asked(file: &Path) -> PathBuf {
 }
 
 /// Whether this call is the one that tells the person of a line nobody can read: once for the
-/// machine and the line, whatever starts again. `untell` takes it back.
+/// machine and the line, whatever starts again. `untell` takes it back, and so does a file that
+/// can be read again: the next time it breaks is told anew.
 fn tell_in(file: &Path, data_dir: &Path) -> bool {
     let base = file.parent().unwrap_or(file);
-    !passes_by(data_dir, base)
-        && matches!(read(file), Line::Unknown(_))
-        && std::fs::File::create_new(asked(file)).is_ok()
+    if passes_by(data_dir, base) {
+        return false;
+    }
+    if !matches!(read(file), Line::Unknown(_)) {
+        let _ = std::fs::remove_file(asked(file));
+        return false;
+    }
+    std::fs::File::create_new(asked(file)).is_ok()
 }
 
 pub(crate) fn tell(data_dir: &Path) -> bool {
@@ -641,6 +647,12 @@ pub(crate) mod tests {
         assert!(!tell_in(&file, dir.path()));
         std::fs::write(&file, "{").unwrap();
         assert!(tell_in(&file, dir.path()), "another time it broke");
+        // Readable again with nothing written by the fleet: a newer version is back.
+        std::fs::write(&file, r#"{"state":"existing"}"#).unwrap();
+        assert!(!tell_in(&file, dir.path()));
+        std::fs::write(&file, "{").unwrap();
+        assert!(tell_in(&file, dir.path()), "and broke once more");
+        assert!(!tell_in(&file, dir.path()));
     }
 
     #[test]

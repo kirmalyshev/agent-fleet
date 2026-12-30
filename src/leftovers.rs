@@ -272,14 +272,15 @@ fn gives_up(
 }
 
 /// The checks of a give-up on the host's record: the tree still has no owner and the caller may
-/// give it up. `data_dir` holds the record.
+/// give it up. `data_dir` holds the record. `Ok(true)`: the operator gave it up; without that no
+/// agent takes a tree from before the fleet.
 fn may_on_record(
     s: &State,
     host: &str,
     data_dir: &Path,
     path: &str,
     caller: Option<&str>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let tree = crate::scan::real(path);
     let file = data_dir.join("ownerless.json");
     let mut ledger: Ledger = std::fs::read_to_string(&file)
@@ -300,7 +301,11 @@ fn may_on_record(
     {
         return Err(format!("{tree} has an owner now, or is not in the scan"));
     }
-    Ok(())
+    let persons_yes = matches!(stage, Some(Stage::GivenUp { .. }));
+    match crate::retire::needs_yes(s, &tree) {
+        Some(why) if !persons_yes => Err(why),
+        _ => Ok(persons_yes),
+    }
 }
 
 /// The checks of `retire --worktree <path> --give-up` that are not the retire's own: those of
@@ -350,11 +355,12 @@ pub async fn give_up(
     let tree = crate::scan::real(path);
     // No pane is closed for a tree that stays.
     let may = match may_on_record(s, host, data_dir, &tree, caller) {
-        Ok(()) => proven_aside(&tree).await.map(drop),
+        Ok(yes) => proven_aside(&tree).await.map(|_| yes),
         Err(why) => Err(why),
     };
+    let persons_yes = matches!(may, Ok(true));
     let cleared = match may {
-        Ok(()) => crate::retire::close_idle_shells(mux, &tree).await,
+        Ok(_) => crate::retire::close_idle_shells(mux, &tree).await,
         Err(why) => Err(why),
     };
     let removable = match cleared {
@@ -386,6 +392,7 @@ pub async fn give_up(
         data_dir,
         rule: false,
         given_up: Some(&left),
+        persons_yes,
         prs: &crate::retire::gh_prs,
     };
     let done = crate::retire::run_path_after(&args, Some(&clear)).await;
@@ -709,8 +716,11 @@ fn maker_of(s: &State, path: &str) -> Option<String> {
 
 /// The likely maker of the tree at `path` in the checkout `repo` while it is up, and who to ask
 /// next: the maker's own lead, else the repository's domain lead, else whoever its tells
-/// escalate to.
+/// escalate to. Nobody for one that goes only on a person's yes: it is on the card at once.
 fn who(s: &State, path: &str, repo: &str, now: DateTime<Utc>) -> (Option<String>, Option<String>) {
+    if crate::retire::needs_yes(s, path).is_some() {
+        return (None, None);
+    }
     let maker = maker_of(s, path);
     let root = s.coordinator();
     let own = maker
@@ -1584,6 +1594,87 @@ mod tests {
         assert_eq!(may(&s), Ok(()));
         answered(&mut s, 10, "keep 1");
         assert!(may(&s).unwrap_err().contains("kept it"));
+    }
+
+    /// #2968: a tree from before the fleet, or of unknown age, is asked of no agent, and neither
+    /// the lead nor the root coordinator takes it without the operator's give up. A later one
+    /// goes as before.
+    #[tokio::test]
+    async fn a_tree_from_before_the_fleet_goes_only_when_the_operator_gave_it_up() {
+        use crate::since::tests::{fleet_was_first, pretend, sparing};
+        const LEAD: &str = "agent:h/s/lead";
+        const ROOT: &str = "agent:h/s/root";
+        let now = Utc::now();
+        // Whom a pass asks, and whether `by` gets the tree that stands at `stage`.
+        let asked = || {
+            let (d, _, tree, mut s) = nobodys_tree();
+            for (i, (agent, level)) in [(LEAD, Level::DomainLead), (ROOT, Level::RootCoordinator)]
+                .into_iter()
+                .enumerate()
+            {
+                let up = AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Working,
+                    pane: None,
+                };
+                let role = AgentRole {
+                    agent: agent.into(),
+                    level: Some(level),
+                    lead: None,
+                    domain: Some("o/co".into()),
+                };
+                for (n, body) in [Known::AgentUp(up), Known::AgentRole(role)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let id = format!("e{i}{n}");
+                    s.apply(&event(&id, 1, ActorKind::Host, body, None));
+                }
+            }
+            let repo = d.path().join("co").display().to_string();
+            let (maker, lead) = who(&s, &tree, &repo, now);
+            (d, tree, s, maker.or(lead))
+        };
+        let goes = async |stage: Stage, by: &str| {
+            let (d, tree, s, _) = asked();
+            let root = d.path().canonicalize().unwrap();
+            let mut ledger = Ledger::default();
+            ledger.trees.insert(tree.clone(), stage);
+            let text = serde_json::to_string(&ledger).unwrap();
+            std::fs::write(root.join("ownerless.json"), text).unwrap();
+            let g = Giveup {
+                request: crate::event::GiveupRequested {
+                    host: "h".into(),
+                    path: tree.clone(),
+                },
+                by: by.into(),
+                by_kind: ActorKind::Agent,
+                since: now,
+                result: None,
+                card: None,
+            };
+            let (ok, text) = answer_giveup(&s, &g, &root, None, None, now).await;
+            assert_eq!(ok, !Path::new(&tree).exists(), "{text}");
+            assert!(ok || text.contains("person's yes"), "{text}");
+            ok
+        };
+        let to_lead = || Stage::Lead {
+            to: LEAD.into(),
+            at: now,
+        };
+        let card = || Stage::Card { asked: false };
+        for line in sparing() {
+            let _line = pretend(line);
+            assert_eq!(asked().3, None);
+            assert!(!goes(to_lead(), LEAD).await && !goes(to_lead(), ROOT).await);
+            assert!(!goes(card(), ROOT).await);
+            assert!(goes(Stage::GivenUp { at: now }, ROOT).await);
+        }
+        let _line = fleet_was_first();
+        assert_eq!(asked().3.as_deref(), Some(LEAD));
+        assert!(goes(to_lead(), LEAD).await && goes(card(), ROOT).await);
     }
 
     #[test]
