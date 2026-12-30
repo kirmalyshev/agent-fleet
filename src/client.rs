@@ -1116,7 +1116,7 @@ impl Client {
     }
 
     /// The hub's own write rules, applied locally.
-    fn check(&self, e: &Envelope<Known>) -> Result<Value> {
+    pub(crate) fn check(&self, e: &Envelope<Known>) -> Result<Value> {
         let raw = serde_json::to_value(e)?;
         if let Err(r) = crate::event::parse_strict(&raw) {
             bail!("invalid event, not sent: {r:?}");

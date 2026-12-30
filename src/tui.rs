@@ -804,6 +804,7 @@ fn plan(args: Vec<String>) -> Result<Plan, String> {
         }
         _ if has("--help") || has("-h") => Plan::Read(args),
         "doctor" if !has("--apply") => Plan::Read(args),
+        "handoff" if has("--dry-run") => Plan::Read(args),
         "task" if matches!(w(1), "ls" | "show") => Plan::Read(args),
         "ask" if w(1) == "ls" => Plan::Read(args),
         "repo" if w(1) == "ls" => Plan::Read(args),
@@ -3345,6 +3346,7 @@ mod tests {
         for read in [
             "help",
             "api schema",
+            "handoff a --dry-run",
             "task add --help",
             "block -h",
             "dev ls",
