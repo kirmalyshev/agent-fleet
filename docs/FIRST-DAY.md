@@ -23,7 +23,8 @@ This page is for somebody who already works with Claude Code. You do not need to
 | **Lead** | Carries one goal, such as a new page, to its end: starts agents, answers them, has each change read. A repository may also have one standing lead for all its work. You do not need a lead for a couple of small tasks |
 | **Agent** | Does one task, in Claude Code or another coding program. It may use subagents of its own |
 
-A goal is what should be true in the end, in your words.
+A goal is what should be true in the end, in your words. A new one begins with questions to you:
+its lead asks before any work, and sums up for your yes.
 
 ```text
 Who is who, and whom do I talk to?

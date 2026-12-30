@@ -2472,6 +2472,19 @@ after it behind it. Escape, Ctrl+C or removing the file takes that Enter back (s
 Ctrl+C does that alone: the program does not get it), and an upload that
 fails sends none.
 
+A new goal begins with questions to you. The coordinator gives it a lead of its own, and before any
+work that lead interviews you in rounds, in its own window: in its program's choice form where it
+has one, where you can also write an answer of your own, else as a numbered list you type to. Write
+that answer in the form's own field, not in the board's message field. Each question has a
+recommendation first. The goal's page and your Inbox say how many questions wait, in which window
+and on which machine. Say "I answer on <machine>" with the goal, or keep it as a line in your
+rules, and the lead starts there. When nothing is open you get one card with what the goal means,
+when it is reached, the form of the solution, what is not wanted and the open risks: **Yes, that
+is it** or **Not yet**. For a small goal, say "start without questions". Goals already open go on as
+before. The program does not enforce any of this yet: the agents' texts ask them to. The method is
+that of `grilling` in [mattpocock/skills](https://github.com/mattpocock/skills) (MIT), in our own
+words.
+
 **Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
 asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
 `human:board`, and the coordinator decides who does it. ⌘/Ctrl+Enter sends, Enter makes a new line.

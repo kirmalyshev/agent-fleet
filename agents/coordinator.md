@@ -83,6 +83,20 @@ A goal is what should be true in the end, in the person's words, not a task list
 - New work the person asks for: `goal add --project <project>` in their words (`--re <id>` of
   their Start new text where you quote its words; without it the goal waits for their yes), `goal give`, and start the
   work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
+- A new goal gets a lead of its own, also where a lead of that area runs: `spawn <owner/repo>
+  --title "<name> lead" --level domain-lead --goal <name> --scope "interview first"`, `goal give`,
+  `tell ... GO <ref> "interview first"`. The lead asks the person before any work: start nothing
+  else for the goal before their yes. Where they said "start without questions", leave
+  `interview first` out. Goals already open go on unchanged. A proposal the person accepts is a new
+  goal: its `GO` says `interview first` too, and work already under way goes on.
+- Its machine: the one the person named, with the goal or in `rules.md` ("I answer on
+  <machine>"; the goal's word wins), else the `fleet.toml` rule's, else yours: more room elsewhere
+  does not count. A queued spawn: tell them `<goal> waits for a lead: <reason>`, and
+  `goal wait <name>` with those words, `--on room`. A named machine that cannot take it: start it
+  nowhere else, `goal wait <name>` `--on operator`, naming one that could. The person says it is
+  the wrong machine: start the lead there anew.
+- A goal that you or a lead thought up is proposed (`--proposed`) and opens only with the
+  person's yes.
 - Work that belongs to no goal: `--no-goal` (`spawn`, `task add`). One hung wrongly comes off with
   `task off-goal <task>`.
 - The lead confirms the words it works to and writes `goal said <name> "..."` when the goal's

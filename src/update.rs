@@ -647,11 +647,12 @@ pub fn sweep(dir: &Path, older_than: Duration) {
 /// What is compiled in from outside `src/`, a folder with its `/`. A test finds each
 /// `include_str!` and `include_bytes!` that leaves `src/` and fails on one that is not here.
 /// `programs/` holds the programs that are a file (#2018).
-const COMPILED_IN: [&str; 12] = [
+const COMPILED_IN: [&str; 13] = [
     "agents/asks-the-person.md",
     "agents/coordinator.md",
     "agents/goal-lead.md",
     "agents/implementer.md",
+    "agents/interview.md",
     "agents/project-lead.md",
     "skills/fleet/SKILL.md",
     "docs/brief.example.md",
