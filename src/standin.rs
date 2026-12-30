@@ -261,6 +261,9 @@ fn prove(
                     trial = true;
                 }
             }
+            if crate::scan::before_fleet(procs, pid) {
+                return Err(why("it ran before the fleet"));
+            }
             p.started.ok_or_else(|| why("its start cannot be read"))
         };
         match proven() {
@@ -613,6 +616,10 @@ mod tests {
         let s = stage(None, false, false);
         window(&s, &[]);
         assert!(proven(&s, &state).is_some(), "a window of its own");
+        {
+            let _line = crate::since::tests::fleet_comes_later();
+            assert!(proven(&s, &state).is_none(), "from before the fleet");
+        }
         let elsewhere = s.dir.path().join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         window(&s, &["-c", elsewhere.to_str().unwrap()]);

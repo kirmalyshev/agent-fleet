@@ -619,6 +619,9 @@ pub(crate) async fn idle_tree(
     if let Err(kept) = unowned(own, host, path, now) {
         return kept;
     }
+    if let Some(why) = crate::sweep::before_fleet(path) {
+        return Idle::Keep(why);
+    }
     let seen = match probe(tree).await {
         Ok(seen) => seen,
         Err(e) => return Idle::Keep(Keep::unproven(e)),
@@ -1129,6 +1132,8 @@ async fn scan(
             stops,
         } = judge(dir, &list, &path, own, host, here, procs);
         let reason = branch.as_deref().and_then(|b| why(b, &tip));
+        let before = || crate::sweep::before_fleet(&path).filter(|_| i > 0);
+        let block = block.or_else(|| before().map(|why| why.to_string()));
         let mut verdict = verdict(reason, block, stops);
         // A finished PR's tree goes by the rule above; any other by `idle_tree` (#1229).
         let asked = reason != Some("pr") && i > 0 && procs.is_some() && !here.starts_with(&path);
@@ -1375,6 +1380,19 @@ pub async fn run(
                 _ => {}
             }
         }
+        let before = crate::sweep::Phrase::BeforeFleet.text();
+        let old = |r: &&Row| matches!(&r.verdict, Verdict::Blocked { why } if why.contains(before));
+        let old: Vec<&Row> = sc.rows.iter().filter(old).collect();
+        if !old.is_empty() {
+            out += &format!("  {} worktrees stay, each {before}:\n", old.len());
+            for r in old {
+                out += &format!("      {}\n", r.path);
+            }
+            out += &format!(
+                "      to remove one yourself: git -C {} worktree remove <path>\n      (git keeps a worktree with uncommitted work, but deletes ignored files such as .env)\n",
+                dir.display()
+            );
+        }
         for (b, _, why) in &sc.delete {
             out += &format!("  delete {b} ({why})\n");
         }
@@ -1411,6 +1429,10 @@ pub async fn run(
             }
             let was = (r.branch.as_deref(), r.tip.as_str());
             let kept = |why: String| format!("  keep worktree {}: {why}\n", r.path);
+            if let Some(why) = crate::sweep::before_fleet(&r.path) {
+                out += &kept(why.to_string());
+                continue;
+            }
             // Read again before each step that destroys: the fetches and `gh` calls took long.
             let (mut s, mut leftover) = match recheck(fleet, dir, &r.path, was, &here).await {
                 Ok(now) => now,
@@ -3234,5 +3256,96 @@ mod tests {
                 other => panic!("named {named}: {other:?}"),
             }
         }
+    }
+
+    use crate::since::{Line, tests as since};
+
+    /// The host's sweep and `dev clean` both ask `idle_tree`.
+    #[tokio::test]
+    async fn an_idle_tree_from_before_the_fleet_stays_and_a_later_one_goes() {
+        let (_dir, repo, tree, _) = pushed();
+        const STAYS: &str = "from before the fleet";
+        {
+            let _line = since::fleet_comes_later();
+            keeps(ruled(&repo, &tree, &no_owner(), 4).await, STAYS);
+            // An agent may claim a person's tree: its mark alone proves nothing.
+            let gd = crate::scan::worktree_gitdir(&tree).unwrap();
+            std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/gone").unwrap();
+            assert!(crate::sweep::before_fleet(&tree).is_some());
+            std::fs::remove_file(gd.join(crate::scan::SPAWN_MARK)).unwrap();
+        }
+        for line in [Line::NoFile, Line::Unknown("x".into())] {
+            let _line = since::pretend(line);
+            keeps(ruled(&repo, &tree, &no_owner(), 4).await, STAYS);
+        }
+        let ready = async || {
+            matches!(
+                ruled(&repo, &tree, &no_owner(), 4).await,
+                Idle::Ready { .. }
+            )
+        };
+        assert!(ready().await, "`existing`: as before there was the line");
+        let _line = since::fleet_was_first();
+        assert!(ready().await);
+        reaped(&repo, &tree).await.unwrap();
+        assert!(!Path::new(&tree).exists());
+    }
+
+    /// Put back from a backup a tree is born anew; its first reflog entry still tells.
+    #[test]
+    fn a_tree_put_back_from_a_backup_keeps_its_age() {
+        let (_dir, _repo, tree, _) = pushed();
+        let _line = since::fleet_was_first();
+        assert!(crate::sweep::before_fleet(&tree).is_none());
+        let log = crate::scan::worktree_gitdir(&tree)
+            .unwrap()
+            .join("logs/HEAD");
+        let zero = "0".repeat(40);
+        let old = format!("{zero} {zero} A <a@b> 1700000000 +0000\tcheckout\n");
+        let now = std::fs::read_to_string(&log).unwrap();
+        std::fs::write(&log, old + &now).unwrap();
+        assert!(crate::sweep::before_fleet(&tree).is_some());
+    }
+
+    /// Whatever the line says, also when it was unknown and `setup` began anew.
+    #[test]
+    fn the_fleets_own_tree_is_known_by_its_birth_record() {
+        let (_dir, _repo, tree, _) = pushed();
+        assert!(crate::born::record(&crate::born::Birth {
+            path: tree.clone(),
+            agent: "agent:h/s/dv-1".into(),
+            session: None,
+            task: None,
+            at: Utc::now(),
+            command: None,
+        }));
+        for line in [Line::Unknown("x".into()), Line::SetUp { time: Utc::now() }] {
+            let _line = since::pretend(line);
+            assert!(crate::sweep::before_fleet(&tree).is_none());
+        }
+        let _line = since::fleet_comes_later();
+        assert!(crate::sweep::before_fleet(&tree).is_none());
+    }
+
+    #[tokio::test]
+    async fn dev_clean_names_a_tree_from_before_the_fleet_and_how_to_remove_it() {
+        let (_dir, repo, tree, _) = pushed();
+        let _line = since::fleet_comes_later();
+        let repos = [("o/r".to_string(), repo.clone())];
+        let fleet = Stub(std::sync::Mutex::new(Some(State::default())), true);
+        let said = run(&fleet, &repos, Some(&no_owner()), true).await;
+        assert!(
+            said.contains("worktrees stay, each from before the fleet"),
+            "{said}"
+        );
+        assert!(
+            said.contains(&tree) && said.contains("worktree remove <path>"),
+            "{said}"
+        );
+        assert!(
+            said.contains("such as .env") && !said.contains("--force"),
+            "{said}"
+        );
+        assert!(Path::new(&tree).exists());
     }
 }

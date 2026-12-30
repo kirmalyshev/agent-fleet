@@ -152,39 +152,27 @@ pub fn record(a: &mut Attribution, agent: &str, own: Option<&str>, toplevels: &[
     new
 }
 
-/// When `tree`'s git admin dir says it was made: its birth time, else the mtime of
-/// `commondir` — a file git writes once at creation and never touches again; the dir's own
-/// mtime shifts as files land beside it and proves nothing. `None` when neither reads.
-pub fn made_at(tree: &str) -> Option<SystemTime> {
-    let gd = crate::scan::worktree_gitdir(tree)?;
-    #[cfg(test)]
-    if let Ok(m) = std::fs::metadata(gd.join(MADE_LONG_AGO)) {
-        return m.modified().ok();
-    }
-    std::fs::metadata(&gd).ok()?.created().ok().or_else(|| {
-        std::fs::metadata(gd.join("commondir"))
-            .ok()?
-            .modified()
-            .ok()
-    })
+pub(crate) use crate::scan::made_at;
+#[cfg(test)]
+pub(crate) use crate::scan::{made_long_ago, made_then};
+
+/// Why the fleet by itself leaves the worktree at `tree` alone (#2968): it was here before the
+/// fleet, or nobody can tell. One the fleet or its agent made is known by its birth record,
+/// whatever its times say; a bare mark proves nothing, as an agent may claim a person's tree.
+pub(crate) fn before_fleet(tree: &str) -> Option<Keep> {
+    let line = crate::since::here();
+    let old = line.older(crate::scan::first_made(tree).map(Into::into))
+        && crate::born::read(tree).is_none();
+    old.then(|| Keep::quiet(Phrase::BeforeFleet.text()))
 }
 
-#[cfg(test)]
-const MADE_LONG_AGO: &str = "made-long-ago";
-
-/// For a fixture that writes its history in the past: a directory's birth cannot be set.
-#[cfg(test)]
-pub(crate) fn made_long_ago(tree: &std::path::Path) {
-    let days = Duration::from_secs(30 * 24 * 3600);
-    made_then(tree, SystemTime::now() - days);
-}
-
-/// The same for a tree made at `at`: the time of the mark's file.
-#[cfg(test)]
-pub(crate) fn made_then(tree: &std::path::Path, at: SystemTime) {
-    let gd = crate::scan::worktree_gitdir(&tree.to_string_lossy()).unwrap();
-    let mark = std::fs::File::create(gd.join(MADE_LONG_AGO)).unwrap();
-    mark.set_modified(at).unwrap();
+/// The same for a folder or file that is no linked worktree, by its birth: a program may give
+/// what it unpacks an older time of change.
+pub(crate) fn folder_before_fleet(path: &Path) -> Option<Keep> {
+    let born = std::fs::symlink_metadata(path).and_then(|m| m.created());
+    crate::since::here()
+        .older(born.ok().map(Into::into))
+        .then(|| Keep::quiet(Phrase::BeforeFleet.text()))
 }
 
 /// The stretch `agent` was last up: from its latest answered spawn's landing to `now` while it
@@ -908,6 +896,7 @@ pub(crate) enum Phrase {
     SessionLive,
     FreshLeftovers,
     KeptByName,
+    BeforeFleet,
 }
 
 impl Phrase {
@@ -935,6 +924,7 @@ impl Phrase {
             Self::SessionLive => "its session is live",
             Self::FreshLeftovers => "files git cannot judge, written under 24 h ago",
             Self::KeptByName => "a person keeps it: it holds a `keep`",
+            Self::BeforeFleet => "from before the fleet, or of unknown age",
         }
     }
 }
@@ -1342,7 +1332,10 @@ async fn reap_tree(
     let repo = crate::retire::repo_name(tree);
     let path = tree.display().to_string();
     let verdict = match judge(tree, probe, idle, pr_head).await {
-        Ok(tip) => remove_tree(tree, &tip).await.map_err(Keep::remove_failed),
+        Ok(tip) => match before_fleet(&path) {
+            None => remove_tree(tree, &tip).await.map_err(Keep::remove_failed),
+            Some(why) => Err(why),
+        },
         Err(e) => Err(e),
     };
     match verdict {
@@ -2575,7 +2568,7 @@ pub async fn sweep_scratch_clones(
             rep.keep(path, measured_size(&c).await, Keep::unproven("no mtime"));
             continue;
         };
-        if touched.elapsed().unwrap_or_default() < TREE_IDLE {
+        if touched.elapsed().unwrap_or_default() < TREE_IDLE || folder_before_fleet(&c).is_some() {
             continue;
         }
         let verdict = match probe(&c).await {
@@ -5092,6 +5085,29 @@ mod tests {
         assert!(!target.exists(), "{rep:?}");
         assert!(rep.kept.is_empty(), "{rep:?}");
         assert!(rep.freed >= 1000);
+    }
+
+    #[tokio::test]
+    async fn an_orphan_from_before_the_fleet_stays_and_a_later_one_goes() {
+        let root = tmp("orphan-before");
+        let (_, tree) = repo_with_tree(&root, "t", true);
+        old(&tree);
+        let sweep = async || {
+            let none = (Attribution::new(), set(&[]));
+            let trees = [tree.clone()];
+            sweep_orphans(&trees, &none.0, &none.1, &none.1, None, idle_probe(), no_pr).await
+        };
+        {
+            let _line = crate::since::tests::fleet_comes_later();
+            let rep = sweep().await;
+            assert!(tree.exists(), "{rep:?}");
+            assert_eq!(rep.kept[0].2, Phrase::BeforeFleet.text());
+        }
+        let _line = crate::since::tests::pretend(crate::since::Line::Since {
+            time: chrono::DateTime::UNIX_EPOCH,
+        });
+        let rep = sweep().await;
+        assert!(!tree.exists(), "{rep:?}");
     }
 
     #[tokio::test]
@@ -7908,6 +7924,26 @@ mod tests {
         };
         let free = |_: &crate::scan::Procs, _: u32| false;
         let grace = Duration::from_secs(1);
+        // It ran before the fleet: every stop of the fleet's asks, whatever proof it brings.
+        {
+            let _line = crate::since::tests::fleet_comes_later();
+            stop_leaked(vec![pid], since, &free).await;
+            let it = crate::scan::Leftover {
+                pid,
+                started: table.0[&pid].started,
+                command: "sh".into(),
+            };
+            let cwd = std::env::current_dir().unwrap();
+            let cwd = cwd.to_str().unwrap();
+            let them = [it];
+            for said in [
+                crate::scan::stop_identified_guarded(&them, grace, &free).await,
+                crate::scan::stop_guarded(&them, cwd, grace, &free).await,
+            ] {
+                assert!(said.unwrap_err().contains("before the fleet"));
+            }
+            assert!(crate::scan::alive(pid) && crate::scan::alive(child));
+        }
         assert!(
             crate::scan::stop_identified_guarded(&[other], grace, &free)
                 .await

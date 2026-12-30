@@ -280,6 +280,10 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State, own:
         eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
         return false;
     }
+    if let Some(why) = stale.as_deref().and_then(crate::sweep::before_fleet) {
+        eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
+        return false;
+    }
     eprintln!("agent-fleet host: spawn: clearing stale leftovers of {branch}");
     let _lock = stale.as_deref().map(|p| {
         crate::treelock::release_gone(checkout, p);
@@ -13207,6 +13211,26 @@ env = { API_KEY = "sk-made-up-env" }"#,
         let (ex, todo, lost, _retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
         assert!(ex.is_empty() && todo.is_empty(), "the request already ran");
+    }
+
+    #[tokio::test]
+    async fn reclaim_leaves_a_worktree_from_before_the_fleet() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path()).canonicalize().unwrap();
+        for args in [
+            &["branch", "dv-7"][..],
+            &["worktree", "add", "-q", "old", "dv-7"],
+        ] {
+            git(&co, args).await.unwrap();
+        }
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let gone = async || reclaim(&host, &co, "dv-7", &State::default(), "req1").await;
+        {
+            let _line = crate::since::tests::fleet_comes_later();
+            assert!(!gone().await && co.join("old").exists());
+        }
+        let _line = crate::since::tests::fleet_was_first();
+        assert!(gone().await && !co.join("old").exists());
     }
 
     #[tokio::test]

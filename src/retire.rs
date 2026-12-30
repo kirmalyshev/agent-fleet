@@ -2119,6 +2119,9 @@ async fn take_extra(
     if found.is_empty() {
         hidden_refuses(x).map_err(|why| why.to_string())?;
     }
+    if let Some(why) = crate::sweep::before_fleet(&p) {
+        return Err(why.to_string());
+    }
     let _lock = crate::treelock::lift(x);
     git(&main, &["worktree", "remove", "--force", &p])
         .ok_or("`git worktree remove --force` refused it")?;
@@ -10280,6 +10283,11 @@ profile = "p"
         let mut plan = no_hook(&f);
         plan.extra = &trees;
         plan.merged = &is_merged;
+        {
+            let _line = crate::since::tests::fleet_comes_later();
+            let why = take_extra(&plan, &check, None).await.unwrap_err();
+            assert!(why.contains("before the fleet") && check.exists(), "{why}");
+        }
         let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
         let _ = sleeper.kill();
         let _ = sleeper.wait();

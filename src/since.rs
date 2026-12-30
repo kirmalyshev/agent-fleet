@@ -1,7 +1,8 @@
 //! Since when this machine has a fleet (#2968): one file in the root of the data folder, for
 //! every instance on it, so that what a person had there before can be told from what the fleet
-//! made. A state machine (docs/STATE-MACHINES.md). Read by `doctor` alone so far: no cleanup and
-//! no stop asks it yet.
+//! made. A state machine (docs/STATE-MACHINES.md). What is older the fleet neither removes nor
+//! stops by itself: `here` answers for programs, `sweep::before_fleet` for worktrees and folders,
+//! and `tests/before_fleet.rs` counts the places that must ask.
 //!
 //! The machine is one user account: the folder is under its home. In doubt a thing is older than
 //! the fleet, and stays.
@@ -9,7 +10,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::client::Paths;
@@ -20,6 +21,11 @@ const FILE: &str = "fleet-since.json";
 /// The day this file came to be: a clock before it is wrong, and a line written by it would lie
 /// before things the person already had.
 const FIRST_DAY: &str = "2026-12-30T00:00:00Z";
+
+/// How close after the line a program's start still counts as before it. Linux gives a start in
+/// ticks since the boot, and the boot in whole seconds that move when the clock is set, so a
+/// start can read some seconds late.
+const START_SLACK: TimeDelta = TimeDelta::seconds(10);
 
 /// What the file says. `NoFile` and `Unknown` are read, never written.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,6 +72,9 @@ fn next(line: &Line, event: Event) -> Option<Line> {
         (L::Since { time }, E::Setup { at, .. }) if at < *time => Some(L::Since { time: at }),
         (L::NoFile | L::TakenAway { .. }, E::Host { at, .. }) => Some(L::Since { time: at }),
         (L::SetUp { time }, E::Host { .. }) => Some(L::Since { time: *time }),
+        // The way out of a line nobody can read: what is there now stays, what comes is the
+        // fleet's to clean up.
+        (L::Unknown(_), E::Setup { at, .. }) => Some(L::SetUp { time: at }),
         (L::NoFile, E::TakenAway { ran: false, .. }) => None,
         (L::NoFile | L::SetUp { .. } | L::Since { .. } | L::Existing, E::TakenAway { at, .. }) => {
             Some(L::TakenAway { time: at })
@@ -85,6 +94,11 @@ impl Line {
         }
     }
 
+    /// `older` for a program by its start time.
+    pub(crate) fn older_program(&self, started: Option<DateTime<Utc>>) -> bool {
+        self.older(started.map(|s| s - START_SLACK))
+    }
+
     fn time(&self) -> Option<DateTime<Utc>> {
         match self {
             Line::SetUp { time } | Line::Since { time } | Line::TakenAway { time } => Some(*time),
@@ -102,7 +116,9 @@ impl Line {
                 format!("setup began here on {at}, and no host has started since")
             }
             Line::Since { .. } => format!("this computer has a fleet since {at}"),
-            Line::Existing => "this computer had a fleet before the start of one was noted".into(),
+            Line::Existing => "no record of when the fleet started here, so what was here before \
+                               it cannot be told: the 3 days hold for every worktree"
+                .into(),
             Line::TakenAway { .. } => format!("the fleet was taken off this computer on {at}"),
             Line::NoFile => "not noted yet since when this computer has a fleet: the next start \
                              of the host does it"
@@ -115,13 +131,13 @@ impl Line {
     pub(crate) fn wrong(&self, now: DateTime<Utc>) -> Option<String> {
         match self {
             Line::Unknown(why) => Some(format!(
-                "{why}. While that is so, everything on this computer counts as older than the \
-                 fleet, which is to leave it alone. No cleanup asks this yet"
+                "{why}. The fleet cannot tell what was here before it, so it deletes no worktree \
+                 and stops no program by itself. Run `agent-fleet setup`"
             )),
             Line::SetUp { .. } | Line::Since { .. } if self.older(Some(now)) => Some(
                 "that time lies ahead of this computer's clock, so what is made now counts as \
-                 older than the fleet, which is to leave it alone. Once the clock is right, \
-                 `agent-fleet setup` sets it to that moment. No cleanup asks this yet"
+                 older than the fleet, which leaves it alone. Once the clock is right, \
+                 `agent-fleet setup` sets it to that moment"
                     .into(),
             ),
             _ => None,
@@ -147,6 +163,31 @@ pub(crate) fn read(file: &Path) -> Line {
         Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| unknown(&e)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Line::NoFile,
         Err(e) => unknown(&e),
+    }
+}
+
+/// The line of this machine as a cleanup or a stop reads it, right before it acts. Where a host
+/// ran and there is no file, its next start would write `existing`: that is what it reads as, so
+/// a host that could not write it goes on cleaning up.
+pub(crate) fn here() -> Line {
+    #[cfg(test)]
+    return tests::pretended();
+    #[cfg(not(test))]
+    {
+        let own = std::env::var_os("AGENT_FLEET_HOME").map(PathBuf::from);
+        match Paths::base().ok().or_else(|| own.clone()) {
+            Some(base) => seen(&base.join(FILE), own.as_deref()),
+            None => Line::Unknown("this user has no home folder".into()),
+        }
+    }
+}
+
+/// `own`: the data folder of an instance that is not under the file's folder.
+fn seen(file: &Path, own: Option<&Path>) -> Line {
+    let base = file.parent().unwrap_or(file);
+    match read(file) {
+        Line::NoFile if host_ran(base, own.unwrap_or(base)).unwrap_or(false) => Line::Existing,
+        line => line,
     }
 }
 
@@ -218,6 +259,11 @@ fn send(file: &Path, event: Event) -> Result<Line, Unwritten> {
             way_out: "set the clock".into(),
         });
     }
+    if let Line::Unknown(_) = now {
+        // A later version may still read it.
+        let aside = file.with_extension(format!("json.{}", Utc::now().format("%Y%m%d%H%M%S")));
+        std::fs::rename(file, aside).map_err(|e| failed(&e))?;
+    }
     let tmp = file.with_extension("json.tmp");
     let text = serde_json::to_vec(&new).expect("a line is JSON");
     let wrote = std::fs::File::create(&tmp)
@@ -227,7 +273,30 @@ fn send(file: &Path, event: Event) -> Result<Line, Unwritten> {
         let _ = std::fs::remove_file(&tmp);
         return Err(failed(&e));
     }
+    let _ = std::fs::remove_file(asked(file));
     Ok(new)
+}
+
+fn asked(file: &Path) -> PathBuf {
+    file.with_extension("asked")
+}
+
+/// Whether this call is the one that tells the person of a line nobody can read: once for the
+/// machine and the line, whatever starts again. `untell` takes it back.
+fn tell_in(file: &Path, data_dir: &Path) -> bool {
+    let base = file.parent().unwrap_or(file);
+    !passes_by(data_dir, base)
+        && matches!(read(file), Line::Unknown(_))
+        && std::fs::File::create_new(asked(file)).is_ok()
+}
+
+pub(crate) fn tell(data_dir: &Path) -> bool {
+    tell_in(&file(data_dir), data_dir)
+}
+
+/// The card was not sent: the next look tells it.
+pub(crate) fn untell(data_dir: &Path) {
+    let _ = std::fs::remove_file(asked(&file(data_dir)));
 }
 
 /// Whether a host has ever run on this machine: its copy of the log is in an instance's folder.
@@ -355,9 +424,47 @@ pub(crate) fn taken_away(data_dir: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+
+    thread_local! {
+        static LINE: std::cell::RefCell<Line> = const { std::cell::RefCell::new(Line::Existing) };
+    }
+
+    /// The machine a test runs on has a real line: no test reads it. Without a word of the test
+    /// it is `existing`, under which all goes by the other rules.
+    pub(super) fn pretended() -> Line {
+        LINE.with_borrow(Line::clone)
+    }
+
+    pub(crate) struct Pretend;
+
+    impl Drop for Pretend {
+        fn drop(&mut self) {
+            LINE.set(Line::Existing);
+        }
+    }
+
+    /// A fleet that is here since an hour from now: what a test makes was there before it.
+    pub(crate) fn fleet_comes_later() -> Pretend {
+        pretend(Line::Since {
+            time: Utc::now() + TimeDelta::hours(1),
+        })
+    }
+
+    /// A fleet that is here for an hour: what a test makes was made later.
+    pub(crate) fn fleet_was_first() -> Pretend {
+        pretend(Line::Since {
+            time: Utc::now() - TimeDelta::hours(1),
+        })
+    }
+
+    /// `here` answers `line` on this thread until the value is dropped.
+    pub(crate) fn pretend(line: Line) -> Pretend {
+        LINE.set(line);
+        Pretend
+    }
 
     fn t(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
@@ -411,7 +518,9 @@ mod tests {
             (Line::SetUp { .. } | Line::Since { .. } | Line::Existing, "away", _) => {
                 Some(Line::TakenAway { time: at })
             }
-            (Line::TakenAway { .. }, "setup", _) => Some(Line::SetUp { time: at }),
+            (Line::TakenAway { .. } | Line::Unknown(_), "setup", _) => {
+                Some(Line::SetUp { time: at })
+            }
             (Line::TakenAway { .. }, "host", _) => Some(Line::Since { time: at }),
             _ => None,
         };
@@ -485,11 +594,72 @@ mod tests {
             std::fs::write(&file, text).unwrap();
             let line = read(&file);
             assert!(matches!(line, Line::Unknown(_)), "{text}: {line:?}");
-            assert!(line.wrong(day(5)).unwrap().contains("leave it alone"));
-            setup_in(&file, dir.path(), day(5)).unwrap();
+            assert!(line.wrong(day(5)).unwrap().contains("agent-fleet setup"));
             host_in(&file, dir.path(), day(5)).unwrap();
             assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
         }
+    }
+
+    /// The one way out of an unknown line; a later version that wrote it reads the new one, as it
+    /// is one of the first four states, and its own is kept beside it.
+    #[test]
+    fn setup_begins_anew_from_a_line_nobody_can_read_and_keeps_the_old_one() {
+        let (dir, file) = machine();
+        host_runs_in(dir.path());
+        let later = r#"{"state":"of_a_later_version","time":"2027-01-01T09:00:00Z","more":1}"#;
+        std::fs::write(&file, later).unwrap();
+        setup_in(&file, dir.path(), day(5)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"state":"set_up","time":"2027-01-05T09:00:00.500Z"}"#
+        );
+        host_in(&file, dir.path(), day(6)).unwrap();
+        assert_eq!(read(&file), Line::Since { time: day(5) });
+        let kept = std::fs::read_dir(dir.path()).unwrap().flatten();
+        let kept: Vec<_> = kept
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter(|text| text == later)
+            .collect();
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn a_line_nobody_can_read_is_told_once_and_a_new_one_again() {
+        let (dir, file) = machine();
+        assert!(!tell_in(&file, dir.path()), "no line is no trouble");
+        std::fs::write(&file, "{").unwrap();
+        assert!(tell_in(&file, dir.path()));
+        assert!(!tell_in(&file, dir.path()), "not at each start");
+        setup_in(&file, dir.path(), day(5)).unwrap();
+        assert!(!tell_in(&file, dir.path()));
+        std::fs::write(&file, "{").unwrap();
+        assert!(tell_in(&file, dir.path()), "another time it broke");
+    }
+
+    #[test]
+    fn a_program_that_started_near_the_line_counts_as_older() {
+        let line = Line::Since { time: day(5) };
+        let after = |s| Some(day(5) + TimeDelta::seconds(s));
+        assert!(line.older_program(after(-60)) && line.older_program(after(2)));
+        assert!(line.older_program(Some(day(5) + START_SLACK)));
+        assert!(!line.older_program(Some(day(5) + START_SLACK + TimeDelta::seconds(1))));
+        assert!(line.older_program(None), "a start nobody can read");
+        assert!(!Line::Existing.older_program(None));
+    }
+
+    /// A host that could not write `existing` goes on; a machine no host ran on protects all.
+    #[test]
+    fn no_file_reads_as_existing_only_where_a_host_ran() {
+        let (dir, file) = machine();
+        assert_eq!(seen(&file, None), Line::NoFile);
+        let own = tempfile::tempdir().unwrap();
+        assert_eq!(seen(&file, Some(own.path())), Line::NoFile);
+        host_runs_in(own.path());
+        assert_eq!(seen(&file, Some(own.path())), Line::Existing);
+        host_runs_in(dir.path());
+        assert_eq!(seen(&file, None), Line::Existing);
+        std::fs::write(&file, "{").unwrap();
+        assert!(matches!(seen(&file, None), Line::Unknown(_)));
     }
 
     #[test]

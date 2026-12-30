@@ -1,0 +1,25 @@
+# Each place that removes a worktree or signals a process: module, how many, why what was here
+# before the fleet is safe from it (tests/before_fleet.rs).
+cli/kill 1 the command of a person or agent, on a pid it names
+dev 4 only what `agent-fleet dev` started itself, by its recorded start; one only asks (signal 0)
+heavy 2 a job the fleet started a moment ago
+host/quota 1 the group of the host's own child
+kill/limited 3 the command's own children, by pid and start
+main 2 a job this command started a moment ago
+merge 4 the gate tree and the group this merge made itself; two only ask (signal 0)
+merge/gate_trees 1 asks sweep::before_fleet
+mux/orca 1 carries out what spawn or a retire asks, on a tree the fleet made
+mux/t3code 3 carries out what spawn or a retire asks, on a tree the fleet made; one takes back its own
+mux/tmux 3 carries out what spawn or a retire asks, on a tree the fleet made; one takes back its own
+retire 4 an extra tree asks sweep::before_fleet; the agent's own is one the fleet made, or a person or agent named its path; the host's sweep asks before it plans; the script is worktree's and tui's
+rotate 1 only asks (signal 0)
+scan 1 only asks (signal 0)
+scan/stop 5 asks scan::before_fleet
+spawn 5 `reclaim` asks sweep::before_fleet; the rest takes back what this spawn made
+standin 1 its proof asks scan::before_fleet before each signal
+sweep 3 `reap_tree` asks; `remove_tree` is asked for by the callers listed here
+sweep/scratchpad 1 asks sweep::before_fleet
+transcripts 1 only asks (signal 0)
+tui 2 a person's key on one tree; `dev clean` asks before it comes here
+update 1 only asks (signal 0)
+worktree 2 `idle_tree` asks, read again right before both

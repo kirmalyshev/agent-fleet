@@ -201,7 +201,10 @@ pub(super) async fn remove_trees(
         let sizes = super::measured_sizes(t).await;
         let (size, repo) = (sizes.disk, crate::retire::repo_name(t));
         let gone = match judge_scratch_tree(t, pr_head).await {
-            Ok(head) => super::remove_tree(t, &head).await,
+            Ok(head) => match super::before_fleet(&t.to_string_lossy()) {
+                None => super::remove_tree(t, &head).await,
+                Some(why) => Err(why),
+            },
             Err(e) => Err(e),
         };
         if let Err(e) = gone {
@@ -276,6 +279,10 @@ pub async fn sweep_scratchpads(
         };
         if kept_by_name(&pad) {
             keep(rep, &pad, Keep::quiet(Phrase::KeptByName.text()));
+            continue;
+        }
+        if let Some(why) = super::folder_before_fleet(&pad) {
+            keep(rep, &pad, why);
             continue;
         }
         match &live {
@@ -737,6 +744,12 @@ pub(super) mod tests {
         let r = rig();
         clone_at(&r.pad.join("a"));
         clone_at(&r.pad.join("b"));
+        {
+            let _line = crate::since::tests::fleet_comes_later();
+            run(&r, idle()).await;
+            assert!(r.pad.join("a").exists() && r.pad.join("b").exists());
+        }
+        let _line = crate::since::tests::fleet_was_first();
         let rep = run(&r, idle()).await;
         assert!(!r.pad.join("a").exists() && !r.pad.join("b").exists());
         assert!(rep.kept.is_empty(), "{rep:?}");
