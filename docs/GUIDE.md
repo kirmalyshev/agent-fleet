@@ -2921,7 +2921,8 @@ any profile, and then needs `--reason` too.
    was started as a reviewer and owns no other task makes it no author. Any other reviewer started by hand
    with `agent-fleet spawn` is an ordinary implementer, and its review and verdict do not count
    until it is named. `agent-fleet spawn <owner/repo> --reviews <owner/repo>#<pr>` starts a
-   reviewer and names it in one step. The legacy `reviewer` one, spawned in the PR's repository
+   reviewer and names it in one step. One that waited in the queue starts nobody when somebody
+   else reviews that commit by then, or has reviewed it: its lead reads who. The legacy `reviewer` one, spawned in the PR's repository
    and not named, may give the verdict and nothing more, and only at the commit its task title
    names by at least 8 characters (`--title "review #<pr> at <sha>"`). Its posted review does not
    count: where the worker's profile has `review`, `merge` still waits for that reviewer.
