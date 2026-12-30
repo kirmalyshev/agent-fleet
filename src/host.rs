@@ -298,6 +298,8 @@ pub(crate) struct Host {
     /// Lists a repository's open PRs for a rule's retire (#1444): `worktree::open_heads`; a
     /// test's says none.
     pub(crate) open_heads: Mutex<OpenHeads>,
+    /// Lists the merged PRs of a branch (#2797): `retire::merged_prs`; a test's says none.
+    pub(crate) merged_prs: Mutex<Arc<crate::retire::MergedPrs>>,
     /// Per task.ended candidate: when its PRs were last looked up, and whether one kept it.
     pub(crate) pr_looked: Mutex<BTreeMap<String, (DateTime<Utc>, bool)>>,
     /// The lookup a pass left running (#2830): a later pass takes its answer.
@@ -791,6 +793,11 @@ impl Host {
             } else {
                 crate::worktree::open_heads
             })),
+            merged_prs: Mutex::new(if cfg!(test) {
+                Arc::new(|_: &str, _: &str| Ok(Vec::new()))
+            } else {
+                Arc::new(crate::retire::merged_prs)
+            }),
             pr_looked: Default::default(),
             pr_asking: Default::default(),
             handoffs_tried: Default::default(),
@@ -5670,6 +5677,116 @@ pub(crate) mod tests {
         assert_eq!(orphans(&host), 1);
         crate::watch::tell_orphans(&host, now).await;
         assert_eq!(orphans(&host), 1, "told once");
+    }
+
+    /// #2882: the hub takes the withdrawal of a card from its asker, not from a host: the pass
+    /// tells the coordinator once, writes nothing the hub refuses, and the coordinator can do it.
+    #[tokio::test]
+    async fn a_settled_orphans_card_is_told_to_its_asker_once_and_nothing_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake) = fake_host_with_hub(dir.path()).await;
+        let (co, wt) = repo_tree(&root, "review");
+        let git = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            c.args(["-c", "user.email=t@t", "-c", "user.name=t", "-C"]);
+            assert!(
+                c.arg(&wt).args(args).status().unwrap().success(),
+                "{args:?}"
+            );
+        };
+        let other = root.join("other.git");
+        let to = other.to_str().unwrap();
+        git(&["init", "-q", "--bare", to]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["checkout", "-q", "--detach"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "the PR"]);
+        git(&["push", "-q", to, "HEAD:refs/pull/7/head"]);
+        let key = format!("url.{to}.insteadOf");
+        git(&["config", &key, "https://github.com/other/lib.git"]);
+        let head = crate::worktree::git(&wt, &["rev-parse", "HEAD"]).unwrap();
+        let (head, path) = (head.trim(), wt.to_string_lossy().into_owned());
+        let key = crate::state::worktree_key("h", &path);
+        let coordinator = "agent:h/s/lead";
+        let by = |kind, id: &str| Actor {
+            kind,
+            id: id.into(),
+        };
+        let of = |v: Value| serde_json::from_value(v);
+        let tree = of(json!({
+            "host": "h", "path": path, "repo": co, "branch": null, "head": head, "unpushed": 1,
+            "dirty": 0, "files": [], "last_commit": "2026-01-01T00:00:00Z", "in_main": false,
+            "herdr": true,
+        }));
+        let tree = Known::WorktreeState(tree.unwrap());
+        let ask = serde_json::from_value(json!({
+            "question": "What do we do with them?", "options": ["push", "keep"], "context": key,
+            "rule": "deleting or irreversible", "why": "Only you decide.",
+        }));
+        let mut ask = Envelope::new(
+            by(ActorKind::Agent, coordinator),
+            "p",
+            Known::AskRaised(ask.unwrap()),
+        );
+        ask.task = Some("orphan-h-review".into());
+        let id = ask.id.clone();
+        for e in [
+            coordinator_role(coordinator),
+            Envelope::new(by(ActorKind::Host, "host:h"), "p", tree),
+            ask,
+        ] {
+            let sent = host.client.write(&e).await.unwrap();
+            assert!(matches!(sent, Sent::Accepted { .. }), "the hub takes it");
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+        // The record that names the reviewed pull request.
+        let request = serde_json::from_value(json!({
+            "name": "rv", "agent": "agent:h/s/rv", "host": "h", "session": "s", "repo": "o/r",
+            "branch": "rv", "profile": "y", "brief": "b",
+            "why": format!("agent:h/s/w READY other/lib#7 at {head}; profile x has review = \"y\""),
+        }));
+        let request = Known::SpawnRequested(request.unwrap());
+        let request = Envelope::new(by(ActorKind::Host, "host:h"), "p", request).into_event();
+        host.replica.lock().unwrap().append(&request).unwrap();
+        let told = || -> Vec<MsgSent> {
+            let view = host.view().unwrap();
+            let sent = view.events.iter().filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.reference == key => Some(m.clone()),
+                _ => None,
+            });
+            sent.collect()
+        };
+        let before = host.stats();
+        for _pass in 0..2 {
+            crate::watch::tell_orphans(&host, Utc::now()).await;
+            let told = told();
+            assert_eq!(told.len(), 1, "once: {told:?}");
+            assert_eq!((&*told[0].to, &*told[0].kind), ("coordinator", "INFO"));
+            let run = format!("agent-fleet ask withdraw {id} --reason ");
+            assert!(told[0].text.contains(&run), "{}", told[0].text);
+        }
+        let after = host.stats();
+        assert_eq!(after.write_failures, before.write_failures);
+        assert_eq!(after.spooled, before.spooled, "the hub answered");
+        // Why the host does not write it itself, and that the one it told can.
+        let withdrawn = |kind, who: &str| {
+            let w = serde_json::from_value(json!({"reason": "nothing in it is unique"}));
+            Envelope::new(by(kind, who), "p", Known::AskWithdrawn(w.unwrap())).re(&id)
+        };
+        let refused = host
+            .client
+            .write(&withdrawn(ActorKind::Host, "host:h"))
+            .await;
+        assert!(refused.unwrap_err().downcast_ref::<Refused>().is_some());
+        let taken = host
+            .client
+            .write(&withdrawn(ActorKind::Agent, coordinator))
+            .await;
+        assert!(matches!(taken.unwrap(), Sent::Accepted { .. }));
     }
 
     /// #1544: a tree gone under an up agent is named; a tree on disk, a down agent's and one a

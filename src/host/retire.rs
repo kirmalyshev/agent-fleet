@@ -1067,9 +1067,21 @@ impl Host {
         };
         let branch = crate::worktree::git(tree, &["symbolic-ref", "-q", "--short", "HEAD"])
             .filter(|b| !b.is_empty());
+        // #2882: a reviewer's tree is judged against the repository it reviewed first.
+        let slug = crate::fleet_config::slug_of(Path::new(repo));
+        let who = claim.marked.as_ref().or_else(|| claim.os.first()).cloned();
+        let asked = match ahead {
+            0 => Ok(false),
+            _ => {
+                let prs = cx.state.reviewed_prs(who.as_deref(), &tip);
+                let of = slug.as_deref().unwrap_or_default();
+                crate::retire::reviewed::proves(tree, of, prs, &tip).await
+            }
+        };
+        let in_reviewed = asked == Ok(true);
         let mut list: &[crate::worktree::Pr] = &[];
-        if ahead > 0 {
-            let Some(slug) = crate::fleet_config::slug_of(Path::new(repo)) else {
+        if ahead > 0 && !in_reviewed {
+            let Some(slug) = slug.clone() else {
                 self.keep_retired_tree(
                     rep,
                     tree,
@@ -1178,7 +1190,7 @@ impl Host {
                 .unwrap_or(false)
             }
             _ => false,
-        };
+        } || in_reviewed;
         // The tree's own dev services hold nothing back: the retire below stops them, once
         // every other check has passed (#2014).
         let protect = crate::retire::protect_for(cx.state, &self.cfg.host, None);
@@ -1201,6 +1213,10 @@ impl Host {
             &cx.procs,
             claim.after,
         ) {
+            let why = match asked {
+                Err(silent) if why.class() == crate::sweep::Class::Work => why.seen_now(silent),
+                _ => why,
+            };
             self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
                 .await;
             return;
@@ -1276,10 +1292,12 @@ impl Host {
         } else {
             Default::default()
         };
-        let slug = crate::fleet_config::slug_of(Path::new(repo));
         let merged = |tree: &Path, sha: &str| {
+            let of = slug.as_deref().unwrap_or_default();
             slug.as_deref()
                 .is_some_and(|r| crate::retire::merged_head(tree, r, sha))
+                || crate::retire::reviewed::saved(cx.state, who.as_deref(), of, tree, sha)
+                    == Some(true)
         };
         let reviewer = cx
             .state
@@ -1298,7 +1316,8 @@ impl Host {
                     .as_deref()
                     .and_then(|a| crate::state::find_spawn(cx.state, a))
             })
-            .is_some_and(crate::state::made);
+            .is_some_and(|m| cx.state.reviewer_record(m))
+            || in_reviewed;
         let decide_cmd = format!("agent-fleet retire --worktree {t}");
         // The tree's owner's claude leftovers (#443): the profile its spawn record names.
         let transcripts = cfg.as_ref().map_or_else(Vec::new, |c| {
@@ -5050,6 +5069,76 @@ mod tests {
                 .any(|(p, _, w)| p.contains("stale-wt") && w.contains("not made while it was up")),
             "{rep:?}"
         );
+    }
+
+    /// #2882: the sweep judges a reviewer's tree against the repository it reviewed: it goes,
+    /// and stays once that repository cannot be asked or a commit of its own is on top.
+    #[tokio::test]
+    async fn the_sweep_takes_a_tree_on_a_head_its_reviewed_repository_holds() {
+        for spoil in ["", "silent", "own commit"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+            // The runner's own unreadable processes are not this test's (#2875).
+            host.dead_probe
+                .set(crate::sweep::holders_only_probe)
+                .unwrap();
+            let dv = "agent:h/s/dv";
+            let (_co, wt) = repo_tree(&root, "review");
+            let git = |args: &[&str]| {
+                let mut c = std::process::Command::new("git");
+                c.args(["-c", "user.email=t@t", "-c", "user.name=t", "-C"]);
+                assert!(
+                    c.arg(&wt).args(args).status().unwrap().success(),
+                    "{args:?}"
+                );
+            };
+            let other = root.join("other.git");
+            let to = other.to_str().unwrap();
+            git(&["init", "-q", "--bare", to]);
+            git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            git(&["checkout", "-q", "--detach"]);
+            git(&["commit", "-q", "--allow-empty", "-m", "the PR"]);
+            git(&["push", "-q", to, "HEAD:refs/pull/7/head"]);
+            let key = format!("url.{to}.insteadOf");
+            git(&["config", &key, "https://github.com/other/lib.git"]);
+            let head = crate::worktree::git(&wt, &["rev-parse", "HEAD"]).unwrap();
+            let why = format!(
+                "agent:h/s/w READY other/lib#7 at {}; profile x has review = \"y\"",
+                head.trim()
+            );
+            let request = serde_json::json!({
+                "name": "rv", "agent": "agent:h/s/rv", "host": "h", "session": "s", "repo": "o/r",
+                "branch": "rv", "profile": "y", "brief": "b", "why": why,
+            });
+            let asked = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::SpawnRequested(serde_json::from_value(request).unwrap()),
+            );
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&asked.into_event())
+                .unwrap();
+            match spoil {
+                "silent" => std::fs::remove_dir_all(&other).unwrap(),
+                "own commit" => git(&["commit", "-q", "--allow-empty", "-m", "mine"]),
+                _ => {}
+            }
+            crate::sweep::mark(&wt.to_string_lossy(), dv);
+            let mut attr: crate::sweep::Attribution = BTreeMap::new();
+            attr.entry(dv.into())
+                .or_default()
+                .insert(wt.to_string_lossy().into_owned());
+            let mut rep = crate::sweep::Report::default();
+            host.reap_extras(&mut rep, &attr, &BTreeSet::new(), dv)
+                .await;
+            assert_eq!(wt.exists(), !spoil.is_empty(), "{spoil}: {rep:?}");
+        }
     }
 
     /// #442, the keep: an extra tree whose commits sit on no remote — and whose repo names

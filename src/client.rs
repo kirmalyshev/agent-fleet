@@ -385,6 +385,26 @@ impl Hubs {
     }
 }
 
+/// The hubs of a command and the one it uses, for every client it makes: one that stays open
+/// (`agent-fleet tui`) neither asks a dead address at each read nor says the same change again.
+#[derive(Default)]
+pub(crate) struct KeptHubs(std::sync::Mutex<Option<(String, std::sync::Arc<Hubs>)>>);
+
+impl KeptHubs {
+    /// Those of `list`, chosen anew once the list is another one.
+    fn of(&self, list: &str) -> std::sync::Arc<Hubs> {
+        let mut kept = self.0.lock().unwrap();
+        match &*kept {
+            Some((of, hubs)) if of == list => hubs.clone(),
+            _ => {
+                let hubs = std::sync::Arc::new(Hubs::parse(list));
+                *kept = Some((list.to_string(), hubs.clone()));
+                hubs
+            }
+        }
+    }
+}
+
 /// A hub writes its log at least this often: each host reports every minute.
 const LOG_FRESH: Duration = Duration::from_secs(10 * 60);
 
@@ -782,6 +802,14 @@ impl Client {
             before_spool_append: None,
             #[cfg(test)]
             dies_at: None,
+        }
+    }
+
+    /// `new`, with the hub in use taken from `kept` and left there.
+    pub(crate) fn keeping(kept: &KeptHubs, base: &str, token: String, spool: PathBuf) -> Self {
+        Self {
+            hubs: kept.of(base),
+            ..Self::new(base, token, spool)
         }
     }
 

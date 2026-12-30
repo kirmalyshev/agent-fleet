@@ -161,6 +161,8 @@ run git -C "$t/repo" push -q -u origin main
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 
 setup() { (cd "$t/repo" && run agent-fleet setup "$@" </dev/null); }
+# Whatever the line on the board says, the next one says where the coordinator is talked to.
+talk="Talk to the coordinator there, in the tab Panes."
 said() { grep -qF "$1" "$t/out" || { echo "setup-e2e: no \"$1\"" >&2; exit 1; }; }
 show() { echo "\$ agent-fleet setup $*"; setup "$@" >"$t/out" 2>&1 && code=0 || code=$?; cat "$t/out"; }
 exits() { [ "$code" -eq "$1" ] || { echo "setup-e2e: exit $code, not $1" >&2; exit 1; }; }
@@ -187,7 +189,7 @@ grep -q '"work-without-asking"' "$data/setup-record.json"
 grep -q '"coordinator_up"' "$data/setup-record.json"
 echo "setup-e2e: first run took $(($(date +%s) - start)) s"
 for line in "started the herdr server" "started the hub" "started the host" "connected o/r" \
-  "the host serves o/r" "the coordinator is up" "run \`agent-fleet ui\` in your own terminal"; do
+  "the coordinator is up" "run \`agent-fleet ui\` in your own terminal" "$talk"; do
   said "$line"
 done
 # What the fleet cleans up by itself is said before anything starts (#2957).
@@ -222,6 +224,7 @@ chmod +x "$t/home/.local/bin/t3"
 # Over ssh the browser here is not the person's: it does not run.
 (cd "$t/repo" && run env SSH_CONNECTION="198.51.100.4 5000 203.0.113.7 22" agent-fleet setup </dev/null) >"$t/out" 2>&1
 said "in your own terminal"
+said "$talk"
 said "The coordinator is in herdr. For a chat in T3 Code"
 [ "$(grep -cF "agent-fleet coordinator move --to t3code" "$t/out")" -eq 1 ] ||
   { echo "setup-e2e: the move is not said once" >&2; exit 1; }
@@ -236,11 +239,14 @@ said "the coordinator is up"
 if grep -qF "✓ started" "$t/out"; then echo "setup-e2e: a second run started something" >&2; exit 1; fi
 # The browser works now: the board opens, signed in, and only this once.
 said "I opened the board in your browser"
+said "$talk"
 opens 1
 grep -qE "http://127.0.0.1:$port/#(token|code)=" "$t/opened"
 if grep -qF "$(cat "$data/token")" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
 show
 exits 0
+said "setup opened it in your browser before"
+said "$talk"
 opens 1
 [ "$(panes)" -eq "$before" ]
 
@@ -407,6 +413,19 @@ nothing_yet "at the pause after a question"
 run herdr pane send-keys "$theirs_pane" enter >/dev/null
 run herdr pane wait-output "$theirs_pane" --match "the coordinator is up" --timeout 180000 >/dev/null
 for _ in $(seq 60); do [ "$(wc -l <"$t/opened")" -eq 4 ] && break; sleep 1; done
+opens 4
+run herdr pane wait-output "$theirs_pane" --match "$talk" --timeout 30000 >/dev/null
+# Over ssh, with no browser to open, a person gets the ways to the board, and the same line.
+run herdr pane run "$theirs_pane" "clear; env -u BROWSER SSH_CONNECTION='198.51.100.4 5000 203.0.113.7 22' \
+agent-fleet --instance lane setup --program claude" >/dev/null
+run herdr pane wait-output "$theirs_pane" --match "ssh -" --timeout 60000 >/dev/null
+# The line below the ways, not the last run's. The pane holds the token: nothing of it is shown.
+below() {
+  run herdr pane read "$theirs_pane" |
+    awk -v t="$talk" '/ssh -/ { ways = 1 } ways && index($0, t) { ok = 1 } END { exit !ok }'
+}
+for _ in $(seq 60); do below && break; sleep 0.5; done
+below || { echo "setup-e2e: over ssh no \"$talk\"" >&2; exit 1; }
 opens 4
 take_away lane
 run herdr workspace close "$theirs_ws" >/dev/null

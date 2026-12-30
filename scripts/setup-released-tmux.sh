@@ -121,7 +121,6 @@ start=$(date +%s)
 show --program claude --port "$port" --agreed work-without-asking
 exits 0
 said "the coordinator is up"
-said "the coordinator runs on the model \`opus\`"
 echo "setup-tmux: the coordinator is up $(($(date +%s) - start)) s after setup began"
 grep -q '^session = "fleet"$' "$config/fleet.toml"
 

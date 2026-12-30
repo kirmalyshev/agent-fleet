@@ -650,6 +650,8 @@ impl Host {
             source,
             env,
             origin: Origin::Fleet,
+            asks_nothing: crate::program::Program::of(&run.kind)
+                .is_some_and(|p| p.asking.widest(&run.args)),
             fleet_session: run.session.or_else(|| self.named_session(agent, run.pid)),
             at: Some(Utc::now()),
             kind: run.kind,

@@ -140,7 +140,11 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
             None => (false, format!("no clone of {} on this host", req.repo)),
             Some(c) => {
                 let clones = clones(state, &host.cfg.host, &c);
-                let merged = |t: &std::path::Path, sha: &str| merged_head(t, &req.repo, sha);
+                let merged = |t: &std::path::Path, sha: &str| {
+                    merged_head(t, &req.repo, sha)
+                        || super::reviewed::saved(state, Some(&req.agent), &req.repo, t, sha)
+                            == Some(true)
+                };
                 sweep(state, &clones, &req.agent, &merged).await
             }
         };
@@ -206,6 +210,7 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     // arrive between the decision and the request. The task.ended ask is re-judged on the
     // bound it was decided by — a lead tell unanswered past `idle::STALE_TELL` is not
     // waiting work for it (#913); the other rules keep the tell unbounded.
+    let by_lead = r.by.starts_with("agent:");
     let waiting = up.is_some_and(|a| {
         if ended_rule {
             // `Working` is judged below, as new work.
@@ -214,7 +219,7 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
                 agent,
                 a,
                 chrono::Utc::now(),
-                r.by.starts_with("agent:"),
+                by_lead.then_some(r.by.as_str()),
             )
             .iter()
             .any(|k| *k != crate::recommend::Keep::Working)
@@ -228,7 +233,17 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
                 .is_some_and(|t| t > r.since - crate::idle::RETIRE_AFTER)
     }) || waiting;
     if ended_rule
-        && let Some(why) = crate::idle::moved_since(state, agent, r.since, chrono::Utc::now())
+        && let Some(why) =
+            crate::idle::moved_since(state, agent, by_lead, r.since, chrono::Utc::now())
+    {
+        return Some(format!("{agent}: {why}"));
+    }
+    // #2797: what ended its work still stands. At a prompt it needs nothing that ended. One that
+    // is down (a host restarted after the pane closed) has no pane to keep: its tree's proofs decide.
+    if ended_rule
+        && up.is_some()
+        && !crate::idle::stood(state, agent, chrono::Utc::now())
+        && let Err(why) = crate::work_ended::ended(state, agent, by_lead)
     {
         return Some(format!("{agent}: {why}"));
     }
@@ -306,9 +321,12 @@ async fn before_close(host: &crate::host::Host, id: &str) -> Option<String> {
         Err(e) => return Some(format!("the fleet state cannot be read: {e:#}")),
     };
     let open = host.open_heads.lock().unwrap().clone();
+    let merged = host.merged_prs.lock().unwrap().clone();
     // It asks remotes and `gh`: off the thread that also serves every other loop (#2830).
     let (asked, of) = (view.clone(), id.to_string());
-    let kept = tokio::task::spawn_blocking(move || kept_by_pr(&asked.state, &of, open.as_ref()));
+    let kept = tokio::task::spawn_blocking(move || {
+        kept_by_pr(&asked.state, &of, open.as_ref(), merged.as_ref())
+    });
     match kept.await {
         Ok(None) => {}
         Ok(why) => return why,
@@ -356,18 +374,25 @@ fn scratch_names(host: &crate::host::Host, agent: &str) -> Result<Vec<String>, S
         .collect())
 }
 
-/// `open_pr_keeps` for the retire `id`, when an idle rule asked for it.
+/// `open_pr_keeps` for the retire `id`, when an idle rule asked for it, and for the rule of a
+/// task that ended `merged_pr_keeps`.
 fn kept_by_pr(
     state: &crate::state::State,
     id: &str,
     open: &dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>>,
+    merged: &super::MergedPrs,
 ) -> Option<String> {
+    let by_lead = state.retire(id)?.by.starts_with("agent:");
     let r = &state.retire(id)?.request;
     matches!(
         r.rule.as_deref(),
         Some(crate::state::TASK_ENDED_RULE | crate::idle::AUTO_RETIRE_RULE)
     )
     .then(|| super::open_pr_keeps(state, &r.agent, open))?
+    .or_else(|| {
+        (r.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE))
+            .then(|| super::merged_pr_keeps(state, &r.agent, by_lead, merged))?
+    })
 }
 
 fn expired(r: &crate::retire_state::Retire, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -1397,6 +1422,35 @@ mod tests {
         assert!(stale(&s, &review_rule_ask(id, now, Some("up-1"))).is_some());
     }
 
+    /// The task whose end lets `id` go.
+    fn with_ended_task(s: &mut crate::state::State, id: &str) {
+        let done = crate::event::TaskState::Completed;
+        let since = chrono::Utc::now() - chrono::Duration::hours(4);
+        let task = crate::state::task_for_test("p", "ended", done, Some(id.into()), since);
+        s.tasks.insert("task:p/ended".into(), task);
+    }
+
+    /// As `with_ended_task`, in the log.
+    fn log_ended_task(store: &crate::store::Store, agent: &str) {
+        let mut attempt = None;
+        for (ty, data) in [
+            ("task.assigned", serde_json::json!({ "agent": agent })),
+            ("task.state", serde_json::json!({ "state": "completed" })),
+        ] {
+            let body = serde_json::json!({ "type": ty, "data": data });
+            let by = crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: agent.into(),
+            };
+            let body: crate::event::Known = serde_json::from_value(body).unwrap();
+            let mut e = Envelope::new(by, "p", body).into_event();
+            (e.task, e.re) = (Some("task:p/ended".into()), attempt);
+            e.ts = chrono::Utc::now() - chrono::Duration::minutes(70);
+            store.append(&e).unwrap();
+            attempt = Some(e.id);
+        }
+    }
+
     /// #1444: the host asks GitHub again before a pane closes for a retire a task-ended rule
     /// asked; a review rule's reviewer ends with the PR open, and a person's ask is theirs.
     #[test]
@@ -1423,7 +1477,7 @@ mod tests {
             let ask =
                 crate::retire_state::Retire::requested(req, "x".into(), "p".into(), now, None);
             s.retires.insert("e".into(), ask);
-            let why = kept_by_pr(&s, "e", &down);
+            let why = kept_by_pr(&s, "e", &down, &|_, _| Ok(Vec::new()));
             assert_eq!(why.is_some(), refused, "{rule:?}: {why:?}");
         }
     }
@@ -1443,6 +1497,7 @@ mod tests {
             pane: Some("p1".into()),
         };
         wrote(&store, crate::event::Known::AgentUp(up), 2);
+        log_ended_task(&store, "agent:h/s/t-1");
         let ask: crate::event::RetireRequested = serde_json::from_value(serde_json::json!({
             "agent": "agent:h/s/t-1", "host": "h", "rule": crate::state::TASK_ENDED_RULE
         }))
@@ -1520,6 +1575,7 @@ mod tests {
         let mut s = up_in(id, "/");
         s.agents.get_mut(id).unwrap().life = "up-1".into();
         s.agents.get_mut(id).unwrap().since = now;
+        with_ended_task(&mut s, id);
         assert!(stale(&s, &asked(Some("up-1"))).is_none());
         s.agents.get_mut(id).unwrap().worked = Some(now + chrono::Duration::seconds(1));
         assert_eq!(
@@ -1561,6 +1617,7 @@ mod tests {
         let a = s.agents.get_mut(id).unwrap();
         (a.life, a.since) = ("up-1".into(), ago(180));
         s.told.insert(id.into(), ago(150));
+        with_ended_task(&mut s, id);
         assert!(stale(&s, &asked(Some("up-1"))).is_none());
         // A fresh unanswered tell still voids it.
         let mut t = s.clone();
@@ -1616,6 +1673,7 @@ mod tests {
             .into_event();
             up.ts = chrono::Utc::now() - chrono::Duration::minutes(80);
             store.append(&up).unwrap();
+            log_ended_task(&store, "agent:h/s/t-1");
             let mut ask = Envelope::new(
                 crate::event::Actor {
                     kind: crate::event::ActorKind::Host,

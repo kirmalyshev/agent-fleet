@@ -150,6 +150,7 @@ mod version;
 mod wakes;
 mod watch;
 mod whose;
+mod work_ended;
 mod worktree;
 mod writers;
 
@@ -379,7 +380,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 }
                 // What a claude the fleet widened to no questions is refused beside that.
                 let env = |k: &str| std::env::var(k).ok();
-                if let Some(msg) = kill::wide_refusal(&input, &env, &git::untrusted) {
+                if let Some(msg) = kill::wide_refusal(&input, &env, &git::untrusted, *agy) {
                     refuse(&msg);
                 }
                 let queue = paths
@@ -595,7 +596,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         // then be listed. It starts on that instance when it is listed, else on the first.
         let fleets = every_instance(&matches, &Paths::base()?)?;
         let on = fleets.iter().position(|c| c.cli.instance == cli.instance);
-        return tui::run(&fleets, on.unwrap_or(0)).await;
+        return cli::ctx::screen(&fleets, on.unwrap_or(0)).await;
     }
     // Before the context, as `setup --check`: it only looks.
     if let Cmd::Repo {
@@ -966,7 +967,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let (client, hub_db) = (ctx.client()?, ctx.paths.hub_db());
             host_loops::run(cfg, settled, client, hub_db, tick, instance).await?;
         }
-        Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
+        Cmd::Tui { all: false } => cli::ctx::screen(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
         Cmd::Dev { cmd } => {
             let read = match worktree::ownership(&ctx).await {
@@ -1643,6 +1644,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 let here = doctor::rotate_refused_here(refused, &f);
                 f.extend(here);
             }
+            let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            f.extend(doctor::digest_findings(
+                &state,
+                &ctx.host_name(),
+                dir.as_deref(),
+                now,
+            ));
             let listed = state.coordinator().is_some();
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
             f.extend(doctor::free_lead_findings(&lead_watch::offered(
