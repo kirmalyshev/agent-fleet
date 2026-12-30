@@ -11,6 +11,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::mux::view::{Broke, Fault, Proof, View};
+use crate::pane_failures::Failures;
 use crate::pane_input::{
     self, AT_PROMPT, BEHIND, Fate, Gate, Input, Sent, confirmed, printable, refused_keys, wall_ms,
 };
@@ -341,7 +342,11 @@ impl<G: Gate> Hand for Real<G> {
         until: Instant,
         free: Option<Duration>,
     ) -> Result<(), Fault> {
-        pane_input::one_try(&self.gate, &self.target, input, part, until, free).await
+        let gate = Awake {
+            gate: &self.gate,
+            began: (Instant::now(), wall_ms()),
+        };
+        pane_input::one_try(&gate, &self.target, input, part, until, free).await
     }
 
     fn new_call(&self) -> bool {
@@ -354,6 +359,40 @@ impl<G: Gate> Hand for Real<G> {
 
     fn now(&self) -> u64 {
         wall_ms()
+    }
+}
+
+/// Whether the machine slept between two looks at both clocks, or its clock was set forward.
+fn slept((then, wall): (Instant, u64), now: u64, slept: Duration) -> bool {
+    let ran = then.elapsed() + slept;
+    u128::from(now.saturating_sub(wall)) > ran.as_millis()
+}
+
+/// `gate`, and no sleep of the machine since the try began: asked right before the write.
+struct Awake<'a, G> {
+    gate: &'a G,
+    began: (Instant, u64),
+}
+
+impl<G: Gate> Gate for Awake<'_, G> {
+    async fn may(&self) -> Result<(), Fault> {
+        self.gate.may().await?;
+        match slept(self.began, wall_ms(), Times::REAL.slept) {
+            true => Err(Fault::new(Proof::Late, TOO_LATE)),
+            false => Ok(()),
+        }
+    }
+
+    fn asks_since(&self) -> Option<u64> {
+        self.gate.asks_since()
+    }
+
+    fn file(&self, file: &str) -> Option<String> {
+        self.gate.file(file)
+    }
+
+    fn failures(&self) -> &Failures {
+        self.gate.failures()
     }
 }
 
@@ -519,7 +558,11 @@ impl<H: Hand> Keeper<'_, H> {
             fate,
         };
         self.say(end.text(span));
-        self.gap.push(end);
+        // What is refused behind a gap is one entry, however much it is.
+        match self.gap.last_mut() {
+            Some(last) if last.is_followed_by(&end) => last.span.last = end.span.last,
+            _ => self.gap.push(end),
+        }
     }
 
     fn hear(&mut self, word: Word) {
@@ -608,11 +651,9 @@ impl<H: Hand> Keeper<'_, H> {
 
     /// A clock that jumped: the machine slept, and what was typed before it is refused.
     fn look_at_clocks(&mut self) {
-        let (then, wall) = self.clocks;
-        self.clocks = (Instant::now(), self.hand.now());
-        let ran = then.elapsed().as_millis() as u64;
-        let slept = self.times.slept.as_millis() as u64;
-        if self.clocks.1.saturating_sub(wall) > ran + slept {
+        let (before, now) = (self.clocks, self.hand.now());
+        self.clocks = (Instant::now(), now);
+        if slept(before, now, self.times.slept) {
             self.slept = Some(self.clocks.1);
             self.step(Event::Slept, TOO_LATE);
         }
@@ -646,6 +687,7 @@ impl<H: Hand> Keeper<'_, H> {
                 continue;
             }
             let write = self.joined(input);
+            self.look_at_clocks();
             self.write(write, words, tick).await;
         }
         if self.queue.is_empty() {
@@ -676,6 +718,10 @@ fn parts(input: &Input) -> usize {
 }
 
 impl End {
+    fn is_followed_by(&self, next: &End) -> bool {
+        self.span.last + 1 == next.span.first && self.why == next.why && self.fate == next.fate
+    }
+
     fn text(&self, span: Span) -> String {
         let mut said = refused_keys(&self.why, self.fate);
         said["from"] = span.first.into();
@@ -778,6 +824,10 @@ impl<H: Hand> Keeper<'_, H> {
                     if self.last.is_some() {
                         // It was not typed: the page sends it to the next program.
                         self.step(Event::LineGone { line }, &last_why);
+                        return;
+                    }
+                    self.look_at_clocks();
+                    if !matches!(self.page.writer(), Writer::Held { .. }) {
                         return;
                     }
                     let is_over = Instant::now() >= until || self.is_late(write.pressed);
@@ -1147,12 +1197,7 @@ mod tests {
             assert_eq!(rig.next().await, "3-3 not_sent");
             // A page that missed all of it.
             rig.comes_back().await;
-            for said in [
-                &format!("1-1 {fate}"),
-                "2-2 not_sent",
-                "3-3 not_sent",
-                "typed 3",
-            ] {
+            for said in [&format!("1-1 {fate}"), "2-3 not_sent", "typed 3"] {
                 assert_eq!(rig.next().await, *said);
             }
             rig.heard(3).await;
@@ -1183,6 +1228,56 @@ mod tests {
         assert_eq!(rig3.next().await, "2-2 not_sent");
         for rig in [rig1, rig2, rig3] {
             assert_eq!(rig.typed(), "");
+        }
+    }
+
+    /// It waited in the queue, and the look at the clocks each second had not come yet.
+    #[tokio::test]
+    async fn what_was_queued_before_a_sleep_is_not_typed_after_it() {
+        let mut rig = rig_with(
+            &[Does::Slow(30)],
+            Times {
+                tick: Duration::from_secs(600),
+                holds: Duration::from_secs(60),
+                ..TIMES
+            },
+        );
+        rig.say(1, "a").await;
+        rig.say(2, "\r").await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig.pane.jumped.store(550, Ordering::Relaxed);
+        assert_eq!(rig.next().await, "typed 1", "it was under way");
+        assert_eq!(rig.next().await, "2-2 too_late");
+        assert_eq!(rig.typed(), "a");
+    }
+
+    /// The paste, then its Enter: each once, and never one Enter without the other's end known.
+    #[tokio::test]
+    async fn a_message_is_pasted_once_and_its_enter_follows_or_is_named() {
+        for (does, said, typed) in [
+            (&[][..], "typed 1", "m\r"),
+            // The Enter could not be sent at first.
+            (&[Does::Types, Does::Unsent], "typed 1", "m\r"),
+            // A question came up over the paste.
+            (&[Does::Types, Does::Refuses], "1-1 may_have_arrived", "m"),
+            (&[Does::Refuses], "1-1 not_sent", ""),
+        ] {
+            let mut rig = rig(does);
+            let input = Input::Send {
+                text: "m".into(),
+                files: Vec::new(),
+                anyway: false,
+            };
+            let (n, pressed, kept, line) = (1, rig.pane.now(), false, rig.line);
+            let input = Numbered {
+                n,
+                pressed,
+                kept,
+                input,
+            };
+            rig.words.send(Word::Input { line, input }).await.unwrap();
+            assert_eq!(rig.next().await, said, "{does:?}");
+            assert_eq!(rig.typed(), typed, "{does:?}");
         }
     }
 

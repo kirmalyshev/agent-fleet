@@ -262,7 +262,7 @@ pub(crate) fn refused(why: &str) -> String {
 }
 
 /// What became of typed keys that are not confirmed (#2879), for a page to list them by it.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Fate {
     NotSent,
