@@ -3106,6 +3106,8 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/disk", get(get_disk))
         .route("/did", get(get_did))
         .route("/did/field", get(get_field))
+        .route("/did/names", get(get_names))
+        .route("/did/sent-back", get(get_sent_back))
         .route("/kept", get(get_kept))
         .route("/tokens", get(get_tokens))
         .route("/board", get(get_board))
@@ -4278,6 +4280,74 @@ async fn get_field(
         tally.field(&hub.state, &hub.prices, chrono::Utc::now(), days)
     });
     match answer.await {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct OfNames {
+    days: Option<u64>,
+    list: Option<crate::did::names::List>,
+}
+
+/// The logged event of an id, read beside the hub: only one kept in memory needs its lock.
+fn logged(hub: &Shared) -> anyhow::Result<impl Fn(&str) -> anyhow::Result<Option<event::Event>>> {
+    let db = hub.lock().unwrap().db.clone();
+    let own = db.as_deref().map(Store::open_readonly).transpose()?;
+    let hub = hub.clone();
+    Ok(move |id: &str| {
+        if let Some(own) = &own
+            && let Some(e) = own.event(id)?
+        {
+            return Ok(Some(e));
+        }
+        hub.lock().unwrap().store.event(id)
+    })
+}
+
+/// `GET /did/names?days=<n>&list=<list>`: what the fleet did, by name (#2725). As open as
+/// `/did/field`, and stored by no page either.
+async fn get_names(
+    AxState(hub): AxState<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<OfNames>,
+) -> Response {
+    use crate::did::names::Held;
+    let answer = read_tally(hub, move |tally, hub| {
+        // The lists are sorted, and their words read, without the lock.
+        let held = {
+            let hub = hub.lock().unwrap();
+            Held::of(&hub.state, hub.book.get())
+        };
+        let mut names = tally.names(held, chrono::Utc::now(), q.days, q.list);
+        names.titles(&hub.lock().unwrap().state);
+        names.fill(logged(hub)?)?;
+        anyhow::Ok(names)
+    });
+    match answer.await.and_then(|v| v) {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct OfChange {
+    repo: String,
+    pr: u64,
+}
+
+/// `GET /did/sent-back?repo=<owner/repo>&pr=<n>`: why that change was sent back, each `CHANGES`
+/// whole.
+async fn get_sent_back(
+    AxState(hub): AxState<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<OfChange>,
+) -> Response {
+    let answer = read_tally(hub, move |tally, hub| {
+        crate::did::names::sent_back(&tally.sent_back_by(&q.repo, q.pr), logged(hub)?)
+    });
+    match answer.await.and_then(|v| v) {
         Ok(v) => zipped_json(&headers, &v),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -7096,6 +7166,61 @@ mod tests {
             assert_eq!(got.headers()[header::CONTENT_ENCODING], "gzip", "{path}");
         }
         assert_eq!(shared.lock().unwrap().tally_reads, read);
+    }
+
+    /// #2725: the words of the lists come from the log, for a hub on a file and one in memory.
+    #[tokio::test]
+    async fn names_and_why_a_change_was_sent_back_are_read_from_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        for store in [
+            Store::open(&dir.path().join("hub.db")).unwrap(),
+            Store::memory().unwrap(),
+        ] {
+            let ago = |min: i64| chrono::Utc::now() - chrono::Duration::minutes(min);
+            let agent = |id: &str| json!({"kind": "agent", "id": id});
+            for (i, (by, ty, re, data)) in [
+                ("agent:h/s/w", "ask.raised", None, json!({"question": "Which?", "options": [], "addressee": "agent:h/s/l"})),
+                ("agent:h/s/l", "ask.answered", Some("01J00000000000000000000000"), json!({"answer": "This.", "msg": "01J"})),
+                ("agent:h/s/l", "msg.sent", None, json!({"to": "agent:h/s/w", "kind": "CHANGES", "ref": "o/r#7", "text": "Too slow."})),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut v = json!({"id": format!("01J{i:023}"), "v": 1, "ts": ago(9 - i as i64),
+                    "actor": agent(by), "project": "p", "type": ty, "data": data});
+                if let Some(re) = re {
+                    v["re"] = re.into();
+                }
+                store.append(&serde_json::from_value(v).unwrap()).unwrap();
+            }
+            let app = router(Hub::new(store).unwrap(), "tok".into());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let get = async |path: &str| {
+                let got = reqwest::Client::new().get(format!("{base}{path}"));
+                got.bearer_auth("tok").send().await.unwrap()
+            };
+            for path in ["/did/names?days=7", "/did/names?list=settled"] {
+                let names: Value = get(path).await.json().await.unwrap();
+                let row = &names["lists"]["settled"]["rows"][0];
+                assert_eq!(
+                    (&row["text"], &row["said"]),
+                    (&json!("Which?"), &json!("This.")),
+                    "{path}"
+                );
+            }
+            let why: Value = get("/did/sent-back?repo=o/r&pr=7")
+                .await
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                (&why[0]["by"], &why[0]["text"]),
+                (&json!("l"), &json!("Too slow."))
+            );
+            assert_eq!(get("/did/names?list=made_up").await.status(), 400);
+        }
     }
 
     /// #1716: `/kept` answers what the state holds of sweeps' kept items.
