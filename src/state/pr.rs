@@ -126,31 +126,52 @@ impl State {
     /// asked for the merge, each once and never `by` itself. For one that is gone, the agent that
     /// took it over, else the first lead above that is up.
     pub(crate) fn hears_late(&self, end: &crate::pr_lifecycle::PrEnded, by: &str) -> Vec<String> {
-        let up = |a: &str| self.agents.contains_key(a);
         let lead = end.lead.clone().or_else(|| {
             let author = end.ready_by.as_deref()?;
             crate::state::lead_of_agent(self, author)
         });
         let mut out: Vec<String> = Vec::new();
         for who in [lead, end.merged_by.clone()].into_iter().flatten() {
-            let mut now = who.as_str();
-            // A handoff chain ends; the bound is for a record that says otherwise.
-            for _ in 0..16 {
-                match self.superseded(now).filter(|_| !up(now)) {
-                    Some(next) => now = next,
-                    None => break,
-                }
-            }
-            if !up(now)
-                && let Some(above) = self.chain(now).into_iter().find(|a| up(a))
-            {
-                now = above;
-            }
+            let now = self.hears_for(&who);
             if now != by && !out.iter().any(|a| a == now) {
                 out.push(now.to_string());
             }
         }
         out
+    }
+
+    /// Who is told how a PR ended (#3051): whoever sent its last READY, else that one's lead. None
+    /// is told of a merge it asked for itself, nor while nobody of them is up.
+    pub(crate) fn hears_end<'a>(
+        &'a self,
+        end: &'a crate::pr_lifecycle::PrEnded,
+    ) -> Option<&'a str> {
+        let author = self.hears_for(end.ready_by.as_deref()?);
+        let who = match (self.agents.contains_key(author), &end.lead) {
+            (false, Some(lead)) => self.hears_for(lead),
+            _ => author,
+        };
+        let asked = end.merged_by.as_deref().map(|by| (by, self.hears_for(by)));
+        let own = asked.is_some_and(|(by, now)| who == by || who == now);
+        (self.agents.contains_key(who) && !own).then_some(who)
+    }
+
+    /// Who hears what was for `who`: itself while it is up, else the agent that took it over, else
+    /// the first lead above that is up.
+    fn hears_for<'a>(&'a self, who: &'a str) -> &'a str {
+        let up = |a: &str| self.agents.contains_key(a);
+        let mut now = who;
+        // A handoff chain ends; the bound is for a record that says otherwise.
+        for _ in 0..16 {
+            match self.superseded(now).filter(|_| !up(now)) {
+                Some(next) => now = next,
+                None => break,
+            }
+        }
+        if up(now) {
+            return now;
+        }
+        self.chain(now).into_iter().find(|a| up(a)).unwrap_or(now)
     }
 
     /// Who asked the fleet for the merge of `<repo>#<pr>`: the newest request that was not

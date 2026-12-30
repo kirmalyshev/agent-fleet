@@ -2901,6 +2901,9 @@ any profile, and then needs `--reason` too.
    it, except a hold (#1377): a `CHANGES` by a lead of the task or by the root, which only its
    writer or the root lifts. The author and the reviewer are told of a hold, and `merge` names
    each open `CHANGES`.
+   Whoever sent the last `READY` hears once how the PR ended, merged or closed, at which commit and
+   by which agent or outside the fleet, also in a repository with no CI (#3051); not of a merge it
+   asked for itself.
    A review or a `CHANGES` that comes after the merge does not undo it, but is not lost: it is
    kept with the PR, and the author's lead and whoever merged it are told of the findings.
    A lead or the root that sent the `READY` tell on its own PR, one no worker announced, is its

@@ -1026,6 +1026,63 @@ fn unsent(
     })
 }
 
+/// How long after its end a merge that names nobody is told: the tick may see it before the
+/// `merge.done` that says who made it.
+const MERGER_LATE: chrono::Duration = chrono::Duration::minutes(2);
+
+/// #3051: how the PR `key` ended, once, to whoever sent its last READY (`State::hears_end`), by
+/// whatever way it ended. None where that agent has a `MERGED` about it already, whoever wrote it,
+/// and none older than its tell stays in the mail, as in `ended_rings`.
+fn end_tell(
+    s: &crate::state::State,
+    spooled: &[crate::event::MsgSent],
+    key: &str,
+    end: &crate::pr_lifecycle::PrEnded,
+    now: DateTime<Utc>,
+) -> Option<crate::event::MsgSent> {
+    use crate::event::TellKind;
+    let age = now - end.at;
+    let merger_unknown = !end.closed && end.merged_by.is_none();
+    if age >= crate::state::READ_KEPT || (merger_unknown && age < MERGER_LATE) {
+        return None;
+    }
+    let who = s.hears_end(end)?;
+    let sha = &end.sha;
+    let (kind, start) = match end.closed {
+        true => (TellKind::Report.wire(), "closed without a merge"),
+        false => (TellKind::Merged.wire(), "merged at"),
+    };
+    // Told to one that is gone since, or to its lead while it was away: once is enough.
+    let told = |k: &str, r: &str, text: &str| {
+        k == kind
+            && r.eq_ignore_ascii_case(key)
+            && text.starts_with(start)
+            && text.contains(sha.as_str())
+    };
+    let mut mail = s.mail.values().map(|m| &m.msg);
+    if mail.any(|m| told(&m.kind, &m.reference, &m.text))
+        || (spooled.iter()).any(|m| told(&m.kind, &m.reference, &m.text))
+    {
+        return None;
+    }
+    let at = end.at.format("%Y-%m-%d %H:%M");
+    let of = match end.ready_by.as_deref() {
+        Some(author) if author != who => format!("; its READY was {author}'s"),
+        _ => String::new(),
+    };
+    let text = match (end.closed, &end.merged_by) {
+        (true, _) => format!("{start} at {sha} ({at} UTC){of}"),
+        (false, Some(by)) => format!("{start} {sha} by {by} ({at} UTC){of}"),
+        (false, None) => format!("{start} {sha} outside the fleet ({at} UTC){of}"),
+    };
+    // Any `MERGED` of this PR in its mail says it, in whatever words.
+    let about = match end.closed {
+        true => (start, sha.as_str()),
+        false => ("", ""),
+    };
+    unsent(s, spooled, (who, kind, key), about, text)
+}
+
 /// #2830: what a merged PR still tells: a review with findings, or a CHANGES, that came too late
 /// to hold the merge. One tell per reviewer and sha to each of `State::hears_late`, `CHANGES`, not
 /// repeated as `changes_rings` does not. None for one older than its tell stays in the mail: that
@@ -1042,6 +1099,8 @@ pub fn ended_rings(
         let PrLifecycle::Ended(end) = life else {
             continue;
         };
+        let known = [spooled, &out].concat();
+        out.extend(end_tell(s, &known, key, end, now));
         for post in &end.late {
             let word = match post.word {
                 LateWord::Changes => "CHANGES".to_string(),
@@ -1892,6 +1951,108 @@ mod tests {
         Snapshot::fleet_with_limits(s, &crate::state::Limits::default(), at())
     }
 
+    /// #3051: whoever sent the last READY hears once how the PR ended, by whatever way, but not of
+    /// a merge it asked for itself.
+    #[test]
+    fn whoever_sent_ready_hears_once_how_the_pr_ended() {
+        const SHA: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        let [dv, lead, root] = ["agent:h/s/dv", "agent:h/s/lead", "agent:h/s/root"];
+        type S = crate::state::State;
+        let apply = |s: &mut S, who: &str, ty: &str, v: serde_json::Value, min| {
+            let e = serde_json::json!({
+                "id": ulid::Ulid::new().to_string(), "v": 1, "type": ty, "project": "p",
+                "ts": at() + chrono::Duration::minutes(min),
+                "actor": { "kind": who.split(':').next().unwrap(), "id": who }, "data": v,
+            });
+            s.apply(&serde_json::from_value(e).unwrap());
+        };
+        // `author` sent READY; the PR ends at minute 5.
+        let ended = |author: &str, by: Option<&str>, state: &str| {
+            let mut s = base_state();
+            for (who, level, over) in [
+                (lead, "domain-lead", Some(root)),
+                (root, "root-coordinator", None),
+                (dv, "implementer", Some(lead)),
+            ] {
+                let role = serde_json::json!({ "agent": who, "level": level, "lead": over });
+                apply(&mut s, "host:h", "agent.role", role, 0);
+                let up = serde_json::json!({ "agent": who, "host": "h", "state": "idle" });
+                apply(&mut s, "host:h", "agent.up", up, 0);
+            }
+            let ready = serde_json::json!({ "to": root, "kind": "READY", "ref": "o/r#7",
+                "text": format!("done {SHA}") });
+            apply(&mut s, author, "msg.sent", ready, 1);
+            match by {
+                Some(by) => {
+                    let done = serde_json::json!({ "repo": "o/r", "pr": 7, "sha": SHA,
+                        "commit": "m" });
+                    apply(&mut s, by, "merge.done", done, 5);
+                }
+                None => {
+                    let seen = serde_json::json!({ "repo": "o/r", "pr": 7, "state": state,
+                        "head": SHA });
+                    apply(&mut s, "host:h", "pr.state", seen, 5);
+                }
+            }
+            s
+        };
+        let now = at() + chrono::Duration::minutes(20);
+        let said = |s: &S| -> Vec<(String, String, String)> {
+            let tells = ended_rings(s, &[], now).into_iter();
+            tells.map(|m| (m.to, m.kind, m.text)).collect()
+        };
+        let on = (at() + chrono::Duration::minutes(5)).format("%Y-%m-%d %H:%M");
+        let merged = |to: &str, words: &str| {
+            let text = format!("merged at {SHA} {words}");
+            vec![(to.to_string(), "MERGED".to_string(), text)]
+        };
+
+        // A lead's own PR, merged on the forge: one MERGED, and none at the next poll.
+        let mut s = ended(lead, None, "merged");
+        let outside = format!("outside the fleet ({on} UTC)");
+        assert_eq!(said(&s), merged(lead, &outside));
+        let told = ended_rings(&s, &[], now);
+        assert!(ended_rings(&s, &told, now).is_empty(), "in the spool");
+        let first = serde_json::to_value(&told[0]).unwrap();
+        apply(&mut s, "host:h", "msg.sent", first, 21);
+        assert!(said(&s).is_empty(), "in the mail");
+        // Seen before the word of who merged it: a moment is given for that.
+        let s = ended(lead, None, "merged");
+        let soon = at() + chrono::Duration::minutes(6);
+        assert!(ended_rings(&s, &[], soon).is_empty());
+        // An update rings for no old one.
+        let old = at() + chrono::Duration::minutes(5) + crate::state::READ_KEPT;
+        assert!(ended_rings(&s, &[], old).is_empty());
+
+        // By an agent: its author hears it, and nobody of its own merge.
+        let s = ended(dv, Some(lead), "");
+        assert_eq!(said(&s), merged(dv, &format!("by {lead} ({on} UTC)")));
+        assert!(said(&ended(lead, Some(lead), "")).is_empty());
+        // The author is gone: its lead, unless that one merged it.
+        let mut s = ended(dv, Some(root), "");
+        s.agents.remove(dv);
+        let of = format!("by {root} ({on} UTC); its READY was {dv}'s");
+        assert_eq!(said(&s), merged(lead, &of));
+        // Told to the lead, the author that is back is not told again.
+        let told = ended_rings(&s, &[], now);
+        let back = ended(dv, Some(root), "");
+        assert!(ended_rings(&back, &told, now).is_empty());
+        let mut s = ended(dv, Some(lead), "");
+        s.agents.remove(dv);
+        assert!(said(&s).is_empty());
+        // Somebody said it by hand, in other words.
+        let mut s = ended(dv, Some(lead), "");
+        let by_hand = serde_json::json!({ "to": dv, "kind": "MERGED", "ref": "o/r#7",
+            "text": "thanks, it is in" });
+        apply(&mut s, lead, "msg.sent", by_hand, 6);
+        assert!(said(&s).is_empty());
+
+        // Closed without a merge.
+        let s = ended(dv, None, "closed");
+        let text = format!("closed without a merge at {SHA} ({on} UTC)");
+        assert_eq!(said(&s), [(dv.into(), "REPORT".into(), text)]);
+    }
+
     /// #2830: a review or a CHANGES after the merge is told once, to the author's lead and to who
     /// merged; the state is built from the events, as the hub builds it.
     #[test]
@@ -1939,6 +2100,12 @@ mod tests {
         let now = at() + chrono::Duration::minutes(20);
         let to = |tells: &[crate::event::MsgSent]| -> Vec<String> {
             tells.iter().map(|m| m.to.clone()).collect()
+        };
+        // How the PR ended is a tell of its own (#3051).
+        let ended_rings = |s: &crate::state::State, spooled: &[crate::event::MsgSent], now| {
+            let mut tells = ended_rings(s, spooled, now);
+            tells.retain(|m| m.kind == "CHANGES");
+            tells
         };
 
         let mut s = merged(merger);
