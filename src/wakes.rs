@@ -22,8 +22,7 @@ pub enum Outcome {
     /// Never sent: a 0 GB sweep INFO, a SLOW before 30 minutes, a task-ended FYI or the
     /// dead letter of an FYI (rules c and d).
     Dropped,
-    /// Wakes the root at once: BLOCKED, ASK, the merge brake (STOP, HOLD) and a human's tell
-    /// (rule b).
+    /// Wakes the root at once: what `State::digest_bypass` lets through (rule b).
     Direct,
     /// Waits in the root's one digest per window (rule b).
     Digested,
@@ -168,7 +167,7 @@ fn outcome(s: &State, e: &Event, m: &MsgSent, kinds: &HashMap<&str, &str>) -> Op
     {
         return Some(Outcome::Rerouted);
     }
-    Some(if State::digest_bypass(from, kind, &m.reference) {
+    Some(if s.digest_bypass(from, kind, &m.reference) {
         Outcome::Direct
     } else {
         Outcome::Digested
@@ -341,6 +340,31 @@ mod tests {
             short.held_at_end, 1,
             "the INFO of minute 7 is still held at 8"
         );
+    }
+
+    /// #2951: the count asks the delivery's rule of the state as it was at the tell.
+    #[test]
+    fn the_result_of_a_chats_work_counts_as_direct_until_it_is_reported() {
+        let sent = |n, min, by: &str, to: &str, kind: &str, reference: &str| {
+            let mut e = tell(n, min, kind, "t");
+            e.actor.id = by.into();
+            if let Body::Known(Known::MsgSent(m)) = &mut e.body {
+                (m.to, m.reference) = (to.into(), reference.into());
+            }
+            e
+        };
+        let root = crate::event::COORDINATOR;
+        let mut events = base();
+        events.extend([
+            sent(10, -9, "agent:h/chat/1a2b", root, "TASK", "chat:1a2b"),
+            sent(11, -8, ROOT, WORKER, "GO", "e010"),
+            sent(12, 1, WORKER, root, "DONE", "e010"),
+            sent(13, 2, ROOT, crate::event::BOARD_ACTOR, "DONE", "e010"),
+            sent(14, 3, WORKER, root, "DONE", "e010"),
+        ]);
+        let w = count(&events, at(0), at(20), Duration::minutes(5));
+        assert_eq!(w.outcomes.get(&Outcome::Direct), Some(&1), "{w:?}");
+        assert_eq!(w.outcomes.get(&Outcome::Digested), Some(&1), "{w:?}");
     }
 
     /// Tells that reach some other agent, and the host's own old digests, are not root tells.

@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 mod hidden;
 mod hook;
 mod limited;
+mod mux_stop;
 mod queue;
 
 #[cfg(target_os = "linux")]

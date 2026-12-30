@@ -1704,6 +1704,19 @@ pub struct HostHealth {
     /// older host: the list reported before stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub programs: Option<Vec<HostProgram>>,
+    /// The leads on this host that are due to hand themselves over and are not asked, as the
+    /// handover would be refused (#2791); empty: none. Absent from an older host, and from a
+    /// report that did not look. Nothing writes it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate_refused: Option<Vec<RotateRefused>>,
+}
+
+/// A lead that its host does not ask to hand itself over, and why the handover would be refused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateRefused {
+    pub agent: String,
+    pub why: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

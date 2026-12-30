@@ -1798,6 +1798,7 @@ mod tests {
             Host {
                 session: String::new(),
                 with_cleanup: Vec::new(),
+                rotate_refused: Vec::new(),
                 disk_free: 100_000_000_000,
                 disk_total: 200_000_000_000,
                 agents: 1,

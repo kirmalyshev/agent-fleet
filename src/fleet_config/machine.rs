@@ -16,8 +16,8 @@ use super::{IdleConfig, IdleRepos, LeadDecl, LeadLimits, WatchPrs};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TellsConfig {
-    /// Seconds between coordinator digest wakes; BLOCKED, ASK, STOP, HOLD and a human's tell go
-    /// direct.
+    /// Seconds between coordinator digest wakes; what `State::digest_bypass` names goes direct:
+    /// BLOCKED, ASK, STOP, HOLD, a human's tell, a task from a chat and its result, and others.
     #[serde(default = "default_tell_digest_sec")]
     pub digest_sec: u64,
     /// A lead is not woken by `INFO`, `FYI`, `NOTE` or `ACK`: they wait and ring together,
