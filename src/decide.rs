@@ -143,7 +143,7 @@ const ROWS: [Row; 8] = [
         "What a user sees",
         "user_sees",
         &["what users see and what to build"],
-        &["product choice"],
+        &[PRODUCT_CHOICE],
     ),
     handable(
         DEPLOY,
@@ -195,6 +195,9 @@ const fn chat_rule(name: &'static str, means: &'static str) -> Rule {
     }
 }
 
+const PRODUCT_CHOICE: &str = "product choice";
+const LEAD_CANNOT: &str = "my lead cannot decide this";
+
 /// The name for a question none of the others fits. No chat closes its card.
 pub const OTHER: &str = "other";
 
@@ -235,11 +238,11 @@ const RULES: [Rule; 13] = [
         "what only the operator's own hands can do: a command as root, a press on their device",
     ),
     chat_rule(
-        "product choice",
+        PRODUCT_CHOICE,
         "what users see, what to build, how it looks, its name; never access, guards, money, publishing or deleting",
     ),
     chat_rule(
-        "my lead cannot decide this",
+        LEAD_CANNOT,
         "a lead's question the rules leave to nobody, which touches none of the above",
     ),
     rule(OTHER, "none of these, or you are not sure"),
@@ -301,7 +304,7 @@ pub fn says_what(rule: &str) -> bool {
 /// Whether a card under `rule` asks what users see, what to build, how it looks or its name: the
 /// decisions Stats counts as the person's (#2725).
 pub fn is_product_choice(rule: &str) -> bool {
-    rule.trim().eq_ignore_ascii_case("product choice")
+    rule.trim().eq_ignore_ascii_case(PRODUCT_CHOICE)
 }
 
 /// `[decide]` as the two files of one repository say it. `None`: what that file says cannot be
@@ -448,20 +451,51 @@ impl Answers {
     }
 }
 
+/// What is never handed over with a row, and the rule to ask it with. Each waits for a press,
+/// and `ask` takes it whatever `[decide]` says: production under a deploy handed over has no
+/// name of its own.
+const STILL_THEIRS: [(&str, &str); 4] = [
+    ("money", "money"),
+    ("access", "access or login"),
+    ("customer data", "personal or customer data"),
+    ("production", OTHER),
+];
+
 /// What `ask` says where the rule it was given names a lead's `row`. A row handed over shares
-/// its rule with things that are never handed over, so those are named.
+/// its rule with things that are never handed over, so those are named, each with its rule.
 pub fn refusal(row: &Row) -> String {
-    let still = match row.who {
-        Who::Person => {
-            ". What touches production, customer data, money or access, or is a new goal, is still the operator's: ask it with --rule \"my lead cannot decide this\""
-        }
-        Who::GoalLead => "",
+    let mut still: Vec<String> = match row.who {
+        Who::Person => (STILL_THEIRS.iter())
+            .map(|(what, rule)| format!("{what} --rule \"{rule}\""))
+            .collect(),
+        Who::GoalLead => Vec::new(),
+    };
+    // What to build is a product choice, and that is the lead's here.
+    if row.handed_rules.contains(&PRODUCT_CHOICE) {
+        still.push(format!("a new goal --rule \"{LEAD_CANNOT}\""));
+    }
+    let still = match still.is_empty() {
+        true => String::new(),
+        false => format!(
+            ". Still the operator's, each asked with its own rule: {}",
+            still.join(", ")
+        ),
     };
     format!(
         "nothing was raised: \"{}\" is the {}'s to decide, not the operator's. Decide it, or ask the coordinator: agent-fleet tell coordinator ASK <ref> \"<question>\"{still}",
         row.decision,
         Who::GoalLead.words().to_lowercase()
     )
+}
+
+/// The rule to ask the person with about a `row` they took back, until that is in force: `ask`
+/// still refuses the row's own name as a lead's. Where no chat closes a card of that name, none
+/// closes this one.
+pub fn until_in_force(row: &Row) -> &'static str {
+    match row.handed_rules.iter().all(|rule| chat_may_close(rule)) {
+        true => LEAD_CANNOT,
+        false => OTHER,
+    }
 }
 
 /// How the question of Save's press on `row` begins; the word it was saved as follows.
@@ -915,13 +949,35 @@ mod tests {
         assert!(answers.leads_row("cleanup").is_none());
         for row in rows().iter().filter(|r| r.key.is_some()) {
             let said = refusal(row);
-            let handed = row.who == Who::Person;
-            assert_eq!(
-                said.contains("my lead cannot decide this"),
-                handed,
-                "{said}"
-            );
+            let named: Vec<&str> = (said.split("--rule \"").skip(1))
+                .map(|rest| rest.split('"').next().unwrap())
+                .collect();
+            // Money, access, data and production: under no name a chat may close.
+            let press = [
+                "money",
+                "access or login",
+                "personal or customer data",
+                "other",
+            ];
+            let expected = match row.key {
+                Some("user_sees") => [&press[..], &["my lead cannot decide this"]].concat(),
+                Some("deploy") => press.to_vec(),
+                _ => vec![],
+            };
+            assert_eq!(named, expected, "{said}");
+            for rule in press {
+                assert!(!chat_may_close(rule), "{rule}");
+            }
+            // `ask` takes each, also with every row handed over that can be.
+            for rule in named {
+                assert!(taken(rule).is_some() && answers.leads_row(rule).is_none());
+            }
         }
+        // A row taken back is asked under a name as strict as its own.
+        let until = |key| until_in_force(rows().iter().find(|r| r.key == Some(key)).unwrap());
+        assert_eq!(until("user_sees"), "my lead cannot decide this");
+        assert_eq!(until("deploy"), "other");
+        assert!(!chat_may_close(until("deploy")) && answers.leads_row("other").is_none());
         // A merge is asked by the merge mode, and a lead can always pass a question up.
         for rule in ["merge approval", "my lead cannot decide this", "money"] {
             assert!(answers.leads_row(rule).is_none(), "{rule}");
