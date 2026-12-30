@@ -1,5 +1,7 @@
 use super::*;
 
+mod goals;
+mod going;
 mod inbox;
 use crate::state::Agent;
 use ratatui::Terminal;
@@ -46,7 +48,7 @@ impl Fleet for Told {
     fn instance(&self) -> &str {
         "i"
     }
-    fn hub(&self) -> String {
+    async fn hub(&self) -> String {
         String::new()
     }
     fn host(&self) -> String {
@@ -248,7 +250,7 @@ impl Fleet for Stub {
     fn instance(&self) -> &str {
         "demo"
     }
-    fn hub(&self) -> String {
+    async fn hub(&self) -> String {
         "http://hub".into()
     }
     fn host(&self) -> String {
@@ -353,7 +355,7 @@ fn a_rule_row_puts_expiry_in_for_and_explains_itself() {
     .map(ev)
     .collect();
     let state = State::fold(&events);
-    let mut tables: [TableState; 9] = Default::default();
+    let mut tables: [TableState; 10] = Default::default();
     tables[Tab::Resources as usize].select(Some(1));
     let mut app = App {
         tab: Tab::Resources,
@@ -661,8 +663,8 @@ async fn every_action_builds_a_command_the_cli_parses() {
     assert!(app.choose(Tab::Tasks, "task:p/1"));
     for (key, rest, want) in [
         ('B', "fixed", format!("unblock {blocker} --note fixed")),
-        ('p', "task:p/9", "dep add task:p/1 task:p/9".into()),
-        ('P', "", "dep rm task:p/1 task:p/0".into()),
+        ('w', "task:p/9", "dep add task:p/1 task:p/9".into()),
+        ('W', "", "dep rm task:p/1 task:p/0".into()),
     ] {
         action(&mut app, key, &fleet).await;
         let args = line(&app, rest);
@@ -673,7 +675,7 @@ async fn every_action_builds_a_command_the_cli_parses() {
     }
     // tell: typed, then the CLI's own `tell` waits for `y`.
     app.tab = Tab::Agents;
-    action(&mut app, 't', &fleet).await;
+    action(&mut app, 'm', &fleet).await;
     let Mode::Input(what, _) = std::mem::replace(&mut app.mode, Mode::Normal) else {
         panic!("no input")
     };
@@ -815,7 +817,7 @@ impl Fleet for Inst {
     fn instance(&self) -> &str {
         self.name
     }
-    fn hub(&self) -> String {
+    async fn hub(&self) -> String {
         format!("http://{}", self.name)
     }
     fn host(&self) -> String {
@@ -876,7 +878,7 @@ fn the_usage_tab_lists_sampled_agents_heaviest_first() {
     };
     assert_eq!(app.rows(), 2);
     let out = screen(&app, &[Inst::new("a", Some(app.state.clone()), None)]);
-    assert!(out.contains("9 Usage") && out.contains("6.0G"), "{out}");
+    assert!(out.contains(" Usage ") && out.contains("6.0G"), "{out}");
 }
 
 fn screen<F: Fleet>(app: &App, fleets: &[F]) -> String {
@@ -952,7 +954,7 @@ async fn all_instances_each_show_their_own_state_and_a_down_hub_breaks_none() {
     assert!(text[2].1.starts_with("replica: "), "{text:?}");
     let shown = screen(&app, &fleets);
     assert!(
-        shown.starts_with("alpha ") && shown.contains("No question waits for you."),
+        shown.starts_with("alpha ") && shown.contains("Nothing waits for you."),
         "{shown}"
     );
     assert!(shown.contains(" beta  no state"), "{shown}");
@@ -1112,7 +1114,7 @@ async fn an_action_goes_to_the_instance_on_screen() {
     let done = app.rx.recv_timeout(Duration::from_secs(10)).unwrap();
     finished(&mut app, done);
     assert!(app.last.as_ref().unwrap().then.is_none());
-    press(&mut app, &fleets, KeyCode::Char('o')).await;
+    press(&mut app, &fleets, KeyCode::Char('O')).await;
     press(&mut app, &fleets, KeyCode::Char('y')).await;
     assert!(app.jobs.is_empty());
     // One that ran before the switch loses its spawn on the switch.
