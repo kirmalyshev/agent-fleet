@@ -77,6 +77,7 @@ async fn x_refuses_a_tree_with_uncommitted_work_and_removes_a_clean_one() {
     };
     std::fs::create_dir(&repo).unwrap();
     g(&repo, &["init", "-q", "-b", "main"]);
+    g(&repo, &["config", "maintenance.auto", "false"]);
     g(&repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
     g(
         &repo,
@@ -124,6 +125,7 @@ async fn x_checks_ownership_before_it_asks_and_again_after_the_confirmation() {
     };
     std::fs::create_dir(&repo).unwrap();
     g(r, &["init", "-q", "-b", "main"]);
+    g(r, &["config", "maintenance.auto", "false"]);
     g(r, &["commit", "-q", "--allow-empty", "-m", "i"]);
     g(r, &["worktree", "add", "-q", "-b", "w", w]);
     let tree: crate::state::Worktree = serde_json::from_value(serde_json::json!({

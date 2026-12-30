@@ -277,6 +277,14 @@ test('new notes are one quiet line of the Inbox, with nothing to press there', (
     await tab.getByRole('heading', {name: 'What you told your leads'}).waitFor();
   }));
 
+test('a task whose address is no web address is named, without a link', () =>
+  at('goals', COMPUTER, async tab => {
+    const bad = note('n1', 'keep it');
+    board.goals = {...board.goals!, noted: [{...bad, task: {...bad.task, url: 'javascript:alert(1)'}}], notedAll: 1};
+    await tab.getByText(/^About acme\/storefront\/?#?41, Invoice payment/).first().waitFor();
+    assert.equal(await tab.getByRole('link', {name: /storefront.*41/}).count(), 0);
+  }));
+
 for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
   test(`a note is seen, said to be wrong, and what is right is told, on ${name}`, () =>
     at('goals', size, async (tab, sent) => {

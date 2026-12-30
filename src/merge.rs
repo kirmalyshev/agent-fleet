@@ -1752,12 +1752,14 @@ impl Detach<'_> {
             allow_pin_rewind: a.allow_pin_rewind.map(str::to_string),
             asked: Some(a.place.at()),
             survives,
+            joined: Vec::new(),
+            begun: None,
         };
         // A kept result was proved against the base of then (#2852): a host that stopped before
         // the merge may come back hours later. Where the base's tree moved since, or nothing
         // names it, the gate runs again. A server's gate runs on its merge commit, which holds
         // the base's tip and so names another job once the base moves.
-        if crate::forge::remote_of(a.repo).is_none()
+        while crate::forge::remote_of(a.repo).is_none()
             && let Some(ran_on) = crate::job::kept_green(&self.host.cfg.data_dir, &spec)
             && let Err(why) = still_covers(a, base, head, &spec.checkout, ran_on.as_deref()).await
         {
@@ -1765,7 +1767,9 @@ impl Detach<'_> {
                 "#{}: the gate's kept result does not cover {base} as it is now ({why:#}): the gate runs again",
                 a.pr
             ));
-            crate::job::forget(&self.host.cfg.data_dir, &spec);
+            // Its answer keeps only the end of what was said, and comes when all is over.
+            eprintln!("{}", not_taken(a, head, ran_on.as_deref(), &why));
+            crate::job::forget(&self.host.cfg.data_dir, &spec, ran_on.as_deref()).await?;
         }
         // The same label `serve` guards this merge with.
         let _parked = survives.then(|| self.host.park(merge_work(a.repo, a.pr)));
@@ -1789,8 +1793,20 @@ impl Detach<'_> {
     }
 }
 
+/// The host's log line for a kept result that does not count: only the outermost words of `why`,
+/// as what git said under them can hold a path or an address.
+fn not_taken(a: &Ask<'_>, head: &str, ran_on: Option<&str>, why: &anyhow::Error) -> String {
+    format!(
+        "agent-fleet host: {}: the gate's kept result is not taken: {why} (head {}, the gate ran on base {})",
+        merge_work(a.repo, a.pr),
+        sha8(head),
+        ran_on.map_or("unknown", sha8)
+    )
+}
+
 /// Whether a gate that ran `head` against `ran_on` still covers its merge into `base`, by the
-/// question a batch asks. A result that names no base covers nothing.
+/// question a batch asks. A result that names no base covers nothing, and neither does one whose
+/// base or head cannot be fetched now. The outermost words of an Err go to the host's log.
 async fn still_covers(
     a: &Ask<'_>,
     base: &str,
@@ -1799,10 +1815,24 @@ async fn still_covers(
     ran_on: Option<&str>,
 ) -> Result<()> {
     let ran_on = ran_on.context("it names no base commit")?;
+    // First, as the gate may have fetched the head elsewhere (#3019).
+    let tip = stack::fetch(checkout, base, &[a.pr])
+        .await
+        .context("the base and the head could not be fetched")?;
+    git(checkout, &["cat-file", "-e", &format!("{head}^{{commit}}")])
+        .await
+        .map_err(|e| anyhow!("{head} is not in {}: {e}", checkout.display()))
+        .context("the head is not in the checkout")?;
+    // The very commits the gate ran: nothing to merge and compare.
+    if tip == ran_on {
+        return Ok(());
+    }
     stack::Covered::of_gate(checkout, ran_on, head)
-        .await?
+        .await
+        .context("the base moved, and git could not say what the gate ran")?
         .holds(a, base, head)
         .await
+        .context("the base moved, and the merge is not proven to be what the gate ran")
 }
 
 /// The lock a batch's runner holds in its checkout's git common dir for as long as it lives.
@@ -3136,6 +3166,7 @@ esac
         let sub = tree.join("src/platform");
         std::fs::create_dir_all(&sub).unwrap();
         sh(&tree, &["init", "-q", "-b", "main"]);
+        sh(&tree, &["config", "maintenance.auto", "false"]);
         std::fs::write(
             tree.join(".gitmodules"),
             "[submodule \"src/platform\"]\n\tpath = src/platform\n\turl = https://github.com/o/sub.git\n",
@@ -3486,6 +3517,8 @@ esac
             allow_pin_rewind: None,
             asked: None,
             survives: false,
+            joined: Vec::new(),
+            begun: None,
         };
         let dir = crate::job::dir(&data, &spec);
         // What the job left, then the host's next look at it.
@@ -3506,6 +3539,37 @@ esac
         // A red one stays the answer.
         let red = kept(json!({ "error": "MERGE GATE FAILED" })).await;
         assert_eq!(red, Err("MERGE GATE FAILED".to_string()));
+        // Nothing says where the base is now.
+        let url = origin.to_str().unwrap();
+        sh(&co, &["remote", "set-url", "origin", "/nowhere"]);
+        again(kept(json!({ "base": base })).await);
+        sh(&co, &["remote", "set-url", "origin", url]);
+        // What each doubt puts in the host's log: words and short shas, no path, nothing git said.
+        let logged = async |ran_on: Option<&str>, head: &str| {
+            let why = still_covers(&a, "main", head, &co, ran_on)
+                .await
+                .unwrap_err();
+            let line = not_taken(&a, head, ran_on, &why);
+            assert!(!line.contains(root.to_str().unwrap()), "{line}");
+            assert!(
+                line.contains("o/r#7") && line.contains(sha8(head)),
+                "{line}"
+            );
+            assert_eq!(line.lines().count(), 1, "{line}");
+            line
+        };
+        assert!(logged(None, &head).await.contains("names no base commit"));
+        let absent = "9".repeat(40);
+        let line = logged(Some(&base), &absent).await;
+        assert!(line.contains("not in the checkout"), "{line}");
+        assert!(line.contains(&format!("base {})", sha8(&base))), "{line}");
+        let line = logged(Some(&absent), &head).await;
+        assert!(line.contains("git could not say"), "{line}");
+        sh(&co, &["remote", "set-url", "origin", "/nowhere"]);
+        let line = logged(Some(&base), &head).await;
+        assert!(line.contains("could not be fetched"), "{line}");
+        assert!(!line.contains("nowhere"), "{line}");
+        sh(&co, &["remote", "set-url", "origin", url]);
         // The base gets a commit that leaves its tree as it was: still covered.
         sh(&co, &["checkout", "-q", "main"]);
         sh(&co, &["commit", "-qm", "empty", "--allow-empty"]);
@@ -3515,6 +3579,224 @@ esac
         commit("other");
         sh(&co, &["push", "-q", "origin", "HEAD:main"]);
         again(kept(json!({ "base": base })).await);
+        let line = logged(Some(&base), &head).await;
+        assert!(line.contains("not proven to be what"), "{line}");
+        // Such a result that cannot be removed refuses the merge, once, and is not taken.
+        use std::os::unix::fs::PermissionsExt;
+        let rights = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
+        std::fs::write(dir.join("result.json"), json!({ "base": base }).to_string()).unwrap();
+        rights(0o555);
+        // Root removes it all the same.
+        let bound = std::fs::write(dir.join("probe"), "").is_err();
+        let ran = detach.run_gate(&a, "gate.sh", "main", &head, &|_| {});
+        let ran = tokio::time::timeout(Duration::from_secs(60), ran).await;
+        if bound {
+            rights(0o755);
+            let e = format!("{:#}", ran.expect("it went on for ever").unwrap_err());
+            assert!(e.contains(dir.to_str().unwrap()), "{e}");
+        }
+    }
+
+    /// What else is so when a gate ends while its host is away.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        /// Another request asked for the same head while the gate ran.
+        Joined,
+        /// The gate fetched the PR's head elsewhere, not into the checkout.
+        HeadElsewhere,
+        /// So, and the PR has another head now.
+        HeadGone,
+    }
+
+    /// #3019: the gate ends green while its host is away. The runs of the gate, and what
+    /// the new host's side said.
+    async fn gate_ends_while_the_host_is_away(now: Meanwhile) -> (usize, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, co) = (tmp.path(), tmp.path().join("repo"));
+        sh(root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        let origin = root.join("origin.git");
+        sh(root, &["clone", "-q", origin.to_str().unwrap(), "repo"]);
+        sh(root, &["clone", "-q", origin.to_str().unwrap(), "author"]);
+        let author = root.join("author");
+        let commit = |at: &Path, file: &str| {
+            std::fs::write(at.join(file), file).unwrap();
+            sh(at, &["add", file]);
+            sh(at, &["commit", "-qm", file]);
+            sh(at, &["rev-parse", "HEAD"])
+        };
+        let base = commit(&author, "base");
+        sh(&author, &["push", "-q", "origin", "HEAD:main"]);
+        let head = commit(&author, "pr");
+        sh(&author, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+        sh(&co, &["fetch", "-q", "origin", "main"]);
+        match now {
+            Meanwhile::Nothing | Meanwhile::Joined => {
+                sh(&co, &["fetch", "-q", "origin", "refs/pull/7/head"]);
+            }
+            Meanwhile::HeadElsewhere => {}
+            Meanwhile::HeadGone => {
+                sh(
+                    &author,
+                    &["push", "-qf", "origin", "main~1:refs/pull/7/head"],
+                );
+            }
+        }
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let runs = root.join("runs");
+        let spec = |request: &str| crate::job::Spec {
+            request: request.into(),
+            checkout: co.clone(),
+            repo: "o/r".into(),
+            pr: 7,
+            base: "main".into(),
+            gate: "gate.sh".into(),
+            head: head.clone(),
+            allow_pin_rewind: None,
+            asked: None,
+            survives: true,
+            joined: Vec::new(),
+            begun: None,
+        };
+        let start = |dir: &Path| {
+            let script = format!(
+                "echo run >> '{}'; sleep 2; echo '{{\"base\":\"{base}\"}}' > \"$0/result.tmp\"; mv \"$0/result.tmp\" \"$0/result.json\"",
+                runs.display()
+            );
+            let child = tokio::process::Command::new("sh")
+                .args(["-c", &script])
+                .arg(dir)
+                .spawn()?;
+            let pid = child.id().unwrap();
+            let owner = json!({ "pid": pid, "started": crate::scan::started_of(pid).unwrap() });
+            std::fs::write(dir.join("owner.json"), owner.to_string())?;
+            Ok(child)
+        };
+        let poll = Duration::from_millis(20);
+        // Each is asked again after the restart, the first one too.
+        let asking: &[&str] = match now {
+            Meanwhile::Joined => &["r1", "r2"],
+            _ => &["r1"],
+        };
+        for request in asking {
+            let spec = spec(request);
+            let old = crate::job::run(&data, &spec, &start, &|_| {}, &|_| {}, poll);
+            let cut = tokio::time::timeout(Duration::from_millis(300), old).await;
+            assert!(cut.is_err(), "the gate still ran when its host went");
+        }
+        let dir = crate::job::dir(&data, &spec("r1"));
+        for _ in 0..500 {
+            if dir.join("result.json").is_file() {
+                break;
+            }
+            tokio::time::sleep(poll).await;
+        }
+        let cfg = crate::host::Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux: crate::mux::Mux::herdr(root.join("sock")),
+            replica: data.join("replica.db"),
+            data_dir: data.clone(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: Some(root.join("config")),
+            locks: Vec::new(),
+            heavy_root: None,
+            lower: false,
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+            scratch: None,
+        };
+        let client =
+            crate::client::Client::new("http://127.0.0.1:1", "t".into(), data.join("spool.jsonl"));
+        let store = crate::store::Store::open(&data.join("replica.db")).unwrap();
+        let host = crate::host::Host::new(cfg, client, store);
+        let checkout = || Ok(co.clone());
+        let a = Ask {
+            gh: "false",
+            repo: "o/r",
+            pr: 7,
+            sha: &head,
+            allow_pin_rewind: None,
+            skip_review: None,
+            caller: None,
+            hub: None,
+            hub_now: None,
+            machine: &Config::default(),
+            checkout: &checkout,
+            tick: Duration::ZERO,
+            gh_limit: crate::forge::LIMIT,
+            place: Place::now(),
+        };
+        let on = |_| {};
+        let said = std::sync::Mutex::new(Vec::new());
+        // A new job is this test binary, which runs no gate and says that it did not start.
+        let mut again = 0;
+        for request in asking {
+            let detach = Detach {
+                host: &host,
+                request,
+                on: &on,
+            };
+            let say = |l| said.lock().unwrap().push(l);
+            if let Err(e) = detach.run_gate(&a, "gate.sh", "main", &head, &say).await {
+                again += 1;
+                say(format!("{request}: {e:#}"));
+            }
+        }
+        let before = std::fs::read_to_string(&runs).unwrap().lines().count();
+        (before + again, said.into_inner().unwrap().join("\n"))
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_ends_while_its_host_is_away_is_not_run_again() {
+        for now in [
+            Meanwhile::Nothing,
+            Meanwhile::Joined,
+            Meanwhile::HeadElsewhere,
+        ] {
+            let (runs, said) = gate_ends_while_the_host_is_away(now).await;
+            assert_eq!(runs, 1, "{now:?}: {said}");
+        }
+        // In doubt it runs again.
+        let (runs, said) = gate_ends_while_the_host_is_away(Meanwhile::HeadGone).await;
+        assert_eq!(runs, 2, "{said}");
+        assert!(said.contains("does not cover main"), "{said}");
+    }
+
+    /// A git before 2.38 has no `merge-tree --write-tree`: the same commits need none.
+    #[tokio::test]
+    async fn an_old_git_takes_up_a_result_of_the_same_commits() {
+        const ME: &str = "merge::tests::an_old_git_takes_up_a_result_of_the_same_commits";
+        if std::env::var_os("AGENT_FLEET_TEST_OLD_GIT").is_some() {
+            let (runs, said) = gate_ends_while_the_host_is_away(Meanwhile::Nothing).await;
+            assert_eq!(runs, 1, "{said}");
+            return;
+        }
+        let bin = tempfile::tempdir().unwrap();
+        let path = std::env::var("PATH").unwrap();
+        crate::write_script(
+            &bin.path().join("git"),
+            &format!(
+                "#!/bin/sh\nfor a; do [ \"$a\" = merge-tree ] && exit 129; done\nPATH='{path}' exec git \"$@\"\n"
+            ),
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([ME, "--exact", "--nocapture"])
+            .env("AGENT_FLEET_TEST_OLD_GIT", "1")
+            .env("PATH", format!("{}:{path}", bin.path().display()))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}{err}");
+        assert!(said.contains("1 passed"), "{said}");
     }
 
     /// Stops the process a test's gate left, however the test ends.
@@ -3610,6 +3892,7 @@ esac
     /// `co` as a checkout on `main` whose origin is itself, its `gate.sh` committed.
     fn git_checkout(co: &Path) {
         sh(co, &["init", "-q", "-b", "main"]);
+        sh(co, &["config", "maintenance.auto", "false"]);
         sh(co, &["add", "gate.sh"]);
         sh(co, &["commit", "-qm", "gate"]);
         sh(co, &["remote", "add", "origin", co.to_str().unwrap()]);
@@ -5183,6 +5466,7 @@ prefix = \"s-\"
         sh(dir, &["init", "-q", "--bare", "origin"]);
         std::fs::create_dir(&co).unwrap();
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         sh(&co, &["commit", "-q", "--allow-empty", "-m", "m0"]);
         sh(&co, &["push", "-q", "origin", "main"]);
@@ -5781,6 +6065,7 @@ prefix = \"s-\"
                 crate::write_script(&co.join("gate.sh"), "#!/bin/sh\nexit 0\n");
                 for args in [
                     vec!["init", "-q", "-b", "main"],
+                    vec!["config", "maintenance.auto", "false"],
                     vec!["add", "gate.sh"],
                     vec!["commit", "-qm", "gate"],
                     vec!["remote", "add", "origin", co.to_str().unwrap()],
@@ -5837,6 +6122,7 @@ prefix = \"s-\"
             );
             // A checkout on main whose origin is itself: its gate is the base branch's.
             git(&co, &["init", "-q", "-b", "main"]);
+            git(&co, &["config", "maintenance.auto", "false"]);
             git(
                 &co,
                 &[
@@ -6037,6 +6323,7 @@ prefix = \"s-\"
                 &format!("#!/bin/sh\necho \"gate $1\"\nexit {exit}\n"),
             );
             sh(&co, &["init", "-q", "-b", "main"]);
+            sh(&co, &["config", "maintenance.auto", "false"]);
             sh(&co, &["add", "gate.sh"]);
             sh(&co, &["commit", "-qm", "gate"]);
             sh(&co, &["remote", "add", "origin", co.to_str().unwrap()]);
@@ -6137,6 +6424,7 @@ prefix = \"s-\"
         std::fs::create_dir(&co).unwrap();
         sh(dir, &["init", "-q", "--bare", "origin"]);
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         let gate = format!(
             "#!/bin/sh\npwd > {d}/gate-pwd\n[ ! -f {d}/gate-stays ] || {{ touch {d}/started; exec sleep 60; }}\n[ ! -f {d}/update-moves ] || git -C {d}/checkout merge -q --ff-only origin/next\nexec ./step.sh\n"
@@ -6322,6 +6610,7 @@ prefix = \"s-\"
         std::fs::create_dir(&co).unwrap();
         sh(dir, &["init", "-q", "--bare", "origin"]);
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         crate::write_script(&co.join("gate.sh"), "#!/bin/sh\nexit 3\n");
         sh(&co, &["add", "gate.sh"]);
@@ -6408,6 +6697,7 @@ prefix = \"s-\"
             assert!(ok, "git {args:?}");
         };
         git(&["init", "-q", "-b", "main"]);
+        git(&["config", "maintenance.auto", "false"]);
         git(&["add", "gate.sh"]);
         git(&["commit", "-qm", "gate"]);
         git(&["remote", "add", "origin", co.to_str().unwrap()]);
@@ -6438,6 +6728,7 @@ prefix = \"s-\"
         std::fs::create_dir(&co).unwrap();
         crate::write_script(&co.join("gate.sh"), "#!/bin/sh\ntouch ../ran\n");
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["add", "gate.sh"]);
         sh(&co, &["commit", "-qm", "gate"]);
         sh(&co, &["remote", "add", "origin", "."]);

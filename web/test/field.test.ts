@@ -58,3 +58,9 @@ test('no two names drawn in one view share a colour, with more names than colour
     }
   }
 });
+
+test('an example of a tile is a link only to a web address', () => {
+  const field = fieldOf();
+  field.firsts = [{task: 'a', title: 'a', url: 'javascript:alert(1)', minutes: 9}, {task: 'b', title: 'b', url: 'https://a.example/1', minutes: 5}];
+  assert.deepEqual(tilesOf(field).find(t => t.title === 'Time')!.examples.map(e => e.url), [undefined, 'https://a.example/1']);
+});

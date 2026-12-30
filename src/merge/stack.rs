@@ -131,7 +131,7 @@ impl Covered {
 }
 
 /// The base's tip, fetched with the heads of `prs`.
-async fn fetch(co: &Path, base: &str, prs: &[u64]) -> Result<String> {
+pub(super) async fn fetch(co: &Path, base: &str, prs: &[u64]) -> Result<String> {
     let remote = format!("refs/remotes/origin/{base}");
     let mut args = vec![
         "fetch".to_string(),
@@ -1189,6 +1189,14 @@ pub(super) fn end_dead(host: &std::sync::Arc<crate::host::Host>, state: &State) 
     }
 }
 
+/// A batch runs from `co` now, between two of its gates too.
+pub(crate) async fn batch_running(co: &Path) -> bool {
+    match batch_lock(co).await {
+        Ok(lock) => crate::lock::is_held(&lock),
+        Err(_) => false,
+    }
+}
+
 /// A batch ran from `co` and none does now.
 async fn dead(co: &Path) -> bool {
     match batch_lock(co).await {
@@ -1988,7 +1996,9 @@ esac
         let lock = batch_lock(&f.work).await.unwrap();
         let held = crate::lock::try_lock(&lock).unwrap().unwrap();
         assert!(!dead(&f.work).await, "its runner lives");
+        assert!(batch_running(&f.work).await);
         drop(held);
+        assert!(!batch_running(&f.work).await);
         assert!(dead(&f.work).await);
     }
 

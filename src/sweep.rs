@@ -1105,6 +1105,19 @@ pub(crate) fn newest_touch(tree: &Path) -> Option<SystemTime> {
         .max()
 }
 
+/// Why a locked tree stays (#2965). Not for the fleet's own lock: a removal lifts it.
+fn locked(tree: &Path) -> Option<Keep> {
+    use crate::lockowner::{Owner, owner_of};
+    owner_of(tree, |_| false)
+        .filter(|o| !matches!(o, Owner::Fleet { .. }))
+        .map(|o| Keep::plain(o.said()))
+}
+
+/// Why `tree` stays after a removal of it that failed with `why`. A lock is no failure.
+fn not_removed(tree: &Path, why: Keep) -> Keep {
+    locked(tree).unwrap_or_else(|| why.remove_failed())
+}
+
 /// `judge`'s word for a tree not yet old enough.
 const TOO_NEW: &str = "too new";
 
@@ -1121,6 +1134,9 @@ pub async fn judge(
         if touched.elapsed().unwrap_or_default() < idle {
             return Err(Keep::quiet(TOO_NEW));
         }
+    }
+    if let Some(why) = locked(tree) {
+        return Err(why);
     }
     let p = probe(tree).await.map_err(Keep::unproven)?;
     if !p.holders.is_empty() {
@@ -1313,6 +1329,10 @@ pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), Keep> {
     } else {
         &["worktree", "remove", &t]
     };
+    // Git's own refusal tells the reader how to override the lock.
+    if let Some(why) = locked(tree) {
+        return Err(why);
+    }
     let _lock = crate::treelock::lift(tree);
     ask(&main, args).await.map(|_| ())
 }
@@ -1418,7 +1438,9 @@ async fn reap_tree(
     let path = tree.display().to_string();
     let verdict = match judge(tree, probe, idle, pr_head).await {
         Ok(tip) => match before_fleet(&path) {
-            None => remove_tree(tree, &tip).await.map_err(Keep::remove_failed),
+            None => remove_tree(tree, &tip)
+                .await
+                .map_err(|why| not_removed(tree, why)),
             Some(why) => Err(why),
         },
         Err(e) => Err(e),
@@ -4022,6 +4044,7 @@ mod tests {
         if !repo.exists() {
             std::fs::create_dir_all(&repo).unwrap();
             sh(&repo, &["init", "-q", "-b", "main"]);
+            sh(&repo, &["config", "maintenance.auto", "false"]);
             sh(&repo, &["commit", "-q", "--allow-empty", "-m", "c"]);
             sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         }
@@ -4072,6 +4095,7 @@ mod tests {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["config", "maintenance.auto", "false"]);
         for n in names {
             let up = root.join(format!("up-{n}"));
             std::fs::create_dir_all(&up).unwrap();
@@ -5221,6 +5245,37 @@ mod tests {
         assert!(!tree.exists(), "{rep:?}");
     }
 
+    /// #2965, #2968: each keeps it alone, so neither goes with the other.
+    #[tokio::test]
+    async fn a_locked_tree_from_before_the_fleet_stays_by_either_reason() {
+        use crate::since::tests::{fleet_comes_later, fleet_was_first};
+        let root = tmp("locked-before");
+        let (_, tree) = repo_with_tree(&root, "t", true);
+        let sweep = async || {
+            old(&tree);
+            let mut rep = Report::default();
+            reap_tree(&tree, idle_probe(), Some(TREE_IDLE), no_pr, &mut rep).await;
+            rep
+        };
+        let kept = |rep: &Report, why: &str| {
+            assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
+            assert_eq!(&*rep.kept[0].2, why, "{rep:?}");
+        };
+        sh(&tree, &["worktree", "lock", "--reason", "mine", "."]);
+        {
+            let _line = fleet_comes_later();
+            kept(&sweep().await, "locked: mine");
+            sh(&tree, &["worktree", "unlock", "."]);
+            kept(&sweep().await, Phrase::BeforeFleet.text());
+        }
+        let _line = fleet_was_first();
+        sh(&tree, &["worktree", "lock", "--reason", "mine", "."]);
+        kept(&sweep().await, "locked: mine");
+        sh(&tree, &["worktree", "unlock", "."]);
+        let rep = sweep().await;
+        assert!(!tree.exists(), "{rep:?}");
+    }
+
     #[tokio::test]
     async fn the_orphan_sweep_honours_age_use_live_agents_and_the_shared_target() {
         let root = tmp("orphan");
@@ -5290,8 +5345,8 @@ mod tests {
         assert!(rep.removed.is_empty(), "{rep:?}");
     }
 
-    /// #2957: `setup` tells a person that `git worktree lock` keeps a worktree. This sweep reads
-    /// no lock: git refuses the removal, and the fleet lifts only its own locks.
+    /// #2957: `setup` tells a person that `git worktree lock` keeps a worktree. #2965: that is no
+    /// failed removal, and git's advice to override the lock is not passed on.
     #[tokio::test]
     async fn a_worktree_a_person_locked_outlives_the_orphan_sweep() {
         let root = tmp("person-lock");
@@ -5318,10 +5373,43 @@ mod tests {
         git(&["worktree", "lock", "."]);
         let rep = sweep().await;
         assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
-        assert!(rep.kept[0].2.contains("locked"), "{rep:?}");
+        assert_eq!(&*rep.kept[0].2, "locked", "{rep:?}");
+        git(&["worktree", "unlock", "."]);
+        git(&["worktree", "lock", "--reason", "my notes", "."]);
+        let rep = sweep().await;
+        assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
+        assert_eq!(&*rep.kept[0].2, "locked: my notes", "{rep:?}");
         git(&["worktree", "unlock", "."]);
         let rep = sweep().await;
         assert!(!tree.exists(), "only the lock kept it: {rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lock_made_between_the_proof_and_the_removal_keeps_the_tree() {
+        fn locks<'a>(tree: &'a Path, _: &'a str) -> Answer<'a> {
+            sh(tree, &["worktree", "lock", "."]);
+            Box::pin(async { Ok(true) })
+        }
+        let root = tmp("late-lock");
+        let (_, tree) = repo_with_tree(&root, "wt", false);
+        old(&tree);
+        let mut rep = Report::default();
+        reap_tree(&tree, idle_probe(), Some(TREE_IDLE), locks, &mut rep).await;
+        assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
+        assert_eq!(&*rep.kept[0].2, "locked", "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn the_fleets_own_lock_of_a_gone_agent_still_yields_to_the_sweep() {
+        let root = tmp("fleet-lock");
+        let (repo, tree) = repo_with_tree(&root, "wt", true);
+        let reason = crate::treelock::reason("agent:h/s/gone");
+        let path = tree.to_string_lossy();
+        sh(&repo, &["worktree", "lock", "--reason", &reason, &path]);
+        old(&tree);
+        let mut rep = Report::default();
+        reap_tree(&tree, idle_probe(), Some(TREE_IDLE), no_pr, &mut rep).await;
+        assert!(!tree.exists(), "{rep:?}");
     }
 
     type Answer<'a> = Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
@@ -6989,6 +7077,7 @@ mod tests {
         )
         .unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["config", "maintenance.auto", "false"]);
         sh(&repo, &["add", "-A"]);
         sh(&repo, &["commit", "-q", "-m", "c"]);
         sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);

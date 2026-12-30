@@ -55,6 +55,7 @@ mod host;
 mod host_loops;
 mod hostseal;
 mod hub;
+mod hub_file;
 mod idle;
 mod idle_state;
 mod job;
@@ -66,6 +67,7 @@ mod leftovers;
 mod limits;
 mod load_watch;
 mod lock;
+mod lockowner;
 mod mask;
 mod merge;
 mod mux;
@@ -980,6 +982,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             tick.extend(["coordinator".into(), "tick".into()]);
             let instance = ctx.cli.instance.clone();
             let (client, hub_db) = (ctx.client()?, ctx.paths.hub_db());
+            let (dir, given) = (ctx.paths.dir.clone(), ctx.cli.hub.clone());
+            let named = instance.clone();
+            tokio::spawn(async move {
+                hub_file::keep(&Paths { dir }, &named, given.as_deref(), tokio::time::sleep).await;
+            });
             host_loops::run(cfg, settled, client, hub_db, tick, instance).await?;
         }
         Cmd::Tui { all: false } => cli::ctx::screen(std::slice::from_ref(&ctx), 0).await?,
@@ -1520,6 +1527,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 println!("{line}");
             }
             missing.extend(since);
+            // Before the hub as well: with an old file the hub is not found.
+            if let Some((file, host)) = hub_file::old(&ctx.paths).await {
+                let at = format!("{}:{}", ctx.host_name(), ctx.paths.hub_file().display());
+                missing.push(doctor::hub_file_finding(at, &file, &host));
+            }
             let state = match ctx.state().await {
                 Ok(s) => s,
                 Err(e) => {
@@ -1823,7 +1835,14 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let seen: std::collections::HashSet<String> =
                 f.iter().map(|x| x.subject.clone()).collect();
             f.extend(extra.into_iter().filter(|x| !seen.contains(&x.subject)));
-            f.extend(doctor::ownerless_findings(&state, &ctx.host_name()));
+            let host = ctx.host_name();
+            let trees = doctor::ownerless(&state, &host).into_iter();
+            let mut trees = trees.map(|(_, w)| w.state.path.as_str());
+            let others = match worktree::asks_other_fleets(&state, &mut trees) {
+                true => tui::Fleet::other_states(&ctx).await,
+                false => Ok(Vec::new()),
+            };
+            f.extend(doctor::ownerless_findings(&state, &host, &others));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
             // the finding says "fleet bug" and offers no kill (#449).

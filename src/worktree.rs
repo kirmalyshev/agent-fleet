@@ -191,7 +191,7 @@ fn fetch_pr_head(tree: &Path, number: u64) {
 pub(crate) struct Ownership {
     pub state: State,
     /// Each other instance that has a fleet, by name; an `Err` could not be read.
-    others: Result<Vec<(String, Result<State>)>>,
+    others: Others,
     /// The extra trees any instance attributes to an agent.
     attribution: Result<crate::sweep::Attribution>,
     /// The checkout of every connected repository, of any instance.
@@ -201,7 +201,7 @@ pub(crate) struct Ownership {
 impl Ownership {
     pub(crate) fn new(
         state: State,
-        others: Result<Vec<(String, Result<State>)>>,
+        others: Others,
         attribution: Result<crate::sweep::Attribution>,
         checkouts: Result<Vec<PathBuf>>,
     ) -> Self {
@@ -382,13 +382,35 @@ fn lock_yields(own: &Ownership, reason: &str) -> bool {
     let Some(agent) = crate::treelock::agent_of(reason) else {
         return false;
     };
-    !own.state.agents.contains_key(agent)
-        && (knows(&own.state, agent)
-            || own.others.as_ref().is_ok_and(|others| {
+    !up_in_any_fleet(&own.state, &own.others, agent)
+}
+
+/// The state of each other fleet on this machine, by name; an `Err` could not be read.
+pub(crate) type Others = Result<Vec<(String, Result<State>)>>;
+
+/// Whether `agent` is up in this fleet or another on this machine. One that this fleet knows and
+/// that is down is not; for any other a fleet that cannot be read counts as one it is up in.
+pub(crate) fn up_in_any_fleet(own: &State, others: &Others, agent: &str) -> bool {
+    own.agents.contains_key(agent)
+        || !knows(own, agent)
+            && !others.as_ref().is_ok_and(|others| {
                 others
                     .iter()
                     .all(|(_, s)| s.as_ref().is_ok_and(|s| !s.agents.contains_key(agent)))
-            }))
+            })
+}
+
+/// Whether the lock on one of `trees` is for an agent that only another fleet's state can tell
+/// of: then `up_in_any_fleet` needs the `others`, which take a while to read.
+pub(crate) fn asks_other_fleets<'a>(own: &State, trees: impl Iterator<Item = &'a str>) -> bool {
+    let of = |tree: &str| crate::lockowner::owner_of(Path::new(tree), |a| knows(own, a));
+    let mut trees = trees;
+    trees.any(|t| {
+        matches!(
+            of(t),
+            Some(crate::lockowner::Owner::Fleet { up: false, .. })
+        )
+    })
 }
 
 /// What keeps a locked worktree. A lock whose reason names a pid that is gone (Claude Code locks
@@ -1416,7 +1438,7 @@ pub async fn run(
             continue;
         }
         let repo = dir.to_string_lossy();
-        git(dir, &["worktree", "prune"]);
+        crate::treelock::forget_all_gone(dir);
         let machine = crate::fleet_config::machine_dir(fleet.instance());
         let script = crate::retire::caller_script(dir, machine.as_deref());
         // One script past its limit, and this repository's other trees wait for the next run.
@@ -1726,6 +1748,7 @@ mod tests {
             assert!(ok.success(), "{args:?}");
         };
         run(&["init", "-q", "-b", "master"]);
+        run(&["config", "maintenance.auto", "false"]);
         run(&[
             "-c",
             "user.name=t",
@@ -2435,6 +2458,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
+            &["config", "maintenance.auto", "false"],
             &["config", "user.name", "t"],
             &["config", "user.email", "t@example.com"],
             &["config", "commit.gpgsign", "false"],
@@ -2853,6 +2877,32 @@ mod tests {
         assert!(!Path::new(&tree).exists());
         assert_eq!(std::fs::read_to_string(ran).unwrap(), format!("{tree}\n"));
         assert!(!hook.exists(), "the hook ran too");
+    }
+
+    /// #2997: the records of trees deleted by hand go, one by one. A locked one stays, and so
+    /// does that of a tree another git is adding.
+    #[tokio::test]
+    async fn dev_clean_takes_the_records_of_deleted_trees_and_no_other() {
+        let (dir, repo, tree, _) = checkout();
+        let locked = dir.path().canonicalize().unwrap().join("locked");
+        let locked = locked.to_str().unwrap();
+        git(
+            &repo,
+            &["worktree", "add", "-q", "--lock", "-b", "l", locked],
+        )
+        .unwrap();
+        for gone in [tree.as_str(), locked] {
+            std::fs::remove_dir_all(gone).unwrap();
+        }
+        let begun = crate::treelock::unfinished_add(&repo);
+        let fleet = Stub(std::sync::Mutex::new(Some(State::default())), false);
+        let repos = vec![("r".to_string(), repo.clone())];
+        run(&fleet, &repos, Some(&no_owner()), true).await;
+        let list = git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        let listed = |tree: &str| list.contains(&format!("worktree {tree}\n"));
+        assert!(!listed(&tree), "deleted by hand: {list}");
+        assert!(listed(locked), "locked: {list}");
+        assert!(begun.exists(), "another add under way");
     }
 
     /// `dev clean` leaves a repository's other trees for the next run once its script ran past
