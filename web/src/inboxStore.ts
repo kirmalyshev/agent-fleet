@@ -1,11 +1,13 @@
 // What the Inbox keeps: presses on their way, drafts and the filter. Drafts and unsaved
 // presses survive a reload.
-import {useSyncExternalStore} from 'react';
+import {useEffect, useMemo, useSyncExternalStore} from 'react';
 import {MAX_FILES, composed, moved, type Attached, type Move} from './attach.ts';
 import {Refusal, answerStore, type Answer, type Press, type Reply, type Undone} from './answers.ts';
 import {TOKEN, TEAMS, load, save} from './storage.ts';
 import {attached, forgetFile, upload} from './upload.ts';
-import {askBoard} from './useBoard.ts';
+import {askBoard, type Live} from './useBoard.ts';
+import type {Board} from './board.ts';
+import type {Item} from './inbox.ts';
 
 /** The task field's place among the presses and the drafts (#1496); an ask's id is never this. */
 export const NEW_TASK = 'new-task';
@@ -106,7 +108,11 @@ export const answers = answerStore({
 /** One card's unsent state. `note` is the option waiting for its note. */
 /** `beside`: the field of a question between agents (#2823), which the Inbox does not list: its words
  *  stay until the hub has them. */
-export type Card = {beside?: true; draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; send?: Sending; sent?: string[]; known?: string; why?: string; base?: {version: number; text: string; known?: string}; at?: number};
+export type Card = {beside?: true; draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; send?: Sending; sent?: string[]; known?: string; why?: string; base?: {version: number; text: string; known?: string}; at?: number;
+  /** The card as last read while its change is open (#3114): beside the draft, so both outlast the
+   *  hub's list and a reload. */
+  was?: Was};
+export type Was = {item: Item; pictures?: string[]};
 /** A pane composer's message (#1465): on its way, or not known to have arrived, and why. */
 /** `since`: when it was refused at a prompt, for a state read after it to lift the note. */
 export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: boolean; since?: number};
@@ -146,6 +152,7 @@ function view(): Pick<Kept, 'filter' | 'open'> {
 let kept: Kept = {...view(), cards: reread(read<Card>(DRAFTS))};
 const listeners = new Set<() => void>();
 const set = (next: Kept) => {
+  next = {...next, cards: withCopies(next.cards)};
   writeChanged(DRAFTS, kept.cards, next.cards);
   kept = next;
   try {
@@ -159,6 +166,57 @@ const subscribe = (listener: () => void) => {
   listeners.add(listener);
   return () => void listeners.delete(listener);
 };
+
+/** A change of an answer that the hub has not taken: words or files in its field, or a press that is
+ *  on its way or was refused. */
+const isUnsent = (card: Card, mine?: Answer) => mine?.phase === 'saving' || mine?.phase === 'failed' || (!!card.isChanging && !!(card.draft?.trim() || card.files?.length));
+
+/** The answered cards of the hub's board as last read. */
+let listed = new Map<string, Was>();
+/** Each card with an unsent change has the newest copy of it, and no other card has one. */
+function withCopies(cards: Kept['cards']): Kept['cards'] {
+  let next: Record<string, Card> | undefined;
+  for (const [id, card] of Object.entries(cards)) {
+    const was = isUnsent(card, answers.get()[id]) ? (listed.get(id) ?? card.was) : undefined;
+    if (was === card.was || JSON.stringify(was) === JSON.stringify(card.was)) continue;
+    next ??= {...cards};
+    const {was: _, ...rest} = card;
+    next[id] = was ? {...rest, was} : rest;
+  }
+  return next ?? cards;
+}
+function boardRead({inbox = [], images = {}}: Board) {
+  listed = new Map(inbox.filter(item => item.answer).map(item => [item.id, {item, pictures: images[item.id]}]));
+  if (withCopies(kept.cards) !== kept.cards) set(kept);
+}
+
+/** `board` with the cards it no longer lists whose change is unsent, each where the hub had it (by
+ *  id). They are answered, so nothing counts them as open. */
+function withUnsent(board: Board, gone: Was[]): Board {
+  if (!gone.length) return board;
+  const inbox = [...(board.inbox ?? [])];
+  const images = {...board.images};
+  for (const {item, pictures} of gone) {
+    const after = inbox.findIndex(other => other.id > item.id);
+    inbox.splice(after < 0 ? inbox.length : after, 0, {...item, isKept: true});
+    if (pictures) images[item.id] = pictures;
+  }
+  return {...board, inbox, images};
+}
+
+/** The board as every screen reads it: a card with an unsent change stays until the change is sent,
+ *  cancelled or emptied, though the hub lists it no longer (#3114). */
+export function useUnsentKept(live: Live): Live {
+  const {cards} = useKept();
+  const mine = useAnswers();
+  useEffect(() => {
+    if (live.data) boardRead(live.data);
+  }, [live.data]);
+  const there = new Set((live.data?.inbox ?? []).map(item => item.id));
+  const gone = Object.entries(cards).filter(([id, card]) => card.was && !there.has(id) && isUnsent(card, mine[id]));
+  const data = useMemo(() => live.data && withUnsent(live.data, gone.map(([, card]) => card.was!)), [live.data, gone.map(([id]) => id).join(' ')]);
+  return data === live.data ? live : {...live, data};
+}
 
 /** Cards written in another tab that this tab's board has not listed: it may be an older board,
  *  so it does not drop them. */
@@ -262,6 +320,7 @@ export function forget() {
   Object.values(kept.cards).forEach(card => card.files?.forEach(file => forgetFile(file.key)));
   answers.clear();
   save(TEAMS, null);
+  listed = new Map();
   set({filter: '', cards: {}, open: {}});
   // All of it, also what another tab wrote.
   save(DRAFTS, null);

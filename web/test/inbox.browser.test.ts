@@ -438,6 +438,58 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       assert.equal(hub.item('first').pending, null);
     }));
 
+  /** `first` answered and being changed with typed words; then the hub lists it no longer. */
+  const typeThenDrop = async (page: Page, hub: Hub) => {
+    hub.change(items => void (items[0].answer = {answer: 'Monthly first — keep it as it is today', acked: null}));
+    await soon(page, card(page, 'first').getByRole('button', {name: 'Change', exact: true}).click());
+    await card(page, 'first').getByRole('textbox').fill('yearly, but say the monthly price too');
+    hub.change(items => items.filter(item => item.id !== 'first'));
+    await polled(page);
+  };
+  const words = (page: Page) => card(page, 'first').getByRole('textbox').inputValue();
+
+  test('#3114: a card that leaves the board while its change is typed stays with the words, and is not counted', () =>
+    open(async (page, hub) => {
+      await typeThenDrop(page, hub);
+      assert.equal(await words(page), 'yearly, but say the monthly price too');
+      // The two open ones.
+      await page.waitForFunction(() => document.title.startsWith('(2) '));
+      await card(page, 'first').getByRole('button', {name: 'Keep it', exact: true}).click();
+      await card(page, 'first').waitFor({state: 'detached'});
+    }));
+
+  test('#3114: the words and their card are still there after a reload, and go once emptied', () =>
+    open(async (page, hub) => {
+      await typeThenDrop(page, hub);
+      await page.reload();
+      await card(page, 'first').waitFor();
+      await polled(page);
+      assert.equal(await words(page), 'yearly, but say the monthly price too');
+      await card(page, 'first').getByRole('textbox').fill('');
+      await card(page, 'first').waitFor({state: 'detached'});
+    }));
+
+  test('#3114: a change the hub refuses on a card it no longer lists shows its words and keeps the typed text', () =>
+    open(async (page, hub) => {
+      await typeThenDrop(page, hub);
+      await page.route('**/board/answer', route => route.fulfill({status: 400, json: {error: 'no open ask first'}}));
+      await settle(page);
+      await card(page, 'first').getByRole('button', {name: 'Send my words'}).click();
+      await card(page, 'first').getByText('Not saved: no open ask first').waitFor();
+      await polled(page);
+      assert.equal(await words(page), 'yearly, but say the monthly price too');
+    }));
+
+  test('#3114: a change sent on a card the hub no longer lists takes the card with it', () =>
+    open(async (page, hub) => {
+      // The hub of the test forgets the card altogether, so it takes the press here.
+      await page.route('**/board/answer', route => route.fulfill({status: 200, json: {}}));
+      await typeThenDrop(page, hub);
+      await settle(page);
+      await card(page, 'first').getByRole('button', {name: 'Send my words'}).click();
+      await card(page, 'first').waitFor({state: 'detached'});
+    }));
+
   test('line 8: a half-typed note keeps its text and caret across a refresh, and its text across a reload', () =>
     open(async (page, hub) => {
       await option(page, 'first', 'Something else').click();
