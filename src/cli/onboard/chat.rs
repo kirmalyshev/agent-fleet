@@ -282,7 +282,8 @@ fn earlier_runs(what: &str) -> String {
     )
 }
 
-fn home(data: &Path) -> bool {
+/// Whether the coordinator sits where the host started it: in no chat, and on its way to none.
+pub(super) fn home(data: &Path) -> bool {
     matches!(
         crate::seat::read(data),
         Read::Missing | Read::Seat(Seat { at: At::Home, .. })

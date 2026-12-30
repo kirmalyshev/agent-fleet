@@ -1036,8 +1036,9 @@ fn model_of(args: &[String]) -> Option<&str> {
     None
 }
 
-/// What the coordinator runs on, and the line that changes it: it works all day, on a model that
-/// may cost more than the person expects.
+/// What the coordinator runs on, and the line that changes it. Only where `[coordinator] model`
+/// is set: without it nobody chose, and `setup --guide` has what an agent answers when asked. No
+/// profile on that model: the line shows the one it runs on instead.
 fn say_model(dir: &Path, on: &str) {
     say(fyi(format!(
         "the coordinator runs on {on}; to change it, set `model` under `[coordinator]` in \
@@ -2064,7 +2065,8 @@ async fn served(ctx: &Ctx, slug: &str) {
     })
     .await;
     match seen {
-        Some(()) => say(good(format!("the host serves {slug}"))),
+        // Nothing for a person to do or to know.
+        Some(()) => {}
         None => say(note(format!("the host does not report {slug} yet"))),
     }
 }
@@ -2198,14 +2200,9 @@ async fn coordinator(
         match how {
             Some(Coordinator::PromptFile) if socket.is_some() => {
                 let pane = panes.start(Role::Coordinator, &folder, &env).await?;
-                let model = fleet_config::coordinator_model(dir)?;
-                say_model(
-                    dir,
-                    &match &model {
-                        Some(m) => format!("the model `{m}`"),
-                        None => format!("{program}'s own default model"),
-                    },
-                );
+                if let Some(model) = fleet_config::coordinator_model(dir)? {
+                    say_model(dir, &format!("the model `{model}`"));
+                }
                 let args = ["coordinator", program, "--pane", &pane];
                 let ran = run_own(ctx, &folder, socket, &args);
                 let exe = Program::of(program).map_or(program, |p| p.process);
@@ -2227,16 +2224,18 @@ async fn coordinator(
                 let wanted = fleet_config::coordinator_model(dir)?;
                 let profile = strongest_profile(&fleet, program, wanted.as_deref())
                     .with_context(|| format!("no profile of {program} in fleet.toml"))?;
-                let model = fleet.profiles.get(&profile).and_then(|p| model_of(&p.args));
-                say_model(
-                    dir,
-                    &match model {
-                        Some(m) => format!("the model `{m}` (profile `{profile}`)"),
-                        None => {
-                            format!("the profile `{profile}`, on {program}'s own default model")
-                        }
-                    },
-                );
+                if wanted.is_some() {
+                    let model = fleet.profiles.get(&profile).and_then(|p| model_of(&p.args));
+                    say_model(
+                        dir,
+                        &match model {
+                            Some(m) => format!("the model `{m}` (profile `{profile}`)"),
+                            None => {
+                                format!("the profile `{profile}`, on {program}'s own default model")
+                            }
+                        },
+                    );
+                }
                 let me = format!("agent:{}/{session}/me", ctx.host_name());
                 let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
                 // Only one that was not there before this start is this start's.
@@ -2467,16 +2466,16 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// Says once in a run that agents here get no memory or process limit, where they get none: among
-/// the marked lines, so each way through a run says it before its sentences.
+/// Says once in a run that the limits the person switched on do not hold. That nobody asked for any,
+/// the default, is left to `setup --check` and `doctor`.
 pub(super) fn say_limits(ctx: &Ctx) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if SAID.swap(true, Relaxed) {
         return;
     }
     let config = fleet_config::machine_dir(&ctx.cli.instance);
-    if let Some(line) = crate::limits::off_line(config.as_deref()) {
-        say(fyi(line));
+    if let Some(line) = crate::limits::warning_line(config.as_deref()) {
+        say(note(line));
     }
 }
 
@@ -2751,13 +2750,15 @@ async fn steps(
         say(line);
     }
     let first_end = run::first_end_due(&ctx.paths.dir)?;
-    if first_end {
-        say(closing::own_rules(dir));
-    }
     if chat::seated(&ctx.paths.dir) {
         println!("{}", chat::SEATED);
     }
     show_board(ctx, &url, person).await?;
+    // Read anew: a move into T3 Code may have changed it since it was seen up.
+    let up = (self::state(ctx).await).is_some_and(|s| s.coordinator().is_some());
+    if let Some(line) = board::talk(up, chat::home(&ctx.paths.dir)) {
+        println!("{line}");
+    }
     println!();
     let signed_out: Vec<&str> = agents
         .iter()

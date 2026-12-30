@@ -2223,7 +2223,12 @@ machine with `--host <host>`, which writes `giveup.requested` and waits for the 
 on the tree's host: `ownerless.json` stands in for the proof that the fleet made the tree. It
 takes the operator's answer, the one asked about the tree, or the root coordinator; the tree must
 still have no owner, have nothing to lose, and run nothing but idle shells untouched for a day, or never typed into since they started.
-Nothing to lose (#2348) is: every commit on a remote, no `keep`, rebase or bisect, and a status
+A tree whose commit the repository it reviewed holds and that has nothing else to lose is asked
+about by nobody (#2882): no tell, no card, and an open card is replaced by one without it or
+withdrawn; the idle cleanup takes it. A pass waits 10 s for all its trees together to find that
+out; a tree whose look has not ended is asked about no further until a later pass hears it, and
+no second look starts beside it.
+Nothing to lose (#2348) is: every commit on a remote or in the repository it reviewed, no `keep`, rebase or bisect, and a status
 that is empty, or names only tracked files deleted from the work tree and untracked directories
 that the `.gitignore` files of `HEAD` ignore (the build output; a name such as `build` or
 `target` proves nothing). A tree that is not clean needs more: its last commit at least an hour old, no
@@ -2483,7 +2488,7 @@ reflog names a branch: then the reflog's branches alone are judged (#2768). A re
 detached tree (a host's reviewer, or a `reviewer` spawn with no issue by a lead or the root) is
 also judged when it proves it holds nothing: HEAD detached, no uncommitted or untracked file, the
 HEAD commit on a remote ref, listed by the remote (`git ls-remote`, a PR's ref included; no answer
-in 20 s proves nothing), the head of the recorded PR of another repository, or in a merged PR, and
+in 20 s proves nothing), in the repository it reviewed (below), or in a merged PR, and
 no commit of the HEAD reflog outside those. The PR it reviewed then does not keep it; another open
 PR on its branches does (#2830). An implementer's own detached tree (not run in place, not
 borrowed) that is not in the default branch, as after a squash merge, is proved the same way at its
@@ -2495,6 +2500,16 @@ refused is asked again an hour later. The lead of an agent kept this way is rung
 The same lookup runs again right before the retire closes a pane. A person's `retire` and the
 `review.recorded` rule do not ask it. The idle pass asks it beside its loop and takes a late answer
 on a later pass.
+**The repository it reviewed** (#2882): a commit on no remote of its tree is also saved when the
+repository of a reviewed pull request holds it. The records say which pull requests to ask about
+(a host's spawn of a reviewer, a recorded review or a named reviewer, by the tree's agent or at
+that sha); the proof is that repository's own remote, asked at that moment (`git ls-remote`): the
+commit is, or is an ancestor of, the head it lists now for such a pull request or for a branch. A
+head not here is fetched without writing a ref, and no ref of this clone counts. A pull request
+rewritten since lists the old commit no more: the tree stays. So it does when the remote does not
+answer, which the reason says, and when `origin` is a folder of the machine. `retire`, the sweep of
+dead and idle trees and the give-up ask this one proof; uncommitted or hidden changes, commits on
+top, a stash, the reflog and a lock are judged as before.
 Only the rule's own asks count, so a
 `retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
 does (#913) — the same locked retire, which stops on uncommitted work and rings the lead. A retire
@@ -2794,7 +2809,7 @@ the host re-reads it each minute.
   long (`agent.down`, or the last spawn activity of an agent never up — request,
   `spawn.started` or result; a newer spawn means it may come back, and an up agent's or an
   unnamed tree is never touched), its HEAD has no
-  commit on no remote ref or is the tip of one of the repo's merged or closed PRs for its
+  commit on no remote ref, or is in the repository it reviewed (#2882), or is the tip of one of the repo's merged or closed PRs for its
   branch, or is behind the head of a merged one (below; an open PR keeps it), and every process rooted in it is the shell of a pane
   no agent runs in, childless — a login shell (argv[0] `-<shell>`) or one with no argument,
   as the mux starts it on Linux — and any other process keeps it. A spawn whose
@@ -4426,7 +4441,11 @@ main does not already hold (`in_main`), agentless for 24 h, raises one `ORPHAN` 
 root coordinator with `ref` `<host>:<path>` (#455). It carries the `agent-fleet ask` (task
 `orphan-<host>-<path words>`; trees whose keys differ only in punctuation share it, each ask
 naming its own `--context`) that puts the worktree to the operator (push, remove it, or keep
-it); nothing pushes it. Agentless is `Worktree.orphaned`, set when the tree's last worker
+it); nothing pushes it. A tree whose commits the repository it reviewed holds, with nothing else
+unique, raises none (#2882). When the ask is already open, the host tells the coordinator once
+(`INFO`, `ref` the same key) with the `agent-fleet ask withdraw` to run: the hub takes a
+withdrawal from the asker, not from a host. While the host does not know yet whether the tree has
+something unique, it sends neither. Agentless is `Worktree.orphaned`, set when the tree's last worker
 goes down and kept across changes to its data, and moved to the time of each `agent.usage` that
 puts a worker's cwd in the tree (#477): one that leaves without a down leaves it counting from
 its last sight; a tree no worker was seen in counts from its

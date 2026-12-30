@@ -397,7 +397,7 @@ mod tests {
             let path = root.join(name).display().to_string();
             rep.kept.iter().find(|k| k.0 == path).unwrap().2.clone()
         };
-        assert_eq!(why("dirty"), Phrase::Dirty.text());
+        assert_eq!(why("dirty"), "dirty. Seen now: 1 untracked file: f");
         assert_eq!(why("unpushed"), Phrase::Unpushed.text());
         assert_eq!(why("new"), "written in the last 4 days");
         assert_eq!(why("unknown"), "nothing marks it as an agent's work");

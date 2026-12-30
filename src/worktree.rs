@@ -631,7 +631,9 @@ pub(crate) async fn idle_tree(
             .map_or_else(String::new, |g| format!(" ({})", g.name.trim()));
         return Idle::Keep(Keep::in_use_by(pid, &name));
     }
-    let tip = match crate::sweep::vet(tree, pr_head).await {
+    let marked = crate::scan::marked_agent(path);
+    let reviewed = |sha: &str| own.state.reviewed_prs(marked.as_deref(), sha);
+    let tip = match crate::sweep::vet_reviewed(tree, pr_head, reviewed).await {
         Ok(tip) => tip,
         Err(why) => return Idle::Keep(why),
     };
@@ -2687,6 +2689,56 @@ mod tests {
         assert!(!Path::new(&tree).exists());
         assert!(repo.exists());
         assert!(git(&repo, &["rev-parse", "-q", "--verify", "refs/heads/done"]).is_some());
+    }
+
+    /// #2882: a tree whose HEAD the repository of a reviewed pull request holds is idle work of
+    /// nobody; with that repository silent it stays, and says so.
+    #[tokio::test]
+    async fn an_idle_tree_on_a_reviewed_head_goes_once_its_repository_shows_it() {
+        let (dir, repo, tree, _) = pushed();
+        let at = Path::new(&tree);
+        let run = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            c.args(["-c", "user.email=t@t", "-c", "user.name=t", "-C", &tree]);
+            assert!(c.args(args).status().unwrap().success(), "{args:?}");
+        };
+        run(&["checkout", "-q", "--detach"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "the PR"]);
+        let head = git(at, &["rev-parse", "HEAD"]).unwrap();
+        let other = dir.path().join("other.git");
+        let to = other.to_str().unwrap();
+        run(&["init", "-q", "--bare", to]);
+        run(&["push", "-q", to, "HEAD:refs/pull/7/head"]);
+        let key = format!("url.{to}.insteadOf");
+        run(&["config", &key, "https://github.com/other/lib.git"]);
+        let ended = serde_json::json!({"ended": {
+            "sha": head.trim(), "at": "2026-01-01T00:00:00Z", "recorded_reviews": [{
+                "sha": head.trim(), "findings": 0, "by": "agent:h/s/gone",
+                "at": "2026-01-01T00:00:00Z",
+            }],
+        }});
+        let mut s = State::default();
+        s.prs
+            .insert("other/lib#7".into(), serde_json::from_value(ended).unwrap());
+        let (own, now) = (alone(s), Utc::now() + chrono::Duration::days(4));
+        let hidden = dir.path().join("hidden.git");
+        std::fs::rename(&other, &hidden).unwrap();
+        match idle_tree(&repo, &tree, &own, "h", now, nobody, no_pr).await {
+            Idle::Keep(why) => assert!(why.contains("did not answer"), "{why}"),
+            got => panic!("{got:?}"),
+        }
+        std::fs::rename(&hidden, &other).unwrap();
+        {
+            // #2968: its work is saved, and it still goes only on a person's yes.
+            let _line = crate::since::tests::fleet_comes_later();
+            let got = reap_idle(&repo, &tree, &own, "h", now, nobody, no_pr, None).await;
+            let Err(Idle::Keep(why)) = got else {
+                panic!("{got:?}")
+            };
+            assert!(why.contains("before the fleet") && at.exists(), "{why}");
+        }
+        let got = reap_idle(&repo, &tree, &own, "h", now, nobody, no_pr, None).await;
+        assert!(got.is_ok() && !at.exists(), "{got:?}");
     }
 
     /// A second linked tree beside `done`, pushed as it is.
