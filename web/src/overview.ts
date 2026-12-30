@@ -24,7 +24,7 @@ export type Did = {kinds?: {goals_open: number; periods: Period[]}};
 
 /** `how`: what the sign in the corner opens. */
 export type How = {title: string; facts: [string, string][]};
-export type Box = {name: string; about?: string; big: string; unit: string; small: string; how?: How};
+export type Box = {name: string; about?: string; big: string; unit: string; small: string; how?: How; /** The list it leads to (`names.ts`). */ to: string};
 
 const n = (value: number) => value.toLocaleString('en');
 const of = (value: number, one: string, many: string) => `${n(value)} ${value === 1 ? one : many}`;
@@ -55,7 +55,7 @@ function time(saved: Saved): Box {
     name: 'Time saved', about: 'about', big: n(big),
     // Beside the number: without it the number would be wrong for the period.
     unit: saved.since ? `${unit} since ${longDay(saved.since)}` : unit,
-    small: 'of your time, our estimate',
+    small: 'of your time, our estimate', to: 'tasks',
     how: {
       title: 'Our estimate, not measured',
       facts: [...saved.lines.map((l): [string, string] => [line(l, other), `${l.each} min${l.n > 1 ? ' each' : ''}`]), ['In all', `${n(saved.minutes)} min`]],
@@ -66,14 +66,14 @@ function time(saved: Saved): Box {
 function work(p: Period, changes: number): Box {
   const alone = p.without_card === p.tasks ? 'without a question to you' : p.without_card ? `${n(p.without_card)} without a question to you` : '';
   return {
-    name: 'Work done', big: n(p.tasks), unit: p.tasks === 1 ? 'task finished' : 'tasks finished',
+    name: 'Work done', to: 'tasks', big: n(p.tasks), unit: p.tasks === 1 ? 'task finished' : 'tasks finished',
     small: [alone, changes ? `${of(changes, 'change', 'changes')} merged` : ''].filter(Boolean).join(', '),
   };
 }
 
 function decisions({product, unnamed}: NonNullable<Period['decisions']>): Box {
   return {
-    name: 'Your decisions', big: n(product), unit: 'about the product', small: 'what to build and how it looks',
+    name: 'Your decisions', to: 'decisions', big: n(product), unit: 'about the product', small: 'what to build and how it looks',
     how: unnamed ? {title: `At least ${n(product)}`, facts: [[`We cannot tell what ${of(unnamed, 'more answer of yours is', 'more answers of yours are')} about.`, '']]} : undefined,
   };
 }
@@ -81,7 +81,9 @@ function decisions({product, unnamed}: NonNullable<Period['decisions']>): Box {
 /** All rows of a list, those the hub left out too. */
 const all = (field: Field, list: 'changes' | 'questions') => field[list].length + (field.left_out?.[list] ?? 0);
 
-export type Overview = {boxes: Box[]; row: string[]};
+/** `to`: a list, or `tokens`, that view of the squares; absent where nothing below says more. */
+export type Small = {text: string; to?: string};
+export type Overview = {boxes: Box[]; row: Small[]};
 
 /** The boxes and the row of the days of `field`; null from a hub that does not count them. */
 export function overviewOf(did: Did, field: Field, disk: Told | null): Overview | null {
@@ -93,20 +95,20 @@ export function overviewOf(did: Did, field: Field, disk: Told | null): Overview 
   const [freed, unit] = size(bytes).split(' ');
   const boxes: (Box | false | undefined)[] = [
     p.saved && time(p.saved),
-    p.settled.all > 0 && {name: 'Attention saved', big: n(p.settled.all), unit: `${p.settled.all === 1 ? 'question' : 'questions'} settled without you`, small: asked ? `${n(asked)} came to you` : ''},
-    bytes > 0 && {name: 'Space freed', big: freed, unit, small: p.folders ? `${of(p.folders, 'agent’s folder', 'agents’ folders')} and other leftovers` : ''},
+    p.settled.all > 0 && {name: 'Attention saved', to: 'settled', big: n(p.settled.all), unit: `${p.settled.all === 1 ? 'question' : 'questions'} settled without you`, small: asked ? `${n(asked)} came to you` : ''},
+    bytes > 0 && {name: 'Space freed', to: 'folders', big: freed, unit, small: p.folders ? `${of(p.folders, 'agent’s folder', 'agents’ folders')} and other leftovers` : ''},
     p.tasks > 0 && work(p, all(field, 'changes')),
     p.decisions && p.decisions.product > 0 && decisions(p.decisions),
-    p.goals_reached > 0 ? {name: 'Goals', big: n(p.goals_reached), unit: 'closed', small: open ? `${n(open)} open` : ''}
-      : open > 0 && {name: 'Goals', big: n(open), unit: 'open', small: 'none closed in these days'},
+    p.goals_reached > 0 ? {name: 'Goals', to: 'goals', big: n(p.goals_reached), unit: 'closed', small: open ? `${n(open)} open` : ''}
+      : open > 0 && {name: 'Goals', to: 'goals', big: n(open), unit: 'open', small: 'none closed in these days'},
   ];
   const tokens = field.tokens.total.output;
-  const row = [
-    tokens > 0 && `${count(tokens)} tokens written`,
-    p.closed > 0 && `${of(p.closed, 'agent', 'agents')} closed`,
-    p.hung.all > 0 && `${of(p.hung.all, 'hung command', 'hung commands')} ended`,
-    p.sent_back.all > 0 && `${of(p.sent_back.all, 'change', 'changes')} sent back`,
-    p.handed > 0 && `${of(p.handed, 'handover', 'handovers')} to a new agent`,
+  const row: (Small | false)[] = [
+    tokens > 0 && {text: `${count(tokens)} tokens written`, to: 'tokens'},
+    p.closed > 0 && {text: `${of(p.closed, 'agent', 'agents')} closed`},
+    p.hung.all > 0 && {text: `${of(p.hung.all, 'hung command', 'hung commands')} ended`},
+    p.sent_back.all > 0 && {text: `${of(p.sent_back.all, 'change', 'changes')} sent back`, to: 'back'},
+    p.handed > 0 && {text: `${of(p.handed, 'handover', 'handovers')} to a new agent`},
   ];
-  return {boxes: boxes.filter(box => !!box), row: row.filter(text => text !== false)};
+  return {boxes: boxes.filter(box => !!box), row: row.filter(small => !!small)};
 }

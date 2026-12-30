@@ -3,13 +3,15 @@
 import {Card} from '@astryxdesign/core/Card';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
 import {Text} from '@astryxdesign/core/Text';
 import {Info} from 'lucide-react';
 import type {HTMLAttributes} from 'react';
 import type {Box, Overview} from '../overview.ts';
 import {BARE, TipBox, useTip, type Point} from './chart.tsx';
 
-function BoxCard({box, narrow, tight, point}: {box: Box; narrow: boolean; tight: boolean; point: Point}) {
+/** `go`: what a press on it opens; absent where its list is not on the page. */
+function BoxCard({box, narrow, tight, point, go}: {box: Box; narrow: boolean; tight: boolean; point: Point; go?: () => void}) {
   const tip = box.how && point(box.how.title, box.how.facts);
   // The pointer over any part of the box shows how it is counted; a key or a finger takes the sign.
   const over = tip && ({onPointerMove: tip.onPointerMove, onPointerLeave: tip.onPointerLeave} as Pick<HTMLAttributes<HTMLDivElement>, 'onPointerMove' | 'onPointerLeave'>);
@@ -27,6 +29,8 @@ function BoxCard({box, narrow, tight, point}: {box: Box; narrow: boolean; tight:
           {box.small && <Text type={tight ? 'supporting' : 'body'} color="secondary">{box.small}</Text>}
         </VStack>
       </Card>
+      {/* The whole box is the link, under the sign. */}
+      {go && <a href="#stats" aria-label={`${box.name}: show them by name`} onClick={event => { event.preventDefault(); go(); }} style={{position: 'absolute', inset: 0}} />}
       {tip && (
         <button type="button" aria-label={`${box.name}: how we count this`} {...tip}
           style={{...BARE, position: 'absolute', top: narrow ? 0 : 8, right: narrow ? 0 : 8, width: hit, height: hit, display: 'grid', placeItems: 'center', color: 'var(--color-text-secondary)', cursor: 'pointer'}}>
@@ -37,7 +41,8 @@ function BoxCard({box, narrow, tight, point}: {box: Box; narrow: boolean; tight:
   );
 }
 
-export function OverviewBoxes({overview: {boxes, row}}: {overview: Overview}) {
+/** `places`: what is on the page to lead to; `go` leads there. */
+export function OverviewBoxes({overview: {boxes, row}, places, go}: {overview: Overview; places: Set<string>; go: (to: string) => void}) {
   const {tip, point} = useTip();
   const narrow = useMediaQuery('(max-width: 640px)');
   // Three boxes beside the menu: smaller words keep each on its line.
@@ -48,12 +53,17 @@ export function OverviewBoxes({overview: {boxes, row}}: {overview: Overview}) {
     <VStack gap={3}>
       {boxes.length > 0 && (
         <div style={{display: 'grid', gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gridAutoRows: '1fr', gap: narrow ? 8 : 12}}>
-          {boxes.map(box => <BoxCard key={box.name} box={box} narrow={narrow} tight={tight} point={point} />)}
+          {boxes.map(box => <BoxCard key={box.name} box={box} narrow={narrow} tight={tight} point={point} go={places.has(box.to) ? () => go(box.to) : undefined} />)}
         </div>
       )}
       {row.length > 0 && (
         <HStack gap={narrow ? 4 : 6} wrap="wrap" style={{rowGap: 4, paddingInline: narrow ? 12 : 20}}>
-          {row.map(text => <Text key={text} type={narrow ? 'supporting' : 'body'} color="secondary" hasTabularNumbers>{text}</Text>)}
+          {row.map(({text, to}) => {
+            const words = <Text key={text} type={narrow ? 'supporting' : 'body'} color="secondary" hasTabularNumbers>{text}</Text>;
+            return to && places.has(to)
+              ? <Link key={text} href="#stats" hasUnderline onClick={event => { event.preventDefault(); go(to); }} style={narrow ? {display: 'inline-flex', alignItems: 'center', minHeight: 44} : undefined}>{words}</Link>
+              : words;
+          })}
         </HStack>
       )}
       {tip && <TipBox tip={tip} />}

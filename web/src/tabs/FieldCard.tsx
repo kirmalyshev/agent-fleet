@@ -13,6 +13,7 @@ import {useLayoutEffect, useRef, useState, type KeyboardEvent} from 'react';
 import {colorsOf, daysOf, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
 import {dayName, type Told} from '../freed.ts';
 import {count} from '../tokens.ts';
+import {idOf} from './NamesCard.tsx';
 import {BARE, RAIL, Swatch, TipBox, useTip, type Point} from './chart.tsx';
 
 /** The height the columns of the days come nearest to, and the least width of a day's label. */
@@ -173,8 +174,9 @@ function TileCard({tile, isOpen, toggle}: {tile: Tile; isOpen: boolean; toggle: 
   );
 }
 
-export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
-  const [view, setView] = useState<View>('work');
+/** `view` is the page's, so that a number above can open its own. */
+export function FieldCard({field, disk, view, setView}: {field: Field; disk: Told | null; view: View; setView: (view: View) => void}) {
+  const [last, setLast] = useState(view);
   const [split, setSplit] = useState<By>('team');
   const [only, setOnly] = useState<number | null>(null);
   const [picked, pick] = useState<Mark | null>(null);
@@ -191,6 +193,10 @@ export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
   const pointed = tip?.group ?? only;
   const dim = (group: number) => (pointed === null || pointed === group ? 1 : 0.22);
   const reset = () => { setTip(null); setOnly(null); pick(null); };
+  if (last !== view) {
+    setLast(view);
+    reset();
+  }
 
   const week = daysOf(field.from, field.to);
   // A day before the disk was measured is not a day nothing was cleared.
@@ -207,11 +213,11 @@ export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
 
   return (
     <VStack gap={3}>
-      <Card padding={narrow ? 4 : 6}>
+      <Card padding={narrow ? 4 : 6} id={idOf('tokens')} tabIndex={-1} style={{scrollMarginTop: 72, outline: 'none'}}>
         <VStack gap={4}>
           <Heading level={3} accessibilityLevel={2}>Day by day</Heading>
           <HStack gap={2} wrap="wrap">
-            <SegmentedControl label="What is counted" layout={narrow ? 'fill' : 'hug'} size={narrow ? 'sm' : 'md'} value={view} onChange={value => { setView(value as View); reset(); }}>
+            <SegmentedControl label="What is counted" layout={narrow ? 'fill' : 'hug'} size={narrow ? 'sm' : 'md'} value={view} onChange={value => { setView(value as View); }}>
               {views.map(v => <SegmentedControlItem key={v.view} value={v.view} label={(narrow && v.short) || v.label} />)}
             </SegmentedControl>
             {view !== 'disk' && (
