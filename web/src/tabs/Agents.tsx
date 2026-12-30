@@ -1,10 +1,11 @@
-import {createContext, useContext, useMemo, useState} from 'react';
+import {createContext, useContext, useMemo, useState, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {pixel, proportional, Table, useTableTreeData, useTableTreeState, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {age} from '../board.ts';
+import {AgentLink} from '../agentLink.tsx';
 import {Cell, Tag} from '../Cells.tsx';
 import {AgentState} from '../StateMark.tsx';
 import {shortId} from '../findings.ts';
@@ -13,7 +14,7 @@ import {agentRows, megabytes, outsideRows, type OutsideRow} from '../tables.ts';
 import {load, save, TEAMS} from '../storage.ts';
 import {teams, type TeamRow} from '../team.ts';
 import {useGrowing} from '../useGrowing.ts';
-import {TaskList} from './marks.tsx';
+import {Gone, Marked, TaskList} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 import {count as tokenCount, partialWords, priceNote, type OnBoard} from '../tokens.ts';
 
@@ -31,6 +32,20 @@ const TeamTokens = ({id}: {id: string}) => {
   const words = sum.price ? `${tokens.team_days} days: ${out} · ${sum.price}` : `team, ${tokens.team_days} days: ${out} · ${tokenCount(sum.input)} in`;
   return <Text type="supporting" color="secondary">{words}</Text>;
 };
+
+/** The agent the address names (`#agents/<id>`): a cell is passed no more than its row. */
+const Asked = createContext<string | null>(null);
+
+function Name({id, children}: {id: string; children: ReactNode}) {
+  return (
+    <Marked isMarked={useContext(Asked) === id}>
+      <VStack gap={0.5}>
+        <Text display="block"><AgentLink agent={id} isHere /></Text>
+        {children}
+      </VStack>
+    </Marked>
+  );
+}
 
 /** A lead's team in one line, and what is wrong in it in another. */
 const Team = ({a}: {a: Row}) =>
@@ -52,10 +67,9 @@ const COLUMNS: TableColumn<Row>[] = [
     header: 'Agent',
     width: proportional(2.4, {minWidth: 224}),
     renderCell: a => (
-      <VStack gap={0}>
-        <Cell isCode>{shortId(a.id)}</Cell>
+      <Name id={a.id}>
         <Team a={a} />
-      </VStack>
+      </Name>
     ),
   },
   {
@@ -97,11 +111,10 @@ const PHONE_COLUMNS: TableColumn<Row>[] = [
     header: 'Agent',
     width: proportional(2, {minWidth: 190}),
     renderCell: a => (
-      <VStack gap={1}>
-        <Cell isCode>{shortId(a.id)}</Cell>
+      <Name id={a.id}>
         <Team a={a} />
         {tasks(a)}
-      </VStack>
+      </Name>
     ),
   },
   // A phone's system font can be wider than the page's own: the longest tag and the Memory header get more room.
@@ -147,14 +160,22 @@ function useOpenTeams(filter: string, found: string[]) {
   return {open, change};
 }
 
-export function Agents({title, board, filter, onFilter}: TabProps) {
+export function Agents({title, board, filter, onFilter, card}: TabProps) {
   const {isMobile} = useAppShellMobile();
   const all = useMemo(() => agentRows(board, ''), [board]);
-  const {rows, found} = useMemo(() => teams(all, agentRows(board, filter), board.under, board.state.asks as Record<string, {by: string}>), [all, board, filter]);
+  const {rows, found} = useMemo(() => {
+    const matched = agentRows(board, filter);
+    // The one the address names shows through the filter, and its team opens.
+    const named = all.find(a => a.id === card);
+    const shown = named && !matched.some(a => a.id === card) ? [...matched, named] : matched;
+    const made = teams(all, shown, board.under, board.state.asks as Record<string, {by: string}>);
+    const head = card ? board.under?.[card] : undefined;
+    return head ? {...made, found: [...made.found, head]} : made;
+  }, [all, board, filter, card]);
   const {open, change} = useOpenTeams(filter, found);
   const {visibleData, treeConfig} = useTableTreeState({data: rows as Row[], idKey: 'id', expandedIds: open, onExpandedIdsChange: change});
   const tree = useTableTreeData({...treeConfig, hasRowClickExpansion: true});
-  const shown = useGrowing(visibleData.length, 8);
+  const shown = useGrowing(visibleData.length, 8, !!card);
   const drawn = useMemo(() => visibleData.slice(0, shown), [visibleData, shown]);
   const agents = Object.values(board.state.agents) as {state?: string}[];
   const count = (...states: string[]) => agents.filter(a => states.includes(a.state ?? '')).length;
@@ -165,13 +186,16 @@ export function Agents({title, board, filter, onFilter}: TabProps) {
   const hasPrice = drawn.some(r => (r as Row).team && board.tokens?.teams[(r as Row).id]?.price);
   return (
     <Page title={title} summary={summary} filter={filter} onFilter={onFilter}>
+      {card && !board.state.agents[card] && <Gone says={`${shortId(card)} is not up any more.`} />}
       {!agents.length ? (
         <EmptyState headingLevel={2} title="No agents up" description="Agents appear here as soon as a host agent sees them in herdr." />
       ) : !rows.length ? (
         !outside.length && <EmptyState headingLevel={2} title="Nothing matches the filter" description="Clear the filter to see everything." />
       ) : (
         <Used value={board.tokens}>
-          <Table density="compact" hasHover idKey="id" data={drawn} plugins={{tree}} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
+          <Asked value={card}>
+            <Table density="compact" hasHover idKey="id" data={drawn} plugins={{tree}} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
+          </Asked>
         </Used>
       )}
       {why && <Text type="supporting" color="secondary">{why}</Text>}

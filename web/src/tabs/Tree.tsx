@@ -3,6 +3,7 @@ import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {TreeList, type TreeListItemData} from '@astryxdesign/core/TreeList';
+import {AgentLink} from '../agentLink.tsx';
 import {ago, mb, plural, type Fleet} from '../fleet.ts';
 import {webUrl} from '../inbox.ts';
 import {Name} from '../Name.tsx';
@@ -53,7 +54,7 @@ function agentItem(make: Make, under: string, agent: AgentRow): TreeListItemData
   const label = (
     <Row id={id} facts={facts}>
       <AgentState state={agent.state} word={agent.waits} />
-      <Name color="primary">{agent.name}</Name>
+      <AgentLink agent={agent.id} color="primary" />
       {agent.stuck?.cause && <Hint color="orange" label={agent.stuck.cause} detail={agent.stuck.detail} />}
       <Flags flags={agent.flags} />
     </Row>
@@ -91,7 +92,7 @@ function teamItem<T>(make: Make, under: string, team: TeamNode<T>, unsaved: numb
   const id = `t:${under} ${team.head}`;
   return make(id, team.isFound,
     <Row id={id} facts={team.words}>
-      <Name color="primary">{`${team.name}’s team`}</Name>
+      <AgentLink agent={team.head} name={`${team.name}’s team`} color="primary" />
       {!!unsaved && <Hint color="orange" label={`${unsaved} unsaved`} />}
       {!!team.findings && <Hint label={plural(team.findings, 'finding')} />}
       {team.wrong && <Hint color="orange" label={team.wrong} />}

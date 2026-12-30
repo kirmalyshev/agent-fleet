@@ -17,6 +17,7 @@ import {Token} from '@astryxdesign/core/Token';
 import {ChevronDown, ChevronRight, ChevronUp, Plus} from 'lucide-react';
 import type {Board} from '../board.ts';
 import {FirstSteps} from '../FirstSteps.tsx';
+import {AgentLink} from '../agentLink.tsx';
 import {GOAL_PATHS, hasGoals, type GoalMark, type GoalPage, type GoalProject, type GoalRow, type GoalsBoard, type GoalTask, type Lead} from '../goals.ts';
 import {ago, brief, day, goalAddress, headed, matches, plural, route, rulesAddress, short} from '../goalsView.ts';
 import {RepoRules} from './Rules.tsx';
@@ -49,11 +50,6 @@ const SAYS: Record<Mark & (GoalMark | 'proposed'), string> = {proposed: 'propose
 let opened: string | null = null;
 
 
-const AgentName = ({agent, to, isGone, isStrong}: {agent: string; to: string | null; isGone?: boolean; isStrong?: boolean}) => {
-  const name = <Text type="code" weight={isStrong ? 'semibold' : undefined} color={isGone ? 'secondary' : undefined} wordBreak="break-word">{short(agent)}</Text>;
-  return to ? <Link href={to}>{name}</Link> : name;
-};
-
 /** The tag of a lead that is gone; how long, where the hub knows. */
 const gone = (lead: Lead, now: number) => (lead.goneSince ? `Gone for ${brief(lead.goneSince, now)}` : 'Gone');
 const isProposed = (row: GoalRow) => row.waits?.ask === 'accept';
@@ -71,13 +67,13 @@ function note({behind, notLooked}: GoalRow): string | null {
 const waitsSays = ({waits, notAGoal}: GoalRow) => (notAGoal || !waits?.n ? '' : waits.ask === 'close' ? 'Close it?' : waits.ask === 'change' ? 'Change it?' : String(waits.n));
 
 /** `onGive` opens the goal page's window, where nobody answers for the goal (#2881). */
-function LeadCell({lead, noteLine, paneOf, now, isQuiet, askedAt, onGive}: {lead?: Lead; noteLine: string | null; paneOf: Paneof; now: number; isQuiet: boolean; askedAt?: string; onGive?: () => void}) {
+function LeadCell({lead, noteLine, now, isQuiet, askedAt, onGive}: {lead?: Lead; noteLine: string | null; now: number; isQuiet: boolean; askedAt?: string; onGive?: () => void}) {
   const asked = askedAt && <Dim>{askedSays(askedAt, now)}</Dim>;
   const give = onGive && (!lead || lead.gone) && <Button size="sm" variant="secondary" label={lead ? 'Give to another' : 'Give to a lead'} onClick={onGive} />;
   if (!lead) return <VStack gap={1} hAlign="start"><Nobody isQuiet={isQuiet} />{asked}{give}</VStack>;
   return (
     <VStack gap={1} hAlign="start">
-      <AgentName agent={lead.agent} to={lead.gone ? null : paneOf(lead.agent)} isGone={!!lead.gone} />
+      <AgentLink agent={lead.agent} color={lead.gone ? 'secondary' : undefined} />
       {lead.gone ? <Tagged label={gone(lead, now)} /> : noteLine && <Yellow>{noteLine}</Yellow>}
       {asked}
       {give}
@@ -206,7 +202,7 @@ function Grow<T>({items, row, isWhole}: {items: T[]; row: (item: T) => ReactNode
 }
 
 
-function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token: string}) {
+function ByProject({goals, filter, now, skew, token}: ListProps & {token: string}) {
   const {isMobile} = useAppShellMobile();
   const [box, isCut] = useNarrowerThan(BY_PROJECT_WIDTH);
   const [giving, setGiving] = useState<GoalRow>();
@@ -251,7 +247,7 @@ function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token
                 foot={foot}
                 columns={[
                   {key: 'goal', header: 'Goal', width: 340, cell: r => <GoalLink row={r} skew={skew} isCut={isCut} />},
-                  {key: 'lead', header: 'Lead', width: 244, isFixed: true, cell: r => <LeadCell lead={r.lead} noteLine={note(r)} paneOf={paneOf} now={now} isQuiet={isProposed(r)} askedAt={r.askedAt} onGive={r.version !== undefined && !isProposed(r) && !r.notAGoal ? () => setGiving(r) : undefined} />},
+                  {key: 'lead', header: 'Lead', width: 244, isFixed: true, cell: r => <LeadCell lead={r.lead} noteLine={note(r)} now={now} isQuiet={isProposed(r)} askedAt={r.askedAt} onGive={r.version !== undefined && !isProposed(r) && !r.notAGoal ? () => setGiving(r) : undefined} />},
                   ...numbers<GoalRow & {key: string}>(r => r, now),
                 ]}
               />
@@ -349,7 +345,7 @@ function ByLead({goals, filter, paneOf, now, skew, board}: ListProps & {board: B
             <HStack gap={2} vAlign="start">
               {!lead.gone && <span style={{paddingTop: 'var(--spacing-0-5)'}}>{mark(lead)}</span>}
               <VStack gap={0.5}>
-                <AgentName agent={lead.agent} to={lead.gone ? null : paneOf(lead.agent)} isGone={!!lead.gone} isStrong />
+                <AgentLink agent={lead.agent} color={lead.gone ? 'secondary' : undefined} weight="semibold" />
                 {lead.gone && <Tagged label={gone(lead, now)} />}
               </VStack>
             </HStack>

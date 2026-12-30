@@ -1,5 +1,6 @@
-import {useEffect, useMemo, useRef} from 'react';
+import {createContext, useContext, useEffect, useMemo, useRef} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
+import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
@@ -7,7 +8,10 @@ import {MultiSelector} from '@astryxdesign/core/MultiSelector';
 import {proportional, Table, useTableSortable, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {readAddress} from '../address.ts';
-import {age, taskState, TERMINAL} from '../board.ts';
+import {AgentLink} from '../agentLink.tsx';
+import {age, taskState, TERMINAL, type Board} from '../board.ts';
+import {ForGoal} from '../ForGoal.tsx';
+import type {KTask} from '../kanban.ts';
 import {Cell, State, Tag} from '../Cells.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {shortId} from '../findings.ts';
@@ -17,7 +21,7 @@ import {count, offWords, partialWords, priceNote, type Sum} from '../tokens.ts';
 import {gateRows, taskChoices, taskRows, type GateRow, type TaskRow} from '../tables.ts';
 import {FACETS, NO_OWNER, NO_VIEW, readView, viewAddress, type Facet, type SortKey, type TaskView} from '../taskView.ts';
 import {useGrowing} from '../useGrowing.ts';
-import {Members} from './marks.tsx';
+import {Gone, Members} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 
 type Row = TaskRow & Record<string, unknown>;
@@ -62,7 +66,7 @@ function withTokens(columns: TableColumn<Row>[], tasks: Record<string, Sum> | un
 const code = (t: Row) => t.id.replace(/^task:/, '');
 
 // An address from data is a link only when it is a web address.
-const titleOf = (t: Row) =>
+const titleLink = (t: Row) =>
   webUrl(t.url) ? (
     <Text display="block" wordBreak="break-word">
       <ExtLink href={t.url!}>
@@ -73,10 +77,34 @@ const titleOf = (t: Row) =>
     <Cell>{t.title}</Cell>
   );
 
+/** The board, for the goal of a row's task: a cell is passed no more than its row. */
+const Shown = createContext<Board | null>(null);
+
+function Goal({id}: {id: string}) {
+  const board = useContext(Shown);
+  return board && <ForGoal task={board.state.tasks[id] as KTask} board={board} />;
+}
+
+const titleOf = (t: Row) => (
+  <VStack gap={0.5}>
+    {titleLink(t)}
+    <Goal id={t.id} />
+  </VStack>
+);
+
+const blockersOf = (t: Row) =>
+  t.blockers.length ? (
+    <Collapsible defaultIsOpen={false} trigger={<Tag label={String(t.blockers.length)} color="yellow" />}>
+      <Text type="supporting" wordBreak="break-word">{t.blockers.join('; ')}</Text>
+    </Collapsible>
+  ) : (
+    '0'
+  );
+
 const owner = (t: Row, more?: string) => (
   <VStack gap={0.5}>
-    <Cell isCode>{shortId(t.head) || '–'}</Cell>
-    <Members id={t.id} names={t.owner && t.owner !== t.head ? [shortId(t.owner)] : []} more={more} />
+    {t.head ? <Text display="block"><AgentLink agent={t.head} /></Text> : <Cell isCode>–</Cell>}
+    <Members id={t.id} agents={t.owner && t.owner !== t.head ? [t.owner] : []} more={more} />
   </VStack>
 );
 
@@ -91,7 +119,7 @@ const COLUMNS: TableColumn<Row>[] = [
     sortable: true,
     align: 'end',
     width: proportional(1, {minWidth: 120}),
-    renderCell: t => (t.blockers.length ? <Tag label={String(t.blockers.length)} detail={t.blockers.join('\n')} color="yellow" /> : '0'),
+    renderCell: blockersOf,
   },
   {key: 'since', header: 'For', sortable: true, align: 'end', width: proportional(1, {minWidth: 120}), renderCell: t => age(Date.now() - Date.parse(t.since))},
 ];
@@ -218,7 +246,7 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
     // A second press turns the order round; Clear goes back to the tab's own.
     allowUnsortedState: false,
   });
-  const isFiltered = !!filter.trim() || FACETS.some(facet => view[facet].length);
+  const isFiltered = !!view.task || !!filter.trim() || FACETS.some(facet => view[facet].length);
   const clear = () => {
     onFilter('');
     show(NO_VIEW);
@@ -247,10 +275,13 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
           {(isFiltered || view.sort) && <Button size="sm" variant="ghost" label="Clear" tooltip="Clear the filters and the order" onClick={clear} />}
         </HStack>
       )}
+      {view.task && !board.state.tasks[view.task] && <Gone says="This task is not on the board any more." />}
       {rows.length > 0 ? (
         <VStack gap={2} paddingBlockStart={gates.length > 0 ? 4 : 0}>
           {gates.length > 0 && <Heading level={2}>Tasks</Heading>}
-          <Table density="compact" hasHover idKey="id" plugins={{sortable}} data={drawn} columns={columns} verticalAlign="top" />
+          <Shown value={board}>
+            <Table density="compact" hasHover idKey="id" plugins={{sortable}} data={drawn} columns={columns} verticalAlign="top" />
+          </Shown>
           {why && <Text type="supporting" color="secondary">{why}</Text>}
           {sums && board.tokens?.priced && <Text type="supporting" color="secondary">{priceNote(board.tokens.priced)}</Text>}
         </VStack>

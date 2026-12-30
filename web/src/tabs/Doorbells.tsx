@@ -1,4 +1,4 @@
-import {shortId} from '../findings.ts';
+import {AgentLink} from '../agentLink.tsx';
 import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {ago} from '../fleet.ts';
@@ -17,12 +17,12 @@ type Row = ReturnType<typeof doorbellRows>['unread'][number];
 const MESSAGE: Column<Row> = {key: 'message', header: 'Message', width: 220, isPhoneOnly: true, cell: m => (
   <VStack gap={0.5}>
     <Fold>{m.text}</Fold>
-    <Dim>{`${shortId(m.from)} → ${shortId(m.to)}`}</Dim>
+    <Dim><AgentLink agent={m.from} type="supporting" />{' → '}<AgentLink agent={m.to} type="supporting" /></Dim>
   </VStack>
 )};
 const NAMES: Column<Row>[] = [
-  {key: 'from', header: 'From', width: 150, isWideOnly: true, cell: m => <Words>{shortId(m.from)}</Words>},
-  {key: 'to', header: 'To', width: 150, isWideOnly: true, cell: m => <Words>{shortId(m.to)}</Words>},
+  {key: 'from', header: 'From', width: 150, isWideOnly: true, cell: m => <AgentLink agent={m.from} />},
+  {key: 'to', header: 'To', width: 150, isWideOnly: true, cell: m => <AgentLink agent={m.to} />},
 ];
 const KIND: Column<Row> = {key: 'kind', header: 'Kind', width: 100, cell: m => <Plain>{m.kind}</Plain>};
 const TEXT: Column<Row> = {key: 'text', header: 'Text', width: 420, isWideOnly: true, cell: m => <Fold type="supporting" color="secondary">{m.text}</Fold>};
@@ -48,13 +48,13 @@ const LOST: Column<Lost>[] = [
   {key: 'message', header: 'Message', width: 220, isPhoneOnly: true, cell: m => (
     <VStack gap={0.5}>
       <Fold>{m.text}</Fold>
-      <Dim>{`${m.kind} · ${shortId(m.from)} → ${shortId(m.to)}`}</Dim>
+      <Dim>{`${m.kind} · `}<AgentLink agent={m.from} type="supporting" />{' → '}<AgentLink agent={m.to} type="supporting" /></Dim>
       <Dim>{m.why}</Dim>
     </VStack>
   )},
   {key: 'sent', header: 'Sent', width: 80, end: true, cell: m => <Plain>{ago(m.since)}</Plain>},
-  {key: 'from', header: 'From', width: 150, isWideOnly: true, cell: m => <Words>{shortId(m.from)}</Words>},
-  {key: 'to', header: 'To', width: 150, isWideOnly: true, cell: m => <Words>{shortId(m.to)}</Words>},
+  {key: 'from', header: 'From', width: 150, isWideOnly: true, cell: m => <AgentLink agent={m.from} />},
+  {key: 'to', header: 'To', width: 150, isWideOnly: true, cell: m => <AgentLink agent={m.to} />},
   {key: 'kind', header: 'Kind', width: 100, isWideOnly: true, cell: m => <Plain>{m.kind}</Plain>},
   {key: 'why', header: 'Why', width: 220, isWideOnly: true, cell: m => <Dim>{m.why}</Dim>},
   {key: 'text', header: 'Text', width: 420, isWideOnly: true, cell: m => <Fold type="supporting" color="secondary">{m.text}</Fold>},

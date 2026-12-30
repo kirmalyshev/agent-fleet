@@ -2,7 +2,7 @@
 import {taskState, TERMINAL, type Task} from './board.ts';
 
 export type Agent = {state?: string; host?: string; since: string};
-export type KTask = Task & {title?: string; url?: string | null; since: string; blocked_by?: string[]; lead?: string | null; owner?: string | null; phase?: {owner?: string; last_owner?: string; released_at?: string}};
+export type KTask = Task & {goal?: {goal: string} | null; title?: string; url?: string | null; since: string; blocked_by?: string[]; lead?: string | null; owner?: string | null; phase?: {owner?: string; last_owner?: string; released_at?: string}};
 export type KAsk = {by: string; task?: string | null; question: string; options?: string[]; recommendation?: string | null; context?: string | null; since: string};
 export type Spawn = {by: string; since: string; phase?: {phase?: string; tries?: number; attempt?: number}; request: {target: string; host: string; reason?: string}};
 export type Fleet = {

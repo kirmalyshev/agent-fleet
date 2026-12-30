@@ -1,15 +1,17 @@
 // The small marks rows share: a state with its word, findings, a path cut to `~/`
 // and a long text folded.
 import {useMediaQuery} from '@astryxdesign/core/hooks';
-import {useLayoutEffect, useRef, useState, type KeyboardEvent} from 'react';
+import {useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {Banner} from '@astryxdesign/core/Banner';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
+import {AgentLinksList} from '../agentLink.tsx';
 import {ExtLink} from '../ExtLink.tsx';
-import {findingPlain, home, matches} from '../findings.ts';
+import {findingPlain, home, matches, shortId} from '../findings.ts';
 import {setOpen, useKept} from '../inboxStore.ts';
 import type {Flag, TaskRef} from '../fleet.ts';
 import {webUrl} from '../inbox.ts';
@@ -99,16 +101,34 @@ function Task({task}: {task: TaskRef}) {
 }
 
 /** The agents behind the lead a row names (#1718). A filter that finds one opens this while it holds. */
-export function Members({id, names, where, more}: {id: string; names: string[]; where?: string | null; more?: string}) {
+export function Members({id, agents, where, more}: {id: string; agents: string[]; where?: string | null; more?: string}) {
   const {open, filter} = useKept();
-  if (!names.length && !more) return null;
+  if (!agents.length && !more) return null;
   const key = `members:${id}`;
+  const rest = [where, more].filter(Boolean).join(' · ');
   return (
-    <Collapsible isOpen={open[key] ?? (!!filter.trim() && matches(filter, ...names))} onOpenChange={next => setOpen(key, next)} trigger={<Text type="supporting" color="secondary">Details</Text>}>
-      <Text type="supporting" color="secondary" wordBreak="break-word">{[names.length && `${names.length > 1 ? 'agents' : 'agent'} ${names.join(', ')}`, where, more].filter(Boolean).join(' · ')}</Text>
+    <Collapsible isOpen={open[key] ?? (!!filter.trim() && matches(filter, ...agents.map(shortId)))} onOpenChange={next => setOpen(key, next)} trigger={<Text type="supporting" color="secondary">Details</Text>}>
+      <Text type="supporting" color="secondary" wordBreak="break-word">
+        {agents.length > 0 && <>{agents.length > 1 ? 'agents ' : 'agent '}<AgentLinksList agents={agents} type="supporting" /></>}
+        {agents.length > 0 && rest && ' · '}
+        {rest}
+      </Text>
     </Collapsible>
   );
 }
+
+/** The one item the tab's address names: marked, and in view once per visit. */
+export function Marked({isMarked, children}: {isMarked: boolean; children: ReactNode}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (isMarked) ref.current?.scrollIntoView({block: 'center'});
+  }, [isMarked]);
+  if (!isMarked) return children;
+  return <div ref={ref} data-marked="" style={{outline: '2px solid var(--color-text-primary)', borderRadius: 'var(--radius-element)'}}>{children}</div>;
+}
+
+/** Over a tab whose address names something that is not there. */
+export const Gone = ({says}: {says: string}) => <Banner status="warning" title={says} />;
 
 export function Path({path}: {path: string}) {
   const cut = home(path);

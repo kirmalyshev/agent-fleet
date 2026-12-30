@@ -9,18 +9,18 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import type {Finding} from '../board.ts';
+import type {Board, Finding} from '../board.ts';
 import {FindingWords} from '../FindingWords.tsx';
-import {findingPlain, findingsSummary, groupFindings, home, matches, findingKey, reportAddress} from '../findings.ts';
-import {Name} from '../Name.tsx';
+import {findingPlain, findingsSummary, groupFindings, matches, findingKey, reportAddress} from '../findings.ts';
 import {Page} from '../Page.tsx';
 import {PlainWords} from '../PlainWords.tsx';
+import {Subject} from './Subject.tsx';
 import type {TabProps} from './tab.ts';
 
 /** Kinds a person closed: they stay closed across refreshes and tab changes. */
 const closed = new Set<string>();
 
-function Kind({kind, rows}: {kind: string; rows: Finding[]}) {
+function Kind({kind, rows, state}: {kind: string; rows: Finding[]; state: Board['state']}) {
   const [isOpen, setOpen] = useState(!closed.has(kind));
   const {who, next} = findingPlain(kind);
   const onOpenChange = (open: boolean) => {
@@ -59,7 +59,7 @@ function Kind({kind, rows}: {kind: string; rows: Finding[]}) {
                   {row.detail}
                 </Text>
               }
-              description={<Name>{home(row.subject)}</Name>}
+              description={<Subject subject={row.subject} state={state} />}
             />
           ))}
         </List>
@@ -92,14 +92,14 @@ export function Findings({title, board, filter, onFilter, card}: TabProps) {
               <Banner
                 status="error"
                 title={finding.detail}
-                description={<FindingWords finding={finding} />}
+                description={<FindingWords finding={finding} state={board.state} />}
                 endContent={finding.kind === 'bug' ? <Button label="Report it" variant="secondary" size="sm" href={reportAddress(finding.detail)} target="_blank" rel="noreferrer" /> : undefined}
               />
             </div>
           ))}
           <VStack gap={5}>
             {kinds.map(([kind, rows]) => (
-              <Kind key={kind} kind={kind} rows={rows} />
+              <Kind key={kind} kind={kind} rows={rows} state={board.state} />
             ))}
           </VStack>
         </VStack>

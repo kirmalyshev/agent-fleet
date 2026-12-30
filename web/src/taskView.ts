@@ -6,7 +6,7 @@ export const FACETS = ['state', 'owner', 'project'] as const;
 export type Facet = (typeof FACETS)[number];
 
 /** A facet keeps the tasks with any of its values, all of them when it has none. `q` is the text filter. */
-export type TaskView = Record<Facet, string[]> & {q: string; sort: {key: SortKey; isDescending: boolean} | null};
+export type TaskView = Record<Facet, string[]> & {/** The one task the address names. */ task?: string; q: string; sort: {key: SortKey; isDescending: boolean} | null};
 
 /** The owner filter's value for a task with no owner. */
 export const NO_OWNER = '-';
@@ -25,6 +25,7 @@ export function readView(query: string | null): TaskView {
     owner: params.getAll('owner'),
     project: params.getAll('project'),
     q: params.get('q') ?? '',
+    ...(params.get('task') && {task: params.get('task')!}),
     sort: isSortKey(key) ? {key, isDescending: sort.startsWith('-')} : null,
   };
 }
@@ -32,6 +33,7 @@ export function readView(query: string | null): TaskView {
 /** The Tasks tab's address for a view, without the `#`. */
 export function viewAddress(view: TaskView): string {
   const params = new URLSearchParams();
+  if (view.task) params.set('task', view.task);
   for (const facet of FACETS) for (const value of view[facet]) params.append(facet, value);
   if (view.q) params.set('q', view.q);
   if (view.sort) params.set('sort', `${view.sort.isDescending ? '-' : ''}${view.sort.key}`);
@@ -43,7 +45,9 @@ export function viewAddress(view: TaskView): string {
 let kept = 'tasks';
 
 /** The text filter is left out: it is every tab's, and stays on its own. */
-export const keepView = (query: string | null) => void (kept = viewAddress({...readView(query), q: ''}));
+export const keepView = (query: string | null) => void (kept = viewAddress({...readView(query), q: '', task: undefined}));
+
+export const taskAddress = (id: string) => `#tasks/task=${encodeURIComponent(id)}`;
 
 /** Where a link to a tab leads, without the `#`. */
 export const tabAddress = (tab: string) => (tab === 'tasks' ? kept : tab);
