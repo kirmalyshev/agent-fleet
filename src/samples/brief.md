@@ -61,8 +61,11 @@ Take the first that fits, for each job on its own:
 - ready is quick, 15 minutes at most, and starts no service.
 - retire deletes the worktree itself, last. The fleet has already refused uncommitted and unpushed
   work, and a worktree an agent or a shell stands in; retire refuses one that any other program
-  works in, and touches only the data of this worktree. A `retire` named in `fleet.toml` must also
-  refuse a locked worktree and commits on no branch; before a `retire.sh` the fleet does that.
+  works in, and touches only the data of this worktree. Containers, volumes and databases are often
+  named after the folder, so the name can lead to shared ones, or to those of a folder of the same
+  name in another clone. Look at what each name leads to, and have retire refuse, before it deletes
+  anything, when what it leads to was not made from this worktree. A `retire` named in `fleet.toml`
+  must also refuse a locked worktree and commits on no branch; before a `retire.sh` the fleet does that.
 - clean deletes only what can be made again and is in use by nobody. The main checkout may be a
   person's: if you cannot tell, leave clean out.
 - A new script has the line `# agent-fleet:accepted <link of your pull request>`: the merge is the yes.
