@@ -1368,6 +1368,72 @@ fn the_review_backlog_queues_an_ordinary_spawn_and_not_a_reviews_one() {
     assert_eq!(fleet.named(), "agent:h/s/o-rv7");
 }
 
+/// #3033: the retry of a queued spawn reads the rules anew, so a second host listed after it was
+/// queued takes it, once.
+#[test]
+fn a_queued_spawn_goes_to_the_second_host_its_rule_lists() {
+    let machine = serde_json::json!({ "load1": 0.1, "load5": 0.1, "load15": 0.1, "cores": 8,
+        "memory_used": 1_000_000_000u64, "memory_total": 32_000_000_000u64 });
+    let report = |host: &str, free: u64| {
+        serde_json::json!({ "host": host, "disk_free": free, "disk_total": 1_000_000_000_000u64,
+            "agents": 0, "machine": machine, "repos": ["o/r"] })
+    };
+    let lead = "agent:h/s/lead";
+    for listed_first in [true, false] {
+        let fleet = ReviewHub::start(&[]);
+        let toml = fleet.home.path().join("repo/.agent-fleet/fleet.toml");
+        // `post` writes under the project `p`: the session the hosts then say they run.
+        let src = std::fs::read_to_string(&toml).unwrap();
+        let src = src.replace("session = \"s\"", "session = \"p\"");
+        std::fs::write(&toml, &src).unwrap();
+        let list = || std::fs::write(&toml, format!("{src}host = [\"h\", \"far\"]\n")).unwrap();
+        fleet.post(1, "host:h", "host.health", report("h", 6_000_000_000), None);
+        let far = |n, free| fleet.post(n, "host:far", "host.health", report("far", free), None);
+        far(2, 6_000_000_000);
+        if listed_first {
+            list();
+        }
+        let out = fleet.spawn(lead, &["--title", "fix it"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        let state = fleet.state();
+        let (id, entry) = state["queued"].as_object().unwrap().iter().next().unwrap();
+        let kept: Vec<&str> = (entry["request"]["args"].as_array().unwrap().iter())
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        let end = ["--no-queue", "--no-wait", "--queued", id.as_str()];
+        // What the host's queue runs (`queued::retry_args`).
+        let retry = || {
+            let args = [&["--as", lead][..], &kept, &end].concat();
+            fleet.cli().args(args).output().unwrap()
+        };
+        assert_eq!(retry().status.code(), Some(75), "no host has room yet");
+        far(3, 900_000_000_000);
+        if !listed_first {
+            let out = retry();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(75), "nothing names far: {err}");
+            assert!(err.contains("--host far"), "{err}");
+            list();
+        }
+        let out = retry();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        // A second retry of the entry starts nothing more.
+        retry();
+        let state = fleet.state();
+        let spawns = state["spawns"].as_object().unwrap();
+        assert_eq!(spawns.len(), 1, "{state}");
+        let asked = spawns.values().next().unwrap();
+        assert_eq!(asked["request"]["host"], "far", "{state}");
+        let phase = &state["queued"][id]["phase"];
+        assert_eq!(
+            (&phase["phase"], &phase["outcome"]),
+            (&"left".into(), &"started".into())
+        );
+    }
+}
+
 /// #1830: `--give-up --host` asks as the pane's own agent whatever `--as` says, since who asks is
 /// what lets the other host remove a tree; a host that has not reported is not asked at all.
 #[test]
