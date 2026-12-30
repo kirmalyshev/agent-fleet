@@ -62,12 +62,21 @@ impl Home {
             // and for every character past ASCII unless it is told otherwise (#1901).
             .env("LANG", "")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            // `setup` opens the board: never in the browser of whoever runs the tests (#3059),
+            // and the same with a screen as without one.
+            .env("BROWSER", bin.join("browser"))
             .envs(self.env.iter().copied())
             .current_dir(self.at("repo"));
         if program == "tmux" {
             c.args(["-L", "agent-fleet-default"]);
         }
         c
+    }
+
+    /// The addresses this home's programs gave the browser, in order.
+    pub fn opened(&self) -> Vec<String> {
+        let all = std::fs::read_to_string(self.at("opened")).unwrap_or_default();
+        all.lines().map(Into::into).collect()
     }
 
     pub fn tmux_of_a_person(&self, args: &[&str]) -> String {
@@ -214,6 +223,9 @@ pub fn tmux_machine() -> Option<Home> {
     let claude = CLAUDE.replacen("SHELL", &shell.to_string_lossy(), 1);
     common::write_script(&home.at("bin/claude"), &claude);
     common::write_script(&home.at("bin/gh"), "#!/bin/sh\necho '[]'\n");
+    let opened = home.at("opened");
+    let browser = format!("#!/bin/sh\necho \"$1\" >>'{}'\n", opened.display());
+    common::write_script(&home.at("bin/browser"), &browser);
     let repo = home.at("repo");
     // Its claude was told to trust the checkout, or `setup` would stop for the person.
     let trusted = serde_json::json!({ "projects": {
