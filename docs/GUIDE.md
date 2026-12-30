@@ -745,7 +745,8 @@ with no `# agent-fleet:accepted <where>` line: such a script may repeat that too
 project is prepared, tested and cleaned, has the fleet use those commands, and tries them in a clone of its
 own. You get one pull request, and nothing in the project changes before it is merged. A command the agent did
 not run is not switched on: it stands there as a suggestion. It is an ordinary agent on your AI plan: its brief
-asks this of it, and nothing holds it to that. The command says which program and profile it starts and asks
+asks this of it, and nothing holds it to that. Its worktree is prepared like any other, so the
+repository's own `ready` runs before this agent. The command says which program and profile it starts and asks
 once (`--yes` without a terminal); a second call names the agent that is at it. `repo check` reports a
 `.agent-fleet/*.sh` that the default branch lacks and that carries no `# agent-fleet:accepted <where>` line.
 

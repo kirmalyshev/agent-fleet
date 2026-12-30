@@ -76,7 +76,8 @@ In your clone, never in the main checkout:
 
 - ready: a new worktree is prepared, and the tests start in it.
 - retire: a clean worktree goes with everything it made; one with uncommitted work stays; what
-  another worktree made is still there.
+  another worktree made is still there. To show that a worktree in use stays, start a program there
+  that ends by itself, such as `sleep 20`. If one has to end sooner, use `agent-fleet kill <pid>`.
 - clean and left: what they delete or list is only what you made for the test.
 
 **What you did not run is not switched on.** It stands in the pull request as a suggestion, with the
