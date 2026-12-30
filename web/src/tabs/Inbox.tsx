@@ -450,7 +450,7 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
 /** The words over the options. */
 export const PressOne = ({item, kept}: {item: Item; kept: Kept}) =>
   item.merge ? null : approvesNothing(item) ? (
-    <Text type="supporting" color="secondary" display="block">This card names no pull request or no full head, so an answer here approves no merge.</Text>
+    <Text type="supporting" color="secondary" display="block">This card does not name one pull request and its one full head, so an answer here approves no merge.</Text>
   ) :
   (item.ask.options?.length ?? 0) > 0 && <Text type="supporting" color="secondary" display="block">{kept.draft ? 'Press one to answer. Your words below go with it:' : 'Press one to answer:'}</Text>;
 

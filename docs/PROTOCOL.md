@@ -1912,8 +1912,11 @@ none away. Read now, written by nothing yet: an older binary refuses a `[merge]`
 - A PR whose head would loosen the mode of its base, or drop it, needs the operator's yes.
 - A merge card is an ask to the operator with `--rule "merge approval"` (any case) and
   `--ref owner/repo#n`. The yes is the operator's approved (`approve`) answer to one, not an
-  agent's, whose question names the full 40-hex head. It holds over clean merges of
-  the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it.
+  agent's, whose question names exactly one full 40-hex head and, where it names a pull request
+  (the first `owner/repo#n`), the one of `--ref`. Any other card of the rule approves no merge,
+  and under `visible` still holds it; `ask` warns of one. While the operator's new answer to a card
+  waits for its Undo time the card is no yes, and no older yes counts before it. The yes holds over
+  clean merges of the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it.
   The answer to a merge card, and a withdrawal with the operator's words, stay while the PR is
   open (`ask.answered`), 30 days where the hub does not know it.
 - A merge card withdrawn with the operator's words from the chat (`ask.withdrawn`'s `answer`)

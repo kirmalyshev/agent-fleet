@@ -1217,6 +1217,14 @@ where
                         .or_else(|| s.coordinator().map(str::to_string))
                 })
             });
+            let warn = |s: &crate::state::State, reference: &Option<String>| {
+                if merge_card
+                    && addressee.is_none()
+                    && let Err(why) = s.merge_named(reference.as_deref(), question)
+                {
+                    eprintln!("agent-fleet: an answer to this card approves no merge: {why}");
+                }
+            };
             let (lead, reference) = match state {
                 Ok(s) => {
                     let me = ctx.me().await?.id;
@@ -1227,11 +1235,13 @@ where
                             "agent-fleet: no lead is known for this work, so the card names you; name another with --lead <agent>"
                         );
                     }
+                    warn(&s, &reference);
                     (lead, reference)
                 }
                 // No hub and no replica: the ask is still spooled, with what was given.
                 Err(e) => {
                     eprintln!("agent-fleet: the lead is not looked up ({e:#})");
+                    warn(&crate::state::State::default(), reference);
                     (lead, reference.clone())
                 }
             };
