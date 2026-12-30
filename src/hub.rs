@@ -108,9 +108,8 @@ pub struct Hub {
     did: Arc<tokio::sync::Mutex<(crate::did::Tally, i64)>>,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
-    /// While a test holds this, each `/stats` fold waits after it was counted.
     #[cfg(test)]
-    stats_hold: Arc<tokio::sync::Mutex<()>>,
+    stats_hold: Arc<StatsHold>,
     /// Events read into `freed` and `did`: a test counts what a second opening reads.
     tally_reads: u64,
     /// What this machine can show of the leads' panes (#1397).
@@ -138,6 +137,15 @@ pub struct Hub {
 /// fold holds the gate even if the request that started it goes away; queued callers then
 /// take the cached `log` instead of folding again (#774). `Some((when, window seconds, log))`.
 type StatsGate = Arc<tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>>;
+
+/// While a test holds `lock`, each `/stats` fold waits at the first event it reads.
+#[cfg(test)]
+#[derive(Default)]
+struct StatsHold {
+    lock: tokio::sync::Mutex<()>,
+    /// Whether a fold has read an event.
+    reading: std::sync::atomic::AtomicBool,
+}
 
 /// How long a `/stats` answer may be served again: the page polls every 30 s, so a 25 s
 /// answer is never older than one poll.
@@ -4193,13 +4201,20 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
         (h.db.clone(), h.state.clone(), h.quiet_tells)
     };
     #[cfg(test)]
-    {
-        let hold = hub.lock().unwrap().stats_hold.clone();
-        drop(hold.blocking_lock());
-    }
+    let hold = hub.lock().unwrap().stats_hold.clone();
     let mut fold = stats::Window::new(chrono::Utc::now(), window).quiet(quiet);
     let from = fold.read_from_ms();
-    let mut read = |s: &Store| s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| fold.add(e, at));
+    let mut read = |s: &Store| {
+        s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| {
+            #[cfg(test)]
+            {
+                hold.reading
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(hold.lock.blocking_lock());
+            }
+            fold.add(e, at)
+        })
+    };
     match db {
         Some(db) => read(&Store::open_readonly(&db)?)?,
         None => read(&hub.lock().unwrap().store)?,
@@ -6847,63 +6862,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("hub.db")).unwrap();
         store
-            .bulk(&(0..60_000).map(task_event).collect::<Vec<_>>())
+            .bulk(&(0..300).map(task_event).collect::<Vec<_>>())
             .unwrap();
         let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
-        let gate = shared.lock().unwrap().stats_gate.clone();
+        let hold = shared.lock().unwrap().stats_hold.clone();
+        let held = hold.lock.lock().await;
         let app = router_shared(shared.clone(), Tokens::new("tok".into()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::new();
-        let stats = tokio::spawn({
-            let (http, base) = (http.clone(), base.clone());
-            async move {
-                let t = Instant::now();
-                http.get(format!("{base}/stats?since=86400"))
-                    .bearer_auth("tok")
-                    .send()
-                    .await
-                    .unwrap()
-                    .bytes()
-                    .await
-                    .unwrap();
-                t.elapsed()
-            }
-        });
-        // The poll fires only once the fold is really running: the gate is held for the fold's
-        // whole run, so the first moment it cannot be taken is the fold's start signal.
+        let get = |path: &str| {
+            let get = http.get(format!("{base}{path}")).bearer_auth("tok");
+            async move { get.timeout(Duration::from_secs(10)).send().await }
+        };
+        let stats = tokio::spawn(get("/stats?since=86400"));
+        // Not asked of the hub: a fold that holds the hub's lock would stop this test there.
         let t = Instant::now();
-        while gate.try_lock().is_ok() {
+        while !hold.reading.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(
                 t.elapsed() < Duration::from_secs(10),
                 "the stats fold never started"
             );
-            std::thread::yield_now();
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let board = {
-            let t = Instant::now();
-            let r = http
-                .get(format!("{base}/board"))
-                .bearer_auth("tok")
-                .send()
-                .await
-                .unwrap();
-            assert!(r.status().is_success());
-            r.bytes().await.unwrap();
-            t.elapsed()
-        };
-        let board_done = Instant::now();
-        let stats_took = stats.await.unwrap();
-        assert!(
-            stats_took > Duration::from_millis(400),
-            "the fold was not slow enough to race: {stats_took:?}"
-        );
-        let lead = Instant::now() - board_done;
-        assert!(
-            lead > Duration::from_millis(300),
-            "the board waited on the stats fold: board {board:?} answered, stats still {stats_took:?} (lead {lead:?})"
-        );
+        let board = get("/board").await;
+        let board = board.expect("the board waited on the stats fold");
+        assert!(board.status().is_success());
+        assert!(!stats.is_finished(), "the fold was not held");
+        drop(held);
+        assert!(stats.await.unwrap().unwrap().status().is_success());
     }
 
     /// #774: two `/stats` calls in flight share one fold; a whole-log read each was the waste
@@ -6920,7 +6908,7 @@ mod tests {
             let h = shared.lock().unwrap();
             (h.stats_gate.clone(), h.stats_hold.clone())
         };
-        let held = hold.lock().await;
+        let held = hold.lock.lock().await;
         let app = router_shared(shared.clone(), Tokens::new("tok".into()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
