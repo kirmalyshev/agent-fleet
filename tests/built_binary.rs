@@ -2047,6 +2047,8 @@ fn ask_without_a_rule_or_a_reason_raises_nothing_and_says_how_to_ask_again() {
         &[][..],
         &["--rule", "money"],
         &["--why", "w", "--rule", " "],
+        // A name that is not on the list (#2725): the printed command holds one that is.
+        &["--rule", "weakening a guard", "--why", "w"],
     ] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
         for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
@@ -2070,7 +2072,12 @@ fn ask_without_a_rule_or_a_reason_raises_nothing_and_says_how_to_ask_again() {
             err.contains("--why '<one sentence>'") || given.contains(&"w"),
             "{err}"
         );
-        assert!(err.contains("merge approval, "), "{err}");
+        assert!(err.contains("\n  merge approval: "), "{err}");
+        assert_eq!(
+            err.contains("--rule other --why w\n"),
+            given.contains(&"weakening a guard"),
+            "{err}"
+        );
     }
 }
 

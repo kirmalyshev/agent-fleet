@@ -272,10 +272,13 @@ yes stay cards.
 Use one decisions surface: `agent-fleet ask <task> "<question>" --rule "<rule>" --why "<one sentence>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
 The question is at most 300 characters: the facts go in `--context`, the choices in `--option`.
 `--rule` names the rule that makes this the operator's decision and `--why` says in one sentence
-why it applies here; without both nothing is raised. Use one of these names when it fits: merge
-approval, deploy or shared environment, money, deleting or irreversible, sending or publishing
-outside, access or login, personal or customer data, product choice, fleet settings or guards,
-or, for a question your lead cannot decide, my lead cannot decide this.
+why it applies here; without both nothing is raised. The rule is one of these names:
+money; access or login; sending or publishing outside; personal or customer data; fleet settings or
+guards; deleting or irreversible; closing an agent by hand; merge approval; deploy or shared
+environment; a step only you can do; product choice; my lead cannot decide this; other. "You" is
+the operator. Two fit: take the one that stands first. None fits, or you are not sure: other.
+Another name raises nothing and prints the list and the command to run again; the question stays
+the operator's.
 A question no rule makes theirs is yours or your lead's to settle. The next step of read-only
 research, or of a trial in a throwaway container, is such a question: go on until the goal is
 answered or the agreed time is used, then bring one result.
