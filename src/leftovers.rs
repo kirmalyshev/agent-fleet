@@ -4,6 +4,7 @@
 //! to the root coordinator.
 
 mod card;
+pub(crate) mod old;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -101,7 +102,9 @@ pub struct Tree {
     pub maker: Option<String>,
     /// Who answers for the likely maker's task: asked when the maker does not.
     pub lead: Option<String>,
-    /// Somebody is using it: it goes on no card.
+    /// It goes on no card of this file's: somebody is using it, or it is from before the fleet
+    /// and has a card of its own (`old`). It keeps its place, so an answer to a card that still
+    /// lists it counts.
     pub busy: bool,
 }
 
@@ -302,7 +305,7 @@ fn may_on_record(
         return Err(format!("{tree} has an owner now, or is not in the scan"));
     }
     let persons_yes = matches!(stage, Some(Stage::GivenUp { .. }));
-    match crate::retire::needs_yes(s, host, &tree) {
+    match crate::retire::needs_yes(s, host, data_dir, &tree) {
         Some(why) if !persons_yes => Err(why),
         _ => Ok(persons_yes),
     }
@@ -716,7 +719,7 @@ fn maker_of(s: &State, path: &str) -> Option<String> {
 
 /// The likely maker of the tree at `path` on `host` in the checkout `repo` while it is up, and who to ask
 /// next: the maker's own lead, else the repository's domain lead, else whoever its tells
-/// escalate to. Nobody for one that goes only on a person's yes: it is on the card at once.
+/// escalate to. Nobody for one from before the fleet: only the person is asked, on a card of its own.
 fn who(
     s: &State,
     host: &str,
@@ -724,7 +727,7 @@ fn who(
     repo: &str,
     now: DateTime<Utc>,
 ) -> (Option<String>, Option<String>) {
-    if crate::retire::needs_yes(s, host, path).is_some() {
+    if crate::retire::old_here(s, host, path).is_some() {
         return (None, None);
     }
     let maker = maker_of(s, path);
@@ -844,6 +847,15 @@ fn asked_about<'a>(s: &'a State, host: &str) -> Vec<&'a Worktree> {
         .collect()
 }
 
+/// The record at `file`; empty while there is none.
+fn read_ledger(file: &Path) -> Result<Ledger, String> {
+    let text = match std::fs::read_to_string(file) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Ledger::default()),
+        read => read.map_err(|err| format!("{}: {err}", file.display()))?,
+    };
+    serde_json::from_str(&text).map_err(|err| format!("{}: {err}", file.display()))
+}
+
 /// Only the disk says a kept tree is gone for good.
 fn forget_gone(ledger: &mut Ledger) {
     ledger
@@ -899,14 +911,10 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     let now = Utc::now();
     let name = host.cfg.host.as_str();
     let file = host.cfg.data_dir.join("ownerless.json");
-    let before: Ledger = match std::fs::read_to_string(&file) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(ledger) => ledger,
-            // Unread, it would ask everyone again.
-            Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ledger::default(),
-        Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
+    let before = match read_ledger(&file) {
+        Ok(ledger) => ledger,
+        // Unread, it would ask everyone again.
+        Err(err) => return eprintln!("agent-fleet host: {err}"),
     };
     let mut ledger = before.clone();
     forget_gone(&mut ledger);
@@ -922,7 +930,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 path: w.state.path.clone(),
                 maker,
                 lead,
-                busy: busy(s, w, now),
+                busy: busy(s, w, now) || crate::retire::old_here(s, name, &w.state.path).is_some(),
             }
         })
         .collect();
@@ -1691,7 +1699,7 @@ mod tests {
             // A path is one place on one host: only this host's own spawn made the tree here.
             let needs = |from| {
                 let (_d, tree, s, _) = asked(Some(from));
-                crate::retire::needs_yes(&s, "h", &tree).is_some()
+                crate::retire::old_here(&s, "h", &tree).is_some()
             };
             assert!(needs("other") && !needs("h"));
             assert_eq!(asked(Some("other")).3, None);
@@ -1702,6 +1710,45 @@ mod tests {
         let _line = fleet_was_first();
         assert_eq!(asked(None).3.as_deref(), Some(LEAD));
         assert!(goes(to_lead(), LEAD).await && goes(card(), ROOT).await);
+    }
+
+    /// #2968: the trees from before the fleet leave a card that was open when the host was
+    /// updated, and a number still means the tree the person saw under it.
+    #[test]
+    fn an_old_tree_leaves_the_card_and_an_answer_to_the_card_that_listed_it_counts() {
+        let now = Utc::now();
+        let old = |path: &str| Tree {
+            busy: true,
+            ..tree(path, None, None)
+        };
+        let trees = [old("/w/a"), tree("/w/b", None, None), old("/w/c")];
+        let all = ["/w/a", "/w/b", "/w/c"];
+        let ledger = |raised| Ledger {
+            trees: all
+                .map(|p| (p.to_string(), Stage::Card { asked: true }))
+                .into(),
+            raised: Some(raised),
+            applied: None,
+        };
+        let open = card("c1", &all, None);
+        let (steps, after) = plan(&trees, ledger(now), Some(&open), now);
+        assert_eq!(steps, [], "within the hour the open card stands");
+        let given = card("c1", &all, Some("give up 2; keep 3"));
+        let (_, after) = plan(&trees, after, Some(&given), now);
+        assert_eq!(after.trees["/w/a"], Stage::Card { asked: true });
+        assert_eq!(after.trees["/w/b"], Stage::GivenUp { at: now });
+        assert_eq!(after.trees["/w/c"], Stage::Kept);
+
+        let past = now - CARD_EVERY * 2;
+        let (steps, _) = plan(&trees, ledger(past), Some(&open), now);
+        let next = Step::Raise(vec!["/w/b".into()]);
+        assert_eq!(steps, [Step::Withdraw("c1".into()), next]);
+        let (steps, _) = plan(&[old("/w/a")], ledger(past), Some(&open), now);
+        assert_eq!(steps, [Step::Withdraw("c1".into())]);
+        // One the person gave up on the old card may still go.
+        let given = card("c1", &all, Some("give up 1"));
+        let (_, after) = plan(&trees, ledger(past), Some(&given), now);
+        assert_eq!(after.trees["/w/a"], Stage::GivenUp { at: now });
     }
 
     #[test]

@@ -583,6 +583,22 @@ pub(crate) async fn idle_tree(
     probe: crate::sweep::Prober,
     pr_head: crate::sweep::PrHead,
 ) -> Idle {
+    idle_by(repo, path, own, host, now, probe, pr_head, false).await
+}
+
+/// `idle_tree`; with `old_too` also for one from before the fleet: what a person is asked about,
+/// and what only their yes lets go (#2968).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn idle_by(
+    repo: &Path,
+    path: &str,
+    own: &Ownership,
+    host: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    probe: crate::sweep::Prober,
+    pr_head: crate::sweep::PrHead,
+    old_too: bool,
+) -> Idle {
     let Some(list) = git(repo, &["worktree", "list", "--porcelain"]) else {
         return Idle::Keep(Keep::unproven("worktrees unreadable"));
     };
@@ -619,7 +635,7 @@ pub(crate) async fn idle_tree(
     if let Err(kept) = unowned(own, host, path, now) {
         return kept;
     }
-    if let Some(why) = crate::sweep::before_fleet(path) {
+    if let Some(why) = crate::sweep::before_fleet(path).filter(|_| !old_too) {
         return Idle::Keep(why);
     }
     let seen = match probe(tree).await {
@@ -1260,16 +1276,41 @@ pub(crate) async fn reap_idle(
     pr_head: crate::sweep::PrHead,
     machine: Option<&Path>,
 ) -> Result<(Vec<u32>, Option<String>), Idle> {
+    reap_by(repo, path, own, host, now, probe, pr_head, machine, None).await
+}
+
+/// Asked with the tree's tip once every proof holds, right before the removal: does the person's
+/// yes still stand for this tree as it is now?
+pub(crate) type Yes<'a> = &'a (dyn Fn(&str) -> Result<(), Keep> + Sync);
+
+/// `reap_idle`; with `yes` also for a tree from before the fleet.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reap_by(
+    repo: &Path,
+    path: &str,
+    own: &Ownership,
+    host: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    probe: crate::sweep::Prober,
+    pr_head: crate::sweep::PrHead,
+    machine: Option<&Path>,
+    yes: Option<Yes<'_>>,
+) -> Result<(Vec<u32>, Option<String>), Idle> {
     let script = crate::retire::caller_script(repo, machine)
         .map_err(|why| Idle::Keep(Keep::problem(why)))?;
     let wait = std::time::Duration::from_secs(30);
     let held = crate::retire::locks(repo, Path::new(path), wait)
         .await
         .map_err(|e| Idle::Keep(Keep::plain(format!("{e:#}; nothing removed"))))?;
-    let (tip, unseen) = match idle_tree(repo, path, own, host, now, probe, pr_head).await {
+    let old_too = yes.is_some();
+    let judged = idle_by(repo, path, own, host, now, probe, pr_head, old_too).await;
+    let (tip, unseen) = match judged {
         Idle::Ready { tip, unseen } => (tip, unseen),
         kept => return Err(kept),
     };
+    if let Some(yes) = yes {
+        yes(&tip).map_err(Idle::Keep)?;
+    }
     if let Some(script) = script {
         let note = crate::retire::run_caller_script(repo, path, &script, &held)
             .await

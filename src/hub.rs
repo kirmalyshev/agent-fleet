@@ -1660,6 +1660,9 @@ impl Hub {
                 {
                     text = format!("{text} {order}");
                 }
+                if let Some(order) = crate::old_trees::order(open, answer) {
+                    text = format!("{text} {order}");
+                }
                 event::COORDINATOR
             }
             None => open.by.as_str(),

@@ -3822,6 +3822,17 @@ mod tests {
         let s = fold(&log);
         assert!(escalations(&s, "h", at(15), &cfg).is_empty());
         assert!(!s.ask_blocks(s.asks["c3"].ask()));
+        // And the one about the worktrees from before the fleet. A host of an older version knows
+        // only how the cause begins.
+        let ask = crate::leftovers::old::card("h", &[]);
+        assert!(ask.cause.as_ref().unwrap().starts_with("ownerless@"));
+        let mut card = log.last().unwrap().clone();
+        card.id = "c4".into();
+        card.body = Body::Known(Known::AskRaised(ask));
+        log.push(card);
+        let s = fold(&log);
+        assert!(escalations(&s, "h", at(15), &cfg).is_empty());
+        assert!(!s.ask_blocks(s.asks["c4"].ask()));
     }
 
     #[test]

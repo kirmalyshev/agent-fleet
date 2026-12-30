@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, linksIn, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, isSentBack, shortText, shortUrl, webUrl, whyYou, revealed, splitCommands, type Item} from '../src/inbox.ts';
+import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, linksIn, namesManyRepos, needsNote, oldTrees, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, isSentBack, shortText, shortUrl, webUrl, whyYou, revealed, splitCommands, type Item} from '../src/inbox.ts';
 
 test('an option that asks for a note needs one', () => {
   for (const option of [
@@ -247,4 +247,16 @@ test('a card sent back and a question it passed on are both read as sent back (#
   assert.ok(isSentBack({answer: 'Sent back: lead decides', avoidable: true}));
   assert.ok(!isSentBack({answer: 'Sent back: by courier', avoidable: null}));
   assert.ok(!isSentBack({answer: 'Yearly first', avoidable: true}), 'an old page’s tick is no send back');
+});
+
+test('the card about the worktrees from before the fleet reads as its names and paths, any other text as it is', () => {
+  const cause = 'ownerless@studio/before-fleet';
+  const context = 'Their commits are pushed.\n\n- login (shop): /w/shop: old/login\n- cart: /w/cart';
+  assert.deepEqual(oldTrees({cause, context}), {
+    words: 'Their commits are pushed.',
+    trees: [{name: 'login (shop)', path: '/w/shop: old/login'}, {name: 'cart', path: '/w/cart'}],
+  });
+  assert.equal(oldTrees({cause: 'ownerless@studio', context}), null);
+  assert.equal(oldTrees({context}), null);
+  for (const other of [null, 'Words alone.', `${context}\nand one line more`]) assert.equal(oldTrees({cause, context: other}), null);
 });

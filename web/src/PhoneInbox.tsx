@@ -296,7 +296,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                 </HStack>
                 <ForGoal item={item} />
                 {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
-                <Context text={ask.context} question={ask.question} />
+                <Context text={ask.context} question={ask.question} cause={ask.cause} />
                 {shots.map(name => (
                   <Shot key={name} ask={id} name={name} token={token} />
                 ))}

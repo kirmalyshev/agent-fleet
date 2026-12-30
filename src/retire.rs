@@ -4871,15 +4871,33 @@ pub(crate) fn made_here(s: &crate::state::Spawn, host: &str, real: &str) -> bool
 
 /// Why the worktree at `wt` on `host` goes only on a person's yes, whatever agent asks (#2968): it is from
 /// before the fleet, and no spawn's answer names it as the fleet's.
-pub(crate) fn needs_yes(state: &crate::state::State, host: &str, wt: &str) -> Option<String> {
-    let real = crate::scan::real(wt);
-    let spawned = (state.spawns.values()).any(|s| made_here(s, host, &real));
-    let why = crate::sweep::before_fleet(wt).filter(|_| !spawned)?;
+pub(crate) fn needs_yes(
+    state: &crate::state::State,
+    host: &str,
+    data_dir: &Path,
+    wt: &str,
+) -> Option<String> {
+    let why = old_here(state, host, wt)?;
+    if crate::old_trees::yes(state, host, data_dir, wt) {
+        return None;
+    }
     Some(format!(
-        "{wt} is {}: it goes only on a person's yes, \"give up\" on the card of worktrees nobody \
-         claimed or their own `git worktree remove`",
+        "{wt} is {}: it goes only on a person's yes, \"Delete\" on the one card about such \
+         worktrees or their own `git worktree remove`",
         why.reason()
     ))
+}
+
+/// The worktree at `wt` on `host` is from before the fleet, and no spawn's answer names it as the
+/// fleet's: why it stays.
+pub(crate) fn old_here(
+    state: &crate::state::State,
+    host: &str,
+    wt: &str,
+) -> Option<crate::sweep::Keep> {
+    let real = crate::scan::real(wt);
+    let spawned = (state.spawns.values()).any(|s| made_here(s, host, &real));
+    crate::sweep::before_fleet(wt).filter(|_| !spawned)
 }
 
 /// The spawn whose record names the tree at `wt` on `host`, else the one its marker names: it is
@@ -5799,7 +5817,7 @@ async fn try_path(
         }
     }
     if !h.persons_yes
-        && let Some(why) = needs_yes(h.state, h.host, &wt)
+        && let Some(why) = needs_yes(h.state, h.host, h.data_dir, &wt)
     {
         left!(Some(&repo), "{why}; nothing removed");
     }
