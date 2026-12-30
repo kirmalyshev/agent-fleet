@@ -16,6 +16,7 @@ mod hidden;
 mod hook;
 mod limited;
 mod queue;
+mod wide;
 
 #[cfg(target_os = "linux")]
 pub(crate) use hidden::{hides, own_hidden_host};
