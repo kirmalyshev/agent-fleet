@@ -71,7 +71,7 @@ impl Fleet for Hub {
     fn instance(&self) -> &str {
         "demo"
     }
-    fn hub(&self) -> String {
+    async fn hub(&self) -> String {
         "http://127.0.0.1:7710".into()
     }
     fn host(&self) -> String {
@@ -886,14 +886,14 @@ async fn findings_offer_only_the_keys_that_work_on_the_row() {
         (
             "hung",
             "studio:4121",
-            "run `agent-fleet kill 4121",
+            "no output — kill: agent-fleet kill 4121",
             false,
             true,
         ),
         (
             "hung",
             "mini:4121",
-            "run `agent-fleet kill 4121",
+            "no output — kill: agent-fleet kill 4121",
             false,
             false,
         ),
@@ -1621,9 +1621,42 @@ async fn a_process_of_another_machine_says_where_its_command_is_run() {
         app.found = vec![crate::doctor::finding("hung", subject, detail.into())];
         app.tables[Tab::Findings as usize].select(Some(0));
         let shown = drawn(&app, &hub, 120, 40);
-        let line = "\nOn far, run agent-fleet kill 41 42\n";
+        let line = "\nOn far, run agent-fleet --instance demo kill 41 42\n";
         assert_eq!(shown.contains(line), there, "{shown}");
         let end = detail.split([':', '—']).next().unwrap().trim_end();
         assert!(shown.contains(&format!("\n{end}")), "{shown}");
+    }
+}
+
+/// One the fleet only reports: `agent-fleet kill` refuses it, so no key offers it and no line
+/// names that command.
+#[tokio::test]
+async fn a_process_the_fleet_only_reports_is_a_persons_to_end() {
+    let (mut app, hub) = started().await;
+    app.turn(Tab::Findings);
+    let here = hub[0].host();
+    let detail = "reparented 42, its folders still exist; started 3h ago — a person can: kill 42";
+    for on in ["far", &here] {
+        app.found = vec![crate::doctor::finding(
+            "orphan",
+            format!("{on}:42"),
+            detail.into(),
+        )];
+        app.tables[Tab::Findings as usize].select(Some(0));
+        let shown = drawn(&app, &hub, 120, 40);
+        assert!(shown.contains(&format!("\n{detail}\n")), "{shown}");
+        assert_eq!(
+            shown.contains("\nOn far, run kill 42\n"),
+            on == "far",
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("agent-fleet kill") && !shown.contains("K kill"),
+            "{shown}"
+        );
+        keys(&mut app, &hub, "K").await;
+        assert!(matches!(app.mode, Mode::Normal));
+        let why = format!("The fleet may not stop it. A person can, on {on}: kill 42");
+        assert_eq!(app.fresh_note(), Some(&*why));
     }
 }

@@ -2379,7 +2379,7 @@ mod tests {
         fn instance(&self) -> &str {
             "no-such-instance"
         }
-        fn hub(&self) -> String {
+        async fn hub(&self) -> String {
             unimplemented!()
         }
         fn host(&self) -> String {

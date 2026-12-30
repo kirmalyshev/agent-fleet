@@ -263,7 +263,7 @@ pub(super) async fn going(app: &mut App, c: char, fleet: &impl Fleet) {
         't' if app.tab == Tab::Tasks => app.say("This is the task."),
         'o' => open_on_board(
             app,
-            &format!("{}/#{}", fleet.hub().trim_end_matches('/'), b.board),
+            &format!("{}/#{}", fleet.hub().await.trim_end_matches('/'), b.board),
             fleet,
         ),
         't' if what == "goal" => app.go(Tab::Tasks, None, b.goal),

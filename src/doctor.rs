@@ -206,6 +206,36 @@ pub struct Finding {
     pub detail: String,
 }
 
+/// Who ends the processes a finding names. The findings are written with it and read back with it
+/// (`Finding::kill`), so a wording has one place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kill {
+    /// The fleet only reports it: `agent-fleet kill` refuses it, and a person may end it.
+    Person,
+    Fleet,
+    /// What a removed worktree left running; `agent-fleet kill` judges each pid.
+    Left,
+}
+
+impl Kill {
+    /// The longer words first: the last ones end the first ones too.
+    const ALL: [Kill; 3] = [Kill::Person, Kill::Fleet, Kill::Left];
+
+    fn words(self) -> &'static str {
+        match self {
+            Kill::Person => " — a person can: kill ",
+            Kill::Fleet => " — kill: agent-fleet kill ",
+            Kill::Left => ": kill ",
+        }
+    }
+
+    /// The end of a finding's detail that names `pids`.
+    fn line(self, pids: &[u32]) -> String {
+        let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+        format!("{}{}", self.words(), pids.join(" "))
+    }
+}
+
 /// The kinds a person must act on now, and what they do about each: the rows of `FINDING_PLAIN`
 /// (`web/src/findings.ts`) that say `you`, word for word. The same test as above fails while the
 /// two differ.
@@ -278,6 +308,15 @@ pub const ONLY_YOU: [(&str, &str); 17] = [
 ];
 
 impl Finding {
+    /// What it says before its kill line, who ends the processes, and which.
+    pub fn kill(&self) -> Option<(&str, Kill, Vec<u32>)> {
+        Kill::ALL.into_iter().find_map(|by| {
+            let (said, pids) = self.detail.rsplit_once(by.words())?;
+            let pids: Option<Vec<u32>> = pids.split(' ').map(|p| p.parse().ok()).collect();
+            Some((said, by, pids?))
+        })
+    }
+
     /// Only the person can fix it; every other finding the fleet or a lead handles.
     pub fn only_you(&self) -> bool {
         self.what_to_do().is_some()
@@ -3035,7 +3074,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if p.orphaned && !s.worktrees.contains_key(key) {
             // A pid a live keep covers is never offered a kill line; a live agent's
             // own is already out — the record itself dropped it at publish (#449).
-            let pids: Vec<String> = p
+            let pids: Vec<u32> = p
                 .pids
                 .iter()
                 .filter(|pid| !kept_pid(s, &p.host, **pid, now))
@@ -3048,12 +3087,12 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 })
                 // `killable` and `kill` drop a group record with no process-table read time.
                 .filter(|_| p.read_at.is_some())
-                .map(u32::to_string)
+                .copied()
                 .collect();
             let kill = if pids.is_empty() {
                 String::new()
             } else {
-                format!(": kill {}", pids.join(" "))
+                Kill::Left.line(&pids)
             };
             out.push(finding(
                 "orphan",
@@ -3083,26 +3122,28 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         // reach into a worktree an agent still runs.
         let how = if o.why.starts_with(crate::scan::LEFT_REPORT) {
             format!(
-                "reparented {}, {}; started {} — a person can: kill {}",
+                "reparented {}, {}; started {}{}",
                 o.pid,
                 o.why,
                 ago(now, o.started),
-                o.pid
+                Kill::Person.line(&[o.pid])
             )
         } else if o.why.starts_with(crate::scan::LEFT) {
             format!(
-                "reparented {}, {}; started {} — kill: agent-fleet kill {}",
+                "reparented {}, {}; started {}{}",
                 o.pid,
                 o.why,
                 ago(now, o.started),
-                o.pid
+                Kill::Fleet.line(&[o.pid])
             )
         } else if p.report_only() {
             format!("reparented {}, {}", o.pid, o.why)
         } else {
             format!(
-                "reparented {}, {} — kill: agent-fleet kill {}",
-                o.pid, o.why, o.pid
+                "reparented {}, {}{}",
+                o.pid,
+                o.why,
+                Kill::Fleet.line(&[o.pid])
             )
         };
         out.push(finding("orphan", key, how));
@@ -3172,8 +3213,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             })
             && !d.pids.is_empty()
         {
-            let pids: Vec<String> = d.pids.iter().map(u32::to_string).collect();
-            detail += &format!(" — kill: agent-fleet kill {}", pids.join(" "));
+            detail += &Kill::Fleet.line(&d.pids);
         } else {
             detail += "; no orphan proof: report only";
         }
@@ -3271,10 +3311,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if kept_pid(s, &h.host, h.pid, now) {
             continue;
         }
-        let pids: Vec<String> = std::iter::once(h.pid)
+        let pids: Vec<u32> = std::iter::once(h.pid)
             .chain(h.pids.iter().copied().filter(|&p| p != h.pid))
             .filter(|&p| !kept_pid(s, &h.host, p, now))
-            .map(|p| p.to_string())
             .collect();
         let up = h
             .started
@@ -3284,7 +3323,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             "hung",
             key.clone(),
             format!(
-                "{} (pid {}{up}{}) hung {}: {} — kill: agent-fleet kill {}",
+                "{} (pid {}{up}{}) hung {}: {}{}",
                 h.command
                     .as_ref()
                     .map_or("?".into(), |c| crate::cmdline::short_cmd(c.as_str())),
@@ -3295,7 +3334,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                     .unwrap_or_default(),
                 h.since.map_or("?".into(), |t| ago(now, t)),
                 h.evidence.as_deref().unwrap_or("?"),
-                pids.join(" ")
+                Kill::Fleet.line(&pids)
             ),
         ));
     }
@@ -8658,5 +8697,24 @@ profile = "devin"
                 "classes strong: there is no profile \"gone\"",
             ]
         );
+    }
+
+    /// What a finding is written with it is read back with: a new wording cannot fall between.
+    #[test]
+    fn a_kill_line_is_read_as_it_was_written() {
+        for by in Kill::ALL {
+            let f = finding(
+                "orphan",
+                "h:42",
+                format!("why: kill it{}", by.line(&[42, 43])),
+            );
+            assert_eq!(f.kill(), Some(("why: kill it", by, vec![42, 43])));
+        }
+        for none in ["why: kill it", "kept 42", ": kill ", "x: kill 42 soon"] {
+            assert_eq!(finding("orphan", "h:42", none.into()).kill(), None);
+        }
+        let source = include_str!("doctor.rs");
+        let product = source.split("\nmod tests {").next().unwrap();
+        assert!(!product.contains("kill {"), "written by `Kill::line` alone");
     }
 }

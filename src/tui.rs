@@ -22,7 +22,7 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::agent_id::short;
-use crate::doctor::{Finding, findings};
+use crate::doctor::{Finding, Kill, findings};
 use crate::event::{AgentState, Known, TaskState, TaskStateChanged, TaskUnassigned};
 use crate::flow::ProjectFlow;
 use crate::retire::NotRemoved;
@@ -71,7 +71,8 @@ pub trait Fleet {
     /// The CLI as a command line: this binary and the flags the screen runs under.
     fn cli(&self) -> Vec<String>;
     fn instance(&self) -> &str;
-    fn hub(&self) -> String;
+    /// The one address the hub is asked at now, of those it has.
+    async fn hub(&self) -> String;
     fn host(&self) -> String;
     /// The state of each other instance on this machine that has a fleet, by name.
     async fn other_states(&self) -> Result<Vec<(String, Result<State>)>> {
@@ -990,11 +991,18 @@ fn about(app: &App, f: &Finding) -> Option<(Tab, String)> {
 
 /// The processes `K` ends for a finding, on `host`; else why it ends none.
 fn to_kill(f: &Finding, host: &str) -> Result<Vec<u32>, String> {
-    let pids = pids_of(f);
-    if pids.is_empty() || !matches!(f.kind, "hung" | "orphan") {
+    let Some((_, by, pids)) = f.kill().filter(|_| matches!(f.kind, "hung" | "orphan")) else {
         return Err("only a hung or orphaned process finding may be killed here".into());
+    };
+    let on = f.subject.split_once(':').map_or("", |(h, _)| h);
+    if by == Kill::Person {
+        let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+        return Err(format!(
+            "The fleet may not stop it. A person can, on {on}: kill {}",
+            pids.join(" ")
+        ));
     }
-    match f.subject.split_once(':').map_or("", |(h, _)| h) {
+    match on {
         on if on != host => Err(format!("those run on {on}; kill them there")),
         _ => Ok(pids),
     }
@@ -1042,6 +1050,12 @@ fn left_running<'a>(app: &'a App, host: &str) -> Result<&'a crate::event::Worktr
     Ok(p)
 }
 
+/// The chosen task failed: it stands on the list of its goal, and nothing more is done to it.
+fn has_failed(app: &App) -> bool {
+    let task = app.chosen().and_then(|id| app.state.tasks.get(&id));
+    app.tab == Tab::Tasks && task.is_some_and(|t| t.state() == TaskState::Failed)
+}
+
 async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     let at = app.at();
     match (app.tab, c) {
@@ -1078,6 +1092,9 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             }
         }
         (Tab::Tasks, 'n') => command(app, "task add "),
+        (Tab::Tasks, 'a' | 'b' | 'B' | 'w' | 'W' | 'd' | 'x' | 'u') if has_failed(app) => {
+            app.say("This task has failed: n adds a new one.");
+        }
         (Tab::Tasks, 'a' | 'b' | 'B' | 'w' | 'W') => {
             let chosen = app.chosen();
             let Some((task, t)) = chosen.and_then(|id| app.state.tasks.get_key_value(&id)) else {
@@ -1209,13 +1226,6 @@ fn ask_kill(pids: &[u32], what: &str) -> Mode {
         ),
         Pending::Run(args),
     )
-}
-
-/// The pids a hung or orphan finding says to kill (`… kill 12 34`).
-fn pids_of(f: &Finding) -> Vec<u32> {
-    f.detail.rsplit_once("kill ").map_or(vec![], |(_, t)| {
-        t.split_whitespace().map_while(|w| w.parse().ok()).collect()
-    })
 }
 
 async fn act(fleet: &impl Fleet, pending: Pending) -> String {
@@ -1420,7 +1430,7 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
         Tab::Agents => agents(app, now, area.width),
         Tab::Worktrees => worktrees(app, now),
         Tab::Tasks => tasks(app, now, area.width),
-        Tab::Findings => found(app, &fleet.host(), area.width),
+        Tab::Findings => found(app, &fleet.host(), fleet.instance(), area.width),
         Tab::Resources => resources(app, now, area.width),
         Tab::Machines => machines(app, now, area.width),
         Tab::Flow => flow(app),
@@ -1512,11 +1522,11 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
 
 /// A line across the screen; at its right end, what of the part over it does not fit.
 fn rule(width: usize, more: &str) -> Line<'static> {
-    let more = match more.chars().count() + 2 {
+    let more = match cells_of(more) + 2 {
         n if n > 2 && n < width => format!(" {more} "),
         _ => String::new(),
     };
-    let line = "─".repeat(width.saturating_sub(more.chars().count()));
+    let line = "─".repeat(width.saturating_sub(cells_of(&more)));
     Line::from(vec![Span::styled(line, dim()), Span::raw(more)])
 }
 
@@ -1664,12 +1674,12 @@ fn machines(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
         .collect();
     let heads = ["LOAD · CORES", "MEMORY", "DISK FREE", "SEEN"];
     let columns: [u16; 4] = std::array::from_fn(|i| {
-        let cells = all.iter().map(|(_, c, ..)| c[i].chars().count());
-        cells.chain([heads[i].len()]).max().unwrap_or(0) as u16
+        let cells = all.iter().map(|(_, c, ..)| cells_of(&c[i]));
+        cells.chain([cells_of(heads[i])]).max().unwrap_or(0) as u16
     });
     let over = 4;
     let room = left_of(width, &[&columns[..], &[over]].concat());
-    let named = (all.iter()).map(|(name, ..)| name.chars().count());
+    let named = (all.iter()).map(|(name, ..)| cells_of(name));
     let room = room.min(named.max().unwrap_or(0).max(7));
     let yellow = |bad: bool| Style::new().fg(if bad { Color::Yellow } else { Color::Reset });
     let rows = (all.iter())
@@ -1742,42 +1752,49 @@ fn machines(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     )
 }
 
-/// A process `K` would end, but on another machine: the detail, and where its command is run.
-fn on_another(f: &Finding, host: &str) -> Option<Vec<Line<'static>>> {
-    let pids = pids_of(f);
+/// A process of another machine: what is said of it, and the command to run there. The command is
+/// the plain `kill` where the fleet only reports it.
+fn on_another(f: &Finding, host: &str, instance: &str) -> Option<Vec<Line<'static>>> {
+    let (said, by, pids) = f.kill()?;
     let there = f.subject.split_once(':').map_or("", |(h, _)| h);
-    if pids.is_empty() || !matches!(f.kind, "hung" | "orphan") || there == host {
+    if !matches!(f.kind, "hung" | "orphan") || there == host {
         return None;
     }
-    let (detail, _) = f.detail.rsplit_once("kill ")?;
-    let detail = detail.trim_end_matches("agent-fleet ");
-    let detail = detail
-        .trim_end_matches("kill: ")
-        .trim_end_matches([' ', '—', ':']);
     let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
-    let command = format!("agent-fleet kill {}", pids.join(" "));
-    Some(vec![
-        Line::raw(detail.to_string()),
-        Line::from(vec![
-            Span::raw(format!("On {there}, run ")),
-            Span::styled(command, Style::new().bold()),
-        ]),
-    ])
+    let pids = pids.join(" ");
+    let (said, run) = match by {
+        Kill::Person => (&*f.detail, format!("`kill {pids}`")),
+        _ => (
+            said,
+            crate::client::in_fleet(&format!("`agent-fleet kill {pids}`"), instance),
+        ),
+    };
+    let run = Line::from(commands(&format!("On {there}, run {run}")));
+    Some(vec![Line::raw(flat(said)), run])
 }
 
-/// What only the person can do about a finding, a command in it heavier.
-fn what_to_do(words: &'static str) -> Line<'static> {
+/// `words` with the commands in it, between backticks, heavier.
+fn commands(words: &str) -> Vec<Span<'static>> {
+    let part = |(i, part): (usize, &str)| match i % 2 {
+        0 => Span::raw(part.to_string()),
+        _ => Span::styled(part.to_string(), Style::new().bold()),
+    };
+    words.split('`').enumerate().map(part).collect()
+}
+
+/// What only the person can do about a finding.
+fn what_to_do(words: &str) -> Line<'static> {
     let mut l = Line::from("What to do: ".bold());
-    l.extend(words.split('`').enumerate().map(|(i, part)| match i % 2 {
-        0 => Span::raw(part),
-        _ => Span::styled(part, Style::new().bold()),
-    }));
+    l.extend(commands(words));
     l
 }
 
-fn found<'a>(app: &'a App, host: &str, width: u16) -> View<'a> {
+fn found<'a>(app: &'a App, host: &str, instance: &str, width: u16) -> View<'a> {
     // The longest kind on the list, up to the longest that is only the person's to fix.
-    let most = (app.found.iter()).map(|f| f.kind.len()).max().unwrap_or(0);
+    let most = (app.found.iter())
+        .map(|f| cells_of(f.kind))
+        .max()
+        .unwrap_or(0);
     let kind = most.clamp(4, 20);
     let rest = (width as usize).saturating_sub(kind + 4);
     let subject = rest * 2 / 5;
@@ -1801,14 +1818,14 @@ fn found<'a>(app: &'a App, host: &str, width: u16) -> View<'a> {
         if f.kind == "bug" {
             l.push(Line::raw("Report it on the board: o"));
         }
-        l.extend(match on_another(f, host) {
+        l.extend(match on_another(f, host, instance) {
             Some(lines) => lines,
-            None => vec![Line::raw(f.detail.clone())],
+            None => vec![Line::raw(flat(&f.detail))],
         });
         // What `agent-fleet proc` says of each pid the finding names; with no process
         // table, `None` start fails attempt-scoped verdicts closed.
         let host = f.subject.split_once(':').map_or("", |(h, _)| h);
-        for pid in pids_of(f) {
+        for pid in f.kill().map_or(vec![], |(_, _, pids)| pids) {
             let (verdict, why) = crate::watch::verdict_of(&app.state, host, pid, None, Utc::now());
             l.push(Line::styled(
                 format!(

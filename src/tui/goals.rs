@@ -219,7 +219,7 @@ impl GoalAsk {
             Wants::Start => ": start it?",
         };
         let text = flat(&self.text);
-        let room = room.saturating_sub(end.chars().count());
+        let room = room.saturating_sub(cells_of(end));
         cut(open_end(&text), room) + end
     }
 
@@ -276,7 +276,7 @@ fn known_line(known: &Option<String>) -> Option<Line<'static>> {
 /// The columns beside the goal's text, as wide as what is in them.
 fn columns(rows: &[GoalRow], now: DateTime<Utc>) -> [u16; 3] {
     let most = |cell: &dyn Fn(&GoalRow) -> String, least: usize, most: usize| {
-        let cells = rows.iter().map(|r| cell(r).chars().count());
+        let cells = rows.iter().map(|r| cells_of(&cell(r)));
         cells.max().unwrap_or(0).clamp(least, most) as u16
     };
     [
@@ -382,11 +382,10 @@ pub(super) fn goals_below(app: &App, now: DateTime<Utc>, width: usize) -> Vec<Li
     let mut l = vec![Line::styled("  Goals", Style::new().bold())];
     l.extend(all.iter().map(|g| {
         let text = cut(&g.text, room);
-        let text = text.clone() + &" ".repeat(room.saturating_sub(Span::raw(text).width()));
         let who = cut(&g.lead.word(now), lead);
         Line::from(vec![
-            Span::raw(format!("  {text} ")),
-            Span::styled(format!("{who:<lead$}"), g.lead.style()),
+            Span::raw(format!("  {} ", pad(&text, room))),
+            Span::styled(pad(&who, lead), g.lead.style()),
             Span::raw(format!(" {:<done$} ", g.done_word())),
             Span::styled(age(now, g.moved), g.moved_style()),
         ])
@@ -429,7 +428,7 @@ pub(super) fn leads_line(app: &App, g: &GoalRow, width: usize) -> Vec<Line<'stat
         return vec![Line::raw(line)];
     }
     let end = "or Esc, then o: the coordinator chooses";
-    if line.chars().count() + 3 + end.len() <= width {
+    if cells_of(&line) + 3 + cells_of(end) <= width {
         line = format!("{line}   {end}");
         return vec![Line::raw(line)];
     }

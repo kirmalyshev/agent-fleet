@@ -48,7 +48,7 @@ impl Fleet for Told {
     fn instance(&self) -> &str {
         "i"
     }
-    fn hub(&self) -> String {
+    async fn hub(&self) -> String {
         String::new()
     }
     fn host(&self) -> String {
@@ -250,7 +250,7 @@ impl Fleet for Stub {
     fn instance(&self) -> &str {
         "demo"
     }
-    fn hub(&self) -> String {
+    async fn hub(&self) -> String {
         "http://hub".into()
     }
     fn host(&self) -> String {
@@ -816,7 +816,7 @@ impl Fleet for Inst {
     fn instance(&self) -> &str {
         self.name
     }
-    fn hub(&self) -> String {
+    async fn hub(&self) -> String {
         format!("http://{}", self.name)
     }
     fn host(&self) -> String {

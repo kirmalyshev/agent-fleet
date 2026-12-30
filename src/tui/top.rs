@@ -192,8 +192,7 @@ fn named_room(width: usize) -> usize {
 /// Whether the goal these rows are of stands whole over them, so that no row says it again.
 pub(super) fn is_named_above(app: &App, width: usize) -> bool {
     let goal = |of: &String| app.goals.rows.iter().find(|g| g.id == *of);
-    (app.of.as_ref().and_then(goal))
-        .is_some_and(|g| !g.text.contains('\n') && g.text.chars().count() <= named_room(width))
+    (app.of.as_ref().and_then(goal)).is_some_and(|g| cells_of(&flat(&g.text)) <= named_room(width))
 }
 
 /// What an empty tab says: that nothing is there, or that nothing is known.
@@ -261,6 +260,7 @@ pub(super) fn footer(app: &App, host: &str, width: usize) -> Line<'static> {
         }
         Tab::Tasks => match app.chosen() {
             None => vec![("n", "new")],
+            Some(_) if has_failed(app) => goal.into_iter().chain([("n", "new")]).collect(),
             Some(id) => {
                 let own = match blocker_of(app, &id) {
                     Some(_) => [("B", "unblock"), ("a", "assign")],
@@ -323,7 +323,7 @@ fn goal_keys(app: &App, g: &GoalRow, pane: bool) -> Vec<(&'static str, &'static 
         (false, true) => Some(("o", ON_THE_BOARD)),
         _ => None,
     };
-    let tasks = (g.in_work + g.not_started + g.blocked.len() > 0).then_some(("t", "tasks"));
+    let tasks = (!tasks_of(app, Some(&g.id)).is_empty()).then_some(("t", "tasks"));
     let board = (questions || !itself).then_some(("o", "on the board"));
     let keys: Vec<Option<(&str, &str)>> = match g.lead {
         Lead::New => vec![waits, tasks],

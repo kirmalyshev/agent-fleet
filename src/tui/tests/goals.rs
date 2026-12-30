@@ -88,6 +88,10 @@ impl Log {
                 state: TaskState::Completed,
                 reason: None,
             }),
+            "failed" => Known::TaskState(TaskStateChanged {
+                state: TaskState::Failed,
+                reason: None,
+            }),
             _ => return,
         };
         self.say("coordinator", 90, body, t);
@@ -551,4 +555,65 @@ async fn the_last_line_goes_by_the_goal() {
     let new = app.at();
     app.goals.rows[new].lead = Lead::New;
     assert!(!foot(&app).contains(" lead"), "{}", foot(&app));
+}
+
+/// Its numbers count a failed task as blocked, so its list has it, and `t` leads to a row.
+#[tokio::test]
+async fn a_goals_failed_task_stands_on_its_list_alone() {
+    let mut l = Log(goal_events());
+    l.task("returns", "task:shop/70", "Print the label", "failed");
+    let hub = Hub::new(with_agents(State::fold(&l.0)));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    app.turn(Tab::Goals);
+    assert!(app.choose(Tab::Goals, "goal:returns"));
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(
+        shown.contains("1 blocked: Print the label") && shown.contains("t tasks"),
+        "{shown}"
+    );
+    keys(&mut app, &hub, "t").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    let row = shown.lines().find(|l| l.starts_with('›')).unwrap();
+    assert!(row.contains("shop/70") && row.contains("Failed"), "{row}");
+    assert!(
+        !shown.contains("d done") && !shown.contains("a assign"),
+        "{shown}"
+    );
+    for key in ["a", "d", "x", "u", "b"] {
+        keys(&mut app, &hub, key).await;
+        assert!(matches!(app.mode, Mode::Normal), "{key}");
+    }
+    // Among all open tasks it does not stand, and a goal with no row offers no `t`.
+    app.turn(Tab::Tasks);
+    assert!(!app.ids(Tab::Tasks).contains(&"task:shop/70".to_string()));
+    for g in &app.goals.rows {
+        let of = tasks_of(&app, Some(&g.id)).len();
+        assert_eq!(of, g.in_work + g.not_started + g.blocked.len(), "{}", g.id);
+    }
+}
+
+/// A Chinese letter takes two cells: a name that is cut above is whole below, and columns stand.
+#[tokio::test]
+async fn a_wide_goal_is_measured_in_cells() {
+    let mut l = Log(events());
+    let text = "顾客可以在一个页面上付款而不需要注册账户也不需要返回上一页重新填写地址和银行卡信息"
+        .to_string();
+    l.goal("wide", "storefront", &text, Some("prices-lead"), DAY);
+    let close = GoalCloseProposed {
+        goal: "goal:wide".into(),
+        version: 1,
+        reached: vec!["tried".into()],
+        left: None,
+    };
+    l.say("prices-lead", 30, Known::GoalCloseProposed(close), None);
+    let hub = Hub::new(with_agents(State::fold(&l.0)));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    app.go(Tab::Inbox, None, Some("goal:wide".into()));
+    assert!(!is_named_above(&app, 80) && is_named_above(&app, 120));
+    for line in goals_below(&app, Utc::now(), 80) {
+        assert!(line.width() <= 80, "{line}");
+    }
+    assert_eq!((cells_of("页面"), pad("页面", 6).as_str()), (4, "页面  "));
 }

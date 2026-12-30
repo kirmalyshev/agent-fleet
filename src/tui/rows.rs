@@ -15,15 +15,19 @@ pub(super) fn agents_in_order(s: &State) -> Vec<(&String, &crate::state::Agent)>
     v
 }
 
-/// Where a task that has not ended stands: `None` for one that has.
+/// Where a task stands: `None` for one that is done or cancelled.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Stands {
     Blocked,
+    Failed,
     InWork,
     NotStarted,
 }
 
 fn stands(s: &State, id: &str, t: &crate::state::Task) -> Option<Stands> {
+    if t.state() == TaskState::Failed {
+        return Some(Stands::Failed);
+    }
     if t.state().is_terminal() {
         return None;
     }
@@ -38,22 +42,25 @@ fn stands(s: &State, id: &str, t: &crate::state::Task) -> Option<Stands> {
     })
 }
 
-/// The tasks that have not ended: blocked, in work, not started; by name within each.
-fn tasks_in_order(s: &State) -> Vec<(&String, &crate::state::Task)> {
+/// The tasks that have not ended: blocked, in work, not started; by name within each. Of the goal
+/// `of` alone its failed ones too, which its numbers count as blocked.
+pub(super) fn tasks_of<'a>(
+    app: &'a App,
+    of: Option<&str>,
+) -> Vec<(&'a String, &'a crate::state::Task)> {
+    let s = &app.state;
     let mut v: Vec<_> = (s.tasks.iter())
+        .filter(|(_, t)| of.is_none() || s.goal_of(t) == of)
         .filter_map(|(id, t)| Some((stands(s, id, t)?, id, t)))
+        .filter(|(stands, ..)| of.is_some() || *stands != Stands::Failed)
         .collect();
     v.sort_by_key(|(stands, id, _)| (*stands, *id));
     v.into_iter().map(|(_, id, t)| (id, t)).collect()
 }
 
-/// The rows of the Tasks tab: all open ones, or those of the one goal one came from.
+/// The rows of the Tasks tab.
 pub(super) fn tasks_shown(app: &App) -> Vec<(&String, &crate::state::Task)> {
-    let mut all = tasks_in_order(&app.state);
-    if let Some(of) = &app.of {
-        all.retain(|(_, t)| app.state.goal_of(t) == Some(of));
-    }
-    all
+    tasks_of(app, app.of.as_deref())
 }
 
 /// From this width on a table shows its further columns.
@@ -198,7 +205,7 @@ pub(super) fn outside_group(
     // The note on one line where it fits, else broken after its first clause.
     let note = crate::ui::OUTSIDE_NOTE;
     let parts = match note.split_once("; ") {
-        Some((a, b)) if note.len() > width as usize => vec![format!("{a};"), b.to_string()],
+        Some((a, b)) if cells_of(note) > width as usize => vec![format!("{a};"), b.to_string()],
         _ => vec![note.to_string()],
     };
     lines.extend(parts.into_iter().map(|p| Line::styled(p, dim())));
@@ -213,9 +220,9 @@ pub(super) fn outside_group(
     };
     lines.extend(all.iter().take(shown).map(|u| {
         Line::raw(format!(
-            "  {:<8} {:<16} {:>7}  {}",
-            u.program,
-            u.host,
+            "  {} {} {:>7}  {}",
+            pad(&u.program, 8),
+            pad(&u.host, 16),
             ago(now, u.running_since()),
             u.cwd.as_deref().map(home).unwrap_or_else(|| "?".into())
         ))
@@ -240,6 +247,7 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
         .map(|(id, t)| {
             let (word, style) = match stands(s, id, t) {
                 Some(Stands::Blocked) => ("Blocked", waits()),
+                Some(Stands::Failed) => ("Failed", waits()),
                 Some(Stands::InWork) => ("In work", Style::new().fg(Color::Green)),
                 _ => ("Not started", dim()),
             };
