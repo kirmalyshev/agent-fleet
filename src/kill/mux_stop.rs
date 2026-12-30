@@ -241,8 +241,10 @@ impl Call<'_> {
         let mut it = args.iter().map(String::as_str);
         while let Some(a) = it.next() {
             match a {
-                "--session" => drop(it.next()),
-                _ if a.starts_with("--machine") || a.starts_with("--remote") => return None,
+                "--session" | "--remote-keybindings" => drop(it.next()),
+                // Another machine's herdr. `--remote-keybindings` is not such an option.
+                "--machine" | "--remote" => return None,
+                _ if a.starts_with("--machine=") || a.starts_with("--remote=") => return None,
                 _ if ASKS.contains(&a) => return None,
                 _ if a.starts_with('-') => {}
                 _ => words.push(a),
