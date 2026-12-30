@@ -732,6 +732,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             ..
         } => return cli::coordinator_move::claim(&ctx, word).await,
         Cmd::Hub { listen, db, check } => {
+            checkpoint::note_build();
             if *check {
                 let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
                 println!("ok: {} events", hub::check(&db, &ctx.paths.hub_tokens())?);
@@ -837,6 +838,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             stuck_act,
             check,
         } => {
+            checkpoint::note_build();
             if *check {
                 // Whoever started it may be gone: it never runs on for good.
                 std::thread::spawn(|| {

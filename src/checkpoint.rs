@@ -165,21 +165,37 @@ pub fn book_of(store: &Store) -> Result<(State, Book, Option<String>)> {
     Ok((f.state, f.book.unwrap_or_default(), f.last))
 }
 
-/// The content of this binary's file, hashed, and its commit. The commit is compiled in, so a
-/// file replaced under a running process never passes for the build that runs. Read once: every
-/// save asks for it, and the program that runs stays the same.
-fn this_build() -> Result<String> {
-    static BUILD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    let mut build = BUILD.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(build) = &*build {
-        return Ok(build.clone());
+/// What names a build: its commit, compiled in, and the content of its file, hashed.
+#[derive(Default)]
+struct Build(std::sync::OnceLock<Result<String, String>>);
+
+impl Build {
+    /// The file at `exe` is read the first time only, and a failed read stays one: later another
+    /// program can be under the same path (an update, `cargo install`, Homebrew), and a state
+    /// saved under its name would be trusted by it.
+    fn name(&self, exe: impl FnOnce() -> Result<std::path::PathBuf>) -> Result<String> {
+        let read = || -> Result<String> {
+            let exe = std::fs::read(exe()?)?;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&exe, &mut h);
+            let commit = crate::cmdline::COMMIT.unwrap_or("unknown");
+            Ok(format!("{commit} {:016x}", std::hash::Hasher::finish(&h)))
+        };
+        let name = self.0.get_or_init(|| read().map_err(|e| format!("{e:#}")));
+        name.clone().map_err(anyhow::Error::msg)
     }
-    let exe = std::fs::read(crate::cmdline::running_exe()?)?;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&exe, &mut h);
-    let commit = crate::cmdline::COMMIT.unwrap_or("unknown");
-    let said = format!("{commit} {:016x}", std::hash::Hasher::finish(&h));
-    Ok(build.insert(said).clone())
+}
+
+fn this_build() -> Result<String> {
+    static RUNS: Build = Build(std::sync::OnceLock::new());
+    RUNS.name(crate::cmdline::running_exe)
+}
+
+/// Called first of all in a hub and a host, before anything can replace the program's file.
+pub(crate) fn note_build() {
+    if let Err(e) = this_build() {
+        eprintln!("agent-fleet: no state is saved or used: this program's file: {e:#}");
+    }
 }
 
 /// `empty` is what a fold of the whole log begins with.
@@ -614,6 +630,22 @@ mod tests {
         let (store, _) = log(dir.path());
         restore(&store, Folded::new(File::State), File::State, build("b"), 5).unwrap();
         assert!(!saved_file(dir.path()).exists());
+    }
+
+    #[test]
+    fn a_file_replaced_under_a_running_program_does_not_change_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("agent-fleet");
+        let at = || Ok(exe.clone());
+        let missing = Build::default();
+        assert!(missing.name(at).is_err());
+        std::fs::write(&exe, "old").unwrap();
+        let runs = Build::default();
+        let old = runs.name(at).unwrap();
+        std::fs::write(&exe, "new").unwrap();
+        assert_eq!(runs.name(at).unwrap(), old);
+        assert_ne!(Build::default().name(at).unwrap(), old, "the same commit");
+        assert!(missing.name(at).is_err(), "never the later file's");
     }
 
     #[test]
