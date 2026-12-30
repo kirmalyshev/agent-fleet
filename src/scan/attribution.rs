@@ -927,15 +927,51 @@ mod tests {
     const DETACHED: &str = "exit if fork; POSIX::setsid(); $ENV{AGENT_FLEET_JOB} = 'agent:h/s/a'; \
                             exec '/bin/sh', '-c', 'echo $$ > \"$0\"; sleep 60; :', $ARGV[0]";
 
-    /// #3083, with real processes, where the system hides the environment of its own programs.
+    /// A process a test started and the leader of a session below it: both end with the test,
+    /// also where an assert fails.
+    struct Started {
+        child: std::process::Child,
+        leader: u32,
+    }
+
+    impl Drop for Started {
+        fn drop(&mut self) {
+            // SAFETY: started by this test, the leader of a session of its own.
+            unsafe { libc::kill(-(self.leader as i32), libc::SIGKILL) };
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// #3083, with real processes, where the system can hide the environment of its own programs:
+    /// a Mac does so only with System Integrity Protection on, and GitHub's may have it off. The
+    /// mark reads there; what the host sees itself has to hold in both cases.
     #[test]
     fn a_real_detached_system_shell_is_its_agents_and_one_on_a_terminal_is_not() {
         if !crate::platform::hides_environments() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let (perl, job) = pid_of(dir.path(), "/usr/bin/perl", &["-MPOSIX", "-e", DETACHED]);
-        assert!(env_mark(job).is_none(), "a mark held back is not no mark");
+        let (child, job) = pid_of(dir.path(), "/usr/bin/perl", &["-MPOSIX", "-e", DETACHED]);
+        let _job = Started { child, leader: job };
+        let said = std::process::Command::new("/usr/bin/csrutil")
+            .arg("status")
+            .output()
+            .map(|o| [o.stdout, o.stderr].concat())
+            .unwrap_or_else(|e| e.to_string().into_bytes());
+        let said = String::from_utf8_lossy(&said).trim().to_string();
+        let mark = env_mark(job).map(|m| m.agent);
+        // Not by `eprintln!`, whose words a green test keeps to itself.
+        let line = format!("csrutil status: {said:?}; the mark of /bin/sh: {mark:?}\n");
+        std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+        let want = if said.ends_with("status: enabled.") {
+            None
+        } else if said.ends_with("status: disabled.") {
+            Some(Some("agent:h/s/a".to_string()))
+        } else {
+            panic!("neither on nor off: {line}");
+        };
+        assert_eq!(mark, want, "{line}");
         let (procs, d, seen) = recorded(job);
         assert_eq!(procs.0[&job].sid, Some(job));
         assert!(seen_detached(&procs, &d, &seen), "{seen:?}");
@@ -953,15 +989,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let line = "echo $$ > \"$0\"; sleep 60; :";
         let args = ["-q", "/dev/null", "/bin/sh", "-c", line];
-        let (script, shell) = pid_of(dir.path(), "/usr/bin/script", &args);
+        let (child, shell) = pid_of(dir.path(), "/usr/bin/script", &args);
+        let _shell = Started {
+            child,
+            leader: shell,
+        };
         let (procs, d, seen) = recorded(shell);
         assert_eq!(seen.terminal, Some(true));
         assert!(!seen_detached(&procs, &d, &seen), "{seen:?}");
-        for (mut from, pid) in [(perl, job), (script, shell)] {
-            // SAFETY: both were started above, each the leader of a session of its own.
-            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            from.wait().unwrap();
-        }
     }
 
     /// #483: a record is confirmable only for a live leader with its start and, where the

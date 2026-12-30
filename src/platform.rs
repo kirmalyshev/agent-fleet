@@ -253,8 +253,8 @@ pub(crate) use os::terminal_of;
 /// `pid`'s environment, NUL-separated.
 pub(crate) use os::environ;
 
-/// Whether this system shows nobody the environment of its own programs, so that an empty one
-/// may be one it held back (#3083).
+/// Whether this system can hide the environment of its own programs, so that an empty one may be
+/// one it held back (#3083). A Mac does with System Integrity Protection on.
 pub(crate) use os::hides_environments;
 
 /// Whether `pid` has a controlling terminal; `None` where that cannot be told.

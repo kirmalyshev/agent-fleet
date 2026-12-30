@@ -225,7 +225,8 @@ pub fn owner(_: u32) -> Option<u32> {
     None
 }
 
-/// Those of the system's own programs, `/bin/sh` among them: what `environ` gives is empty.
+/// Those of the system's own programs, `/bin/sh` among them, and only with System Integrity
+/// Protection on: what `environ` gives is then empty.
 pub fn hides_environments() -> bool {
     true
 }
@@ -621,13 +622,18 @@ mod tests {
         let named = named.expect("each domain of launchd answers");
         assert!(named.contains(&pid.expect("the job runs")));
         // The system's own programs under pid 1: nobody else starts them. The services inside
-        // an app or a framework are named to that app alone.
+        // an app or a framework (`.xpc`), and an app's extensions (`.appex`: widgets, intents,
+        // voices), are named to that app alone.
         let missing: Vec<_> = (all.iter())
             .filter(|(pid, p)| p.ppid == 1 && !p.zombie && !named.contains(pid))
             .filter(|(pid, _)| super::bsd_info(**pid).is_some())
             .filter_map(|(pid, _)| super::program_path(*pid))
             .filter(|p| p.starts_with("/System") || p.starts_with("/usr/libexec"))
-            .filter(|p| !p.to_string_lossy().contains(".xpc/"))
+            .filter(|p| {
+                ![".xpc/", ".appex/"]
+                    .iter()
+                    .any(|s| p.to_string_lossy().contains(s))
+            })
             .collect();
         assert!(missing.is_empty(), "not named: {missing:?}");
     }

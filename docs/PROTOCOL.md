@@ -4491,8 +4491,9 @@ whole group, by pgid), and the owner's retire stops the group — TERM then KILL
 before the tree goes. For an in-place agent a retire stops only the marked processes,
 never an unmarked one in the shared checkout.
 
-macOS shows nobody the environment of the system's own programs, so the mark of a job that is
-one (`run --detach -- /bin/sh -c …`) cannot be read. There the host confirms the record by what it
+With System Integrity Protection on, macOS shows nobody the environment of the system's own
+programs, so the mark of a job that is one (`run --detach -- /bin/sh -c …`) cannot be read. With it
+off the mark is read, as on Linux. Where it cannot be, the host confirms the record by what it
 sees itself (#3083): the leader has its own session, no terminal, is no login shell, neither it nor
 a process above it is a job of launchd in any of its domains, and it started at most 10 seconds
 before the record came in on the live stream, by the host's clock. What cannot be told is a no, and
