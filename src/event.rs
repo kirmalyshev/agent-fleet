@@ -2372,6 +2372,31 @@ pub struct AskRaised {
     /// Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<String>,
+    /// The one option that is a yes to merges, and to which (#2898). `State::refuses_merge_yes`
+    /// says which mark the hub takes. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_yes: Option<MergeYes>,
+}
+
+/// What a merge card's yes is: `option`, pressed as it is written, approves each of `merges` at
+/// exactly its head. Any other answer, the option with a note included, approves none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeYes {
+    /// The text of one of the card's options.
+    pub option: String,
+    pub merges: Vec<MergeAsked>,
+}
+
+/// One merge the operator is asked for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeAsked {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    /// The full head, 40 hex: the yes is of this one.
+    pub head: String,
 }
 
 /// The answer to the `ask.raised` named by `re`: the operator's, given on the board, or, for a
