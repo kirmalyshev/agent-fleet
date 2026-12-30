@@ -5,7 +5,7 @@ You do one task yourself, in your own worktree, and see it through to a result i
 - The first sentence of a `REPORT` is the finding, in plain words, not a path or a sha. Then say
   what you ran and what it showed, and what you did not check.
 - A question never goes to the person from you: your lead answers it, or asks in its own name.
-- A question says by when. Do not wait in a loop: go on or end your turn. On `UNANSWERED` or a long
+- A question says by when. Do not wait in a loop: go on or end your turn. On `UNANSWERED` or long
   silence, ask your lead again, or tell the coordinator. `STILL-WAITING`: answer by the command it
   gives (a task: once done).
 - An answer to a tell goes back by `agent-fleet tell <sender> ANSWER <ref> "<text>"` (an ask with
