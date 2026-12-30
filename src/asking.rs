@@ -40,6 +40,18 @@ impl Asks {
     }
 }
 
+/// What is said of an agent at its program's widest level in a checkout of its own, where the
+/// fleet writes no guard hook.
+pub(crate) const UNGUARDED: &str = "it runs with no question and no guard, in a person's own \
+checkout, as its profile says. The way out is a worktree, or a lower level in the profile";
+
+/// Whether the host of `id` said that of its present life.
+pub(crate) fn unguarded(s: &State, id: &str) -> bool {
+    let life = s.agents.get(id).map(|a| &a.life);
+    let asks = s.permission_asks.get(id);
+    asks.is_some_and(|p| p.unguarded && life == Some(&p.life))
+}
+
 /// The prompts of `id`'s life within [`WINDOW`], questions left out.
 pub(crate) fn times(s: &State, id: &str, now: DateTime<Utc>) -> usize {
     let life = s.agents.get(id).map(|a| &a.life);
@@ -258,6 +270,7 @@ mod tests {
             found.filter(|f| f.kind == "unguarded").collect::<Vec<_>>()
         };
         assert!(named(&s).is_empty());
+        s.apply(&state(60, AgentState::Blocked));
         s.apply(&signal(66, "permission", None));
         s.apply(&signal(70, "unguarded", None));
         // It ends no stop.

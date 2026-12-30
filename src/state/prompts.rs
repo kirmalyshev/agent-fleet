@@ -261,6 +261,13 @@ impl State {
         }
     }
 
+    /// Its host said that `agent` runs with no question and no guard.
+    pub(super) fn note_unguarded(&mut self, agent: &str) {
+        if let Some(asks) = self.asks_of(agent) {
+            asks.unguarded = true;
+        }
+    }
+
     /// The tell with `reference` went out.
     pub(super) fn note_asks_told(&mut self, reference: &str) {
         if let Some(id) = reference.strip_prefix(ASKS_REF)
