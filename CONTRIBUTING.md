@@ -158,7 +158,8 @@ installers goes there.
 | `src/state/ci.rs` | How long each repository's checks take, from the `ci` of its `pr.state`s, and whether they got slower (#2012): the last 10 heads against the 100 before, a baseline that stands while it is slow. `doctor` says it (`slow-ci`). |
 | `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
-| `src/checkpoint.rs` | The hub's folded state saved beside its log, so a start folds only the events after it (#1374). |
+| `src/checkpoint.rs` | The folded state of the hub, or of a host (`checkpoint/host.rs`, #3019), saved beside its log, so a start folds only the events after it (#1374). |
+| `src/host_start.rs` | How long a host's last start took and in which part, for `doctor` (#3019). |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
 | `src/service_unit.rs` | The systemd user units of `setup --service`: their names and folder, and whether tmux's unit is on its way or down while its server does not answer. |
 | `src/seat.rs` | The coordinator's seat (#2227): the data-dir file that says it sits in a T3 Code chat, the states of the move and their one table, and whether the fleet may start a coordinator itself. |
