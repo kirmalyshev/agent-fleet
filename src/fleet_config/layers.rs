@@ -66,8 +66,9 @@ impl std::fmt::Display for Difference {
 /// Tables of named entries: a name is one key, and its entry comes whole from one file.
 const NAMED: [&str; 2] = ["profiles", "vars"];
 /// Tables of settings: each of their keys is one.
-const SETTINGS: [&str; 7] = [
+const SETTINGS: [&str; 8] = [
     "orphan_pr",
+    "widen",
     "idle",
     "slow",
     "checks",

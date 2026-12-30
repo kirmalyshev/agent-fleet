@@ -17,6 +17,12 @@ const PROMPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 
 
 /// A failed ring is retried at most this often.
 const RETRY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// How long a digest written here may be missing from the fold. The host folds what it wrote at
+/// its next pass, so one still missing never comes: the hub refused the same event before, and
+/// that is final (`store::Standing::Refused`).
+const HANDED_WAIT: Duration = RETRY_AFTER;
+/// How often a letter this host does not fold is written again (`Letters`).
+const LETTER_AGAIN: Duration = Duration::from_secs(60 * 60);
 /// A ring held by a dialog or an unreadable screen this long alerts the recipient's lead (#832).
 const HELD_ALERT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 * 60 });
 /// How long a ring waits for herdr to show the agent `working` again. A test that expects none
@@ -51,6 +57,7 @@ impl Host {
         let mut rings: HashMap<String, Ring> = load_unseen(&self.cfg.data_dir);
         let mut saved = Vec::new();
         let mut digest_cfg_warned = false;
+        let mut letters = Letters::default();
         // Recipients whose input box holds what a person may have typed.
         let mut drafts: HashMap<String, Draft> = HashMap::new();
         // When each card about a held box of this host was last looked at.
@@ -91,7 +98,7 @@ impl Host {
             for (id, letter) in &dead {
                 let mut e = self.presence(Known::MsgSent(letter.clone())).re(id);
                 e.id = dead_letter_id(std::slice::from_ref(id));
-                if self.publish(e).await {
+                if self.publish_letter(&mut letters, e).await {
                     eprintln!(
                         "agent-fleet host: {id} handed to the coordinator: {}, {}",
                         letter.kind,
@@ -115,7 +122,7 @@ impl Host {
                     }))
                     .re(&id);
                 e.id = dead_letter_id(&[id.clone(), "drop-quiet".into()]);
-                if self.publish(e).await {
+                if self.publish_letter(&mut letters, e).await {
                     eprintln!("agent-fleet host: {id} to {to}: quiet, tell dropped");
                 }
             }
@@ -123,7 +130,7 @@ impl Host {
             if let Some((ids, digest)) = view.state.report_digest(&self.cfg.host, now) {
                 let mut e = self.presence(Known::MsgSent(digest));
                 e.id = dead_letter_id(&ids);
-                if self.publish(e).await {
+                if self.publish_letter(&mut letters, e).await {
                     eprintln!(
                         "agent-fleet host: {} stale reports handed to the coordinator in one digest",
                         ids.len()
@@ -133,14 +140,15 @@ impl Host {
             // Unread 10 min by an idle, blocked or hung agent: its sender is told once, in one
             // letter per recipient; the tells stay queued.
             let quiet = crate::fleet_config::tells_quiet(self.cfg.config_dir.as_deref());
-            for (id, letter) in view.state.escalations(&self.cfg.host, now, quiet) {
+            let untried = |id: &str| rings.get(id).and_then(Ring::untried);
+            for (id, letter) in view.state.escalations(&self.cfg.host, now, quiet, &untried) {
                 let mut ids = vec![id.clone()];
                 ids.extend(letter.closes.iter().cloned());
                 let n = ids.len();
                 ids.push(crate::state::UNREAD.into());
                 let mut e = self.presence(Known::MsgSent(letter)).re(&id);
                 e.id = dead_letter_id(&ids);
-                if self.publish(e).await {
+                if self.publish_letter(&mut letters, e).await {
                     eprintln!(
                         "agent-fleet host: {n} tell(s) from {id} on unread by an idle, blocked or hung agent; its sender told"
                     );
@@ -161,8 +169,18 @@ impl Host {
             });
             self.save_unseen(&rings, &mut saved);
             // Relayed tells to the coordinator are one digest per window, never one ring each.
-            // A pass that just dead-lettered one waits for the fold rather than closing it into
-            // a digest too, and a digest already written but not yet folded is never duplicated.
+            // One that is dead, or in a digest written but not yet folded, goes in no second
+            // one and holds back no other (#2972).
+            for (id, ring) in &mut rings {
+                if matches!(ring.state, Delivery::Handed { at } if at.elapsed() >= HANDED_WAIT)
+                    && ring.apply(id, Move::Lapse)
+                {
+                    ring.alone = true;
+                    eprintln!(
+                        "agent-fleet host: {id}: its digest is not in the log this host follows; it rings as itself"
+                    );
+                }
+            }
             let digest_sec = match self
                 .cfg
                 .config_dir
@@ -179,23 +197,29 @@ impl Host {
                     crate::fleet_config::DEFAULT_TELL_DIGEST_SEC
                 }
             };
-            let mut digest_plan = view.state.tell_digest(
+            let digest_plan = view.state.tell_digest(
                 &self.cfg.host,
                 now,
                 chrono::Duration::seconds(digest_sec as i64),
+                &|id| {
+                    dead.iter().any(|d| *d == id)
+                        || rings
+                            .get(id)
+                            .is_some_and(|r| r.alone || matches!(r.state, Delivery::Handed { .. }))
+                },
             );
-            if digest_plan.held.iter().any(|id| dead.contains(id))
-                || digest_plan
-                    .held
-                    .iter()
-                    .any(|id| rings.get(id).is_some_and(|r| r.state == Delivery::Handed))
-            {
-                digest_plan.digest = None;
-            }
             if let Some((ids, digest)) = digest_plan.digest.clone() {
                 let mut e = self.presence(Known::MsgSent(digest));
                 e.id = dead_letter_id(&ids);
-                if self.publish(e).await {
+                let outcome = self.publish_outcome(e).await;
+                // A set the hub does not take is refused at the next pass too.
+                if let crate::host::PublishOutcome::Refused(_) = outcome {
+                    for id in &ids {
+                        rings.entry(id.clone()).or_default().alone = true;
+                    }
+                    self.wake.notify_one();
+                }
+                if let crate::host::PublishOutcome::Written { .. } = outcome {
                     for id in &ids {
                         let ring = rings.entry(id.clone()).or_default();
                         // Its doorbell leaves the mailbox: the digest stands for it now.
@@ -205,7 +229,7 @@ impl Host {
                         {
                             eprintln!("agent-fleet host: {id}: mailbox: {err}");
                         }
-                        ring.apply(id, Move::Hand);
+                        ring.apply(id, Move::Hand(Instant::now()));
                     }
                     eprintln!(
                         "agent-fleet host: {} relayed tells batched for the coordinator in one digest",
@@ -488,7 +512,7 @@ impl Host {
                     ring.apply(id, Move::TakeBack);
                 }
                 match &ring.state {
-                    Delivery::Handed => {
+                    Delivery::Handed { .. } => {
                         ring.skip(id, to, "it is in a digest the log does not show yet");
                         continue;
                     }
@@ -1192,6 +1216,21 @@ impl Host {
         }
     }
 
+    /// `publish` for an event whose id is made from the tells it is about, so a pass that does
+    /// not see it folded makes the same one again. `true`: written now.
+    async fn publish_letter(&self, letters: &mut Letters, e: Envelope<Known>) -> bool {
+        let (id, now) = (e.id.clone(), Instant::now());
+        if !letters.due(&id, now) {
+            return false;
+        }
+        let outcome = self.publish_outcome(e).await;
+        // One neither sent nor kept is tried at the next pass.
+        if !matches!(outcome, crate::host::PublishOutcome::Unwritten(_)) {
+            letters.wrote(id, now);
+        }
+        matches!(outcome, crate::host::PublishOutcome::Written { .. })
+    }
+
     /// Waits up to 20 s for this host to log the agent in `pane` turning `working` again.
     async fn saw_working(&self, pane: &str, before: u64) -> bool {
         let deadline = tokio::time::Instant::now() + saw_working_wait();
@@ -1213,6 +1252,26 @@ fn our_ring(state: &State, text: &str) -> bool {
     crate::tell::our_ring(text, |id| state.mail.contains_key(id))
 }
 
+/// When each letter was last written. One the host folds is not made again; one it never folds
+/// would be at every pass: a post to the hub, or with the hub away a line more in the spool
+/// (#2972).
+#[derive(Default)]
+struct Letters(HashMap<String, Instant>);
+
+impl Letters {
+    fn due(&self, id: &str, now: Instant) -> bool {
+        self.0
+            .get(id)
+            .is_none_or(|at| now.duration_since(*at) >= LETTER_AGAIN)
+    }
+
+    fn wrote(&mut self, id: String, now: Instant) {
+        self.0
+            .retain(|_, at| now.duration_since(*at) < LETTER_AGAIN);
+        self.0.insert(id, now);
+    }
+}
+
 /// One tell's ring on this host: the state, written by `apply` alone, and its counters.
 #[derive(Default)]
 struct Ring {
@@ -1228,6 +1287,9 @@ struct Ring {
     said: Option<String>,
     /// The line last sent into the coordinator's chat, and how often its messages held it then.
     sent: Option<(String, usize)>,
+    /// A digest that named it was refused or never folded: it rings as itself, in no digest
+    /// again.
+    alone: bool,
 }
 
 /// `Ring::skip` for a tell that may have no ring yet.
@@ -1236,6 +1298,12 @@ fn hold(rings: &mut HashMap<String, Ring>, id: &str, to: &str, why: impl Into<St
 }
 
 impl Ring {
+    /// Why nothing was tried yet, for a ring of which that is so.
+    fn untried(&self) -> Option<String> {
+        let waits = matches!(self.state, Delivery::Pending | Delivery::Handed { .. });
+        self.said.clone().filter(|_| waits && self.attempts == 0)
+    }
+
     /// Says why `id` is not rung, unless that was the last thing said of it; `true`: said.
     fn skip(&mut self, id: &str, to: &str, why: impl Into<String>) -> bool {
         let why = why.into();
@@ -3806,6 +3874,168 @@ mod tests {
             .collect();
         assert_eq!(digests.len(), 1, "{digests:?}");
         assert_eq!(digests[0].closes, ids);
+    }
+
+    /// `e`, written here while the hub was away and refused on the replay: out of what this
+    /// host folds, for good, also when the same event is written again.
+    fn refused_before(host: &Host, e: &Event) {
+        let replica = host.replica.lock().unwrap();
+        assert!(replica.append_local(e).unwrap());
+        let refused = crate::store::Standing::Refused {
+            status: 409,
+            why: "test".into(),
+        };
+        assert!(replica.advance(&e.id, refused).unwrap());
+    }
+
+    /// The texts of the digests this host wrote and folds.
+    fn digests(host: &Host) -> Vec<MsgSent> {
+        let view = host.view().unwrap();
+        let log = host.replica.lock().unwrap().all().unwrap();
+        log.into_iter()
+            .filter(|e| view.state.mail.contains_key(&e.id))
+            .filter_map(|e| match e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The coordinator on `h`, and tells to it appended to the log this host folds.
+    async fn root_host(dir: &Path) -> (Arc<Host>, Arc<FakeHerdr>) {
+        let (host, fake, _) = fake_host(dir, "working", "claude", ("> ", true)).await;
+        append(&host, &coordinator_role("agent:h/s/a").into_event());
+        (host, fake)
+    }
+
+    fn append(host: &Host, e: &Event) {
+        assert!(host.replica.lock().unwrap().append(e).unwrap());
+    }
+
+    /// Two tells to the coordinator, sent `secs` ago.
+    fn two_old(host: &Host, text: &str, secs: i64) -> [String; 2] {
+        [secs, secs - 1].map(|secs| {
+            let at = chrono::Utc::now() - chrono::Duration::seconds(secs);
+            let e = relay_to_coordinator("INFO", &format!("{text} {secs}"), at);
+            append(host, &e);
+            e.id
+        })
+    }
+
+    /// Starts the loop, and once it held what is there sends two more: they go out together.
+    async fn the_new_ones_go_out(host: &Arc<Host>) {
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let new = two_old(host, "new", 340);
+        host.wake.notify_one();
+        let went = until(|| digests(host).iter().any(|d| d.closes == new)).await;
+        assert!(went, "the new ones go out: {:?}", digests(host));
+    }
+
+    /// #2972: the hub refused a digest that was written here while it was away. The same set
+    /// is the same event, so it never folds; it stops no later digest, and its tells ring.
+    #[tokio::test]
+    async fn a_digest_that_never_folds_does_not_stop_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = root_host(dir.path()).await;
+        let ids = two_old(&host, "stuck", 400);
+        let mut lost = host.presence(Known::MsgSent(MsgSent {
+            to: "coordinator".into(),
+            kind: crate::state::TELL_DIGEST.into(),
+            reference: "digest".into(),
+            text: "lost".into(),
+            closes: ids.to_vec(),
+            group: None,
+        }));
+        lost.id = dead_letter_id(&ids);
+        refused_before(&host, &lost.into_event());
+        the_new_ones_go_out(&host).await;
+        let rang = until(|| {
+            host.wake.notify_one();
+            let prompts = fake.prompts.lock().unwrap();
+            prompts.iter().any(|p| p.contains("stuck"))
+        });
+        assert!(rang.await, "{:?}", fake.prompts.lock().unwrap());
+        let twice = |d: &MsgSent| ids.iter().any(|id| d.closes.contains(id));
+        assert!(!digests(&host).iter().any(twice), "in no second digest");
+    }
+
+    /// #2972: with the hub away the digest is spooled and folds here at once: its tells are
+    /// in no second digest, and none rings as itself once `HANDED_WAIT` is over.
+    #[tokio::test]
+    async fn a_digest_written_while_the_hub_is_away_is_rung_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = root_host(dir.path()).await;
+        let ids = two_old(&host, "relayed", 400);
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+        let over = Instant::now() + HANDED_WAIT * 2 + Duration::from_millis(500);
+        while Instant::now() < over {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let prompts = fake.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("TELL-DIGEST"), "{prompts:?}");
+        let went: Vec<_> = digests(&host).into_iter().map(|d| d.closes).collect();
+        assert_eq!(went, [ids.to_vec()]);
+    }
+
+    /// #2972: a tell whose dead letter never folds is dead at every pass.
+    #[tokio::test]
+    async fn a_dead_letter_that_never_folds_does_not_stop_the_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake) = root_host(dir.path()).await;
+        let now = chrono::Utc::now();
+        // Rung twice at a lead that has become the coordinator.
+        let text = format!("dead one {}", crate::state::REROUTED);
+        let dead = relay_to_coordinator("REVIEW", &text, now - chrono::Duration::hours(3));
+        append(&host, &dead);
+        for mins in [170, 160] {
+            let rung = Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/a".into(),
+                observed: AgentState::Idle,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: None,
+                taken: false,
+            });
+            let mut rung = host.presence(rung).re(&dead.id).into_event();
+            rung.ts = now - chrono::Duration::minutes(mins);
+            append(&host, &rung);
+        }
+        let letters = host.view().unwrap().state.dead_letters("h", now);
+        let [(id, letter)] = letters.as_slice() else {
+            panic!("it is dead: {letters:?}");
+        };
+        let mut e = host.presence(Known::MsgSent(letter.clone())).re(id);
+        e.id = dead_letter_id(std::slice::from_ref(id));
+        let letter = e.id.clone();
+        refused_before(&host, &e.into_event());
+        the_new_ones_go_out(&host).await;
+        for _ in 0..20 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        let id = format!("\"id\":\"{letter}\"");
+        let writes = spool.lines().filter(|l| l.contains(&id)).count();
+        assert_eq!(writes, 1, "one write over all these passes");
+    }
+
+    #[test]
+    fn a_letter_is_written_again_only_after_an_hour() {
+        let (mut letters, t0) = (Letters::default(), Instant::now());
+        assert!(letters.due("a", t0));
+        letters.wrote("a".into(), t0);
+        assert!(!letters.due("a", t0 + LETTER_AGAIN - Duration::from_secs(1)));
+        assert!(letters.due("b", t0), "another one");
+        assert!(letters.due("a", t0 + LETTER_AGAIN));
+        letters.wrote("b".into(), t0 + LETTER_AGAIN);
+        assert_eq!(letters.0.len(), 1, "an old one is forgotten");
     }
 
     #[tokio::test]

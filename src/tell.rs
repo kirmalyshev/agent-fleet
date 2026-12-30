@@ -263,8 +263,8 @@ pub enum Delivery {
         ring: MsgDelivered,
         written: Option<std::time::Instant>,
     },
-    /// Handed to the coordinator in a digest the fold does not show yet.
-    Handed,
+    /// Handed to the coordinator at `at`, in a digest the fold does not show yet.
+    Handed { at: std::time::Instant },
 }
 
 impl Delivery {
@@ -279,7 +279,7 @@ impl Delivery {
                 }
                 key
             }
-            Delivery::Pending | Delivery::Waiting | Delivery::Handed => return,
+            Delivery::Pending | Delivery::Waiting | Delivery::Handed { .. } => return,
         };
         if key.to == from {
             key.to = to.to_string();
@@ -317,7 +317,10 @@ pub enum Move {
     },
     /// The `msg.delivered` owed was written now.
     Written(std::time::Instant),
-    Hand,
+    /// A digest that names it was written now.
+    Hand(std::time::Instant),
+    /// That digest has not folded in time: it never will.
+    Lapse,
 }
 
 /// The transition table of the host: a pair it does not list is refused. A ring is never
@@ -404,8 +407,9 @@ pub fn next_delivery(state: &Delivery, event: &Move) -> Option<Delivery> {
             ring: ring.clone(),
             written: Some(now),
         },
-        (S::Handed, _) => return None,
-        (_, E::Hand) => S::Handed,
+        (S::Handed { .. }, E::Lapse) => S::Pending,
+        (S::Handed { .. }, _) => return None,
+        (_, E::Hand(at)) => S::Handed { at },
         _ => return None,
     })
 }
@@ -667,8 +671,9 @@ mod tests {
             aim("2", None),     // 7
             aim("1", Some(1)),  // 8
             Move::Written(now), // 9
-            Move::Hand,         // 10
+            Move::Hand(now),    // 10
             Move::Untyped,      // 11
+            Move::Lapse,        // 12
         ];
         let legal = [
             (S::Pending, vec![0, 1, 2, 3, 4, 10]),
@@ -676,7 +681,7 @@ mod tests {
             (mailed, vec![3, 5, 7, 8, 10]),
             (unseen, vec![3, 7, 8, 10, 11]),
             (delivered, vec![7, 8, 9, 10]),
-            (S::Handed, vec![]),
+            (S::Handed { at: now }, vec![12]),
         ];
         // A session herdr has not said yet is not a new attempt.
         assert!(next_delivery(&legal[3].0, &aim("", None)).is_none());

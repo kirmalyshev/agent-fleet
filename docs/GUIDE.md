@@ -663,8 +663,9 @@ not locked: the agent removes it itself. When the tree of an up agent vanishes a
 (`rm -rf`), its lead is told at once.
 
 A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
-its branch: the disk sweep and `dev clean` share this one rule. All of these must hold, and one
-that fails or cannot be read keeps the tree:
+its branch: the disk sweep and `dev clean` share this one rule. The disk sweep takes one without a
+branch in a temporary folder, and any in Claude's scratch folder, after 6 hours already, under the
+same proofs of its work. All of these must hold, and one that fails or cannot be read keeps the tree:
 
 - no instance on this machine knows an owner: no agent in it, no spawn or retire naming it, no
   attributed or marked agent that is not proven gone (a dead owner still on record is one);
@@ -680,7 +681,9 @@ that fails or cannot be read keeps the tree:
 The whole directory goes, ignored files such as `.env` included; the branch stays (`dev clean`
 deletes it when it is finished). `dev ls` says `keep: goes in <time>` for a tree only the idle time
 keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and the sweep name it
-with its size and the reason. A process whose files cannot be read (the fleet's own daemons,
+with its size and the reason. So is one with a change `git status` does not show, as git was told
+not to look at the file (`git update-index --assume-unchanged` or `--skip-worktree`); a file a
+sparse checkout left out is no change. A process whose files cannot be read (the fleet's own daemons,
 `ssh-agent`) keeps a tree only when its command line names it; the removal then logs those pids.
 
 ### Give a repository a check
@@ -836,6 +839,12 @@ on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordina
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
 
+Every removal of a worktree also looks at the files git was told not to look at
+(`git update-index --assume-unchanged` or `--skip-worktree`). A change in one is shown and stashed
+like any other. After `--decide=delete` the tree goes, but what `git status` did not show is saved
+as a patch first, and the answer names the files and the patch; where that patch cannot be made the
+tree stays. Nothing removes a saved patch.
+
 A saved patch begins with a line naming the tree it came from (`git apply` skips it). A retire
 that finds the tree already gone names the patches with its line, written since the spawn, and a
 commits patch under the tree's or branch's name.
@@ -903,6 +912,46 @@ non-alphanumeric character a dash — and the same-named dir under the scratch r
 no live path still encodes to it, so a checkout's own folder is never taken. In the machine's
 `fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
 roots; each reports the count and bytes freed.
+
+### What the fleet cleans up by itself
+
+`setup` says this in short before it starts anything. All of it:
+
+- Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
+  3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
+  program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
+  with the files git ignores, such as `.env`. The branch stays. To keep one:
+  `git -C <its folder> worktree lock .`
+- The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
+  as a patch first; the files git ignores are not. With commits that are not pushed it stays. So do
+  not keep your own work there.
+- Programs left running in the background, such as a preview server whose terminal was closed, in a
+  worktree that no agent uses: one in herdr's worktree folder, also one you made there, or one the
+  fleet made for an agent that has ended. They can be stopped after 10 minutes, in an ended agent's
+  worktree sooner. In your own worktrees elsewhere and in the project's main folder they are left
+  alone. To keep one: run it in a terminal window that stays open, not in the background.
+- When the disk is nearly full: build caches, which fill again by themselves.
+
+[Clean up worktrees](#clean-up-worktrees) has every condition.
+
+### Where saved changes are
+
+When the fleet removes the worktree of an agent that has ended, it saves uncommitted changes there
+as a patch first: one file that holds the changes, new files too, but not the files git ignores.
+Nothing removes these files: they stay until you delete them. They lie in the folder
+`retired-patches`:
+
+- on Linux in `~/.local/share/agent-fleet/`,
+- on a Mac in `~/Library/Application Support/agent-fleet/`,
+- for a fleet with a name in `instances/<name>/` below that,
+- or where `retire_patches` in the machine's `fleet.toml` says.
+
+A file is named after the branch and the time, and its first line names the worktree it came from.
+To put the changes back, in a checkout of that branch:
+
+```sh
+git apply <the file>.patch
+```
 
 ### What the fleet did
 

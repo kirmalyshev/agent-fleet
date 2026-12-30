@@ -143,11 +143,21 @@ fn git_bytes(dir: &Path, args: &[&str], index: Option<&Path>) -> Option<Vec<u8>>
     out.status.success().then_some(out.stdout)
 }
 
-/// `git status` pinned so config cannot hide work: untracked files shown, submodules not ignored.
+/// git's answer about the files of `wt`, those git was told not to look at among them (#2960).
+fn git_seeing(wt: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    match crate::hidden::copy(wt).ok()? {
+        Some(copy) => copy.git(wt, args).ok(),
+        None => git_bytes(wt, args, None),
+    }
+}
+
+/// `git status` pinned so config cannot hide work: untracked files shown, submodules not ignored,
+/// and no mark on a file (`hidden`).
 fn status(wt: &Path) -> Option<String> {
     let shown = ["-c", "status.showUntrackedFiles=normal"];
     let args = ["status", "--porcelain", "--ignore-submodules=none"];
-    git(wt, &[&shown[..], &args].concat())
+    let out = git_seeing(wt, &[&shown[..], &args].concat())?;
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn is_gitlink(wt: &Path, p: &str) -> bool {
@@ -1097,13 +1107,16 @@ pub fn report(wt: &Path, changes: &[Change], decide_cmd: &str) -> String {
         crate::sweep::Phrase::Uncommitted,
         if changes.len() == 1 { "" } else { "s" }
     );
+    let hidden = crate::hidden::changed(wt).unwrap_or_default();
     for c in changes {
-        s += &format!("  {} {} — {}\n", c.status, c.path, c.kind);
+        let hidden = match hidden.contains(&c.path) {
+            true => ", which `git status` does not show",
+            false => "",
+        };
+        s += &format!("  {} {} — {}{hidden}\n", c.status, c.path, c.kind);
     }
-    for l in git(wt, &["diff", "--no-ext-diff", "HEAD", "--stat"])
-        .unwrap_or_default()
-        .lines()
-    {
+    let stat = git_seeing(wt, &["diff", "--no-ext-diff", "HEAD", "--stat"]).unwrap_or_default();
+    for l in String::from_utf8_lossy(&stat).lines() {
         s += &format!("  {l}\n");
     }
     // By name, an agent's retire needs the person's card too (#2674).
@@ -1140,18 +1153,10 @@ fn save_patch_at(
         let what = format!("{} holds work inside the submodule", c.path);
         return Err(Keep::work(format!("{what}, which a {}", Phrase::CannotPatch)).into());
     }
-    const PIN: [&str; 6] = [
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--binary",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-    ];
     let mut args = vec!["diff"];
     args.extend(PIN);
     args.push("HEAD");
-    let mut patch = git_bytes(wt, &args, None).context("git diff HEAD failed")?;
+    let mut patch = git_seeing(wt, &args).context("git diff HEAD failed")?;
     let others = git(wt, &["ls-files", "--others", "--exclude-standard", "-z"])
         .context("git ls-files failed")?;
     for f in others.split('\0').filter(|f| !f.is_empty()) {
@@ -1169,6 +1174,52 @@ fn save_patch_at(
         }
         patch.extend_from_slice(&o.stdout);
     }
+    write_proved(wt, dir, name, patch, now)
+}
+
+/// How a diff that is to be applied again is asked for: no config changes its bytes.
+const PIN: [&str; 6] = [
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--binary",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// Before a person's `delete` (#2960): what `git status` did not show them, as a patch of its own,
+/// and those files. `None`: it showed all there is. The rest goes, as they decided.
+fn save_hidden(wt: &Path, dir: &Path, name: &str) -> Result<Option<(PathBuf, Vec<String>)>> {
+    if !wt.join(".git").exists() {
+        return Ok(None);
+    }
+    let unread = |why| Keep::unproven(format!("what git was told not to look at: {why}"));
+    let files = crate::hidden::changed(wt).map_err(unread)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    if let Some(f) = files.iter().find(|f| is_gitlink(wt, f)) {
+        let what = format!("{f} holds work inside the submodule");
+        return Err(Keep::work(format!("{what}, which a {}", Phrase::CannotPatch)).into());
+    }
+    let mut args = vec!["--literal-pathspecs", "diff"];
+    args.extend(PIN);
+    args.extend(["HEAD", "--"]);
+    args.extend(files.iter().map(String::as_str));
+    let patch = git_seeing(wt, &args).context("git diff HEAD failed")?;
+    let file = write_proved(wt, dir, name, patch, chrono::Local::now)?;
+    Ok(Some((file, files)))
+}
+
+/// Writes `patch`, a diff of `wt` against HEAD, to a file in `dir`, and proves it: it applies to
+/// HEAD, and gives back every change of `wt` that `git status` does not show as it is on disk.
+fn write_proved(
+    wt: &Path,
+    dir: &Path,
+    name: &str,
+    mut patch: Vec<u8>,
+    now: impl FnOnce() -> chrono::DateTime<chrono::Local>,
+) -> Result<PathBuf> {
     if patch.iter().all(u8::is_ascii_whitespace) {
         bail!("the patch came out empty");
     }
@@ -1184,16 +1235,24 @@ fn save_patch_at(
     let applies = git_bytes(wt, &["read-tree", "HEAD"], Some(&index)).is_some()
         && git_bytes(
             wt,
-            &["apply", "--cached", "--check", &file.to_string_lossy()],
+            &["apply", "--cached", &file.to_string_lossy()],
             Some(&index),
         )
         .is_some();
+    let wrong = match applies {
+        false => Some("the patch does not apply back to HEAD".to_string()),
+        true => match crate::hidden::missing_in(wt, &index) {
+            Ok(lost) if lost.is_empty() => None,
+            Ok(lost) => Some(format!("the patch does not hold {}", lost.join(", "))),
+            Err(why) => Some(format!("what the patch holds cannot be read: {why}")),
+        },
+    };
     let _ = std::fs::remove_file(&index);
-    if !applies {
+    if let Some(wrong) = wrong {
         if made {
             let _ = std::fs::remove_file(&file);
         }
-        bail!("the patch does not apply back to HEAD");
+        bail!(wrong);
     }
     Ok(file)
 }
@@ -1416,6 +1475,19 @@ pub async fn locks(checkout: &Path, wt: &Path, wait: Duration) -> Result<(Held, 
     Ok((a, b))
 }
 
+/// `Err`: `tree` has a change `git status` does not show, or that cannot be read.
+fn hidden_refuses(tree: &Path) -> std::result::Result<(), Keep> {
+    match crate::hidden::changed(tree) {
+        Ok(files) if files.is_empty() => Ok(()),
+        Ok(files) => Err(Keep::work(format!(
+            "{}: {}",
+            tree.display(),
+            crate::hidden::sentence(&files)
+        ))),
+        Err(why) => Err(Keep::unproven(format!("{}: {why}", tree.display()))),
+    }
+}
+
 /// The `retire` hook with the worktree as $1 and B's open file inherited by THIS child only:
 /// close-on-exec is cleared between fork and exec, so no other process the caller starts holds
 /// the lock. Err carries the script's own words. No hook: `git worktree remove`, run inside the
@@ -1480,6 +1552,11 @@ pub async fn run_hook(
             (cmd, "`git worktree remove` (no `retire` hook)".to_string())
         }
     };
+    // The last look (#2960): git's own refusal does not see these, and nor may the script. With a
+    // decision `finish` has saved them.
+    if !extra.contains(&"--decide=delete") && Path::new(wt).join(".git").exists() {
+        hidden_refuses(Path::new(wt)).map_err(|why| why.then("; nothing removed"))?;
+    }
     // The retire's proofs have run: the fleet's own lock is no refusal (#1544).
     let _lock = crate::treelock::lift(Path::new(wt));
     let fd = held.as_raw_fd();
@@ -1978,14 +2055,14 @@ pub(crate) fn repo_name(tree: &Path) -> Option<String> {
     Some(main.file_name()?.to_str()?.to_string())
 }
 
-/// Take one extra tree: Ok(what it freed, its repository, the patch a stash wrote), Err(why it stays). A process inside, commits on no
+/// Take one extra tree: Ok(what it freed, its repository, what was saved of it), Err(why it stays). A process inside, commits on no
 /// remote (unless HEAD is in a merged PR), dirt written since `assess` without a decision, or
 /// a submodule with work keep it. `git worktree remove --force` then `prune`: never a bare delete.
 async fn take_extra(
     plan: &Plan<'_>,
     x: &Path,
     decide: Option<Decide>,
-) -> std::result::Result<(crate::tmpdir::Sizes, Option<String>, Option<PathBuf>), String> {
+) -> std::result::Result<(crate::tmpdir::Sizes, Option<String>, Option<String>), String> {
     if !x.exists() {
         return Ok((Default::default(), None, None));
     }
@@ -2007,18 +2084,23 @@ async fn take_extra(
     }
     let found =
         changes(x, plan.base, &branch_of(x), plan.reviewer).map_err(|e| format!("{e:#}"))?;
-    let mut stashed = None;
+    let mut saved = None;
+    let name = x.file_name().unwrap_or_default().to_string_lossy();
     if !found.is_empty() {
         match decide {
             None | Some(Decide::Keep) => {
                 return Err(format!("{}s", crate::sweep::Phrase::Uncommitted));
             }
             Some(Decide::Stash) => {
-                let name = x.file_name().unwrap_or_default().to_string_lossy();
-                stashed =
-                    Some(save_patch(x, plan.patches, &name, &found).map_err(|e| format!("{e:#}"))?);
+                let patch =
+                    save_patch(x, plan.patches, &name, &found).map_err(|e| format!("{e:#}"))?;
+                saved = Some(format!("changes stashed in {}", patch.display()));
             }
-            Some(Decide::Delete) => {}
+            Some(Decide::Delete) => {
+                saved = save_hidden(x, plan.patches, &name)
+                    .map_err(|e| format!("{e:#}"))?
+                    .map(|(patch, files)| crate::hidden::saved(&files, &patch));
+            }
         }
     }
     if submodules_pushed(x, plan.reviewer) == Some(false) {
@@ -2034,11 +2116,14 @@ async fn take_extra(
     let p = x.to_string_lossy();
     // Its own repository's: the tree may be a second clone's.
     let main = main_of(x).unwrap_or_else(|| plan.checkout.to_path_buf());
+    if found.is_empty() {
+        hidden_refuses(x).map_err(|why| why.to_string())?;
+    }
     let _lock = crate::treelock::lift(x);
     git(&main, &["worktree", "remove", "--force", &p])
         .ok_or("`git worktree remove --force` refused it")?;
     let _ = git(&main, &["worktree", "prune"]);
-    Ok((size, repo, stashed))
+    Ok((size, repo, saved))
 }
 
 /// Writes what only `tree`'s own reflog holds to a bundle, before the retire judges it. Where
@@ -2776,6 +2861,8 @@ pub struct Clean {
     pub stopped: String,
     /// The patch of what was written in the tree after its stash.
     pub stashed_later: Option<PathBuf>,
+    /// The patch of what `git status` did not show whoever said `delete`, and its files (#2960).
+    pub hidden: Option<(PathBuf, Vec<String>)>,
     /// Bytes removing the tree freed: measured before, reported only once it is gone.
     pub freed: Option<u64>,
     /// Of `freed`, `cache_freed`, `extra_freed` and `transcripts_freed`, what was measured.
@@ -2832,6 +2919,12 @@ impl Clean {
                 "written after the stash, saved in {} (on this host)",
                 f.display()
             );
+        }
+        if let Some((patch, files)) = &self.hidden {
+            if !out.is_empty() {
+                out += "; ";
+            }
+            out += &crate::hidden::saved(files, patch);
         }
         if let Some(b) = self.freed {
             if !out.is_empty() {
@@ -2908,6 +3001,7 @@ impl Clean {
     pub fn empty(&self) -> bool {
         self.stopped.is_empty()
             && self.stashed_later.is_none()
+            && self.hidden.is_none()
             && self.freed.is_none()
             && self.left.is_none()
             && self.slot.is_none()
@@ -2986,6 +3080,13 @@ async fn finish_leaving(
     };
     let mut extra: Vec<&str> = vec![];
     let mut stashed = None;
+    let name = match branch_of(tree) {
+        b if b.is_empty() => {
+            let dir = tree.file_name().unwrap_or_default();
+            dir.to_string_lossy().into_owned()
+        }
+        b => b,
+    };
     if !found.is_empty() {
         match decide {
             None => {
@@ -2995,27 +3096,16 @@ async fn finish_leaving(
                 ));
             }
             Some(Decide::Keep) => return Ok((Outcome::Kept, Clean::default())),
-            Some(Decide::Stash) => {
-                let b = branch_of(tree);
-                let name = if b.is_empty() {
-                    tree.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                } else {
-                    b
-                };
-                match save_patch(tree, plan.patches, &name, &found) {
-                    Ok(f) => stashed = Some((f, name)),
-                    Err(e) => {
-                        let why = Keep::of_error(&e).within(&format!("could not stash {wt}: "));
-                        return Ok((
-                            Outcome::Refused(why.then("; nothing removed")),
-                            Clean::default(),
-                        ));
-                    }
+            Some(Decide::Stash) => match save_patch(tree, plan.patches, &name, &found) {
+                Ok(f) => stashed = Some(f),
+                Err(e) => {
+                    let why = Keep::of_error(&e).within(&format!("could not stash {wt}: "));
+                    return Ok((
+                        Outcome::Refused(why.then("; nothing removed")),
+                        Clean::default(),
+                    ));
                 }
-            }
+            },
             Some(Decide::Delete) => {}
         }
         extra.push("--decide=delete");
@@ -3098,14 +3188,24 @@ async fn finish_leaving(
     }
     // Read again now the last process ended: one may have written after the stash, and the
     // hook is told to delete what is uncommitted (#2851).
-    if let Some((first, name)) = &stashed {
-        match saved_since(plan, tree, name, first) {
+    if let Some(first) = &stashed {
+        match saved_since(plan, tree, &name, first) {
             Ok(later) => clean.stashed_later = later,
             Err(e) => {
                 let why = Keep::of_error(&e).within(&format!(
                     "could not stash what {wt} holds since {} was written: ",
                     first.display()
                 ));
+                return Ok((Outcome::Refused(why.then("; nothing removed")), clean));
+            }
+        }
+    }
+    if !found.is_empty() && decide == Some(Decide::Delete) {
+        match save_hidden(tree, plan.patches, &name) {
+            Ok(saved) => clean.hidden = saved,
+            Err(e) => {
+                let step = format!("could not save what `git status` does not show in {wt}: ");
+                let why = Keep::of_error(&e).within(&step);
                 return Ok((Outcome::Refused(why.then("; nothing removed")), clean));
             }
         }
@@ -3154,14 +3254,14 @@ async fn finish_leaving(
         .collect();
     for x in plan.extra {
         match take_extra(plan, x, decide).await {
-            Ok((size, repo, stashed)) => {
+            Ok((size, repo, saved)) => {
                 if clean.on_disk(x, size.disk) {
                     clean.extra_freed += size.disk;
                     clean.extra_measured += size.measured();
                     clean.cleared.tree_freed(repo.as_deref(), &size);
                 }
-                clean.extra_taken.push(match stashed {
-                    Some(f) => format!("{} (changes stashed in {})", x.display(), f.display()),
+                clean.extra_taken.push(match saved {
+                    Some(saved) => format!("{} ({saved})", x.display()),
                     None => x.display().to_string(),
                 });
             }
@@ -3201,7 +3301,7 @@ async fn finish_leaving(
             clean.transcripts_measured += b.measured();
         }
     }
-    let outcome = stashed.map_or(Outcome::Retired, |(f, _)| Outcome::Stashed(f));
+    let outcome = stashed.map_or(Outcome::Retired, Outcome::Stashed);
     Ok((outcome, clean))
 }
 
@@ -13722,6 +13822,146 @@ profile = "p"
             std::fs::read(f.co.join("bin.dat")).unwrap(),
             vec![0u8, 1, 0, 255]
         );
+    }
+
+    /// #2960: what git was told not to look at is a change like any other: shown without a
+    /// decision, in the patch with one, by a script and without.
+    #[tokio::test]
+    async fn hidden_changes_are_shown_and_go_into_the_patch() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            for script in [true, false] {
+                let f = fx();
+                sh(&f.wt, &["update-index", flag, "a.txt"]);
+                std::fs::write(f.wt.join("a.txt"), "hidden\n").unwrap();
+                let plan = if script { f.plan() } else { no_hook(&f) };
+                let got = guarded(&plan, f.wt(), None, WAIT).await.unwrap().0;
+                let Outcome::Refused(why) = got else {
+                    panic!("{flag}: {got:?}")
+                };
+                assert!(why.contains("a.txt"), "{why}");
+                assert!(f.wt.exists(), "{flag}");
+                let got = guarded(&plan, f.wt(), Some(Decide::Stash), WAIT)
+                    .await
+                    .unwrap()
+                    .0;
+                let Outcome::Stashed(patch) = got else {
+                    panic!("{flag}: {got:?}")
+                };
+                assert!(!f.wt.exists(), "{flag}");
+                sh(&f.co, &["switch", "-q", "feat"]);
+                sh(&f.co, &["apply", patch.to_str().unwrap()]);
+                let back = std::fs::read_to_string(f.co.join("a.txt")).unwrap();
+                assert_eq!(back, "hidden\n", "{flag}");
+            }
+        }
+    }
+
+    /// #2960: a person's delete goes on, and what `git status` hid from them is saved first and
+    /// named; the plain change they could see is not.
+    #[tokio::test]
+    async fn hidden_changes_are_saved_before_a_persons_delete() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let f = fx();
+            sh(&f.wt, &["update-index", flag, "a.txt"]);
+            std::fs::write(f.wt.join("a.txt"), "hidden\n").unwrap();
+            std::fs::write(f.wt.join("new.txt"), "seen\n").unwrap();
+            let (outcome, clean) = guarded(&f.plan(), f.wt(), Some(Decide::Delete), WAIT)
+                .await
+                .unwrap();
+            assert_eq!(outcome, Outcome::Retired);
+            let patches: Vec<PathBuf> = std::fs::read_dir(&f.patches)
+                .map(|d| d.map(|e| e.unwrap().path()).collect())
+                .unwrap_or_default();
+            assert_eq!(patches.len(), 1, "{flag}");
+            let said = clean.text();
+            assert!(said.contains("a.txt"), "{said}");
+            assert!(said.contains(patches[0].to_str().unwrap()), "{said}");
+            let patch = std::fs::read_to_string(&patches[0]).unwrap();
+            assert!(
+                patch.contains("+hidden") && !patch.contains("seen"),
+                "{patch}"
+            );
+        }
+    }
+
+    /// #2960: a delete whose hidden change cannot be saved takes nothing.
+    #[tokio::test]
+    async fn hidden_changes_that_cannot_be_saved_keep_the_tree_from_a_delete() {
+        let f = fx();
+        sh(&f.wt, &["update-index", "--assume-unchanged", "a.txt"]);
+        std::fs::write(f.wt.join("a.txt"), "hidden\n").unwrap();
+        std::fs::write(&f.patches, "a file where the folder goes").unwrap();
+        let got = guarded(&f.plan(), f.wt(), Some(Decide::Delete), WAIT)
+            .await
+            .unwrap()
+            .0;
+        assert!(matches!(got, Outcome::Refused(_)), "{got:?}");
+        assert!(f.wt.exists());
+        assert_eq!(f.read("hook-args"), "");
+    }
+
+    /// #2960: an agent's extra tree goes by the same rule.
+    #[tokio::test]
+    async fn hidden_changes_of_an_extra_tree_are_stashed() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let f = fx();
+            with_origin(&f);
+            let check = extra_tree(&f, "dv-1-check");
+            sh(&check, &["update-index", flag, "a.txt"]);
+            std::fs::write(check.join("a.txt"), "hidden\n").unwrap();
+            let trees = [check.clone()];
+            let mut plan = no_hook(&f);
+            plan.extra = &trees;
+            let (_, clean) = guarded(&plan, f.wt(), Some(Decide::Stash), WAIT)
+                .await
+                .unwrap();
+            assert!(!check.exists(), "{clean:?}");
+            let patch = std::fs::read_dir(&f.patches)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with("dv-1-check"))
+                .unwrap_or_else(|| panic!("{flag}: no patch, {clean:?}"));
+            let text = std::fs::read_to_string(patch.path()).unwrap();
+            assert!(text.contains("+hidden"), "{text}");
+        }
+    }
+
+    /// #2960: a file marked assume-unchanged and gone is a deletion; one left out by a sparse
+    /// checkout is none, and that tree goes.
+    #[tokio::test]
+    async fn hidden_deletion_is_a_change_and_a_sparse_checkout_is_none() {
+        let f = fx();
+        sh(&f.wt, &["update-index", "--assume-unchanged", "a.txt"]);
+        std::fs::remove_file(f.wt.join("a.txt")).unwrap();
+        let got = guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap().0;
+        assert!(matches!(got, Outcome::Refused(_)), "{got:?}");
+
+        let f = fx();
+        sh(&f.wt, &["sparse-checkout", "set", "--no-cone", "/nothing"]);
+        assert!(!f.wt.join("a.txt").exists());
+        let got = guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap().0;
+        assert_eq!(got, Outcome::Retired);
+    }
+
+    /// #2960: the repositories inside a tree are asked themselves; their parent says nothing.
+    #[test]
+    fn hidden_changes_in_a_repository_inside_keep_the_tree() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let f = fx();
+            with_origin(&f);
+            let origin = f.co.parent().unwrap().join("o.git");
+            std::fs::write(f.co.join(".git/info/exclude"), "in/\n").unwrap();
+            sh(
+                &f.wt,
+                &["clone", "-q", "-b", "main", origin.to_str().unwrap(), "in"],
+            );
+            let inner = f.wt.join("in");
+            assert!(repos_pushed(&f.wt, false).is_ok());
+            sh(&inner, &["update-index", flag, "a.txt"]);
+            std::fs::write(inner.join("a.txt"), "hidden\n").unwrap();
+            assert!(repos_pushed(&f.wt, false).is_err(), "{flag}");
+        }
     }
 
     #[tokio::test]

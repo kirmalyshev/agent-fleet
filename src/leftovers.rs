@@ -1473,6 +1473,34 @@ mod tests {
         );
     }
 
+    /// #2960: a give-up takes no change git was told not to look at.
+    #[tokio::test]
+    async fn hidden_changes_stop_a_give_up() {
+        use crate::sweep::deletions::tests::{ago, git_at, put};
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_d, root, tree, s) = nobodys_tree();
+            let at = Path::new(&tree);
+            put(at, "a");
+            git_at(at, ago(7200), &["add", "a"]);
+            git_at(at, ago(7200), &["commit", "-q", "-m", "work"]);
+            git_at(
+                at,
+                ago(7200),
+                &["update-ref", "refs/remotes/origin/a", "HEAD"],
+            );
+            let mut ledger = Ledger::default();
+            let given = Stage::GivenUp { at: Utc::now() };
+            ledger.trees.insert(tree.clone(), given);
+            let text = serde_json::to_string(&ledger).unwrap();
+            std::fs::write(root.join("ownerless.json"), text).unwrap();
+            git_at(at, ago(0), &["update-index", flag, "a"]);
+            std::fs::write(at.join("a"), "hidden\n").unwrap();
+            let (ok, text) = give_up(&s, "h", &root, None, None, &tree, None).await;
+            assert!(!ok && at.join("a").exists(), "{flag}: {text}");
+            assert!(text.contains(": a, which"), "{flag}: {text}");
+        }
+    }
+
     /// Two herdr sessions of one machine are two host agents under one host name: both take a
     /// request up, the one that refuses holds its answer back, and drops it once the other's is
     /// in. A request of another host is taken by neither.

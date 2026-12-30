@@ -128,6 +128,7 @@ end() {
   run herdr --session garden server stop >/dev/null 2>&1 || true
   run herdr --session spare server stop >/dev/null 2>&1 || true
   run herdr --session walk server stop >/dev/null 2>&1 || true
+  run herdr --session lane server stop >/dev/null 2>&1 || true
   rm -rf "$t"
   exit $status
 }
@@ -189,6 +190,11 @@ for line in "started the herdr server" "started the hub" "started the host" "con
   "the host serves o/r" "the coordinator is up" "run \`agent-fleet ui\` in your own terminal"; do
   said "$line"
 done
+# What the fleet cleans up by itself is said before anything starts (#2957).
+cleans="The fleet cleans up your project by itself:"
+said "$cleans"
+awk -v c="$cleans" 'index($0, c) { said = 1 } /✓ started/ { exit !said }' "$t/out" ||
+  { echo "setup-e2e: started before it said what is cleaned up" >&2; exit 1; }
 opens 0
 if grep -qF "I opened the board" "$t/out"; then echo "setup-e2e: claimed an open" >&2; exit 1; fi
 token=$(cat "$data/token")
@@ -224,6 +230,7 @@ opens 0
 show
 exits 0
 said "kept the settings"
+if grep -qF "$cleans" "$t/out"; then echo "setup-e2e: a fleet that runs was told of the cleanup" >&2; exit 1; fi
 said "the hub answers"
 said "the coordinator is up"
 if grep -qF "✓ started" "$t/out"; then echo "setup-e2e: a second run started something" >&2; exit 1; fi
@@ -364,6 +371,45 @@ take_away shed
 show --check
 exits 0
 said "Nothing to fix."
+[ "$(panes)" -eq "$before" ]
+
+# A person at a terminal is given the time to stop after the lines (#2957), whether they gave
+# everything or, as README has it, are asked for the repository before them. Ctrl-C there leaves
+# nothing, and the next run is as the first; Enter goes on.
+port5=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+theirs=$(run herdr workspace create --label theirs --no-focus)
+theirs_ws=$(echo "$theirs" | grep -o '"workspace_id":"[^"]*"' | head -1 | cut -d'"' -f4)
+theirs_pane=$(echo "$theirs" | grep -o '"pane_id":"[^"]*"' | head -1 | cut -d'"' -f4)
+by_person="agent-fleet --instance lane setup --session lane --port $port5 --repo o/r --checkout $t/repo --program claude"
+run herdr pane run "$theirs_pane" "$by_person" >/dev/null
+run herdr pane wait-output "$theirs_pane" --match "Press Enter to go on" --timeout 30000 >/dev/null
+run herdr pane read "$theirs_pane" | tee "$t/out"
+# The end of the lines: the pane may be too low for all of them.
+said "All the rules:"
+run herdr pane send-keys "$theirs_pane" ctrl+c >/dev/null
+nothing_yet() {
+  sleep 2
+  for left in "$data/instances/lane" "$config/instances/lane"; do
+    [ ! -e "$left" ] || { echo "setup-e2e: $1: there is $left" >&2; exit 1; }
+  done
+  if curl -s -o /dev/null -m 2 "http://127.0.0.1:$port5/"; then
+    echo "setup-e2e: $1: a hub runs" >&2; exit 1
+  fi
+}
+nothing_yet "after Ctrl-C"
+# `--program`: a machine with more programs than the stand-in is asked for that one first.
+run herdr pane run "$theirs_pane" \
+  "clear; cd $t/repo && agent-fleet --instance lane setup --session lane --port $port5 --program claude" >/dev/null
+run herdr pane wait-output "$theirs_pane" --match "Which repository" --timeout 30000 >/dev/null
+run herdr pane send-keys "$theirs_pane" enter >/dev/null
+run herdr pane wait-output "$theirs_pane" --match "Press Enter to go on" --timeout 30000 >/dev/null
+nothing_yet "at the pause after a question"
+run herdr pane send-keys "$theirs_pane" enter >/dev/null
+run herdr pane wait-output "$theirs_pane" --match "the coordinator is up" --timeout 180000 >/dev/null
+for _ in $(seq 60); do [ "$(wc -l <"$t/opened")" -eq 4 ] && break; sleep 1; done
+opens 4
+take_away lane
+run herdr workspace close "$theirs_ws" >/dev/null
 [ "$(panes)" -eq "$before" ]
 
 # A session where an agent no fleet knows has the name: the start fails, and the reason is in

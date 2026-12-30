@@ -161,7 +161,9 @@ fn the_readme_is_a_short_front_page_and_the_guide_keeps_the_manual() {
             let link = format!("{page}#");
             for (i, _) in text.match_indices(&link) {
                 let rest = &text[i + link.len()..];
-                let anchor: String = rest.chars().take_while(|c| *c != ')').collect();
+                // `)` ends a Markdown link, white space a bare one.
+                let ends = |c: char| c == ')' || c.is_whitespace();
+                let anchor = rest.split(ends).next().unwrap().to_string();
                 assert!(
                     anchors.contains(&anchor),
                     "{} links to {link}{anchor}, which has no heading",
