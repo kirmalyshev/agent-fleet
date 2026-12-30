@@ -43,6 +43,8 @@ pub const MAX_REPORT: usize = 2000;
 /// How long a board task that lists nowhere any more is kept for its report (#2884). A chat's
 /// has no such end.
 pub const REPORT_KEPT: Duration = Duration::days(7);
+/// How long the board shows a report.
+pub const ANSWER_SHOWN: Duration = Duration::days(1);
 /// How the `ref` of a `TASK` from a chat starts (#2192).
 pub const CHAT_REF: &str = "chat:";
 /// How many board tasks are followed at most, and as many from chats beside them.
@@ -67,6 +69,10 @@ pub enum GivenPhase {
         /// Who reported, kept for `setup`'s test alone: its card is that coordinator's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        /// The line's word as the report found its work: later work does not change it. None in
+        /// a report folded before #2884.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        word: Option<Outcome>,
     },
 }
 
@@ -76,6 +82,7 @@ enum Move {
         words: String,
         at: DateTime<Utc>,
         by: Option<String>,
+        word: Option<Outcome>,
     },
 }
 
@@ -87,7 +94,20 @@ impl GivenPhase {
     fn next(&self, m: Move) -> Option<Self> {
         match (self, m) {
             (Self::Open, Move::Link) => Some(Self::Open),
-            (Self::Open, Move::Answer { words, at, by }) => Some(Self::Answered { words, at, by }),
+            (
+                Self::Open,
+                Move::Answer {
+                    words,
+                    at,
+                    by,
+                    word,
+                },
+            ) => Some(Self::Answered {
+                words,
+                at,
+                by,
+                word,
+            }),
             (Self::Answered { .. }, _) => None,
         }
     }
@@ -153,7 +173,7 @@ pub struct Linked {
 }
 
 /// What can be said of the work. `Unlinked` is not `Done`: nothing is known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Outcome {
     Unlinked,
@@ -208,9 +228,15 @@ impl State {
                 let Some(id) = self.given_named(&m.reference).map(|(id, _)| id.clone()) else {
                     return;
                 };
+                let word = self.given_work.get(&id).map(|w| self.word_now(w));
                 if let Some(work) = self.given_work.get_mut(&id)
                     && let by = work.is_setup_test().then(|| e.actor.id.clone())
-                    && let Some(next) = work.phase.next(Move::Answer { words, at, by })
+                    && let Some(next) = work.phase.next(Move::Answer {
+                        words,
+                        at,
+                        by,
+                        word,
+                    })
                 {
                     work.phase = next;
                 }
@@ -269,7 +295,8 @@ impl State {
                     return;
                 }
                 for work in self.given_work.values_mut() {
-                    if work.waits_for_report() {
+                    // The report closes the links, a board task's and a chat's alike.
+                    if work.waits_for_report() || !work.phase.is_open() {
                         continue;
                     }
                     if let Some(linked) = work.agents.get_mut(&a.agent).filter(|l| !l.ended) {
@@ -466,20 +493,30 @@ impl State {
         }
     }
 
-    /// The word of a board task's line. A report on work that has ended leaves the work's own
-    /// word; with a linked task still open, or none at all, it reads answered (#2884).
+    /// The word of a given task's line: the work's own until a report, then the one kept with it.
     pub fn line_outcome(&self, work: &GivenWork) -> Outcome {
-        let outcome = self.outcome_of(work);
-        if outcome != Outcome::Answered {
-            return outcome;
+        match work.phase {
+            GivenPhase::Answered {
+                word: Some(word), ..
+            } => word,
+            _ => self.outcome_of(work),
         }
+    }
+
+    /// The word a report that comes now leaves on the line: the work's own once it has ended,
+    /// answered with a linked task still open or none at all (#2884). A chat's says of a failed
+    /// task also beside an open one (#2192).
+    fn word_now(&self, work: &GivenWork) -> Outcome {
         let states: Vec<TaskState> = work
             .agents
             .values()
             .flat_map(|l| &l.tasks)
             .filter_map(|t| self.tasks.get(t).map(|t| t.state()))
             .collect();
-        if states.is_empty() || states.iter().any(|s| !s.is_terminal()) {
+        let failed = |s: &TaskState| matches!(s, TaskState::Failed | TaskState::Canceled);
+        if work.chat.is_some() && states.iter().any(failed) {
+            Outcome::Failed
+        } else if states.is_empty() || states.iter().any(|s| !s.is_terminal()) {
             Outcome::Answered
         } else if states.iter().all(|s| *s == TaskState::Completed) {
             Outcome::Done
@@ -500,7 +537,9 @@ impl State {
 
     /// An entry stays while its tell is kept, which is while the Inbox lists it, or while work on
     /// it is unfinished. After that a board task with agents and no report waits
-    /// [`REPORT_KEPT`] for one. Past the bound those waiting go first, then the oldest finished.
+    /// [`REPORT_KEPT`] for one; a reported one leaves once its line has had its day. Past the
+    /// bound the reported go first, those off the board before those on it, then those waiting,
+    /// then the oldest finished.
     pub(super) fn prune_given(&mut self, now: DateTime<Utc>) {
         let at_rest: BTreeSet<String> = self
             .given_work
@@ -514,6 +553,11 @@ impl State {
             })
             .map(|(id, _)| id.clone())
             .collect();
+        let reported_at = |w: &GivenWork| match w.phase {
+            GivenPhase::Answered { at, .. } => Some(at),
+            GivenPhase::Open => None,
+        };
+        let mail = &self.mail;
         self.given_work.retain(|id, w| {
             if at_rest.contains(id) {
                 if w.agents.is_empty() {
@@ -521,8 +565,20 @@ impl State {
                 }
                 w.waits_since.get_or_insert(now);
             }
+            // While its tell is kept the line lists by it, and would lose its report.
+            // A board task's alone: a chat's stays for its `follow`, up to the bound.
+            let had_its_day = reported_at(w).is_some_and(|at| now - at >= ANSWER_SHOWN);
+            if had_its_day && w.chat.is_none() && !mail.contains_key(id) {
+                return false;
+            }
             !(w.waits_for_report() && w.waits_since.is_some_and(|at| now - at >= REPORT_KEPT))
         });
+        let rank = |w: &GivenWork| match reported_at(w) {
+            Some(at) if now - at >= ANSWER_SHOWN => 0,
+            Some(_) => 1,
+            None if w.waits_for_report() => 2,
+            None => 3,
+        };
         // Each kind has its own bound: a chat's never pushes a board task out.
         for chat in [false, true] {
             let of_kind = |w: &GivenWork| w.chat.is_some() == chat;
@@ -531,7 +587,7 @@ impl State {
                     .given_work
                     .iter()
                     .filter(|(_, w)| of_kind(w))
-                    .min_by_key(|(_, w)| (!w.waits_for_report(), self.unfinished(w), w.since))
+                    .min_by_key(|(_, w)| (rank(w), self.unfinished(w), w.since))
                     .map(|(id, _)| id.clone())
                 else {
                     break;
@@ -828,6 +884,105 @@ mod tests {
         assert_eq!(s.given_work.len(), MAX_GIVEN_WORK);
     }
 
+    /// Reported tasks must not fill the bound and push out one that still waits for its report.
+    #[test]
+    fn reported_tasks_go_before_one_that_waits_for_its_report() {
+        let (mut s, first) = given();
+        s.apply(&report(ROOT, &first, 5));
+        let more = |s: &mut State, i: usize| {
+            let press = format!("press:n{i}");
+            let task = tell(BOARD_ACTOR, "coordinator", BOARD_TASK, &press);
+            s.apply(&task);
+            task.id
+        };
+        for i in 1..MAX_GIVEN_WORK {
+            let id = more(&mut s, i);
+            s.apply(&report(ROOT, &id, 5));
+        }
+        let waits = more(&mut s, MAX_GIVEN_WORK);
+        spawn(&mut s, ROOT, A);
+        s.apply(&tell(ROOT, A, "GO", &waits));
+        let a = assign(&mut s, A, "task:o/r#1");
+        s.mail.clear();
+        finish(&mut s, A, "task:o/r#1", &a, TaskState::Completed);
+        more(&mut s, MAX_GIVEN_WORK + 1);
+        assert!(s.given_work.contains_key(&waits));
+        assert_eq!(s.refuses_board_answer(&report(ROOT, &waits, 5)), None);
+    }
+
+    #[test]
+    fn a_reported_task_leaves_once_its_tell_is_gone_and_its_day_is_over() {
+        let (mut s, t) = given();
+        let said = report(ROOT, &t, 5);
+        s.apply(&said);
+        let over = said.ts + ANSWER_SHOWN;
+        s.prune_given(over);
+        assert!(
+            s.given_work.contains_key(&t),
+            "its line still lists by its tell"
+        );
+        s.mail.clear();
+        s.prune_given(over - Duration::seconds(1));
+        assert!(s.given_work.contains_key(&t));
+        s.prune_given(over);
+        assert!(!s.given_work.contains_key(&t));
+    }
+
+    /// What a lead does next is not the reported task's: neither its word nor its tasks change.
+    #[test]
+    fn a_reported_board_task_takes_no_later_work_and_keeps_its_word() {
+        let (mut s, t) = given();
+        s.apply(&tell(ROOT, LEAD, "GO", &t));
+        let first = assign(&mut s, LEAD, "task:o/r#1");
+        finish(&mut s, LEAD, "task:o/r#1", &first, TaskState::Completed);
+        s.apply(&report(ROOT, &t, 5));
+        let later = assign(&mut s, LEAD, "task:o/r#2");
+        assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Done);
+        finish(&mut s, LEAD, "task:o/r#2", &later, TaskState::Failed);
+        assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Done);
+        assert_eq!(s.given_work[&t].agents[LEAD].tasks.len(), 1);
+    }
+
+    #[test]
+    fn the_coordinators_text_names_the_length_of_a_board_report() {
+        let text = include_str!("../../agents/coordinator.md");
+        let from = text
+            .find("When the work of a board task has ended")
+            .unwrap();
+        let bullet = text[from..].split("\n- ").next().unwrap();
+        let bullet = bullet.split("\n\n").next().unwrap();
+        assert!(
+            bullet.contains(&format!("{MAX_REPORT} characters")),
+            "{bullet}"
+        );
+    }
+
+    /// One rule for both: the report closes a chat's links and fixes its word.
+    #[test]
+    fn a_reported_chat_task_takes_no_later_work_and_keeps_its_word() {
+        let (mut s, t) = chat_given();
+        s.apply(&tell(ROOT, LEAD, "GO", &t));
+        let first = assign(&mut s, LEAD, "task:o/r#1");
+        finish(&mut s, LEAD, "task:o/r#1", &first, TaskState::Completed);
+        s.apply(&report(ROOT, &t, 5));
+        let later = assign(&mut s, LEAD, "task:o/r#2");
+        finish(&mut s, LEAD, "task:o/r#2", &later, TaskState::Failed);
+        assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Done);
+        assert_eq!(s.given_work[&t].agents[LEAD].tasks.len(), 1);
+    }
+
+    #[test]
+    fn reported_chat_tasks_go_before_an_older_one_that_is_not() {
+        let (mut s, old) = chat_given();
+        for i in 1..=MAX_GIVEN_WORK {
+            let task = tell(CHAT, "coordinator", BOARD_TASK, &format!("chat:{i}"));
+            s.apply(&task);
+            s.apply(&report(ROOT, &task.id, 5));
+        }
+        assert!(s.given_work.contains_key(&old));
+        assert_eq!(s.given_work.len(), MAX_GIVEN_WORK);
+    }
+
     /// #2884: the report is taken whenever it comes; the word is the work's once it has ended.
     /// An agent that ran already counts its later tasks here, so an open one refuses nothing.
     #[test]
@@ -840,6 +995,9 @@ mod tests {
         let said = report(ROOT, &t, 5);
         assert_eq!(s.refuses_board_answer(&said), None);
         s.apply(&said);
+        assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Answered);
+        let held = s.tasks["task:o/r#2"].attempt().unwrap().to_string();
+        finish(&mut s, LEAD, "task:o/r#2", &held, TaskState::Failed);
         assert_eq!(s.line_outcome(&s.given_work[&t]), Outcome::Answered);
     }
 

@@ -65,9 +65,9 @@ decision from them.
   may wait 15 minutes before it rings. Nobody sends an `ACK`: `agent-fleet sent` shows a sender
   that the tell was read.
 - When the work of a board task has ended, done or not, report once: `agent-fleet tell
-  human:board DONE <press: ref> "<what was done, the links, what was not checked>"`. It stands on
-  the task's line on the board. A task done already or needless gets the same at once, with why.
-  Never in place of doing it or of a card that asks something.
+  human:board DONE <press: ref> "<what was done, the links, what was not checked>"`, at most
+  2000 characters. It stands on the task's line on the board. A task done already or needless gets
+  the same at once, with why. Never in place of doing it or of a card that asks something.
 
 ## Goals
 

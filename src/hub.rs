@@ -31,7 +31,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::event::{self, ActorKind, Known, Reject};
 use crate::flow;
 use crate::follow::{Refusal, file_id, follow_binary, restart_command, version_follows};
-use crate::state::{AskState, BOARD_TASK, State};
+use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
@@ -2265,8 +2265,6 @@ const PRESS_TYPE: &str = "msg.sent";
 const GIVEN_SHOWN: usize = 3;
 /// How long a finished one stays listed (#1971).
 const DONE_SHOWN: chrono::Duration = chrono::Duration::minutes(10);
-/// How long an answered one does, unless cleared: it leaves no work behind to look at (#1902).
-const ANSWER_SHOWN: chrono::Duration = chrono::Duration::days(1);
 /// The store's note of the sent tasks the operator cleared from the list: a JSON list of ids.
 /// The hub's own, not an event: it changes nothing about the work.
 const DISMISSED: &str = "board.dismissed";

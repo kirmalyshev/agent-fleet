@@ -27,8 +27,8 @@ pub use gates::{GateRun, Green, RedAgain};
 pub(crate) use gates::{red_task, red_title};
 #[cfg(test)]
 pub use given::MAX_REPORT;
+pub(crate) use given::{ANSWER_SHOWN, PASSES, SETUP_TEST_CHAT};
 pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
-pub(crate) use given::{PASSES, SETUP_TEST_CHAT};
 pub use given::{chat_task_head, chat_task_text};
 pub use giveups::{CardYes, Giveup};
 pub(crate) use goals::*;
