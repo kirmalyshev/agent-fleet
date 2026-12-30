@@ -19,7 +19,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
-use ratatui::{DefaultTerminal, Frame};
+use ratatui::{Frame, Terminal};
 
 use crate::agent_id::short;
 use crate::doctor::{Finding, Kill, findings};
@@ -690,13 +690,26 @@ pub async fn run<F: Fleet>(fleets: &[F], on: usize) -> Result<()> {
     let mut term = ratatui::init();
     // Else a line end in pasted words is an `Enter`, and a `y` after it sends them.
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
-    let result = main_loop(&mut term, fleets, on).await;
+    let result = main_loop(&mut term, fleets, on, next_key).await;
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
 }
 
-async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize) -> Result<()> {
+/// What was typed, waited for a tenth of a second at most.
+fn next_key() -> std::io::Result<Option<Key>> {
+    Ok(match event::poll(Duration::from_millis(100))? {
+        true => Some(event::read()?),
+        false => None,
+    })
+}
+
+async fn main_loop<F: Fleet>(
+    term: &mut Terminal<impl ratatui::backend::Backend>,
+    fleets: &[F],
+    on: usize,
+    mut next: impl FnMut() -> std::io::Result<Option<Key>>,
+) -> Result<()> {
     let mut app = App {
         on: on.min(fleets.len().saturating_sub(1)),
         instances: (fleets.iter())
@@ -718,6 +731,9 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
     let mut asking = Vec::new();
     let mut flow_at: Option<(usize, Instant)> = None;
     loop {
+        // The futures below are only polled. tokio gives this task a budget of reads and refills
+        // it when the task yields; with none left each of them stays pending for good.
+        tokio::task::yield_now().await;
         if flowing.is_none()
             && app.tab == Tab::Flow
             && flow_at.is_none_or(|(i, t)| i != app.on || t.elapsed() >= FLOW_REFRESH)
@@ -760,7 +776,7 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
         if removing.is_none()
             && let Some(r) = app.removal.clone()
         {
-            // Unconstrained: this loop never yields, so tokio's budget would never refill.
+            // Unconstrained: one round takes it as far as it can go.
             let run = step(&fleets[r.at], r);
             removing = Some(Box::pin(tokio::task::unconstrained(run)));
         }
@@ -796,12 +812,9 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
         }
         let now = Utc::now();
         term.draw(|f| draw(f, &app, fleets, now))?;
-        if !event::poll(Duration::from_millis(100))? {
-            continue;
-        }
-        let k = match event::read()? {
-            Key::Key(k) => k,
-            Key::Paste(text) => {
+        let k = match next()? {
+            Some(Key::Key(k)) => k,
+            Some(Key::Paste(text)) => {
                 question::paste(&mut app, &text);
                 continue;
             }
