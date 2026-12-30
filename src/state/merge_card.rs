@@ -174,10 +174,14 @@ pub(crate) enum MergeAbout {
     Whole(&'static str),
 }
 
+fn is_full_head(word: &str) -> bool {
+    word.len() == 40 && word.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The full heads `text` names, each once: its 40-hex words.
 fn heads_named(text: &str) -> BTreeSet<String> {
     text.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| w.len() == 40 && w.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|w| is_full_head(w))
         .map(str::to_ascii_lowercase)
         .collect()
 }
@@ -275,7 +279,7 @@ impl State {
             if self.owned_pr(Some(&name)) != Some((m.repo.as_str(), m.pr)) {
                 return Some(format!("{name} is no pull request as owner/repo#n"));
             }
-            if m.head.len() != 40 || !m.head.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !is_full_head(&m.head) {
                 return Some(format!("the head of {name} is not 40 hex digits"));
             }
             let name = name.to_ascii_lowercase();
@@ -289,11 +293,70 @@ impl State {
                 ));
             }
         }
+        // Line by line: what the operator reads, the text of the button too.
+        if let Some(why) = self.wrong_head(&format!("{text}\n{option}"), mark) {
+            return Some(why);
+        }
         let of_ref = |(repo, n): (&str, u64)| {
             (mark.merges.iter()).any(|m| m.pr == n && m.repo.eq_ignore_ascii_case(repo))
         };
         (!self.owned_pr(d.reference.as_deref()).is_some_and(of_ref))
             .then(|| "the pull request of `reference` is not among its merges".into())
+    }
+
+    /// Why the full heads a card shows are not those its mark approves: each is the head of one of
+    /// the merges, and of that one whose pull request is named before it on its line.
+    fn wrong_head(&self, text: &str, mark: &MergeYes) -> Option<String> {
+        let text = text.to_ascii_lowercase();
+        let (mut at, mut after) = (0, 0);
+        for word in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let (from, to) = (at, at + word.len());
+            at = to + text[to..].chars().next().map_or(0, char::len_utf8);
+            if !is_full_head(word) {
+                continue;
+            }
+            let of: Vec<_> = (mark.merges.iter())
+                .filter(|m| m.head.eq_ignore_ascii_case(word))
+                .collect();
+            if of.is_empty() {
+                return Some(format!(
+                    "the card shows the commit {word}, which is the head of none of its merges: write any other commit short"
+                ));
+            }
+            // What stands between the head before this one and this one.
+            let before = &text[after..from];
+            after = to;
+            // A break ends the line, but not between a name and a head that follows it at once.
+            let line = before.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+            let line = line.rsplit('\n').next().unwrap_or(line);
+            if let Some((repo, pr)) = self.last_pr_named(line)
+                && !(of.iter())
+                    .any(|m| m.pr == pr && (repo.is_empty() || m.repo.eq_ignore_ascii_case(repo)))
+            {
+                return Some(format!(
+                    "the card shows the commit {word} behind {repo}#{pr}, but it is the head of {}",
+                    self.pr_reference(&of[0].repo, of[0].pr)
+                ));
+            }
+        }
+        None
+    }
+
+    /// The last pull request `line` names, as `owner/repo#n`, `owner/repo#pr<n>` or with no
+    /// repository, which is then empty. Not `#n` of a repository where that is the issue.
+    fn last_pr_named<'a>(&self, line: &'a str) -> Option<(&'a str, u64)> {
+        let slug = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
+        line.rmatch_indices('#').find_map(|(i, _)| {
+            let repo = &line[..i];
+            let repo = &repo[repo.trim_end_matches(slug).len()..];
+            let rest = &line[i + 1..];
+            let digits = rest.strip_prefix("pr").unwrap_or(rest);
+            let end = digits
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(digits.len());
+            let name = &line[i - repo.len()..line.len() - digits.len() + end];
+            self.referred_pr(name)
+        })
     }
 
     /// The one merge that a merge card's reference and question name together, or why they name
@@ -497,6 +560,134 @@ mod tests {
         let named =
             serde_json::json!({"question": "Merge o/r#pr7, o/r#pr8?", "reference": "o/r#pr7"});
         assert_eq!(apart.refuses_merge_yes(&card(named)), None);
+    }
+
+    /// The heads a card shows are those its mark approves (#2898): in the question, the context
+    /// and the text of the marked option.
+    #[test]
+    fn a_card_that_shows_another_head_than_its_mark_is_refused() {
+        let (a, b) = ("0123456789".repeat(4), "abcdef0123".repeat(4));
+        let (old, up) = ("9876543210".repeat(4), b.to_uppercase());
+        let s = State::default();
+        let said = |question: &str, context: &str, option: &str| {
+            let card = serde_json::json!({
+                "question": question, "context": context, "reference": "o/r#7",
+                "rule": MERGE_APPROVAL, "options": [option, "No"],
+                "merge_yes": {"option": option, "merges": [
+                    {"repo": "o/r", "pr": 7, "head": a}, {"repo": "O/R", "pr": 8, "head": b}]},
+            });
+            s.refuses_merge_yes(&serde_json::from_value(card).unwrap())
+        };
+        let both = "Merge o/r#7 and o/r#8?";
+        let right = format!("Merge o/r#7 at {a} and o/r#8 at {up}?");
+        for (question, context, option) in [
+            (both, String::new(), "Yes".to_string()),
+            (both, "- o/r#7 was 9876543 before".into(), "Yes".into()),
+            (&right, String::new(), "Yes".into()),
+            (&right, format!("- {a}\n- {b}"), "Yes".into()),
+            (
+                both,
+                format!("- #7 the page: {a}\n- #pr8 (`{b}`)"),
+                "Yes".into(),
+            ),
+            (both, format!("- o/r#7\n  {a}\n- O/R#8:\n{b}"), "Yes".into()),
+            // The next line is of its own: no pull request is named before the head there.
+            (
+                both,
+                format!("Both are green.\nThe first is {a}, \u{444} {b}"),
+                "Yes".into(),
+            ),
+            (
+                both,
+                format!("https://github.com/o/r/commit/{a}"),
+                "Yes".into(),
+            ),
+            (
+                both,
+                String::new(),
+                format!("Merge o/r#7 at {a} and #8 at {b}"),
+            ),
+        ] {
+            let got = said(question, &context, &option);
+            assert_eq!(got, None, "{question} {context} {option}");
+        }
+        let (none, swapped) = ("the head of none of its merges", "but it is the head of");
+        for (question, context, option, why) in [
+            (
+                format!("Merge o/r#7 at {old} and o/r#8?"),
+                String::new(),
+                "Yes".to_string(),
+                none,
+            ),
+            (
+                format!("Merge o/r#7 at {} and o/r#8?", old.to_uppercase()),
+                String::new(),
+                "Yes".into(),
+                none,
+            ),
+            (
+                right.clone(),
+                format!("Before it was {old}."),
+                "Yes".into(),
+                none,
+            ),
+            (
+                right.clone(),
+                format!("https://github.com/o/r/commit/{old}"),
+                "Yes".into(),
+                none,
+            ),
+            (
+                both.into(),
+                String::new(),
+                format!("Merge o/r#7 at {old}"),
+                none,
+            ),
+            (
+                format!("Merge o/r#7 at {b} and o/r#8 at {a}?"),
+                String::new(),
+                "Yes".into(),
+                swapped,
+            ),
+            (
+                both.into(),
+                format!("- #7 the page: {b}\n- #8 more: {a}"),
+                "Yes".into(),
+                swapped,
+            ),
+            (
+                both.into(),
+                format!("- o/r#7\n  {b}"),
+                "Yes".into(),
+                swapped,
+            ),
+            (
+                both.into(),
+                format!("- o/r#9 at {a}"),
+                "Yes".into(),
+                swapped,
+            ),
+            (
+                both.into(),
+                format!("- x/r#7 at {a}"),
+                "Yes".into(),
+                swapped,
+            ),
+            (
+                both.into(),
+                String::new(),
+                format!("Merge #8 at {a}"),
+                swapped,
+            ),
+        ] {
+            let got = said(&question, &context, &option).unwrap_or_default();
+            assert!(got.contains(why), "{question} {context} {option}: {got:?}");
+        }
+        assert!(
+            said(&format!("{both} {old}"), "", "Yes")
+                .unwrap()
+                .contains(&old)
+        );
     }
 
     /// A card raised by a binary that knows no mark reads as before, and is written back as it was.
