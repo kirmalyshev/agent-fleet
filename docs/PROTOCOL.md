@@ -2511,9 +2511,15 @@ A project's fleet.toml `[idle]` sets `stale_min` (default 20) and `auto_retire` 
 `true`, #1390): the `task.ended` retire (#903). `false` turns it off, and an implementer is then
 retired only on a person's or its lead's say. A spawn repo whose fleet.toml does not load counts
 as `false`. An agent not `working` for `stale_min` gets its lead one
-`msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — nothing to do; the cleanup takes it once its task is closed` (where
-  the cleanup is off, or would not take it: the command that asks the person's yes), or
-`HELD <agent>: <reason>` when its open task is held. An `IDLE` is rung once per idle stretch: it
+`msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — task done; kept by: <what>, <what>; the cleanup takes it once both have ended`, or
+`HELD <agent>: <reason>` when its open task is held. The end of an `IDLE` names what keeps the agent
+(#3004), by the list the cleanup judges by, at most three and then `and N more`: the open task
+(`still owed: <task>`), its open pull request, an unread message, a tell it has not answered with
+the time that stops counting, a job; or the reason the cleanup's own ask was refused with; or, with
+nothing on record, that its screen has to stand still. Where the cleanup leaves it by itself because
+a lead gave it more by a tell, or took its task, it says that its lead can `retire` it with no card,
+or what that still lacks. Where the cleanup is off or never takes it: the command that asks the
+person's yes. An `IDLE` is rung once per idle stretch: it
 comes again only after the agent works or changes state (`idle` and `done` are one, #2858). While the agent is parked on a rate
 limit or an exhausted quota that has not reset, it gets no `IDLE`, its task no `SLOW` and it no
 `STALLED`; the ladder resumes once the reset passes. Parked means its own stop episode names the
@@ -2596,9 +2602,13 @@ with no forge holds no sha the retire knows, so it is refused: push, or `retire`
 removed the agent the lead hears `INFO` what it did. An `idle.auto_retire` ask an older binary
 already wrote is still served, on the bound it was judged by. A `DONE` alone does not finish it: agents send `DONE` for one step
 of a job, so its lead is rung `IDLE`; it goes by hand only with the person's yes (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
-`told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
-lead is still rung `IDLE`, and it goes by hand only with the person's yes) — a tell left unanswered for 2 h while the pane sat
-idle and every task ended stops counting, and no longer holds it (#913). A domain-lead or root-coordinator is never auto-retired (but for one long at a prompt that leads nobody, below), nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), with no word on closing it. An agent in a pane with no spawn record and no role (started by hand)
+`told`) cancels it: the agent is not finished until it reports again (the
+lead is still rung `IDLE`, which says so). One kind of tell does not (#3004): a `DONE`, `MERGED` or `INFO` of a lead above it, or of
+the coordinator, once the agent read it and while it has no open task. An earlier tell it did not
+report on still counts then, and so does a closing word that expired unread (`closing` in the
+state). **Work goes in a `GO`, `FIX` or `ASK`**: an `INFO` with work in it holds nobody once it is read. Any
+tell left unanswered for 2 h while the pane sat idle and every task ended stops counting, and no
+longer holds it (#913). A domain-lead or root-coordinator is never auto-retired (but for one long at a prompt that leads nobody, below), nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), with no word on closing it. An agent in a pane with no spawn record and no role (started by hand)
 is **outside the fleet tree** — the tree is the root coordinator plus every agent whose lead
 chain (its role's lead, else its spawn record's) reaches the root: its lead gets one `UNMANAGED`
 ring and `doctor` lists it
@@ -5162,6 +5172,9 @@ once (#2823):
 |---|---|
 | `INFO`, `FYI`, `NOTE`, `ACK` | waits; all that wait ring once, 15 minutes after the oldest, or with the next tell that rings |
 | `DONE`, `MERGED`, `READY`, `REPORT`, `ANSWER`, `ASK`, `QUESTION`, `DECIDE`, `REVIEW`, `CHANGES`, `GO`, `STOP`, `HOLD`, `BLOCKED`, `HANDOFF`, `OPEN`, `FIX`, `RETIRE` | rings at once |
+
+Work goes in a `GO`, `FIX` or `ASK`, never in an `INFO`: an agent whose tasks have ended is not kept
+for an `INFO` it read (#3004).
 
 The fleet's own kinds, a kind not known and a person's words ring as without the switch. The one
 ring stands for all that wait: `agent-fleet read` brings them. For its 15 minutes such a tell is
