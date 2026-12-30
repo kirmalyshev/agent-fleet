@@ -35,21 +35,51 @@ fn commands(line: &str) -> Vec<Vec<String>> {
     let mut quoted = false;
     // Set after an unquoted redirect operator: the next word is its target, not an argument.
     let mut skip = false;
-    // Heredoc delimiters queued by `<<` markers; while set, whole lines are body, not commands.
+    // Heredoc delimiters queued by `<<` markers. Their bodies begin at the next line.
     let mut heredoc: std::collections::VecDeque<String> = Default::default();
+    // The word holds a `<<` outside quotes; the next word names a delimiter.
+    let (mut marked, mut names) = (false, false);
     let mut chars = line.chars().peekable();
-    let end_word =
-        |cmd: &mut Vec<String>, word: &mut String, quoted: &mut bool, skip: &mut bool| {
-            if !word.is_empty() || *quoted {
-                let w = std::mem::take(word);
-                if !std::mem::take(skip) {
-                    cmd.push(w);
+    // Where the bodies being skipped began.
+    let mut body = None;
+    // A body that was never closed: from there on everything is read as commands.
+    let mut unclosed = false;
+    // Parentheses deep in `((…))`, where `<<` is a shift.
+    let mut arith = 0u32;
+    let mut end_word = |cmd: &mut Vec<String>,
+                        word: &mut String,
+                        quoted: &mut bool,
+                        skip: &mut bool,
+                        marked: &mut bool,
+                        heredoc: &mut std::collections::VecDeque<String>| {
+        if !word.is_empty() || *quoted {
+            let w = std::mem::take(word);
+            let marked = std::mem::take(marked);
+            if std::mem::take(&mut names) {
+                heredoc.push_back(w.clone());
+            } else if marked {
+                match heredoc_marker(&w) {
+                    Some(Some(d)) => heredoc.push_back(d),
+                    Some(None) => names = true,
+                    None => {}
                 }
             }
-            *quoted = false;
-        };
+            if !std::mem::take(skip) {
+                cmd.push(w);
+            }
+        }
+        *quoted = false;
+    };
     loop {
-        if let Some(d) = heredoc.front() {
+        if let Some(back) = &body
+            && let Some(d) = heredoc.front()
+        {
+            if chars.peek().is_none() {
+                chars = Clone::clone(back);
+                heredoc.clear();
+                (body, unclosed) = (None, true);
+                continue;
+            }
             // The whole line is heredoc body (or the delimiter that ends it).
             let mut l = String::new();
             for c in chars.by_ref() {
@@ -60,6 +90,9 @@ fn commands(line: &str) -> Vec<Vec<String>> {
             }
             if l.trim_start_matches('\t') == *d {
                 heredoc.pop_front();
+                if heredoc.is_empty() {
+                    body = None;
+                }
             }
             continue;
         }
@@ -96,7 +129,14 @@ fn commands(line: &str) -> Vec<Vec<String>> {
                 if word.bytes().all(|b| b.is_ascii_digit()) && !quoted {
                     word.clear(); // the fd: `2>`
                 } else {
-                    end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+                    end_word(
+                        &mut cmd,
+                        &mut word,
+                        &mut quoted,
+                        &mut skip,
+                        &mut marked,
+                        &mut heredoc,
+                    );
                 }
                 if c == '>' && matches!(chars.peek(), Some('>' | '|')) {
                     chars.next();
@@ -108,35 +148,53 @@ fn commands(line: &str) -> Vec<Vec<String>> {
                     skip = true;
                 }
             }
-            ' ' | '\t' => end_word(&mut cmd, &mut word, &mut quoted, &mut skip),
+            ' ' | '\t' => end_word(
+                &mut cmd,
+                &mut word,
+                &mut quoted,
+                &mut skip,
+                &mut marked,
+                &mut heredoc,
+            ),
             ';' | '&' | '|' | '\n' | '(' | ')' | '`' | '{' | '}' => {
                 if c == '(' && word == "$" {
                     word.clear();
                 }
-                end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+                end_word(
+                    &mut cmd,
+                    &mut word,
+                    &mut quoted,
+                    &mut skip,
+                    &mut marked,
+                    &mut heredoc,
+                );
                 skip = false;
+                if c == '(' && (arith > 0 || chars.peek() == Some(&'(')) {
+                    arith += 1;
+                } else if c == ')' {
+                    arith = arith.saturating_sub(1);
+                }
                 if !cmd.is_empty() {
-                    let mut it = cmd
-                        .iter()
-                        .skip_while(|w| !matches!(heredoc_marker(w), Some(Some(_)) | Some(None)));
-                    while let Some(w) = it.next() {
-                        match heredoc_marker(w) {
-                            Some(Some(d)) => heredoc.push_back(d),
-                            Some(None) => {
-                                if let Some(n) = it.next() {
-                                    heredoc.push_back(n.clone());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
                     cmds.push(std::mem::take(&mut cmd));
                 }
+                if c == '\n' && !heredoc.is_empty() {
+                    body = Some(chars.clone());
+                }
             }
-            _ => word.push(c),
+            _ => {
+                marked |= c == '<' && word.ends_with('<') && arith == 0 && !unclosed;
+                word.push(c);
+            }
         }
     }
-    end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+    end_word(
+        &mut cmd,
+        &mut word,
+        &mut quoted,
+        &mut skip,
+        &mut marked,
+        &mut heredoc,
+    );
     if !cmd.is_empty() {
         cmds.push(cmd);
     }
@@ -1228,6 +1286,91 @@ mod tests {
         assert_eq!(call("Bash", "agent-fleet kill 1"), None);
         assert_eq!(call("Read", "kill -9 1"), None);
         assert_eq!(hook("not json"), None);
+    }
+
+    /// The guard is a hook: one that runs out of time lets the call pass (#2936). `f` runs
+    /// beside the test, so one that never ends fails it.
+    fn within(secs: u64, f: impl FnOnce() + Send + 'static) {
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            done.send(()).unwrap();
+        });
+        ended
+            .recv_timeout(std::time::Duration::from_secs(secs))
+            .expect("the guard did not end, or failed");
+    }
+
+    #[test]
+    fn the_reader_ends_on_every_beginning_of_a_line() {
+        within(20, || {
+            for line in [
+                "echo $((1<<2)); ls",
+                "echo $(( 1 << 2 )) && ((n<<=1)); ls",
+                "let n=1<<2; ls",
+                "cat <<EOF > f\nit's a body\nEOF\nls",
+                "cat <<-'A' <<\"B\"; ls\n\ta\n\tA\nb\nB\nls",
+                "x=$(command cat <<\"EOF\"\n(a) `b` 'c\nEOF\n) <<< y",
+                "git commit -m \"a << b\" && echo '<<EOF' <<\\EOF",
+                "sh -c 'echo $((1<<2))' | find . -exec cat <<EOF {} \\;",
+            ] {
+                for (end, _) in line.char_indices().chain([(line.len(), ' ')]) {
+                    let part = &line[..end];
+                    raw_kill(part);
+                    agent_start(part, true);
+                    checkout_moves(part);
+                    herdr_writes(part);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn what_stands_around_a_here_document_is_judged() {
+        within(20, || {
+            for line in [
+                "kill 1; cat <<EOF",
+                "echo $((1<<2)); kill 1",
+                "echo $((1<<2))\nkill 1\n2",
+                "echo $((1 << 2))\nkill 1\n2",
+                "((n<<=1))\nkill 1\n=1",
+                "cat <<EOF; kill 1\nbody\nEOF",
+                "cat <<EOF\nbody\nEOF\nkill 1",
+                "cat <<-EOF\n\tbody\n\tEOF\nkill 1",
+                "cat <<'EOF'\nbody\nEOF\nkill 1",
+                "cat <<\"EOF\"\nbody\nEOF\nkill 1",
+                "cat <<< word\nkill 1",
+                "echo \"<<EOF\"\nkill 1",
+                "echo '<<EOF'; kill 1",
+                // Never closed: what may be its body may as well be commands.
+                "let n=1<<2\nkill 1",
+                "cat <<EOF\nkill 1",
+                "cat <<A\na\nA\ncat <<B\nkill 1",
+            ] {
+                assert!(raw_kill(line).is_some(), "{line:?}");
+            }
+            for line in [
+                "cat <<EOF\nkill 1\nEOF",
+                "cat <<-EOF\n\tkill 1\n\tEOF",
+                "cat <<'EOF' && ls\nkill 1\nEOF\nls",
+                "cat <<A <<B\nkill 1\nA\nkill 1\nB",
+            ] {
+                assert_eq!(raw_kill(line), None, "{line:?}");
+            }
+        });
+    }
+
+    /// 100 kB of the shapes that cost the reader most. The limit is far above what it takes.
+    #[test]
+    fn a_long_line_is_read_in_time() {
+        within(60, || {
+            for unit in ["echo a; ", "cat <<EOF\n", "echo $((1<<2))\n", "x "] {
+                let line = unit.repeat(100_000 / unit.len());
+                let at = std::time::Instant::now();
+                raw_kill(&line);
+                println!("{unit:?} x 100 kB: {:?}", at.elapsed());
+            }
+        });
     }
 
     #[test]

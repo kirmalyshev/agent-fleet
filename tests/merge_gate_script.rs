@@ -778,7 +778,16 @@ fn red_gate(changes: &[&str], env: &[(&str, &str)], says: &[(&str, &str)]) -> Re
         err,
         cargo: read("cargo.log.args"),
         gh: read("cargo.log.gh"),
-        flaky: read("merge-gate.logs/7.flaky.log"),
+        flaky: std::fs::read_dir(t.path().join("merge-gate.logs"))
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                name.starts_with("7.") && name.ends_with(".flaky.log")
+            })
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect(),
     }
 }
 
@@ -824,12 +833,28 @@ fn a_test_that_passes_on_its_second_run_is_named_last_and_listed_once() {
         r.cargo
     );
     assert!(r.err.contains("REPLAY SKIPPED"), "{}", r.err);
-    // The last two lines, each with its clock time in front.
-    let last: Vec<&str> = r.err.lines().rev().take(2).collect();
-    for (line, test) in last.iter().zip(["hub::served_tests::b", "merge::tests::a"]) {
+    // Last: each test with what it said on the first run, then where the whole output is.
+    let mut last: Vec<&str> = r.err.lines().rev().take(7).collect();
+    last.reverse();
+    for (lines, test) in last
+        .chunks(3)
+        .zip(["merge::tests::a", "hub::served_tests::b"])
+    {
         let end = format!(" merge gate: passed on a second run: --bin agent-fleet {test}");
-        assert!(line.ends_with(&end), "{}", r.err);
+        assert!(lines[0].ends_with(&end), "{}", r.err);
+        let thread = format!("    thread '{test}' panicked at x.rs:1:1:");
+        assert_eq!(
+            lines[1..],
+            [thread, format!("    boom of {test}")],
+            "{}",
+            r.err
+        );
     }
+    let kept = last[6]
+        .split_once(" merge gate: the whole output of both runs: ")
+        .unwrap_or_else(|| panic!("{}", r.err))
+        .1;
+    assert!(kept.ends_with(".flaky.log"), "{kept}");
     assert_eq!(
         r.gh.matches("issue comment 2536 --repo o/r").count(),
         1,

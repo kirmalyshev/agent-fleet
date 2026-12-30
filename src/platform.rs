@@ -835,11 +835,24 @@ mod listen_tests {
 
     #[test]
     fn the_listener_of_a_port_is_found_and_a_free_port_has_none() {
-        let held = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = held.local_addr().unwrap().port();
-        assert_eq!(super::listener(port), Some(std::process::id()));
-        drop(held);
-        assert_eq!(super::listener(port), None);
+        let began = std::time::Instant::now();
+        loop {
+            let held = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = held.local_addr().unwrap().port();
+            let found = super::listener(port);
+            drop(held);
+            let left = super::listener(port);
+            if (found, left) == (Some(std::process::id()), None) {
+                break;
+            }
+            // A program that a parallel test starts holds a copy of the socket for a moment,
+            // and the system may give the port to another: again, on a new one (#2927).
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(10),
+                "port {port}: {found:?} while held, {left:?} once free"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// Not a test: the child the next one reads. The test binary, since macOS shows nobody the

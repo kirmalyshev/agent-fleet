@@ -199,6 +199,9 @@ pub struct State {
     /// The permission prompts of each agent's life (#2894).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub permission_asks: BTreeMap<String, PermissionAsks>,
+    /// Per host, the last start that asked for a sandbox it did not get (#2890).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub no_sandbox: BTreeMap<String, NoSandbox>,
     /// The last prompt each up agent's program said it was given (#2891).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prompt_said: BTreeMap<String, PromptSaid>,
@@ -595,8 +598,8 @@ pub const AWAY_QUESTION: &str =
 /// The words while the chat a move started asks before it has taken the role.
 pub const AWAY_NEW_CHAT: &str = "the new coordinator waits for your yes in T3 Code: open the \
     chat `coordinator` and approve what it asks";
-/// The words where the chat a move started rests with nothing open and no claim: its first
-/// request was refused, or its turn or command failed. The move waits for a person until
+/// The words where the chat a move started began, and rests with nothing open and no claim: its
+/// first request was refused, or its turn or command failed. The move waits for a person until
 /// [`crate::seat_move::CLAIM_LIMIT`].
 pub const AWAY_NEW_REFUSED: &str = "the coordinator has no place yet: the new chat stopped \
     before it took it. Its first request was refused, or something failed: the chat shows which. \
@@ -2452,6 +2455,10 @@ impl State {
             Known::AgentSignal(d) if d.signal == "asked" => {
                 let tool = d.detail.as_deref().unwrap_or_default();
                 self.note_asked(&d.agent, &d.program, tool, ts);
+            }
+            // No word of a stop either (#2890).
+            Known::AgentSignal(d) if d.signal == "sandbox" => {
+                self.note_sandbox(&d.agent, d.detail.as_deref(), ts);
             }
             Known::AgentSignal(d) => {
                 if d.signal == "permission" {
