@@ -18,7 +18,8 @@ const since = (at: string, now: number) =>
 
 type Top = {hue: 'orange' | 'red' | 'green' | 'border-emphasized'; head: string; next?: string; action?: {label: string; href: string; isOut?: boolean} | 'give';
   /** The item it says, which the page does not list again. */ said?: {wait?: string; ask?: string};
-  /** How many wait, where the hub's count is not it; and what the third line says after it. */ waits?: number; also?: string};
+  /** What the third line says after its counts. */ also?: string;
+  /** The third line says what runs, though nothing is counted as waiting. */ saysRunning?: boolean};
 
 export function topOf(goal: GoalPage, board: Board, now: number, pane: string | null): Top {
   const {lead, counts, closing, change, said} = goal;
@@ -51,7 +52,7 @@ export function topOf(goal: GoalPage, board: Board, now: number, pane: string | 
   // The card under this one holds what is decided on, and its buttons.
   if (closing) return {hue: 'green', head: `${short(closing.by)} says the goal is reached, ${ago(closing.at, now)}. ${counts.done} of ${counts.all} tasks done.`, next: 'Next: your yes or no, below.'};
   if (change) return {hue: 'orange', head: `${short(change.by)} asks to change the goal, ${ago(change.at, now)}.`, next: 'Next: your yes or no, below.'};
-  if (lead?.gone) return {hue: 'red', head: `No lead${lead.goneSince ? ` since ${since(lead.goneSince, now)}` : ''}: ${short(lead.agent)} is gone.`, next: 'Next: give the goal to a new lead', action: 'give', waits: goal.waits + 1};
+  if (lead?.gone) return {hue: 'red', head: `No lead${lead.goneSince ? ` since ${since(lead.goneSince, now)}` : ''}: ${short(lead.agent)} is gone.`, next: 'Next: give the goal to a new lead', action: 'give', saysRunning: true};
   if (goal.waits) return {hue: 'orange', head: `Waits for you: ${goal.waits}.`};
   const by = said?.by ?? undefined;
   return {
@@ -67,7 +68,6 @@ export function GoalTop({goal, board, now, paneOf, leads, token}: {goal: GoalPag
   const pane = goal.lead && !goal.lead.gone ? paneOf(goal.lead.agent) : null;
   const top = topOf(goal, board, now, pane);
   const {hue, head, next, action, also} = top;
-  const waits = top.waits ?? goal.waits;
   const running = goal.counts.working ? `${plural(goal.counts.working, 'task')} ${goal.counts.working === 1 ? 'runs' : 'run'}.` : 'Nothing runs.';
   const press = action === 'give'
     ? <Button variant="primary" size={isMobile ? 'md' : undefined} label="Give to a lead" onClick={() => setGive(true)} />
@@ -80,7 +80,7 @@ export function GoalTop({goal, board, now, paneOf, leads, token}: {goal: GoalPag
             <VStack gap={1}>
               <Heading level={3} accessibilityLevel={2} wordBreak="break-word">{head}</Heading>
               {next && <Words><Text weight="semibold">{next}</Text></Words>}
-              {waits > 0 && <Dim>{[`Waits for you: ${waits} · ${running}`, also].filter(Boolean).join(' ')}</Dim>}
+              {(goal.waits > 0 || top.saysRunning) && <Dim>{[goal.waits > 0 ? `Waits for you: ${goal.waits} · ${running}` : running, also].filter(Boolean).join(' ')}</Dim>}
             </VStack>
           </StackItem>
           {press && (isMobile ? <VStack style={{width: '100%'}}>{press}</VStack> : press)}

@@ -1245,3 +1245,12 @@ test('one question, said at the top, is not listed under it', () => {
     assert.equal(await tab.getByRole('heading', {name: 'The goal is on hold'}).count(), 0);
   });
 });
+
+test('a gone lead is not counted as waiting for you, and the top still says what runs', () => {
+  page = {...goalPage(), asks: [], forYou: [], waits: 0, lead: {agent: agent('release-lead'), gone: true}};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+    await tab.getByText('3 tasks run.', {exact: true}).waitFor();
+    assert.equal(await tab.getByText('Waits for you:', {exact: false}).count(), 0);
+  });
+});
