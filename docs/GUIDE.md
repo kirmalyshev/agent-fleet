@@ -1239,10 +1239,11 @@ A Linux host of `main` takes only a commit whose Linux checks passed. When none 
 stays where it is; to build the head anyway, copy the running program aside first (this keeps no
 `.prev`), then run `cargo install --locked --path .` in the clone and restart the service.
 
-A host that follows `main` updates by itself at most once an hour, then to the newest commit it may
-take, and waits for its merges (at most 3 hours) and for tells not rung yet (at most 15 minutes)
-([details](PROTOCOL.md#self-update)). So a merge is on it up to an hour later, or later still while
-merges run. To have it at once: `agent-fleet self-update`.
+A host that follows `main` updates by itself at most once an hour, or once in 5 minutes where its
+last start was silent for under 5 seconds, then to the newest commit it may take. It waits for its
+merges (at most 3 hours) and for tells not rung yet (at most 15 minutes)
+([details](PROTOCOL.md#self-update)). So a merge can be on it up to an hour later, or later still
+while merges run. To have it at once: `agent-fleet self-update`.
 
 A machine can follow releases instead of `main`, with this in its own `fleet.toml`:
 
