@@ -604,6 +604,9 @@ pub(crate) enum Cmd {
     /// `cannot read`. It reads no config and asks no hub.
     #[command(hide = true)]
     LowerCheck { pid: u32 },
+    /// What the fold of the log at `db` costs, by stretch and by event type (#3019). Only reads.
+    #[command(hide = true)]
+    FoldTimes { db: PathBuf },
     /// Hooks for agent harnesses.
     Hook {
         #[command(subcommand)]

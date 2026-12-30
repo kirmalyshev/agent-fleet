@@ -42,6 +42,7 @@ mod event;
 mod files;
 mod fleet_config;
 mod flow;
+mod fold_times;
 mod follow;
 mod forge;
 mod freed;
@@ -297,6 +298,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     // tests/forge_gate.rs holds it so.
     if let Ok(paths) = Paths::resolve(&cli.instance) {
         forge::read_from(fleet_config::machine_dir(&cli.instance), paths.dir);
+    }
+    if let Cmd::FoldTimes { db } = &cli.cmd {
+        return fold_times::run(db, &mut std::io::stdout());
     }
     // Before anything that reads a config or asks a hub: every new pane on macOS runs it (#2481).
     if let Cmd::LowerCheck { pid } = cli.cmd {
@@ -1962,7 +1966,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
-        Cmd::Hook { .. } | Cmd::Worktree { .. } | Cmd::LowerCheck { .. } => {
+        Cmd::Hook { .. }
+        | Cmd::Worktree { .. }
+        | Cmd::LowerCheck { .. }
+        | Cmd::FoldTimes { .. } => {
             unreachable!("handled before the context")
         }
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
