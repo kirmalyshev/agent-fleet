@@ -561,13 +561,16 @@ async fn an_approval_reads_approved_and_any_other_answer_answered() {
         assert!(app.choose(Tab::Inbox, &plan));
         let list = drawn(&app, &hub, 80, 24);
         let row = list.lines().find(|l| l.starts_with('›')).unwrap();
-        assert!(row.ends_with(says), "{row}");
+        // It stands under "Answered", so only an approval has a word of its own.
+        assert!(list.contains("\n  Answered\n"), "{list}");
+        assert_eq!(row.ends_with("Approved"), says == "Approved", "{row}");
+        assert!(!row.contains("Answered"), "{row}");
         keys(&mut app, &hub, "⏎").await;
         let open = drawn(&app, &hub, 80, 24);
         let head = format!("ago · {}\n", says.to_lowercase());
         assert!(open.contains(&head), "{open}");
         assert!(open.contains(&format!("\n{says} ")), "{open}");
-        assert!(!(list + &open).contains(not), "{open}");
+        assert!(!open.contains(not), "{open}");
     }
 }
 
