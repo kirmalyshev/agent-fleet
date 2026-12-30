@@ -8,7 +8,7 @@ import {Link} from '@astryxdesign/core/Link';
 import {Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import type {GoalsBoard} from '../goals.ts';
-import {layout, says, type Box} from '../goalsMapLayout.ts';
+import {layout, says, tagBelow, type Box} from '../goalsMapLayout.ts';
 import {goalAddress, matches, plural, rulesAddress, short} from '../goalsView.ts';
 import {markedAs, SAYS, Shape, TALL} from './goalParts.tsx';
 
@@ -97,8 +97,8 @@ export function GoalsMap({goals, filter, onFilter}: {goals: GoalsBoard; filter: 
                       <span style={{display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0}}>
                         <span style={clamp(isMobile ? 3 : 2)}>{r.text}</span>
                         {(s.wait || s.still || s.nobody) && (
-                          <span style={{display: 'flex', gap: 6, alignItems: 'center'}}>
-                            {s.wait && <span style={{...SMALL, fontWeight: 600, color: 'var(--color-text-orange)', whiteSpace: 'nowrap'}}>{s.wait}</span>}
+                          <span style={{display: 'flex', gap: 6, ...(tagBelow(s, isMobile) ? {flexDirection: 'column', alignItems: 'flex-start'} : {alignItems: 'center'})}}>
+                            {s.wait && <span style={{...SMALL, fontWeight: 600, color: s.asks ? 'var(--color-text-primary)' : 'var(--color-text-orange)', whiteSpace: 'nowrap'}}>{s.wait}</span>}
                             {s.still && <Tag label={isMobile ? `Still ${s.still} days` : `Has not moved for ${s.still} days`} />}
                             {s.nobody && <Tag label="Nobody yet" />}
                           </span>

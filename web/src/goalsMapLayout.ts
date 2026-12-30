@@ -10,17 +10,20 @@ export type Edge = {d: string; of: string[]; dashed?: boolean; tree?: boolean};
 
 const GAP = 8;
 
-/** A goal's line under its text: what waits, or a tag. */
-export function says(r: GoalRow): {wait?: string; still?: number; nobody?: boolean} {
+/** A goal's line under its text: what waits, or a tag. `asks`: it is a new goal that asks. */
+export function says(r: GoalRow): {wait?: string; asks?: boolean; still?: number; nobody?: boolean} {
   const w = r.waits;
   const wait = !w ? undefined : w.ask === 'accept' ? 'Accept it?' : w.ask === 'close' ? 'Close it?' : w.ask === 'change' ? 'Change it?' : `${w.n} wait${w.n === 1 ? 's' : ''} for you`;
-  return {wait, still: r.stillDays || undefined, nobody: !r.lead};
+  return {wait, asks: w?.ask === 'accept', still: r.stillDays || undefined, nobody: !r.lead};
 }
 
 const goalHeight = (r: GoalRow, isPhone: boolean) => {
   const s = says(r);
-  return (isPhone ? 72 : 52) + (s.wait || s.still || s.nobody ? 24 : 0);
+  return (isPhone ? 72 : 52) + (s.wait || s.still || s.nobody ? 24 : 0) + (tagBelow(s, isPhone) ? 24 : 0);
 };
+
+/** On a phone a new goal's question and a tag have no room side by side. */
+export const tagBelow = (s: ReturnType<typeof says>, isPhone: boolean) => isPhone && !!s.asks && !!(s.still || s.nobody);
 
 /** `idle`: the leads with no goal. */
 export function layout(projects: GoalProject[], rows: GoalRow[], idle: Lead[], width: number, isPhone: boolean) {

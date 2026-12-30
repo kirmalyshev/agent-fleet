@@ -669,6 +669,13 @@ for (const options of WIDTHS) {
       await fits(tab);
       if (width === 390) {
         assert.deepEqual(await small(tab), []);
+        // A new goal's question and its tag each have their line: neither is cut.
+        const gift = map.locator('a', {hasText: 'A gift can be sent'});
+        const box = (await gift.boundingBox())!;
+        const tag = await gift.getByText('Nobody yet').boundingBox();
+        assert.ok(tag!.x + tag!.width <= box.x + box.width, 'the tag is cut at the side');
+        assert.ok(tag!.y > (await gift.getByText('Accept it?').boundingBox())!.y, 'the tag stands below');
+        assert.equal(await gift.getByText('Nobody yet').evaluate(n => n.scrollWidth > n.clientWidth), false);
         // One project at a time, the others one press away.
         assert.equal(await map.getByRole('link', {name: /^The app is in both/}).count(), 0);
         await tab.getByRole('button', {name: /^shop-app · 1 waits · nobody leads$/}).click();
