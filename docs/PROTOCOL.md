@@ -5163,6 +5163,8 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    replica, never the merge) re-runs it if the run is on its first attempt and it is the only lost one, and tells
    the root and the leads once. On a later attempt it is said as never tested; with several lost, or a refused
    re-run, with the command. GitHub's attempt number keeps a restart or a second host from re-running it again.
+   The job `build-macos` only sums `mac-unit` and `mac-rest`, on Linux (#2916): it counts as a Mac job here and in
+   a mend, and where a part is lost and none failed for itself it is lost with them and not counted.
    A failed job, by name, stands until the job of that
    name passes in a newer push run, which may still be going; cancelled, skipped or still running
    proves nothing, so every failed job must pass, and a later job that fails is red from that run on.
@@ -5184,7 +5186,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    pass, whatever follows: only the mend merges until the jobs pass. A red older than the 50 runs read, a Linux job
    among the failed, an unread job or list of PRs: red. The tick tells each move once (mended, not proved after 90
    minutes, red again, no longer red). While a red is on a Mac, `--batch` leaves a run whose Mac job has started
-   (`ends_older_runs`): it may be the proof. The workflow keeps it too, as `build-macos` replaces only a waiting job.
+   (`ends_older_runs`): it may be the proof. The workflow keeps it too, as a Mac job replaces only a waiting one.
    The refusal names the jobs waited for. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, or one that no
    red workflow concerns (#2254), or a red that can never turn green (#2628): its workflow file is not in
    `.github/workflows` on the base, the last commit that touched it is newer than the newest failed one, and no
