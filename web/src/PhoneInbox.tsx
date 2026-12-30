@@ -26,7 +26,7 @@ import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
 import {useInboxGoals} from './Late.tsx';
-import {Answered, AskerMark, Blocks, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
+import {Answered, AskerListed, AskerMark, Blocks, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
   useCardGuards, WhyYou} from './tabs/Inbox.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -295,6 +295,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                 <OpenPane to={pane} isFinger />
                 {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
                 <Context text={ask.context} question={ask.question} />
+                <AskerListed item={item} />
                 {shots.map(name => (
                   <Shot key={name} ask={id} name={name} token={token} />
                 ))}

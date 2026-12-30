@@ -67,6 +67,14 @@ suite('a card that asks for a merge', {concurrency: availableParallelism()}, () 
         // The asker's options are text: no button has their words.
         await card.getByText('Yes, merge').waitFor();
         assert.equal(await card.getByRole('button', {name: /Yes, merge|^No$/}).count(), 0);
+        // On a phone the fixed foot has the answers alone: the list scrolls with the page.
+        const inFoot = await button(card, YES).evaluate(press => {
+          let foot = press.parentElement;
+          while (foot && !/auto|scroll/.test(getComputedStyle(foot).overflowY)) foot = foot.parentElement;
+          return !!foot?.textContent?.includes('The asker listed:');
+        });
+        if (width < 768) assert.equal(inFoot, false);
+        await card.getByText('The asker listed:').waitFor();
         await button(card, YES).click();
         await arrived(hub.posts, 1);
         assert.deepEqual(sent(hub), [[YES, true, undefined]]);
@@ -79,6 +87,7 @@ suite('a card that asks for a merge', {concurrency: availableParallelism()}, () 
       await button(card, 'Not yet…').click();
       await card.getByRole('textbox', {name: 'What should change?'}).fill('the phone page first');
       assert.equal(hub.posts.length, 0);
+      assert.equal(await button(card, 'Back').count(), 1);
       await settle(page);
       await button(card, 'Send with this note').click();
       await arrived(hub.posts, 1);

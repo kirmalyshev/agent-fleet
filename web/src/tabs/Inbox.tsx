@@ -368,28 +368,31 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
   );
 }
 
-/**
- * The two answers of a card that asks for a merge (#2898), in place of its options, which are text
- * to read here: no word of an option says that it is a yes.
- */
+/** The options of a card that asks for a merge, as text under its context (#2898): no word of an
+ *  option says that it is a yes. */
+export function AskerListed({item: {merge, ask}}: {item: Item}) {
+  const options = ask.options ?? [];
+  if (!merge || !options.length) return null;
+  const recommended = recommendedIndex(options, ask.recommendation);
+  return (
+    <VStack gap={0.5}>
+      <Text type="supporting" color="secondary" display="block">The asker listed:</Text>
+      {options.map((option, i) => (
+        <Line key={i} text={`- ${option}${i === recommended ? ' (recommended)' : ''}`} />
+      ))}
+    </VStack>
+  );
+}
+
+/** The two answers of a card that asks for a merge (#2898), in place of its options. */
 export function MergeChoice({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
   const {isMobile} = useAppShellMobile();
-  const {merge, ask} = item;
-  const options = ask.options ?? [];
+  const {merge} = item;
   if (!merge) return null;
   const size = isMobile ? 'lg' : 'md';
   const isDisabled = isUploading(kept.files);
-  const recommended = recommendedIndex(options, ask.recommendation);
   return (
     <VStack gap={3}>
-      {options.length > 0 && (
-        <VStack gap={0.5}>
-          <Text type="supporting" color="secondary" display="block">The asker listed:</Text>
-          {options.map((option, i) => (
-            <Line key={i} text={`- ${option}${i === recommended ? ' (recommended)' : ''}`} />
-          ))}
-        </VStack>
-      )}
       <HStack gap={3} vAlign="center" wrap="wrap">
         <Button label={APPROVE_MERGE} variant="primary" size={size} isDisabled={isDisabled} onClick={() => actions.approve(item)} />
         <span title={merge.head}>
@@ -438,7 +441,7 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
       />
       <Tick item={item} kept={kept} />
       <HStack gap={2} wrap="wrap">
-        <Button label="Back to the options" variant="ghost" onClick={() => setCard(item.id, {note: undefined})} />
+        <Button label={item.merge ? 'Back' : 'Back to the options'} variant="ghost" onClick={() => setCard(item.id, {note: undefined})} />
       </HStack>
     </VStack>
   );
@@ -666,6 +669,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
           {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
           {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
           <Context text={ask.context} question={ask.question} hasKey />
+          <AskerListed item={item} />
           {shots.length > 0 && (
             <VStack gap={3}>
               {shots.map(name => (

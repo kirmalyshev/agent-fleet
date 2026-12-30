@@ -248,6 +248,86 @@ mod tests {
         assert_eq!(found[0].yes, None);
     }
 
+    /// `hold` in the mode `ask` for `repo#pr` at `head`, with no carry to prove.
+    async fn held(state: &State, repo: &str, pr: u64, head: &str) -> Result<()> {
+        let machine = Config::default();
+        let cfg = of_base("[merge]\nmode = \"ask\"\n", &machine).unwrap();
+        let checkout = || -> Result<std::path::PathBuf> { panic!("no carry is asked for") };
+        let ask = Ask {
+            gh: "/no-gh",
+            repo,
+            pr,
+            sha: head,
+            allow_pin_rewind: None,
+            skip_review: None,
+            caller: None,
+            hub: None,
+            hub_now: None,
+            machine: &machine,
+            checkout: &checkout,
+            tick: std::time::Duration::ZERO,
+            gh_limit: std::time::Duration::from_secs(5),
+        };
+        let mut proven = HashSet::new();
+        hold(&ask, &cfg, Some(state), "main", head, &mut proven, &|_| {}).await
+    }
+
+    /// #2898: from the board's own route through the hub to the merge: `approve: true` on the
+    /// card passes, a "Not yet" refuses.
+    #[tokio::test]
+    async fn the_boards_answer_reaches_the_merge() {
+        let hub = crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(hub, "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let post = async |path: &str, body: serde_json::Value| {
+            let sent = http.post(format!("{base}{path}")).bearer_auth("tok");
+            let r = sent.json(&body).send().await.unwrap();
+            let status = r.status();
+            let said = r.text().await.unwrap();
+            assert!(status.is_success(), "{path}: {status} {said}");
+        };
+        let get = async |path: &str| {
+            let r = http.get(format!("{base}{path}")).bearer_auth("tok").send();
+            r.await.unwrap().json::<serde_json::Value>().await.unwrap()
+        };
+        for (pr, answer, approve) in [
+            (7, "Approve this merge", true),
+            (8, "Not yet \u{2014} the phone page first", false),
+        ] {
+            let raised = crate::event::Envelope::new(
+                crate::event::Actor {
+                    kind: crate::event::ActorKind::Agent,
+                    id: "agent:h/s/lead".into(),
+                },
+                "p",
+                serde_json::from_value::<crate::event::Known>(serde_json::json!({
+                    "type": "ask.raised",
+                    "data": {"question": format!("Merge o/r#{pr} at {HEAD}?"),
+                             "reference": format!("o/r#{pr}"), "rule": RULE},
+                }))
+                .unwrap(),
+            )
+            .task("task:p/1");
+            let id = raised.id.clone();
+            post("/events", serde_json::to_value(raised).unwrap()).await;
+            let board = get("/board").await;
+            let items = board["inbox"].as_array().unwrap();
+            let item = items.iter().find(|i| i["id"] == id.as_str()).unwrap();
+            assert_eq!(
+                item["merge"],
+                serde_json::json!({"repo": "o/r", "pr": pr, "head": HEAD})
+            );
+            let body = serde_json::json!({"ask": id, "answer": answer, "approve": approve});
+            post("/board/answer", body).await;
+            let state: State = serde_json::from_value(get("/state").await).unwrap();
+            let passes = held(&state, "o/r", pr, HEAD).await;
+            assert_eq!(passes.is_ok(), approve, "{passes:?}");
+        }
+    }
+
     /// #2898: the Inbox marks a card exactly where its approval passes the merge, and any other
     /// answer to it does not.
     #[tokio::test]
@@ -266,9 +346,6 @@ mod tests {
             format!("Merge {}?", HEAD.to_uppercase()),
             "Merge o/r#7 at 0123456?".to_string(),
         ];
-        let machine = Config::default();
-        let cfg = of_base("[merge]\nmode = \"ask\"\n", &machine).unwrap();
-        let checkout = || -> Result<std::path::PathBuf> { panic!("no carry is asked for") };
         let mut marked = 0;
         for reference in refs {
             for rule in rules {
@@ -295,26 +372,8 @@ mod tests {
                             // The pull request the mark names, else the one asked about.
                             let (repo, pr) =
                                 (mark.as_ref()).map_or(("o/r", 7), |m| (m.repo.as_str(), m.pr));
-                            let ask = Ask {
-                                gh: "/no-gh",
-                                repo,
-                                pr,
-                                sha: HEAD,
-                                allow_pin_rewind: None,
-                                skip_review: None,
-                                caller: None,
-                                hub: None,
-                                hub_now: None,
-                                machine: &machine,
-                                checkout: &checkout,
-                                tick: std::time::Duration::ZERO,
-                                gh_limit: std::time::Duration::from_secs(5),
-                            };
-                            let mut proven = HashSet::new();
                             let head = mark.as_ref().map_or(HEAD, |m| m.head.as_str());
-                            let passes =
-                                hold(&ask, &cfg, Some(&state), "main", head, &mut proven, &|_| {})
-                                    .await;
+                            let passes = held(&state, repo, pr, head).await;
                             assert_eq!(
                                 passes.is_ok(),
                                 mark.is_some() && approve,

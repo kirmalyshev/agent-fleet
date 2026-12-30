@@ -22,7 +22,7 @@ import {isUploading, plain} from '../attach.ts';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
 import {useGrowing} from '../useGrowing.ts';
-import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, MergeChoice, NoteBox, OnTheWay, Options, lateLine, manyReposOf, mergeAnswered, Name, useActions, useBoardTruth, Tick, WhyYou} from './Inbox.tsx';
+import {AskerListed, Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, MergeChoice, NoteBox, OnTheWay, Options, lateLine, manyReposOf, mergeAnswered, Name, useActions, useBoardTruth, Tick, WhyYou} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
 import {named} from '../team.ts';
 import {Members} from './marks.tsx';
@@ -147,6 +147,7 @@ function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: K
               {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
               {asker && <Small>{`Asked by ${asker}`}</Small>}
               <Context text={ask.context} question={ask.question} />
+              {item && <AskerListed item={item} />}
               {pictures > 0 && (
                 <Text display="block">
                   {plural(pictures, 'picture')}
