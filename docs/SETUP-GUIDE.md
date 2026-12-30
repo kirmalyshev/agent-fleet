@@ -216,8 +216,11 @@ It installs nothing and signs in nowhere.
 
 Other flags:
 
-- `--merges <ask|visible|leads|never>`: who says yes to merging a change that is ready. The person
-  chooses, never you; pass what they chose, and `ask` when they do not choose.
+- `--merges <ask|visible|leads|never>`: who says yes to merging a change that is ready. `ask`: the
+  person, every time. `visible`: the person for what users see, the agent that leads the work for the
+  rest. `leads`: that agent, always. `never`: the fleet merges nothing, people do. In each the
+  required checks must pass and another agent must have read the change. The person chooses, never
+  you. If they do not choose, pass `--merges ask`.
 - `--port <number>`: when another program has the usual port, 7710. Try `--port 7711`.
 - `--session <name>`: the herdr session (a named group of its windows) to use. For the only fleet
   on this computer, leave it out unless the person has one they want.

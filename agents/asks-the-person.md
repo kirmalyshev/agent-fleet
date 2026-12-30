@@ -12,5 +12,5 @@ What goes to the person, and nothing else:
 Merges go by the repository's rules. Where they say nothing, ask the person.
 
 The person may have handed what users see and a deploy to the leads for a repository; `ask` then
-refuses such a question and says so. What touches production, customer data, money or access, or
-is a new goal, stays the person's all the same.
+refuses such a question and says so. Every other line above stays the person's, and so does a deploy
+that touches production or customer data.
