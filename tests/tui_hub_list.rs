@@ -1,24 +1,24 @@
 //! `agent-fleet tui` with a list of hubs whose first is down (#2982), in a terminal of 80x24: only
 //! the app writes to its screen, and the dead address is not asked at each refresh.
 
-#[allow(dead_code)] // It starts no hub of the built binary.
 mod common;
 
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{FromRawFd as _, OwnedFd};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{ClosedHome as _, Watch};
+use common::{ClosedHome as _, HubSocket, Watch};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Hands each request's first line to `answer`, which gives the JSON to say or, for a hub that
 /// is down, nothing.
-fn serve(answer: impl Fn(&str) -> Option<&'static str> + Send + 'static) -> String {
+fn serve(answer: impl Fn(&str) -> Option<String> + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -82,25 +82,8 @@ fn terminal() -> (std::fs::File, OwnedFd) {
     }
 }
 
-#[test]
-fn a_dead_first_hub_leaves_the_screen_alone_and_is_asked_once() {
-    let home = tempfile::tempdir().unwrap();
-    let home = home.path();
-    std::fs::write(home.join("token"), "tok").unwrap();
-    let (asked, reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let (a, r) = (asked.clone(), reads.clone());
-    let down = serve(move |_| {
-        a.fetch_add(1, Ordering::SeqCst);
-        None
-    });
-    let up = serve(move |line| {
-        r.fetch_add(usize::from(line.contains(" /state ")), Ordering::SeqCst);
-        Some("{}")
-    });
-
-    let watch = Watch::new();
-    watch.folder(home);
-    let (mut master, slave) = terminal();
+/// The binary with `home` as its own, and nothing of a fleet the test may run under.
+fn fleet(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
     for (name, _) in std::env::vars_os() {
         let ours = ["AGENT_FLEET_", "HERDR_", "TMUX"];
@@ -110,8 +93,49 @@ fn a_dead_first_hub_leaves_the_screen_alone_and_is_asked_once() {
     }
     cmd.closed_home(home)
         .env("AGENT_FLEET_HOME", home)
-        .env("AGENT_FLEET_CONFIG_DIR", home.join("machine"))
-        .env("TERM", "xterm")
+        .env("AGENT_FLEET_CONFIG_DIR", home.join("machine"));
+    cmd
+}
+
+/// The state a hub of the built binary gives, so that the app can read it.
+fn state_of_a_hub(home: &Path, watch: &Watch) -> String {
+    std::fs::create_dir(home).unwrap();
+    let socket = HubSocket::new();
+    let addr = socket.addr.clone();
+    let mut hub = fleet(home);
+    hub.args(["hub", "--listen", &addr]);
+    watch.keep(socket.spawn(&mut hub, watch));
+    let hub = format!("http://{addr}");
+    let got = fleet(home)
+        .args(["--hub", &hub, "state", "--json"])
+        .output()
+        .unwrap();
+    assert!(got.status.success(), "{got:?}");
+    String::from_utf8(got.stdout).unwrap()
+}
+
+#[test]
+fn a_dead_first_hub_leaves_the_screen_alone_and_is_asked_once() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let watch = Watch::new();
+    watch.folder(home);
+    let state = state_of_a_hub(&home.join("hub"), &watch);
+    std::fs::write(home.join("token"), "tok").unwrap();
+    let (asked, reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (a, r) = (asked.clone(), reads.clone());
+    let down = serve(move |_| {
+        a.fetch_add(1, Ordering::SeqCst);
+        None
+    });
+    let up = serve(move |line| {
+        r.fetch_add(usize::from(line.contains(" /state ")), Ordering::SeqCst);
+        Some(state.clone())
+    });
+
+    let (mut master, slave) = terminal();
+    let mut cmd = fleet(home);
+    cmd.env("TERM", "xterm")
         .args(["--hub", &format!("{down},{up}"), "--token-file"])
         .arg(home.join("token"))
         .arg("tui")
@@ -143,7 +167,10 @@ fn a_dead_first_hub_leaves_the_screen_alone_and_is_asked_once() {
     reader.join().unwrap();
 
     let screen = screen();
-    assert!(screen.contains("agent-fleet"), "{screen}");
+    // "No question waits for you.": it read the state. One word, since what is on the screen
+    // already, a space too, is not written again.
+    assert!(screen.contains("waits"), "{screen}");
+    assert!(!screen.contains("cannot"), "{screen}");
     assert!(!screen.contains("now using hub"), "{screen}");
     assert_eq!(asked.load(Ordering::SeqCst), 1, "the dead address");
 }
