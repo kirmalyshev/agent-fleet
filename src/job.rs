@@ -23,6 +23,9 @@ const RESULT: &str = "result.json";
 /// How far the gate got (`merge::GateStep`), for the host that follows it.
 const STEP: &str = "step.json";
 const LOG: &str = "log";
+/// How much of a gate's log its merge repeats: less than the answer keeps (`cmdline::tail`), so
+/// what the host said before the gate is not cut off by it.
+const SAID: usize = 3072;
 
 /// What a job runs, written by the host before it starts it; only `joined` changes after that.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,7 +303,7 @@ pub(crate) async fn run(
             Seen::Done(done) => {
                 let log = tail(&dir);
                 if !log.is_empty() {
-                    say(log);
+                    say(crate::cmdline::tail_bytes(&log, SAID));
                 }
                 if let Some(lock) = done.update_first {
                     // Not an answer: the merge asked again starts a job of its own.
@@ -685,6 +688,23 @@ mod tests {
         let back: Spec = serde_json::from_str(&serde_json::to_string(&older).unwrap()).unwrap();
         assert!(back.serves("r1") && !back.serves("r2"));
         assert_eq!(back.joined, []);
+    }
+
+    #[tokio::test]
+    async fn a_long_gate_log_leaves_room_for_what_was_said_before_it() {
+        let data = tempfile::tempdir().unwrap();
+        let start = |d: &Path| {
+            std::fs::write(d.join(LOG), format!("{}END", "x".repeat(9000)))?;
+            sh(d, r#"echo '{}' > "$0/result.json""#)
+        };
+        let why = format!("the kept result is not taken: {}", "y".repeat(500));
+        let said = std::sync::Mutex::new(vec![why.clone()]);
+        let say = |l| said.lock().unwrap().push(l);
+        run(data.path(), &spec("r1"), &start, &say, &|_| {}, POLL)
+            .await
+            .unwrap();
+        let answer = crate::cmdline::tail(&said.into_inner().unwrap().join("\n"));
+        assert!(answer.starts_with(&why) && answer.ends_with("END"));
     }
 
     #[tokio::test]
