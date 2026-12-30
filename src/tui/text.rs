@@ -23,8 +23,15 @@ fn width(s: &str) -> usize {
     Span::raw(s).width()
 }
 
-/// `s` in at most `room` cells, "…" where it was cut.
+/// `s` on one line: a line end or a tab is a space. The screen drops them, and joins two words.
+pub(super) fn flat(s: &str) -> String {
+    s.replace("\r\n", " ")
+        .replace(|c: char| c.is_control(), " ")
+}
+
+/// `s` on one line in at most `room` cells, "…" where it was cut.
 pub(super) fn cut(s: &str, room: usize) -> String {
+    let s = &*flat(s);
     if width(s) <= room {
         return s.to_string();
     }

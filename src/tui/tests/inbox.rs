@@ -420,7 +420,10 @@ async fn words_stay_in_the_field_when_they_do_not_go_out() {
     keys(&mut app, &hub, "⎋⎋⏎w").await;
     assert!(drawn(&app, &hub, 80, 24).contains("Your words: Yearly, but larger█"));
     keys(&mut app, &hub, "⏎n").await;
-    assert_eq!(app.open.as_ref().unwrap().words, "Yearly, but larger");
+    assert_eq!(
+        app.open.as_ref().unwrap().words[&question::For::Own],
+        "Yearly, but larger"
+    );
     assert_eq!(hub[0].got().len(), 1);
 }
 
@@ -530,11 +533,11 @@ async fn only_what_is_typed_after_a_approves() {
     *hub[0].refuses.lock().unwrap() = Some(away().await);
     send(&mut app, &hub).await;
     keys(&mut app, &hub, "⎋⎋").await;
-    // From the list too; the words left in the field are asked back before they go.
-    app.drafts.clear();
-    keys(&mut app, &hub, "A⏎y").await;
-    assert!(question::sending(&app).is_none(), "an approval has words");
-    app.open.as_mut().unwrap().words.clear();
+    // From the list too. An approval has words, and none of those above are in its field.
+    keys(&mut app, &hub, "A").await;
+    assert!(drawn(&app, &hub, 80, 24).contains("Approve: █"));
+    keys(&mut app, &hub, "⏎").await;
+    assert!(matches!(step(&app), At::Writing(_)), "nothing to ask back");
     keys(&mut app, &hub, "yes, go⏎").await;
     let shown = drawn(&app, &hub, 80, 24);
     let want = "Approve, and tell prices-lead “yes, go”?   y approve   any other key do not send";
@@ -557,6 +560,205 @@ async fn only_what_is_typed_after_a_approves() {
         ("yes, go", true),
     ];
     assert_eq!(hub[0].got(), sent.map(|(t, yes)| (t.to_string(), yes)));
+}
+
+/// The field on the screen: its head and what is in it.
+fn field(app: &App, hub: &[Hub; 1]) -> String {
+    let shown = drawn(app, hub, 80, 24);
+    let line = shown.lines().find(|l| l.ends_with('█'));
+    line.unwrap_or_else(|| panic!("no field\n{shown}")).into()
+}
+
+/// Whatever was begun before, and however it ended, a field opens with its own words or none.
+#[tokio::test]
+async fn words_are_only_ever_in_the_field_they_were_typed_for() {
+    const ALL: [(&str, &str); 4] = [
+        ("w", "Your words: "),
+        ("A", "Approve: "),
+        ("3", "Something else: "),
+        ("2", "Other: "),
+    ];
+    let raised = || {
+        let options = [
+            "First",
+            "Other — say what",
+            "Something else — say what to change",
+        ];
+        let two = [PLAN, BUTTON].map(|q| Known::AskRaised(ask(q, &options)));
+        let events = two.map(|body| event("prices-lead", 5, body, None));
+        Hub::new(State::fold(&events))
+    };
+    let lost = || {
+        anyhow::Error::from(crate::client::Refused {
+            status: reqwest::StatusCode::BAD_GATEWAY,
+            message: String::new(),
+        })
+    };
+    let refused = || {
+        anyhow::Error::from(crate::client::Refused {
+            status: reqwest::StatusCode::CONFLICT,
+            message: "it is passed on".into(),
+        })
+    };
+    for (key, head) in ALL {
+        // Left with Esc; asked back and not sent; refused; the reply lost.
+        for end in ["esc", "no", "refused", "lost"] {
+            let hub = raised();
+            let mut app = App::new();
+            refresh(&mut app, &hub).await;
+            let first = app.chosen().unwrap();
+            keys(&mut app, &hub, &format!("⏎{key}no, wait")).await;
+            match end {
+                "esc" => {}
+                "no" => keys(&mut app, &hub, "⏎x").await,
+                _ => {
+                    keys(&mut app, &hub, "⏎y").await;
+                    let e = if end == "lost" { lost() } else { refused() };
+                    *hub[0].refuses.lock().unwrap() = Some(e);
+                    send(&mut app, &hub).await;
+                }
+            }
+            assert_eq!(field(&app, &hub), format!("{head}no, wait█"), "{end}");
+            for back in ["⎋", "⎋⎋⏎"] {
+                keys(&mut app, &hub, back).await;
+                for (other, its) in ALL {
+                    let own = if other == key { "no, wait" } else { "" };
+                    keys(&mut app, &hub, other).await;
+                    let at = format!("{key} {end} {back} {other}");
+                    assert_eq!(field(&app, &hub), format!("{its}{own}█"), "{at}");
+                    // Nothing to ask back, so a y is only a letter in the field.
+                    if other != key {
+                        keys(&mut app, &hub, "⏎").await;
+                        assert!(matches!(step(&app), At::Writing(_)), "{at}");
+                    }
+                    keys(&mut app, &hub, "⎋").await;
+                }
+                keys(&mut app, &hub, key).await;
+            }
+            // `A` on the list opens the same field.
+            keys(&mut app, &hub, "⎋⎋A").await;
+            let own = if key == "A" { "no, wait" } else { "" };
+            assert_eq!(field(&app, &hub), format!("Approve: {own}█"), "{key} {end}");
+            // Another question has none of them.
+            keys(&mut app, &hub, "⎋nA").await;
+            assert_ne!(app.open.as_ref().unwrap().item.id, first);
+            assert_eq!(field(&app, &hub), "Approve: █");
+            let approved = hub[0].got().iter().any(|(_, yes)| *yes);
+            let meant = key == "A" && matches!(end, "refused" | "lost");
+            assert_eq!(approved, meant, "{key} {end}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn under_all_the_instance_is_named_where_an_answer_is_asked_back_and_sent() {
+    let (mut app, hub) = started().await;
+    let line = |app: &App, want: &str| {
+        let shown = drawn(app, &hub, 120, 40);
+        assert!(shown.contains(&format!("\n{want}")), "{want}\n{shown}");
+    };
+    app.instances = ["demo", "night"]
+        .map(|name| Summary {
+            name: name.into(),
+            text: String::new(),
+            style: Style::new(),
+            busy: vec![],
+        })
+        .into();
+    keys(&mut app, &hub, "⏎Ayes").await;
+    line(&app, "demo: Approve: yes█");
+    keys(&mut app, &hub, "⏎").await;
+    line(&app, "demo: Approve, and tell prices-lead “yes”?");
+    keys(&mut app, &hub, "n⎋1").await;
+    line(&app, "demo: Send “Yearly first” to prices-lead?");
+    keys(&mut app, &hub, "y").await;
+    line(&app, "demo: Sending to prices-lead …");
+    *hub[0].refuses.lock().unwrap() = Some(away().await);
+    send(&mut app, &hub).await;
+    line(&app, "demo: Not sent: the fleet cannot be reached.");
+    keys(&mut app, &hub, "1y").await;
+    send(&mut app, &hub).await;
+    line(&app, "demo: Sent to prices-lead.");
+}
+
+#[tokio::test]
+async fn options_with_one_label_are_asked_back_whole_and_line_ends_are_spaces() {
+    let asked = AskRaised {
+        rule: Some("product\nchoice".into()),
+        why: Some("It is\r\nseen".into()),
+        ..ask(
+            "First line\nsecond line",
+            &["Yes — merge A", "Yes — merge\nB", "No — wait"],
+        )
+    };
+    let hub = Hub::new(State::fold(&[event(
+        "prices-lead",
+        5,
+        Known::AskRaised(asked),
+        None,
+    )]));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    keys(&mut app, &hub, "⏎").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    for want in [
+        "First line second line",
+        "2  Yes · merge B",
+        "Why you: product choice. It is seen",
+    ] {
+        assert!(shown.contains(want), "{want}\n{shown}");
+    }
+    for (key, want) in [
+        ("1", "Send “Yes — merge A” to prices-lead?"),
+        ("2", "Send “Yes — merge B” to prices-lead?"),
+        ("3", "Send “No” to prices-lead?"),
+    ] {
+        keys(&mut app, &hub, key).await;
+        let shown = drawn(&app, &hub, 80, 24);
+        assert!(shown.contains(want), "{want}\n{shown}");
+        keys(&mut app, &hub, "n").await;
+    }
+    // What goes out is the option as the asker wrote it.
+    keys(&mut app, &hub, "2y").await;
+    let (_, sent) = question::sending(&app).unwrap();
+    assert_eq!(sent.text, "Yes — merge\nB");
+}
+
+/// At every size either all of what is asked back is on the screen, or `y` sends nothing.
+#[tokio::test]
+async fn y_sends_only_what_can_be_read() {
+    let long = "word ".repeat(60);
+    for (typed, said) in [("1", "Yearly first"), (&*format!("w{long}⏎"), long.trim())] {
+        let (mut some, mut none) = (0, 0);
+        for w in [12, 20, 40, 80, 200] {
+            for h in 1..=24 {
+                let (mut app, hub) = started().await;
+                keys(&mut app, &hub, &format!("⏎{typed}")).await;
+                let shown = drawn(&app, &hub, w, h);
+                let flat = shown.split_whitespace().collect::<String>();
+                let whole = format!("Send“{said}”toprices-lead?ysend").replace(' ', "");
+                let read = flat.contains(&whole);
+                keys(&mut app, &hub, "y").await;
+                let goes = question::sending(&app).is_some();
+                assert_eq!(goes, read, "{w}x{h}\n{shown}");
+                if goes {
+                    some += 1
+                } else {
+                    none += 1
+                }
+                if !goes {
+                    assert!(matches!(step(&app), At::Asking(_)), "a larger window helps");
+                }
+            }
+        }
+        assert!(some > 0 && none > 0, "{some} {none}");
+        // Usual sizes have room.
+        let (mut app, hub) = started().await;
+        keys(&mut app, &hub, &format!("⏎{typed}")).await;
+        drawn(&app, &hub, 80, 24);
+        keys(&mut app, &hub, "y").await;
+        assert!(question::sending(&app).is_some());
+    }
 }
 
 #[tokio::test]
@@ -815,7 +1017,8 @@ async fn a_line_end_in_pasted_words_sends_nothing() {
     keys(&mut app, &hub, "⏎w").await;
     question::paste(&mut app, "one\ny\r\ntwo");
     assert!(matches!(step(&app), At::Writing(_)));
-    assert_eq!(app.open.as_ref().unwrap().words, "one y two");
+    let words = &app.open.as_ref().unwrap().words;
+    assert_eq!(words[&question::For::Own], "one y two");
 }
 
 /// The transition table: from each step, the moves it takes; every other is refused.
