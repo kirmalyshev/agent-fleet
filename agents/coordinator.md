@@ -296,7 +296,7 @@ The question is at most 300 characters: the facts go in `--context`, the choices
 why it applies here; without both nothing is raised. The rule is one of these names:
 money; access or login; sending or publishing outside; personal or customer data; fleet settings or
 guards; deleting or irreversible; closing an agent by hand; merge approval; deploy or shared
-environment; a step only you can do; product choice; my lead cannot decide this; other. "You" is
+environment; a step only you can do; new goal; product choice; my lead cannot decide this; other. "You" is
 the operator. Two fit: take the one that stands first. None fits, or you are not sure: other.
 Another name raises nothing and prints the list and the command to run again; the question stays
 the operator's.

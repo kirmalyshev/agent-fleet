@@ -195,6 +195,7 @@ const fn chat_rule(name: &'static str, means: &'static str) -> Rule {
     }
 }
 
+const NEW_GOAL: &str = "new goal";
 const PRODUCT_CHOICE: &str = "product choice";
 const LEAD_CANNOT: &str = "my lead cannot decide this";
 
@@ -202,7 +203,7 @@ const LEAD_CANNOT: &str = "my lead cannot decide this";
 pub const OTHER: &str = "other";
 
 /// Every name `ask` takes (#2725), the stricter first.
-const RULES: [Rule; 13] = [
+const RULES: [Rule; 14] = [
     rule("money", "a price, a purchase, a subscription, paid use"),
     rule("access or login", "a key, a right, an account, a sign-in"),
     rule(
@@ -237,6 +238,7 @@ const RULES: [Rule; 13] = [
         "a step only you can do",
         "what only the operator's own hands can do: a command as root, a press on their device",
     ),
+    rule(NEW_GOAL, "the yes to a new goal, its words, and its end"),
     chat_rule(
         PRODUCT_CHOICE,
         "what users see, what to build, how it looks, its name; never access, guards, money, publishing or deleting",
@@ -472,7 +474,7 @@ pub fn refusal(row: &Row) -> String {
     };
     // What to build is a product choice, and that is the lead's here.
     if row.handed_rules.contains(&PRODUCT_CHOICE) {
-        still.push(format!("a new goal --rule \"{LEAD_CANNOT}\""));
+        still.push(format!("a new goal --rule \"{NEW_GOAL}\""));
     }
     let still = match still.is_empty() {
         true => String::new(),
@@ -757,6 +759,7 @@ mod tests {
                 "merge approval",
                 "deploy or shared environment",
                 "a step only you can do",
+                "new goal",
                 "product choice",
                 "my lead cannot decide this",
                 "other",
@@ -960,7 +963,7 @@ mod tests {
                 "other",
             ];
             let expected = match row.key {
-                Some("user_sees") => [&press[..], &["my lead cannot decide this"]].concat(),
+                Some("user_sees") => [&press[..], &["new goal"]].concat(),
                 Some("deploy") => press.to_vec(),
                 _ => vec![],
             };
