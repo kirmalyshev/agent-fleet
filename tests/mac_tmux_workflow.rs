@@ -127,6 +127,7 @@ fn the_script_runs_every_file_with_a_live_tmux_test() {
         ("src/host/presence.rs", " lost_server_tests::"),
         ("src/hub/panes/tests/tmux.rs", " tmux "),
         ("src/mux/tmux.rs", " tmux "),
+        ("src/mux/tmux/view.rs", " tmux "),
         ("src/retire/mux_left/tests.rs", " retire::mux_left::"),
         ("src/standin.rs", " standin::"),
         ("tests/dev_env.rs", "--test dev_env"),
