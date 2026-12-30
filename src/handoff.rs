@@ -27,6 +27,9 @@ pub enum Why {
     /// The implementer was released at READY (#566) and a review of its PR found work: the fix
     /// agent continues in its tree. Read by every build before any writer writes it.
     Release,
+    /// It keeps asking for permissions and continues at a wider level (#2894). Read by every
+    /// build before any writer writes it.
+    Wider,
 }
 
 /// Whose name the replacement runs under (#1356).
@@ -275,6 +278,12 @@ mod tests {
 
     fn at() -> chrono::DateTime<Utc> {
         Utc::now()
+    }
+
+    #[test]
+    fn a_wider_handoff_is_read_before_anything_writes_it() {
+        let why: Why = serde_json::from_str("\"wider\"").unwrap();
+        assert_eq!(why, Why::Wider);
     }
 
     fn request(spawn: &str, why: Why) -> Input {

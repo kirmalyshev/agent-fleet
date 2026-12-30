@@ -682,7 +682,9 @@ that fails or cannot be read keeps the tree:
 The whole directory goes, ignored files such as `.env` included; the branch stays (`dev clean`
 deletes it when it is finished). `dev ls` says `keep: goes in <time>` for a tree only the idle time
 keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and the sweep name it
-with its size and the reason. A process whose files cannot be read (the fleet's own daemons,
+with its size and the reason. So is one with a change `git status` does not show, as git was told
+not to look at the file (`git update-index --assume-unchanged` or `--skip-worktree`); a file a
+sparse checkout left out is no change. A process whose files cannot be read (the fleet's own daemons,
 `ssh-agent`) keeps a tree only when its command line names it; the removal then logs those pids.
 
 ### Give a repository a check
@@ -837,6 +839,12 @@ keeps a finished tree for files it cannot read (`missing`). Two daily runs in a 
 on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordinator starts that
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
+
+Every removal of a worktree also looks at the files git was told not to look at
+(`git update-index --assume-unchanged` or `--skip-worktree`). A change in one is shown and stashed
+like any other. After `--decide=delete` the tree goes, but what `git status` did not show is saved
+as a patch first, and the answer names the files and the patch; where that patch cannot be made the
+tree stays. Nothing removes a saved patch.
 
 A saved patch begins with a line naming the tree it came from (`git apply` skips it). A retire
 that finds the tree already gone names the patches with its line, written since the spawn, and a
