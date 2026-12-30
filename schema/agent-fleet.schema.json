@@ -269,7 +269,7 @@
               "type": "string"
             },
             "signal": {
-              "description": "What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,\n`question`, `asked` (the tool a permission is asked for), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,\n`turn_end`.",
+              "description": "What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,\n`question`, `asked` (the tool a permission is asked for), `sandbox` (why it has none; no `detail`: it has one), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,\n`turn_end`.",
               "type": "string"
             }
           },
@@ -12144,6 +12144,28 @@
             }
           ]
         },
+        "NoSandbox": {
+          "description": "The last start on a host that asked for a sandbox it did not get (#2890).",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "why": {
+              "description": "The program's own words.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "why",
+            "at"
+          ],
+          "type": "object"
+        },
         "Notice": {
           "description": "One notice sent for a never-started agent.",
           "properties": {
@@ -12610,6 +12632,11 @@
             "told": {
               "default": false,
               "description": "A tell of this life went out.",
+              "type": "boolean"
+            },
+            "unsandboxed": {
+              "default": false,
+              "description": "It asked for a sandbox it did not get, so it asks at each command (#2890).",
               "type": "boolean"
             }
           },
@@ -13403,6 +13430,24 @@
         "PromptSaid": {
           "description": "What an up agent was given to do since it last rested, as far as the log says.",
           "properties": {
+            "before_up": {
+              "description": "Its turn or prompt, and since when, that a re-up of the same life wrote over with a\nrest (#2924): the next report is judged against it.",
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/AgentState"
+                },
+                {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              ],
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "began": {
               "description": "When its turn began: where work followed a rest, not where it followed a prompt.",
               "format": "date-time",
@@ -17655,6 +17700,13 @@
           },
           "default": {},
           "description": "Each up agent's never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold\n-> Reported`, or terminal `Started`), keyed by full agent id and guarded by its `agent.up`\nsession. `crate::stall::next_never_started` is its only transition table (#659).",
+          "type": "object"
+        },
+        "no_sandbox": {
+          "additionalProperties": {
+            "$ref": "#/$defs/NoSandbox"
+          },
+          "description": "Per host, the last start that asked for a sandbox it did not get (#2890).",
           "type": "object"
         },
         "numbers_apart": {

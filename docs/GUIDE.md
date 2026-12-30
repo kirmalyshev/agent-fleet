@@ -1580,15 +1580,21 @@ show each tell twice.
   **What it does not see:** sending and paying (a mail, a message, a paid or foreign service is an
   ordinary command to it); what a script, a `make`, `npm` or `just` target or a build deletes or
   pushes; `python -c`, `node -e` and other languages; git and shell aliases, functions, a command
-  name from a variable, text piped to `sh`, a here-document fed to a shell or a `$(…)` inside one; `>` over a file,
-  `Write` and `Edit`, `mv`, `truncate`, `dd`, `git checkout` and `git restore`;
+  name from a variable, text piped to `sh`, a here-document fed to a shell or a `$(…)` inside
+  one; a command behind a runner it does not know (`parallel rm`, `flock`, `su -c`,
+  `docker exec c rm -rf /x`); what another tool deletes in its own place (`docker volume rm`,
+  `kubectl delete`, `aws s3 rm`, `terraform destroy`, `psql -c "drop table x"`); `>` over a file,
+  `Write` and `Edit`, `mv`, `truncate`, `dd`, `git rm`, `git checkout` and `git restore`;
   `git stash pop` (the stash is shared, so it can take another agent's), `git branch -M` and `-f`,
   `git update-ref -d`, `git gc --prune`, `git reflog expire`, `rsync --remove-source-files`;
   other `gh` writes (`secret set`, `workflow run`, `release create`, `repo edit`,
   `pr close --delete-branch`); another forge client, `curl`, the web or an MCP tool; a `cd` that
   fails at run time or happens inside a function. A hook that runs past its time limit passes,
   and the agent can edit the settings file that names it. It guards against a slip, not against an
-  agent that wants round it.
+  agent that wants round it. A comment that itself spells a refused command is refused too.
+- An Antigravity profile with `--mode auto` needs a terminal sandbox. Where the host has none,
+  the agent runs and asks at each command: its lead is told why, and `doctor` names the host
+  until a later start has one. The fleet changes no system setting.
 - Antigravity gets `hook bash` from the fleet: a spawn writes a plugin of the fleet's,
   `.agents/plugins/agent-fleet/`, into the agent's worktree and keeps that folder out of git. It
   asks about `run_command` and the keys sent to a running command, and whatever keeps it from
@@ -1863,11 +1869,12 @@ background session writes under the coordinator's name, and says so at once:
 look with `claude agents`, end it or let it finish, and rotate again.
 
 Where a rotation or a move ends with the old session not proved ended, the fleet notes it, and no
-coordinator is started while it may still run: not by `setup`, by `coordinator claude`, by the
-comeback after a restart or by a spawn of the root. The refusal names what runs and the command
-that ends it; once that is done, the next start goes through. A note that stays wrong, such as one
-a newer Claude Code can no longer answer for, is taken off by a person in their own terminal with
-`agent-fleet coordinator forget`; an agent is refused it. `doctor` shows the note while it stands.
+coordinator is started while it may still run: not by `setup`, by `coordinator claude`, by
+`coordinator move --to t3code`, by the comeback after a restart or by a spawn of the root. The
+refusal names what runs and the command that ends it; once that is done, the next start goes
+through. A note that stays wrong, such as one a newer Claude Code can no longer answer for, is
+taken off by a person in their own terminal with `agent-fleet coordinator forget`; an agent is
+refused it. `doctor` shows the note while it stands.
 The host also notes the session while the coordinator sits, so one you send to the background
 yourself (`←`, `/background`) is noted too, at the latest 15 s after its conversation began. Where the records of such a note cannot
 be read, as after an update of Claude Code, it stops no start, and `doctor` says so.

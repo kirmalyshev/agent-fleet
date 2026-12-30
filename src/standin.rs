@@ -389,11 +389,14 @@ pub(crate) mod stage {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
+    use crate::test_watch::short_dir;
+
     pub const ME: &str = "agent:h/s/me";
 
     pub struct Stage {
-        /// Ends the server, however the test ends. Before `dir`: the socket is in it.
+        /// Ends the server, however the test ends. Before the folders: the socket is in them.
         _watch: crate::test_watch::Watch,
+        _short: tempfile::TempDir,
         pub dir: tempfile::TempDir,
         pub scratch: PathBuf,
         pub tree: PathBuf,
@@ -474,14 +477,16 @@ pub(crate) mod stage {
         }
         let script = scratch.join("agent.sh");
         crate::write_script(&script, "while :; do sleep 600; done\n");
-        let socket = if outside {
-            root.join("t.sock")
-        } else {
-            scratch.join("t.sock")
-        };
+        // The socket is in the scratch, or outside it, and tmux reaches it by a short link: the
+        // proof reads where the link leads.
+        let short = short_dir();
+        let link = short.path().join("s");
+        std::os::unix::fs::symlink(if outside { &root } else { &scratch }, &link).unwrap();
+        let socket = link.join("t.sock");
         let watch = crate::test_watch::Watch::new();
         watch.tmux(&socket);
         watch.folder(&root);
+        watch.folder(short.path());
         let run = format!("exec '{}' '{}'", program.display(), script.display());
         let out = Command::new("tmux")
             .env_clear()
@@ -512,6 +517,7 @@ pub(crate) mod stage {
             server,
             stand_in,
             _watch: watch,
+            _short: short,
         }
     }
 }
@@ -520,6 +526,7 @@ pub(crate) mod stage {
 mod tests {
     use super::stage::{ME, Stage, has_tmux, stage, stage_with, tmux, until};
     use super::*;
+    use crate::test_watch::short_dir;
 
     fn owner<'a>(s: &Stage, state: &'a State) -> Owner<'a> {
         Owner {
@@ -644,7 +651,8 @@ mod tests {
     /// A trial as #2571 had it: the program's file is not in the scratch. Its server carries the
     /// mark `job`, works in the scratch and, unless `outside`, listens there.
     fn trial(job: &str, outside: bool) -> (tempfile::TempDir, Stage) {
-        let dir = tempfile::tempdir().unwrap();
+        // Short: a trial's server is asked by the path its socket really has.
+        let dir = short_dir();
         let scratch = dir.path().to_path_buf();
         let env = [("AGENT_FLEET_JOB", job)];
         (dir, stage_with(Some(scratch), true, outside, &env))
@@ -745,7 +753,7 @@ mod tests {
         if !has_tmux() {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = short_dir();
         let socket = dir.path().join("t.sock");
         let _silent = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let asked = Instant::now();

@@ -6,7 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use super::hook::{SHELLS, base, commands, resolved, ssh_line, stripped};
+use super::hook::{
+    Hash, SHELLS, WRAPPERS, base, comment_starts, reading, resolved, ssh_line, stripped,
+};
 
 /// The mark the fleet's own start puts in the agent's environment. A command the agent runs
 /// cannot change what its hook, a child of claude, reads.
@@ -54,7 +56,12 @@ pub(crate) fn refusal(
         }
     }
     let cwd = v["cwd"].as_str().and_then(|c| resolved(Path::new(c)));
-    Judge::new(env, git).line_refusal(line, cwd)
+    // Where a comment starts is the shell's to say, so a line with a `#` is judged in each
+    // reading, by itself: the folder and the branch of one say nothing of another.
+    let hows = [Hash::Known, Hash::Comment, Hash::Word];
+    let hows = &hows[..if line.contains('#') { 3 } else { 1 }];
+    hows.iter()
+        .find_map(|&how| Judge::new(env, git, how).line_refusal(line, cwd.clone()))
 }
 
 /// Whether the fleet's start marked the agent this hook runs for.
@@ -87,6 +94,7 @@ const MATCHES: usize = 10_000;
 struct Read {
     line: String,
     inner: Vec<String>,
+    how: Hash,
 }
 
 fn is_name(s: &str) -> bool {
@@ -135,11 +143,13 @@ fn bodies(c: &[char], mut i: usize, ends: &mut Vec<String>, out: &mut String) ->
 /// where that stands.
 fn read(c: &[char], mut i: usize, until: Option<char>, r: &mut Read) -> usize {
     let (mut quoted, mut depth, mut ends) = (false, 0u32, Vec::new());
-    let mut start = true;
+    let mut prev = None;
+    // Parentheses deep in `((…))`, and whether a `[[` is open: neither holds a comment.
+    let (mut arith, mut testing) = (0u32, false);
     while i < c.len() {
         let ch = c[i];
         let next = c.get(i + 1).copied();
-        let at_start = std::mem::replace(&mut start, false);
+        let before = prev.replace(ch);
         match ch {
             '\\' => {
                 r.line.push(ch);
@@ -159,16 +169,45 @@ fn read(c: &[char], mut i: usize, until: Option<char>, r: &mut Read) -> usize {
             '"' => quoted = !quoted,
             _ if quoted => {}
             '\'' => {
-                let n = c[i + 1..].iter().position(|&x| x == '\'');
-                let n = n.map_or(c.len(), |n| i + 1 + n + 1);
-                r.line.extend(&c[i..n.min(c.len())]);
-                i = n;
-                continue;
-            }
-            '#' if at_start => {
-                while i < c.len() && c[i] != '\n' {
-                    i += 1;
+                // One that is never closed quotes nothing, as in `reading`.
+                if let Some(n) = c[i + 1..].iter().position(|&x| x == '\'') {
+                    r.line.extend(&c[i..i + n + 2]);
+                    i += n + 2;
+                    continue;
                 }
+            }
+            '#' if comment_starts(before) || (r.how == Hash::Comment && before == Some('}')) => {
+                match r.how {
+                    // No comment, or one whose words are no arguments of what stands before it:
+                    // they are judged as commands of their own.
+                    Hash::Word => {
+                        r.line.push(';');
+                        i += 1;
+                        continue;
+                    }
+                    Hash::Known if arith > 0 || testing => {}
+                    _ => {
+                        while i < c.len()
+                            && c[i] != '\n'
+                            && until.is_none_or(|u| u != '`' || c[i] != u)
+                        {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+            '[' if next == Some('[')
+                && comment_starts(before)
+                && c.get(i + 2).is_some_and(|c| c.is_whitespace()) =>
+            {
+                testing = true;
+            }
+            ']' if next == Some(']') => testing = false,
+            // A shift, no here-document.
+            '<' if next == Some('<') && arith > 0 => {
+                r.line.push(' ');
+                i += 2;
                 continue;
             }
             '<' if next == Some('<') && c.get(i + 2) != Some(&'<') => {
@@ -188,9 +227,16 @@ fn read(c: &[char], mut i: usize, until: Option<char>, r: &mut Read) -> usize {
                 } else {
                     depth.saturating_sub(1)
                 };
+                // The one before it is `$((`'s first.
+                let second = i > 0 && c[i - 1] == '(';
+                if ch == ')' {
+                    arith = arith.saturating_sub(1);
+                } else if arith > 0 || next == Some('(') || second {
+                    arith += 1;
+                }
                 let mark = if ch == '(' { OPEN } else { CLOSE };
                 r.line.push_str(&format!(";{mark};"));
-                (i, start) = (i + 1, true);
+                i += 1;
                 continue;
             }
             '{' if next == Some('}') => {
@@ -211,10 +257,10 @@ fn read(c: &[char], mut i: usize, until: Option<char>, r: &mut Read) -> usize {
             '\n' if !ends.is_empty() => {
                 r.line.push(ch);
                 i = bodies(c, i + 1, &mut ends, &mut r.line);
-                start = true;
+                testing = false;
                 continue;
             }
-            ' ' | '\t' | '\n' | ';' | '&' | '|' => start = true,
+            '\n' => testing = false,
             _ => {}
         }
         r.line.push(ch);
@@ -228,6 +274,7 @@ fn substitution(c: &[char], i: usize, until: char, r: &mut Read) -> usize {
     let mut inner = Read {
         line: String::new(),
         inner: Vec::new(),
+        how: r.how,
     };
     let end = read(c, i, Some(until), &mut inner);
     r.inner.push(c[i.min(end)..end].iter().collect());
@@ -250,6 +297,11 @@ fn dollar(c: &[char], i: usize, r: &mut Read) -> usize {
             let name: String = c[i + 2..end.min(c.len())].iter().collect();
             if is_name(&name) {
                 var(&name);
+            } else if name.contains("$(") || name.contains('`') {
+                let end = braced(c, i + 2);
+                r.inner.push(c[i + 2..end.min(c.len())].iter().collect());
+                r.line.push(SUB);
+                return end + 1;
             } else {
                 r.line.push(UNREAD);
             }
@@ -278,11 +330,12 @@ fn dollar(c: &[char], i: usize, r: &mut Read) -> usize {
     }
 }
 
-fn read_line(line: &str) -> Read {
+fn read_line(line: &str, how: Hash) -> Read {
     let c: Vec<char> = line.chars().collect();
     let mut r = Read {
         line: String::new(),
         inner: Vec::new(),
+        how,
     };
     read(&c, 0, None, &mut r);
     r
@@ -345,10 +398,11 @@ struct Judge<'a> {
     git_at: Vec<String>,
     /// How many deletes were met, so a `find` knows whether its `-exec` is one.
     deletes: usize,
+    how: Hash,
 }
 
 impl<'a> Judge<'a> {
-    fn new(env: &'a dyn Fn(&str) -> Option<String>, run_git: &'a Git) -> Self {
+    fn new(env: &'a dyn Fn(&str) -> Option<String>, run_git: &'a Git, how: Hash) -> Self {
         let dir = |k: &str| {
             let v = env(k).filter(|v| Path::new(v).is_absolute())?;
             resolved(Path::new(&v))
@@ -374,6 +428,7 @@ impl<'a> Judge<'a> {
             anew: Vec::new(),
             git_at: Vec::new(),
             deletes: 0,
+            how,
         }
     }
 
@@ -391,8 +446,8 @@ impl<'a> Judge<'a> {
         if depth > 4 {
             return;
         }
-        let r = read_line(line);
-        for words in commands(&r.line) {
+        let r = read_line(line, self.how);
+        for words in reading(&r.line, Hash::Word) {
             let (assigns, w) = stripped(&words);
             let first = w.first().map_or("", |f| base(f));
             let sets = matches!(
@@ -447,10 +502,10 @@ impl<'a> Judge<'a> {
                 &[line.to_string()],
             );
         }
-        let r = read_line(line);
+        let r = read_line(line, self.how);
         let mut inner = r.inner.iter();
         let mut outer = Vec::new();
-        for words in commands(&r.line) {
+        for words in reading(&r.line, Hash::Word) {
             let held = words.iter().map(|w| w.matches(SUB).count()).sum();
             for line in inner.by_ref().take(held) {
                 self.line(line, depth + 1, at.clone())?;
@@ -470,16 +525,14 @@ impl<'a> Judge<'a> {
 
     fn command(&mut self, words: &[String], depth: u32, at: &mut At) -> Judged {
         let (_, w) = stripped(words);
+        let wrappers = &words[..words.len() - w.len()];
+        let mut here = At {
+            piped: at.piped || wrappers.iter().any(|x| base(x) == "xargs"),
+            ..at.clone()
+        };
+        self.wrapped(wrappers, words, &mut here)?;
         let Some(first) = w.first().map(|s| base(s)) else {
             return Ok(());
-        };
-        let piped = at.piped
-            || words[..words.len() - w.len()]
-                .iter()
-                .any(|x| base(x) == "xargs");
-        let here = At {
-            piped,
-            ..at.clone()
         };
         match first {
             "cd" | "pushd" => at.cwd = self.cd(&w[1..], at),
@@ -504,6 +557,70 @@ impl<'a> Judge<'a> {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Follows `env -C`, `sudo -D` and `sudo -i`, which run the command in another folder.
+    fn wrapped(&self, wrappers: &[String], words: &[String], at: &mut At) -> Judged {
+        let (mut by, mut args) = ("", wrappers.iter());
+        while let Some(a) = args.next() {
+            if WRAPPERS.contains(&base(a)) {
+                by = base(a);
+                continue;
+            }
+            // The option that names the folder, those that take another value.
+            let (folder, valued) = match by {
+                "env" => ('C', "ua"),
+                "sudo" => ('D', "ughpCRTUrt"),
+                _ => continue,
+            };
+            let mut to = None;
+            if let Some(long) = a.strip_prefix("--") {
+                let (name, value) = long
+                    .split_once('=')
+                    .map_or((long, None), |(n, v)| (n, Some(v)));
+                let is = |option: &str| !name.is_empty() && option.starts_with(name);
+                if by == "env" && is("split-string") {
+                    return unreadable(words);
+                }
+                if by == "sudo" && is("login") {
+                    at.cwd = None;
+                } else if is("chdir") {
+                    to = Some(value.unwrap_or_default());
+                }
+                if to == Some("") && name == "chdir" {
+                    to = args.next().map(String::as_str);
+                }
+            } else if let Some(cluster) = a.strip_prefix('-') {
+                for (n, c) in cluster.char_indices() {
+                    if by == "env" && c == 'S' {
+                        return unreadable(words);
+                    }
+                    if by == "sudo" && c == 'i' {
+                        at.cwd = None;
+                    } else if c == folder {
+                        to = Some(&cluster[n + 1..]);
+                        if cluster.len() == 1 {
+                            to = args.next().map(String::as_str);
+                        }
+                        break;
+                    } else if valued.contains(c) {
+                        break;
+                    }
+                }
+            }
+            let Some(to) = to else { continue };
+            // Its value is the next word, which was taken for the command.
+            if to.is_empty() {
+                return unreadable(words);
+            }
+            at.cwd = self.cd(&[to.to_string()], at);
+            // The shell says `$PWD` before the folder changes.
+            let pwd = format!("{VAR}PWD{VAR}");
+            if words.iter().any(|w| w.contains(&pwd)) {
+                at.cwd = None;
+            }
         }
         Ok(())
     }
@@ -870,8 +987,9 @@ impl<'a> Judge<'a> {
                 return self.may_go(tree, true, w, &at);
             }
             "branch" => {
-                let delete = short('d') || has("--delete");
-                if short('D') || (delete && (short('f') || has("--force"))) {
+                let delete = short('d') || rest.iter().any(|a| begins(a, "--delete"));
+                let force = short('f') || rest.iter().any(|a| begins(a, "--force"));
+                if short('D') || (delete && force) {
                     return no(
                         "deleting a branch by force",
                         "git branch -d, and where git refuses that, leaving the branch",
@@ -901,6 +1019,15 @@ impl<'a> Judge<'a> {
         branch: &Option<Option<String>>,
     ) -> Judged {
         const OWN: &str = "git push origin <your own branch>, or a bare push while on it";
+        const TAKES: [&str; 7] = [
+            "--force",
+            "--force-with-lease",
+            "--mirror",
+            "--delete",
+            "--all",
+            "--branches",
+            "--prune",
+        ];
         if at.piped {
             return no("a push of what xargs hands over", OWN, w);
         }
@@ -921,11 +1048,8 @@ impl<'a> Judge<'a> {
                     i += 1;
                 }
                 "--tags" => tags = true,
-                "--force" | "--mirror" | "--delete" | "--all" | "--branches" | "--prune" => {
+                a if TAKES.iter().any(|t| begins(a, t)) => {
                     return no("a push that takes away or overwrites", OWN, w);
-                }
-                a if a.starts_with("--force-with-lease") => {
-                    return no("a forced push", OWN, w);
                 }
                 a if a.starts_with("-o") => {}
                 a if a.starts_with('-') && !a.starts_with("--") && a.contains(['f', 'd']) => {
@@ -1009,7 +1133,8 @@ impl<'a> Judge<'a> {
                 return no("a push that takes away or overwrites", OWN, w);
             }
             let to = spec.split_once(':').map_or(spec.as_str(), |(_, to)| to);
-            let to = to.strip_prefix("refs/heads/").unwrap_or(to);
+            let to = to.strip_prefix("refs/").unwrap_or(to);
+            let to = to.strip_prefix("heads/").unwrap_or(to);
             let to = match to {
                 "HEAD" | "@" => match &current {
                     Some(b) => b.clone(),
@@ -1076,39 +1201,78 @@ fn shell_line(w: &[String]) -> Option<&String> {
     w.get(c + 1)
 }
 
-/// `*`, `?` and `[…]` of one part of a path.
-fn matches_glob(pattern: &[u8], name: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some((b'*', rest)) => (0..=name.len()).any(|i| matches_glob(rest, &name[i..])),
-        Some((&p, rest)) => {
-            let Some((&c, after)) = name.split_first() else {
-                return false;
-            };
-            let class = (p == b'[')
-                .then(|| rest.iter().skip(1).position(|&x| x == b']'))
-                .flatten();
-            let Some(end) = class.map(|n| n + 1) else {
-                return (p == b'?' || p == c) && matches_glob(rest, after);
-            };
-            let (negated, set) = match rest[..end].split_first() {
-                Some((b'!' | b'^', set)) => (true, set),
-                _ => (false, &rest[..end]),
-            };
-            let mut i = 0;
-            let mut hit = false;
-            while i < set.len() {
-                if i + 2 < set.len() && set[i + 1] == b'-' {
-                    hit |= (set[i]..=set[i + 2]).contains(&c);
-                    i += 3;
-                } else {
-                    hit |= set[i] == c;
-                    i += 1;
-                }
+/// Is `a` the long option, or a beginning of it? git takes a clear one.
+fn begins(a: &str, option: &str) -> bool {
+    let name = a.split('=').next().unwrap_or(a);
+    name.len() > 2 && option.starts_with(name)
+}
+
+/// Where the `${` whose content starts at `i` closes, past those and the `$(` inside it.
+fn braced(c: &[char], mut i: usize) -> usize {
+    let mut open = Vec::new();
+    while i < c.len() {
+        match c[i] {
+            '\\' => i += 1,
+            '}' if open.is_empty() => return i,
+            '{' => open.push('}'),
+            '(' => open.push(')'),
+            x if open.last() == Some(&x) => {
+                open.pop();
             }
-            hit != negated && matches_glob(&rest[end + 1..], after)
+            _ => {}
+        }
+        i += 1;
+    }
+    c.len()
+}
+
+/// `*`, `?` and `[…]` of one part of a path. Only the last `*` met is tried again, so a name
+/// costs at most its length times the pattern's: a hook out of time passes.
+fn matches_glob(pattern: &[u8], name: &[u8]) -> bool {
+    let (mut p, mut n) = (0, 0);
+    // Behind the last `*`, and where in the name that rest was last tried.
+    let mut again = None;
+    while n < name.len() {
+        if pattern.get(p) == Some(&b'*') {
+            p += 1;
+            again = Some((p, n));
+        } else if let Some(len) = matches_one(&pattern[p..], name[n]) {
+            (p, n) = (p + len, n + 1);
+        } else if let Some((rest, tried)) = again {
+            (p, n) = (rest, tried + 1);
+            again = Some((p, n));
+        } else {
+            return false;
         }
     }
+    pattern[p..].iter().all(|&x| x == b'*')
+}
+
+/// How much of `pattern` stands for `c`, or `None` where its first part does not.
+fn matches_one(pattern: &[u8], c: u8) -> Option<usize> {
+    let (&p, rest) = pattern.split_first()?;
+    let class = (p == b'[')
+        .then(|| rest.iter().skip(1).position(|&x| x == b']'))
+        .flatten();
+    let Some(end) = class.map(|n| n + 1) else {
+        return (p == b'?' || p == c).then_some(1);
+    };
+    let (negated, set) = match rest[..end].split_first() {
+        Some((b'!' | b'^', set)) => (true, set),
+        _ => (false, &rest[..end]),
+    };
+    let mut i = 0;
+    let mut hit = false;
+    while i < set.len() {
+        if i + 2 < set.len() && set[i + 1] == b'-' {
+            hit |= (set[i]..=set[i + 2]).contains(&c);
+            i += 3;
+        } else {
+            hit |= set[i] == c;
+            i += 1;
+        }
+    }
+    (hit != negated).then_some(end + 2)
 }
 
 #[cfg(test)]
@@ -1675,6 +1839,43 @@ mod tests {
         assert_eq!(
             crate::lean::hooks("agent-fleet")["PreToolUse"].to_string(),
             r#"[{"hooks":[{"command":"command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash","type":"command"}],"matcher":"Bash|exec"}]"#
+        );
+    }
+
+    #[test]
+    fn a_comment_hides_nothing_and_leads_nowhere() {
+        rig().holds(
+            &[
+                "ls # don't\nrm -rf {other}",
+                "ls # note\nrm -rf {other} # it's",
+                "x=`date # it's`; rm -rf {other}",
+                "[[ $a =~ #x ]]; rm -rf {other}",
+                "# don't\n[[ $a =~ #x ]]; rm -rf {other}\n# it's",
+                "echo $(( 1 + #v )); rm -rf {other}",
+                "((n<<=1)); rm -rf {other}",
+                "((n<<2))\nrm -rf $D/x",
+                "echo ${v:-${w} #x}; rm -rf {other}",
+                "echo [[ # don't\nrm -rf {other} # it's",
+                "{ ls; }# don't\nrm -rf {other} # it's",
+                "cd {other} # note\ngit reset --hard # note",
+                "cd {other} # note\nrm -rf sub",
+                "git switch trunk # note\ngit push",
+                "echo ${v:-$(rm -rf {other})}",
+                "echo \"${v:-`rm -rf {other}`}\"",
+                "echo ${v:-$(ls | awk '{print}'; rm -rf {other})}",
+            ],
+            &[
+                "rm -rf sub # don't keep {other}",
+                "rm -rf sub # $DIR",
+                "git push # not to trunk",
+                "git push origin work # trunk is for the lead",
+                "git reset --hard # note\ncd {other}",
+                "(cd {other}; ls) # note\ngit reset --hard # note",
+                "cd {other} # look\nls # it's there\ncd $CLAUDE_PROJECT_DIR\ngit clean -fd # ok",
+                "# don't forget the tree's own build\nrm -rf sub/target\ngit status",
+                "echo ${v:-$(date)}; rm -rf sub",
+                "echo ${#v} $# a#b; rm -rf sub",
+            ],
         );
     }
 

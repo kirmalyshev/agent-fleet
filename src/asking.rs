@@ -22,12 +22,15 @@ pub(crate) struct Asks {
     pub times: usize,
     /// How long the one that waits now has waited, when that is [`WINDOW`] or more.
     pub standing: Option<Duration>,
+    /// It has no sandbox it asked for, so its first prompt is one too many (#2890).
+    pub unsandboxed: bool,
 }
 
 impl Asks {
     pub(crate) fn words(&self) -> String {
         match self.standing {
             Some(d) => format!("has waited {} min at a permission prompt", d.num_minutes()),
+            None if self.unsandboxed => "asks at each command: it has no sandbox".into(),
             None => format!(
                 "asked for permission {} times in {} min",
                 self.times,
@@ -78,7 +81,16 @@ pub(crate) fn too_often(s: &State, id: &str, now: DateTime<Utc>) -> Option<Asks>
         .flatten()
         .map(|since| now - since)
         .filter(|d| *d >= WINDOW);
-    (times >= TIMES || standing.is_some()).then_some(Asks { times, standing })
+    let unsandboxed = s
+        .permission_asks
+        .get(id)
+        .is_some_and(|p| p.life == a.life && p.unsandboxed);
+    let limit = if unsandboxed { 1 } else { TIMES };
+    (times >= limit || standing.is_some()).then_some(Asks {
+        times,
+        standing,
+        unsandboxed,
+    })
 }
 
 #[cfg(test)]
@@ -195,6 +207,47 @@ mod tests {
             row.contains("rate_limit") && !row.contains("permission x"),
             "{row}"
         );
+    }
+
+    #[test]
+    fn without_its_sandbox_the_first_prompt_tells_until_a_later_start_has_one() {
+        let (mut s, _) = case();
+        // The helper's life id is stamped with this machine's clock, not the test's.
+        let born = |s: &mut State, secs| {
+            let id = ulid::Ulid::from_datetime(after(secs).into());
+            s.agents.get_mut(A).unwrap().life = id.to_string();
+        };
+        born(&mut s, 0);
+        s.apply(&signal(61, "sandbox", Some("no user namespaces")));
+        s.apply(&signal(66, "permission", None));
+        let got = too_often(&s, A, after(120)).unwrap();
+        assert_eq!(got.words(), "asks at each command: it has no sandbox");
+        assert_eq!(s.no_sandbox["h"].why, "no user namespaces");
+        // Its own start says nothing against it, and ends no stop.
+        s.apply(&signal(70, "sandbox", None));
+        assert!(s.no_sandbox.contains_key("h"));
+        assert_eq!(s.episodes[A].cause, EpisodeCause::Permission);
+        // A later life with one clears it.
+        born(&mut s, 600);
+        s.apply(&signal(700, "sandbox", None));
+        assert!(s.no_sandbox.is_empty());
+    }
+
+    #[test]
+    fn a_host_with_no_sandbox_is_named_for_a_week() {
+        let n = crate::state::NoSandbox {
+            agent: A.into(),
+            why: "no user namespaces".into(),
+            at: after(0),
+        };
+        let week = 7 * 24 * 3600;
+        let found = crate::doctor::sandbox_finding("h", &n, after(week - 1)).unwrap();
+        assert!(
+            found.detail.ends_with("no user namespaces"),
+            "{}",
+            found.detail
+        );
+        assert!(crate::doctor::sandbox_finding("h", &n, after(week)).is_none());
     }
 
     #[test]

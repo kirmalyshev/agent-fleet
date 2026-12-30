@@ -2919,7 +2919,10 @@ mod tests {
     ) -> (Arc<Host>, Arc<FakeHerdr>) {
         let c = "agent:h/s/c";
         {
-            let (host, _fake, _) = host_on_fake(dir, "working").await;
+            // No delivery loop: the loop outlives this host, shares the data folder and the
+            // socket path with the next one, and its ring would hold that one's typing lock
+            // (#2938).
+            let (host, _fake, _) = fake_host(dir, "working", "claude", ("> ", true)).await;
             let req: SpawnRequested = serde_json::from_value(json!({
                 "name": "c", "agent": c, "host": "h", "session": "s", "repo": "owner/repo",
                 "branch": "b", "profile": "p", "brief": "x", "why": "t", "lead": "agent:h/s/lead"
@@ -3153,6 +3156,44 @@ mod tests {
             "{:?}",
             fake.prompted.lock().unwrap()
         );
+    }
+
+    /// #2938: a nudge that finds another process typing types nothing, is no try, and goes at
+    /// the next pass, once.
+    #[tokio::test]
+    async fn a_nudge_that_finds_the_typing_lock_taken_goes_at_the_next_pass_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) =
+            herdr_renamed_then_restarted(dir.path(), "00000000-0000-4000-8000-000000000404").await;
+        *fake.echo.lock().unwrap() = false;
+        *fake.screen.lock().unwrap() = "Something went wrong\n".into();
+        let mut state = host.view().unwrap().state.clone();
+        state.agents.get_mut("agent:h/s/c").unwrap().state = crate::event::AgentState::Idle;
+        let cfg = crate::fleet_config::NudgeCfg {
+            kinds: vec!["claude".into()],
+            unsent_hints: Vec::new(),
+        };
+        let mut seen = crate::chores::Seen::default();
+        let t0 = Utc::now();
+        let lock = host.cfg.data_dir.join(crate::lock::TYPING);
+        // The host's own ring may hold it for a moment.
+        let mut held = None;
+        for _ in 0..1000 {
+            held = crate::lock::try_lock(&lock).unwrap();
+            if held.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(held.is_some(), "the lock was never free");
+        crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, t0).await;
+        assert_eq!(typed_into_it(&fake), Vec::<String>::new());
+        drop(held);
+        for s in [60, 61] {
+            let now = t0 + chrono::Duration::seconds(s);
+            crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, now).await;
+        }
+        assert_eq!(typed_into_it(&fake).len(), 1);
     }
 
     /// #2714: a program with no box reader gets its Enter as before, and one whose reader

@@ -2613,6 +2613,29 @@ fn top_holders(s: &State, host: &str, n: usize) -> String {
         .join(", ")
 }
 
+/// How long the record of a start with no sandbox is said: where nobody asks for the mode on
+/// that host again, no later start clears it (#2890).
+const SANDBOX_SAID: Duration = Duration::days(7);
+
+pub(crate) fn sandbox_finding(
+    host: &str,
+    n: &crate::state::NoSandbox,
+    now: DateTime<Utc>,
+) -> Option<Finding> {
+    (now - n.at < SANDBOX_SAID).then(|| {
+        finding(
+            "sandbox",
+            host,
+            format!(
+                "the last start on it that asked for `--mode auto` had no sandbox, so such an \
+                 agent asks at each command ({}): {}",
+                crate::agent_id::short(&n.agent),
+                n.why
+            ),
+        )
+    })
+}
+
 pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     findings_with(s, now, HeavyLimits::default())
 }
@@ -2650,6 +2673,11 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if let Some(hold) = &h.held {
             out.push(held_finding(name, hold, h.commit.as_deref(), now));
         }
+        out.extend(
+            s.no_sandbox
+                .get(name)
+                .and_then(|n| sandbox_finding(name, n, now)),
+        );
         if let Some(p) = h.machine.as_ref().and_then(|m| m.power)
             && p.percent <= crate::battery::LOW
             && let Some(words) = p.words()

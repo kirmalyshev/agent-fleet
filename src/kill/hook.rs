@@ -30,26 +30,97 @@ fn heredoc_marker(w: &str) -> Option<Option<String>> {
     }
 }
 
-pub(super) fn commands(line: &str) -> Vec<Vec<String>> {
+/// Whether a `#` after `prev`, outside quotes and here-documents, opens a comment: only at the
+/// start of a word, so not in `a#b`, `$#` or `${#a}` (#2944).
+pub(super) fn comment_starts(prev: Option<char>) -> bool {
+    matches!(
+        prev,
+        None | Some(' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')')
+    )
+}
+
+/// What a reading takes a `#` at the start of a word for.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Hash {
+    /// A comment, but not where the shells have none: in `${…}`, `[[ … ]]` and `((…))`.
+    Known,
+    /// A comment wherever it stands: for where [`Hash::Known`] takes one of those to be open
+    /// and it is not.
+    Comment,
+    /// A word: for the places without comments that this reader does not know.
+    Word,
+}
+
+/// The words of each simple command in `line`. Where a comment starts is the shell's to say, so
+/// a line with a `#` is read each way and every command of any reading is judged: what a wrong
+/// guess skips, another reading holds.
+fn commands(line: &str) -> Vec<Vec<String>> {
+    let mut cmds = reading(line, Hash::Known);
+    if line.contains('#') {
+        let mut seen: std::collections::HashSet<_> = cmds.iter().cloned().collect();
+        for how in [Hash::Comment, Hash::Word] {
+            let more = reading(line, how);
+            cmds.extend(more.into_iter().filter(|c| seen.insert(c.clone())));
+        }
+    }
+    cmds
+}
+
+/// One reading of `line`.
+pub(super) fn reading(line: &str, hash: Hash) -> Vec<Vec<String>> {
     let (mut cmds, mut cmd, mut word) = (Vec::new(), Vec::new(), String::new());
     let mut quoted = false;
     // Set after an unquoted redirect operator: the next word is its target, not an argument.
     let mut skip = false;
-    // Heredoc delimiters queued by `<<` markers; while set, whole lines are body, not commands.
+    // Heredoc delimiters queued by `<<` markers. Their bodies begin at the next line.
     let mut heredoc: std::collections::VecDeque<String> = Default::default();
+    // The word holds a `<<` outside quotes; the next word names a delimiter.
+    let (mut marked, mut names) = (false, false);
     let mut chars = line.chars().peekable();
-    let end_word =
-        |cmd: &mut Vec<String>, word: &mut String, quoted: &mut bool, skip: &mut bool| {
-            if !word.is_empty() || *quoted {
-                let w = std::mem::take(word);
-                if !std::mem::take(skip) {
-                    cmd.push(w);
+    // Where the bodies being skipped began.
+    let mut body = None;
+    // A body that was never closed: from there on everything is read as commands.
+    let mut unclosed = false;
+    // Parentheses deep in `((…))`, where `<<` is a shift.
+    let mut arith = 0u32;
+    // The character before this one, and whether a backtick is open: it ends a comment.
+    let (mut prev, mut ticked) = (None, false);
+    // How many `${` are open, and whether a `[[` is: neither holds a comment.
+    let (mut braced, mut testing) = (0u32, false);
+    let mut end_word = |cmd: &mut Vec<String>,
+                        word: &mut String,
+                        quoted: &mut bool,
+                        skip: &mut bool,
+                        marked: &mut bool,
+                        heredoc: &mut std::collections::VecDeque<String>| {
+        if !word.is_empty() || *quoted {
+            let w = std::mem::take(word);
+            let marked = std::mem::take(marked);
+            if std::mem::take(&mut names) {
+                heredoc.push_back(w.clone());
+            } else if marked {
+                match heredoc_marker(&w) {
+                    Some(Some(d)) => heredoc.push_back(d),
+                    Some(None) => names = true,
+                    None => {}
                 }
             }
-            *quoted = false;
-        };
+            if !std::mem::take(skip) {
+                cmd.push(w);
+            }
+        }
+        *quoted = false;
+    };
     loop {
-        if let Some(d) = heredoc.front() {
+        if let Some(back) = &body
+            && let Some(d) = heredoc.front()
+        {
+            if chars.peek().is_none() {
+                chars = Clone::clone(back);
+                heredoc.clear();
+                (body, unclosed) = (None, true);
+                continue;
+            }
             // The whole line is heredoc body (or the delimiter that ends it).
             let mut l = String::new();
             for c in chars.by_ref() {
@@ -60,30 +131,52 @@ pub(super) fn commands(line: &str) -> Vec<Vec<String>> {
             }
             if l.trim_start_matches('\t') == *d {
                 heredoc.pop_front();
+                if heredoc.is_empty() {
+                    body = None;
+                }
             }
             continue;
         }
         let Some(c) = chars.next() else {
             break;
         };
+        let before = prev.replace(c);
+        ticked ^= c == '`';
         match c {
-            '\'' => {
-                quoted = true;
-                for c in chars.by_ref() {
-                    if c == '\'' {
-                        break;
-                    }
-                    word.push(c);
-                }
+            '#' if hash != Hash::Word
+                && word.is_empty()
+                && !quoted
+                && (hash == Hash::Comment || (braced == 0 && arith == 0 && !testing))
+                && (comment_starts(before)
+                    || (ticked && before == Some('`'))
+                    // zsh ends a `{ … }` group there; `${x}#y` goes on, so only this reading.
+                    || (hash == Hash::Comment && before == Some('}'))) =>
+            {
+                while chars
+                    .next_if(|&c| c != '\n' && !(ticked && c == '`'))
+                    .is_some()
+                {}
             }
-            '"' => {
-                quoted = true;
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => break,
-                        '\\' => word.extend(chars.next()),
-                        _ => word.push(c),
+            // A quote that is never closed quotes nothing: what follows is read as commands
+            // too. There is no later one of its kind, so this goes back once a kind.
+            '\'' | '"' => {
+                let (back, len) = (chars.clone(), word.len());
+                let mut closed = false;
+                while let Some(q) = chars.next() {
+                    match q {
+                        q if q == c => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' if c == '"' => word.extend(chars.next()),
+                        _ => word.push(q),
                     }
+                }
+                if closed {
+                    quoted = true;
+                } else {
+                    word.truncate(len);
+                    chars = back;
                 }
             }
             '\\' => word.extend(chars.next()),
@@ -96,7 +189,14 @@ pub(super) fn commands(line: &str) -> Vec<Vec<String>> {
                 if word.bytes().all(|b| b.is_ascii_digit()) && !quoted {
                     word.clear(); // the fd: `2>`
                 } else {
-                    end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+                    end_word(
+                        &mut cmd,
+                        &mut word,
+                        &mut quoted,
+                        &mut skip,
+                        &mut marked,
+                        &mut heredoc,
+                    );
                 }
                 if c == '>' && matches!(chars.peek(), Some('>' | '|')) {
                     chars.next();
@@ -108,35 +208,72 @@ pub(super) fn commands(line: &str) -> Vec<Vec<String>> {
                     skip = true;
                 }
             }
-            ' ' | '\t' => end_word(&mut cmd, &mut word, &mut quoted, &mut skip),
+            ' ' | '\t' => end_word(
+                &mut cmd,
+                &mut word,
+                &mut quoted,
+                &mut skip,
+                &mut marked,
+                &mut heredoc,
+            ),
             ';' | '&' | '|' | '\n' | '(' | ')' | '`' | '{' | '}' => {
+                // `before` is the character read before: an escaped `$` is not one.
+                if c == '{' && before == Some('$') {
+                    braced += 1;
+                } else if c == '}' {
+                    braced = braced.saturating_sub(1);
+                }
+                testing &= c != '\n';
                 if c == '(' && word == "$" {
                     word.clear();
                 }
-                end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+                end_word(
+                    &mut cmd,
+                    &mut word,
+                    &mut quoted,
+                    &mut skip,
+                    &mut marked,
+                    &mut heredoc,
+                );
                 skip = false;
+                if c == '(' && (arith > 0 || chars.peek() == Some(&'(')) {
+                    arith += 1;
+                } else if c == ')' {
+                    arith = arith.saturating_sub(1);
+                }
                 if !cmd.is_empty() {
-                    let mut it = cmd
-                        .iter()
-                        .skip_while(|w| !matches!(heredoc_marker(w), Some(Some(_)) | Some(None)));
-                    while let Some(w) = it.next() {
-                        match heredoc_marker(w) {
-                            Some(Some(d)) => heredoc.push_back(d),
-                            Some(None) => {
-                                if let Some(n) = it.next() {
-                                    heredoc.push_back(n.clone());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
                     cmds.push(std::mem::take(&mut cmd));
                 }
+                if c == '\n' && !heredoc.is_empty() {
+                    body = Some(chars.clone());
+                }
             }
-            _ => word.push(c),
+            _ => {
+                marked |= c == '<' && word.ends_with('<') && arith == 0 && !unclosed;
+                // `[[` opens a test only where a command starts.
+                let starts = |w: &String| {
+                    matches!(
+                        w.as_str(),
+                        "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "time"
+                    )
+                };
+                if c == '[' && word == "[" && cmd.iter().all(starts) {
+                    testing = true;
+                } else if c == ']' && word == "]" {
+                    testing = false;
+                }
+                word.push(c);
+            }
         }
     }
-    end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+    end_word(
+        &mut cmd,
+        &mut word,
+        &mut quoted,
+        &mut skip,
+        &mut marked,
+        &mut heredoc,
+    );
     if !cmd.is_empty() {
         cmds.push(cmd);
     }
@@ -151,8 +288,11 @@ fn value_opts(wrapper: &str) -> &'static [&'static str] {
         "timeout" => &["-k", "-s"],
         "nice" => &["-n"],
         "exec" => &["-a"],
-        "sudo" | "doas" => &["-u", "-g", "-h", "-p", "-C"],
-        "env" => &["-u", "-S", "-C"],
+        "sudo" | "doas" => &[
+            "-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "--user", "--group",
+            "--chdir", "--chroot",
+        ],
+        "env" => &["-u", "-S", "-C", "--unset", "--chdir"],
         "stdbuf" => &["-i", "-o", "-e"],
         "xargs" => &["-n", "-s", "-P", "-I", "-i", "-L", "-d"],
         _ => &[],
@@ -167,7 +307,7 @@ fn is_duration(w: &str) -> bool {
     !num.is_empty() && num.parse::<f64>().is_ok() && matches!(unit, "" | "s" | "m" | "h" | "d")
 }
 /// Words that run the command after them.
-const WRAPPERS: &[&str] = &[
+pub(super) const WRAPPERS: &[&str] = &[
     "sudo", "doas", "nohup", "command", "builtin", "exec", "env", "nice", "setsid", "time",
     "timeout", "xargs", "stdbuf", "then", "do", "else", "if", "elif", "while", "until", "!",
 ];
@@ -1239,6 +1379,174 @@ mod tests {
         assert_eq!(call("Bash", "agent-fleet kill 1"), None);
         assert_eq!(call("Read", "kill -9 1"), None);
         assert_eq!(hook("not json"), None);
+    }
+
+    /// The guard is a hook: one that runs out of time lets the call pass (#2936). `f` runs
+    /// beside the test, so one that never ends fails it.
+    fn within(secs: u64, f: impl FnOnce() + Send + 'static) {
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            done.send(()).unwrap();
+        });
+        ended
+            .recv_timeout(std::time::Duration::from_secs(secs))
+            .expect("the guard did not end, or failed");
+    }
+
+    #[test]
+    fn the_reader_ends_on_every_beginning_of_a_line() {
+        within(20, || {
+            for line in [
+                "echo $((1<<2)); ls",
+                "echo $(( 1 << 2 )) && ((n<<=1)); ls",
+                "let n=1<<2; ls",
+                "cat <<EOF > f\nit's a body\nEOF\nls",
+                "cat <<-'A' <<\"B\"; ls\n\ta\n\tA\nb\nB\nls",
+                "x=$(command cat <<\"EOF\"\n(a) `b` 'c\nEOF\n) <<< y",
+                "git commit -m \"a << b\" && echo '<<EOF' <<\\EOF",
+                "sh -c 'echo $((1<<2))' | find . -exec cat <<EOF {} \\;",
+                "ls # don't <<EOF\necho ${#a} $# a#b '# x' # say \"hi\n# `y",
+                "x=`date # it's` && echo \"a # b\" $'don\\'t' 'open",
+                "[[ ${x:-${y%% #*}} =~ ( #|b) ]] && (( 1 + #v )) # don't",
+            ] {
+                for (end, _) in line.char_indices().chain([(line.len(), ' ')]) {
+                    let part = &line[..end];
+                    raw_kill(part);
+                    agent_start(part, true);
+                    checkout_moves(part);
+                    herdr_writes(part);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn what_stands_around_a_here_document_is_judged() {
+        within(20, || {
+            for line in [
+                "kill 1; cat <<EOF",
+                "echo $((1<<2)); kill 1",
+                "echo $((1<<2))\nkill 1\n2",
+                "echo $((1 << 2))\nkill 1\n2",
+                "((n<<=1))\nkill 1\n=1",
+                "cat <<EOF; kill 1\nbody\nEOF",
+                "cat <<EOF\nbody\nEOF\nkill 1",
+                "cat <<-EOF\n\tbody\n\tEOF\nkill 1",
+                "cat <<'EOF'\nbody\nEOF\nkill 1",
+                "cat <<\"EOF\"\nbody\nEOF\nkill 1",
+                "cat <<< word\nkill 1",
+                "echo \"<<EOF\"\nkill 1",
+                "echo '<<EOF'; kill 1",
+                // Never closed: what may be its body may as well be commands.
+                "let n=1<<2\nkill 1",
+                "cat <<EOF\nkill 1",
+                "cat <<A\na\nA\ncat <<B\nkill 1",
+            ] {
+                assert!(raw_kill(line).is_some(), "{line:?}");
+            }
+            for line in [
+                "cat <<EOF\nkill 1\nEOF",
+                "cat <<-EOF\n\tkill 1\n\tEOF",
+                "cat <<'EOF' && ls\nkill 1\nEOF\nls",
+                "cat <<A <<B\nkill 1\nA\nkill 1\nB",
+            ] {
+                assert_eq!(raw_kill(line), None, "{line:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn what_follows_a_comment_or_an_open_quote_is_judged() {
+        within(20, || {
+            for line in [
+                "ls # plain\nkill 1",
+                "ls # don't\nkill 1",
+                "# don't\nkill 1",
+                "ls # don't\nkill 1\n# it's",
+                "ls # say \"hi\nkill 1",
+                "ls # `x\nkill 1",
+                "ls # <<EOF\nkill 1\nEOF",
+                "ls;# don't\nkill 1",
+                "(ls) && # don't\nkill 1",
+                "x=`date # it's`; kill 1",
+                "cat <<EOF # it's\nbody\nEOF\nkill 1",
+                // No comment: the line goes on.
+                "echo a#b; kill 1",
+                "echo $# ${#a}; kill 1",
+                "echo \\# x; kill 1",
+                "echo '# x'; kill 1",
+                "echo \"a # b\"; kill 1",
+                "echo \\ # x; kill 1",
+                // Never closed: what follows may as well be commands.
+                "echo 'x\nkill 1",
+                "echo \"x\nkill 1",
+                "echo a#don't\nkill 1",
+                "echo 'a \"b; kill 1",
+                // Where the shells see no comment, a `#` after a space hides nothing.
+                "echo ${v/ #/x}; kill 1",
+                "echo ${v:- # }; kill 1",
+                "echo ${v:-a #b} && kill 1",
+                "[[ a =~ ^( #|b) ]]; kill 1",
+                "x=${line%% #*}; kill 1",
+                "x=${line%% #*} && kill 1",
+                "echo 'a #b' | while read l; do l=${l%% #*}; kill 1; done",
+                "echo ${x:-${y%% #*}}; kill 1",
+                "echo ${v%% #*\nkill 1",
+                "# don't\necho ${v/ #/x}; kill 1\n# it's",
+                "echo ${v ; # don't\nkill 1\n# it's",
+                "echo $(( 1 + #v )); kill 1",
+                "[[ $a =~ #x ]]; kill 1",
+                "[[ $a =~ #x ]]\nkill 1",
+                "(ls)# don't\nkill 1 # it's",
+                "(ls) # don't\nkill 1",
+                "ls >/dev/null 2>&1 # don't\nkill 1",
+                "echo $((1+1)) # don't\nkill 1",
+                "{ ls; }# don't\nkill 1 # it's",
+                "echo [[ # don't\nkill 1 # it's",
+                "[[ a = a ]] # don't\nkill 1 # it's",
+                "[[ a = a && # don't\n b = b ]]; kill 1 # it's",
+                "if [[ a = a ]]; then # don't\nkill 1; fi # it's",
+                "[[ -n x # don't\nkill 1 # it's",
+                // Every reading is judged, so a comment that names a command is refused as
+                // before.
+                "ls # a; kill 1",
+                // A comment right after the backtick that opens.
+                "echo `# don't`\nkill 1 # it's",
+            ] {
+                assert!(raw_kill(line).is_some(), "{line:?}");
+            }
+            for line in [
+                "ls # kill 1",
+                "# kill 1",
+                "git commit -m \"don't kill 1\"",
+                "git commit -m 'a # b\nkill 1'",
+                "cat <<'EOF'\n# don't\nkill 1\nEOF",
+                "python3 - <<'E'\n# it's\nkill 1\nE",
+            ] {
+                assert_eq!(raw_kill(line), None, "{line:?}");
+            }
+        });
+    }
+
+    /// 100 kB of the shapes that cost the reader most. The limit is far above what it takes.
+    #[test]
+    fn a_long_line_is_read_in_time() {
+        within(60, || {
+            for unit in [
+                "echo a; ",
+                "cat <<EOF\n",
+                "echo $((1<<2))\n",
+                "x ",
+                "# don't\n",
+                "a 'b \"c ",
+            ] {
+                let line = unit.repeat(100_000 / unit.len());
+                let at = std::time::Instant::now();
+                raw_kill(&line);
+                println!("{unit:?} x 100 kB: {:?}", at.elapsed());
+            }
+        });
     }
 
     #[test]
