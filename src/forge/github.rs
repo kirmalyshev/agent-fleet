@@ -14,8 +14,18 @@ pub(super) mod states;
 pub(super) mod writes;
 use answer::answer;
 
+#[cfg(test)]
+thread_local! {
+    /// This test names a repository of GitHub, and must not ask GitHub about it.
+    pub(crate) static NO_GH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The `gh` to run: what `AGENT_FLEET_GH` names, else `gh` from the PATH.
 pub fn bin() -> String {
+    #[cfg(test)]
+    if NO_GH.get() {
+        return "/no/gh/in/this/test".into();
+    }
     std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into())
 }
 

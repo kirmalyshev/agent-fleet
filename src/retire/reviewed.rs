@@ -260,6 +260,7 @@ pub(crate) mod tests {
     /// Names the `origin` of `dir` `o/r` on GitHub, and lets nothing reach the network: it never
     /// answers. An address git rewrites to a folder would be no name.
     pub(crate) fn named_o_r(dir: &Path) {
+        crate::forge::NO_GH.set(true);
         for (key, value) in [
             ("remote.origin.url", "https://github.com/o/r.git"),
             ("http.proxy", "http://127.0.0.1:1"),

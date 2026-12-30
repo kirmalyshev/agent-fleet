@@ -9807,11 +9807,20 @@ profile = "p"
         }
     }
 
-    /// #2882: a tree another repository holds goes past the hook of the clone it stands in, by
-    /// name and by path. That hook judges every other tree, and what the fleet checks itself
-    /// still keeps this one, with the agent's pane up.
     #[tokio::test]
-    async fn a_foreign_tree_is_retired_past_the_hook_of_its_clone() {
+    async fn a_foreign_tree_is_retired_by_name_past_the_hook_of_its_clone() {
+        past_the_hook(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_foreign_tree_is_retired_by_path_past_the_hook_of_its_clone() {
+        past_the_hook(false).await;
+    }
+
+    /// #2882: a tree another repository holds goes past the hook of the clone it stands in. That
+    /// hook judges every other tree, and what the fleet checks itself still keeps this one, with
+    /// the agent's pane up.
+    async fn past_the_hook(by_name: bool) {
         use containers::tests as docker;
         const OTHER: &str = "other/lib";
         // What is there, whose pull request it is, whether the hook is asked, what the answer says.
@@ -9827,9 +9836,7 @@ profile = "p"
             ("a running mount", OTHER, false, "docker stop web"),
             ("docker silent", OTHER, false, "docker did not answer"),
         ];
-        for ((case, of, asked, says), by_name) in
-            (cases.into_iter()).flat_map(|c| [(c, true), (c, false)])
-        {
+        for (case, of, asked, says) in cases {
             let f = fx();
             let (mut s, sp, _) = reviewer_in(&f, of);
             let root = f.co.parent().unwrap().to_path_buf();
@@ -9854,7 +9861,11 @@ profile = "p"
                     sh(&f.co, &["push", "-qf", to, "main:refs/pull/7/head"]);
                 }
                 "a new file" => std::fs::write(f.wt.join("new.txt"), "mine").unwrap(),
-                "a process" => process = Some(dev_service_tests::Service::start(&f.wt)),
+                "a process" => {
+                    // It never leaves, and the whole wait for it is not this test's.
+                    SHORT_LINGER.set(Some(Duration::from_millis(200)));
+                    process = Some(dev_service_tests::Service::start(&f.wt));
+                }
                 _ => {}
             }
             unstoppable(&mut s, "agent:h/s/t-1");
@@ -9902,6 +9913,7 @@ profile = "p"
                 assert!(!closed, "the pane stays up: {at}");
             }
             drop(process);
+            SHORT_LINGER.set(None);
         }
     }
 
