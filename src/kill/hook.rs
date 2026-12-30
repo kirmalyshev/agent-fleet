@@ -33,10 +33,41 @@ fn heredoc_marker(w: &str) -> Option<Option<String>> {
 /// Whether a `#` after `prev`, outside quotes and here-documents, opens a comment: only at the
 /// start of a word, so not in `a#b`, `$#` or `${#a}` (#2944).
 fn comment_starts(prev: Option<char>) -> bool {
-    matches!(prev, None | Some(' ' | '\t' | '\n' | ';' | '&' | '|' | '('))
+    matches!(
+        prev,
+        None | Some(' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')')
+    )
 }
 
+/// What a reading takes a `#` at the start of a word for.
+#[derive(Clone, Copy, PartialEq)]
+enum Hash {
+    /// A comment, but not where the shells have none: in `${…}`, `[[ … ]]` and `((…))`.
+    Known,
+    /// A comment wherever it stands: for where [`Hash::Known`] takes one of those to be open
+    /// and it is not.
+    Comment,
+    /// A word: for the places without comments that this reader does not know.
+    Word,
+}
+
+/// The words of each simple command in `line`. Where a comment starts is the shell's to say, so
+/// a line with a `#` is read each way and every command of any reading is judged: what a wrong
+/// guess skips, another reading holds.
 fn commands(line: &str) -> Vec<Vec<String>> {
+    let mut cmds = reading(line, Hash::Known);
+    if line.contains('#') {
+        let mut seen: std::collections::HashSet<_> = cmds.iter().cloned().collect();
+        for how in [Hash::Comment, Hash::Word] {
+            let more = reading(line, how);
+            cmds.extend(more.into_iter().filter(|c| seen.insert(c.clone())));
+        }
+    }
+    cmds
+}
+
+/// One reading of `line`.
+fn reading(line: &str, hash: Hash) -> Vec<Vec<String>> {
     let (mut cmds, mut cmd, mut word) = (Vec::new(), Vec::new(), String::new());
     let mut quoted = false;
     // Set after an unquoted redirect operator: the next word is its target, not an argument.
@@ -54,6 +85,8 @@ fn commands(line: &str) -> Vec<Vec<String>> {
     let mut arith = 0u32;
     // The character before this one, and whether a backtick is open: it ends a comment.
     let (mut prev, mut ticked) = (None, false);
+    // How many `${` are open, and whether a `[[` is: neither holds a comment.
+    let (mut braced, mut testing) = (0u32, false);
     let mut end_word = |cmd: &mut Vec<String>,
                         word: &mut String,
                         quoted: &mut bool,
@@ -110,7 +143,15 @@ fn commands(line: &str) -> Vec<Vec<String>> {
         let before = prev.replace(c);
         ticked ^= c == '`';
         match c {
-            '#' if word.is_empty() && !quoted && comment_starts(before) => {
+            '#' if hash != Hash::Word
+                && word.is_empty()
+                && !quoted
+                && (hash == Hash::Comment || (braced == 0 && arith == 0 && !testing))
+                && (comment_starts(before)
+                    || (ticked && before == Some('`'))
+                    // zsh ends a `{ … }` group there; `${x}#y` goes on, so only this reading.
+                    || (hash == Hash::Comment && before == Some('}'))) =>
+            {
                 while chars
                     .next_if(|&c| c != '\n' && !(ticked && c == '`'))
                     .is_some()
@@ -176,6 +217,13 @@ fn commands(line: &str) -> Vec<Vec<String>> {
                 &mut heredoc,
             ),
             ';' | '&' | '|' | '\n' | '(' | ')' | '`' | '{' | '}' => {
+                // `before` is the character read before: an escaped `$` is not one.
+                if c == '{' && before == Some('$') {
+                    braced += 1;
+                } else if c == '}' {
+                    braced = braced.saturating_sub(1);
+                }
+                testing &= c != '\n';
                 if c == '(' && word == "$" {
                     word.clear();
                 }
@@ -202,6 +250,18 @@ fn commands(line: &str) -> Vec<Vec<String>> {
             }
             _ => {
                 marked |= c == '<' && word.ends_with('<') && arith == 0 && !unclosed;
+                // `[[` opens a test only where a command starts.
+                let starts = |w: &String| {
+                    matches!(
+                        w.as_str(),
+                        "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "time"
+                    )
+                };
+                if c == '[' && word == "[" && cmd.iter().all(starts) {
+                    testing = true;
+                } else if c == ']' && word == "]" {
+                    testing = false;
+                }
                 word.push(c);
             }
         }
@@ -1334,6 +1394,7 @@ mod tests {
                 "sh -c 'echo $((1<<2))' | find . -exec cat <<EOF {} \\;",
                 "ls # don't <<EOF\necho ${#a} $# a#b '# x' # say \"hi\n# `y",
                 "x=`date # it's` && echo \"a # b\" $'don\\'t' 'open",
+                "[[ ${x:-${y%% #*}} =~ ( #|b) ]] && (( 1 + #v )) # don't",
             ] {
                 for (end, _) in line.char_indices().chain([(line.len(), ' ')]) {
                     let part = &line[..end];
@@ -1408,13 +1469,42 @@ mod tests {
                 "echo \"x\nkill 1",
                 "echo a#don't\nkill 1",
                 "echo 'a \"b; kill 1",
+                // Where the shells see no comment, a `#` after a space hides nothing.
+                "echo ${v/ #/x}; kill 1",
+                "echo ${v:- # }; kill 1",
+                "echo ${v:-a #b} && kill 1",
+                "[[ a =~ ^( #|b) ]]; kill 1",
+                "x=${line%% #*}; kill 1",
+                "x=${line%% #*} && kill 1",
+                "echo 'a #b' | while read l; do l=${l%% #*}; kill 1; done",
+                "echo ${x:-${y%% #*}}; kill 1",
+                "echo ${v%% #*\nkill 1",
+                "# don't\necho ${v/ #/x}; kill 1\n# it's",
+                "echo ${v ; # don't\nkill 1\n# it's",
+                "echo $(( 1 + #v )); kill 1",
+                "[[ $a =~ #x ]]; kill 1",
+                "[[ $a =~ #x ]]\nkill 1",
+                "(ls)# don't\nkill 1 # it's",
+                "(ls) # don't\nkill 1",
+                "ls >/dev/null 2>&1 # don't\nkill 1",
+                "echo $((1+1)) # don't\nkill 1",
+                "{ ls; }# don't\nkill 1 # it's",
+                "echo [[ # don't\nkill 1 # it's",
+                "[[ a = a ]] # don't\nkill 1 # it's",
+                "[[ a = a && # don't\n b = b ]]; kill 1 # it's",
+                "if [[ a = a ]]; then # don't\nkill 1; fi # it's",
+                "[[ -n x # don't\nkill 1 # it's",
+                // Every reading is judged, so a comment that names a command is refused as
+                // before.
+                "ls # a; kill 1",
+                // A comment right after the backtick that opens.
+                "echo `# don't`\nkill 1 # it's",
             ] {
                 assert!(raw_kill(line).is_some(), "{line:?}");
             }
             for line in [
                 "ls # kill 1",
                 "# kill 1",
-                "ls # a; kill 1",
                 "git commit -m \"don't kill 1\"",
                 "git commit -m 'a # b\nkill 1'",
                 "cat <<'EOF'\n# don't\nkill 1\nEOF",
