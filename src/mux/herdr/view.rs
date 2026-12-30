@@ -13,8 +13,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
-use crate::mux::view::{DETACHED, Fit, Held, KILLED, Output};
-use crate::mux::{Mux, herdr_call, running_agent};
+use super::NotReached;
+use crate::mux::view::{DETACHED, Fault, Fit, Held, KILLED, Output, Proof};
+use crate::mux::{Mux, NotTaken, herdr_call, running_agent};
 
 /// The running herdr sessions on this machine, name to socket.
 pub(crate) async fn sessions(herdr: &str) -> Result<BTreeMap<String, PathBuf>, String> {
@@ -96,10 +97,10 @@ impl View {
         }
     }
 
-    pub(crate) async fn occupied(&self, name: Option<&str>) -> Result<(), String> {
+    pub(crate) async fn occupied(&self, name: Option<&str>) -> Result<(), Fault> {
         let got = herdr_call(&self.mux, "agent.get", json!({ "target": self.pane }))
             .await
-            .map_err(|_| "herdr sees no agent in the pane".to_string())?;
+            .map_err(|e| Fault::of_check(&e, "herdr", "herdr sees no agent in the pane"))?;
         let agent = running_agent(&got).ok_or("the agent left the pane")?;
         if agent["name"].as_str().is_some_and(|n| Some(n) != name) {
             return Err("another agent is in the pane".into());
@@ -110,14 +111,14 @@ impl View {
     pub(crate) async fn size(
         &self,
         tty: fn(u32) -> Option<(u16, u16)>,
-    ) -> Result<(u16, u16), String> {
+    ) -> Result<(u16, u16), Fault> {
         let got = herdr_call(
             &self.mux,
             "pane.process_info",
             json!({ "pane_id": self.pane }),
         )
         .await
-        .map_err(|_| "the pane is closed".to_string())?;
+        .map_err(|e| Fault::of_check(&e, "herdr", "the pane is closed"))?;
         let pid = got["process_info"]["shell_pid"].as_u64();
         // `tty` runs `ps`: not on a worker the other sockets share.
         let read = match pid.and_then(|p| u32::try_from(p).ok()) {
@@ -126,7 +127,7 @@ impl View {
         };
         self.ask_scroll().await;
         read.flatten()
-            .ok_or_else(|| "the pane's size cannot be read".into())
+            .ok_or_else(|| Fault::new(Proof::Unsure, "the pane's size cannot be read"))
     }
 
     /// A pane scrolled back in herdr streams its old screen, and what is typed goes to a program
@@ -146,15 +147,24 @@ impl View {
     }
 
     /// Before anything is written: back to the newest lines. No call where the pane was last seen
-    /// there.
-    async fn bring_down(&self) -> Result<(), String> {
+    /// there. A scroll types nothing, so after any failure but a refusal it may be asked again.
+    async fn bring_down(&self) -> Result<(), Fault> {
         if !self.scrolled_back() {
             return Ok(());
         }
         let params = json!({ "pane_id": self.pane, "offset_from_bottom": 0 });
         herdr_call(&self.mux, "pane.scroll", params)
             .await
-            .map_err(|_| "the pane is scrolled back in Herdr, which did not scroll it down")?;
+            .map_err(|e| {
+                let refused = e.is::<NotTaken>() && !e.is::<NotReached>();
+                let proof = if refused {
+                    Proof::Refused
+                } else {
+                    Proof::Unsent
+                };
+                let why = "the pane is scrolled back in Herdr, which did not scroll it down";
+                Fault::new(proof, why)
+            })?;
         self.back.store(false, Ordering::Relaxed);
         Ok(())
     }
@@ -194,25 +204,25 @@ impl View {
     }
 
     /// One write into the pane.
-    async fn call(&self, method: &str, params: Value) -> Result<(), String> {
+    async fn call(&self, method: &str, params: Value) -> Result<(), Fault> {
         self.bring_down().await?;
         herdr_call(&self.mux, method, params)
             .await
             .map(|_| ())
-            .map_err(|_| "herdr did not take the input".to_string())
+            .map_err(|e| Fault::of_write(&e, "herdr"))
     }
 
-    pub(crate) async fn text(&self, text: &str) -> Result<(), String> {
+    pub(crate) async fn text(&self, text: &str) -> Result<(), Fault> {
         let params = json!({ "pane_id": self.pane, "text": text });
         self.call("pane.send_text", params).await
     }
 
-    pub(crate) async fn paste(&self, text: &str) -> Result<(), String> {
+    pub(crate) async fn paste(&self, text: &str) -> Result<(), Fault> {
         let params = json!({ "pane_id": self.pane, "text": text, "keys": [] });
         self.call("pane.send_input", params).await
     }
 
-    pub(crate) async fn key(&self, key: &str) -> Result<(), String> {
+    pub(crate) async fn key(&self, key: &str) -> Result<(), Fault> {
         let params = json!({ "pane_id": self.pane, "keys": [key] });
         self.call("pane.send_keys", params).await
     }
