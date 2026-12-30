@@ -8,9 +8,10 @@ pub(super) fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
-/// What waits for somebody.
+/// What waits for somebody: heavier, in the terminal's own colour. A yellow line cannot be read
+/// on every light ground.
 pub(super) fn waits() -> Style {
-    Style::new().fg(Color::Yellow).bold()
+    Style::new().bold()
 }
 
 /// What only the person can fix, and nothing else (`Finding::only_you`).

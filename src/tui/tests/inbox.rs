@@ -71,7 +71,7 @@ pub(super) fn agent(name: &str) -> String {
     format!("agent:studio/shop/{name}")
 }
 
-fn event(by: &str, minutes: i64, body: Known, task: Option<&str>) -> Event {
+pub(super) fn event(by: &str, minutes: i64, body: Known, task: Option<&str>) -> Event {
     let by = Actor {
         kind: ActorKind::Agent,
         id: agent(by),
@@ -82,7 +82,7 @@ fn event(by: &str, minutes: i64, body: Known, task: Option<&str>) -> Event {
     e
 }
 
-fn ask(question: &str, options: &[&str]) -> AskRaised {
+pub(super) fn ask(question: &str, options: &[&str]) -> AskRaised {
     AskRaised {
         addressee: None,
         passes: vec![],
@@ -438,14 +438,22 @@ async fn a_lost_reply_is_not_called_a_refusal() {
             anyhow::Error::from(sent.unwrap_err())
         }
     };
+    let broken = crate::client::Refused {
+        status: reqwest::StatusCode::BAD_GATEWAY,
+        message: String::new(),
+    };
     for (e, want) in [
         (get(at.clone()).await, "Not confirmed as sent"),
+        (
+            broken.into(),
+            "Not confirmed as sent: the hub said 502 Bad Gateway. You may send it",
+        ),
         (
             {
                 drop(deaf);
                 get(at).await
             },
-            "Not sent",
+            "Not sent: the fleet cannot be reached.\n",
         ),
     ] {
         keys(&mut app, &hub, "⏎1y").await;
@@ -455,6 +463,126 @@ async fn a_lost_reply_is_not_called_a_refusal() {
         assert!(shown.contains(want), "{want}\n{shown}");
         assert_eq!(*step(&app), At::Reading, "it can be picked again");
         keys(&mut app, &hub, "⎋").await;
+    }
+    keys(&mut app, &hub, "⏎wLarger⏎y").await;
+    *hub[0].refuses.lock().unwrap() = Some(away().await);
+    send(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 80, 24);
+    let want = "Not sent: the fleet cannot be reached. Your words are kept.\nYour words: Larger█";
+    assert!(shown.contains(want), "{shown}");
+}
+
+/// What a client says when nothing listens where the hub was.
+pub(super) async fn away() -> anyhow::Error {
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", gone.local_addr().unwrap());
+    drop(gone);
+    reqwest::Client::new()
+        .get(at)
+        .send()
+        .await
+        .unwrap_err()
+        .into()
+}
+
+/// The hub refuses in its own words; the state read after it says why in the person's.
+#[tokio::test]
+async fn a_refusal_names_the_answer_that_came_first() {
+    let (mut app, hub) = started().await;
+    keys(&mut app, &hub, "⏎1y").await;
+    *hub[0].refuses.lock().unwrap() = Some(
+        crate::client::Refused {
+            status: reqwest::StatusCode::CONFLICT,
+            message: "the held answer changed".into(),
+        }
+        .into(),
+    );
+    send(&mut app, &hub).await;
+    assert!(drawn(&app, &hub, 80, 24).contains("Not sent: the held answer changed."));
+    assert!(app.loaded.is_none(), "it is read again at once");
+    answer_plan(&hub, "Monthly first — keep it as it is today");
+    refresh(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 80, 24);
+    let want = "Not sent: this question is already answered: “Monthly first”.";
+    assert!(shown.contains(want), "{shown}");
+}
+
+/// Somebody answers the question about the plan on the board.
+pub(super) fn answer_plan(hub: &[Hub; 1], answer: &str) {
+    let mut s = hub[0].state.lock().unwrap();
+    let body = serde_json::json!({"answer": answer, "msg": "m1"});
+    let by = Actor {
+        kind: ActorKind::Human,
+        id: crate::event::BOARD_ACTOR.into(),
+    };
+    let body = Known::AskAnswered(serde_json::from_value::<AskAnswered>(body).unwrap());
+    let plan = id_of(&s, PLAN);
+    s.apply(&Envelope::new(by, "shop", body).re(&plan).into_event());
+}
+
+#[tokio::test]
+async fn a_cut_question_is_whole_below_and_a_long_ask_back_keeps_its_line() {
+    let (mut app, hub) = started().await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(
+        shown.contains("Which plan should the pricing page show fi…"),
+        "{shown}"
+    );
+    assert!(shown.contains(&format!("\n{PLAN}\nFor: ")), "{shown}");
+    // Whole in its row, it is not said again.
+    assert_eq!(drawn(&app, &hub, 120, 40).matches(PLAN).count(), 1);
+    keys(&mut app, &hub, "⏎wPay now and see the total⏎").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    let want = "Send “Pay now and see the total” to prices-lead?   y send   any other key: no\n";
+    assert!(shown.contains(want), "{shown}");
+}
+
+#[tokio::test]
+async fn findings_offer_only_the_keys_that_work_on_the_row() {
+    let (mut app, _) = started().await;
+    app.tab = Tab::Findings;
+    let to = agent("prices-lead");
+    for (kind, subject, detail, go, kill) in [
+        ("battery", "mini", "14%", false, false),
+        ("duplicate", to.as_str(), "twice", true, false),
+        (
+            "hung",
+            "studio:4121",
+            "run `agent-fleet kill 4121",
+            false,
+            true,
+        ),
+        (
+            "hung",
+            "mini:4121",
+            "run `agent-fleet kill 4121",
+            false,
+            false,
+        ),
+    ] {
+        app.found = vec![crate::doctor::finding(kind, subject, detail.into())];
+        app.tables[Tab::Findings as usize].select(Some(0));
+        let line = footer(&app, "studio").to_string();
+        assert_eq!(line.contains("Enter go to it"), go, "{subject}: {line}");
+        assert_eq!(line.contains("K kill"), kill, "{subject}: {line}");
+    }
+}
+
+#[tokio::test]
+async fn a_long_kind_of_finding_is_whole_or_marked() {
+    let (mut app, hub) = started().await;
+    app.tab = Tab::Findings;
+    let long = |kind| crate::doctor::finding(kind, "mini", "detail ".repeat(20));
+    app.found = crate::doctor::ONLY_YOU.map(long).to_vec();
+    for kind in crate::doctor::ONLY_YOU {
+        app.found = vec![long(kind)];
+        let shown = drawn(&app, &hub, 80, 24);
+        let row = shown.lines().find(|l| l.contains("mini")).unwrap();
+        assert!(
+            row.contains(&format!("{kind} ")) || row.contains('…'),
+            "{row}"
+        );
+        assert!(row.ends_with('…'), "{row}");
     }
 }
 
@@ -505,9 +633,18 @@ async fn an_answer_given_or_a_question_taken_back_meanwhile_stops_the_send() {
         &agent("prices-lead"),
     );
     for (now, want) in [
-        (held, "Nothing sent: it is already answered."),
-        (answered, "Nothing sent: it is already answered."),
-        (withdrawn, "Nothing sent: this question no longer waits"),
+        (
+            held,
+            "Not sent: this question is already answered: “Monthly first”.",
+        ),
+        (
+            answered,
+            "Not sent: this question is already answered: “Monthly first”.",
+        ),
+        (
+            withdrawn,
+            "Not sent: this question no longer waits for you.",
+        ),
     ] {
         let hub = Hub::new(with_agents(State::fold(&base)));
         let mut app = App::new();
@@ -719,7 +856,7 @@ async fn red_is_only_what_the_person_alone_can_fix() {
     }
     app.tab = Tab::Inbox;
     app.found.push(found("battery"));
-    assert_eq!(red(&app), "1 alarm only you can fix");
+    assert_eq!(red(&app), "1 alarm only you can fix: see 5 Findings");
 }
 
 /// Reads on a light and on a dark ground: no cell has a fixed colour, and only the chosen row
@@ -815,7 +952,10 @@ async fn what_is_cut_has_a_mark_and_what_is_not_known_is_left_out() {
     assert!(shown.contains("prices-lead  working for 0s\n"), "{shown}");
     keys(&mut app, &hub, "t").await;
     let shown = drawn(&app, &hub, 80, 24);
-    assert!(shown.contains("Enter read it back   Esc cancel"), "{shown}");
+    assert!(
+        shown.contains("Enter check and send   Esc cancel"),
+        "{shown}"
+    );
 }
 
 #[tokio::test]
@@ -859,7 +999,7 @@ async fn every_footer_is_whole_and_short_at_80_columns() {
     let (mut app, _) = started().await;
     for (tab, name) in TABS {
         app.tab = tab;
-        let line = footer(&app);
+        let line = footer(&app, "studio");
         assert!(line.width() <= 80, "{name}");
         let text = line.to_string();
         assert!(

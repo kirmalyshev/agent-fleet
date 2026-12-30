@@ -305,7 +305,14 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
         })
         .collect();
     let about = (items.get(app.at())).map_or(vec![], |i| {
-        reading(&app.state, i, now, width as usize, false)
+        let mut l = Vec::new();
+        // The row has cut it, so it is whole here.
+        if cut(&i.ask.question, room) != i.ask.question || i.ask.question.contains('\n') {
+            let whole = Line::styled(i.ask.question.replace('\n', " "), Style::new().bold());
+            l.extend(wrap(&whole, width as usize, 0));
+        }
+        l.extend(reading(&app.state, i, now, width as usize, false));
+        l
     });
     (
         vec!["Questions", "", "", ""],

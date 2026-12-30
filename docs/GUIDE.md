@@ -1945,7 +1945,7 @@ others.
 | 2 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch | `t` send a message (`tell`), `f` focus its herdr pane, `R` set or clear its role, `H` hand it off (`handoff --to`) |
 | 3 Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
 | 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title | `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `p` / `P` add / remove a dependency |
-| 5 Findings | What `doctor` found, what only you can fix first and in red; what `proc` says of each process | `Enter` go to the agent, worktree or resource, `K` kill a hung or orphaned process (`kill`, with its own checks) |
+| 5 Findings | What `doctor` found, what only you can fix first and in red; what `proc` says of each process | `Enter` go to the agent, worktree or resource, `K` kill a hung or orphaned process (`kill`, with its own checks); the last line offers each only where it works |
 | 6 Resources | Locks the hosts report, who holds and who waits, limits, quotas | `L` add a limit, `U` remove the selected one |
 | 7 Hosts | Each machine's load, memory, free disk, and whether it is over a limit | |
 | 8 Flow | The pull requests that wait for a reviewer, oldest first, and why; each project's time from ready to merged | |

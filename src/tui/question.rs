@@ -70,7 +70,20 @@ pub(super) struct Open {
     /// The words typed so far.
     pub(super) words: String,
     /// Why the last answer did not go out.
-    pub(super) refused: Option<String>,
+    pub(super) refused: Option<Unsent>,
+}
+
+/// Why an answer did not go out, as far as it is known.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Unsent {
+    /// The question was answered or taken back before `y`: nothing was sent.
+    Settled,
+    /// No connection, so the hub never saw it.
+    Away,
+    /// The reply was lost: it may have arrived.
+    Lost(String),
+    /// The hub's own words.
+    Refused(String),
 }
 
 impl Open {
@@ -119,12 +132,14 @@ pub(super) fn refreshed(app: &mut App) {
 }
 
 /// Why no answer to it may go out: it was answered or taken back while it was on the screen.
-fn settled(app: &App, o: &Open) -> Option<&'static str> {
-    match app.state.inbox().iter().find(|i| i.id == o.item.id) {
-        None => Some("Nothing sent: this question no longer waits for you."),
-        Some(i) if !is_open(i) => Some("Nothing sent: it is already answered."),
-        Some(_) => None,
-    }
+fn settled(app: &App, o: &Open) -> Option<String> {
+    let all = app.state.inbox();
+    let Some(i) = all.iter().find(|i| i.id == o.item.id) else {
+        return Some("this question no longer waits for you.".into());
+    };
+    let given = (i.pending.as_ref().map(|p| &p.answer)).or(i.answer.as_ref().map(|a| &a.answer))?;
+    let given = parts(given).0;
+    Some(format!("this question is already answered: “{given}”."))
 }
 
 /// The open questions in order, and where `id` stands among them.
@@ -157,16 +172,13 @@ pub(super) fn key(app: &mut App, code: KeyCode) {
         // Nothing but its end moves an answer under way.
         (Step::Sending(_), _) => {}
         (Step::Asking(_), KeyCode::Char('y')) => {
-            let why = settled(app, o);
+            let settled = settled(app, o).is_some();
             let o = app.open.as_mut().expect("open above");
-            match why {
-                Some(why) => {
-                    o.refused = Some(why.into());
-                    o.go(Move::No);
-                }
-                None => {
-                    o.go(Move::Yes);
-                }
+            if settled {
+                o.refused = Some(Unsent::Settled);
+                o.go(Move::No);
+            } else {
+                o.go(Move::Yes);
             }
         }
         (Step::Asking(_), _) => {
@@ -272,35 +284,56 @@ pub(super) fn answered(app: &mut App, got: Result<String>) {
         Err(e) => {
             if o.go(Move::Failed) {
                 o.refused = Some(why_not(&e));
+                // Read again now: it may have been answered meanwhile, which says more.
+                app.loaded = None;
             }
         }
     }
 }
 
 /// A lost reply is not a refusal: the answer may have arrived. The hub takes the same one once.
-fn why_not(e: &anyhow::Error) -> String {
-    let lost = match e.downcast_ref::<crate::client::Refused>() {
-        Some(r) => r.message.is_empty(),
-        None => {
-            (e.chain().filter_map(|c| c.downcast_ref::<reqwest::Error>())).any(|e| !e.is_connect())
-        }
-    };
-    if lost {
-        return format!(
-            "Not confirmed as sent: {e:#}. You may send it again: the same answer counts once."
-        );
+fn why_not(e: &anyhow::Error) -> Unsent {
+    if let Some(r) = e.downcast_ref::<crate::client::Refused>() {
+        return match r.message.is_empty() {
+            true => Unsent::Lost(format!("the hub said {}", r.status)),
+            false => Unsent::Refused(r.message.trim_end_matches('.').to_string()),
+        };
     }
-    match e.downcast_ref::<crate::client::Refused>() {
-        Some(r) => format!("Not sent: {}.", r.message.trim_end_matches('.')),
-        None => format!("Not sent: {e:#}."),
+    match e.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()) {
+        Some(e) if e.is_connect() => Unsent::Away,
+        Some(_) => Unsent::Lost(format!("{e:#}")),
+        None => Unsent::Refused(format!("{e:#}")),
+    }
+}
+
+/// What the person reads of it: the reason where it is known, else the hub's own words.
+fn unsent(app: &App, o: &Open, why: &Unsent) -> String {
+    match why {
+        Unsent::Away if matches!(o.step, Step::Writing(_)) => {
+            "Not sent: the fleet cannot be reached. Your words are kept.".into()
+        }
+        Unsent::Away => "Not sent: the fleet cannot be reached.".into(),
+        Unsent::Lost(e) => {
+            format!(
+                "Not confirmed as sent: {e}. You may send it again: the same answer counts once."
+            )
+        }
+        Unsent::Settled => match settled(app, o) {
+            Some(why) => format!("Not sent: {why}"),
+            None => "Not sent.".into(),
+        },
+        Unsent::Refused(said) => match settled(app, o) {
+            Some(why) => format!("Not sent: {why}"),
+            None => format!("Not sent: {said}."),
+        },
     }
 }
 
 /// What stands above the keys: what was refused, what is typed or asked back, what became of it.
-fn status(app: &App, o: &Open) -> Vec<Line<'static>> {
+fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line> = Vec::new();
     if let Some(why) = &o.refused {
-        out.push(Line::styled(why.clone(), waits()));
+        out.push(Line::styled(unsent(app, o, why), waits()));
     }
     let to = receiver(&app.state, &o.item);
     match &o.step {
@@ -323,8 +356,15 @@ fn status(app: &App, o: &Open) -> Vec<Line<'static>> {
                 Some(_) => &a.text,
             };
             let ask = Span::styled(format!("Send “{said}” to {to}?   "), waits());
-            let keys = keys_line(&[("y", "send"), ("any other key", "do not send")]);
-            out.push(Line::from([vec![ask], keys.spans].concat()));
+            let line = |no| {
+                let keys = keys_line(&[("y", "send"), no]);
+                Line::from([vec![ask.clone()], keys.spans].concat())
+            };
+            let whole = line(("any other key", "do not send"));
+            out.push(match whole.width() <= width {
+                true => whole,
+                false => line(("any other key:", "no")),
+            });
         }
         Step::Sending(_) => out.push(Line::raw(format!("Sending to {to} …"))),
         Step::Sent(_) => out.push(Line::styled(format!("Sent to {to}."), Style::new().bold())),
@@ -336,7 +376,7 @@ fn status(app: &App, o: &Open) -> Vec<Line<'static>> {
 
 fn keys_of(o: &Open) -> Line<'static> {
     keys_line(match &o.step {
-        Step::Writing(_) => &[("Enter", "read it back"), ("Esc", "stop writing")],
+        Step::Writing(_) => &[("Enter", "check and send"), ("Esc", "stop writing")],
         Step::Asking(_) | Step::Sending(_) => &[],
         _ => &[
             ("↑ ↓", "scroll"),
@@ -352,7 +392,7 @@ pub(super) fn draw_open(f: &mut Frame, app: &App, o: &Open, on: &str, now: DateT
     let area = f.area();
     let width = area.width as usize;
     let mut foot = vec![Line::styled("─".repeat(width), dim())];
-    let said: Vec<Line> = (status(app, o).iter())
+    let said: Vec<Line> = (status(app, o, width).iter())
         .flat_map(|l| wrap(l, width, 0))
         .collect();
     // The end of a long text is where the person writes.

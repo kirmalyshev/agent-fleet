@@ -857,23 +857,38 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
 }
 
 /// From a finding to the agent or worktree it is about.
+/// The row a finding is about, on the first tab that has one.
+fn about(app: &App, f: &Finding) -> Option<(Tab, String)> {
+    let subject = f.subject.split(" + ").next().unwrap_or_default();
+    [Tab::Agents, Tab::Worktrees, Tab::Resources]
+        .into_iter()
+        .find(|tab| app.ids(*tab).iter().any(|id| id == subject))
+        .map(|tab| (tab, subject.to_string()))
+}
+
+/// The processes `K` ends for a finding, on `host`; else why it ends none.
+fn to_kill(f: &Finding, host: &str) -> Result<Vec<u32>, String> {
+    let pids = pids_of(f);
+    if pids.is_empty() || !matches!(f.kind, "hung" | "orphan") {
+        return Err("only a hung or orphaned process finding may be killed here".into());
+    }
+    match f.subject.split_once(':').map_or("", |(h, _)| h) {
+        on if on != host => Err(format!("those run on {on}; kill them there")),
+        _ => Ok(pids),
+    }
+}
+
 fn jump(app: &mut App) {
     let Some(f) = app.found.get(app.at()) else {
         return;
     };
-    let subject = f
-        .subject
-        .split(" + ")
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    for tab in [Tab::Agents, Tab::Worktrees, Tab::Resources] {
-        if app.choose(tab, &subject) {
+    match about(app, f) {
+        Some((tab, id)) => {
+            app.choose(tab, &id);
             app.tab = tab;
-            return;
         }
+        None => app.say("It is about nothing in these tabs."),
     }
-    app.say("It is about nothing in these tabs.");
 }
 
 async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
@@ -928,15 +943,10 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             let Some(f) = app.found.get(at) else {
                 return;
             };
-            let pids = pids_of(f);
-            if pids.is_empty() || !matches!(f.kind, "hung" | "orphan") {
-                return app.say("only a hung or orphaned process finding may be killed here");
+            match to_kill(f, &fleet.host()) {
+                Ok(pids) => app.mode = ask_kill(&pids, ""),
+                Err(why) => app.say(why),
             }
-            let host = f.subject.split_once(':').map_or("", |(h, _)| h);
-            if host != fleet.host() {
-                return app.say(format!("those run on {host}; kill them there"));
-            }
-            app.mode = ask_kill(&pids, "");
         }
         (Tab::Resources, 'L') => command(app, "resource limit "),
         (Tab::Resources, 'U') => {
@@ -945,11 +955,11 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                 .checked_sub(app.state.resources.len())
                 .and_then(|i| app.state.limits.values().nth(i));
             let Some(l) = rule else {
-                return app.say("pick a rule row");
+                return app.say("Choose a limit first.");
             };
             let args = ["resource", "unlimit", &l.name, "--host", &l.host].map(str::to_string);
             app.mode = Mode::Confirm(
-                format!("remove the rule {} on {}?", l.name, l.host),
+                format!("remove the limit {} on {}?", l.name, l.host),
                 Pending::Run(args.to_vec()),
             );
         }
@@ -1198,7 +1208,7 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
     let on = app.label(fleets[app.on].instance());
     match &app.open {
         Some(o) => question::draw_open(f, app, o, &on, now),
-        None => draw_tabs(f, app, &on, fleets[app.on].instance(), now),
+        None => draw_tabs(f, app, &on, &fleets[app.on], now),
     }
     match &app.mode {
         Mode::Help => help(f),
@@ -1208,18 +1218,18 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
 }
 
 /// The lines under the tabs: what is asked or typed, else what just happened, and the keys.
-fn foot(app: &App, on: &str) -> Vec<Line<'static>> {
+fn foot(app: &App, on: &str, host: &str) -> Vec<Line<'static>> {
     match &app.mode {
         Mode::Confirm(q, _) => {
             let mut line = vec![Span::styled(format!("{on}{q}   "), waits())];
-            line.extend(keys_line(&[("y", "yes"), ("any other key", "no")]).spans);
+            line.extend(keys_line(&[("y", "yes"), ("any other key:", "no")]).spans);
             vec![Line::from(line)]
         }
         Mode::Input(what, buf) => {
             let (prompt, keys) = match what {
                 Input::Tell(agent) => (
                     format!("tell {}: ", short(agent)),
-                    vec![("Enter", "read it back"), ("Esc", "cancel")],
+                    vec![("Enter", "check and send"), ("Esc", "cancel")],
                 ),
                 Input::Command => (
                     ":".to_string(),
@@ -1242,16 +1252,18 @@ fn foot(app: &App, on: &str) -> Vec<Line<'static>> {
                 lines.push(Line::raw(format!("running: {}", app.jobs.join(" · "))));
             }
             lines.extend(app.fresh_note().map(|n| Line::raw(n.to_string())));
-            lines.push(footer(app));
+            lines.push(footer(app, host));
             lines
         }
     }
 }
 
-fn draw_tabs(f: &mut Frame, app: &App, on: &str, instance: &str, now: DateTime<Utc>) {
+fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTime<Utc>) {
     let area = f.area();
     let width = area.width as usize;
-    let mut top: Vec<Line> = headline(app, instance).into_iter().collect();
+    let mut top: Vec<Line> = (headline(app, fleet.instance()).iter())
+        .flat_map(|l| wrap(l, width, 0))
+        .collect();
     top.extend(strip(app, width));
     if let Some(w) = &app.warn {
         top.extend(
@@ -1264,7 +1276,7 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, instance: &str, now: DateTime<U
     top.push(Line::raw(""));
     let rule = || Line::styled("─".repeat(width), dim());
     let mut low = vec![rule()];
-    let under = foot(app, on);
+    let under = foot(app, on, &fleet.host());
     low.extend(under.iter().flat_map(|l| wrap(l, width, 0)));
     let most = (area.height as usize / 3).max(3);
     low.truncate(most);
@@ -1274,8 +1286,8 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, instance: &str, now: DateTime<U
         Tab::Agents => agents(app, now, area.width),
         Tab::Worktrees => worktrees(app, now),
         Tab::Tasks => tasks(app, now, area.width),
-        Tab::Findings => found(app),
-        Tab::Resources => resources(app, now),
+        Tab::Findings => found(app, area.width),
+        Tab::Resources => resources(app, now, area.width),
         Tab::Hosts => hosts(app, now),
         Tab::Flow => flow(app),
         Tab::Usage => usage(app, now),
@@ -1568,15 +1580,20 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
     )
 }
 
-fn found(app: &App) -> View<'_> {
+fn found(app: &App, width: u16) -> View<'_> {
+    // The longest kind on the list, up to the longest that is only the person's to fix.
+    let most = (app.found.iter()).map(|f| f.kind.len()).max().unwrap_or(0);
+    let kind = most.clamp(4, 20);
+    let rest = (width as usize).saturating_sub(kind + 4);
+    let subject = rest * 2 / 5;
     let rows = app
         .found
         .iter()
         .map(|f| {
             Row::new(vec![
-                Cell::from(f.kind).style(kind_style(f)),
-                Cell::from(home(&f.subject)),
-                Cell::from(f.detail.clone()),
+                Cell::from(cut(f.kind, kind)).style(kind_style(f)),
+                Cell::from(cut(&home(&f.subject), subject)),
+                Cell::from(cut(&f.detail.replace('\n', " "), rest - subject)),
             ])
         })
         .collect();
@@ -1606,22 +1623,24 @@ fn found(app: &App) -> View<'_> {
     (
         vec!["KIND", "SUBJECT", "DETAIL"],
         vec![
-            Constraint::Length(10),
-            Constraint::Percentage(40),
-            Constraint::Min(30),
+            Constraint::Length(kind as u16),
+            Constraint::Length(subject as u16),
+            Constraint::Min(8),
         ],
         rows,
         about,
     )
 }
 
-fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
+fn resources(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
+    // The queue's words need about 24 cells.
+    let holder = (width as usize).saturating_sub(24 + 7 + 24 + 5).max(16);
     let s = &app.state;
     let mut rows: Vec<Row> = s
         .resources
         .iter()
         .map(|(key, r)| {
-            let (holder, age) = r
+            let (by, age) = r
                 .holder
                 .as_ref()
                 .map_or(("free".into(), String::new()), |h| {
@@ -1642,7 +1661,7 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
             };
             Row::new(vec![
                 Cell::from(home(key)),
-                Cell::from(holder),
+                Cell::from(cut(&by, holder)),
                 Cell::from(age),
                 Cell::from(queue).fg(if r.waiting.is_empty() {
                     Color::Reset
@@ -1664,10 +1683,9 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
         });
         Row::new(vec![
             Cell::from(home(key)),
-            Cell::from(format!(
-                "rule: at most {} of {}",
-                l.max,
-                l.resources.join(" / ")
+            Cell::from(cut(
+                &format!("limit: at most {} of {}", l.max, l.resources.join(" / ")),
+                holder,
             )),
             Cell::from(until).style(dim()),
             Cell::from(String::new()),
@@ -1771,7 +1789,7 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
         vec!["RESOURCE", "HOLDER", "FOR", "QUEUE"],
         vec![
             Constraint::Length(24),
-            Constraint::Percentage(45),
+            Constraint::Length(holder as u16),
             Constraint::Length(7),
             Constraint::Min(20),
         ],
@@ -1930,7 +1948,12 @@ fn usage(app: &App, now: DateTime<Utc>) -> View<'_> {
 fn finding_lines<'a>(app: &'a App, subject: &str) -> Vec<Line<'a>> {
     app.findings_for(subject)
         .into_iter()
-        .map(|f| Line::styled(format!("{}: {}", f.kind, f.detail), kind_style(f)))
+        .map(|f| {
+            Line::from(vec![
+                Span::styled(f.kind, kind_style(f)),
+                Span::raw(format!(": {}", f.detail)),
+            ])
+        })
         .collect()
 }
 

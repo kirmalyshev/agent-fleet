@@ -8,7 +8,7 @@ agent-fleet tui
 
 ↑ ↓ or j k   move               PgUp PgDn   ten rows
 ← → or 1-9   tabs               r   read again now (it does every 2 s)
-Esc   back        q   quit      [ ]   the other instance (tui --all)
+Esc   back   q   quit, from the tabs   [ ]   other instance (tui --all)
 
 1 Inbox      Enter opens a question: 1-9 pick, w your own words, n next
 2 Agents     t tell, f its pane, R role, H hand over
@@ -58,7 +58,7 @@ pub(super) fn output(f: &mut Frame, out: &Output, scroll: u16) {
             format!(" {} ", out.title),
             Style::new().bold(),
         ))
-        .title_bottom(Line::styled(keys, Style::new().fg(Color::Yellow)));
+        .title_bottom(Line::styled(keys, Style::new().bold()));
     f.render_widget(ratatui::widgets::Clear, area);
     f.render_widget(
         Paragraph::new(out.text.clone())

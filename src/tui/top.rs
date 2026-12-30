@@ -85,7 +85,7 @@ pub(super) fn strip(app: &App, width: usize) -> Vec<Line<'_>> {
     lines
 }
 
-/// "3 questions wait for you · 1 alarm only you can fix", a zero left out; the instance's name
+/// "3 questions wait for you · 1 alarm only you can fix: see 5 Findings", a zero left out; the instance's name
 /// before it under `tui --all`. `None`: there is nothing to say. Until a state was read it says so.
 pub(super) fn headline(app: &App, instance: &str) -> Option<Line<'static>> {
     let mut said = Vec::new();
@@ -104,10 +104,11 @@ pub(super) fn headline(app: &App, instance: &str) -> Option<Line<'static>> {
             "questions wait for you",
             Style::new().bold(),
         ));
+        let at = (TABS.iter().position(|(t, _)| *t == Tab::Findings)).map_or(0, |at| at + 1);
         said.extend(count(
             app.found.iter().filter(|f| f.only_you()).count(),
-            "alarm only you can fix",
-            "alarms only you can fix",
+            &format!("alarm only you can fix: see {at} Findings"),
+            &format!("alarms only you can fix: see {at} Findings"),
             alarm(),
         ));
     } else {
@@ -178,14 +179,28 @@ pub(super) fn nothing(app: &App) -> &'static str {
 }
 
 /// Three to five keys for the chosen row, then the general ones; the rest are in the help.
-pub(super) fn footer(app: &App) -> Line<'static> {
+pub(super) fn footer(app: &App, host: &str) -> Line<'static> {
     let mut keys: Vec<(&str, &str)> = match app.tab {
-        Tab::Inbox if app.rows() > 0 => vec![("Enter", "open and answer")],
-        Tab::Inbox => vec![],
+        Tab::Inbox => match app.state.inbox_ordered().get(app.at()) {
+            Some(i) if is_open(i) => vec![("Enter", "open and answer")],
+            Some(_) => vec![("Enter", "open")],
+            None => vec![],
+        },
         Tab::Agents => vec![("t", "tell"), ("f", "its pane"), ("R", "role")],
         Tab::Worktrees => vec![("x", "remove"), ("K", "kill what it left")],
         Tab::Tasks => vec![("n", "new"), ("a", "assign"), ("d", "done")],
-        Tab::Findings => vec![("Enter", "go to it"), ("K", "kill")],
+        Tab::Findings => {
+            let mut keys = Vec::new();
+            if let Some(f) = app.found.get(app.at()) {
+                if about(app, f).is_some() {
+                    keys.push(("Enter", "go to it"));
+                }
+                if to_kill(f, host).is_ok() {
+                    keys.push(("K", "kill"));
+                }
+            }
+            keys
+        }
         Tab::Resources => vec![("L", "add a limit"), ("U", "remove it")],
         Tab::Hosts | Tab::Flow | Tab::Usage => vec![],
     };
