@@ -1,3 +1,6 @@
+import {isAnsweredAlready} from '../answers.ts';
+import {FleetAlarm} from '../Alerts.tsx';
+import {Divider} from '@astryxdesign/core/Divider';
 import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode} from 'react';
 import {ChatAnswered} from '../FromChats.tsx';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
@@ -5,7 +8,6 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {AspectRatio} from '@astryxdesign/core/AspectRatio';
 import {Card} from '@astryxdesign/core/Card';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Code} from '@astryxdesign/core/CodeBlock';
 import {ClickableCard} from '@astryxdesign/core/ClickableCard';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
@@ -30,14 +32,14 @@ import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask, SentTasks} from '../GiveTask.tsx';
 import {
-  APPROVE_MERGE, approvesNothing, mergeName, NOT_YET, wordsWith, currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, takesTick, tickOf, urlsIn, webUrl, whyYou,
+  APPROVE_MERGE, approvesNothing, mergeName, NOT_YET, wordsWith, currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, asPressed, isSentBack, refLabel, SENT_BACK, SENT_BACK_FOR, settling, shortText, shortUrl, urlsIn, webUrl, whyYou,
   type Ask, type Item, type Merge,
 } from '../inbox.ts';
 import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept, retakeAsk} from '../inboxStore.ts';
 import {codeParts} from '../findings.ts';
 import {named} from '../keys.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
-import {OpenPane, usePanes} from '../OpenPane.tsx';
+import {usePanes} from '../OpenPane.tsx';
 import {PlainWords} from '../PlainWords.tsx';
 import {markOf, StateMark} from '../StateMark.tsx';
 import {FirstSteps} from '../FirstSteps.tsx';
@@ -48,7 +50,7 @@ import {Filter} from '../Filter.tsx';
 import {TitleStart} from '../StartNew.tsx';
 import {Caps} from '../KeyHint.tsx';
 import {Picture, useInboxGoals} from '../Late.tsx';
-import {plural, spelled} from '../goalsView.ts';
+import {goalAddress, rulesAddress, spelled} from '../goalsView.ts';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const cardElements = () => [...document.querySelectorAll<HTMLElement>('[data-card]')];
@@ -79,6 +81,7 @@ export type Actions = {
   /** The one press that approves (#2898): a merge, on a card the hub marks. */
   approve: (item: Item) => void;
   notYet: (item: Item) => void;
+  sendBack: (item: Item) => void;
   retry: (item: Item) => void;
 };
 
@@ -258,7 +261,7 @@ export function AskerMark({item, board}: {item: Item; board: Board}) {
 export const Blocks = ({item}: {item: Item}) => item.blocks && !item.answer && <Token size="sm" color="orange" label="Blocks work" />;
 
 /** Who asks, who leads the work, how old the question is, and the work itself. */
-function Who({item, board, heading, pane}: {item: Item; board: Board; heading: string; pane?: string | null}) {
+function Who({item, board, heading, paneOf}: {item: Item; board: Board; heading: string; paneOf?: (agent: string) => string | null}) {
   const {lead} = item;
   // With no lead named, the asker and the asker's task are what is known.
   const task = item.ask.task ? (board.state.tasks[item.ask.task] as {title?: string; url?: string | null} | undefined) : undefined;
@@ -272,7 +275,7 @@ function Who({item, board, heading, pane}: {item: Item; board: Board; heading: s
       <HStack gap={1.5} vAlign="center" wrap="wrap">
         <HStack gap={1.5} vAlign="center" maxWidth="100%" style={{minWidth: 0}}>
           <AskerMark item={item} board={board} />
-          <Name>{short(item.ask.by)}</Name>
+          <AgentLink agent={item.ask.by} paneOf={paneOf} />
           <StackItem>
             <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{`asks you, ${spelled(item.ask.since, Date.now())} ago`}</Text>
           </StackItem>
@@ -280,10 +283,9 @@ function Who({item, board, heading, pane}: {item: Item; board: Board; heading: s
         {lead && lead.agent !== item.ask.by && (
           <HStack gap={1.5} vAlign="center">
             <Text type="supporting" color="secondary">Lead</Text>
-            <Name>{short(lead.agent)}</Name>
+            <AgentLink agent={lead.agent} paneOf={paneOf} />
           </HStack>
         )}
-        <OpenPane to={pane ?? null} />
       </HStack>
       {(title || link) && (
         <Text type="supporting" color="secondary" wordBreak="break-word">
@@ -439,10 +441,11 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
         onSend={() => actions.sendNote(item)}
         text={{'aria-label': 'What should change?', rows: 3, onChange: event => setCard(item.id, {draft: event.target.value})}}
       />
-      <Tick item={item} kept={kept} />
-      <HStack gap={2} wrap="wrap">
+      <HStack gap={3} wrap="wrap" vAlign="center">
         <Button label={item.merge ? 'Back' : 'Back to the options'} variant="ghost" onClick={() => setCard(item.id, {note: undefined})} />
+        <NotSent item={item} kept={kept} />
       </HStack>
+      <SendBack item={item} kept={kept} actions={actions} />
     </VStack>
   );
 }
@@ -452,7 +455,7 @@ export const PressOne = ({item, kept}: {item: Item; kept: Kept}) =>
   item.merge ? null : approvesNothing(item) ? (
     <Text type="supporting" color="secondary" display="block">This card does not name one pull request and its one full head, so an answer here approves no merge.</Text>
   ) :
-  (item.ask.options?.length ?? 0) > 0 && <Text type="supporting" color="secondary" display="block">{kept.draft ? 'Press one to answer. Your words below go with it:' : 'Press one to answer:'}</Text>;
+  (item.ask.options?.length ?? 0) > 0 && !!kept.draft && <Text type="supporting" color="secondary" display="block">Your words below go with your choice:</Text>;
 
 /** One's own words under the options, and the press that sends them. */
 export function Reply({item, kept, actions, text}: {item: Item; kept: Kept; actions: Actions; text?: ComponentProps<'textarea'>}) {
@@ -468,34 +471,66 @@ export function Reply({item, kept, actions, text}: {item: Item; kept: Kept; acti
       {/* A phone's long answer scrolls in the footer: the press stays at its foot. */}
       {item.merge ? (
         !!composed(draft, files) && <Text type="supporting" color="secondary" display="block">An approval counts at once: the merge does not wait for your words.</Text>
-      ) : <HStack style={isMobile ? {position: 'sticky', bottom: 0, zIndex: 1, background: 'var(--color-background-surface)'} : undefined}>
+      ) : <HStack gap={3} vAlign="center" wrap="wrap" style={isMobile ? {position: 'sticky', bottom: 0, zIndex: 1, background: 'var(--color-background-surface)'} : undefined}>
         <Button label="Send my words" variant="secondary" size={isMobile ? 'lg' : 'md'} isDisabled={!composed(draft, files) || isUploading(files)} onClick={() => actions.send(item)} />
+        <NotSent item={item} kept={kept} />
       </HStack>}
-      <Tick item={item} kept={kept} />
+      <SendBack item={item} kept={kept} actions={actions} />
     </VStack>
   );
 }
 
-/** Why the operator is asked, as a footnote (#1741). */
-export function WhyYou({ask}: {ask: Item['ask']}) {
+/** Why the operator is asked, as a footnote (#1741); the rule leads to the project's Rules. */
+export function WhyYou({item}: {item: Item}) {
+  const said = whyYou(item.ask);
+  if (!said) return null;
+  const rule = said.rule?.replace(/[.\s]+$/, '');
   return (
     <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
-      {whyYou(ask)}
+      {'Why you: '}
+      {rule && (item.rules ? <Link href={rulesAddress(item.rules)} type="supporting" hasUnderline>{rule}</Link> : rule)}
+      {rule && said.why && '. '}
+      {said.why}
     </Text>
   );
 }
 
-/** The tick saved with the answer (#1741): on until the operator takes it off. It stands under
- * the field, small: the theme gives its words the supporting size and a control's height. */
-export function Tick({item, kept}: {item: Item; kept: Kept}) {
-  if (!takesTick(item.ask)) return null;
+/** In place of an answer: the card goes back to who decides (#2881). Words typed go with it. */
+export function SendBack({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
+  const {isMobile} = useAppShellMobile();
+  if (!item.send_back) return null;
   return (
-    <CheckboxInput
-      size="sm"
-      label="The asker should have answered this without me"
-      value={tickOf(item, kept.avoidable)}
-      onChange={avoidable => setCard(item.id, {avoidable})}
-    />
+    <VStack gap={2} hAlign="start">
+      <Divider />
+      <Button label={`Send it back: ${short(item.send_back)} decides`} variant="secondary" size={isMobile ? 'lg' : 'md'} isDisabled={isUploading(kept.files)} onClick={() => actions.sendBack(item)} />
+    </VStack>
+  );
+}
+
+/** While there are words or a file in the field of a card with no answer (#2881). */
+const NotSent = ({item, kept}: {item: Item; kept: Kept}) =>
+  !item.answer && !item.pending && !!composed(kept.draft ?? '', kept.files ?? []) && <Text type="supporting" color="secondary">Not sent yet</Text>;
+
+/** A card sent back, in a line. */
+const sentBackSays = (item: Item) => `Sent back. ${item.send_back ? short(item.send_back) : 'The lead'} decides.`;
+
+/** An agent's name, the way to its pane where it has one. */
+export function AgentLink({agent, paneOf}: {agent: string; paneOf?: (agent: string) => string | null}) {
+  const {isMobile} = useAppShellMobile();
+  const to = paneOf?.(agent);
+  const name = <Name>{short(agent)}</Name>;
+  return to ? <Link href={to} type="inherit" hasUnderline style={isMobile ? {display: 'inline-flex', alignItems: 'center', minHeight: 44} : undefined}>{name}</Link> : name;
+}
+
+/** "For: <goal>", the way to it. */
+export function ForGoal({item}: {item: Item}) {
+  const {isMobile} = useAppShellMobile();
+  if (!item.goal) return null;
+  return (
+    <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
+      {'For: '}
+      <Link href={goalAddress(item.goal.id)} type="supporting" hasUnderline style={isMobile ? {display: 'inline-flex', alignItems: 'center', minHeight: 44} : undefined}>{item.goal.text}</Link>
+    </Text>
   );
 }
 
@@ -523,10 +558,11 @@ export function OnTheWay({item, mine, skew, answer, heading}: {
   const isWithdrawing = mine?.phase === 'withdrawing';
   const chose = mine?.isOthers ? (answer.approve ? 'Approved first elsewhere:' : 'Answered first elsewhere:') : answer.approve ? 'You approved' : 'You chose';
   const status =
-    mine?.phase === 'saving' ? `Saving “${plain(answer.answer)}”…`
-    : mine?.phase === 'sent' ? `Sent “${plain(answer.answer)}”`
-    : isWithdrawing ? `Taking back “${plain(answer.answer)}”…`
-    : <>{item.merge && !mine?.isOthers ? mergeAnswered(item.merge, answer) : <>{chose} “{plain(answer.answer)}”.</>}{until && <TimeLeft until={until} skew={skew} />}{mine?.error && ` Undo did not reach the hub: ${mine.error}`}</>;
+    isSentBack(answer) && !isWithdrawing && !mine?.isOthers && !mine?.error ? <>{sentBackSays(item)}{until && <TimeLeft until={until} skew={skew} />}</>
+    : mine?.phase === 'saving' ? `Saving “${plain(asPressed(answer))}”…`
+    : mine?.phase === 'sent' ? `Sent “${plain(asPressed(answer))}”`
+    : isWithdrawing ? `Taking back “${plain(asPressed(answer))}”…`
+    : <>{item.merge && !mine?.isOthers ? mergeAnswered(item.merge, answer) : <>{chose} “{plain(asPressed(answer))}”.</>}{until && <TimeLeft until={until} skew={skew} />}{mine?.error && ` Undo did not reach the hub: ${mine.error}`}</>;
   return (
     <Folded
       item={item}
@@ -577,7 +613,7 @@ export function Answered({item, mine, heading, onChange}: {item: Item; mine?: An
       heading={heading}
       dot="success"
       // A question between agents: the one it waited on hears it too.
-      status={`${lateLine(mine) ?? (item.merge ? mergeAnswered(item.merge, answer) : `${ask.addressee ? 'You answered' : answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`)} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}${ask.addressee && short(ask.addressee) !== holder ? ` ${short(ask.addressee)} was told.` : ''}`}
+      status={`${lateLine(mine) ?? (isSentBack(answer) ? (answer.answer.startsWith(SENT_BACK_FOR) ? `${answer.answer}.` : sentBackSays(item)) : item.merge ? mergeAnswered(item.merge, answer) : `${ask.addressee ? 'You answered' : answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`)} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}${ask.addressee && short(ask.addressee) !== holder ? ` ${short(ask.addressee)} was told.` : ''}`}
       action={<Button label="Change" size="sm" variant="ghost" onClick={onChange} />}
     />
   );
@@ -623,7 +659,7 @@ export const cardKeys = (item: Item, kept: Kept, actions: Actions, pane?: string
   };
 };
 
-export function AskCard({item, board, token, skew, kept, mine, isMarked, actions, isPhone, pane}: {
+export function AskCard({item, board, token, skew, kept, mine, isMarked, actions, isPhone, paneOf}: {
   item: Item;
   board: Board;
   token: string;
@@ -634,10 +670,11 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
   actions: Actions;
   /** Answer controls a finger can hit, as on the phone's question screen. */
   isPhone?: boolean;
-  /** Where its asker's pane is; the card inside Panes is given none. */
-  pane?: string | null;
+  /** Where an agent's pane is; the card inside Panes is given none. */
+  paneOf?: (agent: string) => string | null;
 }) {
   const {id, ask, answer} = item;
+  const pane = paneOf?.(item.lead?.agent ?? ask.by);
   const task = ask.task ? (board.state.tasks[ask.task] as {url?: string | null} | undefined) : undefined;
   const many = manyReposOf(ask, item.lead?.url, item.lead?.reference, task?.url);
   const heading = headingOf(id, ask, board.state.tasks, many);
@@ -663,10 +700,11 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
               </Heading>
               <Blocks item={item} />
             </HStack>
-            <Who item={item} board={board} heading={heading} pane={pane} />
+            <Who item={item} board={board} heading={heading} paneOf={paneOf} />
+            <ForGoal item={item} />
           </VStack>
           {late && <Text wordBreak="break-word">{late}</Text>}
-          {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
+          {isPhone && mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
           {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
           <Context text={ask.context} question={ask.question} hasKey />
           <AskerListed item={item} />
@@ -694,8 +732,10 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
           ) : (
             <NoteBox item={item} kept={kept} actions={actions} />
           )}
+          {/* Where the press was, on a computer: a tall card's top is out of sight. */}
+          {!isPhone && mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
           {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
-          <WhyYou ask={ask} />
+          <WhyYou item={item} />
         </VStack>
       </Card>
     </ManyRepos>
@@ -704,31 +744,63 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
 
 /** A press the hub did not take: the choice is kept, to send again or drop. */
 export function FailedPress({item, mine, actions}: {item: Item; mine: Answer; actions: Actions}) {
+  const isDone = !!mine.final && isAnsweredAlready(mine.error ?? '');
+  // The card goes to "Answered" with what the hub holds: show it there.
+  const show = () => {
+    answers.discard(item.id);
+    requestAnimationFrame(() => cardElement(item.id)?.scrollIntoView({block: 'center'}));
+  };
   return (
     <Banner
+      data-refusal=""
       status="error"
-      title={`Not saved: ${mine.error}`}
+      title={isDone ? 'Not sent: this question was answered already.' : `Not saved: ${mine.error}`}
       description={
         <>
           <SentFiles text={mine.answer} />
-          {`Your choice is kept: “${plain(mine.answer)}”`}
+          {`${isDone ? 'Your choice was' : 'Your choice is kept:'} “${plain(asPressed(mine))}”`}
         </>
       }
       endContent={
         <HStack gap={2} wrap="wrap">
-          <Button label="Try again" variant="primary" onClick={() => actions.retry(item)} />
-          <Button label="Discard" variant="ghost" onClick={() => answers.discard(item.id)} />
+          {isDone ? (
+            <Button label="Show the answer" variant="primary" onClick={show} />
+          ) : (
+            <>
+              {!mine.final && <Button label="Try again" variant="primary" onClick={() => actions.retry(item)} />}
+              <Button label="Discard" variant="ghost" onClick={() => answers.discard(item.id)} />
+            </>
+          )}
         </HStack>
       }
     />
   );
 }
 
+/** A refused press on a computer (#2881): its card takes the mark back from the next one, with the
+ *  refusal in view. Not while the person has words in another field. */
+function useRefused(mine: Readonly<Record<string, Answer>>) {
+  const seen = useRef(new Set<string>());
+  useEffect(() => {
+    for (const [ask, answer] of Object.entries(mine)) {
+      const key = `${ask} ${answer.attempt}`;
+      if (answer.phase !== 'failed' || seen.current.has(key)) continue;
+      const card = cardElement(ask);
+      if (!card) continue;
+      seen.current.add(key);
+      const typing = document.activeElement;
+      if (typing instanceof HTMLTextAreaElement && typing.value && !card.contains(typing)) continue;
+      card.focus({preventScroll: true, focusVisible: true} as FocusOptions);
+      markMoved();
+      card.querySelector('[data-refusal]')?.scrollIntoView({block: 'center'});
+    }
+  }, [mine]);
+}
+
 /** What a press does, in the Inbox and on a Kanban card. `onPressed` runs once the card folds. */
 export function useActions(onPressed?: (ask: string) => void): Actions {
   // The card folds at once; the hub saves the answer and holds it for Undo (#1269).
-  const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId(),
-    avoidable = takesTick(item.ask) && !cardOf(item.id).beside ? tickOf(item, cardOf(item.id).avoidable) : undefined) => {
+  const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId(), avoidable?: boolean) => {
     if (!answers.press({ask: item.id, press: id, answer, approve, replaces, avoidable})) return;
     // The card folds and what is below moves under the pointer: the second click of a double one must not answer it.
     movedAt = Date.now();
@@ -765,6 +837,11 @@ export function useActions(onPressed?: (ask: string) => void): Actions {
     sendNote(item) {
       const {note} = cardOf(item.id);
       if (unsettled() && ready(item) && note !== undefined && said(item)) press(item, `${note} — ${said(item)}`, false);
+    },
+    sendBack(item) {
+      if (!unsettled() || !ready(item)) return;
+      const note = said(item);
+      press(item, note ? `${SENT_BACK} — ${note}` : SENT_BACK, false, undefined, undefined, true);
     },
     retry(item) {
       const failed = answers.get()[item.id];
@@ -833,14 +910,6 @@ export function InboxTab(props: TabProps) {
   return useAppShellMobile().isMobile ? <PhoneList {...props} /> : <Cards {...props} />;
 }
 
-/** The line under the title: what waits, by kind. */
-function summary(questions: number, goals: number, things: number, notices: number) {
-  if (!(questions || goals || things || notices)) return '0 questions wait for you.';
-  const parts = [questions && plural(questions, 'question'), goals && plural(goals, 'goal'), things && `${plural(things, 'thing')} on goals`, notices && plural(notices, 'notice')].filter(Boolean) as string[];
-  const said = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]!;
-  return `${said} ${questions + goals + things + notices === 1 ? 'waits' : 'wait'} for you. What blocks work comes first.`;
-}
-
 function Cards({board, token, skew, askedAt, address}: TabProps) {
   const all = useMemo(() => board.inbox ?? [], [board]);
   const kept = useKept();
@@ -872,6 +941,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   const actions = useActions(setFrom);
 
   useCardGuards();
+  useRefused(mine);
 
   const {live, sent} = inboxItems(all, kept.filter, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const {now, later, gone} = inboxOrder(live);
@@ -887,7 +957,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   };
   const cards = (items: Item[]) =>
     items.map(item => (
-      <AskCard key={item.id} item={item} board={board} token={token} skew={skew} kept={kept.cards[item.id] ?? {}} mine={mine[item.id]} isMarked={marked === item.id} actions={actions} pane={paneOf(item.lead?.agent ?? item.ask.by)} />
+      <AskCard key={item.id} item={item} board={board} token={token} skew={skew} kept={kept.cards[item.id] ?? {}} mine={mine[item.id]} isMarked={marked === item.id} actions={actions} paneOf={paneOf} />
     ));
   const section = (title: string, items: Item[]) =>
     items.length > 0 && (
@@ -915,11 +985,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
         <StackItem size="fill" style={{flexBasis: 0, minWidth: 180}}>
           <VStack gap={1}>
             <Heading level={1}>Inbox</Heading>
-            {!isEmpty && (
-              <Text color="secondary">
-                {summary(waiting, onGoals.proposed, onGoals.waiting, onGoals.unanswered)}
-              </Text>
-            )}
+            {!isEmpty && !!(waiting || onGoals.proposed || onGoals.waiting || onGoals.unanswered) && <Text color="secondary">What blocks work comes first.</Text>}
           </VStack>
         </StackItem>
         {!isEmpty && <Filter value={kept.filter} onChange={setFilter} />}
@@ -932,15 +998,16 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
         </div>
       )}
       <FirstSteps board={board} hasField={isEmpty} />
+      <FleetAlarm board={board} tab="inbox" />
       {isEmpty && hasNone ? (
         <Text type="supporting" color="secondary" display="block" justify="center">
-          No questions for you right now.
+          Nothing waits for you.
         </Text>
       ) : hasNone && !onGoals.count ? (
         kept.filter.trim() ? (
           <EmptyState headingLevel={2} title="Nothing matches the filter" />
         ) : (
-          <EmptyState headingLevel={2} title="Nothing is waiting for you" description="Questions from agents and the root coordinator (agent-fleet ask) show up here." />
+          <EmptyState headingLevel={2} title="Nothing waits for you." />
         )
       ) : (
         <VStack gap={4}>

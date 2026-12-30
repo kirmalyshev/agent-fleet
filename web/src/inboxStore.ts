@@ -2,7 +2,7 @@
 // presses survive a reload.
 import {useSyncExternalStore} from 'react';
 import {MAX_FILES, composed, moved, type Attached, type Move} from './attach.ts';
-import {answerStore, type Answer, type Press, type Reply, type Undone} from './answers.ts';
+import {Refusal, answerStore, type Answer, type Press, type Reply, type Undone} from './answers.ts';
 import {TOKEN, TEAMS, load, save} from './storage.ts';
 import {attached, forgetFile, upload} from './upload.ts';
 import {askBoard} from './useBoard.ts';
@@ -54,7 +54,7 @@ async function call(path: string, body: object): Promise<{status: number; said: 
     .finally(() => setTimeout(askBoard, 5));
   return {status: reply.status, said: (await reply.json().catch(() => ({}))) as Said};
 }
-const refusal = (status: number, said: Said) => new Error(said.error || `The hub answered ${status}.`);
+const refusal = (status: number, said: Said) => new ([400, 403, 404, 409].includes(status) ? Refusal : Error)(said.error || `The hub answered ${status}.`);
 
 /** A task for the fleet: the hub takes one press once, and picks who gets it. */
 async function give({press, answer}: Press): Promise<Reply> {
@@ -106,7 +106,7 @@ export const answers = answerStore({
 /** One card's unsent state. `note` is the option waiting for its note. */
 /** `beside`: the field of a question between agents (#2823), which the Inbox does not list: its words
  *  stay until the hub has them. */
-export type Card = {beside?: true; draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]; known?: string; why?: string; base?: {version: number; text: string; known?: string}; at?: number};
+export type Card = {beside?: true; draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; send?: Sending; sent?: string[]; known?: string; why?: string; base?: {version: number; text: string; known?: string}; at?: number};
 /** A pane composer's message (#1465): on its way, or not known to have arrived, and why. */
 /** `since`: when it was refused at a prompt, for a state read after it to lift the note. */
 export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: boolean; since?: number};

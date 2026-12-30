@@ -22,7 +22,7 @@ import {isUploading, plain} from '../attach.ts';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
 import {useGrowing} from '../useGrowing.ts';
-import {AskerListed, Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, MergeChoice, NoteBox, OnTheWay, Options, lateLine, manyReposOf, mergeAnswered, Name, useActions, useBoardTruth, Tick, WhyYou} from './Inbox.tsx';
+import {AskerListed, Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, MergeChoice, NoteBox, OnTheWay, Options, lateLine, manyReposOf, mergeAnswered, Name, useActions, useBoardTruth, SendBack, WhyYou} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
 import {named} from '../team.ts';
 import {Members} from './marks.tsx';
@@ -176,7 +176,7 @@ function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: K
                     <>
                       {!item.ask.options?.length && !item.merge && <Small>No options: write your answer in the Inbox.</Small>}
                       {item.merge ? <MergeChoice item={item} kept={kept} actions={actions} /> : <Options item={item} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />}
-                      {!!item.ask.options?.length && <Tick item={item} kept={kept} />}
+                      {!!item.ask.options?.length && <SendBack item={item} kept={kept} actions={actions} />}
                       {kept.draft?.trim() && <Small>{`Your note goes with the pick: “${kept.draft.trim()}”`}</Small>}
                     </>
                   ) : (
@@ -184,7 +184,7 @@ function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: K
                   )}
                 </>
               )}
-              <WhyYou ask={ask} />
+              <WhyYou item={item ?? {id, ask}} />
               {item && <Link href={`#inbox/${encodeURIComponent(id)}`}>Open in the Inbox</Link>}
             </VStack>
           )}

@@ -711,9 +711,11 @@ mod tests {
             let r = http.get(format!("{base}{path}")).bearer_auth("tok").send();
             r.await.unwrap().json::<serde_json::Value>().await.unwrap()
         };
-        for (pr, answer, approve) in [
-            (7, "Approve this merge", true),
-            (8, "Not yet \u{2014} the phone page first", false),
+        // The last is a card sent back (#2881) by a client that says yes with it: never one.
+        for (pr, answer, approve, sent_back) in [
+            (7, "Approve this merge", true, false),
+            (8, "Not yet \u{2014} the phone page first", false, false),
+            (9, "Decide this yourself", false, true),
         ] {
             let raised = crate::event::Envelope::new(
                 crate::event::Actor {
@@ -738,7 +740,11 @@ mod tests {
                 item["merge"],
                 serde_json::json!({"repo": "o/r", "pr": pr, "head": HEAD})
             );
-            let body = serde_json::json!({"ask": id, "answer": answer, "approve": approve});
+            let mut body = serde_json::json!({"ask": id, "answer": answer, "approve": approve});
+            if sent_back {
+                body["approve"] = true.into();
+                body["avoidable"] = true.into();
+            }
             post("/board/answer", body).await;
             let state: State = serde_json::from_value(get("/state").await).unwrap();
             let passes = held(&state, "o/r", pr, HEAD).await;

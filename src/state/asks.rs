@@ -699,6 +699,11 @@ pub struct InboxItem {
     /// The merge an approval of it is a yes to (#2898): the board offers the approval only here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<MergeAsked>,
+    /// Set where the board may offer to send the card back (#2881), to who then decides: an
+    /// implementer's lead, else who gets the answer. An agent asked, by a rule a chat may answer
+    /// too (`decide::chat_may_close`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_back: Option<String>,
 }
 
 /// A question that outlived its asker (#1415).
@@ -1167,6 +1172,7 @@ impl State {
                     lead: self.ask_lead(ask),
                     gone: self.asker_gone(ask),
                     merge: self.merge_asked(ask),
+                    send_back: self.sent_back_to(ask),
                 }),
                 AskState::Pending(p) => Some(InboxItem {
                     id: id.clone(),
@@ -1179,6 +1185,7 @@ impl State {
                     lead: self.ask_lead(&p.ask),
                     gone: p.prior.is_none().then(|| self.asker_gone(&p.ask)).flatten(),
                     merge: self.merge_asked(&p.ask),
+                    send_back: self.sent_back_to(&p.ask),
                 }),
                 AskState::Answered(a) => Some(InboxItem {
                     id: id.clone(),
@@ -1191,10 +1198,42 @@ impl State {
                     lead: self.ask_lead(&a.ask),
                     gone: None,
                     merge: self.merge_asked(&a.ask),
+                    send_back: self.sent_back_to(&a.ask),
                 }),
                 AskState::Withdrawn(_) => None,
             })
             .collect()
+    }
+
+    /// `InboxItem::send_back` of `ask`. An allow list: merge approval, where "decide this
+    /// yourself" would read as a yes, an unknown rule and none have no such button.
+    fn sent_back_to(&self, ask: &Ask) -> Option<String> {
+        let rule = ask.rule.as_deref().unwrap_or_default().trim();
+        (crate::decide::chat_may_close(rule))
+            .then(|| self.decides_sent_back(ask))
+            .flatten()
+    }
+
+    /// Who decides `ask` once the operator sends it back (#2881), for the button and the tells
+    /// alike: an implementer's lead where an agent holds that place now, else the asker. With
+    /// that one gone or stopped on its account, the next one up. `None`: a host asked, or
+    /// nobody is up.
+    pub(crate) fn decides_sent_back(&self, ask: &Ask) -> Option<String> {
+        if ask.by.starts_with("host:") {
+            return None;
+        }
+        let role = self.roles.get(&ask.by);
+        let lead = (role.filter(|r| r.level == Level::Implementer))
+            .and_then(|r| r.lead.as_deref())
+            .filter(|l| *l == COORDINATOR || crate::event::is_agent_id(l));
+        let first = match lead {
+            Some(lead) => self.recipient(lead),
+            None => Some(ask.by.as_str()),
+        };
+        let first = first.map(|a| self.running_now(a));
+        first
+            .filter(|a| self.agents.contains_key(a) && !self.stopped_on_account(a))
+            .or_else(|| self.next_up(&ask.by, |_| false))
     }
 
     /// `ask`'s asker is down, and no agent that is up took its place by a rename or a handoff.
@@ -2328,6 +2367,51 @@ mod tests {
         let i = s.inbox().into_iter().find(|i| i.id == id).unwrap();
         assert_eq!(i.ask.note_options, vec!["Other".to_string()]);
         assert!(i.ask.not_urgent);
+    }
+
+    /// #2881: the button that sends a card back to the lead stands only where a chat may answer
+    /// too. A merge approval (where "decide this yourself" would read as a yes), an unknown rule
+    /// ("weakening a guard" is written that way) and none have none, nor has a host.
+    #[test]
+    fn only_a_card_a_chat_may_close_is_sent_back() {
+        use crate::state::tests::up_ev;
+        let offered = |by: &str, rule: Option<&str>| {
+            let mut a = raised("q?");
+            a.rule = rule.map(str::to_string);
+            let mut s = State::default();
+            s.apply(&role("agent:h/s/a", Level::DomainLead));
+            s.apply(&up_ev("agent:h/s/a"));
+            let mut e = agent_ev(Known::AskRaised(a));
+            e.actor.id = by.into();
+            let e = e.into_event();
+            s.apply(&e);
+            let item = s.inbox().into_iter().find(|i| i.id == e.id).unwrap();
+            item.send_back
+        };
+        let a = "agent:h/s/a";
+        assert_eq!(
+            offered(a, Some("my lead cannot decide this")).as_deref(),
+            Some(a)
+        );
+        assert!(offered(a, Some(" Product Choice ")).is_some());
+        assert!(offered(a, Some("merge approval")).is_none());
+        assert!(offered(a, Some(" Merge Approval ")).is_none());
+        assert!(offered(a, Some("weakening a guard")).is_none());
+        assert!(offered(a, None).is_none());
+        assert!(offered(a, Some("money")).is_none());
+        assert!(offered("host:h", Some("product choice")).is_none());
+        // An implementer's lead decides, so the button names it.
+        let (lead, worker) = ("agent:h/s/lead", "agent:h/s/impl");
+        let mut s = State::default();
+        s.apply(&role(worker, Level::Implementer));
+        s.apply(&up_ev(lead));
+        s.roles.get_mut(worker).unwrap().lead = Some(lead.into());
+        let mut a = raised("q?");
+        a.rule = Some("product choice".into());
+        let mut e = agent_ev(Known::AskRaised(a));
+        e.actor.id = worker.into();
+        s.apply(&e.into_event());
+        assert_eq!(s.inbox()[0].send_back.as_deref(), Some(lead));
     }
 
     /// #1252: a card names the lead who runs the work: the ask's `lead`, else its `reference`

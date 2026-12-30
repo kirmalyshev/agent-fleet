@@ -45,11 +45,16 @@ part.
 
 1. An agent makes the change on a branch of its own: a copy of the work that leaves the main one
    as it is.
-2. It opens a pull request: the change, shown on GitHub, before it goes in.
+2. It opens a pull request: the change, shown for reading before it goes in. GitLab calls it a
+   merge request.
 3. The change is checked: by the repository's tests, and by a lead or another agent who reads it.
 4. It is merged: added to the main copy. The fleet merges only where the repository has a check
    that runs by itself. Without one it does not merge, also with your yes
    ([how to add one](GUIDE.md#give-a-repository-a-check)).
+
+Is your project on GitLab or OneDev? There the fleet goes by the checks named in its settings
+([how](GUIDE.md#connect-a-repository-on-a-server-of-its-own)). A project kept only in git has no
+pull requests and no checks: a lead reads the change and merges it with git.
 
 ## What comes to you
 
@@ -70,10 +75,12 @@ cleanup, starting agents. These come to you:
 
 - A Mac or Linux machine where Claude Code is installed and signed in. It must stay on while the
   agents work.
-- A GitHub account and a repository. Texts count too: keep them as files in the repository.
+- A repository, and your account where it is kept, such as GitHub. Texts count too: keep them as
+  files in the repository.
 - One real, small task. Do not start with three lines of work.
 
-Your agent installs the other programs. It may need you to sign in to GitHub on that machine.
+Your agent installs the other programs. It may need you to sign in to GitHub on that machine, or to
+make a token on your GitLab or OneDev server.
 
 ## The first run
 

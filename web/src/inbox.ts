@@ -26,7 +26,9 @@ export type Answered = {answer: string; approve?: boolean; avoidable?: boolean |
 /** The asker is down with nobody in its place (#1415): `to` gets the answer, `finished` its task. */
 export type Gone = {to?: string | null; finished?: boolean};
 /** `holder`: who has the answer now, the asker or the lead or root it was handed on to (#1350). */
-export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null; merge?: Merge | null};
+/** `send_back`: the hub offers to send it back, to who then decides (#2881); `goal` and `rules`
+ *  (the project with a Rules screen) are its links. An older hub sends none of the three. */
+export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null; merge?: Merge | null; send_back?: string | null; goal?: {id: string; text: string} | null; rules?: string | null};
 /** The merge an approval of the card is a yes to, by the hub's own rule (#2898). */
 export type Merge = {repo: string; pr: number; head: string};
 
@@ -40,21 +42,20 @@ export const approvesNothing = ({merge, ask}: Item) => !merge && !ask.addressee 
 /** The words that went with "Approve this merge"; another answer is all words. */
 export const wordsWith = (answer: string) => (answer === APPROVE_MERGE ? '' : answer.startsWith(`${APPROVE_MERGE} — `) ? answer.slice(APPROVE_MERGE.length + 3) : answer);
 
-/** The small line under a question: why the operator is the one asked (#1741). */
-export function whyYou({rule, why}: Ask): string {
-  const said = [rule, why].flatMap(s => s?.trim() || []);
-  if (!said.length) return 'Why you: not given';
-  return `Why you: ${said.map((s, i) => (i < said.length - 1 ? s.replace(/[.\s]+$/, '') : s)).join('. ')}`;
+/** Why the operator is asked (#1741): the rule and the sentence, or `null` with neither. */
+export function whyYou({rule, why}: Ask): {rule?: string; why?: string} | null {
+  const said = {rule: rule?.trim() || undefined, why: why?.trim() || undefined};
+  return said.rule || said.why ? said : null;
 }
 
-/** A host's escalation is no asker's question: it takes no tick (#1741). */
-export const takesTick = (ask: Ask) => !ask.by.startsWith('host:');
-
-/**
- * The tick "the asker should have answered this" as the card shows it: what was set here, else
- * what the answer being sent or in force says, else on.
- */
-export const tickOf = (item: Item, set?: boolean) => set ?? item.pending?.avoidable ?? item.answer?.avoidable ?? true;
+/** What "Send it back" answers; the hub knows the card by it and tells the asker what to do (#2881). */
+export const SENT_BACK = 'Decide this yourself';
+/** How the answer of a question passed on begins when its card is sent back; it names who decides. */
+export const SENT_BACK_FOR = 'Sent back: ';
+/** Whether an answer is a card sent back, not the same words typed. */
+export const isSentBack = (a: {answer: string; avoidable?: boolean | null}) => !!a.avoidable && (a.answer.startsWith(SENT_BACK) || a.answer.startsWith(SENT_BACK_FOR));
+/** A choice as the person reads it back (#2881): they pressed "Send it back", not the words the asker gets. */
+export const asPressed = (a: {answer: string; avoidable?: boolean | null}) => (isSentBack(a) ? a.answer.replace(SENT_BACK, 'Send it back') : a.answer);
 
 /** The hub's Undo time, for an answer it sent without holding it. */
 const UNDO_MS = 5000;

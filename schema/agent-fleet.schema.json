@@ -617,7 +617,7 @@
               ]
             },
             "avoidable": {
-              "description": "The operator's tick \"the asker should have answered this without me\" (#1741); absent: not\nasked, which is neither yes nor no. Read now, written once every host reads it.",
+              "description": "The asker should have answered this without the operator (#1741; `true` since #2881 only\non a card sent back to the lead); absent: not\nasked, which is neither yes nor no. Read now, written once every host reads it.",
               "type": [
                 "boolean",
                 "null"

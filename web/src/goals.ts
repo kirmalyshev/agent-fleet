@@ -70,6 +70,10 @@ export type GoalRow = {
   id: string;
   project: string;
   text: string;
+  /** Of the words; absent from an older hub. */
+  version?: number;
+  /** When the coordinator was asked for a lead, while it has none. */
+  askedAt?: string;
   mark: GoalMark;
   /** Absent: nobody yet. */
   lead?: Lead;
@@ -94,6 +98,8 @@ export type GoalRow = {
 
 export type GoalProject = {
   name: string;
+  /** Its Rules screen answers. */
+  rules?: true;
   /** `made` is absent while the hub still reads its decision book: draw no number. */
   decisions: {open: number; made?: number};
   noGoal: {open: number; working: number};

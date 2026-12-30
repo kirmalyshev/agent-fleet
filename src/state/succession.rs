@@ -49,6 +49,14 @@ pub fn is_prev_of(id: &str, of: &str) -> bool {
     a == b && prev_names(of).any(|n| n == name)
 }
 
+/// Whether a pane named `n` is `agent`'s. A succession cut off after its pane rename leaves it
+/// under a `-prev` name while the records still say `agent` (#1356). Whoever asks of the pane a
+/// replacement replaced asks this; a retire asks [`State::retire_takes`].
+pub(crate) fn goes_by(agent: &str, n: &str) -> bool {
+    let (base, name) = agent.rsplit_once('/').unwrap_or(("", agent));
+    n == name || is_prev_of(&format!("{base}/{n}"), agent)
+}
+
 /// A handoff whose successor is up and has still to take the name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NameDue {
@@ -409,6 +417,20 @@ impl State {
             .get(agent)
             .filter(|a| a.pane.as_deref() != Some(pane))?;
         self.earlier(agent, |a| a.host == host && a.pane.as_deref() == Some(pane))
+    }
+
+    /// Whether a retire of `agent` may close `pane`, which the multiplexer names `n`. Its own
+    /// name always. A `-prev` one is also what a succession leaves its predecessor under, which
+    /// may be alive: only where the fold has `agent` itself up in that very pane, and no earlier
+    /// session in it, is it the succession cut off after its rename (#2864).
+    pub(crate) fn retire_takes(&self, agent: &str, pane: &str, n: &str) -> bool {
+        n == crate::agent_id::short(agent)
+            || goes_by(agent, n)
+                && self
+                    .agents
+                    .get(agent)
+                    .is_some_and(|a| a.pane.as_deref() == Some(pane))
+                && !self.earlier_pane(agent, pane)
     }
 
     /// Whether the fold has `pane` as an earlier session's of `agent`: nothing for `agent` is
