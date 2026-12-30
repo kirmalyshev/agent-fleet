@@ -150,18 +150,15 @@ fn input_box(screen: &str) -> bool {
 }
 
 /// The message waiting in a Devin input box, read off the screen: the box is the
-/// rule-bounded block directly above the model footer (`… Context: …`), the message the
+/// rule-bounded block directly above the model footer, the message the
 /// lines from `❭` on. `None` when no box can be located; `Some("")` for an empty box.
 pub(crate) fn queued_text(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
     let rule = |l: &str| l.starts_with(&"─".repeat(10));
     let hold = ["Guide Devin while it works", "Ask Devin to build features"];
-    let f = lines
-        .iter()
-        .rposition(|l| l.contains("Context: ") && !l.starts_with(char::is_whitespace))?;
-    if f == 0 || !rule(lines[f - 1]) {
-        return None;
-    }
+    let f = (1..lines.len()).rev().find(|&i| {
+        rule(lines[i - 1]) && !lines[i].starts_with(char::is_whitespace) && devin_footer(lines[i])
+    })?;
     let t = (0..f - 1).rev().find(|&i| rule(lines[i]))?;
     let body = &lines[t + 1..f - 1];
     let s = body.iter().position(|l| l.trim_start().starts_with('❭'))?;
@@ -285,8 +282,17 @@ pub(crate) fn reset_at(line: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> 
     })
 }
 
-/// Devin's footer `Context: N / M tokens (P%)`: the percent inside the parens.
+/// Devin's model footer, old or new. The new one opens with the model and need not show usage.
+fn devin_footer(line: &str) -> bool {
+    line.contains("Context: ") || (line.starts_with("SWE-") && line.contains(" · "))
+}
+
+/// Devin's footer: either `Context: N / M tokens (P%)` or `… Nk (P%)`.
 fn devin_context_pct(line: &str) -> Option<f64> {
+    if devin_footer(line) && !line.contains("Context: ") {
+        let (_, pct) = line.trim_end().rsplit_once('(')?;
+        return pct.strip_suffix("%)")?.trim().parse().ok();
+    }
     let low = line.to_lowercase();
     let rest = &low[low.find("context:")?..];
     let t = rest.find("tokens")?;
@@ -581,11 +587,24 @@ mod tests {
     fn the_input_box_holds_the_queued_and_the_pasted() {
         let screen = "○ do the thing\n──────────────\n❭ Press Enter to send queued\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
         assert_eq!(queued_text(screen).as_deref(), Some("do the thing"));
+        assert_eq!(devin_context_pct(screen.lines().last().unwrap()), Some(1.0));
         let two = "○ one\n○ two\n──────────────\n❭ Press Enter to send queued\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
         assert_eq!(queued_text(two).as_deref(), Some(""));
         let empty = "──────────────\n❭ Guide Devin while it works\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
         assert_eq!(queued_text(empty).as_deref(), Some(""));
         assert!(queued_text("no box here").is_none());
+    }
+
+    #[test]
+    fn a_resting_devin_with_the_new_footer_has_an_empty_input_box() {
+        let screen = "──────────────── … ─ Require explicit, operator-authorized G… ─\n❭ Ask Devin to build features, fix bugs, or work on your code\n─────────────────────────────────────────────────────────────────\nSWE-2.1 Medium · bypass                                   163k (62%)\n";
+        assert_eq!(queued_text(screen).as_deref(), Some(""));
+        assert_eq!(
+            devin_context_pct(screen.lines().last().unwrap()),
+            Some(62.0)
+        );
+        let working = "──────────────\n❭ Guide Devin while it works\n──────────────\nSWE-2.1 Medium · bypass ctrl+o details · opt+t thinking\n";
+        assert_eq!(queued_text(working).as_deref(), Some(""));
     }
 
     fn varint(mut v: u64, out: &mut Vec<u8>) {
