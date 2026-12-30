@@ -1753,12 +1753,13 @@ impl Detach<'_> {
             asked: Some(a.place.at()),
             survives,
             joined: Vec::new(),
+            begun: None,
         };
         // A kept result was proved against the base of then (#2852): a host that stopped before
         // the merge may come back hours later. Where the base's tree moved since, or nothing
         // names it, the gate runs again. A server's gate runs on its merge commit, which holds
         // the base's tip and so names another job once the base moves.
-        if crate::forge::remote_of(a.repo).is_none()
+        while crate::forge::remote_of(a.repo).is_none()
             && let Some(ran_on) = crate::job::kept_green(&self.host.cfg.data_dir, &spec)
             && let Err(why) = still_covers(a, base, head, &spec.checkout, ran_on.as_deref()).await
         {
@@ -1768,7 +1769,7 @@ impl Detach<'_> {
             ));
             // Its answer keeps only the end of what was said, and comes when all is over.
             eprintln!("{}", not_taken(a, head, ran_on.as_deref(), &why));
-            crate::job::forget(&self.host.cfg.data_dir, &spec);
+            crate::job::forget(&self.host.cfg.data_dir, &spec, ran_on.as_deref()).await?;
         }
         // The same label `serve` guards this merge with.
         let _parked = survives.then(|| self.host.park(merge_work(a.repo, a.pr)));
@@ -1796,7 +1797,7 @@ impl Detach<'_> {
 /// as what git said under them can hold a path or an address.
 fn not_taken(a: &Ask<'_>, head: &str, ran_on: Option<&str>, why: &anyhow::Error) -> String {
     format!(
-        "agent-fleet host: {}: the gate's kept result is not taken and the gate runs again: {why} (head {}, the gate ran on base {})",
+        "agent-fleet host: {}: the gate's kept result is not taken: {why} (head {}, the gate ran on base {})",
         merge_work(a.repo, a.pr),
         sha8(head),
         ran_on.map_or("unknown", sha8)
@@ -3516,6 +3517,7 @@ esac
             asked: None,
             survives: false,
             joined: Vec::new(),
+            begun: None,
         };
         let dir = crate::job::dir(&data, &spec);
         // What the job left, then the host's next look at it.
@@ -3578,6 +3580,24 @@ esac
         again(kept(json!({ "base": base })).await);
         let line = logged(Some(&base), &head).await;
         assert!(line.contains("not proven to be what"), "{line}");
+        // Such a result that cannot be removed refuses the merge, once, and is not taken.
+        use std::os::unix::fs::PermissionsExt;
+        let rights = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
+        std::fs::write(dir.join("result.json"), json!({ "base": base }).to_string()).unwrap();
+        rights(0o555);
+        // Root removes it all the same.
+        let bound = std::fs::write(dir.join("probe"), "").is_err();
+        let ran = detach.run_gate(&a, "gate.sh", "main", &head, &|_| {});
+        let ran = tokio::time::timeout(Duration::from_secs(60), ran).await;
+        if bound {
+            rights(0o755);
+            let e = format!("{:#}", ran.expect("it went on for ever").unwrap_err());
+            assert!(e.contains(dir.to_str().unwrap()), "{e}");
+        }
     }
 
     /// What else is so when a gate ends while its host is away.
@@ -3640,6 +3660,7 @@ esac
             asked: None,
             survives: true,
             joined: Vec::new(),
+            begun: None,
         };
         let start = |dir: &Path| {
             let script = format!(
