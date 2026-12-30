@@ -686,7 +686,7 @@ an agent took it over. You are asked about them on one card, once, 3 days after 
 the earliest:
 
 - It names every old worktree that nobody has used for 3 days, with all its commits pushed, no
-  uncommitted work and no program in it. The board shows the first three by name; "and N more" opens
+  uncommitted work, no program in it and no lock on it. The board shows the first three by name; "and N more" opens
   every path.
 - **Delete** is for the worktrees of that card and no other. The host looks at each again right before
   it goes. One that changed since stays, and the coordinator and `agent-fleet doctor` say which and

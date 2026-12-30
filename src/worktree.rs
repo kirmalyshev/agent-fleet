@@ -624,7 +624,9 @@ pub(crate) async fn idle_by(
     {
         return Idle::Keep(Keep::plain(format!("worktree {inner} lies below it")));
     }
-    if let Some(reason) = locks(&list).get(path).filter(|r| !lock_yields(own, r)) {
+    // On a person's yes to old trees any lock keeps one, also ours of an agent that is gone.
+    let yields = |r: &str| !old_too && lock_yields(own, r);
+    if let Some(reason) = locks(&list).get(path).filter(|r| !yields(r)) {
         return Idle::Keep(Keep::plain(lock_note(
             reason,
             repo,

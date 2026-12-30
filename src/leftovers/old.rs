@@ -625,6 +625,15 @@ mod tests {
         }
     }
 
+    impl World {
+        /// The fleet's own lock, of an agent that is gone.
+        fn lock_as_ours(&self, name: &str) {
+            let reason = crate::treelock::reason("agent:h/s/gone");
+            let lock = ["worktree", "lock", "--reason", &reason, &self.path(name)];
+            git(&self.root.join("co"), &lock);
+        }
+    }
+
     fn names(trees: &[Tree]) -> Vec<&str> {
         trees.iter().map(|t| name(&t.path)).collect()
     }
@@ -632,9 +641,10 @@ mod tests {
     #[tokio::test]
     async fn the_card_asks_for_every_tree_that_only_its_age_keeps() {
         let _line = since::fleet_comes_later();
-        let w = World::new(&["a", "b", "dirty", "locked", "kept", "given-up"]);
+        let w = World::new(&["a", "b", "dirty", "locked", "ours", "kept", "given-up"]);
         std::fs::write(w.root.join("dirty/new"), "x").unwrap();
         git(&w.root.join("co"), &["worktree", "lock", &w.path("locked")]);
+        w.lock_as_ours("ours");
         let mut ledger = Ledger::default();
         ledger.trees.insert(w.path("kept"), Stage::Kept);
         let up = Stage::GivenUp { at: Utc::now() };
@@ -758,7 +768,9 @@ mod tests {
     #[tokio::test]
     async fn a_tree_that_no_longer_fits_the_card_stays_and_says_why() {
         let _line = since::fleet_comes_later();
-        let all = ["dirty", "unpushed", "used", "prog", "link", "anew", "fine"];
+        let all = [
+            "dirty", "unpushed", "used", "prog", "link", "anew", "locked", "ours", "fine",
+        ];
         let w = World::new(&all);
         let asked = w.asked().await;
         let at = |name: &str| w.root.join(name);
@@ -780,6 +792,9 @@ mod tests {
         std::os::unix::fs::symlink(at("moved"), at("link")).unwrap();
         git(&co, &["worktree", "remove", &w.path("anew")]);
         git(&co, &["worktree", "add", "-q", &w.path("anew"), "anew"]);
+        let lock = ["worktree", "lock", "--reason", "mine", &w.path("locked")];
+        git(&co, &lock);
+        w.lock_as_ours("ours");
         w.say(&delete(all.len()));
         let done = w.follow(&asked).await;
         assert!(matches!(done, Card::Done { .. }), "{done:?}");
@@ -799,6 +814,8 @@ mod tests {
             ("prog", "4000000"),
             ("link", "a link to another place"),
             ("anew", "another worktree"),
+            ("locked", "locked: mine"),
+            ("ours", "locked: agent-fleet: agent:h/s/gone is up"),
         ] {
             assert!(why(name).contains(want), "{name}: {}", why(name));
         }
