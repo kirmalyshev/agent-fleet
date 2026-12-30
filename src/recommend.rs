@@ -150,16 +150,10 @@ pub fn keeps(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -
     if s.kepts().any(|k| k.agent == id) {
         keep.push(Keep::KeptProcess);
     }
-    if let Some(t) = tree {
-        for r in s.resources.values().filter(|r| r.host == a.host) {
-            let in_tree = |h: &crate::state::Hold| {
-                h.cwd
-                    .as_deref()
-                    .is_some_and(|c| c == t.path || c.starts_with(&format!("{}/", t.path)))
-            };
-            if r.holder.iter().chain(r.waiting.iter()).any(in_tree) {
-                keep.push(Keep::Resource(r.resource.clone()));
-            }
+    for r in s.resources.values().filter(|r| r.host == a.host) {
+        let mut seats = r.holder.iter().chain(&r.waiting);
+        if seats.any(|h| s.charges(id, a, h)) {
+            keep.push(Keep::Resource(r.resource.clone()));
         }
     }
     let level = s.roles.get(id).map(|r| r.level);
@@ -261,6 +255,66 @@ mod tests {
             },
         );
         s
+    }
+
+    /// #3066: a reviewer in its author's tree is not kept by the author's heavy job, nor said to
+    /// hold it, once the job's host names the author. With no name both are, as before.
+    #[test]
+    fn a_heavy_job_is_charged_to_the_agent_its_host_names() {
+        use crate::doctor::resource_wait;
+        use crate::state::{Hold, Resource};
+        let now = Utc::now();
+        let mut s = state(AgentState::Idle, 0, 0, true);
+        let rev = "agent:h/s/rev";
+        let there = s.agents[ID].clone();
+        s.agents.insert(rev.into(), there);
+        s.successors.insert("agent:h/s/before".into(), ID.into());
+        let seat = |by: Option<&str>, cwd: &str| Hold {
+            pid: 7,
+            started: None,
+            cwd: Some(cwd.into()),
+            scope: None,
+            since: now,
+            agent: by.map(Into::into),
+        };
+        // Who is kept, who is said to hold or wait, for a seat of `by` in `cwd`.
+        let charged = |by: Option<&str>, cwd: &str, waits: bool| {
+            let mut s = s.clone();
+            let (holder, waiting) = match waits {
+                true => (None, vec![seat(by, cwd)]),
+                false => (Some(seat(by, cwd)), vec![]),
+            };
+            let r = Resource {
+                host: "h".into(),
+                resource: "heavy".into(),
+                holder,
+                waiting,
+            };
+            s.resources.insert("h:heavy".into(), r);
+            [ID, rev].map(|id| {
+                let a = &s.agents[id];
+                let kept = keeps(&s, id, a, now)
+                    .iter()
+                    .any(|k| matches!(k, Keep::Resource(_)));
+                assert_eq!(kept, resource_wait(&s, id, a).is_some(), "{id}: one answer");
+                kept
+            })
+        };
+        for waits in [false, true] {
+            assert_eq!(charged(None, "/w/a/x", waits), [true, true], "as before");
+            assert_eq!(charged(Some(ID), "/w/a", waits), [true, false]);
+            assert_eq!(charged(Some(rev), "/w/a", waits), [false, true]);
+            assert_eq!(charged(Some(rev), "/elsewhere", waits), [false, true]);
+            let before = charged(Some("agent:h/s/before"), "/w/a", waits);
+            assert_eq!(
+                before,
+                [true, false],
+                "a predecessor's job is its successor's"
+            );
+            let gone = charged(Some("agent:h/s/gone"), "/w/a", waits);
+            assert_eq!(gone, [false, false], "nobody else is charged");
+            assert_eq!(charged(None, "/w/ab", waits), [false, false]);
+        }
     }
 
     /// #1444: no `READY` ever named it the implementer, and an open or draft PR of its

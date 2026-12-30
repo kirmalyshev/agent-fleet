@@ -231,21 +231,12 @@ pub fn marks_context(s: &crate::state::State, host: &str) -> (PaneOwners, PaneSp
 /// Whose a process is by its marks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Whose {
-    /// The id on the mark: `now_named` says who has that agent's work now.
+    /// The id on the mark: `State::now_named` says who has that agent's work now.
     Agent(String),
     /// Its environment was read and names no agent the state knows.
     Nobody,
     /// Its environment cannot be read: it may carry a mark.
     Unread,
-}
-
-/// Who has the work of the agent a mark names: a job outlives a rename and a handover, and
-/// keeps the id it was started with.
-pub fn now_named(s: &crate::state::State, id: &str) -> String {
-    match s.agents.contains_key(id) {
-        true => id.into(),
-        false => s.running_now(id),
-    }
 }
 
 /// One host's attribution context (#449). `env` reads a pid's `Marks` — `env_mark` in
@@ -1946,10 +1937,10 @@ mod tests {
     fn a_mark_of_a_handed_over_name_is_its_successors() {
         let mut s = crate::state::State::default();
         let (old, new) = ("agent:h/s/lead", "agent:h/s/lead-next");
-        assert_eq!(now_named(&s, old), old, "gone, and nobody took over");
+        assert_eq!(s.now_named(old), old, "gone, and nobody took over");
         s.successors.insert(old.into(), new.into());
-        assert_eq!(now_named(&s, old), new);
-        assert_eq!(now_named(&s, "agent:h/s/other"), "agent:h/s/other");
+        assert_eq!(s.now_named(old), new);
+        assert_eq!(s.now_named("agent:h/s/other"), "agent:h/s/other");
     }
 
     #[test]

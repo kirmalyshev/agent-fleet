@@ -1476,6 +1476,31 @@ impl State {
         self.successors.get(id).map_or(id, String::as_str).into()
     }
 
+    /// Who has the work of the agent a process was started by: it outlives a rename and a
+    /// handover, and keeps the id it was started with (#3083).
+    pub fn now_named(&self, id: &str) -> String {
+        match self.agents.contains_key(id) {
+            true => id.into(),
+            false => self.running_now(id),
+        }
+    }
+
+    /// Whether a seat in a queue of `a`'s host is `id`'s (#3066): the one agent its host named
+    /// for it, else everybody whose tree it runs in. A reviewer in its author's tree is not
+    /// charged for the author's job.
+    pub fn charges(&self, id: &str, a: &Agent, seat: &Hold) -> bool {
+        match &seat.agent {
+            Some(by) => self.now_named(by) == id,
+            None => seat.cwd.as_deref().is_some_and(|c| {
+                worktree_of(self, a).is_some_and(|(_, w)| {
+                    let tree = &w.state.path;
+                    c.strip_prefix(tree.as_str())
+                        .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+                })
+            }),
+        }
+    }
+
     /// Whether answering `ask` unblocks work: a host's escalation (a stall only a person can
     /// clear), or its task is in the `blocked_by` of another task that is still open.
     pub fn ask_blocks(&self, ask: &Ask) -> bool {

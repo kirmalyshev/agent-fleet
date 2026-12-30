@@ -99,6 +99,22 @@ pub(crate) fn agent_at<'a>(s: &'a State, host: &str, cwd: &str) -> Option<&'a St
         .map(|(id, _)| id)
 }
 
+/// The one agent a seat on `host` is of: the one its host named (`by`), else by its folder.
+fn seat_of<'a>(
+    s: &'a State,
+    host: &str,
+    by: Option<&str>,
+    cwd: Option<&str>,
+) -> Option<&'a String> {
+    match by {
+        Some(by) => {
+            let now = s.now_named(by);
+            s.agents.iter().map(|(id, _)| id).find(|id| **id == now)
+        }
+        None => cwd.and_then(|c| agent_at(s, host, c)),
+    }
+}
+
 /// One machine's heavy queue (#2598), as `ps` and the board show it.
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub(crate) struct Queue<'a> {
@@ -138,11 +154,15 @@ pub(crate) fn queues(s: &State) -> Vec<Queue<'_>> {
         };
         let held =
             (s.resources.values()).find(|r| r.host == host && r.resource == crate::heavy::HEAVY);
-        let job = |pid, since, cwd: Option<&str>, scope: Option<&str>| QueueJob {
+        let job = |pid, since, by: Option<&str>, cwd: Option<&str>, scope: Option<&str>| QueueJob {
             pid,
             since,
-            agent: cwd.and_then(|c| agent_at(s, host, c)).map(String::as_str),
+            agent: seat_of(s, host, by, cwd).map(String::as_str),
             scope: scope.map(ShortCmd::of),
+        };
+        let seat = |h: &Hold| {
+            let (by, cwd) = (h.agent.as_deref(), h.cwd.as_deref());
+            job(h.pid, h.since, by, cwd, h.scope.as_deref())
         };
         let oldest = held.and_then(|r| r.holder.as_ref());
         let jobs = said.and_then(|h| h.heavy.as_ref());
@@ -152,17 +172,16 @@ pub(crate) fn queues(s: &State) -> Vec<Queue<'_>> {
                     job(
                         j.pid,
                         j.since,
+                        j.agent.as_deref(),
                         j.cwd.as_deref(),
                         j.scope.as_ref().map(ShortCmd::as_str),
                     )
                 })
                 .collect(),
-            None => (oldest.into_iter())
-                .map(|h| job(h.pid, h.since, h.cwd.as_deref(), h.scope.as_deref()))
-                .collect(),
+            None => (oldest.into_iter()).map(seat).collect(),
         };
         let waiting: Vec<_> = (held.into_iter().flat_map(|r| &r.waiting))
-            .map(|w| job(w.pid, w.since, w.cwd.as_deref(), w.scope.as_deref()))
+            .map(seat)
             .collect();
         // The report names not every job: an older host only the oldest, a newer one the first
         // twenty. It counts them all.
@@ -188,7 +207,7 @@ pub(crate) fn heavy_place(s: &State, agent: &str) -> Option<(usize, usize)> {
     })
 }
 
-/// The agents holding or waiting for `resource` (on `host`, or on any), by their hold's cwd.
+/// The agents holding or waiting for `resource` (on `host`, or on any).
 fn holders(s: &State, resource: &str, host: Option<&str>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for r in s.resources.values().filter(|r| r.resource == resource) {
@@ -196,7 +215,7 @@ fn holders(s: &State, resource: &str, host: Option<&str>) -> BTreeSet<String> {
             continue;
         }
         for h in r.holder.iter().chain(&r.waiting) {
-            if let Some(a) = h.cwd.as_deref().and_then(|c| agent_at(s, &r.host, c)) {
+            if let Some(a) = seat_of(s, &r.host, h.agent.as_deref(), h.cwd.as_deref()) {
                 out.insert(a.clone());
             }
         }
@@ -443,7 +462,7 @@ pub fn lock_notice(
         }
     }
     to.retain(|a| s.in_tree(a) && (repo_of(s, a, checkouts).is_some() || serves_all(s, a)));
-    let at = |h: &Hold| h.cwd.as_deref().and_then(|c| agent_at(s, host, c));
+    let at = |h: &Hold| seat_of(s, host, h.agent.as_deref(), h.cwd.as_deref());
     let me = at(hold);
     let old = s
         .resources
@@ -586,6 +605,7 @@ mod tests {
                 resource: "sim".into(),
                 holder: None,
                 waiting: vec![Hold {
+                    agent: None,
                     pid: 1,
                     started: None,
                     cwd: Some("/co/r/x".into()),
@@ -702,6 +722,7 @@ mod tests {
             "spawn wins"
         );
         let hold = Hold {
+            agent: None,
             pid: 1,
             started: None,
             cwd: Some("/co/r/sub/x".into()),
@@ -750,10 +771,43 @@ mod tests {
         assert_eq!(repo_of(&s, "agent:h1/s/b", &c).as_deref(), Some("o/r"));
     }
 
+    /// #3066: the agent the host names comes before the folder, for who is told and in the queue.
+    #[test]
+    fn a_seat_is_of_the_agent_its_host_names() {
+        let mut s = fleet();
+        let (a, b) = ("agent:h1/s/a", "agent:h1/s/b");
+        let hold = |pid, by: Option<&str>| Hold {
+            pid,
+            started: None,
+            cwd: Some("/w/a".into()),
+            scope: None,
+            since: now(),
+            agent: by.map(Into::into),
+        };
+        s.resources.insert(
+            "h1:heavy".into(),
+            Resource {
+                host: "h1".into(),
+                resource: "heavy".into(),
+                holder: Some(hold(1, Some(b))),
+                waiting: vec![hold(2, None), hold(3, Some("agent:h1/s/gone"))],
+            },
+        );
+        let q = queues(&s);
+        let of = |jobs: &[QueueJob<'_>]| -> Vec<Option<String>> {
+            jobs.iter().map(|j| j.agent.map(Into::into)).collect()
+        };
+        assert_eq!(of(&q[0].running), [Some(b.to_string())]);
+        assert_eq!(of(&q[0].waiting), [Some(a.to_string()), None]);
+        let told = holders(&s, "heavy", Some("h1"));
+        assert_eq!(told, BTreeSet::from([a.to_string(), b.to_string()]));
+    }
+
     #[test]
     fn holders_and_waiters_map_by_cwd_and_host() {
         let mut s = fleet();
         let hold = |cwd: &str| Hold {
+            agent: None,
             pid: 7,
             started: None,
             cwd: Some(cwd.into()),
@@ -933,6 +987,7 @@ mod tests {
         s.first_cwd
             .insert("agent:h2/s/obs".into(), "/home/me".into());
         let hold = |cwd: &str| Hold {
+            agent: None,
             pid: 1,
             started: None,
             cwd: Some(cwd.into()),
@@ -968,6 +1023,7 @@ mod tests {
     fn a_lock_grant_rings_holders_waiters_and_repo_agents_but_not_the_new_holder() {
         let mut s = fleet();
         let hold = |pid, cwd: &str| Hold {
+            agent: None,
             pid,
             started: None,
             cwd: Some(cwd.into()),
