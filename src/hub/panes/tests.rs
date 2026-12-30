@@ -771,8 +771,8 @@ async fn unnumbered_input_is_not_confirmed() {
 async fn a_probe_does_not_wait_for_a_slow_pane_call() {
     let rig = rig().await;
     let mut socket = rig.pane(LEAD).await;
-    // The size check stalls too; what matters is that the write is still on its way.
-    rig.mux.lock().unwrap().stuck = Duration::from_secs(3);
+    // Within the second a write has.
+    rig.mux.lock().unwrap().stuck = Duration::from_millis(700);
     say(&mut socket, json!({"type": "text", "text": "a", "n": 1})).await;
     say(&mut socket, json!({"type": "probe", "n": 2})).await;
     assert_eq!(said(&mut socket).await, json!({"type": "probed", "n": 2}));
@@ -1436,6 +1436,7 @@ impl Rig {
 async fn typed_up_to(socket: &mut Socket, n: u64) {
     loop {
         let said = said(socket).await;
+        assert!(!said.is_null(), "the view ended before {n}");
         assert_ne!(said["type"], "refused", "{said}");
         if said["type"] == "typed" && said["n"] == n {
             return;
@@ -1550,6 +1551,40 @@ async fn with_herdr_away_every_waiting_key_is_named_as_not_sent_after_one_second
     assert_eq!(rig.typed(), "back");
 }
 
+/// #2879: herdr takes the check and never answers it.
+#[tokio::test]
+async fn a_check_that_hangs_holds_the_typing_for_one_second_and_not_longer() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    rig.mux.lock().unwrap().stuck = Duration::from_secs(600);
+    let started = Instant::now();
+    say(
+        &mut socket,
+        json!({"type": "send", "text": "words", "n": 1}),
+    )
+    .await;
+    say(&mut socket, json!({"type": "text", "text": "\r", "n": 2})).await;
+    let reasons = [
+        "the check of the pane was not answered in time",
+        "what was typed before it did not go through",
+    ];
+    for (n, reason) in (1..).zip(reasons) {
+        let no = said(&mut socket).await;
+        let expected =
+            json!({"type": "refused", "reason": reason, "from": n, "n": n, "fate": "not_sent"});
+        assert_eq!(no, expected);
+    }
+    let took = started.elapsed();
+    assert!(
+        took >= TRIES_OF_A_WRITE && took < 3 * TRIES_OF_A_WRITE,
+        "{took:?}"
+    );
+    assert!(rig.calls().is_empty());
+}
+
+/// What `pane_input` gives a write.
+const TRIES_OF_A_WRITE: Duration = Duration::from_millis(1_000);
+
 /// #2879: a check that fails says that the view may be old; only a long failure ends it.
 #[tokio::test]
 async fn a_view_outlives_a_failed_check_and_ends_when_none_is_good_or_the_pane_is_gone() {
@@ -1565,7 +1600,7 @@ async fn a_view_outlives_a_failed_check_and_ends_when_none_is_good_or_the_pane_i
     assert_eq!(word(&mut socket).await, stale(true));
     assert_eq!(word(&mut socket).await["type"], "gone");
     assert!(
-        since.elapsed() >= Duration::from_millis(900),
+        since.elapsed() >= Duration::from_secs(2),
         "not at the first"
     );
     rig.away(false);

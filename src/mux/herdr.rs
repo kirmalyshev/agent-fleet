@@ -107,14 +107,16 @@ fn connect_and_write(sock: &Path, req: &[u8]) -> std::io::Result<(UnixStream, us
     let fd = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
     // macOS makes no socket close-on-exec and non-blocking in one call.
     rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
-    let mut stream = std::os::unix::net::UnixStream::from(fd);
+    let stream = std::os::unix::net::UnixStream::from(fd);
     stream.set_nonblocking(true)?;
     rustix::net::connect(&stream, &SocketAddrUnix::new(sock)?)?;
-    let sent = match std::io::Write::write(&mut stream, req) {
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+    // Before the write: an error of this function says that nothing was sent (`NotReached`).
+    let stream = UnixStream::from_std(stream)?;
+    let sent = match rustix::io::write(&stream, req) {
+        Err(rustix::io::Errno::AGAIN) => 0,
         written => written?,
     };
-    Ok((UnixStream::from_std(stream)?, sent))
+    Ok((stream, sent))
 }
 
 async fn send_within(

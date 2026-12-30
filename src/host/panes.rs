@@ -462,8 +462,9 @@ async fn show(
         target.occupied(Some(name)).await?;
         target.size(remote_pane::tty_size).await
     };
-    // The check under way, apart from the frames: a slow one holds none back.
+    // The check under way. Frames wait for it; the line and the typing's answers do not.
     let mut asking = None;
+    let mut unproved = false;
     let mut check = tokio::time::interval(CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = tokio::time::Instant::now();
@@ -516,6 +517,7 @@ async fn show(
                         Err(why) => return Some((why, true)),
                     };
                     if now.is_none() {
+                        unproved = true;
                         asking = Some((Instant::now(), Box::pin(look(AGAIN))));
                     }
                     if let Some(word) = checks.word(None) {
@@ -524,7 +526,10 @@ async fn show(
                     if let Some(word) = target.back_word(&mut said_back) {
                         send(socket, word).await?;
                     }
-                    if let Some(now) = now.filter(|now| *now != size) {
+                    if let Some(now) = now.filter(|now| unproved || *now != size) {
+                        // After a gap in the proof the screen begins anew: what it showed
+                        // meanwhile, of whoever it was, is dropped with the old stream.
+                        unproved = false;
                         size = now;
                         break;
                     }
@@ -532,7 +537,8 @@ async fn show(
                 Some(said) = async { typing.as_mut()?.answers.recv().await } => {
                     send(socket, said).await?;
                 }
-                said = stream.next() => match said {
+                // Only what a check has just proved leaves this machine: none under way, none failed.
+                said = stream.next(), if asking.is_none() => match said {
                     Output::Frame(frame) => send(socket, frame).await?,
                     Output::Gone(why) => return Some((why, true)),
                 },

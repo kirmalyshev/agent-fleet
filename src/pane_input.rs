@@ -242,20 +242,22 @@ enum Call<'a> {
     },
 }
 
-/// How long one call is tried again while nothing of it went out, and the pause between two tries.
+/// Of what waited behind a call that was given up.
+const BEHIND: &str = "what was typed before it did not go through";
+
+/// How long one call has, from its first try, to go out, and the pause between two tries.
 const TRIES: Duration = Duration::from_secs(1);
 const PAUSE: Duration = Duration::from_millis(50);
 
 /// Asks the gate and makes the call, again within `TRIES` while it is certain that nothing of it
 /// was sent (#2879). The caller waits meanwhile, so nothing typed later goes past it.
 async fn put(gate: &impl Gate, target: &View, call: Call<'_>) -> Result<(), Fault> {
-    let mut until = None;
+    let until = Instant::now() + TRIES;
     loop {
-        let fault = match once(gate, target, &call).await {
+        let fault = match once(gate, target, &call, until).await {
             Err(fault) if fault.proof == Proof::Unsent => fault,
             ended => return ended,
         };
-        let until = *until.get_or_insert_with(|| Instant::now() + TRIES);
         if Instant::now() + PAUSE >= until {
             return Err(fault);
         }
@@ -263,12 +265,26 @@ async fn put(gate: &impl Gate, target: &View, call: Call<'_>) -> Result<(), Faul
     }
 }
 
-async fn once(gate: &impl Gate, target: &View, call: &Call<'_>) -> Result<(), Fault> {
+/// One try. The check has what is left of the time; the write keeps its own limit, as one cut
+/// short may have arrived.
+async fn once(
+    gate: &impl Gate,
+    target: &View,
+    call: &Call<'_>,
+    until: Instant,
+) -> Result<(), Fault> {
     // A check types nothing: after one that failed, nothing of the call was sent.
-    gate.may().await.map_err(|fault| match fault.proof {
-        Proof::Unsure => Fault::new(Proof::Unsent, fault.why),
-        _ => fault,
-    })?;
+    match tokio::time::timeout_at(until.into(), gate.may()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(fault)) if fault.proof == Proof::Unsure => {
+            return Err(Fault::new(Proof::Unsent, fault.why));
+        }
+        Ok(Err(fault)) => return Err(fault),
+        Err(_) => {
+            let why = "the check of the pane was not answered in time";
+            return Err(Fault::new(Proof::Unsent, why));
+        }
+    }
     match call {
         Call::Text(text) => target.text(text).await,
         Call::Paste(text) => target.paste(text).await,
@@ -387,9 +403,9 @@ pub(crate) async fn type_in<M: From<String> + Send>(
     let mut held = None;
     // The last number written and not yet said. It waits for room, never the typing.
     let mut unsaid = None;
-    // What had come in when a call was given up, and why: none of it is typed after a gap that
-    // its writer had not seen, and none has tries of its own.
-    let (mut behind, mut gave_up_on) = (0_usize, String::new());
+    // How much had come in when a call was given up: none of it is typed after a gap that its
+    // writer had not seen, and none has tries of its own.
+    let mut behind = 0_usize;
     loop {
         let next = match held.take() {
             Some(input) => Some(input),
@@ -438,7 +454,7 @@ pub(crate) async fn type_in<M: From<String> + Send>(
             }
         }
         let took = match is_behind && input.is_typed() {
-            true => Took::failed(Fault::from(gave_up_on.as_str())),
+            true => Took::failed(Fault::from(BEHIND)),
             false => typist.take(input, beat).await,
         };
         let answer = match took {
@@ -457,7 +473,6 @@ pub(crate) async fn type_in<M: From<String> + Send>(
             Took::Failed { fault, gave_up } => {
                 if gave_up {
                     behind = inputs.len() + usize::from(held.is_some());
-                    gave_up_on = fault.why.clone();
                 }
                 Some(refused_keys(&fault.why, fault.proof.into()).to_string())
             }

@@ -144,8 +144,9 @@ impl From<Fault> for String {
     }
 }
 
-/// How long the checks of an open view may fail before it ends.
-const FAILING: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 5_000 });
+/// How long the checks of an open view may fail before it ends: longer than a write is tried, so
+/// what was not typed is still named on the view it was typed into.
+const FAILING: Duration = Duration::from_millis(if cfg!(test) { 2_500 } else { 5_000 });
 
 /// How soon a failed check is made again: sooner than the next one's turn, so that short failures
 /// that keep time with the turns do not look like one long failure.

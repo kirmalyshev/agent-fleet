@@ -31,6 +31,13 @@ printf 'ready-to-be-read\r\n'
 tee -a "$1"
 "#;
 
+/// The next `tmux` of the path; while the file `blind` is there, the check of an open view fails,
+/// by the format only it asks for.
+const SHIM: &str = r#"#!/bin/sh
+case "$*" in *pane_synchronized*) [ -e "${0%/shim/tmux}/blind" ] && { echo 'no answer' >&2; exit 1; } ;; esac
+PATH=${PATH#*:} exec tmux "$@"
+"#;
+
 /// The far host's line to the hub.
 struct Line {
     addr: String,
@@ -127,7 +134,10 @@ impl Fleet {
             .and_then(|p| std::env::split_paths(&p).find(|d| d.join("tmux").is_file()))
             .map_or_else(String::new, |d| format!(":{}", d.display()));
         vec![
-            ("PATH", format!("/usr/local/bin:/usr/bin:/bin{tmux}")),
+            (
+                "PATH",
+                format!("{}:/usr/local/bin:/usr/bin:/bin{tmux}", at("shim")),
+            ),
             ("SHELL", "/bin/bash".into()),
             ("TERM", "xterm".into()),
             ("LANG", "C.UTF-8".into()),
@@ -331,6 +341,8 @@ impl Fleet {
         let shell = dir.path().join("claude");
         std::os::unix::fs::symlink("/bin/bash", &shell).unwrap();
         write_script(&dir.path().join("agent.sh"), AGENT);
+        std::fs::create_dir(dir.path().join("shim")).unwrap();
+        write_script(&dir.path().join("shim/tmux"), SHIM);
         let socket = HubSocket::new();
         let watch = Watch::new();
         watch.folder(dir.path());
@@ -548,7 +560,7 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
         return;
     }
     let (fleet, line) = Fleet::start();
-    fleet.agent("far", "coordinator");
+    let coordinator = fleet.agent("far", "coordinator");
     let role = json!({
         "id": "01ARZ3NDEKTSV4RRFFQ69G5FA1", "v": 1, "ts": "2030-01-01T00:00:00Z",
         "actor": {"kind": "agent", "id": COORD}, "project": "p", "type": "agent.role",
@@ -666,6 +678,33 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
     std::fs::write(fleet.path("flood-coordinator"), "").unwrap();
     screen(&mut seen, "FLOOD-END").await;
     line.delay_ms.store(0, Ordering::SeqCst);
+
+    // What stands in the pane while its host cannot prove whose it is stays there (#2879).
+    let tty = fleet.tmux(
+        "far",
+        &["display-message", "-p", "-t", &coordinator, "#{pane_tty}"],
+    );
+    let print = |text: &str| std::fs::write(&tty, format!("\x1b[2J\x1b[H{text}\r\n")).unwrap();
+    std::fs::write(fleet.path("blind"), "").unwrap();
+    assert_eq!(message(&mut seen, "stale").await["on"], true);
+    print("nobodys-business");
+    let quiet = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let said = next(&mut seen).await.expect("the view goes on");
+            assert_ne!(said["type"], "terminal.frame", "an unproved screen left");
+        }
+    });
+    assert!(quiet.await.is_err());
+    print("proved-again");
+    std::fs::remove_file(fleet.path("blind")).unwrap();
+    assert_eq!(message(&mut seen, "stale").await["on"], false);
+    let mut shown = String::new();
+    while !shown.contains("proved-again") {
+        let frame = message(&mut seen, "terminal.frame").await;
+        let bytes = base64(frame["bytes"].as_str().unwrap());
+        shown.push_str(&String::from_utf8_lossy(&bytes));
+        assert!(!shown.contains("nobodys-business"), "{shown}");
+    }
 
     // Four at once, and the fifth is told.
     let mut more = Vec::new();
