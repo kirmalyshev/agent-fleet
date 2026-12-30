@@ -559,12 +559,13 @@ fn another_port_is_refused_while_the_host_still_talks_to_the_old_one() {
         "'{}' hub --listen 127.0.0.1:{new}",
         env!("CARGO_BIN_EXE_agent-fleet")
     );
+    // Its port opens before it writes the file: the file is waited for, and so is gone first.
+    std::fs::remove_file(home.at("data/hub")).unwrap();
     tmux(&home, &["new-window", "-d", "-t", "fleet:", "-n", "second"]);
     tmux(&home, &["send-keys", "-t", "fleet:second", &line, "Enter"]);
-    soon("the second hub", || {
-        std::net::TcpStream::connect(("127.0.0.1", new))
-            .ok()
-            .map(drop)
+    soon("the second hub's address", || {
+        let said = std::fs::read_to_string(home.at("data/hub")).ok()?;
+        (said == format!("http://127.0.0.1:{new}\n")).then_some(())
     });
     home.port = old;
     let second = format!("Another hub of this fleet runs at http://127.0.0.1:{new}. End it first");
