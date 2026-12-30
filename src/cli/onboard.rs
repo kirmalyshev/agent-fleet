@@ -505,7 +505,7 @@ async fn look_at_fleet(ctx: &Ctx, dir: &Path) -> Result<Fleet> {
     let client = ctx.client().ok();
     let url = match &client {
         Some(c) => c.hub_url().await.to_string(),
-        None => ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url()),
+        None => steps::hub_url(ctx, None),
     };
     let mut state = None;
     let hub = match client {

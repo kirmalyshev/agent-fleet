@@ -413,8 +413,7 @@ async fn task_of(
     let token =
         crate::client::read_token(&token_file.map_or_else(|| paths.token(), Path::to_path_buf))
             .ok()?;
-    let hub = hub.map_or_else(|| paths.hub_url(), str::to_string);
-    let client = crate::client::Client::new(&hub, token, paths.spool());
+    let client = crate::client::Client::new(hub?, token, paths.spool());
     let state = tokio::time::timeout(HUB_BUDGET, client.state())
         .await
         .ok()?

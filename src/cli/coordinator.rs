@@ -369,7 +369,7 @@ async fn root_elsewhere(cli: &Cli) -> Option<String> {
     let paths = crate::client::Paths::resolve(&cli.instance).ok()?;
     let token_file = cli.token_file.clone().unwrap_or_else(|| paths.token());
     let token = crate::client::read_token(&token_file).ok()?;
-    let url = cli.hub.clone().unwrap_or_else(|| paths.hub_url());
+    let url = (cli.hub.clone()).or_else(|| paths.hub_url(&cli.instance))?;
     let client = crate::client::Client::new(&url, token, paths.spool());
     let asked = tokio::time::timeout(std::time::Duration::from_secs(5), client.state());
     let state = asked.await.ok()?.ok()?;

@@ -100,7 +100,7 @@ impl tui::Fleet for Ctx {
         match self.hub_in_use().await {
             Ok(hub) => hub,
             Err(_) => {
-                let all = self.hubs();
+                let all = self.hubs().unwrap_or_default();
                 all.split(',').next().unwrap_or_default().trim().into()
             }
         }
@@ -275,14 +275,28 @@ impl Ctx {
         host_name(&self.cli)
     }
 
-    /// The hub's address as it was given: one, or a list.
-    fn hubs(&self) -> String {
-        self.cli.hub.clone().unwrap_or_else(|| self.paths.hub_url())
+    /// The hub's address as it was given: one, or a list. Refused where this fleet has none:
+    /// nothing meant for it goes to the default fleet's hub (#3016).
+    pub(crate) fn hubs(&self) -> Result<String> {
+        if let Some(hub) = self.cli.hub.clone() {
+            return Ok(hub);
+        }
+        let name = &self.cli.instance;
+        self.paths.hub_url(name).with_context(|| {
+            let config = fleet_config::machine_dir(name);
+            let known = match client::is_known(&self.paths.dir, config.as_deref()) {
+                true => Ok(()),
+                false => Err(Paths::base()
+                    .map(|b| client::known_instances(&b, crate::tmpdir::config_base().as_deref()))
+                    .unwrap_or_default()),
+            };
+            client::no_hub(name, known)
+        })
     }
 
     /// The address a browser takes: of a list, the one that answers.
     pub(crate) async fn hub_in_use(&self) -> Result<String> {
-        let hub = self.hubs();
+        let hub = self.hubs()?;
         if !hub.contains(',') {
             return Ok(hub);
         }
@@ -290,6 +304,8 @@ impl Ctx {
     }
 
     pub(crate) fn client(&self) -> Result<Client> {
+        // Before the token: a fleet with no hub yet has none either.
+        let hubs = self.hubs()?;
         let token_file = self
             .cli
             .token_file
@@ -300,7 +316,7 @@ impl Ctx {
         let named = self.cli.token_file.as_ref() == Some(&self.paths.token());
         Ok(Client::keeping(
             &self.cli.hubs,
-            &self.hubs(),
+            &hubs,
             match crate::hostseal::held().filter(|_| !named) {
                 Some(t) => t.to_string(),
                 None => client::read_token(&token_file)?,

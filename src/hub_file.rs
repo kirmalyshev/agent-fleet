@@ -184,7 +184,7 @@ mod tests {
             std::future::ready(())
         })
         .await;
-        assert_eq!(paths.hub_url(), OTHER);
+        assert_eq!(paths.hub_url("web").unwrap(), OTHER);
         pauses
     }
 
@@ -193,7 +193,7 @@ mod tests {
         let (_dir, paths) = folder("tok");
         let list = format!("{NONE},{}", hub().await);
         keep(&paths, "web", Some(&list), no_wait).await;
-        assert_eq!(paths.hub_url(), list);
+        assert_eq!(paths.hub_url("web").unwrap(), list);
         let mode = std::fs::metadata(paths.hub_file()).unwrap().permissions();
         assert_eq!(mode.mode() & 0o777, 0o600);
     }
@@ -203,7 +203,7 @@ mod tests {
         let (_dir, paths) = folder("tok");
         std::fs::write(paths.hub_file(), OTHER).unwrap();
         keep(&paths, "web", Some(&hub().await), no_wait).await;
-        assert_eq!(paths.hub_url(), OTHER);
+        assert_eq!(paths.hub_url("web").unwrap(), OTHER);
     }
 
     #[tokio::test]
@@ -241,7 +241,7 @@ mod tests {
         })
         .await;
         assert_eq!(file, [false, false]);
-        assert_eq!(paths.hub_url(), url);
+        assert_eq!(paths.hub_url("web").unwrap(), url);
     }
 
     #[tokio::test]

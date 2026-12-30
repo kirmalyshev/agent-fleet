@@ -630,3 +630,31 @@ fn a_full_disk_stops_setup_before_anything_starts() {
     assert_eq!(home.sessions(), None);
     assert!(!home.at("data/hub.db").exists());
 }
+
+/// #3016: the commands of a fleet with a name stop while it has no hub, and `setup` is what
+/// starts one: from nothing, and after `--remove`.
+#[test]
+fn a_named_fleet_is_set_up_from_nothing_and_again_after_remove() {
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    home.env.push(("AGENT_FLEET_INSTANCE", "web"));
+    // SAFETY: getuid only reads.
+    let uid = unsafe { libc::getuid() };
+    home.watch
+        .tmux(&home.at(&format!("t/tmux-{uid}/agent-fleet-web")));
+    let (ok, said) = home.agent_fleet(&["ps"]);
+    assert!(!ok && said.contains("no hub of the fleet `web`"), "{said}");
+    for _ in 0..2 {
+        let out = home.setup(&[]);
+        let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        assert!(
+            out.status.success() && said.contains("the coordinator is up"),
+            "{said}"
+        );
+        let (ok, ps) = home.agent_fleet(&["ps"]);
+        assert!(ok && ps.contains("/coordinator "), "{ps}");
+        home.remove_in_a_terminal();
+        home.tmux_of_a_person(&["kill-server"]);
+    }
+}
