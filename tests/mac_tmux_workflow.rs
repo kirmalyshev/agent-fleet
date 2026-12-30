@@ -70,6 +70,39 @@ fn only_tests_that_ran_and_did_not_pass_open_or_update_the_issue() {
     );
 }
 
+/// #3059: a red unit test kept the six files from running at all. `red` is the call that fails.
+#[test]
+fn the_script_runs_every_test_and_is_red_if_one_was() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("calls");
+    let stand_in = |name: &str, text: String| {
+        let at = dir.path().join(name);
+        std::fs::write(&at, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    stand_in("tmux", "echo tmux 3.8a".into());
+    for (red, ends_well) in [("none", true), ("--bins", false), ("--test", false)] {
+        let _ = std::fs::remove_file(&calls);
+        let cargo = format!(
+            "echo \"$*\" >>'{}'; case \"$*\" in *' {red} '*) exit 101 ;; esac",
+            calls.display()
+        );
+        stand_in("cargo", cargo);
+        let out = Command::new("sh")
+            .arg(root().join("scripts/mac-tmux-tests.sh"))
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ends_well, "{red}: {out:?}");
+        let ran = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            ran.lines().count() == 2 && ran.contains("--bins") && ran.contains("--test watch"),
+            "{red}: {ran}"
+        );
+    }
+}
+
 /// Every file that says tmux must be there for its tests is run by the script.
 #[test]
 fn the_script_runs_every_file_with_a_live_tmux_test() {

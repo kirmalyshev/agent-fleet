@@ -78,6 +78,7 @@ mod orphanpr;
 #[cfg(test)]
 mod page_source;
 mod pane;
+mod pane_failures;
 mod pane_input;
 mod pane_setup;
 mod pane_shell;
@@ -1581,6 +1582,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // agent still owns was never recorded as killable (#449).
             let mut state = state;
             state.context = rotate::context_sizes(&state, &ctx.host_name(), &ctx.paths.dir, now);
+            if time.allows(retire::MERGED_HEADS) {
+                retire::count_saved_here(&mut state, &ctx.host_name(), now, &mut time);
+            }
             let heavy = crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| setup::heavy_limits(&d))
                 .transpose()?

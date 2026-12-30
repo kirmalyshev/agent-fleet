@@ -220,6 +220,7 @@ installers goes there.
 | `src/mux/view.rs` | One pane for the board's Panes tab: occupant check, size, output stream, typing, history and the held size. herdr's half is `src/mux/herdr/view.rs` (`terminal session observe` and `control`), tmux's `src/mux/tmux/view.rs` (a control mode client nothing is written to, paste buffers, `resize-window`), Orca's `src/mux/orca/view.rs` (the screen read once a second). No process they hold stays the hub's child. |
 | `src/peers.rs` | What two hubs share (#2570): the peer files, the kinds that cross and the frames of the link. |
 | `src/pane_input.rs` | What a browser types into a pane and how it is written, for the hub's own panes and a host's: the messages, the one typing task, the composer's paste and Enter. The caller's `Gate` is asked before each write. |
+| `src/pane_failures.rs` | The typing calls that failed, for the log of the hub and the host (#2879): how each failed and how often, never what was typed. |
 | `src/cli/panes.rs` | `panes on\|off` and `panes typing on\|off`: turning on is a person's. |
 | `src/remote_pane.rs` | What the hub and a host share for a pane on another machine: `panes.toml`, the pane token, finding a pane by its id. |
 | `src/mux/t3code.rs` | The T3 Code side of the port: herdr's vocabulary answered through T3 Code's MCP endpoint (a pane is a thread), and the ledger of the threads the fleet launched, the only proof one is its own. Research: [docs/mux-t3code.md](docs/mux-t3code.md). |
@@ -377,7 +378,7 @@ installers goes there.
 | `src/lead_advice.rs` | `leads` (#2009): each lead's load and status by the `[lead_limits]`, which lead new work goes to, which is not needed, and the advice on one over its limits. Pure; it starts nobody. |
 | `src/lead_advice/offers.rs` | #2576: which task nobody holds each lead that was free for 30 min could be given, and why; how many are too old to offer. Pure. |
 | `src/lead_watch.rs` | The host's pass that tells the coordinator and an overloaded lead each new advice on it, once until it has been inside its limits for 6 h, from the root coordinator's host; `lead_advice.json` in the data dir says what was said. It also tells the coordinator of work for a free lead, once per free stretch (`lead_offers.json`). |
-| `src/asking.rs` | The rule for an agent that keeps asking for permissions (#2894): which prompts count, and when they are too many. |
+| `src/asking.rs` | The rule for an agent that keeps asking for permissions (#2894): which prompts count, and when they are too many; and whether a question form is one its agent declared it waits at (#3035). |
 | `src/battery.rs` | The host's watch of its battery (#2472): the root coordinator is told once at 20%, once at 10%, and once when AC is back. |
 | `src/load_watch.rs` | The host's pass for the HIGH LOAD warning (#2367): while a heavy job runs, a minute of high load with memory short (or of very high load) is told to the job's owner and the root coordinator, once per job, with its processes. |
 | `src/worktree.rs` | `dev ls` and `dev clean`: every connected repo's worktrees and finished branches. Also `idle_tree`, the one rule for removing a linked tree nobody owns (#1229), which the host's disk sweep shares. |

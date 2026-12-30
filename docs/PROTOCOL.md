@@ -1308,7 +1308,12 @@ nor inverse), nor while that read fails. After 10 minutes the recipient's lead i
 above it (the coordinator) is put into the operator's Inbox instead (cause `box:<agent>@<host>`:
 who, since when, how many tells wait), and the card leaves once no tell waits or the pane takes
 tells again (before the host has listed its panes, a missing pane proves nothing). No `CARD` tell
-carries it: it would wait behind what it tells of. The same goes for a ring held by a dialog or an unreadable screen. A doorbell of the fleet left there
+carries it: it would wait behind what it tells of. The same goes for a ring held by a dialog or an unreadable screen. One dialog is told of to nobody and makes no
+card (#3035): a question form of an agent that declared its wait (`agent-fleet wait`), where the
+screen ends in a question's footer and the program said since that wait that its last prompt is a
+question: one prompt at most, and no work, since it. The tell stays held until the form closes,
+and what follows the form counts its 10 minutes from its own start. Where one of the three is missing, as in a
+tmux pane, which records no signal of its program, the lead is told as above. A doorbell of the fleet left there
 unsent, and nothing else, holds nothing. A program with no reader of its box, a box that is not on
 the screen, a read with no style in it (Orca, T3 Code) and a T3 Code chat are typed into as
 before. The nudge's `continue` looks the same way, and so does the `/exit` of a coordinator's
@@ -2566,7 +2571,11 @@ has claimed since it came back (#2215: released before the life it is in now beg
 during this life does not count). That last one ends when the task is claimed, finished or
 cancelled, every rule's retire looks for it again before it runs, and a `retire` by name takes
 the agent all the same. `doctor`'s `stale` recommendation reads the whole list, and
-so does a `seat` finding before it proposes a retire. The `task.ended` rule leaves the tree's
+so does a `seat` finding before it proposes a retire. For an agent of its own machine that has
+rested 15 minutes, `agent-fleet doctor` first asks of commits on no remote what the retire asks
+(#3010): a HEAD that a merged pull request or the repository it reviewed holds is not unpushed, also
+after a squash. All of it takes at most 20 seconds of `doctor`'s time, a repository that gave no
+answer is not asked again in that run, and what had no time is named under `skipped`; no answer leaves the count, and so does the board's `doctor`, which has no tree to ask about. The `task.ended` rule leaves the tree's
 counts to the retire, which reads the tree live. The `review.recorded` rule leaves out those and
 open tasks (the review task closes after the post), and takes any unanswered tell. It asks once
 per idle stretch, and a `retire` by hand that was refused does not stop it; a person's `--decide`
@@ -2671,7 +2680,7 @@ trees from before the fleet. In the hook's place the fleet asks this machine's d
 (`src/retire/containers.rs`), before a pane closes and again before the removal: a container not
 stopped with a bind mount at or below the tree refuses, naming it and its `docker stop`; a stopped
 one, or one whose `com.docker.compose.project.working_dir` is at or below the tree, is named in the
-answer. No docker, or one of another machine: nothing to look for. One that fails, or does not answer
+answer. No docker, or one of another machine (a loopback address is this one): nothing to look for. One that fails, or does not answer
 in the 30 s that all trees of a pass share, refuses for that pass. Nothing found is stopped or
 deleted, and the answer says that a database on a shared server, or a volume, may remain.
 Only the rule's own asks count, so a
@@ -3928,7 +3937,10 @@ another agent's tree or not. TERM, then KILL after `--grace` seconds. Each refus
 `agent-fleet hook bash` is a PreToolUse hook for Claude Code (tool `Bash`) and Devin CLI (tool
 `exec`, which also reads hooks from `.claude/settings.json`) that refuses (exit 2) a shell command
 running a raw `kill`, `pkill` or `killall`, also behind `sudo`, `xargs`, `timeout`, `sh -c`,
-`eval`, `find -exec`, `env -S` (`--split-string`) or `ssh <host>`. `kill -0` and `kill -l` pass. It also refuses a herdr
+`eval`, `find -exec`, `env -S` (`--split-string`) or `ssh <host>`. `kill -0` and `kill -l` pass.
+The command line that `agent-fleet run`, `hook statusline` or `host-launch` is given to run is
+judged as if it stood alone, by every refusal of `hook bash` and through one reader
+(`behind_own` in `src/kill/hook.rs`); the words of a `tell`, an `ask` or another command stay text. It also refuses a herdr
 write (`herdr pane send-text|send-keys|run`, `herdr agent prompt|send-keys`) whose target pane
 another agent holds, as herdr answers `agent.get` (every write in the line, all lookups within a
 second; `--session <name>` asks that session's socket: `<root>/herdr.sock` for `default`,
@@ -5062,7 +5074,10 @@ pane's own agent, and a `--as` that disagrees is refused, as for `agent-fleet re
 retry of a queued one is written as its requester, and only when it is exactly the entry's
 command. The review backlog does not hold it. It is refused before anything is written, a
 `spawn.queued` included, when the spawner is no lead or root, the PR has ended, or the agent is the
-PR's author; and with `--branch` or `--in-place`, so its tree never holds the PR's head. Before
+PR's author; and with `--branch` or `--in-place`, so its tree never holds the PR's head. It is also
+refused, a queued one's retry too, when the target is not the PR's repository and the chosen host serves that one and can start the reviewer there, which
+`review::route` answers as for a reviewer the host starts itself (#2882): the refusal names the command that works, and where the PR's
+repository has no such review profile, its fleet.toml does not load, or this machine has no checkout of it to read, the spawn goes on and one line says why. Before
 anything is written, the agent name (`--name`, or the one derived from the profile prefix) must
 pass herdr's rule — a lowercase letter first, then only lowercase letters, digits, `-` or `_`,
 1-32 characters — or the spawn is refused with the rule and an example (`r-1154, not r-1.1.54`)

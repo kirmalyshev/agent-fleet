@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::mux::view::{Fault, Proof, View};
+use crate::mux::view::{Broke, Fault, Proof, View};
+use crate::pane_failures::{Failures, Step};
 
 /// What the browser may send: never a pane id, never a command.
 #[derive(Deserialize, Serialize)]
@@ -118,6 +119,8 @@ pub(crate) trait Gate: Sync {
     fn blocked(&self) -> bool;
     /// What is pasted for an uploaded file; `None` for one there is none of.
     fn file(&self, file: &str) -> Option<String>;
+    /// Where the calls that failed are counted for the log.
+    fn failures(&self) -> &Failures;
 }
 
 /// What became of one input.
@@ -189,6 +192,10 @@ impl<G: Gate, C: Fn() -> u64 + Sync> Gate for Timely<'_, G, C> {
 
     fn file(&self, file: &str) -> Option<String> {
         self.gate.file(file)
+    }
+
+    fn failures(&self) -> &Failures {
+        self.gate.failures()
     }
 }
 
@@ -273,19 +280,22 @@ async fn once(
     call: &Call<'_>,
     until: Instant,
 ) -> Result<(), Fault> {
-    // A check types nothing: after one that failed, nothing of the call was sent.
-    match tokio::time::timeout_at(until.into(), gate.may()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(fault)) if fault.proof == Proof::Unsure => {
-            return Err(Fault::new(Proof::Unsent, fault.why));
-        }
-        Ok(Err(fault)) => return Err(fault),
+    let checked = match tokio::time::timeout_at(until.into(), gate.may()).await {
+        Ok(checked) => checked,
         Err(_) => {
             let why = "the check of the pane was not answered in time";
-            return Err(Fault::new(Proof::Unsent, why));
+            Err(Fault::new(Proof::Unsent, why).broke(Broke::NoAnswer))
         }
+    };
+    if let Err(mut fault) = checked {
+        gate.failures().note(Step::Check, &fault);
+        // A check types nothing: after one that failed, nothing of the call was sent.
+        if fault.proof == Proof::Unsure {
+            fault.proof = Proof::Unsent;
+        }
+        return Err(fault);
     }
-    match call {
+    let written = match call {
         Call::Text(text) => target.text(text).await,
         Call::Paste(text) => target.paste(text).await,
         Call::Key(key) => target.key(key).await,
@@ -293,7 +303,11 @@ async fn once(
             Err("the agent waits at a prompt".into())
         }
         Call::Enter { .. } => target.text("\r").await,
+    };
+    if let Err(fault) = &written {
+        gate.failures().note(Step::Write, fault);
     }
+    written
 }
 
 /// Writes what `input` types, once the gate lets it.
@@ -516,6 +530,9 @@ mod tests {
         }
         fn file(&self, _: &str) -> Option<String> {
             None
+        }
+        fn failures(&self) -> &Failures {
+            unreachable!("no call is made")
         }
     }
 

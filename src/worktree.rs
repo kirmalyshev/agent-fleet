@@ -133,6 +133,19 @@ pub(crate) fn in_merged_pr(
     tip: &str,
     prs: &[Pr],
 ) -> Result<bool, String> {
+    in_merged_pr_by(tree, branch, tip, prs, &|tree, pr| {
+        fetch_pr_head(tree, pr, GIT_LIMIT);
+    })
+}
+
+/// [`in_merged_pr`] with what fetches a pull request's head.
+pub(crate) fn in_merged_pr_by(
+    tree: &Path,
+    branch: &str,
+    tip: &str,
+    prs: &[Pr],
+    fetch: &dyn Fn(&Path, u64),
+) -> Result<bool, String> {
     let has = |sha: &str| git(tree, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_some();
     let mut unread = Ok(false);
     for p in prs
@@ -147,7 +160,7 @@ pub(crate) fn in_merged_pr(
             continue;
         }
         if !has(&p.tip) {
-            fetch_pr_head(tree, p.number);
+            fetch(tree, p.number);
             if !has(&p.tip) {
                 unread = Err(format!("PR #{}'s head could not be fetched", p.number));
                 continue;
@@ -169,8 +182,8 @@ pub(crate) fn in_merged_pr(
 }
 
 /// Fetches PR `number`'s head commit from `origin`, moving no ref. The caller looks for the
-/// commit, so a failure needs no answer here.
-fn fetch_pr_head(tree: &Path, number: u64) {
+/// commit; false: `origin` gave none.
+pub(crate) fn fetch_pr_head(tree: &Path, number: u64, limit: std::time::Duration) -> bool {
     let head = format!("refs/pull/{number}/head");
     let mut c = crate::git::untrusted(
         tree,
@@ -185,7 +198,7 @@ fn fetch_pr_head(tree: &Path, number: u64) {
         ],
     );
     c.env("GIT_TERMINAL_PROMPT", "0");
-    let _ = crate::kill::limited_sync(c, GIT_LIMIT);
+    crate::kill::limited_sync(c, limit).is_ok_and(|o| o.status.success())
 }
 
 /// What a removal is judged on: this fleet's state, and the other instances' on this machine.
@@ -534,7 +547,7 @@ pub fn repos(
 
 /// How long one `git` read may run: a hung `git` (a dead network mount) must not hold a
 /// sweep job; a timeout reads as `None`, which every caller treats as unproven (#925).
-const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A first `git fetch` of a big repository may outlast `GIT_LIMIT`; its timeout only adds a note.
 const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -555,7 +568,7 @@ fn ancestor(dir: &Path, tip: &str, of: &str) -> bool {
 }
 
 /// How long `gh pr list` may run: a hung `gh` must not hold a sweep job (#919).
-const GH_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const GH_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Your PRs in `slug`: one `gh pr list`, killed (with its process group) past `GH_LIST_LIMIT`.
 /// `AGENT_FLEET_GH` names the binary.
