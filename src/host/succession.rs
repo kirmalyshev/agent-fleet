@@ -484,6 +484,31 @@ mod tests {
         assert_eq!(hub.agents[NAME].pane.as_deref(), Some("w:1"));
     }
 
+    /// #2923: refused before any pane is renamed, both with the name up in the successor's
+    /// pane and with a state that cannot be renamed in.
+    #[tokio::test]
+    async fn a_succession_that_is_done_or_cannot_fold_renames_no_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, state) = due(dir.path(), true, true).await;
+        let due = state.name_due(NAME).unwrap();
+        let mut there = state.clone();
+        let up = AgentUp {
+            agent: NAME.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some("w:2".into()),
+        };
+        there.apply(&host.presence(Known::AgentUp(up)).into_event());
+        let why = host.succeed(&there, &due).await.unwrap_err().to_string();
+        assert_eq!(why, "a is up in pane w:2 already");
+        let mut broken = state.clone();
+        broken.make_unreadable();
+        let why = host.succeed(&broken, &due).await.unwrap_err().to_string();
+        assert!(why.contains("does not read back"), "{why}");
+        assert_eq!(renames(&fake), []);
+    }
+
     /// The host died after the pane rename and before the event: the next tick finishes.
     #[tokio::test]
     async fn a_succession_cut_off_after_the_pane_rename_is_finished_by_the_next_tick() {

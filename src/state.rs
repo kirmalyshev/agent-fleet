@@ -67,6 +67,7 @@ pub(crate) mod pr;
 mod prompts;
 mod proofs;
 mod proposals;
+#[cfg(test)]
 pub(crate) mod repeats;
 mod restarts;
 mod retire;
@@ -90,6 +91,8 @@ pub(crate) use proofs::*;
 pub(crate) use proposals::*;
 pub(crate) use retire::*;
 pub(crate) use spawns::*;
+#[cfg(test)]
+pub(crate) use succession::tests as succession_tests;
 pub(crate) use succession::*;
 pub(crate) use tasks::*;
 #[cfg(test)]
@@ -2626,7 +2629,8 @@ impl State {
                     }
                     if let Some(to) = d.to.as_deref().filter(|to| to != id) {
                         self.forget_record_by_id(id);
-                        self.rename(id, to);
+                        // Refused above when the state does not read back.
+                        let _ = self.rename(id, to);
                     }
                 }
             }
