@@ -458,8 +458,14 @@ fn settings(dir: &Path) -> Vec<Line> {
     }
     let read = fleet_config::mux_kind(dir).and_then(|_| fleet_config::registered(dir).map(drop));
     vec![match read {
+        // A fleet set up by an older program has no rules.md, and a start then takes no rules
+        // of the person's: it is named where it is, and is no fault where it is not.
         Ok(()) => good(format!(
-            "fleet.toml, brief.md and coordinator.md in {}",
+            "{} in {}",
+            match dir.join(crate::roles::RULES).is_file() {
+                true => "fleet.toml, brief.md, coordinator.md and rules.md",
+                false => "fleet.toml, brief.md and coordinator.md",
+            },
             dir.display()
         )),
         Err(e) => fix(format!(
@@ -732,6 +738,23 @@ mod tests {
         let attempt = run::take_over(dir.path()).unwrap();
         run::enter(dir.path(), attempt, shift::At::Written).unwrap();
         assert!(services_at_rest(dir.path()).is_err());
+    }
+
+    #[test]
+    fn rules_md_is_named_where_it_is_and_no_fault_where_it_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        setup::init(dir.path(), &["claude"]).unwrap();
+        let shown = || settings(dir.path())[0].render(false);
+        let at = dir.path().display();
+        assert_eq!(
+            shown(),
+            format!("  ✓ fleet.toml, brief.md, coordinator.md and rules.md in {at}\n")
+        );
+        std::fs::remove_file(dir.path().join("rules.md")).unwrap();
+        assert_eq!(
+            shown(),
+            format!("  ✓ fleet.toml, brief.md and coordinator.md in {at}\n")
+        );
     }
 
     fn found(kind: &'static str, signed_in: Option<bool>) -> Found {
