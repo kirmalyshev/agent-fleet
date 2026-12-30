@@ -118,8 +118,6 @@ pub(super) struct Kinds {
     /// When each task was completed; one opened again after its end is not in it.
     pub(super) completed: BTreeMap<String, DateTime<Utc>>,
     pub(super) asks: BTreeMap<String, Ask>,
-    /// The first day a card to the person named its task.
-    carded: Option<NaiveDate>,
     /// The tasks each agent was ever given.
     pub(super) held: BTreeMap<String, BTreeSet<String>>,
     /// The newest report of each hung command, by host and pid, with its agent.
@@ -223,9 +221,6 @@ impl Kinds {
                 let tasks: BTreeSet<String> = e.task.clone().into_iter().chain(named).collect();
                 let to_agent = a.addressee.is_some();
                 let test = self.setup.has(&e.actor.id) || !tasks.is_disjoint(&self.setup.tasks);
-                if !to_agent && !tasks.is_empty() && self.carded.is_none() {
-                    self.carded = Some(e.ts.date_naive());
-                }
                 let ask = Ask {
                     by: e.actor.id.clone(),
                     project: e.project.clone(),
@@ -525,6 +520,12 @@ impl Period {
     }
 }
 
+/// Before this day a card mostly named the task of the agent that raised it, not the one it was
+/// about, so tasks look as if they had none.
+fn cards_named_from() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, 23).expect("a day of the calendar")
+}
+
 /// The first day the log holds each kind; absent where it has none.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KindsSince {
@@ -532,7 +533,7 @@ pub struct KindsSince {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<NaiveDate>,
     pub tasks: Option<NaiveDate>,
-    /// The first card that named its task: before it, no task can be said to have had one.
+    /// The first day from which a task without a card can be told from one with.
     pub cards: Option<NaiveDate>,
     pub settled: Option<NaiveDate>,
     pub sent_back: Option<NaiveDate>,
@@ -722,7 +723,7 @@ impl Tally {
                 log: k.first,
                 tokens: held.tokens.keys().next().copied(),
                 tasks: first(&mut k.completed.values().map(day)),
-                cards: k.carded,
+                cards: k.first.map(|day| day.max(cards_named_from())),
                 settled: first(
                     &mut k
                         .asks
@@ -1218,6 +1219,15 @@ pub(super) mod tests {
         let tasks: Vec<_> = r.periods.iter().map(|p| (p.days, p.tasks)).collect();
         assert_eq!(tasks, [(Some(7), 0), (Some(30), 1), (None, 1)]);
         assert_eq!(r.since.tasks, "2026-03-01".parse().ok());
+        // This log began before cards named the task they are about; a later one is whole.
+        assert_eq!(r.since.log, "2026-03-10".parse().ok());
+        assert_eq!(r.since.cards, "2026-12-23".parse().ok());
+        let mut young = Tally::default();
+        let mut one = log.events[0].clone();
+        one.ts = "2027-02-01T09:00:00Z".parse().unwrap();
+        young.add(&one);
+        let since = young.kinds(&Held::default(), one.ts).since;
+        assert_eq!(since.cards, "2027-02-01".parse().ok());
         assert_eq!((r.periods[2].tokens, r.since.tokens), (None, None));
 
         // What the page shows beside them, for the days it has no rows of.

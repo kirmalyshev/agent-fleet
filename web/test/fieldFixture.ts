@@ -70,7 +70,7 @@ const week = {
   handed: 11, closed: 38, folders: 35, goals_reached: 1, decisions: {product: 12, unnamed: 7}, tokens: 17_100_000, merged: 299, asked: 34,
   saved: {lines: [{what: 'task', n: 76, each: 2}, {what: 'question', n: 13, each: 2}, {what: 'sent_back', n: 6, each: 2}, {what: 'hung', n: 4, each: 1}], minutes: 194},
 };
-export const didOf = (): Did => ({kinds: {
+export const didOf = (): Did => ({since: {merges: '2026-03-01'}, kinds: {
   goals_open: 2,
   since: {log: '2026-01-04', tasks: '2026-01-05', cards: '2026-02-25', settled: '2026-03-02', sent_back: '2026-01-05', hung: '2026-01-05', handed: '2026-01-05', closed: '2026-01-05', folders: '2026-01-05', decisions: '2026-01-05', tokens: '2026-01-05'},
   periods: [

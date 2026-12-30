@@ -27,7 +27,7 @@ type Since = Partial<Record<'tasks' | 'cards' | 'settled' | 'sent_back' | 'hung'
 export type Span = '7' | '30' | 'all';
 export const daysIn = (span: Span) => (span === 'all' ? undefined : Number(span));
 /** `GET /did`, as far as the overview reads it; no `kinds` from a hub from before. */
-export type Did = {kinds?: {goals_open: number; since?: Since; periods: Period[]}};
+export type Did = {since?: {merges?: string | null}; kinds?: {goals_open: number; since?: Since; periods: Period[]}};
 
 /** `how`: what the sign in the corner opens. */
 export type How = {title: string; facts: [string, string][]};
@@ -70,12 +70,12 @@ function time(saved: Saved): Box {
   };
 }
 
-/** `isKnown`: a card named its task through the whole period; before that, no task can be said to have had none. */
-function work(p: Period, changes: number, isKnown: boolean): Box {
+/** `isKnown`: through the whole period a task without a card can be told from one with. */
+function work(p: Period, changes: number, isKnown: boolean, late: string): Box {
   const alone = !isKnown ? '' : p.without_card === p.tasks ? 'without a question to you' : p.without_card ? `${n(p.without_card)} without a question to you` : '';
   return {
     name: 'Work done', to: 'tasks', big: n(p.tasks), unit: p.tasks === 1 ? 'task finished' : 'tasks finished',
-    small: [alone, changes ? `${of(changes, 'change', 'changes')} merged` : ''].filter(Boolean).join(', '),
+    small: [alone, changes ? `${of(changes, 'change', 'changes')} merged${late}` : ''].filter(Boolean).join(', '),
   };
 }
 
@@ -110,10 +110,8 @@ export function overviewOf(did: Did, field: Field, disk: Told | null, span: Span
   if (!did.kinds || !p) return null;
   const from = fromOf(did, field, span);
   // Said where the log holds a kind for fewer days than the page is about: the number would be wrong without.
-  const late = (kind: keyof Since) => {
-    const first = did.kinds!.since?.[kind];
-    return span !== '7' && first && first > from ? ` since ${longDay(first)}` : '';
-  };
+  const after = (first?: string | null) => (span !== '7' && first && first > from ? ` since ${longDay(first)}` : '');
+  const late = (kind: keyof Since) => after(did.kinds!.since?.[kind]);
   const open = did.kinds.goals_open;
   const asked = p.asked ?? all(field, 'questions');
   const bytes = (disk?.measured?.cuts ?? []).filter(c => c.day >= from && c.day <= field.to).reduce((sum, c) => sum + c.bytes, 0);
@@ -125,10 +123,10 @@ export function overviewOf(did: Did, field: Field, disk: Told | null, span: Span
     p.saved && time(p.saved),
     p.settled.all > 0 && {name: 'Attention saved', to: 'settled', big: n(p.settled.all), unit: `${p.settled.all === 1 ? 'question' : 'questions'} settled without you${late('settled')}`, small: asked ? `${n(asked)} came to you` : ''},
     bytes > 0 && {name: 'Space freed', to: 'folders', big: freed, unit: `${unit}${freedLate}`, small: p.folders ? `${of(p.folders, 'agent’s folder', 'agents’ folders')} and other leftovers` : ''},
-    p.tasks > 0 && work(p, p.merged ?? all(field, 'changes'), !late('cards')),
+    p.tasks > 0 && work(p, p.merged ?? all(field, 'changes'), !late('cards'), after(did.since?.merges)),
     p.decisions && p.decisions.product > 0 && decisions(p.decisions, late('decisions')),
     p.goals_reached > 0 ? {name: 'Goals', to: 'goals', big: n(p.goals_reached), unit: 'reached', small: open ? `${n(open)} open` : ''}
-      : open > 0 && {name: 'Goals', to: 'goals', big: n(open), unit: 'open', small: 'none reached in these days'},
+      : open > 0 && {name: 'Goals', to: 'goals', big: n(open), unit: 'open', small: span === 'all' ? 'none reached yet' : 'none reached in these days'},
   ];
   const tokens = p.tokens ?? field.tokens.total.output;
   const row: (Small | false)[] = [

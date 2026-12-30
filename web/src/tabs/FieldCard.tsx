@@ -119,7 +119,7 @@ function Days({view, days, today, frame}: {view: View; days: string[]; today: st
             </div>
             {!narrow && isMany && (
               // Counted back from today, whose label is always there. It may be wider than its day.
-              <div style={{width: wide, height: 20, whiteSpace: 'nowrap', ...((days.length - 1 - i) % 5 === 0 && i === days.length - 1 ? {display: 'flex', justifyContent: 'flex-end'} : {})}}>
+              <div style={{width: wide, height: 20, whiteSpace: 'nowrap', display: 'flex', justifyContent: i === days.length - 1 ? 'flex-end' : 'flex-start'}}>
                 {(days.length - 1 - i) % 5 === 0 && <Text type="supporting" color="secondary">{when}</Text>}
               </div>
             )}

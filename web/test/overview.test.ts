@@ -89,8 +89,8 @@ test('a longer span says the first day of what the log holds shorter, and no num
   };
   assert.equal(said('30').settled, 'questions settled without you since 2 March');
   // Before 25 February no task can be said to have had no card.
-  assert.equal(said('30').work, '310: 1,240 changes merged');
-  assert.equal(said('all').work, '702: 2,810 changes merged');
+  assert.equal(said('30').work, '310: 1,240 changes merged since 1 March');
+  assert.equal(said('all').work, '702: 2,810 changes merged since 1 March');
   assert.equal(said('30').freed, 'GB since 16 March');
   assert.deepEqual(said('all').row.slice(0, 2), ['151M tokens written', '38 agents closed']);
   assert.equal(fromOf(didOf(), fieldOf(MONTH), 'all'), '2026-01-05');
@@ -100,4 +100,11 @@ test('the squares wait for a second day', () => {
   const field = fieldOf();
   assert.equal(hasDays(field), true);
   assert.equal(hasDays({...field, since: {changes: field.to, questions: null, tokens: field.to}}), false);
+});
+
+test('of the whole log no goal is reached yet, of some days none in them', () => {
+  const did = didOf();
+  for (const period of did.kinds!.periods) period.goals_reached = 0;
+  const goals = (span: '30' | 'all') => overviewOf(did, fieldOf(MONTH), diskOf(), span)!.boxes.find(box => box.name === 'Goals')!.small;
+  assert.deepEqual([goals('30'), goals('all')], ['none reached in these days', 'none reached yet']);
 });
