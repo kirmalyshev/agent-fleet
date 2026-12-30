@@ -38,8 +38,10 @@ export function whyYou({rule, why}: Ask): {rule?: string; why?: string} | null {
 
 /** What "Send it back" answers; the hub knows the card by it and tells the asker what to do (#2881). */
 export const SENT_BACK = 'Decide this yourself';
+/** How the answer of a question passed on begins when its card is sent back; it names who decides. */
+export const SENT_BACK_FOR = 'Sent back: ';
 /** Whether an answer is a card sent back, not the same words typed. */
-export const isSentBack = (a: {answer: string; avoidable?: boolean | null}) => !!a.avoidable && a.answer.startsWith(SENT_BACK);
+export const isSentBack = (a: {answer: string; avoidable?: boolean | null}) => !!a.avoidable && (a.answer.startsWith(SENT_BACK) || a.answer.startsWith(SENT_BACK_FOR));
 /** A choice as the person reads it back (#2881): they pressed "Send it back", not the words the asker gets. */
 export const asPressed = (a: {answer: string; avoidable?: boolean | null}) => (isSentBack(a) ? a.answer.replace(SENT_BACK, 'Send it back') : a.answer);
 

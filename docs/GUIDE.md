@@ -2141,8 +2141,9 @@ repository. While words or files stand unsent in the field, **Not sent yet** say
 **Send my words**. Where the question is not yours to decide, **Send it back: <name> decides**
 (an implementer's lead as it runs now, else the asker; with that one gone, the next one up)
 answers it with "Decide this yourself" (words you typed go with it), closes the card and has
-Undo; the asker is told to decide by its lead's rules or ask its lead, that what those rules keep
-for you stays yours, and not to raise the same card again. It is no yes to anything. The button
+Undo. Whoever decides is told to decide by their lead's rules, that what those rules keep for you
+stays yours, and not to raise the same card again; an asker who is not that one is told to wait.
+A question the card passed on is kept as "Sent back: <name> decides". It is no yes to anything. The button
 stands only on a card an agent raised under `my lead cannot decide this` or `product choice`; a
 merge approval, money, access, any other or no rule, and a host's escalation have none. Such an
 answer is marked as a question that should not have come (`avoidable` in `agent-fleet ask log`);

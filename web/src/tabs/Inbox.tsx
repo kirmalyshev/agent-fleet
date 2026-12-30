@@ -32,7 +32,7 @@ import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask, SentTasks} from '../GiveTask.tsx';
 import {
-  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, asPressed, isSentBack, refLabel, SENT_BACK, settling, shortText, shortUrl, urlsIn, webUrl, whyYou,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, asPressed, isSentBack, refLabel, SENT_BACK, SENT_BACK_FOR, settling, shortText, shortUrl, urlsIn, webUrl, whyYou,
   type Ask, type Item,
 } from '../inbox.ts';
 import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept, retakeAsk} from '../inboxStore.ts';
@@ -559,7 +559,7 @@ export function Answered({item, mine, heading, onChange}: {item: Item; mine?: An
       heading={heading}
       dot="success"
       // A question between agents: the one it waited on hears it too.
-      status={`${lateLine(mine) ?? (isSentBack(answer) ? sentBackSays(item) : `${ask.addressee ? 'You answered' : answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`)} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}${ask.addressee && short(ask.addressee) !== holder ? ` ${short(ask.addressee)} was told.` : ''}`}
+      status={`${lateLine(mine) ?? (isSentBack(answer) ? (answer.answer.startsWith(SENT_BACK_FOR) ? `${answer.answer}.` : sentBackSays(item)) : `${ask.addressee ? 'You answered' : answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`)} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}${ask.addressee && short(ask.addressee) !== holder ? ` ${short(ask.addressee)} was told.` : ''}`}
       action={<Button label="Change" size="sm" variant="ghost" onClick={onChange} />}
     />
   );

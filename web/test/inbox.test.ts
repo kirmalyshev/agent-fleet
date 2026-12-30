@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, linksIn, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, webUrl, whyYou, revealed, splitCommands, type Item} from '../src/inbox.ts';
+import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, linksIn, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, isSentBack, shortText, shortUrl, webUrl, whyYou, revealed, splitCommands, type Item} from '../src/inbox.ts';
 
 test('an option that asks for a note needs one', () => {
   for (const option of [
@@ -240,4 +240,11 @@ test('the footnote names the rule and why, and is not drawn with neither (#1741)
 
 test('the PR form of a forge that numbers apart is text, not a link', () => {
   assert.deepEqual(linkify('see team/app#pr2 and #pr2'), [{text: 'see team/app#pr2 and #pr2'}]);
+});
+
+test('a card sent back and a question it passed on are both read as sent back (#2881)', () => {
+  assert.ok(isSentBack({answer: 'Decide this yourself — keep it cheap', avoidable: true}));
+  assert.ok(isSentBack({answer: 'Sent back: lead decides', avoidable: true}));
+  assert.ok(!isSentBack({answer: 'Sent back: by courier', avoidable: null}));
+  assert.ok(!isSentBack({answer: 'Yearly first', avoidable: true}), 'an old page’s tick is no send back');
 });
