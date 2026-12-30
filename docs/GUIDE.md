@@ -1177,7 +1177,8 @@ says for every key which versions refuse it. Before you go back to 0.1.10 or old
   0.1.10 refuses a file that has any of them.
 
 0.1.11 and 0.1.12 know all of these. They refuse `[widen]` and `[profiles.<name>.widen]`, as every
-older version does: take those out before you go back to 0.1.12 or older.
+older version does: take those out before you go back to 0.1.12 or older. Going back to 0.1.12
+only, take out just those, by hand: `prepare-downgrade --apply` also takes out what 0.1.12 reads.
 
 If one stays in the machine's file, no agent starts: `spawn` refuses, and its error names the
 setting. With `[merge] mode` no merge goes through either. With `[tells] quiet_to_leads` or

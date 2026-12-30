@@ -312,7 +312,7 @@ const FIRST: &str = "This command does not install the older version. Do all of 
 const COSTS: &str = "These settings stop counting as soon as they are out, on this version too.";
 
 /// The releases named, each once, the newest first.
-fn releases<'a>(all: impl Iterator<Item = &'static str>) -> Vec<&'static str> {
+fn releases(all: impl Iterator<Item = &'static str>) -> Vec<&'static str> {
     let mut all: Vec<&str> = all.collect();
     all.sort_by_key(|v| {
         std::cmp::Reverse(
@@ -358,8 +358,12 @@ fn report(f: &Found, applied: bool, instance: &str) -> String {
                 s += &format!("     line {}  {}\n", g.line, g.shown);
             }
         }
-        if releases.len() > 1 {
-            s += "   `--apply` takes all of them out, whichever version you go back to.\n";
+        // Where two are named, `--apply` takes more than the newer one needs.
+        if let [newer, _, ..] = releases[..] {
+            s += &format!(
+                "   Going back to {newer} only? Take out just its lines, by hand: it reads the \
+                 others, and they still count there. `--apply` takes all of them out.\n"
+            );
         }
         s += &format!("   {COSTS}");
         steps.push(s);
@@ -748,11 +752,25 @@ kind = "claude"
         assert!(at("goes back to 0.1.12 or older") < at("/c/fleet.toml: 0.1.12 and older refuse:"));
         assert!(at("[widen]") < at("/c/fleet.toml: 0.1.10 and older refuse:"));
         assert!(at("/c/fleet.toml: 0.1.10 and older refuse:") < at("[classes]"));
-        at("takes all of them out");
+        at(
+            "   Going back to 0.1.12 only? Take out just its lines, by hand: it reads the others, \
+             and they still count there. `--apply` takes all of them out.\n",
+        );
         at(
             "/r/fleet.toml: 0.1.12 and older refuse [profiles.p.widen] limit, [widen]: take them out\n",
         );
         at("/r/fleet.toml: 0.1.10 and older refuse [classes]: take them out\n");
+    }
+
+    #[test]
+    fn with_one_release_named_there_is_no_part_to_take_out_by_hand() {
+        let found = Found {
+            file: "/c/fleet.toml".into(),
+            gone: taken_out("[widen]\nlimit = \"off\"\n").unwrap().1,
+            ..Found::default()
+        };
+        let said = report(&found, false, "default");
+        assert!(!said.contains("only?"), "{said}");
     }
 
     #[test]
