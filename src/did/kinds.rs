@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use super::Tally;
 use crate::event::{
-    ActorKind, BOARD_ACTOR, Event, Known, RetireOutcome, TaskState, TaskStateChanged,
+    ActorKind, BOARD_ACTOR, Event, Known, MsgSent, RetireOutcome, TaskState, TaskStateChanged,
 };
 use crate::saved::{Saved, What};
-use crate::state::decisions::{Book, Kind, Standing, Whose};
+use crate::state::decisions::{Book, Entry, Kind, Standing, Whose};
 use crate::state::{BOARD_TASK, GoalPhase, PASSES, SETUP_TEST_CHAT, State};
 
 /// How long after it was seen hung an ended command still counts as that one.
@@ -26,24 +26,60 @@ type Seen = (DateTime<Utc>, Option<String>);
 
 /// A question, to the person or to an agent.
 #[derive(Debug, Default, Clone)]
-struct Ask {
+pub(super) struct Ask {
+    pub(super) by: String,
+    pub(super) project: String,
     /// The tasks it is about: the one it was raised on and the one its reference names.
     tasks: BTreeSet<String>,
     passes: Vec<String>,
-    to_agent: bool,
-    rule: Option<String>,
+    pub(super) to_agent: bool,
+    pub(super) rule: Option<String>,
     /// Of `setup`'s test: asked by its agent, or on its task.
-    test: bool,
+    pub(super) test: bool,
     /// The first answer, where an agent gave it.
-    settled: Option<DateTime<Utc>>,
+    pub(super) settled: Option<Settled>,
     answered: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Settled {
+    pub(super) at: DateTime<Utc>,
+    pub(super) by: String,
+    /// The id of its `ask.answered`, which holds the words.
+    pub(super) answer: String,
+}
+
+/// What an agent told at the end of its work.
+#[derive(Debug, Clone)]
+pub(super) struct Tell {
+    pub(super) at: DateTime<Utc>,
+    pub(super) id: String,
+    pub(super) reference: String,
+    /// A `REPORT`, else a `DONE`.
+    pub(super) is_report: bool,
+}
+
+/// A closed agent's folder that went.
+#[derive(Debug, Clone)]
+pub(super) struct Cleaned {
+    pub(super) at: DateTime<Utc>,
+    pub(super) name: String,
+    pub(super) freed: Freed,
+}
+
+/// What the retire of a folder said of it.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Freed {
+    pub(super) repo: Option<String>,
+    /// Absent where nothing measured it, as on a Mac.
+    pub(super) bytes: Option<u64>,
 }
 
 /// A folder of an agent: a removal counts once, however many agents worked in it.
 #[derive(Debug, Default, Clone)]
 struct Folder {
     /// Its agent was closed and the folder is still to go.
-    waits: bool,
+    waits: Option<Freed>,
     /// It went, and no closed agent was known for it yet.
     gone: Option<DateTime<Utc>>,
 }
@@ -80,12 +116,12 @@ pub(super) struct Kinds {
     /// The day of the first event.
     first: Option<NaiveDate>,
     /// When each task was completed; one opened again after its end is not in it.
-    completed: BTreeMap<String, DateTime<Utc>>,
-    asks: BTreeMap<String, Ask>,
+    pub(super) completed: BTreeMap<String, DateTime<Utc>>,
+    pub(super) asks: BTreeMap<String, Ask>,
     /// The first day a card to the person named its task.
     carded: Option<NaiveDate>,
     /// The tasks each agent was ever given.
-    held: BTreeMap<String, BTreeSet<String>>,
+    pub(super) held: BTreeMap<String, BTreeSet<String>>,
     /// The newest report of each hung command, by host and pid, with its agent.
     hung: BTreeMap<(String, u32), Seen>,
     /// The hung commands that were ended, each by host, pid and start.
@@ -96,8 +132,17 @@ pub(super) struct Kinds {
     closed: Vec<DateTime<Utc>>,
     /// The folder each agent was started in, and what became of each, by host and path.
     trees: BTreeMap<String, String>,
+    /// The repository each agent was started for.
+    repos: BTreeMap<String, String>,
     folders: BTreeMap<(String, String), Folder>,
-    cleaned: Vec<DateTime<Utc>>,
+    pub(super) cleaned: Vec<Cleaned>,
+    /// Each agent that had a folder of its own, and whether that ever held work outside the
+    /// default branch.
+    pub(super) built: BTreeMap<String, bool>,
+    /// Those that called a change ready.
+    pub(super) readied: BTreeSet<String>,
+    /// What each agent told as `REPORT` or `DONE`, in log order.
+    pub(super) tells: BTreeMap<String, Vec<Tell>>,
     setup: SetupTest,
 }
 
@@ -107,8 +152,14 @@ fn host_of(agent: &str) -> &str {
     id.split('/').next().unwrap_or(id)
 }
 
+/// The last part of a folder's path.
+fn name_of(path: &str) -> String {
+    let path = path.trim_end_matches('/');
+    path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
 /// The task a reference names: itself, or that of the issue `<owner>/<repo>#<n>`.
-fn task_of(reference: &str) -> Option<String> {
+pub(super) fn task_of(reference: &str) -> Option<String> {
     if reference.starts_with("task:") {
         return Some(reference.to_string());
     }
@@ -130,6 +181,7 @@ impl Kinds {
         self.first.get_or_insert(e.ts.date_naive());
         match k {
             Known::MsgSent(m) => {
+                self.told(e, m);
                 if m.kind.eq_ignore_ascii_case("READY")
                     && self.setup.has(&e.actor.id)
                     && let Some((repo, n)) = crate::state::pr::pr_of(&m.reference, &m.text)
@@ -175,6 +227,8 @@ impl Kinds {
                     self.carded = Some(e.ts.date_naive());
                 }
                 let ask = Ask {
+                    by: e.actor.id.clone(),
+                    project: e.project.clone(),
                     tasks,
                     passes: a.passes.clone(),
                     to_agent,
@@ -189,7 +243,11 @@ impl Kinds {
                 if let Some(ask) = ask.filter(|a| !a.answered) {
                     ask.answered = true;
                     if ask.to_agent && !ask.test && e.actor.kind == ActorKind::Agent {
-                        ask.settled = Some(e.ts);
+                        ask.settled = Some(Settled {
+                            at: e.ts,
+                            by: e.actor.id.clone(),
+                            answer: e.id.clone(),
+                        });
                     }
                 }
             }
@@ -214,6 +272,7 @@ impl Kinds {
                 }
             }
             Known::SpawnRequested(d) => {
+                self.repos.insert(d.agent.clone(), d.repo.clone());
                 let of_test = match &d.replaces {
                     // The test goes on with the new one, and is no handover of anybody's work.
                     Some(old) if self.setup.is_replaced(old) => {
@@ -236,6 +295,7 @@ impl Kinds {
                 }
                 if let Some(tree) = &d.worktree {
                     self.trees.insert(d.agent.clone(), tree.clone());
+                    self.built.insert(d.agent.clone(), false);
                 }
             }
             Known::RetireResult(d)
@@ -248,12 +308,27 @@ impl Kinds {
                 }
                 self.closed.push(e.ts);
                 if let Some(tree) = self.trees.remove(&d.agent) {
+                    let freed = Freed {
+                        repo: self.repos.get(&d.agent).cloned(),
+                        bytes: crate::freed::measured_by_answer(&d.text),
+                    };
+                    let name = name_of(&tree);
                     let key = (host_of(&d.agent).to_string(), tree);
                     let folder = self.folders.entry(key).or_default();
                     match folder.gone.take() {
-                        Some(gone) if e.ts - gone <= FOLDER_BEFORE => self.cleaned.push(gone),
-                        _ => folder.waits = true,
+                        Some(at) if e.ts - at <= FOLDER_BEFORE => {
+                            self.cleaned.push(Cleaned { at, name, freed });
+                        }
+                        _ => folder.waits = Some(freed),
                     }
+                }
+            }
+            Known::WorktreeState(d) if !d.in_main => {
+                let here = |(agent, tree): &(&String, &String)| {
+                    **tree == d.path && host_of(agent) == d.host
+                };
+                for (agent, _) in self.trees.iter().filter(here) {
+                    self.built.insert(agent.clone(), true);
                 }
             }
             Known::WorktreeGone(d) => {
@@ -261,14 +336,56 @@ impl Kinds {
                     .folders
                     .entry((d.host.clone(), d.path.clone()))
                     .or_default();
-                if std::mem::take(&mut folder.waits) {
-                    self.cleaned.push(e.ts);
+                if let Some(freed) = folder.waits.take() {
+                    self.cleaned.push(Cleaned {
+                        at: e.ts,
+                        name: name_of(&d.path),
+                        freed,
+                    });
                 } else {
                     folder.gone = Some(e.ts);
                 }
             }
             _ => {}
         }
+    }
+
+    fn told(&mut self, e: &Event, m: &MsgSent) {
+        if e.actor.kind != ActorKind::Agent || self.setup.has(&e.actor.id) {
+            return;
+        }
+        let is = |kind: &str| m.kind.eq_ignore_ascii_case(kind);
+        if is("READY") && crate::state::pr::pr_of(&m.reference, &m.text).is_some() {
+            self.readied.insert(e.actor.id.clone());
+        } else if is("REPORT") || is("DONE") {
+            let tells = self.tells.entry(e.actor.id.clone()).or_default();
+            tells.push(Tell {
+                at: e.ts,
+                id: e.id.clone(),
+                reference: m.reference.clone(),
+                is_report: is("REPORT"),
+            });
+        }
+    }
+
+    /// Whether `setup`'s test is what this task, or this card, is of.
+    pub(super) fn is_test_task(&self, task: &str) -> bool {
+        self.setup.tasks.contains(task)
+    }
+
+    pub(super) fn is_test_card(&self, ask: &str) -> bool {
+        self.setup.cards.contains(ask) || self.asks.get(ask).is_some_and(|a| a.test)
+    }
+
+    /// The tasks that had a card to the person.
+    pub(super) fn carded(&self) -> BTreeSet<&str> {
+        let mut tasks = BTreeSet::new();
+        for (id, ask) in &self.asks {
+            if !ask.to_agent && !self.setup.cards.contains(id) {
+                self.about(id, &mut BTreeSet::new(), &mut tasks);
+            }
+        }
+        tasks
     }
 
     pub(super) fn renamed_task(&mut self, from: &str, to: &str) {
@@ -290,8 +407,19 @@ impl Kinds {
         if let Some(tasks) = self.held.remove(from) {
             self.held.entry(to.to_string()).or_default().extend(tasks);
         }
-        if let Some(tree) = self.trees.remove(from) {
-            self.trees.insert(to.to_string(), tree);
+        for of in [&mut self.trees, &mut self.repos] {
+            if let Some(it) = of.remove(from) {
+                of.insert(to.to_string(), it);
+            }
+        }
+        if let Some(built) = self.built.remove(from) {
+            *self.built.entry(to.to_string()).or_default() |= built;
+        }
+        if self.readied.remove(from) {
+            self.readied.insert(to.to_string());
+        }
+        if let Some(tells) = self.tells.remove(from) {
+            self.tells.entry(to.to_string()).or_default().extend(tells);
         }
         if self.setup.agents.remove(from) {
             self.setup.agents.insert(to.to_string());
@@ -437,6 +565,16 @@ pub struct Held {
     decisions: Option<Vec<(DateTime<Utc>, String)>>,
 }
 
+/// The person's own answers that the book calls a decision and that stand.
+pub(super) fn decided(book: &Book) -> impl Iterator<Item = &Entry> {
+    book.entries.values().filter(|e| {
+        e.kind != Kind::Note
+            && e.whose() != Whose::Agent
+            && e.standing == Standing::Stands
+            && e.mark.is_decision()
+    })
+}
+
 impl Held {
     pub fn of(state: &State, book: Option<&Book>) -> Self {
         let mut held = Self::default();
@@ -448,14 +586,7 @@ impl Held {
             }
         }
         held.decisions = book.map(|b| {
-            b.entries
-                .values()
-                .filter(|e| {
-                    e.kind != Kind::Note
-                        && e.whose() != Whose::Agent
-                        && e.standing == Standing::Stands
-                        && e.mark.is_decision()
-                })
+            decided(b)
                 .filter_map(|e| Some((e.at, e.ask.clone()?)))
                 .collect()
         });
@@ -466,19 +597,10 @@ impl Held {
 impl Tally {
     pub fn kinds(&self, held: &Held, now: DateTime<Utc>) -> Report {
         let k = &self.kinds;
-        let mut carded = BTreeSet::new();
+        let carded = k.carded();
         let mut about: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for (id, ask) in &k.asks {
-            if k.setup.cards.contains(id) || (ask.to_agent && ask.settled.is_none()) {
-                continue;
-            }
-            let mut tasks = BTreeSet::new();
-            k.about(id, &mut BTreeSet::new(), &mut tasks);
-            if ask.to_agent {
-                about.insert(id, tasks);
-            } else {
-                carded.extend(tasks);
-            }
+        for (id, _) in k.asks.iter().filter(|(_, a)| a.settled.is_some()) {
+            k.about(id, &mut BTreeSet::new(), about.entry(id).or_default());
         }
         let sent_back = || {
             let of = |(key, _): &(&(String, u64), &super::Pr)| !k.setup.prs.contains(*key);
@@ -506,12 +628,12 @@ impl Tally {
                 without_card: counted.len() as u64,
                 handed: count(&k.handed),
                 closed: count(&k.closed),
-                folders: count(&k.cleaned),
+                folders: k.cleaned.iter().filter(|c| within(&c.at)).count() as u64,
                 goals_reached: count(&held.reached),
                 ..Period::default()
             };
             for (id, tasks) in &about {
-                if k.asks[*id].settled.as_ref().is_some_and(within) {
+                if k.asks[*id].settled.as_ref().is_some_and(|s| within(&s.at)) {
                     p.settled.add(!tasks.is_disjoint(&counted));
                 }
             }
@@ -526,11 +648,10 @@ impl Tally {
             p.decisions = held.decisions.as_ref().map(|all| {
                 let mut d = Decided::default();
                 for (_, ask) in all.iter().filter(|(at, _)| within(at)) {
-                    let asked = k.asks.get(ask);
-                    if k.setup.cards.contains(ask) || asked.is_some_and(|a| a.test) {
+                    if k.is_test_card(ask) {
                         continue;
                     }
-                    let rule = asked.and_then(|a| a.rule.as_deref());
+                    let rule = k.asks.get(ask).and_then(|a| a.rule.as_deref());
                     match rule.filter(|r| crate::decide::is_listed(r)) {
                         Some(rule) => {
                             d.product += u64::from(crate::decide::is_product_choice(rule))
@@ -564,12 +685,17 @@ impl Tally {
             since: KindsSince {
                 tasks: first(&mut k.completed.values().map(day)),
                 cards: k.carded,
-                settled: first(&mut k.asks.values().filter_map(|a| a.settled.as_ref().map(day))),
+                settled: first(
+                    &mut k
+                        .asks
+                        .values()
+                        .filter_map(|a| a.settled.as_ref().map(|s| day(&s.at))),
+                ),
                 sent_back: first(&mut sent_back().filter_map(|p| p.merged.as_ref().map(day))),
                 hung: first(&mut k.ended.values().map(|(at, _)| day(at))),
                 handed: first(&mut k.handed.iter().map(day)),
                 closed: first(&mut k.closed.iter().map(day)),
-                folders: first(&mut k.cleaned.iter().map(day)),
+                folders: first(&mut k.cleaned.iter().map(|c| day(&c.at))),
                 decisions: (held.decisions.iter().flatten())
                     .filter(|(_, ask)| k.asks.get(ask).is_some_and(|a| a.rule.is_some()))
                     .map(|(at, _)| day(at))
@@ -625,24 +751,24 @@ pub fn rows(r: &Report, out: &mut String) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use serde_json::{Value, json};
 
     use super::*;
 
-    const LEAD: &str = "agent:h/s/lead";
-    const W: &str = "agent:h/s/worker";
-    const X: &str = "agent:h/s/other";
-    const ME: &str = "human:board";
+    pub const LEAD: &str = "agent:h/s/lead";
+    pub const W: &str = "agent:h/s/worker";
+    pub const X: &str = "agent:h/s/other";
+    pub const ME: &str = "human:board";
 
     /// A log: each event one minute after the one before, `at` days into March.
-    struct Log {
-        day: u32,
-        events: Vec<Event>,
+    pub(in crate::did) struct Log {
+        pub day: u32,
+        pub events: Vec<Event>,
     }
 
     impl Log {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let mut log = Self {
                 day: 10,
                 events: Vec::new(),
@@ -653,7 +779,7 @@ mod tests {
         }
 
         /// The new event's id. `on` is `task` or `re`.
-        fn with(&mut self, by: &str, ty: &str, data: Value, on: &[(&str, &str)]) -> String {
+        pub fn with(&mut self, by: &str, ty: &str, data: Value, on: &[(&str, &str)]) -> String {
             let n = self.events.len();
             let id = format!("01J{n:023}");
             let mut v = json!({
@@ -670,23 +796,23 @@ mod tests {
             id
         }
 
-        fn add(&mut self, by: &str, ty: &str, data: Value) -> String {
+        pub fn add(&mut self, by: &str, ty: &str, data: Value) -> String {
             self.with(by, ty, data, &[])
         }
 
-        fn give(&mut self, agent: &str, task: &str) {
+        pub fn give(&mut self, agent: &str, task: &str) {
             let on = [("task", task)];
             self.with(LEAD, "task.created", json!({"title": "t"}), &on);
             self.with(LEAD, "task.assigned", json!({"agent": agent}), &on);
         }
 
-        fn task(&mut self, task: &str, state: &str) {
+        pub fn task(&mut self, task: &str, state: &str) {
             let on = [("task", task)];
             self.with(LEAD, "task.state", json!({"state": state}), &on);
         }
 
         /// `by` asks the lead on `task`, and the lead settles it.
-        fn settled(&mut self, by: &str, task: &str) {
+        pub fn settled(&mut self, by: &str, task: &str) {
             let ask = json!({"question": "?", "options": [], "addressee": LEAD});
             let id = self.with(by, "ask.raised", ask, &[("task", task)]);
             let answer = json!({"answer": "yes", "msg": "01J"});
@@ -696,7 +822,7 @@ mod tests {
         }
 
         /// `by`'s change is sent back `times` and merged.
-        fn sent_back(&mut self, by: &str, pr: u64, times: usize) {
+        pub fn sent_back(&mut self, by: &str, pr: u64, times: usize) {
             let tell = |to: &str, kind: &str| json!({"to": to, "kind": kind, "ref": format!("o/r#{pr}"), "text": "x"});
             self.add(by, "msg.sent", tell(LEAD, "READY"));
             for _ in 0..times {
@@ -705,12 +831,12 @@ mod tests {
             self.merged(pr);
         }
 
-        fn merged(&mut self, pr: u64) {
+        pub fn merged(&mut self, pr: u64) {
             let done = json!({"repo": "o/r", "pr": pr, "sha": "a".repeat(40), "commit": "c"});
             self.add(LEAD, "merge.done", done);
         }
 
-        fn hung(&mut self, agent: &str, pid: u32) {
+        pub fn hung(&mut self, agent: &str, pid: u32) {
             let hung = json!({"host": "h", "pid": pid, "agent": agent});
             self.add("host:h", "proc.hung", hung.clone());
             self.add("host:h", "proc.hung", hung);
@@ -720,7 +846,7 @@ mod tests {
             }
         }
 
-        fn report(&self) -> Report {
+        pub fn report(&self) -> Report {
             let mut tally = Tally::default();
             for e in &self.events {
                 tally.add(e);
@@ -730,7 +856,7 @@ mod tests {
             tally.kinds(&held, "2026-03-12T12:00:00Z".parse().unwrap())
         }
 
-        fn week(&self) -> Period {
+        pub fn week(&self) -> Period {
             self.report().periods[0].clone()
         }
     }
