@@ -27,6 +27,20 @@ pub(super) fn respawned(
         .any(|s| s.request.agent == agent && s.since > since && s.result().is_none_or(|r| r.ok))
 }
 
+/// The most the git fetches of one start may take together. One past it ends the start as failed.
+pub(crate) const START_FETCH: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The most one `worktree.create` may take: a loaded host checks a tree out for minutes (#1387).
+pub(crate) const START_TREE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// The most a repository's ready script may take.
+pub(crate) const START_READY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// How long after its `spawn.started` an unanswered start keeps room (#3033): its steps up to the
+/// end of the ready script, the create twice as after a reclaim. From then on its tree and build
+/// are in the disk figure of the next report. A slower start loses its room and nothing else.
+pub(crate) const START_KEEPS_ROOM: chrono::Duration = chrono::Duration::seconds(
+    (START_FETCH.as_secs() + 2 * START_TREE.as_secs() + START_READY.as_secs()) as i64,
+);
+
 /// How long a health report may not show what a started agent takes.
 const UNSEEN: chrono::Duration = chrono::Duration::minutes(5);
 
@@ -542,7 +556,9 @@ impl State {
     }
 
     /// The spawns on `host` that its last health report, of `report`, may not show yet: waiting
-    /// for their answer, or started since the report or in the last `UNSEEN` (#2830). What keeps
+    /// for their answer, for `START_KEEPS_ROOM` from the start at most, or answered since the
+    /// report or in the last `UNSEEN` (#2830). A tree reported while its spawn still runs frees
+    /// nothing: the ready script may be building in it. What keeps
     /// memory and disk for them asks this.
     pub(crate) fn unseen_spawns<'a>(
         &'a self,
@@ -551,9 +567,10 @@ impl State {
         now: chrono::DateTime<chrono::Utc>,
     ) -> impl Iterator<Item = &'a Spawn> {
         let cutoff = report.min(now - UNSEEN);
+        let stuck = move |sp: &Spawn| sp.start().is_some_and(|s| now - s.at > START_KEEPS_ROOM);
         self.spawns.values().filter(move |sp| {
             sp.request.host == host
-                && (self.spawn_pending(sp, now)
+                && ((self.spawn_pending(sp, now) && !stuck(sp))
                     || (sp.result().is_none_or(|r| r.ok)
                         && sp.answered().unwrap_or(sp.since) > cutoff))
         })
@@ -1988,6 +2005,22 @@ mod tests {
             !phase(silent, &spawn_answer("other", &re, ok)),
             "never an ok"
         );
+    }
+
+    /// #3033: a start with no answer gives its room back, and holds its seat all the same.
+    #[test]
+    fn a_start_past_its_steps_keeps_no_room_and_still_its_seat() {
+        let (req, re) = spawn_asked();
+        let start = spawn_started("h", &re, "run1");
+        let s = State::fold(&[req, start.clone()]);
+        let at = |after: chrono::Duration| {
+            let now = start.ts + after;
+            let room = s.unseen_spawns("h", now, now).count();
+            (room, s.seat_holders(now).len())
+        };
+        let second = chrono::Duration::seconds(1);
+        assert_eq!(at(START_KEEPS_ROOM), (1, 1));
+        assert_eq!(at(START_KEEPS_ROOM + second), (0, 1));
     }
 
     #[test]

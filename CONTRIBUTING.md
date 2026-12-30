@@ -205,6 +205,7 @@ installers goes there.
 | `src/host/restart.rs` | The host's side of `agent-fleet restart`: the runs (`restarts.json`), the wait for the turn's end, the refusals, `/exit`, the resume, the proof, and the pane held meanwhile (`restart_holds`). |
 | `src/host/restart/right.rs` | #2215: putting a bare program right after a loss: the proof, the wait for rest, the shell set up again, the starts. |
 | `src/host/tokens.rs` | The host's token counts loop (#1721): once a minute it reads what is new in this machine's claude transcripts and Codex rollout files and writes the `tokens.used` totals that changed. |
+| `src/host/gate_green.rs` | The root host's pass that ends a red gate's root-cause task once the same gate is green at its commit or a descendant, and tells the owner of a taken one (#3030). |
 | `src/host/orphans.rs` | The root host's pass that puts the `working` task of an owner gone for good back to `submitted` (#2576). |
 | `src/host/panes.rs` | This machine's panes read on the hub's board (#2500): dials the hub, proves seat, life and pane, sends the screen, and types where the owner said so, asking at each write. |
 | `src/host/succession.rs` | The host's side of a succession: the old pane leaves the name, the event, the name put back when the hub refuses, and one a dead host left half done. |

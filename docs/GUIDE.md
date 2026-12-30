@@ -2840,7 +2840,10 @@ so a PR cannot change the rules that route it.
   to spawns on those repositories (each connected in `[repos]`), together with its `match`; with no
   `match` it is their own default, placed before the general one. An older build refuses a
   `fleet.toml` with `repos` in a rule, so set it only once every host that reads the file is updated. A rule's `host` says where the agent runs, for
-  work that needs a particular machine (a simulator, say). A profile can pin its own `host`
+  work that needs a particular machine (a simulator, say). With a list, `host = ["one", "two"]`, a
+  spawn that finds the first over its limits takes another of them, also when it already waits in
+  the queue. With no host named, a spawn stays on the machine you ran it on; when that one is full
+  and another has room, the refusal names it and what to type. A profile can pin its own `host`
   (useful when only one machine has the program or login); the pin is strict unless an explicit
   `--host` overrides it.
 - A profile is one agent program with its arguments, prefix and `cap` (live agents per
@@ -3152,7 +3155,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `panes` | Whether the board on the hub may show the panes of this machine's coordinator and leads, read only: `on <token file>` or `off`. Run it on the machine whose panes they are |
 | `host` | Run the host agent for one herdr session: presence, machine load/memory/disk, replica, doorbell delivery, and spawn requests for this host |
 | `host-install` | Linux, as root, once per host: keep the host's token where its agents cannot read it (see Sealed host token) |
-| `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run |
+| `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run, which the fleet ends once the same gate is green at that commit or a newer one, unless an agent has taken it |
 | `api` | Protocol metadata |
 | `ps` | What every agent is doing, with the memory (RSS) and CPU of its whole process tree as its host last sampled it, a PARKED column for an agent held on a blocker or queued for a resource, and a SEATS table of busy, parked and idle agents per profile and repository |
 | `found` | The agents that run already and the fleet does not know: T3 Code's chats and the programs the hosts' scan sees. It only reads, and prints no text of a chat |

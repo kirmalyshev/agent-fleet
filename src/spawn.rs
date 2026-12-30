@@ -350,7 +350,7 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
     let mut cmd =
         tokio::process::Command::from(crate::platform::class_command(script.as_os_str(), lower));
     cmd.args(args).arg(worktree).current_dir(worktree);
-    let out = crate::kill::limited(cmd, Duration::from_secs(15 * 60))
+    let out = crate::kill::limited(cmd, crate::state::START_READY)
         .await
         .with_context(|| "ready script did not finish".to_string())?;
     if !out.status.success() {
@@ -484,6 +484,35 @@ async fn check_handed_tree(state: &State, checkout: &Path, r: &SpawnRequested) -
     Ok(())
 }
 
+// A test whose fetch hangs shortens the wait.
+#[cfg(test)]
+thread_local!(static SHORT_FETCH: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn fetch_time() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_FETCH.get() {
+        return short;
+    }
+    crate::state::START_FETCH
+}
+
+/// One git fetch of a start, within what is `left` for all of its fetches. One cut off there is a
+/// `TimedOut` (#3033): without a limit it held up every other spawn of the host.
+async fn fetch(checkout: &Path, args: &[&str], left: &mut Duration) -> Result<()> {
+    let began = Instant::now();
+    let args = [&["fetch"], args].concat();
+    let out = crate::kill::limited(crate::git::command_async(checkout, &args), *left).await;
+    *left = left.saturating_sub(began.elapsed());
+    let out = out.with_context(|| format!("git {}", args.join(" ")))?;
+    if !out.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// The whole request: worktree or workspace, ready, env scrub, agent start, brief. `made`
 /// accumulates what was created so the caller can hand it back on failure.
 async fn run_spawn(
@@ -613,6 +642,7 @@ async fn run_spawn(
         );
     }
     let mut other_branch = None;
+    let mut fetching = fetch_time();
     let res = match &existing {
         Some(wt) => {
             if !Path::new(wt).is_dir() {
@@ -652,7 +682,11 @@ async fn run_spawn(
                 let _ = git(&checkout, &["worktree", "prune"]).await;
             }
             // A stale base still exists when fetch has no network; create fails clearly without it.
-            if let Err(e) = git(&checkout, &["fetch", "origin"]).await {
+            // One that hangs ends the start instead.
+            if let Err(e) = fetch(&checkout, &["origin"], &mut fetching).await {
+                if e.is::<crate::kill::TimedOut>() {
+                    return Err(e);
+                }
                 eprintln!(
                     "agent-fleet host: spawn {}: git fetch origin: {}",
                     r.name,
@@ -841,7 +875,7 @@ async fn run_spawn(
                 .unwrap_or_default();
             let remote = crate::forge::pr_remote(&origin, &r.repo, slug);
             let head = crate::forge::pr_ref(slug, *pr);
-            git(&checkout, &["fetch", "-q", &remote, &head])
+            fetch(&checkout, &["-q", &remote, &head], &mut fetching)
                 .await
                 .with_context(|| format!("fetching {head} of {slug}"))?;
         }
@@ -14157,6 +14191,39 @@ env = { API_KEY = "sk-made-up-env" }"#,
             .1
             .clone();
         assert_eq!(create["base"], "origin/main", "{create}");
+    }
+
+    /// #3033: a fetch that hangs ends the start with an answer, before any tree is made.
+    #[tokio::test]
+    async fn a_fetch_past_its_limit_answers_the_spawn_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let hang = dir.path().join("hang");
+        crate::write_script(&hang, "#!/bin/sh\nexec sleep 60\n");
+        for (k, v) in [
+            ("remote.origin.url", "ssh://nowhere.invalid/o/r"),
+            ("core.sshCommand", hang.to_str().unwrap()),
+        ] {
+            git(&co, &["config", k, v]).await.unwrap();
+        }
+        let (host, stub) = run(dir.path(), &[]).await;
+        SHORT_FETCH.set(Some(Duration::from_millis(300)));
+        let sp = spawn_of(req(None));
+        execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
+        SHORT_FETCH.set(None);
+        let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
+        let got = evs.iter().find_map(|e| match &e.body {
+            Body::Known(Known::SpawnResult(r)) => Some(r.clone()),
+            _ => None,
+        });
+        let got = got.expect("an answer");
+        assert!(!got.ok);
+        let why = got.error.unwrap();
+        assert!(
+            why.contains("git fetch origin") && why.contains("timed out"),
+            "{why}"
+        );
+        assert!(!stub.calls().contains(&"worktree.create".to_string()));
     }
 
     #[tokio::test]
