@@ -109,8 +109,8 @@ impl Host {
     }
 
     /// A ring held by what the pane shows: a dialog, or no screen at all. A question form that
-    /// `to` declared it waits at alarms nobody (#3035). The hold still counts from its start,
-    /// so what follows the form is told of as ever.
+    /// `to` declared it waits at alarms nobody (#3035), and ends the hold: what follows it
+    /// counts from its own start.
     pub(super) async fn held_by_screen(
         &self,
         held: &mut Option<Instant>,
@@ -121,7 +121,7 @@ impl Host {
         shown: Option<&str>,
     ) {
         if shown.is_some_and(|t| crate::asking::question_awaited(state, to, t)) {
-            held.get_or_insert_with(Instant::now);
+            (*held, *alerted) = (None, false);
             return;
         }
         let why = match shown {

@@ -54,8 +54,9 @@ pub(crate) fn unguarded(s: &State, id: &str) -> bool {
 
 /// Whether `screen` of `id` shows a question form its agent said it waits at (#3035): a declared
 /// wait (`agent-fleet wait`), a question's footer, and its program's word, since that wait, that
-/// the last prompt is a question. Where one of them is not certain the answer is no, so the
-/// alarm stays; a tmux pane has no word of its program.
+/// the last prompt is a question: no more than the question's own prompt came since, and the
+/// agent has not worked since. Where one of them is not certain the answer is no, so the alarm
+/// stays; a tmux pane has no word of its program.
 pub(crate) fn question_awaited(s: &State, id: &str, screen: &str) -> bool {
     let (Some(wait), Some(a)) = (s.wait_of(id), s.agents.get(id)) else {
         return false;
@@ -63,8 +64,12 @@ pub(crate) fn question_awaited(s: &State, id: &str, screen: &str) -> bool {
     let Some(p) = s.permission_asks.get(id).filter(|p| p.life == a.life) else {
         return false;
     };
-    let question = p.questions.iter().max().filter(|q| **q >= wait.since);
-    question.is_some_and(|q| p.at.iter().all(|t| *t <= *q + SAME))
+    let Some(q) = p.questions.iter().max().filter(|q| **q >= wait.since) else {
+        return false;
+    };
+    a.worked.is_none_or(|w| w <= *q)
+        && p.at.iter().all(|t| *t <= *q + SAME)
+        && p.at.iter().filter(|t| **t >= *q).count() <= 1
         && crate::program::screen::question_footer(screen)
 }
 
@@ -189,6 +194,23 @@ mod tests {
             !awaited(&[all[0].clone(), all[1].clone(), later], form),
             "a later permission prompt"
         );
+        // The form answered within `SAME`, then a prompt that draws a question's footer.
+        let select =
+            "Do you want to proceed?\n❯ 1. Yes\n  2. No\n enter to confirm · esc to cancel";
+        let worked = state(120, AgentState::Working);
+        let mut answered = all.to_vec();
+        answered.extend([
+            worked.clone(),
+            signal(145, "asked", Some("Bash")),
+            signal(150, "permission", None),
+        ]);
+        assert!(!awaited(&answered, select), "answered, then asked again");
+        let mut back = all.to_vec();
+        back.push(worked);
+        assert!(!awaited(&back, form), "it has worked since");
+        let mut two = all.to_vec();
+        two.push(signal(150, "permission", None));
+        assert!(!awaited(&two, select), "two prompts since the question");
     }
 
     /// An agent that worked and met `n` prompts, each answered, a minute apart.

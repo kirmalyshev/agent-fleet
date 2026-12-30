@@ -3541,6 +3541,40 @@ mod tests {
         assert_eq!(fake.prompts.lock().unwrap().len(), 1);
     }
 
+    /// #3035: the form's age is no part of what follows it: one bad read alarms nobody, and a
+    /// permission prompt is told of after its own time.
+    #[tokio::test]
+    async fn what_follows_a_long_question_form_is_timed_from_its_own_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = told_at_a_form(dir.path(), FORM, true, "AskUserQuestion").await;
+        let errors = || host.stats().herdr_errors;
+        // A try is due, so the wake makes one.
+        tokio::time::sleep(RETRY_AFTER).await;
+        let before = errors();
+        *fake.unreadable.lock().unwrap() = true;
+        host.wake.notify_one();
+        assert!(until(|| errors() > before).await, "not read");
+        *fake.unreadable.lock().unwrap() = false;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(stalled(&host).is_empty(), "one read: {:?}", stalled(&host));
+        // The form again, then the prompt.
+        tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        *fake.screen.lock().unwrap() =
+            "Allow this command?\n❯ 1. Yes\n  2. No\n\nEsc to cancel · Tab to amend".into();
+        tokio::time::sleep(RETRY_AFTER - Duration::from_millis(100)).await;
+        assert!(stalled(&host).is_empty(), "at once: {:?}", stalled(&host));
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| !stalled(&host).is_empty()).await, "no alert");
+        let told = stalled(&host);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("held 0m: dialog open"), "{}", told[0]);
+    }
+
     /// #3035: without the wait, or at a permission prompt, the lead hears as ever.
     #[tokio::test]
     async fn a_form_with_no_wait_and_a_permission_prompt_alarm_as_ever() {
