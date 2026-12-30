@@ -132,8 +132,8 @@ pub(crate) struct View {
     /// all of it here is what grew the host without bound (#228).
     pub(crate) events: Vec<Event>,
     pub(crate) state: State,
-    /// The refusals recorded when this view was folded.
-    refused: usize,
+    /// The ids of the refusals recorded when this view was folded, in the order of their file.
+    refused: Vec<String>,
 }
 
 /// The most events `View.events` holds. Its scans dedupe over an episode, a report's life or
@@ -159,6 +159,16 @@ fn dedupe_worthy(e: &Event) -> bool {
         Body::Known(Known::AgentSignal(d)) => matches!(d.signal.as_str(), "prompt" | "turn_end"),
         _ => false,
     }
+}
+
+/// Whether a view that knew the refusals `before` holds nothing of those `now` has beside them
+/// (#3019): none has a row in `replica`, or the hub accepted it. A row marked refused may have
+/// been folded before. Any doubt is a no: a list that does not go on from `before`, a failed read.
+fn left_out(replica: &Store, before: &[String], now: &[String]) -> bool {
+    now.strip_prefix(before).is_some_and(|new| {
+        new.iter()
+            .all(|id| matches!(replica.standing_of(id), Ok(None | Some(Standing::Accepted))))
+    })
 }
 
 /// What the instances on this machine say, for the idle-tree proof: the others' states and
@@ -1000,46 +1010,40 @@ impl Host {
     /// later call reads only the rows that arrived since — the loops never scan the table again.
     pub(crate) fn view(&self) -> Result<Arc<View>> {
         let mut cur = self.view.lock().unwrap();
-        let refused = {
-            let replica = self.replica.lock().unwrap();
-            // A refused row may already be folded: start over without it. Counted, not taken
-            // from `apply_verdicts`: a CLI on this machine may have marked the row first, and
-            // the change is reported to one of them only (#1225).
-            // ponytail: reads every verdict each call; the file only grows on a refusal.
-            let refused = self.client.verdicts()?.len();
-            for v in self.client.apply_verdicts(&replica)? {
-                if v.status == 400 && self.versions.host_is_newer(&v.why) {
-                    continue;
-                }
-                eprintln!(
-                    "agent-fleet host: the hub refused {} ({} {}); dropped from this host's state",
-                    v.id, v.status, v.why
-                );
-            }
-            refused
+        // Read before they are marked: one that comes in between is new at the next look.
+        let refused: Vec<String> = (self.client.verdicts()?.into_iter())
+            .map(|v| v.id)
+            .collect();
+        let anew = || View {
+            refused: refused.clone(),
+            ..View::default()
         };
-        if refused != cur.refused {
-            *cur = Arc::new(View {
-                refused,
-                ..View::default()
-            });
-        }
         // In pages (#1245): a first fold of a million rows never reads them all before it
         // folds one, so `folded` moves from the first page on, and the replica's lock is
         // free between pages for a `publish`.
         let mut next: Option<View> = None;
         loop {
-            let last = next.as_ref().unwrap_or(&cur).state.last.clone();
             let page = {
                 let replica = self.replica.lock().unwrap();
+                // Under the lock of the read, before each: no refused row is folded, also one
+                // that a `publish` puts in after its refusal was written.
+                self.mark_refused(&replica)?;
+                if next.is_none() && refused != cur.refused {
+                    next = Some(if left_out(&replica, &cur.refused, &refused) {
+                        View {
+                            refused: refused.clone(),
+                            ..(**cur).clone()
+                        }
+                    } else {
+                        anew()
+                    });
+                }
+                let last = next.as_ref().unwrap_or(&cur).state.last.clone();
                 match replica.after(last.as_deref(), VIEW_PAGE) {
                     Ok(page) => page,
                     // The replica was replaced under this connection: fold its new log from scratch.
                     Err(err) if err.downcast_ref::<UnknownCursor>().is_some() => {
-                        next = Some(View {
-                            refused,
-                            ..View::default()
-                        });
+                        next = Some(anew());
                         replica.after(None, VIEW_PAGE)?
                     }
                     Err(err) => return Err(err),
@@ -1075,6 +1079,22 @@ impl Host {
             *cur = Arc::new(n);
         }
         Ok(cur.clone())
+    }
+
+    /// Marks what the hub refused in `replica`, and says so once. A CLI on this machine may have
+    /// marked a row first, and the change is reported to one of them only (#1225).
+    // ponytail: reads every verdict each call; the file only grows on a refusal.
+    fn mark_refused(&self, replica: &Store) -> Result<()> {
+        for v in self.client.apply_verdicts(replica)? {
+            if v.status == 400 && self.versions.host_is_newer(&v.why) {
+                continue;
+            }
+            eprintln!(
+                "agent-fleet host: the hub refused {} ({} {}); dropped from this host's state",
+                v.id, v.status, v.why
+            );
+        }
+        Ok(())
     }
 
     fn stats(&self) -> HostStats {
@@ -6295,6 +6315,123 @@ pub(crate) mod tests {
         );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         base
+    }
+
+    /// What a refusal costs a running host (#3019): the whole log is folded again only for an
+    /// event the view may hold. After each case the view is what a fold from nothing gives, and
+    /// the next look folds nothing.
+    #[tokio::test]
+    async fn only_a_refusal_of_what_the_view_may_hold_folds_the_log_again() {
+        let verdict = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let base = refusing_hub(verdict.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let replica = dir.path().join("replica.db");
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
+            replica: replica.clone(),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            heavy_root: None,
+            lower: false,
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+            scratch: None,
+        };
+        let client = Client::new(&base, "t".into(), spool.clone());
+        let host = Host::new(cfg, client, Store::open(&replica).unwrap());
+        // The CLI of an agent on this machine shares the spool and reads the replica.
+        let cli = Client::new(&base, "t".into(), spool.clone());
+        let tell = || {
+            host.presence(Known::MsgSent(MsgSent {
+                to: "agent:h/s/b".into(),
+                kind: "FYI".into(),
+                reference: "x".into(),
+                text: "hi".into(),
+                closes: Vec::new(),
+                group: None,
+                answer_by: None,
+            }))
+        };
+        let rows = || host.replica.lock().unwrap().all().unwrap().len() as u64;
+        // How many events a look folds, and which of `ids` it holds after it.
+        let look = |ids: &[&String]| {
+            let before = host.folded.load(Ordering::Relaxed);
+            let v = host.view().unwrap();
+            let folds = host.folded.load(Ordering::Relaxed) - before;
+            host.view().unwrap();
+            assert_eq!(host.folded.load(Ordering::Relaxed) - before, folds);
+            let all = host.replica.lock().unwrap().all().unwrap();
+            assert_eq!(v.state, State::fold(&all));
+            let holds: Vec<bool> = (ids.iter())
+                .map(|id| v.state.msgs().contains_key(*id))
+                .collect();
+            (folds, holds)
+        };
+        let refuse = async |lines: usize| {
+            verdict.store(true, Ordering::Relaxed);
+            assert_eq!(cli.flush_spool().await.unwrap().rejected, lines);
+            verdict.store(false, Ordering::Relaxed);
+        };
+        for _ in 0..50 {
+            let e = tell().into_event();
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        assert_eq!(look(&[]), (50, vec![]));
+
+        // Sent at once and refused: in no spool.
+        verdict.store(true, Ordering::Relaxed);
+        assert!(!host.publish(tell()).await);
+        assert_eq!(look(&[]), (0, vec![]));
+
+        // A CLI's, never in this log.
+        cli.queue(&tell()).unwrap();
+        refuse(1).await;
+        assert_eq!(look(&[]), (0, vec![]));
+
+        // One the hub sent, so it has it.
+        let e = tell();
+        cli.queue(&e).unwrap();
+        host.ingest(&[e.clone().into_event()], None).unwrap();
+        assert_eq!(look(&[&e.id]), (1, vec![true]));
+        refuse(1).await;
+        assert_eq!(look(&[&e.id]), (0, vec![true]));
+
+        // This host's own, folded while it waited; one of a CLI beside it.
+        let own = tell();
+        assert!(host.publish(own.clone()).await);
+        assert_eq!(look(&[&own.id]), (1, vec![true]));
+        cli.queue(&tell()).unwrap();
+        refuse(2).await;
+        assert_eq!(look(&[&own.id]), (rows(), vec![false]));
+
+        // The same, and a CLI marks the row before this host looks.
+        let own = tell();
+        assert!(host.publish(own.clone()).await);
+        assert_eq!(look(&[&own.id]), (1, vec![true]));
+        refuse(1).await;
+        let marked = cli.apply_verdicts(&Store::open(&replica).unwrap());
+        assert_eq!(marked.unwrap().len(), 1);
+        assert_eq!(look(&[&own.id]), (rows(), vec![false]));
+
+        // Refused and looked at before its row is in: `publish` writes the row last.
+        let late = tell();
+        cli.queue(&late).unwrap();
+        refuse(1).await;
+        assert_eq!(look(&[&late.id]), (0, vec![false]));
+        let row = late.clone().into_event();
+        host.replica.lock().unwrap().append_local(&row).unwrap();
+        assert_eq!(look(&[&late.id]), (0, vec![false]));
+
+        // A file that lost its lines says nothing sure.
+        std::fs::write(spool.with_extension("verdicts.jsonl"), "").unwrap();
+        assert_eq!(look(&[]), (rows(), vec![]));
     }
 
     /// A spooled write the hub later refuses leaves the host's State, whoever drained the spool,

@@ -607,6 +607,12 @@ impl Store {
             .optional()?)
     }
 
+    /// Where the event `id` stands; `None` without such a row.
+    pub fn standing_of(&self, id: &str) -> Result<Option<Standing>> {
+        let row = self.standing(id)?;
+        Ok(row.map(|s| Standing::from_column(s.as_deref())))
+    }
+
     pub fn is_refused(&self, id: &str) -> Result<bool> {
         let row = self.standing(id)?;
         Ok(row.is_some_and(|s| {
