@@ -4156,7 +4156,10 @@ directory name belongs to the agent and that is proven the fleet's. The name alo
 either the tree's marker names the agent, or it has no marker, sits under the scratch root, `/tmp`,
 the temp dir or the cache root, and was made while the agent was last up (the same proof an
 attributed extra tree needs, above). The agent's time up starts at its latest answered spawn's
-landing (with no spawn record, at its current state's start). A tree with neither stays, and the
+landing (with no spawn record, at its current state's start). In a repository nobody connected, or
+one taken away with `repo rm`, the marker and the time are not enough (the host also writes markers
+by guess): only the record of its making is (#3065). While the list of connected repositories cannot
+be read, no extra tree goes. A tree that is not proven stays, and the
 retire names it under `worktrees left` with the reason. A directory name belongs to an
 agent when the agent's name claims it (the name, the name plus `-` or `.` and a suffix, or one that
 ends in `-<name>`: `<name>-check`, `<cache>/<name>-gates`, `<repo>-check-<name>`) or its compact

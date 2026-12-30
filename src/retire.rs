@@ -2048,7 +2048,9 @@ pub struct Extras {
 /// worktree of any of `clones` (every clone of the repository the host knows, `clones`) whose
 /// directory name `cache::tree_owner` gives to `agent` (`<name>-check`, `<cache>/<name>-gates`,
 /// `<repo>-check-<name>`, `/tmp/<compact name>-check-<sha>`), that no spawn records as an agent's
-/// tree and that is proven the fleet's (`sweep::fleet_made`): the name alone is not. Nothing while a respawn under the id is in flight.
+/// tree and that is proven the fleet's (`sweep::fleet_made`): the name alone is not. In a
+/// repository nobody connected only the record of its making is (`Ground::keeps`, #3065).
+/// Nothing while a respawn under the id is in flight.
 pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &str) -> Extras {
     let mut out = Extras::default();
     if crate::cache::name_of(agent).is_none() || crate::cache::respawning(s, agent) {
@@ -2067,6 +2069,7 @@ pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &st
         .collect();
     let now = chrono::Utc::now();
     let mut seen = std::collections::HashSet::new();
+    let ground = std::cell::OnceCell::new();
     for c in clones {
         let Some(list) = git(c, &["worktree", "list", "--porcelain"]) else {
             continue;
@@ -2088,11 +2091,13 @@ pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &st
             {
                 continue;
             }
-            if crate::sweep::fleet_made(s, agent, &r, now) {
-                out.take.push(PathBuf::from(p));
-            } else {
+            if !crate::sweep::fleet_made(s, agent, &r, now) {
                 let why = crate::sweep::unproven_why(Path::new(&r));
                 out.kept.push(format!("{p} ({why})"));
+            } else if let Some(why) = ground.get_or_init(crate::connected::Ground::here).keeps(&r) {
+                out.kept.push(format!("{p} ({})", why.reason()));
+            } else {
+                out.take.push(PathBuf::from(p));
             }
         }
     }

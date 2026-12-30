@@ -1029,7 +1029,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     let mut repos =
                         worktree::repos(registered, &s, &host, here.clone(), repo.as_deref())?;
                     if clean {
-                        let list = Ok(cli::ctx::connected(&ctx.cli.instance)?);
+                        let list = Ok(connected::list(&ctx.cli.instance)?);
                         let ground = connected::Ground::new(list, Default::default());
                         // A person may clean the one they are in; an agent only stands in it.
                         let here = here.filter(|_| cli::teardown::person().is_ok());

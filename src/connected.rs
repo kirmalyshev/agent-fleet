@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use anyhow::Context as _;
+
 use crate::sweep::{Keep, Phrase};
 use crate::tmpdir::repos;
 
@@ -42,8 +44,45 @@ fn remotes(at: &Path) -> BTreeSet<String> {
     urls.into_iter().filter_map(said).collect()
 }
 
+/// The checkout of every repository connected on this machine: the `[repos]` of `own`'s
+/// fleet.toml and of every other instance's, and the `--repo` flags of their hosts.
+pub(crate) fn list(own: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let dirs = crate::client::Paths::instance_dirs().context("the instances cannot be listed")?;
+    let instances = dirs.into_iter().map(|(name, data)| {
+        let config = crate::fleet_config::machine_dir(&name);
+        (PathBuf::from(data), config)
+    });
+    let mut all = served_by(instances)?;
+    if let Some(dir) = crate::fleet_config::machine_dir(own) {
+        all.extend(crate::fleet_config::registered(&dir)?.into_values());
+    }
+    Ok(all)
+}
+
+/// What the instances with these data and config folders serve.
+fn served_by(
+    instances: impl Iterator<Item = (PathBuf, Option<PathBuf>)>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut all = Vec::new();
+    for (data, config) in instances {
+        all.extend(crate::fleet_config::served(&data, config.as_deref())?.into_values());
+    }
+    Ok(all)
+}
+
 impl Ground {
-    /// `list`: the checkouts of every connected repository, of any instance (`ctx::connected`).
+    /// For a caller with no host at hand. A spawn's own tree is then no proof: it is no extra.
+    pub(crate) fn here() -> Self {
+        #[cfg(not(test))]
+        let list = list("default");
+        #[cfg(test)]
+        let Some(list) = tests::pretended() else {
+            return Self::every();
+        };
+        Self::new(list, BTreeSet::new())
+    }
+
+    /// `list`: the checkouts of every connected repository, of any instance ([`list`]).
     pub(crate) fn new(list: anyhow::Result<Vec<PathBuf>>, spawned: BTreeSet<String>) -> Self {
         Self {
             list: match list {
@@ -228,5 +267,27 @@ pub(crate) mod tests {
             assert!(unread.keeps(tree).unwrap().contains("torn"));
             assert!(unread.may_lock(tree), "a lock only protects");
         }
+    }
+
+    /// #3060: `--repo` connects as `[repos]` does, for the hosts of the other instances too.
+    #[tokio::test]
+    async fn a_repository_served_by_a_flag_alone_is_connected_for_every_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let [flags, toml] = ["flags", "toml"].map(|n| dir.path().join(n));
+        let flag = [("o/flag".to_string(), "/co/flag".into())].into();
+        let _held = crate::fleet_config::note_flags(&flags, &flag)
+            .await
+            .unwrap();
+        std::fs::create_dir(&toml).unwrap();
+        let file = toml.join("fleet.toml");
+        std::fs::write(&file, "[repos]\n\"o/toml\" = \"/co/toml\"\n").unwrap();
+        let all = || {
+            let own = (toml.clone(), Some(toml.clone()));
+            served_by([(flags.clone(), None), own].into_iter())
+        };
+        let want: Vec<PathBuf> = vec!["/co/flag".into(), "/co/toml".into()];
+        assert_eq!(all().unwrap(), want);
+        std::fs::write(&file, "[repos").unwrap();
+        assert!(all().is_err(), "one that cannot be read is no empty one");
     }
 }
