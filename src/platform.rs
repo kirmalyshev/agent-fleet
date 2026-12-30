@@ -120,6 +120,8 @@ pub(crate) struct Facts {
     /// fetches or builds its own again with no command run for it. Not browsers, models or
     /// anything a person installs by hand.
     pub tool_caches: &'static [(&'static str, Held)],
+    /// The longest path a Unix socket may have, in bytes: `sun_path` less its closing zero.
+    pub socket_path_max: usize,
     /// Every path `/tmp` may go by.
     pub tmp: &'static [&'static str],
     /// Whether `$TMPDIR` is a folder that other apps keep files in for days (macOS's

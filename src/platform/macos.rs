@@ -43,6 +43,7 @@ pub(super) const FACTS: Facts = Facts {
             Held::Build,
         ),
     ],
+    socket_path_max: 103,
     tmp: &["/tmp", "/private/tmp"],
     tmpdir_is_apps: true,
     apple_devices: true,
