@@ -150,6 +150,7 @@ mod version;
 mod wakes;
 mod watch;
 mod whose;
+mod work_ended;
 mod worktree;
 mod writers;
 
