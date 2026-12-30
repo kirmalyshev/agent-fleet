@@ -1702,6 +1702,16 @@ fn machines(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     )
 }
 
+/// What only the person can do about a finding, a command in it heavier.
+fn what_to_do(words: &'static str) -> Line<'static> {
+    let mut l = Line::from("What to do: ".bold());
+    l.extend(words.split('`').enumerate().map(|(i, part)| match i % 2 {
+        0 => Span::raw(part),
+        _ => Span::styled(part, Style::new().bold()),
+    }));
+    l
+}
+
 fn found(app: &App, width: u16) -> View<'_> {
     // The longest kind on the list, up to the longest that is only the person's to fix.
     let most = (app.found.iter()).map(|f| f.kind.len()).max().unwrap_or(0);
@@ -1720,13 +1730,12 @@ fn found(app: &App, width: u16) -> View<'_> {
         })
         .collect();
     let about = app.found.get(app.at()).map_or(vec![], |f| {
-        let mut l = vec![
-            Line::styled(
-                format!("{} · {}", f.kind, home(&f.subject)),
-                Style::new().bold(),
-            ),
-            Line::raw(f.detail.clone()),
-        ];
+        let mut l = vec![Line::styled(
+            format!("{} · {}", f.kind, home(&f.subject)),
+            Style::new().bold(),
+        )];
+        l.extend(f.what_to_do().map(what_to_do));
+        l.push(Line::raw(f.detail.clone()));
         // What `agent-fleet proc` says of each pid the finding names; with no process
         // table, `None` start fails attempt-scoped verdicts closed.
         let host = f.subject.split_once(':').map_or("", |(h, _)| h);

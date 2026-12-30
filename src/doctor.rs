@@ -206,32 +206,90 @@ pub struct Finding {
     pub detail: String,
 }
 
-/// The kinds a person must act on now: the rows of `FINDING_PLAIN` (`web/src/findings.ts`) that
-/// say `you`. The same test as above fails while the two differ.
-pub const ONLY_YOU: [&str; 17] = [
-    "panes",
-    "spool",
-    "battery",
-    "away",
-    "coordinator-unlisted",
-    "coordinator-unproved",
-    "coordinator-move",
-    "coordinator-seat",
-    "rotate",
-    "missing",
-    "program-refused",
-    "model-class",
-    "program-unknown",
-    "forge-broken",
-    "unproven",
-    "tick",
-    "bug",
+/// The kinds a person must act on now, and what they do about each: the rows of `FINDING_PLAIN`
+/// (`web/src/findings.ts`) that say `you`, word for word. The same test as above fails while the
+/// two differ.
+pub const ONLY_YOU: [(&str, &str); 17] = [
+    (
+        "panes",
+        "This machine's panes cannot be read on the board as set up; the detail says which half is missing.",
+    ),
+    (
+        "spool",
+        "Writes wait on this machine: the program that replays them has not moved for a minute. The detail names it; look at it. Nothing is ended.",
+    ),
+    (
+        "battery",
+        "A machine runs on its battery at 20% or less. Plug it in: at 0% every agent on it stops at once.",
+    ),
+    (
+        "away",
+        "The coordinator's chat in T3 Code needs you, so work or tells stand still; the detail says what: open T3 Code, renew the token, or answer or approve what the chat asks. Cards still reach this board.",
+    ),
+    (
+        "coordinator-unlisted",
+        "The coordinator's chat is not listed, so it gets no tells and no cards. Look that T3 Code is open and the chat is not archived; `agent-fleet coordinator move --to herdr` brings it back.",
+    ),
+    (
+        "coordinator-unproved",
+        "An earlier coordinator may still run in the background, so no new one is started. The detail names the command that ends it; then start the coordinator again.",
+    ),
+    (
+        "coordinator-move",
+        "A move of the coordinator between herdr and T3 Code stands still; `agent-fleet coordinator move --to herdr` takes it back.",
+    ),
+    (
+        "coordinator-seat",
+        "The file that says where the coordinator sits cannot be read, so the fleet starts and ends nothing for it; the detail says why.",
+    ),
+    (
+        "rotate",
+        "The coordinator's swap to a fresh session failed; the host asks again after its next compaction. If its pane was left at the shell, it needs a start by hand: the BLOCKED tell has the command.",
+    ),
+    (
+        "missing",
+        "This machine lacks a program the fleet needs, or `gh` is not signed in or could not be checked; the detail has what fixes it.",
+    ),
+    (
+        "program-refused",
+        "A file in this machine's programs folder was refused, so the fleet does not know its program; the detail says why.",
+    ),
+    (
+        "model-class",
+        "In [classes] of fleet.toml a class names a profile that does not exist, or a class that a role needs has no profile. The detail names which; correct it there.",
+    ),
+    (
+        "program-unknown",
+        "A profile names an agent program this machine does not know, so a spawn of it here is refused; the detail has the file to add.",
+    ),
+    (
+        "forge-broken",
+        "The server of a repository's `[forge]` entry cannot be asked, or its token's file is open to others; the detail has what fixes it.",
+    ),
+    (
+        "unproven",
+        "Grok Build on this machine is of a major version the fleet's guard was not proven on; the detail has the proof script.",
+    ),
+    (
+        "tick",
+        "No scheduler completes `coordinator tick` on the coordinator's host, so red or conflicting PRs wake nobody; the detail has the scheduler line.",
+    ),
+    (
+        "bug",
+        "agent-fleet caught a bug in itself: please file an issue with this line.",
+    ),
 ];
 
 impl Finding {
     /// Only the person can fix it; every other finding the fleet or a lead handles.
     pub fn only_you(&self) -> bool {
-        ONLY_YOU.contains(&self.kind)
+        self.what_to_do().is_some()
+    }
+
+    /// What the person does about it, in the board's words.
+    pub fn what_to_do(&self) -> Option<&'static str> {
+        let row = ONLY_YOU.iter().find(|(kind, _)| *kind == self.kind)?;
+        Some(row.1)
     }
 }
 

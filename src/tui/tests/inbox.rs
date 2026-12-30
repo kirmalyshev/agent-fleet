@@ -585,8 +585,8 @@ async fn a_long_kind_of_finding_is_whole_or_marked() {
     let (mut app, hub) = started().await;
     app.tab = Tab::Findings;
     let long = |kind| crate::doctor::finding(kind, "mini", "detail ".repeat(20));
-    app.found = crate::doctor::ONLY_YOU.map(long).to_vec();
-    for kind in crate::doctor::ONLY_YOU {
+    app.found = crate::doctor::ONLY_YOU.map(|(kind, _)| long(kind)).to_vec();
+    for (kind, _) in crate::doctor::ONLY_YOU {
         app.found = vec![long(kind)];
         let shown = drawn(&app, &hub, 80, 24);
         let row = shown.lines().find(|l| l.contains("mini")).unwrap();
@@ -869,6 +869,28 @@ async fn red_is_only_what_the_person_alone_can_fix() {
     app.tab = Tab::Inbox;
     app.found.push(found("battery"));
     assert_eq!(red(&app), "1 alarm only you can fix: see 7 Health");
+}
+
+#[tokio::test]
+async fn an_alarm_only_you_can_fix_says_what_to_do() {
+    let (mut app, hub) = started().await;
+    let found = |kind| crate::doctor::finding(kind, "mini", "14%, not charging".into());
+    app.found = vec![found("battery"), found("hung")];
+    app.tab = Tab::Findings;
+    for (at, says) in [(0, true), (1, false)] {
+        app.tables[Tab::Findings as usize].select(Some(at));
+        let shown = drawn(&app, &hub, 80, 24);
+        assert_eq!(shown.contains("What to do: "), says, "{shown}");
+        assert_eq!(shown.contains("Plug it in: at 0%"), says);
+        assert!(shown.contains("14%, not charging"));
+    }
+    // A command in the words has no quotes and is heavier.
+    let line = what_to_do("Run `agent-fleet doctor` there.");
+    assert_eq!(
+        line.to_string(),
+        "What to do: Run agent-fleet doctor there."
+    );
+    assert!(line.spans[2].style.add_modifier.contains(Modifier::BOLD));
 }
 
 /// Reads on a light and on a dark ground: no cell has a fixed colour, and only the chosen row
