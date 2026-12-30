@@ -322,6 +322,7 @@ installers goes there.
 | `src/dev.rs` | `agent-fleet dev`: per-worktree slots and services from `.agent-fleet/dev.toml`. |
 | `src/kill.rs` | `agent-fleet kill`: the process table and the kill policy. `src/kill/hidden.rs`: a scratch host that hides its environment, proven by the database it holds open. |
 | `src/kill/hook.rs` | `hook bash`: reading a shell line, and the refusals of raw kills, agents started outside herdr, herdr writes into another agent's pane and HEAD moves in a repository's own checkout. |
+| `src/kill/mux_stop.rs` | `hook bash`: the refusal of a command that ends a whole multiplexer server (tmux, herdr, the unit that holds the server) and every agent on it. |
 | `src/kill/queue.rs` | `hook bash`: the refusal of a heavy command outside the machine's queue (`run --heavy`): the built-in list and the pattern syntax of the machine's and a repository's `[heavy] commands`. |
 | `src/kill/limited.rs` | `limited` — the process-group-timeout runner every timed hook and command goes through. |
 | `src/idle_state.rs` | One up agent's idle episode: the ring (quiet / idle / held n), asked-once, unmanaged; its transition table and old wire shape |

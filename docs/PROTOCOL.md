@@ -3707,6 +3707,28 @@ command), and a repo the command redirects with `--git-dir` or a `GIT_DIR` assig
 guarded). The HEAD movers it does not match pass too: `pull --rebase`,
 `merge`, `cherry-pick`, `branch -f`, `update-ref`.
 
+`hook bash` also refuses a command that ends a whole multiplexer server, and every agent on it
+(#2946), found as a raw `kill` is, and in every command of a `tmux a \; b` line. It asks no hub
+and no server: it reads the line, its own environment and the paths the line names. A tmux
+command talks to `-S <path>`, else `-L <name>` under `TMUX_TMPDIR`, else the server of `$TMUX`,
+else the default one. On a server named `agent-fleet-*`, on the one the agent's pane is in
+(`$TMUX`) and on one the hook cannot read (a variable other than `$TMPDIR` and `$HOME`, a
+relative `-S`, a socket outside disposable space) it refuses `kill-server`, `kill-session`,
+`kill-window -a` and `kill-pane -a`. On the default server, where no fleet agent lives, it
+refuses `kill-server`, and `kill-session` or `kill-window` without `-t` (or with `-a`). A server
+proven the agent's own passes: `-S` to a socket in a disposable folder of its own (not the usual
+`tmux-<uid>` one), a `TMUX_TMPDIR` the line sets to such a folder that exists, or an `-L` name
+that is neither `default` nor `agent-fleet-*`. It refuses `herdr server stop`, `herdr session
+stop|delete` (of any session) and `herdr update`; the stops pass only as `env -i HOME=<a
+disposable folder that exists> … herdr …`, with no `HERDR_*` and no other `XDG_CONFIG_HOME` on
+the line. It refuses `systemctl stop|restart|kill|disable|mask` of a unit agents run in:
+`agent-fleet-*tmux*`, `af.slice` and `af-*.slice`, `user@<uid>.service`, `user.slice` and
+`user-*.slice`, `session-*.scope`, or a glob that may name one (`status` and `show` pass); and
+`loginctl terminate-user|kill-user|terminate-session|kill-session|terminate-seat`. What `env -i`
+or `env -u` takes from a command does not count for it. A command that only asks (`--help`, `-h`), and one
+for another machine, passes. It reads the typed line, not what a script or a test runs. Not
+refused: ending one window or pane of another agent, `agent-fleet setup --remove`, a reboot.
+
 On a machine whose fleet.toml sets `[heavy]`, `hook bash` also refuses a heavy command that
 does not go through the queue, and prints it as `agent-fleet run --heavy -- <command>`:
 `cargo build|b|test|t|clippy`, `xcodebuild` (its `-version`, `-list`, `-showsdks`,
