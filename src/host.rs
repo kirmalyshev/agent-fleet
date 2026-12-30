@@ -574,7 +574,7 @@ fn unmanaged_wire(
 }
 
 /// How often the host samples agents' processes and the worktrees.
-pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(300);
+pub(crate) const SCAN_EVERY: Duration = scan::EVERY;
 /// How often the limits are looked at, and how often they are set anew though nothing changed.
 const LIMITS_EVERY: Duration = Duration::from_secs(2);
 const LIMITS_AGAIN: Duration = Duration::from_secs(30);

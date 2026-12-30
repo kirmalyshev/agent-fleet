@@ -200,12 +200,16 @@ pub(super) async fn remove_trees(
     for t in trees {
         let sizes = super::measured_sizes(t).await;
         let (size, repo) = (sizes.disk, crate::retire::repo_name(t));
-        let gone = match judge_scratch_tree(t, pr_head).await {
+        let gone = match super::locked(t).map_or(Ok(()), Err) {
+            Ok(()) => judge_scratch_tree(t, pr_head).await,
+            Err(e) => Err(e),
+        };
+        let gone = match gone {
             Ok(head) => super::remove_tree(t, &head).await,
             Err(e) => Err(e),
         };
         if let Err(e) = gone {
-            return Err((t.clone(), e.remove_failed()));
+            return Err((t.clone(), super::not_removed(t, e)));
         }
         if rep.took(t, size) {
             rep.measured += sizes.measured();
@@ -834,6 +838,11 @@ pub(super) mod tests {
             &main,
             &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
         );
+        sh(&tree, &["worktree", "lock", "--reason", "mine", "."]);
+        let rep = run(&r, idle()).await;
+        assert!(tree.exists(), "{rep:?}");
+        assert_eq!(&*rep.kept[0].2, "locked: mine", "{rep:?}");
+        sh(&tree, &["worktree", "unlock", "."]);
         let rep = run(&r, idle()).await;
         assert!(!tree.exists(), "{rep:?}");
         assert!(!main.join(".git/worktrees/wt").exists(), "{rep:?}");

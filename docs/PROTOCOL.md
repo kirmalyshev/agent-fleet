@@ -2236,7 +2236,14 @@ directory. The likely maker is the agent whose own name the directory has, else 
 whose name claims it, under its name now. The lead asked is the maker's own, else an up domain
 lead of the repository, else whoever the maker's tells escalate to. A tree carded because nobody
 was there to ask is asked about once somebody is. A tree in use goes on no card: one with something other than a shell
-running in it, or whose `worktree.state` changed in the last hour. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up` (from another
+running in it, or whose `worktree.state` changed in the last hour. A tree a person locked
+(`git worktree lock` with no reason or in free words), or one locked by a program that still runs
+or by a fleet for an agent that is up in any instance on this machine (one that cannot be read
+counts), is asked about by nobody while the lock is on (#2965). Every other lock leaves it on the card, and all but
+the fleet's own are named there: one of a program that is gone (its pid too, or that is now a process
+started after the lock), git's `initializing` of an add that broke off, and one that cannot be
+read or does not tell who made it. A tree locked while the card is open leaves with the next card
+that is due anyway; a card with only such trees is withdrawn. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up` (from another
 machine with `--host <host>`, which writes `giveup.requested` and waits for the answer),
 on the tree's host: `ownerless.json` stands in for the proof that the fleet made the tree. It
 takes the operator's answer, the one asked about the tree, or the root coordinator; the tree must
@@ -2907,7 +2914,8 @@ the host re-reads it each minute.
   names). Each holds no commit that is not on a remote (stash and reflogs included), each
   checked-out one has a clean status with untracked files shown; anything unreadable keeps it. Then `git worktree remove` removes
   it, with one `--force` only when it has submodules (git refuses any such tree otherwise;
-  never two, which would also take a locked tree); a kept tree is a `kept` line with why. A sweep is due every
+  never two, which would also take a locked tree); a kept tree is a `kept` line with why, a locked
+  one `locked` with the reason of the lock, which is read before the removal (#2965). A sweep is due every
   `[sweep] every` (machine file, `<n>d` or `<n>h`, at least 1h, default 3h; a broken `[sweep]`
   keeps a day), under disk pressure at most every 30 min, and 6 h after a successful retire on
   this host (when the retired agent's trees can be idle) unless a sweep ran since, also at most

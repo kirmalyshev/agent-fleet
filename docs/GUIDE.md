@@ -891,7 +891,8 @@ A worktree with no owner (no agent in it, no spawn record, no mark) is not left 
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
 give up each. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
-`scripts/merge-gate.sh` beside a checkout are asked about by nobody.
+`scripts/merge-gate.sh` beside a checkout are asked about by nobody, and neither is a tree you
+locked with `git worktree lock`: the lock is the answer "keep". `doctor` says "locked" of it.
 
 A tree a killed gate left, with tracked files deleted and its build output showing as untracked,
 can be given up like a clean one ([what that takes](PROTOCOL.md)). A gate script's temporary

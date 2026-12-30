@@ -23,6 +23,11 @@ pub fn agent_of(reason: &str) -> Option<&str> {
     reason.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)
 }
 
+/// Whether a lock's reason opens as the fleet's do, whatever follows.
+pub fn is_fleets(reason: &str) -> bool {
+    reason.starts_with(PREFIX)
+}
+
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = crate::git::command(dir, args).output().ok()?;
     out.status

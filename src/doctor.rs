@@ -2107,7 +2107,9 @@ pub(crate) fn holds(s: &State, host: &str, path: &str) -> String {
 
 /// `ownerless`: each of `ownerless`, with its size and what holds it. A name that fits one agent
 /// is only the likely maker, not a proof (#1210).
-pub fn ownerless_findings(s: &State, host: &str) -> Vec<Finding> {
+/// `others` are the other fleets here, asked for the agents their locks name.
+pub fn ownerless_findings(s: &State, host: &str, others: &crate::worktree::Others) -> Vec<Finding> {
+    let up = |agent: &str| crate::worktree::up_in_any_fleet(s, others, agent);
     ownerless(s, host)
         .into_iter()
         .map(|(k, w)| {
@@ -2119,11 +2121,13 @@ pub fn ownerless_findings(s: &State, host: &str) -> Vec<Finding> {
                 .file_name()
                 .and_then(|n| crate::cache::tree_owner(s, n.to_str()?))
                 .map_or_else(String::new, |a| format!("; likely maker by its name: {a}"));
+            let lock = crate::lockowner::owner_of(path, up)
+                .map_or_else(String::new, |o| format!("; {}", o.said()));
             finding(
                 "ownerless",
                 k,
                 format!(
-                    "no owner, {at_least}{}; holds: {held}{maker}",
+                    "no owner, {at_least}{}; holds: {held}{maker}{lock}",
                     mb(bytes / 1024)
                 ),
             )
@@ -4727,7 +4731,7 @@ mod tests {
                 ts: now,
             },
         );
-        let f = ownerless_findings(&s, "h");
+        let f = ownerless_findings(&s, "h", &Ok(Vec::new()));
         let named: Vec<&str> = f.iter().map(|f| &f.subject[..]).collect();
         let want = [
             format!("h:{}", path("busy")),
@@ -4764,7 +4768,7 @@ mod tests {
             w.state.path = p.to_string_lossy().into_owned();
             s.worktrees.insert(worktree_key("h", &w.state.path), w);
         }
-        let f = ownerless_findings(&s, "h");
+        let f = ownerless_findings(&s, "h", &Ok(Vec::new()));
         let detail = |dir: &str| {
             let path = d.path().join(dir);
             let subject = format!("h:{}", path.display());
@@ -4781,7 +4785,26 @@ mod tests {
             Some("no owner, 2 MB; holds: nothing unsaved, no process")
         );
         assert_eq!(detail("marked"), None, "its mark names its owner");
-        assert!(ownerless_findings(&s, "mac").is_empty(), "another host's");
+        std::fs::write(d.path().join("free.git/locked"), "mine").unwrap();
+        let f = ownerless_findings(&s, "h", &Ok(Vec::new()));
+        assert!(
+            f.iter()
+                .any(|f| f.detail.ends_with("no process; locked: mine")),
+            "{f:#?}"
+        );
+        let reason = crate::treelock::reason("agent:h/two/a");
+        std::fs::write(d.path().join("free.git/locked"), reason).unwrap();
+        for (others, said) in [
+            (Ok(Vec::new()), "for agent:h/two/a, which is not up"),
+            (Err(anyhow::anyhow!("not listed")), "for agent:h/two/a"),
+        ] {
+            let f = ownerless_findings(&s, "h", &others);
+            assert!(f.iter().any(|f| f.detail.ends_with(said)), "{f:#?}");
+        }
+        assert!(
+            ownerless_findings(&s, "mac", &Ok(Vec::new())).is_empty(),
+            "another host's"
+        );
     }
 
     #[test]
