@@ -1498,14 +1498,15 @@ pub(crate) enum RepoCmd {
         /// `owner/repo` [default: every connected one].
         repo: Option<String>,
     },
-    /// Which of the scripts the fleet calls (`.agent-fleet/ready.sh`, `retire.sh`, `clean.sh`,
-    /// `left.sh`) a repository has, and why one is not usable. Runs none of them.
+    /// Which command of a repository the fleet uses to prepare a new worktree, clean up after a
+    /// worktree, clean leftovers and list what is left, and why one cannot be used. "Not known":
+    /// the fleet uses none, and the repository may still have one. Runs none of them.
     Check {
         /// `owner/repo` [default: every connected one, and the checkout you stand in].
         repo: Option<String>,
     },
     /// Have one of your agents analyse how a repository cleans up and propose changes to its own
-    /// tools: it builds only what the owner accepts, in a draft pull request. `--print` and `--write` give you their starting points instead.
+    /// tools: it is asked to build only what the owner accepts, in a draft pull request. `--print` and `--write` give you their starting points instead.
     #[command(group(clap::ArgGroup::new("what").args(["print", "write"])))]
     Sample {
         /// `owner/repo` [default: the checkout you stand in].
