@@ -108,6 +108,9 @@ pub struct Hub {
     did: Arc<tokio::sync::Mutex<(crate::did::Tally, i64)>>,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
+    /// While a test holds this, each `/stats` fold waits after it was counted.
+    #[cfg(test)]
+    stats_hold: Arc<tokio::sync::Mutex<()>>,
     /// Events read into `freed` and `did`: a test counts what a second opening reads.
     tally_reads: u64,
     /// What this machine can show of the leads' panes (#1397).
@@ -412,6 +415,8 @@ impl Hub {
             freed: Default::default(),
             did: Default::default(),
             stats_folds: 0,
+            #[cfg(test)]
+            stats_hold: Default::default(),
             tally_reads: 0,
             local: panes::Local::default(),
             remote: Default::default(),
@@ -2812,6 +2817,22 @@ pub fn hub_file_for(db: Option<&Path>, paths: &crate::client::Paths) -> Option<P
         .then(|| paths.hub_file())
 }
 
+/// Puts `url` in the hub file by a file beside it and a rename: a client that reads meanwhile finds
+/// the old address or the new one, never an empty file, which it takes for the default hub (#2780).
+fn write_hub_file(file: &Path, url: &str) -> std::io::Result<()> {
+    let tmp = file.with_extension("tmp");
+    let put = || {
+        std::fs::write(&tmp, url)?;
+        if let Ok(was) = std::fs::metadata(file) {
+            std::fs::set_permissions(&tmp, was.permissions())?;
+        }
+        std::fs::rename(&tmp, file)
+    };
+    put().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// Serves the hub on every address in `listen`. Once bound, writes one URL to `hub_file` when
 /// given (#809: not for a hub on a db that is not the instance's), where this instance's clients
 /// look: the loopback one when given, so a client on this host does not
@@ -2917,7 +2938,7 @@ pub async fn serve(
         );
     }
     if let Some(f) = hub_file {
-        std::fs::write(f, format!("http://{}\n", hub_file_addr(&bound)?))?;
+        write_hub_file(f, &format!("http://{}\n", hub_file_addr(&bound)?))?;
     }
     let shared: Shared = Arc::new(Mutex::new(hub));
     commit::start(&shared, db, Box::new(|_| Ok(())))?;
@@ -4201,6 +4222,11 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
         h.stats_folds += 1;
         (h.db.clone(), h.state.clone(), h.quiet_tells)
     };
+    #[cfg(test)]
+    {
+        let hold = hub.lock().unwrap().stats_hold.clone();
+        drop(hold.blocking_lock());
+    }
     let mut fold = stats::Window::new(chrono::Utc::now(), window).quiet(quiet);
     let from = fold.read_from_ms();
     let mut read = |s: &Store| s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| fold.add(e, at));
@@ -6917,10 +6943,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("hub.db")).unwrap();
         store
-            .bulk(&(0..60_000).map(task_event).collect::<Vec<_>>())
+            .bulk(&(0..300).map(task_event).collect::<Vec<_>>())
             .unwrap();
         let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
-        let gate = shared.lock().unwrap().stats_gate.clone();
+        let (gate, hold) = {
+            let h = shared.lock().unwrap();
+            (h.stats_gate.clone(), h.stats_hold.clone())
+        };
+        let held = hold.lock().await;
         let app = router_shared(shared.clone(), Tokens::new("tok".into()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -6936,26 +6966,29 @@ mod tests {
                     .unwrap()
             }
         };
+        let folds = || shared.lock().unwrap().stats_folds;
+        let until = async |what: &str, so: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !so() {
+                assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
         let a = tokio::spawn(get(&base));
-        // B goes out only once A's fold holds the gate: it queues there and takes the result.
-        let t = Instant::now();
-        while gate.try_lock().is_ok() {
-            assert!(
-                t.elapsed() < Duration::from_secs(10),
-                "the stats fold never started"
-            );
-            std::thread::yield_now();
-        }
-        let b = get(&base);
+        until("the stats fold never started", &|| folds() == 1).await;
+        // The fold ends only once B is in flight too: B then has a handle on the gate beside
+        // the hub's, this test's and the one A's fold holds, or it runs a fold of its own.
+        let b = tokio::spawn(get(&base));
+        until("the second call never came", &|| {
+            Arc::strong_count(&gate) > 3 || folds() > 1
+        })
+        .await;
+        drop(held);
         let (a, b) = tokio::join!(a, b);
-        for r in [a.unwrap(), b] {
+        for r in [a.unwrap(), b.unwrap()] {
             assert!(r.status().is_success());
         }
-        assert_eq!(
-            shared.lock().unwrap().stats_folds,
-            1,
-            "two callers in flight must run one fold"
-        );
+        assert_eq!(folds(), 1, "two callers in flight must run one fold");
     }
 
     /// #1722: `types` narrows the read, and its cursor works on an event of any type.
@@ -7794,7 +7827,7 @@ mod tests {
         let page = include_str!("../web/src/findings.ts");
         let table = &page[page.find("export const FINDING_PLAIN").unwrap()..];
         let table = &table[table.find(" = {").unwrap()..table.find("\n};\n").unwrap() + 3];
-        let only_you = crate::doctor::ONLY_YOU;
+        let only_you = serde_json::to_string(&crate::doctor::ONLY_YOU).unwrap();
         let harness = format!(
             r#"
 const assert = (ok, name) => {{ if (!ok) throw new Error(name); }};
@@ -7808,8 +7841,9 @@ assert(!you("duplicate") && !you("hung") && !you("hog"), "the fleet's own");
 assert(/restarts nothing/.test(next("hung")), "hung: the host restarts nothing");
 assert(/only when every member is a proven orphan/.test(next("hog")), "hog: only proven orphans");
 assert(you("bug") && you("rotate"), "these need a person");
-const same = Object.keys(FINDING_PLAIN).filter(you).sort().join() === {only_you:?}.sort().join();
-assert(same, "the kinds only a person can fix differ from doctor::ONLY_YOU");
+const rows = Object.keys(FINDING_PLAIN).filter(you).map(k => [k, next(k)]);
+const same = JSON.stringify(rows.sort()) === JSON.stringify({only_you}.sort());
+assert(same, "the kinds only a person can fix, or their words, differ from doctor::ONLY_YOU");
 console.log("ok");
 "#
         );
@@ -11393,6 +11427,65 @@ console.log("ok");
         assert!(url.starts_with("http://127.0.0.1:"), "{url}");
         assert!(!task.is_finished(), "hub exited: {:?}", task.await);
         task.abort();
+    }
+
+    /// #2780: who has the file open while a hub starts reads the old address whole: the new one
+    /// comes as another file, with the mode of the old.
+    #[tokio::test]
+    async fn a_hub_that_starts_never_leaves_a_reader_half_a_hub_file() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, file) = (dir.path().join("h.db"), dir.path().join("hub"));
+        let old = "http://127.0.0.1:1\n";
+        std::fs::write(&file, old).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        // What a hub that crashed between the two steps left.
+        std::fs::write(dir.path().join("hub.tmp"), "http://127.0.0.1:2 and more\n").unwrap();
+        let mut reader = std::fs::File::open(&file).unwrap();
+
+        let at = file.clone();
+        let task = tokio::spawn(async move {
+            serve(
+                &["127.0.0.1:0".parse().unwrap()],
+                &db,
+                Some(&at),
+                Tokens::new("t".into()),
+                Default::default(),
+                "h".into(),
+                "i".into(),
+                None,
+            )
+            .await
+        });
+        let now = || std::fs::read_to_string(&file).unwrap();
+        for _ in 0..500 {
+            if now() != old && now().ends_with('\n') {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let new = now();
+        assert!(!task.is_finished(), "hub exited: {:?}", task.await);
+        task.abort();
+        assert!(new != old && new.starts_with("http://127.0.0.1:"), "{new}");
+        assert_eq!(new.lines().count(), 1, "{new}");
+        let mut read = String::new();
+        reader.read_to_string(&mut read).unwrap();
+        assert_eq!(read, old, "the open file was written over");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert!(!dir.path().join("hub.tmp").exists());
+    }
+
+    #[test]
+    fn a_hub_file_that_cannot_be_put_leaves_no_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hub");
+        // A folder in its place: the rename fails.
+        std::fs::create_dir(&file).unwrap();
+        assert!(write_hub_file(&file, "http://127.0.0.1:1\n").is_err());
+        assert!(!dir.path().join("hub.tmp").exists());
     }
 
     /// #809: only the instance's own db (however spelled) repoints the instance's clients.

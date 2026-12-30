@@ -9251,6 +9251,36 @@
           ],
           "type": "object"
         },
+        "ClosingWords": {
+          "description": "The closing words an agent was told last, with no other tell after them.",
+          "properties": {
+            "at": {
+              "description": "The newest of them. One that is not `State::told` is of an older state: it says nothing.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "before": {
+              "description": "The last tell before them.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "unread": {
+              "description": "Those not read. One that expires unread stays.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "at"
+          ],
+          "type": "object"
+        },
         "Compactions": {
           "description": "An agent's automatic context compactions (#457).",
           "properties": {
@@ -17773,6 +17803,13 @@
           },
           "description": "slow (`ci`).",
           "title": "2012: how long each repository's checks took, keyed `owner/repo`, and whether they are",
+          "type": "object"
+        },
+        "closing": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ClosingWords"
+          },
+          "description": "The closing words each up agent's lead told it last (#3004). Gone when its life ends.",
           "type": "object"
         },
         "compacted_peak": {

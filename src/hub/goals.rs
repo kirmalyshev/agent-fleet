@@ -18,7 +18,6 @@ use crate::pr_lifecycle::PrLifecycle;
 use crate::state::decisions::Book;
 use crate::state::{
     Answers, AskState, Asked, Goal, GoalPhase, InboxItem, OPERATOR, Reminder, State, Task, TaskRow,
-    is_lead_level,
 };
 use crate::tell::MailState;
 
@@ -371,15 +370,7 @@ impl<'a> Index<'a> {
                 tasks,
                 since: current,
             });
-        let rank = if n > 0 {
-            0
-        } else if proposed {
-            1
-        } else if marks.does_not_move || marks.no_lead.is_some() {
-            2
-        } else {
-            3
-        };
+        let rank = State::goal_rank(n, g, marks);
         Row {
             id: id.into(),
             project: g.project.clone(),
@@ -562,7 +553,7 @@ pub(super) fn board(
         order,
         decisions_failed: None,
         by_lead: by_lead(state, &rows, now),
-        leads: leads(state, now),
+        leads: state.leads_up(now),
         inbox: state.waits_for_operator(),
         rows,
         projects,
@@ -704,16 +695,6 @@ fn by_lead(state: &State, rows: &[Row], now: DateTime<Utc>) -> Vec<ByLead> {
     });
     let leads = leads.into_iter().map(|(_, l)| l);
     nobody.into_iter().chain(leads).collect()
-}
-
-/// Who a goal can be given to: the leads that are up.
-fn leads(state: &State, now: DateTime<Utc>) -> Vec<String> {
-    (state.roles.iter())
-        .filter(|(agent, r)| {
-            is_lead_level(r.level) && state.life(agent, now) == crate::presence::Life::Up
-        })
-        .map(|(agent, _)| agent.clone())
-        .collect()
 }
 
 // ---- One goal's page ----
@@ -1375,7 +1356,7 @@ fn page_task(state: &State, id: &str, task: &Task, row: TaskRow, not_looked: boo
         reference: task.url.as_deref().and_then(reference),
         pr: open_pull(state, task),
         why: (kind == "blocked")
-            .then(|| why_blocked(state, id, task))
+            .then(|| state.why_blocked(id, task))
             .flatten(),
         not_looked,
         agents: agents.into_iter().collect(),
@@ -1390,21 +1371,6 @@ fn sort_tasks(tasks: &mut [PageTask]) {
             .position(|k| *k == kind)
     };
     tasks.sort_by(|a, b| (order(a.kind), b.since, &a.id).cmp(&(order(b.kind), a.since, &b.id)));
-}
-
-/// What holds a blocked task up: its open blocker's words, the task it waits for, or that it
-/// failed.
-fn why_blocked(state: &State, id: &str, task: &Task) -> Option<String> {
-    if task.state() == TaskState::Failed {
-        return Some("failed".into());
-    }
-    if let Some((_, b)) = state.holding(id).next() {
-        return Some(b.what.clone());
-    }
-    task.blocked_by.iter().find_map(|on| {
-        let t = state.tasks.get(on)?;
-        (!t.state().is_terminal()).then(|| format!("waits for: {}", t.title))
-    })
 }
 
 #[derive(Deserialize)]

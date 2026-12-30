@@ -65,6 +65,19 @@ impl tui::Fleet for Ctx {
         self.client()?.answer(ask, text, approve).await
     }
 
+    fn open_page(&self, address: &str) -> Option<std::sync::mpsc::Receiver<bool>> {
+        // An editor's Remote SSH sets `$BROWSER` to a helper that opens it on the person's side.
+        let helper = std::env::var("BROWSER").is_ok_and(|b| !b.trim().is_empty());
+        if !helper && !super::remote_board::screen_here() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let address = address.to_string();
+        // Some openers end only with the browser.
+        std::thread::spawn(move || tx.send(ui::open_in_browser(&address).is_ok()));
+        Some(rx)
+    }
+
     fn cli(&self) -> Vec<String> {
         // After a self-update the running binary's file is replaced: run the new one.
         let exe = crate::cmdline::this_exe().map_or_else(
@@ -83,8 +96,14 @@ impl tui::Fleet for Ctx {
         &self.cli.instance
     }
 
-    fn hub(&self) -> String {
-        self.cli.hub.clone().unwrap_or_else(|| self.paths.hub_url())
+    async fn hub(&self) -> String {
+        match self.hub_in_use().await {
+            Ok(hub) => hub,
+            Err(_) => {
+                let all = self.hubs();
+                all.split(',').next().unwrap_or_default().trim().into()
+            }
+        }
     }
 
     fn host(&self) -> String {
@@ -256,6 +275,20 @@ impl Ctx {
         host_name(&self.cli)
     }
 
+    /// The hub's address as it was given: one, or a list.
+    fn hubs(&self) -> String {
+        self.cli.hub.clone().unwrap_or_else(|| self.paths.hub_url())
+    }
+
+    /// The address a browser takes: of a list, the one that answers.
+    pub(crate) async fn hub_in_use(&self) -> Result<String> {
+        let hub = self.hubs();
+        if !hub.contains(',') {
+            return Ok(hub);
+        }
+        Ok(self.client()?.hub_url().await.to_string())
+    }
+
     pub(crate) fn client(&self) -> Result<Client> {
         let token_file = self
             .cli
@@ -267,7 +300,7 @@ impl Ctx {
         let named = self.cli.token_file.as_ref() == Some(&self.paths.token());
         Ok(Client::keeping(
             &self.cli.hubs,
-            &self.cli.hub.clone().unwrap_or_else(|| self.paths.hub_url()),
+            &self.hubs(),
             match crate::hostseal::held().filter(|_| !named) {
                 Some(t) => t.to_string(),
                 None => client::read_token(&token_file)?,
@@ -784,6 +817,31 @@ mod tests {
             files.push(read);
             assert!(!not_an_instance(dir(&files).path()), "{read:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_board_opens_at_the_hub_in_use_and_not_at_the_list() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = format!("http://{}", listener.local_addr().unwrap());
+        let answers = tokio::spawn(async move {
+            while let Ok((mut one, _)) = listener.accept().await {
+                let _ = one.read(&mut [0; 2048]).await;
+                let _ = (one.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")).await;
+            }
+        });
+        let down = "http://127.0.0.1:1";
+        for (list, used) in [
+            (format!("{down}, {up}/"), &*up),
+            (up.clone(), &up),
+            // None answers: one address all the same.
+            (format!("{down},http://127.0.0.1:2"), down),
+        ] {
+            let ctx = ctx_with_replica(dir.path(), &list, &["tui"]);
+            assert_eq!(tui::Fleet::hub(&ctx).await, used, "{list}");
+        }
+        answers.abort();
     }
 
     #[tokio::test]

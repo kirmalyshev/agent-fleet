@@ -188,6 +188,9 @@ async fn judge(
     if is_dir && !matches!(path.join(KEEP).try_exists(), Ok(false)) {
         return Some(Keep::quiet(Phrase::KeptByName.text()));
     }
+    if let Some(why) = super::folder_before_fleet(path) {
+        return Some(why);
+    }
     if !old(found) {
         return Some(Keep::plain("written in the last 4 days"));
     }
@@ -505,5 +508,24 @@ mod tests {
         assert!(memory_full(&roots, full, |_| true));
         assert!(!memory_full(&roots, roomy, |_| true));
         assert!(!memory_full(&roots, full, |_| false));
+    }
+
+    #[tokio::test]
+    async fn what_was_in_tmp_before_the_fleet_stays() {
+        let (_tmp, root, uid) = root();
+        clone_at(&root.join("clean"));
+        std::fs::write(root.join("pr12.diff"), "x").unwrap();
+        age(&root);
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            run(&root, uid, &[], idle()).await;
+            assert!(root.join("clean").exists() && root.join("pr12.diff").exists());
+        }
+        let _line = crate::since::tests::fleet_of_ten_days();
+        let rep = run(&root, uid, &[], idle()).await;
+        assert!(
+            !root.join("clean").exists() && !root.join("pr12.diff").exists(),
+            "{rep:?}"
+        );
     }
 }

@@ -625,6 +625,7 @@ impl State {
         if moved {
             self.peer_follow(id);
             self.owed_follow(id);
+            self.closing_follow(id);
         }
         moved
     }

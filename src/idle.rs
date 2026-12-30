@@ -71,9 +71,19 @@ fn wake_of<'a>(s: &'a State, id: &str) -> Option<(DateTime<Utc>, &'a str)> {
 
 /// Whether its lead told it something it has not reported on since.
 pub fn told_unanswered(s: &State, id: &str, a: &crate::state::Agent) -> bool {
-    s.told
-        .get(id)
-        .is_some_and(|t| *t > s.reports.get(id).map_or(a.since, |r| r.since))
+    unanswered(s, id, a, s.told.get(id).copied())
+}
+
+/// Whether the tell of `told` came after the last report of `id`.
+fn unanswered(s: &State, id: &str, a: &crate::state::Agent, told: Option<DateTime<Utc>>) -> bool {
+    told.is_some_and(|t| t > s.reports.get(id).map_or(a.since, |r| r.since))
+}
+
+/// Whether `id` holds no task that is still open; it may never have had one.
+fn no_open_task(s: &State, id: &str) -> bool {
+    !s.tasks
+        .values()
+        .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
 }
 
 /// An open task assigned to the agent after this idle stretch began.
@@ -105,20 +115,23 @@ pub(crate) fn rests_reviewed(s: &State, id: &str) -> bool {
 /// The `task.ended` rule's view of waiting work (#913), judged the same when the ask is
 /// decided (`due`) and when it is re-judged before it runs (`retire::serve::stale`). A
 /// task assigned in the stretch always counts; a lead's unanswered tell stops counting
-/// once left past `STALE_TELL` while the pane is idle and every task it owns ended.
+/// once left past `STALE_TELL` while the pane is idle and every task it owns ended, and its
+/// lead's closing word once it is read and those tasks ended (#3004).
 pub(crate) fn waiting_ended(
     s: &State,
     id: &str,
     a: &crate::state::Agent,
     now: DateTime<Utc>,
 ) -> bool {
+    let ended = no_open_task(s, id);
+    let told = match ended {
+        true => s.told_beside_closing(id),
+        false => s.told.get(id).copied(),
+    };
     let stale_tell = matches!(a.state, AgentState::Idle | AgentState::Done)
-        && !s
-            .tasks
-            .values()
-            .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
+        && ended
         && s.told.get(id).is_some_and(|t| now - *t >= STALE_TELL);
-    (told_unanswered(s, id, a) && !stale_tell) || assigned_in_stretch(s, id, a)
+    (unanswered(s, id, a, told) && !stale_tell) || assigned_in_stretch(s, id, a)
 }
 
 /// Whether `a`'s background job still holds back what would close its pane. A job that never
@@ -234,28 +247,10 @@ pub(crate) fn cleanup_missing(s: &State, id: &str, by: &str, now: DateTime<Utc>)
     let Some(a) = s.agents.get(id) else {
         return vec!["it is not up".into()];
     };
-    let mut out = Vec::new();
     let prompt = at_prompt(s, id, now);
     // What still stands once the time at the prompt is up: its own entry says the time.
     let then = now + prompt.map_or_else(Duration::zero, |p| p.left);
-    match a.state {
-        _ if prompt.is_some_and(|p| p.left.is_zero()) => {}
-        _ if prompt.is_some() => {
-            let p = prompt.expect("checked");
-            out.push(format!(
-                "{PROMPT_SHORT} since its first question at {} UTC: {} min to go",
-                p.first.format("%H:%M"),
-                (p.left.num_seconds() + 59) / 60,
-            ));
-        }
-        AgentState::Idle | AgentState::Done if now - a.since < QUIET_BEFORE_RETIRE => {
-            out.push(NOT_RESTED.into());
-        }
-        // `ended_keeps` says that it works.
-        AgentState::Idle | AgentState::Done | AgentState::Working => {}
-        AgentState::Blocked => out.push("it is stopped, and at no prompt of its program".into()),
-        AgentState::Unknown => out.push("its screen is not read".into()),
-    }
+    let mut out: Vec<String> = not_at_rest(a, prompt, now).into_iter().collect();
     if !crate::state::find_spawn(s, id).is_some_and(|sp| !sp.adopted) {
         out.push("the fleet did not start it".into());
     }
@@ -270,6 +265,159 @@ pub(crate) fn cleanup_missing(s: &State, id: &str, by: &str, now: DateTime<Utc>)
             .map(ToString::to_string),
     );
     out
+}
+
+/// What the state of `a` shows against its close: it neither rests nor stood at a prompt long
+/// enough. `Keep::Working` says that it works.
+fn not_at_rest(
+    a: &crate::state::Agent,
+    prompt: Option<AtPrompt>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    if let Some(p) = prompt {
+        return (!p.left.is_zero()).then(|| {
+            format!(
+                "{PROMPT_SHORT} since its first question at {} UTC: {} min to go",
+                p.first.format("%H:%M"),
+                (p.left.num_seconds() + 59) / 60,
+            )
+        });
+    }
+    match a.state {
+        AgentState::Idle | AgentState::Done => {
+            (now - a.since < QUIET_BEFORE_RETIRE).then(|| NOT_RESTED.into())
+        }
+        AgentState::Working => None,
+        AgentState::Blocked => Some("it is stopped, and at no prompt of its program".into()),
+        AgentState::Unknown => Some("its screen is not read".into()),
+    }
+}
+
+/// At most three of `all`, and how many more there are: an `IDLE` stays one line.
+fn few(all: &[String]) -> String {
+    let named = all[..all.len().min(3)].join(", ");
+    match all.len().saturating_sub(3) {
+        0 => named,
+        n => format!("{named} and {n} more"),
+    }
+}
+
+/// What the `IDLE` of `id` tells `to`: what keeps it, by the list the cleanup judges by, and what
+/// ends it (#3004). `on`: the cleanup may take it, by its repository's settings and its program.
+fn what_keeps(
+    s: &State,
+    id: &str,
+    a: &crate::state::Agent,
+    to: &str,
+    on: bool,
+    now: DateTime<Utc>,
+) -> String {
+    use crate::recommend::Keep;
+    if !on || !find_spawn(s, id).is_some_and(|sp| !sp.adopted) {
+        return s.how_it_closes(id, Some(false));
+    }
+    let owed: Vec<_> = s
+        .tasks
+        .iter()
+        .filter(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
+        .map(|(tid, _)| tid.as_str())
+        .collect();
+    let prompt = at_prompt(s, id, now);
+    let mut keeps: Vec<String> = not_at_rest(a, prompt, now).into_iter().collect();
+    if prompt.is_some() && s.person_began(id) {
+        keeps.push("a person began the turn that ended at its prompt".into());
+    }
+    let resting = matches!(a.state, AgentState::Idle | AgentState::Done);
+    let mut until = None;
+    for k in ended_keeps(s, id, a, now, None) {
+        keeps.push(match k {
+            Keep::OpenTasks(_) => continue,
+            // A task assigned while it rests: `owed` names it.
+            Keep::UnansweredTell if !told_unanswered(s, id, a) => continue,
+            Keep::UnansweredTell => {
+                until = s.told.get(id).filter(|_| resting && no_open_task(s, id));
+                let until = until.map(|t| (*t + STALE_TELL).format(", until %H:%M UTC"));
+                let until = until.map(|t| t.to_string()).unwrap_or_default();
+                format!("a tell it has not answered{until}")
+            }
+            k => k.to_string(),
+        });
+    }
+    let kept = match keeps.is_empty() {
+        true => String::new(),
+        false => format!("; kept by: {}", few(&keeps)),
+    };
+    if let Some(first) = owed.first() {
+        let more = match owed.len() - 1 {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let all = match owed.len() + keeps.len() {
+            1 => "that has",
+            2 => "both have",
+            _ => "all have",
+        };
+        return format!("still owed: {first}{more}{kept}; the cleanup takes it once {all} ended");
+    }
+    let done = match crate::work_ended::ended(s, id, false) {
+        Ok(crate::work_ended::Ended::Task) => match s.superseded(id) {
+            Some(by) => format!("{} replaced it", short(by)),
+            None => "task done".into(),
+        },
+        Ok(_) => "its work has ended".into(),
+        // At a prompt long enough it needs no task that ended.
+        Err(_) if stood(s, id, now) && !s.person_began(id) => "it has no task".into(),
+        Err(why) => {
+            // Its lead ends it by itself where a lead's ask is all that lacks (#2981).
+            if !s.chain(id).contains(&to) || crate::work_ended::ended(s, id, true).is_err() {
+                return s.how_it_closes(id, Some(true));
+            }
+            let (what, then) = if why.ends_with(crate::work_ended::MORE) {
+                (
+                    "its work has ended, but its lead gave it more by a tell",
+                    "if that is done too",
+                )
+            } else {
+                (
+                    "its lead took its task, which is nobody's now",
+                    "if no other work comes",
+                )
+            };
+            let missing = cleanup_missing(s, id, to, now);
+            return if missing.is_empty() {
+                format!(
+                    "{what}, so the cleanup leaves it; {then}, retire it, no card needed: \
+                     agent-fleet retire {}",
+                    short(id)
+                )
+            } else {
+                format!(
+                    "{what}, so the cleanup leaves it; a retire with no card still lacks: {}",
+                    few(&missing)
+                )
+            };
+        }
+    };
+    if !keeps.is_empty() {
+        let then = match (keeps.len(), until) {
+            (1, Some(_)) => "then",
+            (1, None) => "once that has ended",
+            (2, _) => "once both have ended",
+            _ => "once all have ended",
+        };
+        return format!("{done}{kept}; the cleanup takes it {then}");
+    }
+    if let Some((_, _, why)) = s.rule_refused().into_iter().find(|(who, ..)| *who == id) {
+        let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cut = why.char_indices().nth(200).map_or(why.len(), |(i, _)| i);
+        let dots = if cut < why.len() { "…" } else { "" };
+        return format!("{done}; the cleanup was refused: {}{dots}", &why[..cut]);
+    }
+    // What is left only its host sees: text in the input box, a screen that changes.
+    format!(
+        "{done}; nothing on record keeps it: the cleanup takes it once its screen stood still \
+         for 5 minutes with an empty input box"
+    )
 }
 
 /// Whether the time at its prompt is all that `id` lacks.
@@ -769,7 +917,14 @@ pub fn due(
                         format!(
                             "{name} {}: {what} — {}",
                             ago(now, a.since),
-                            s.how_it_closes(id, Some(c.auto_retire))
+                            what_keeps(
+                                s,
+                                id,
+                                a,
+                                &to,
+                                c.auto_retire && !unproven(a.kind.as_deref()),
+                                now
+                            )
                         )
                     },
                 )
@@ -5697,6 +5852,221 @@ mod work_ended_tests {
                 assert!(!holds || !taken(&s), "{kind} {min} {handed}");
             }
         }
+    }
+
+    /// `a` finished `T` at minute 50, or still has it, and rests from 60 on.
+    fn finished(done: bool) -> State {
+        let mut s = fleet();
+        assign(&mut s, 2, LEAD, A);
+        if done {
+            let mut e = ev(50, A, "task.state", json!({ "state": "completed" }));
+            e.task = Some(T.into());
+            e.re = s.tasks[T].attempt().map(str::to_string);
+            s.apply(&e);
+        }
+        rest(&mut s);
+        s
+    }
+
+    fn says(s: &mut State, min: i64, by: &str, kind: &str, read: bool) {
+        let told = ev(min, by, "msg.sent", tell(kind));
+        s.apply(&told);
+        if read {
+            let mut e = ev(min + 1, A, "msg.read", json!({}));
+            e.re = Some(told.id);
+            s.apply(&e);
+        }
+    }
+
+    fn held(s: &State) -> bool {
+        waiting_ended(s, A, &s.agents[A], at(90))
+    }
+
+    /// The end of the `IDLE` its lead gets at minute 90.
+    fn line(s: &State) -> String {
+        what_keeps(s, A, &s.agents[A], LEAD, true, at(90))
+    }
+
+    /// #3004: its lead's thanks holds no agent that has finished; work and what is unread do.
+    #[test]
+    fn a_read_closing_word_of_its_lead_holds_no_finished_agent() {
+        for kind in ["DONE", "MERGED", "INFO", "GO", "FIX", "ASK", "REVIEW"] {
+            let closing = ["DONE", "MERGED", "INFO"].contains(&kind);
+            for (read, done) in [(true, true), (true, false), (false, true), (false, false)] {
+                let mut s = finished(done);
+                says(&mut s, 70, LEAD, kind, read);
+                let goes = closing && read && done;
+                assert_eq!(held(&s), !goes, "{kind} read {read} done {done}");
+                assert_eq!(taken(&s), goes, "{kind} read {read} done {done}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_closing_word_ends_no_earlier_tell_and_only_a_lead_has_one() {
+        let mut s = finished(true);
+        says(&mut s, 70, LEAD, "GO", true);
+        says(&mut s, 75, LEAD, "DONE", true);
+        says(&mut s, 76, LEAD, "INFO", true);
+        assert!(held(&s) && !taken(&s), "the GO before them");
+        s.apply(&ev(
+            80,
+            A,
+            "msg.sent",
+            json!({ "to": LEAD, "kind": "DONE", "ref": "x", "text": "t" }),
+        ));
+        says(&mut s, 85, LEAD, "INFO", true);
+        assert!(!held(&s), "it reported on the GO");
+        says(&mut s, 86, LEAD, "FIX", true);
+        assert!(held(&s), "work after it");
+
+        let mut peer = finished(true);
+        says(&mut peer, 70, B, "DONE", true);
+        assert!(held(&peer), "of a peer");
+        let mut root = finished(true);
+        says(&mut root, 70, ROOT, "DONE", true);
+        assert!(!held(&root), "of the coordinator");
+
+        // One of two is still unread, also once it has expired.
+        let mut two = finished(true);
+        says(&mut two, 70, LEAD, "DONE", false);
+        says(&mut two, 71, LEAD, "INFO", true);
+        assert!(held(&two));
+        two.mail.clear();
+        assert!(held(&two) && !taken(&two));
+    }
+
+    /// A state written before the field, or by a program that did not know it, holds as before.
+    #[test]
+    fn a_state_with_no_closing_word_on_record_holds_as_before() {
+        let mut s = finished(true);
+        assert!(serde_json::to_value(&s).unwrap().get("closing").is_none());
+        says(&mut s, 70, LEAD, "DONE", true);
+        let mut json = serde_json::to_value(&s).unwrap();
+        let back: State = serde_json::from_value(json.clone()).unwrap();
+        assert!(!held(&back) && back.closing == s.closing);
+        json.as_object_mut().unwrap().remove("closing");
+        let old: State = serde_json::from_value(json.clone()).unwrap();
+        assert!(held(&old));
+        // The older program folded a later tell and left the field as it was.
+        json["closing"] = serde_json::to_value(&s.closing).unwrap();
+        json["told"][A] = json!(at(75));
+        let mixed: State = serde_json::from_value(json).unwrap();
+        assert!(held(&mixed));
+        let mut down = s;
+        down.apply(&ev(80, "host:h", "agent.down", json!({ "agent": A })));
+        assert!(down.closing.is_empty());
+    }
+
+    /// #3004: the `IDLE` names what keeps the agent.
+    #[test]
+    fn the_idle_line_names_what_keeps_the_agent() {
+        let s = finished(true);
+        assert_eq!(
+            line(&s),
+            "task done; nothing on record keeps it: the cleanup takes it once its screen stood \
+             still for 5 minutes with an empty input box"
+        );
+        let mut go = finished(true);
+        says(&mut go, 70, LEAD, "GO", true);
+        assert_eq!(
+            line(&go),
+            "task done; kept by: a tell it has not answered, until 13:10 UTC; the cleanup takes \
+             it then"
+        );
+        let mut pr = finished(true);
+        ready(&mut pr);
+        let kept = "kept by: its PR o/r#7 is open";
+        assert_eq!(
+            line(&pr),
+            format!("task done; {kept}; the cleanup takes it once that has ended")
+        );
+        says(&mut pr, 70, LEAD, "INFO", false);
+        assert_eq!(
+            line(&pr),
+            format!(
+                "task done; {kept}, a tell it has not answered, until 13:10 UTC, a message to it \
+                 is unread; the cleanup takes it once all have ended"
+            )
+        );
+        pr.agents.get_mut(A).unwrap().bg_job = true;
+        let four = line(&pr);
+        assert!(
+            four.contains("until 13:10 UTC and 1 more; the cleanup"),
+            "{four}"
+        );
+
+        let mut open = finished(false);
+        assert_eq!(
+            line(&open),
+            "still owed: task:r/1; the cleanup takes it once that has ended"
+        );
+        open.agents.get_mut(A).unwrap().bg_job = true;
+        assert_eq!(
+            line(&open),
+            "still owed: task:r/1; kept by: its background job runs; the cleanup takes it once \
+             both have ended"
+        );
+        let off = what_keeps(&s, A, &s.agents[A], LEAD, false, at(90));
+        assert!(off.starts_with("the cleanup does not take it"), "{off}");
+    }
+
+    /// #2981: where the cleanup leaves it by itself, its lead reads that it can end it, but only
+    /// when that retire would pass.
+    #[test]
+    fn the_idle_line_says_when_its_lead_can_retire_it_with_no_card() {
+        let mut s = fleet();
+        ready(&mut s);
+        ended(&mut s, Some(LATER));
+        tree(&mut s, HEAD);
+        rest(&mut s);
+        assert!(line(&s).starts_with("its work has ended; nothing on record"));
+        says(&mut s, 70, LEAD, "GO", true);
+        assert_eq!(missing(&s), "");
+        assert_eq!(
+            line(&s),
+            "its work has ended, but its lead gave it more by a tell, so the cleanup leaves it; \
+             if that is done too, retire it, no card needed: agent-fleet retire a"
+        );
+        let other = what_keeps(&s, A, &s.agents[A], B, true, at(90));
+        assert!(!other.contains("no card needed"), "{other}");
+        s.agents.get_mut(A).unwrap().bg_job = true;
+        let lacks = line(&s);
+        assert!(
+            lacks.ends_with("a retire with no card still lacks: its background job runs"),
+            "{lacks}"
+        );
+
+        let mut took = fleet();
+        assign(&mut took, 2, LEAD, A);
+        release(&mut took, 20, LEAD);
+        rest(&mut took);
+        assert!(line(&took).starts_with("its lead took its task, which is nobody's now, so"));
+        let mut gave = fleet();
+        assign(&mut gave, 2, LEAD, A);
+        release(&mut gave, 20, A);
+        rest(&mut gave);
+        assert!(
+            !line(&gave).contains("the cleanup takes it"),
+            "{}",
+            line(&gave)
+        );
+    }
+
+    #[test]
+    fn the_idle_line_says_why_the_cleanup_was_refused() {
+        let mut s = finished(true);
+        let ask = json!({ "agent": A, "host": "h", "rule": crate::state::TASK_ENDED_RULE });
+        let ask = ev(75, "host:h", "retire.requested", ask);
+        s.apply(&ask);
+        let no = json!({ "agent": A, "ok": false, "outcome": "refused", "text": "2 files\nare not committed" });
+        let mut no = ev(76, "host:h", "retire.result", no);
+        no.re = Some(ask.id);
+        s.apply(&no);
+        assert_eq!(
+            line(&s),
+            "task done; the cleanup was refused: 2 files are not committed"
+        );
     }
 
     /// What the state keeps of it ends with the task's return, the life and the snapshot.
