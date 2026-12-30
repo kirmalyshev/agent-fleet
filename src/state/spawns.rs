@@ -435,7 +435,46 @@ pub(crate) const MARK_MARGIN: chrono::Duration = chrono::Duration::hours(1);
 /// How long an open PR's last `pr.state` stands unrefreshed (#855).
 pub const PR_OPEN_KEPT: chrono::Duration = chrono::Duration::days(30);
 
+/// Where an agent that is not up stands, by its newest spawn (`State::coming`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Coming {
+    /// On its way, and not for longer than a start takes.
+    Starting,
+    /// Asked for or begun, and not up in the time a start takes.
+    Overdue,
+    Failed,
+    /// Not answered, or not seen up, and its host stopped reporting.
+    HostDown,
+    /// No spawn on record, or one that came up long ago.
+    Gone,
+}
+
 impl State {
+    /// Whether `agent`, which is not up, is still coming (#2830). A host may be slow and answer
+    /// after these times: the caller stops waiting for the agent and touches nothing of it.
+    pub(crate) fn coming(&self, agent: &str, now: DateTime<Utc>) -> Coming {
+        let Some(sp) = self.spawn_of(agent) else {
+            return Coming::Gone;
+        };
+        let within = |since: DateTime<Utc>, limit, past| match now - since <= limit {
+            true => Coming::Starting,
+            false => past,
+        };
+        let down = (self.hosts.get(&sp.request.host)).is_some_and(|h| now - h.ts > HOST_DOWN_AFTER);
+        let is = match &sp.phase {
+            SpawnPhase::Requested => within(sp.since, REQUEST_MAX_AGE, Coming::Overdue),
+            SpawnPhase::Running { start } => within(start.at, START_KEEPS_ROOM, Coming::Overdue),
+            // Answered ok before the host's `agent.up` is in the log.
+            SpawnPhase::Up { answer } => within(answer.at, UNSEEN, Coming::Gone),
+            SpawnPhase::Expired { .. } => Coming::Overdue,
+            SpawnPhase::Failed { .. } => Coming::Failed,
+        };
+        match is {
+            Coming::Starting if down => Coming::HostDown,
+            is => is,
+        }
+    }
+
     /// Whether `by` is the host of a spawn of `agent` that replaces `old` (#474): it may move
     /// `old`'s tasks to `agent`.
     pub fn takes_over(&self, agent: &str, old: &str, by: &str) -> bool {
@@ -2012,6 +2051,45 @@ mod tests {
         let second = chrono::Duration::seconds(1);
         assert_eq!(at(START_KEEPS_ROOM), (1, 1));
         assert_eq!(at(START_KEEPS_ROOM + second), (0, 1));
+    }
+
+    /// #2830: each phase with the last moment at which the agent still counts as coming.
+    #[test]
+    fn an_agent_that_is_not_up_is_coming_only_as_long_as_a_start_takes() {
+        let (req, re) = spawn_asked();
+        let start = spawn_started("h", &re, "run1");
+        let ok = spawn_answer("h", &re, spawn_ok("p"));
+        let failed = |why: &str| {
+            let mut r = spawn_ok("p");
+            r.ok = false;
+            r.error = Some(why.into());
+            spawn_answer("h", &re, r)
+        };
+        let agent = "agent:h/s/dv-1";
+        assert_eq!(State::default().coming(agent, req.ts), Coming::Gone);
+        for (events, limit, past) in [
+            (vec![&req], REQUEST_MAX_AGE, Coming::Overdue),
+            (vec![&req, &start], START_KEEPS_ROOM, Coming::Overdue),
+            (vec![&req, &start, &ok], UNSEEN, Coming::Gone),
+        ] {
+            let last = events.last().unwrap().ts;
+            let s = State::fold(&events.into_iter().cloned().collect::<Vec<_>>());
+            assert_eq!(s.coming(agent, last + limit), Coming::Starting);
+            let second = chrono::Duration::seconds(1);
+            assert_eq!(s.coming(agent, last + limit + second), past);
+            // Its host says nothing any more: no waiting. One never heard of proves nothing.
+            let mut s = s;
+            let mut h = crate::spawn::tests::machine_host(0.0);
+            h.ts = last - HOST_DOWN_AFTER;
+            s.hosts.insert("h".into(), h);
+            assert_eq!(s.coming(agent, last), Coming::Starting);
+            assert_eq!(s.coming(agent, last + second), Coming::HostDown);
+        }
+        for (why, is) in [("boom", Coming::Failed), (SPAWN_EXPIRED, Coming::Overdue)] {
+            let e = failed(why);
+            let s = State::fold(&[req.clone(), start.clone(), e.clone()]);
+            assert_eq!(s.coming(agent, e.ts), is);
+        }
     }
 
     #[test]

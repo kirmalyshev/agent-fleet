@@ -2880,8 +2880,9 @@ any profile, and then needs `--reason` too.
    spawns the reviewer when the worker's profile in fleet.toml carries `review = "sonnet"`
    (or another reviewer profile). A profile without `review` gets no host reviewer at `READY`
    and `merge` owes it no review: a lead or the root decides. While a reviewer named for the PR is
-   up and can review it, the host asks that one and starts none of its own; when it cannot, the
-   host sees to the review and the worker's lead hears why. A `READY` tell of a named reviewer that
+   up or starting and can review it, the host asks that one once it is up and starts none of its
+   own; when it cannot, or does not come up, the host sees to the review and the worker's lead
+   hears why. A `READY` tell of a named reviewer that
    was started as a reviewer and owns no other task makes it no author. Any other reviewer started by hand
    with `agent-fleet spawn` is an ordinary implementer, and its review and verdict do not count
    until it is named. `agent-fleet spawn <owner/repo> --reviews <owner/repo>#<pr>` starts a
