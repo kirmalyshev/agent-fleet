@@ -383,7 +383,7 @@ fn by_agent_may(
             "with no card a lead retires only with no --decide and no --replace-lead".into()
         }
         None if above => {
-            let missing = crate::idle::cleanup_missing(state, agent, now);
+            let missing = crate::idle::cleanup_missing(state, agent, by, now);
             match state.agents.get(agent) {
                 _ if !missing.is_empty() => format!(
                     "with no card a lead retires only an agent the cleanup would take: {}",
@@ -403,7 +403,7 @@ fn by_agent_may(
         )
     } else if above {
         match crate::idle::at_prompt(state, agent, now) {
-            Some(p) if crate::idle::only_waits(state, agent, now) => format!(
+            Some(p) if crate::idle::only_waits(state, agent, by, now) => format!(
                 "Run it again in {} min, or leave it to the cleanup.",
                 (p.left.num_seconds() + 59) / 60
             ),

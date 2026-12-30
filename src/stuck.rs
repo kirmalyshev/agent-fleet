@@ -935,6 +935,8 @@ pub struct AgyLogs {
     offsets: HashMap<String, u64>,
     /// The lives whose start was read for its sandbox (#2890).
     sandbox_read: HashSet<(String, String)>,
+    /// The lives looked at for a missing guard (#2894).
+    guard_read: HashSet<(String, String)>,
     reported: HashMap<String, DateTime<Utc>>,
 }
 
@@ -1075,6 +1077,42 @@ fn sandbox_tell(s: &State, id: &str, why: &str) -> MsgSent {
     }
 }
 
+/// #2894: an agy in a person's own checkout gets no guard hook (`program/agy.rs`). One that
+/// asks nothing either is started, as its profile says, and said once a life: to the log, for
+/// `doctor`, and to who leads it.
+async fn agy_guard(host: &Host, state: &State, logs: &mut AgyLogs, id: &str, life: &str) {
+    let key = (id.to_string(), life.to_string());
+    if logs.guard_read.contains(&key) || crate::asking::unguarded(state, id) {
+        return;
+    }
+    // One with no record yet, or none that reads, is looked at again.
+    let crate::starts::Read::Found(r) = crate::starts::read(&host.cfg.data_dir, id) else {
+        return;
+    };
+    if r.asks_nothing && std::path::Path::new(&r.folder).join(".git").is_dir() {
+        if !publish_signal(host, id, "unguarded", None).await {
+            return;
+        }
+        let m = MsgSent {
+            to: crate::doctor::escalate(state, id)
+                .unwrap_or(crate::event::COORDINATOR)
+                .to_string(),
+            kind: "INFO".into(),
+            reference: format!("unguarded:{id}"),
+            text: format!(
+                "{} on {}: {}",
+                crate::agent_id::short(id),
+                host.cfg.host,
+                crate::asking::UNGUARDED
+            ),
+            closes: Vec::new(),
+            group: None,
+        };
+        host.publish(host.presence(Known::MsgSent(m))).await;
+    }
+    logs.guard_read.insert(key);
+}
+
 /// The quota row a live `Individual quota reached` line proves: the shared Gemini 5-hour bucket
 /// is spent until the reset the line named. The other buckets keep the probe's last numbers.
 fn agy_capped_quota(
@@ -1119,6 +1157,8 @@ pub async fn agy_logs(host: &Host, state: &State, logs: &mut AgyLogs) {
     logs.reported.retain(|id, _| state.agents.contains_key(id));
     logs.sandbox_read
         .retain(|(id, _)| state.agents.contains_key(id));
+    logs.guard_read
+        .retain(|(id, _)| state.agents.contains_key(id));
     for (id, a) in &state.agents {
         let Some(kind) = a.kind.as_deref().filter(|k| *k == "agy") else {
             continue;
@@ -1128,6 +1168,7 @@ pub async fn agy_logs(host: &Host, state: &State, logs: &mut AgyLogs) {
         }
         let path = crate::host::log_path(&host.cfg.data_dir, kind, crate::agent_id::short(id));
         agy_start(host, state, logs, id, &path).await;
+        agy_guard(host, state, logs, id, &a.life).await;
         let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
@@ -5393,7 +5434,7 @@ profile = "work"
             );
         }
         assert_eq!(s.agents["agent:h/s/a"].since, start);
-        let missing = crate::idle::cleanup_missing(&s, "agent:h/s/a", Utc::now());
+        let missing = crate::idle::cleanup_missing(&s, "agent:h/s/a", "agent:h/s/lead", Utc::now());
         assert!(
             !missing.iter().any(|m| m == crate::idle::NOT_RESTED),
             "{missing:?}"

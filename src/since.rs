@@ -481,6 +481,14 @@ pub(crate) mod tests {
         })
     }
 
+    /// A fleet of ten days: for a test that ages what it makes. macOS moves a birth back to an
+    /// earlier time of change.
+    pub(crate) fn fleet_of_ten_days() -> Pretend {
+        pretend(Line::Since {
+            time: Utc::now() - TimeDelta::days(10),
+        })
+    }
+
     /// `here` answers `line` on this thread until the value is dropped.
     pub(crate) fn pretend(line: Line) -> Pretend {
         LINE.set(line);

@@ -3692,3 +3692,52 @@ fn the_guard_answers_antigravity_in_its_own_form() {
         assert_eq!(said["decision"], "deny", "{call}");
     }
 }
+
+/// #2894: agy's own payload, with what the fleet's hook line sets for one that asks nothing.
+#[test]
+fn the_guard_of_an_antigravity_that_asks_nothing_refuses_more() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (tree, scratch) = (root.join("a tree"), root.join("it's"));
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let hook = |line: &str, wide: bool| {
+        let call = serde_json::json!({ "cwd": tree, "toolCall": {
+            "name": "run_command", "args": { "CommandLine": line } } });
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        cmd.args(["hook", "bash", "--agy"])
+            .env("HOME", &root)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("TMPDIR", &scratch)
+            .current_dir(&tree)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        for name in ["INSTANCE", "HOME", "CONFIG_DIR", "WIDE", "TREE", "SCRATCH"] {
+            cmd.env_remove(format!("AGENT_FLEET_{name}"));
+        }
+        cmd.env_remove("HERDR_ENV").env_remove("CLAUDE_PROJECT_DIR");
+        if wide {
+            cmd.env("AGENT_FLEET_WIDE", "1")
+                .env("AGENT_FLEET_TREE", &tree)
+                .env("AGENT_FLEET_SCRATCH", &scratch);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let _ = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(call.to_string().as_bytes());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{line}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for line in ["rm -rf ~", "git push --force origin main", "gh pr merge"] {
+        assert_eq!(hook(line, false), "", "{line}");
+        assert!(hook(line, true).contains("deny"), "{line}");
+    }
+    assert!(hook("tmux kill-server", true).contains("deny"));
+    for line in ["rm -rf sub", "rm -rf \"$TMPDIR/x\"", "git status"] {
+        assert_eq!(hook(line, true), "", "{line}");
+    }
+}

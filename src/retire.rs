@@ -31,7 +31,7 @@ mod kept;
 pub(crate) mod mux_left;
 mod serve;
 #[cfg(test)]
-pub(crate) use serve::unproven_here;
+pub(crate) use serve::{stale, unproven_here};
 
 pub(crate) use kept::DIR as KEPT_DIR;
 
@@ -938,6 +938,65 @@ fn is_own_branch(name: &str) -> bool {
         || name.starts_with("origin/")
         || name.starts_with("refs/")
         || name.contains(['~', '^', '@']))
+}
+
+/// Lists the merged PRs of a repository with a head branch, anyone's.
+pub(crate) type MergedPrs = dyn Fn(&str, &str) -> Result<Vec<crate::forge::Pr>> + Send + Sync;
+
+/// `MergedPrs` as the forge says it.
+pub(crate) fn merged_prs(repo: &str, branch: &str) -> Result<Vec<crate::forge::Pr>> {
+    crate::forge::merged_prs_of(
+        &crate::forge::program(),
+        repo,
+        branch,
+        Duration::from_secs(15),
+    )
+}
+
+/// Why `agent`, let go for its own merged pull request alone (#2797), must stay: GitHub does not
+/// show that one merged from its branch at the head its tree has now, or cannot be read; or
+/// nothing ended its work any more. `None` for one let go for anything else that still stands.
+pub(crate) fn merged_pr_keeps(
+    state: &crate::state::State,
+    agent: &str,
+    by_lead: bool,
+    merged: &MergedPrs,
+) -> Option<String> {
+    // One that is down has no pane to keep, and what the state knew of its life is gone.
+    if !state.agents.contains_key(agent) || crate::idle::stood(state, agent, chrono::Utc::now()) {
+        return None;
+    }
+    let own = match crate::work_ended::ended(state, agent, by_lead) {
+        Ok(crate::work_ended::Ended::Merged(own)) => own,
+        Ok(_) => return None,
+        // What let it go no longer stands: GitHub has nothing left to prove.
+        Err(why) => return Some(why),
+    };
+    let (repo, pr) = (&own.repo, own.pr);
+    let tree = Path::new(&own.tree);
+    let keeps = |why: String| Some(format!("it has no task, and {why}"));
+    if crate::forge::for_proof(repo, tree) != crate::forge::Forge::GitHub {
+        return keeps(format!("{repo} is not on GitHub to show that #{pr} merged"));
+    }
+    match git(tree, &["rev-parse", "HEAD"]) {
+        Some(head) if head.trim() == own.sha => {}
+        Some(_) => {
+            return keeps(format!(
+                "its tree has moved on from the head of {repo}#{pr}"
+            ));
+        }
+        None => return keeps("the head of its tree cannot be read".into()),
+    }
+    match merged(repo, &own.branch) {
+        Ok(prs) if prs.iter().any(|p| p.number == pr && p.tip == own.sha) => None,
+        Ok(_) => keeps(format!(
+            "GitHub shows no {repo}#{pr} merged from {} at the head of its tree",
+            own.branch
+        )),
+        Err(e) => keeps(format!(
+            "GitHub did not say whether {repo}#{pr} merged: {e:#}"
+        )),
+    }
 }
 
 /// Why a rule may not retire `agent`: an open or draft PR in the repository of its spawn has a

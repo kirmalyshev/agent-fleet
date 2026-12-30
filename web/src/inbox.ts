@@ -54,7 +54,7 @@ const UNDO_MS = 5000;
 function isOver({ask, answer, pending}: Item, now: number): boolean {
   if (!answer?.acked || pending) return false;
   // The one card about the old worktrees (#2968) comes once: own words delete nothing, so it can
-  // be changed to its option for as long as the hub has it, a day.
+  // be changed to its option for as long as the hub has it, 30 days.
   if (oldTrees(ask) && !ask.options?.includes(answer.answer)) return false;
   return now >= (answer.hold ? Date.parse(answer.hold.until) : Date.parse(answer.at ?? answer.acked) + UNDO_MS);
 }

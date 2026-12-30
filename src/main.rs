@@ -151,6 +151,7 @@ mod version;
 mod wakes;
 mod watch;
 mod whose;
+mod work_ended;
 mod worktree;
 mod writers;
 
@@ -380,7 +381,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 }
                 // What a claude the fleet widened to no questions is refused beside that.
                 let env = |k: &str| std::env::var(k).ok();
-                if let Some(msg) = kill::wide_refusal(&input, &env, &git::untrusted) {
+                if let Some(msg) = kill::wide_refusal(&input, &env, &git::untrusted, *agy) {
                     refuse(&msg);
                 }
                 let queue = paths
@@ -1644,6 +1645,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 let here = doctor::rotate_refused_here(refused, &f);
                 f.extend(here);
             }
+            let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            f.extend(doctor::digest_findings(
+                &state,
+                &ctx.host_name(),
+                dir.as_deref(),
+                now,
+            ));
             let listed = state.coordinator().is_some();
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
             f.extend(doctor::free_lead_findings(&lead_watch::offered(

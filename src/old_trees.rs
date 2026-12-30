@@ -258,9 +258,9 @@ pub(crate) fn said(s: &State, host: &str, card: &Raised) -> Said {
     }
 }
 
-/// When the tree at `path` was made, as the card keeps it.
+/// When the tree at `path` was made, as the card keeps it: to tell it from another there.
 pub(crate) fn made(path: &str) -> Option<DateTime<Utc>> {
-    crate::scan::first_made(path).map(Into::into)
+    crate::scan::written_at(path).map(Into::into)
 }
 
 impl Tree {
@@ -294,8 +294,9 @@ const TOLD: usize = 16 * 1024;
 /// the answer it replaces. An answer in the person's own words never ends in silence: the card
 /// comes once, and one who typed "Delete" would believe the folders are gone.
 pub(crate) fn order(ask: &Ask, prior: Option<&str>, answer: &str) -> Option<String> {
-    let ours = |c: &str| c.starts_with("ownerless@") && c.ends_with("/before-fleet");
-    ask.cause.as_deref().filter(|c| ours(c))?;
+    if !ask.about_old_trees() {
+        return None;
+    }
     let [keep, delete] = ask.options.as_slice() else {
         return None;
     };
@@ -313,7 +314,7 @@ pub(crate) fn order(ask: &Ask, prior: Option<&str>, answer: &str) -> Option<Stri
     }
     let mut text = format!(
         "{done} An answer in their own words deletes nothing, only the card's option \"{delete}\" \
-         does. Tell the operator so now, and that two ways are left: for a day this card still \
+         does. Tell the operator so now, and that two ways are left: for 30 days this card still \
          stands in the Inbox, where Change and then that option deletes; or they run `git worktree \
          remove <path>` themselves. No agent removes one. The worktrees of the card:"
     );
@@ -584,6 +585,28 @@ pub(crate) mod tests {
         });
         write_event(&mut s, "", ActorKind::Host, back, Some("c"));
         assert_eq!(said(&s, "h", &raised()), Said::Withdrawn);
+    }
+
+    /// A computer that was off for days still finds the answer.
+    #[test]
+    fn the_answer_waits_for_a_host_that_was_off_for_days() {
+        let mut s = State::default();
+        raise(&mut s, "h", "c", &[tree("/a"), tree("/b")]);
+        answer(&mut s, "c", &delete(2));
+        let mut after = |days| {
+            let actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let trees = [tree("/z")];
+            let other = Known::AskRaised(crate::leftovers::old::card("z", &trees));
+            let mut e = Envelope::new(actor, "p", other);
+            e.ts = Utc::now() + chrono::Duration::days(days);
+            s.apply(&e.into_event());
+            said(&s, "h", &raised())
+        };
+        assert_eq!(after(29), Said::Delete);
+        assert_eq!(after(31), Said::NoCard);
     }
 
     #[test]
