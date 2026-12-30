@@ -242,6 +242,9 @@ pub(super) const DIGEST_CALM_KINDS: [&str; 14] = [
 pub struct TellDigestPlan {
     pub held: BTreeSet<String>,
     pub digest: Option<(Vec<String>, MsgSent)>,
+    /// While the window is not over: when it began, and the digest it began with (`None`: the
+    /// oldest tell's own time).
+    pub window_from: Option<(DateTime<Utc>, Option<String>)>,
 }
 
 /// The part of `MAX_EVENT_BYTES` a tell digest leaves for what is not its lines: the
@@ -1043,7 +1046,8 @@ impl State {
     /// wait until the previous digest's window ends. The digest lists sender, kind,
     /// ref, text and event id, oldest first, and `closes` every tell it represents. `apart`: a
     /// tell another letter already stands for, or that rings as itself: it is neither held nor
-    /// in the digest, so it stops no other (#2972).
+    /// in the digest, so it stops no other (#2972). A digest dated after `now` (a clock that was
+    /// off) starts no window: it would hold every tell until that date.
     pub fn tell_digest(
         &self,
         host: &str,
@@ -1094,17 +1098,20 @@ impl State {
         batch.sort_by_key(|(id, m)| (m.since, *id));
         let last_digest = self
             .mail
-            .values()
-            .filter(|m| m.msg.kind == TELL_DIGEST && self.recipient(&m.msg.to) == Some(root))
-            .map(|m| m.msg.since)
+            .iter()
+            .filter(|(_, m)| m.msg.kind == TELL_DIGEST && self.recipient(&m.msg.to) == Some(root))
+            .map(|(id, m)| (m.msg.since, Some(id.clone())))
+            .filter(|(since, _)| *since <= now)
             .max();
         // The window runs from the later of the last digest and this batch's oldest tell: a
         // lone tell rings as itself and writes no digest, so after a quiet spell the next one
         // still waits a full window from its own send.
-        let window_start = batch
-            .first()
-            .map(|(_, m)| last_digest.map_or(m.since, |d| d.max(m.since)));
-        if window_start.is_some_and(|since| now - since < window) {
+        let window_from = batch.first().map(|(_, m)| (m.since, None)).max(last_digest);
+        if window_from
+            .as_ref()
+            .is_some_and(|(at, _)| now - *at < window)
+        {
+            plan.window_from = window_from;
             return plan;
         }
         // A digest of one tell is that tell in another envelope (#456): it goes direct.

@@ -1347,6 +1347,11 @@ set like a hand-over's, so a retry or second writer is the same event.
 A tell that is dead, or in a digest the host wrote and does not fold yet, stays out of the next
 digest and holds back no other. A digest not folded 60 s after it was written never folds (the hub
 refused that event before, which is final): its tells then ring as themselves (#2972).
+A digest dated later than the host's clock starts no window. Whatever keeps the digest away, a tell
+is held at most `digest_sec` and one pass (10 s), counted on the host's own clock from when that host
+first held it, a restart of the host starting the count again: then the oldest one rings as itself,
+is in no later digest of that host, and the host's log says why no digest came. Its `read` brings
+the others too, so the next one rings only after one more window without a digest.
 A letter whose id is made from its tells (a dead letter, a dropped quiet tell, the digest of stale
 reports, an `UNREAD`) and that the host does not fold is written again once an hour, not at every pass.
 A member's `msg.read` written while the tell still waited for the window can land after the
