@@ -251,6 +251,7 @@ installers goes there.
 | `src/writers.rs` | `WRITERS_ON`, the one switch over what would write something new of #2823 (links, rules, a merge mode): off until every hub and host reads it. The board learns it from the hub. |
 | `src/adopt.rs` | `adopt`: re-register a live herdr pane as a named agent (pure plan check; the host's tick that registers it). |
 | `src/idle.rs` | `[idle]`: rings a lead about an idle, held or hand-started agent; retires a finished one. The host's `idle`, `still_waiting` and `tell_unblocked` passes. |
+| `src/work_ended.rs` | What ends the work of an agent for the cleanup and its lead's `retire`: a task, its own merged PR, or a task that is another's now |
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. The host's `slow` pass. |
 | `src/ci_time.rs` | #2012: the coordinator tick reads how long each all-green head's checks took into its `pr.state`, with the required names kept a day in `ci-required.json`, and owes the CI lead the tell when they got slower. |
 | `src/chores.rs` | `[chores]`: nudges for a stuck agent, the spawn queue, the sweep command. |

@@ -5393,7 +5393,7 @@ profile = "work"
             );
         }
         assert_eq!(s.agents["agent:h/s/a"].since, start);
-        let missing = crate::idle::cleanup_missing(&s, "agent:h/s/a", Utc::now());
+        let missing = crate::idle::cleanup_missing(&s, "agent:h/s/a", "agent:h/s/lead", Utc::now());
         assert!(
             !missing.iter().any(|m| m == crate::idle::NOT_RESTED),
             "{missing:?}"

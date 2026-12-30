@@ -3961,7 +3961,8 @@ the host's own retires and `setup` retiring the agent of its own test need no ca
 **With no card, a lead asks for the cleanup now.** A `retire <agent>` with no `--decide`, no
 `--replace-lead` and no card, run by an agent above `<agent>` in its chain, goes through when
 `<agent>` lacks nothing the `task.ended` cleanup asks: it is up, idle or done for 5 min, started by
-the fleet, has a task that ended, and nothing of `idle::ended_keeps` holds it. The command names
+the fleet, has a task that ended (or what stands for one, below), and nothing of
+`idle::ended_keeps` holds it. The command names
 what is missing. A refused lead is told to clear it and run it again, or to leave it to the
 cleanup, and a peer to ask the agent's lead; only the root coordinator is told of the card. When
 the hub took the write and holds no retire of it (the agent worked meanwhile, or one is open), the
@@ -3970,6 +3971,29 @@ as its own rule's ask (new work, open PRs, the tree, commits on no remote), and 
 the host also asks its settings (`auto_retire`, `exempt`, a program read from a file) and the pane
 (an empty input box, no list of sessions, no background shell). A host older than this rule skips
 those last two. A refusal there does not stop the cleanup's own ask later.
+
+**With no task that ended** (#2797) an agent's work has ended too, for a lead's `retire` with no
+card and for the cleanup by itself, in two cases (`src/work_ended.rs`):
+
+- *Its own merged pull request.* It has no task, and a pull request of its spawn's repository,
+  named by its `READY` or on its spawn's branch, merged after the spawn at the very head its tree
+  has. Before the close the host asks GitHub for that number, branch and head, and reads the tree's
+  head again. A close without a merge, a commit after it, and an answer that cannot be read keep
+  the agent, and the refusal says so. Not for a reviewer, a borrowed or in-place tree, an adopted
+  agent or one that leads.
+- *A task it gave back.* Every task it held in this life and does not any more is held or was
+  finished by another agent. While one is nobody's it stays, whoever released it, with one
+  exception: a lead above it, or the coordinator, took the task (`task.unassigned` by that agent);
+  then a lead's `retire` goes through, and the cleanup by itself waits. This is judged again right
+  before the close.
+
+By itself the cleanup also leaves such an agent when a lead above it, or the coordinator, sent it a
+`GO`, `FIX`, `ASK` or `REVIEW` after that, read or not: its next work may come by a tell alone.
+The state keeps both facts per agent (`given_back`, `lead_work`) until its life ends, and a given
+back task until the agent has it again.
+
+An unread `INFO` of its own direct lead, or of the one that lead followed, holds no `retire` that
+this lead asks for. Any other unread message does, and the cleanup by itself waits for each.
 
 **An agent long at its program's prompt** (#2891) cannot read, answer or finish anything, so the
 cleanup and a lead's `retire` with no card take it when it has no open task, its tree is clean and
