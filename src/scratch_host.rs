@@ -71,6 +71,57 @@ pub(crate) fn disposable_of_its_own(dir: &Path) -> bool {
     disposable(dir).is_some_and(|root| dir.canonicalize().is_ok_and(|dir| dir != root))
 }
 
+/// The socket of the tmux server of `instance` when `TMUX_TMPDIR` is `dir`, resolved.
+fn tmux_socket(dir: &Path, uid: u32, instance: &str) -> PathBuf {
+    dir.join(format!("tmux-{uid}"))
+        .join(crate::mux::tmux_server_name(instance))
+}
+
+/// What to set `TMUX_TMPDIR` to, for a `TMPDIR` that resolves to `temp` and a socket path of
+/// `max` bytes at most. In `TMPDIR` while the socket fits: there an agent's forgotten server is
+/// found again, in its scratch. `TMPDIR` is named, as macOS's `mktemp -d` alone takes another.
+fn tmux_advice(temp: &Path, uid: u32, instance: &str, max: usize) -> String {
+    let socket = tmux_socket(&temp.join("af.XXXXXX"), uid, instance);
+    if socket.as_os_str().len() <= max {
+        return r#"set TMUX_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/af.XXXXXX")"#.to_string();
+    }
+    format!(
+        "set TMUX_TMPDIR=$(mktemp -d /tmp/af.XXXXXX), which is outside your scratch, so nobody \
+         but you ends that server (tmux -L {} kill-server) and then removes that folder",
+        crate::mux::tmux_server_name(instance)
+    )
+}
+
+/// Why a scratch host may not run a tmux server of its own under `dir`, its `TMUX_TMPDIR`.
+fn refuse_tmux(
+    dir: Option<&Path>,
+    temp: &Path,
+    uid: u32,
+    instance: &str,
+    max: usize,
+) -> Option<String> {
+    let advice = || tmux_advice(temp, uid, instance, max);
+    let own = dir
+        .filter(|d| disposable_of_its_own(d))
+        .and_then(|d| d.canonicalize().ok());
+    let Some(own) = own else {
+        return Some(format!(
+            "TMUX_TMPDIR names no disposable directory of its own, so the tmux server may be the \
+             live one: {}; no flag allows it",
+            advice()
+        ));
+    };
+    let socket = tmux_socket(&own, uid, instance);
+    let len = socket.as_os_str().len();
+    (len > max).then(|| {
+        format!(
+            "the tmux socket {} would be {len} bytes and a socket path may have {max}: {}",
+            socket.display(),
+            advice()
+        )
+    })
+}
+
 /// Why a scratch host may not start on this multiplexer. `socket_flag`: `--herdr-socket` was on
 /// the command line, not taken from `HERDR_SOCKET_PATH`.
 pub fn refuse_mux(
@@ -78,6 +129,7 @@ pub fn refuse_mux(
     socket_flag: bool,
     tmux_tmpdir: Option<&Path>,
     config_dir: Option<&Path>,
+    instance: &str,
 ) -> Option<String> {
     let why = match kind {
         MuxKind::Herdr if !socket_flag => {
@@ -85,9 +137,13 @@ pub fn refuse_mux(
              or name the socket with --herdr-socket"
         }
         // A tmux server of its own: the server's name comes from the instance alone.
-        MuxKind::Tmux if !tmux_tmpdir.is_some_and(disposable_of_its_own) => {
-            "TMUX_TMPDIR names no disposable directory of its own, so the tmux server may be the \
-             live one: set TMUX_TMPDIR=$(mktemp -d); no flag allows it"
+        MuxKind::Tmux => {
+            let temp = std::env::temp_dir();
+            let temp = temp.canonicalize().unwrap_or(temp);
+            // SAFETY: getuid only reads.
+            let uid = unsafe { libc::getuid() };
+            let max = crate::platform::FACTS.socket_path_max;
+            return refuse_tmux(tmux_tmpdir, &temp, uid, instance, max);
         }
         MuxKind::Orca => "this machine has one Orca, the live one: no flag allows it",
         MuxKind::T3Code if config_dir.and_then(disposable).is_none() => {
@@ -174,10 +230,50 @@ mod tests {
             (MuxKind::T3Code, false, None, Some(own.as_path()), false),
         ] {
             assert_eq!(
-                refuse_mux(kind, flag, tmux, config).is_some(),
+                refuse_mux(kind, flag, tmux, config, "x").is_some(),
                 refused,
                 "{kind:?} {flag} {tmux:?} {config:?}"
             );
+        }
+    }
+
+    /// The advice keeps the server in `TMPDIR` up to the last byte that fits (#2929).
+    #[test]
+    fn the_advice_leaves_tmpdir_only_when_the_socket_would_not_fit() {
+        // What follows `TMPDIR` in the socket's path.
+        let rest = "/af.XXXXXX/tmux-1000/agent-fleet-default".len();
+        let temp = |len: usize| PathBuf::from(format!("/{}", "n".repeat(len - 1)));
+        for max in [107, 103] {
+            for (len, outside) in [(20, false), (max - rest, false), (max - rest + 1, true)] {
+                let said = tmux_advice(&temp(len), 1000, "default", max);
+                assert_eq!(said.contains("mktemp -d /tmp/af."), outside, "{max} {len}");
+                assert_eq!(said.contains("${TMPDIR:-/tmp}"), !outside, "{max} {len}");
+                assert_eq!(said.contains("nobody but you"), outside, "{said}");
+            }
+            let long = tmux_advice(&temp(200), 1000, "default", max);
+            assert!(
+                long.contains("tmux -L agent-fleet-default kill-server"),
+                "{long}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_socket_over_the_limit_is_refused_with_its_length() {
+        let t = crate::test_watch::short_dir();
+        let root = t.path().canonicalize().unwrap();
+        let at = root.as_os_str().len() + "//tmux-1000/agent-fleet-x".len();
+        for max in [107, 103] {
+            for len in [max, max + 1] {
+                let dir = root.join("n".repeat(len - at));
+                std::fs::create_dir_all(&dir).unwrap();
+                let said = refuse_tmux(Some(&dir), Path::new("/tmp"), 1000, "x", max);
+                assert_eq!(said.is_some(), len > max, "{max} {len}");
+                if let Some(said) = said {
+                    let why = format!("would be {len} bytes and a socket path may have {max}: set");
+                    assert!(said.contains(&why), "{said}");
+                }
+            }
         }
     }
 }

@@ -861,6 +861,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     socket_flag,
                     tmux.as_deref(),
                     config_dir.as_deref(),
+                    &ctx.cli.instance,
                 ) {
                     bail!(
                         "a scratch host (its data dir {} is inside {}) does not start: {why}",
