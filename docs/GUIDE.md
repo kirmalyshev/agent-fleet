@@ -1972,7 +1972,7 @@ others.
 
 | Tab | Shows | Keys |
 |---|---|---|
-| 1 Inbox | The board's questions for you, in its order and words: "Blocks work" first, then the oldest, "Not urgent", "Answered" | `Enter` open; then `1`–`9` pick, `w` your own words, `A` approve with your words, `n` the next one, `Esc` back |
+| 1 Inbox | The board's questions for you, in its order and words: "Blocks work" first, then the oldest, "Not urgent", "Answered", or "Approved" for an approval | `Enter` open; then `1`–`9` pick, `w` your own words, `A` approve with your words, `n` the next one, `Esc` back |
 | 2 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch | `t` send a message (`tell`), `f` focus its herdr pane, `R` set or clear its role, `H` hand it off (`handoff --to`) |
 | 3 Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
 | 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title | `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `p` / `P` add / remove a dependency |

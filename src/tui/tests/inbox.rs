@@ -513,6 +513,50 @@ pub(super) fn answer_plan(hub: &[Hub; 1], answer: &str) {
     s.apply(&Envelope::new(by, "shop", body).re(&plan).into_event());
 }
 
+#[tokio::test]
+async fn an_approval_reads_approved_and_any_other_answer_answered() {
+    let base = events();
+    let plan = id_of(&State::fold(&base), PLAN);
+    let given = |body: Known| {
+        let by = Actor {
+            kind: ActorKind::Human,
+            id: crate::event::BOARD_ACTOR.into(),
+        };
+        let e = Envelope::new(by, "shop", body).re(&plan).into_event();
+        with_agents(State::fold(base.iter().chain([&e])))
+    };
+    let answered = |approve: bool| {
+        let body = serde_json::json!({"answer": "yes, go", "approve": approve, "msg": "m1"});
+        given(Known::AskAnswered(serde_json::from_value(body).unwrap()))
+    };
+    // Pressed on the board and still in its Undo time.
+    let held = |approve: bool| {
+        let until = Utc::now() + chrono::Duration::seconds(5);
+        let body = serde_json::json!({"answer": "yes, go", "approve": approve, "press": "p1", "until": until});
+        given(Known::AnswerHeld(serde_json::from_value(body).unwrap()))
+    };
+    for (state, says, not) in [
+        (answered(true), "Approved", "Answered"),
+        (answered(false), "Answered", "Approved"),
+        (held(true), "Approved", "Answered"),
+        (held(false), "Answered", "Approved"),
+    ] {
+        let hub = Hub::new(state);
+        let mut app = App::new();
+        refresh(&mut app, &hub).await;
+        assert!(app.choose(Tab::Inbox, &plan));
+        let list = drawn(&app, &hub, 80, 24);
+        let row = list.lines().find(|l| l.starts_with('›')).unwrap();
+        assert!(row.ends_with(says), "{row}");
+        keys(&mut app, &hub, "⏎").await;
+        let open = drawn(&app, &hub, 80, 24);
+        let head = format!("ago · {}\n", says.to_lowercase());
+        assert!(open.contains(&head), "{open}");
+        assert!(open.contains(&format!("\n{says} ")), "{open}");
+        assert!(!(list + &open).contains(not), "{open}");
+    }
+}
+
 /// The one way to say yes to a merge that needs it, on any question as before; nothing else
 /// approves, whatever an option or typed words say.
 #[tokio::test]
@@ -1110,7 +1154,7 @@ fn the_words_are_the_boards() {
         include_str!("../../../web/src/tabs/Inbox.tsx"),
     ]
     .concat();
-    for word in [BLOCKS, NOT_URGENT, ANSWERED, WHY_YOU] {
+    for word in [BLOCKS, NOT_URGENT, ANSWERED, APPROVED, WHY_YOU] {
         assert!(page.contains(word), "the board does not say {word:?}");
     }
 }
