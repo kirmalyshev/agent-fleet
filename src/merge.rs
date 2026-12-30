@@ -3148,6 +3148,7 @@ esac
         let sub = tree.join("src/platform");
         std::fs::create_dir_all(&sub).unwrap();
         sh(&tree, &["init", "-q", "-b", "main"]);
+        sh(&tree, &["config", "maintenance.auto", "false"]);
         std::fs::write(
             tree.join(".gitmodules"),
             "[submodule \"src/platform\"]\n\tpath = src/platform\n\turl = https://github.com/o/sub.git\n",
@@ -3845,6 +3846,7 @@ esac
     /// `co` as a checkout on `main` whose origin is itself, its `gate.sh` committed.
     fn git_checkout(co: &Path) {
         sh(co, &["init", "-q", "-b", "main"]);
+        sh(co, &["config", "maintenance.auto", "false"]);
         sh(co, &["add", "gate.sh"]);
         sh(co, &["commit", "-qm", "gate"]);
         sh(co, &["remote", "add", "origin", co.to_str().unwrap()]);
@@ -5418,6 +5420,7 @@ prefix = \"s-\"
         sh(dir, &["init", "-q", "--bare", "origin"]);
         std::fs::create_dir(&co).unwrap();
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         sh(&co, &["commit", "-q", "--allow-empty", "-m", "m0"]);
         sh(&co, &["push", "-q", "origin", "main"]);
@@ -6016,6 +6019,7 @@ prefix = \"s-\"
                 crate::write_script(&co.join("gate.sh"), "#!/bin/sh\nexit 0\n");
                 for args in [
                     vec!["init", "-q", "-b", "main"],
+                    vec!["config", "maintenance.auto", "false"],
                     vec!["add", "gate.sh"],
                     vec!["commit", "-qm", "gate"],
                     vec!["remote", "add", "origin", co.to_str().unwrap()],
@@ -6072,6 +6076,7 @@ prefix = \"s-\"
             );
             // A checkout on main whose origin is itself: its gate is the base branch's.
             git(&co, &["init", "-q", "-b", "main"]);
+            git(&co, &["config", "maintenance.auto", "false"]);
             git(
                 &co,
                 &[
@@ -6272,6 +6277,7 @@ prefix = \"s-\"
                 &format!("#!/bin/sh\necho \"gate $1\"\nexit {exit}\n"),
             );
             sh(&co, &["init", "-q", "-b", "main"]);
+            sh(&co, &["config", "maintenance.auto", "false"]);
             sh(&co, &["add", "gate.sh"]);
             sh(&co, &["commit", "-qm", "gate"]);
             sh(&co, &["remote", "add", "origin", co.to_str().unwrap()]);
@@ -6372,6 +6378,7 @@ prefix = \"s-\"
         std::fs::create_dir(&co).unwrap();
         sh(dir, &["init", "-q", "--bare", "origin"]);
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         let gate = format!(
             "#!/bin/sh\npwd > {d}/gate-pwd\n[ ! -f {d}/gate-stays ] || {{ touch {d}/started; exec sleep 60; }}\n[ ! -f {d}/update-moves ] || git -C {d}/checkout merge -q --ff-only origin/next\nexec ./step.sh\n"
@@ -6557,6 +6564,7 @@ prefix = \"s-\"
         std::fs::create_dir(&co).unwrap();
         sh(dir, &["init", "-q", "--bare", "origin"]);
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         crate::write_script(&co.join("gate.sh"), "#!/bin/sh\nexit 3\n");
         sh(&co, &["add", "gate.sh"]);
@@ -6643,6 +6651,7 @@ prefix = \"s-\"
             assert!(ok, "git {args:?}");
         };
         git(&["init", "-q", "-b", "main"]);
+        git(&["config", "maintenance.auto", "false"]);
         git(&["add", "gate.sh"]);
         git(&["commit", "-qm", "gate"]);
         git(&["remote", "add", "origin", co.to_str().unwrap()]);
@@ -6673,6 +6682,7 @@ prefix = \"s-\"
         std::fs::create_dir(&co).unwrap();
         crate::write_script(&co.join("gate.sh"), "#!/bin/sh\ntouch ../ran\n");
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         sh(&co, &["add", "gate.sh"]);
         sh(&co, &["commit", "-qm", "gate"]);
         sh(&co, &["remote", "add", "origin", "."]);

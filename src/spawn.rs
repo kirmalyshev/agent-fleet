@@ -311,7 +311,7 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State, own:
     {
         let _ = git(checkout, &["worktree", "remove", "--force", p]).await;
     }
-    let _ = git(checkout, &["worktree", "prune"]).await;
+    crate::treelock::forget_gone(checkout, stale.as_deref(), branch);
     let _ = git(checkout, &["branch", "-D", branch]).await;
     true
 }
@@ -659,7 +659,7 @@ async fn run_spawn(
         }
         None => {
             // A handoff `--fresh` (#779): git still holds the branch for a gone tree until
-            // its admin entry is pruned.
+            // its record is taken away.
             let handoff = r.replaces.is_some();
             let target = r
                 .replaces
@@ -676,10 +676,11 @@ async fn run_spawn(
                 bail!("{p}, where a fresh handoff makes its tree, is taken");
             }
             if handoff {
-                if let Some(p) = target.and_then(|t| t.result()?.worktree.as_deref()) {
+                let gone = target.and_then(|t| t.result()?.worktree.as_deref());
+                if let Some(p) = gone {
                     crate::treelock::release_gone(&checkout, p);
                 }
-                let _ = git(&checkout, &["worktree", "prune"]).await;
+                crate::treelock::forget_gone(&checkout, gone, &r.branch);
             }
             // A stale base still exists when fetch has no network; create fails clearly without it.
             // One that hangs ends the start instead.
@@ -1389,7 +1390,7 @@ async fn undo_cutoff(
                 let _lock = crate::treelock::lift(Path::new(t));
                 let _ = git(co, &["worktree", "remove", "--force", t]).await;
             }
-            let _ = git(co, &["worktree", "prune"]).await;
+            crate::treelock::forget_gone(co, Some(t), branch.as_deref().unwrap_or_default());
         } else if let Some(b) = branch {
             if !reclaim(host, co, b, state, id).await {
                 left.push(format!(
@@ -1556,7 +1557,7 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
                 .await;
             return;
         }
-        let _ = git(&checkout, &["worktree", "prune"]).await;
+        crate::treelock::forget_gone(&checkout, made.worktree.as_deref(), &made.branch);
         if !made.branch.is_empty() {
             let name = format!("refs/heads/{}", made.branch);
             let at = git(&checkout, &["rev-parse", "--verify", "-q", &name]).await;
@@ -3938,6 +3939,7 @@ profile = "devin"
         std::fs::create_dir_all(&co).unwrap();
         for args in [
             vec!["init", "-b", "main"],
+            vec!["config", "maintenance.auto", "false"],
             vec![
                 "-c",
                 "user.email=t@t",
@@ -4838,7 +4840,9 @@ profile = "devin"
             &[("worktree.create", vec![created(wt.to_str().unwrap())])],
         )
         .await;
+        let begun = crate::treelock::unfinished_add(&co);
         execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+        assert!(begun.exists(), "another add under way");
 
         let res = result(&host).unwrap();
         assert!(res.ok, "{res:?}");
@@ -4868,7 +4872,7 @@ profile = "devin"
             .output()
             .unwrap();
         let list = String::from_utf8_lossy(&list.stdout);
-        assert!(!list.contains(gone.to_str().unwrap()), "pruned: {list}");
+        assert!(!list.contains(gone.to_str().unwrap()), "its record: {list}");
     }
 
     /// #779 I4 and minor: on the host a fresh handoff never reaches `reclaim`, refuses a branch
@@ -7590,6 +7594,7 @@ profile = "devin"
             ],
         )
         .await;
+        let begun = crate::treelock::unfinished_add(&co);
         execute(
             &host,
             "req1",
@@ -7598,6 +7603,7 @@ profile = "devin"
             busy(&host),
         )
         .await;
+        assert!(begun.exists(), "another add under way");
         let calls = stub.calls();
         assert!(calls.contains(&"pane.close".into()), "{calls:?}");
         assert!(calls.contains(&"worktree.remove".into()), "{calls:?}");
@@ -9699,6 +9705,12 @@ profile = "devin"
             .status()
             .unwrap();
         assert!(st.success());
+        // A tree somebody deleted still holds the branch: only its record goes.
+        let gone = dir.path().join("gone");
+        let add = ["worktree", "add", "-q", gone.to_str().unwrap(), "dv-7"];
+        git(&co, &add).await.unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+        let begun = crate::treelock::unfinished_add(&co);
         let wt = co.join("wt");
         std::fs::create_dir(&wt).unwrap();
         let (host, stub) = run(
@@ -9735,7 +9747,8 @@ profile = "devin"
             .unwrap();
         // Reclaim deleted the stale branch; create's retry succeeded.
         assert!(result(&host).unwrap().ok);
-        let _ = branches;
+        assert!(branches.stdout.is_empty(), "{branches:?}");
+        assert!(begun.exists(), "another add under way");
     }
 
     // ---------- review regressions ----------
@@ -10635,7 +10648,9 @@ profile = "devin"
         let mut r = req(None);
         r.replaces = Some("agent:h/s/dv-6".into());
         let (host, _stub) = run(dir.path(), &[]).await;
+        let begun = crate::treelock::unfinished_add(&co);
         undo_cutoff(&host, "req1", &r, started(), &State::default()).await;
+        assert!(begun.exists(), "another add under way");
         assert!(!wt.exists(), "the attempt's own tree goes");
         assert!(
             !branch_gone(&co, "dv-7"),

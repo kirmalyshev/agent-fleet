@@ -2210,7 +2210,7 @@ pub(crate) fn repo_name(tree: &Path) -> Option<String> {
 
 /// Take one extra tree: Ok(what it freed, its repository, what was saved of it), Err(why it stays). A process inside, commits on no
 /// remote (unless HEAD is in a merged PR), dirt written since `assess` without a decision, or
-/// a submodule with work keep it. `git worktree remove --force` then `prune`: never a bare delete.
+/// a submodule with work keep it. `git worktree remove --force` takes its record too: never a bare delete.
 async fn take_extra(
     plan: &Plan<'_>,
     x: &Path,
@@ -2278,7 +2278,6 @@ async fn take_extra(
     let _lock = crate::treelock::lift(x);
     git(&main, &["worktree", "remove", "--force", &p])
         .ok_or("`git worktree remove --force` refused it")?;
-    let _ = git(&main, &["worktree", "prune"]);
     Ok((size, repo, saved))
 }
 
@@ -6636,6 +6635,7 @@ mod tests {
     fn an_unreadable_path_in_repos_pushed_names_the_path_and_owner() {
         let d = tempfile::tempdir().unwrap();
         sh(d.path(), &["init", "-q", "-b", "main"]);
+        sh(d.path(), &["config", "maintenance.auto", "false"]);
         std::fs::write(d.path().join("a"), "a").unwrap();
         sh(d.path(), &["add", "a"]);
         sh(d.path(), &["commit", "-q", "-m", "a"]);
@@ -6678,6 +6678,7 @@ mod tests {
         let (co, wt) = (root.join("co"), root.join("wt"));
         std::fs::create_dir(&co).unwrap();
         sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["config", "maintenance.auto", "false"]);
         std::fs::write(co.join("a.txt"), "a\n").unwrap();
         sh(&co, &["add", "a.txt"]);
         sh(&co, &["commit", "-qm", "init"]);
@@ -10869,6 +10870,7 @@ profile = "p"
             let why = take_extra(&plan, &check, None).await.unwrap_err();
             assert!(why.contains("before the fleet") && check.exists(), "{why}");
         }
+        let begun = crate::treelock::unfinished_add(&f.co);
         let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
         let _ = sleeper.kill();
         let _ = sleeper.wait();
@@ -10877,6 +10879,7 @@ profile = "p"
             assert!(!t.exists(), "{} taken", t.display());
             assert!(!listed(&f, t), "{} unregistered too", t.display());
         }
+        assert!(begun.exists(), "another add under way");
         assert!(held.exists(), "{}", clean.text());
         assert!(unpushed.exists(), "{}", clean.text());
         let text = clean.text();

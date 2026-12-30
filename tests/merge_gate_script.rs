@@ -58,6 +58,7 @@ fn setup(t: &Path) -> (PathBuf, String) {
         ],
     );
     git(&work, &["checkout", "-q", "-b", "main"]);
+    git(&work, &["config", "maintenance.auto", "false"]);
     commit(&work, "base.txt", "1");
     // The gate reads its replay list out of the commits.
     std::fs::create_dir_all(work.join("scripts")).unwrap();
@@ -1540,6 +1541,30 @@ fn reducer_pr(t: &Path) -> (PathBuf, String, String) {
     git(&work, &["checkout", "-q", "main"]);
     let tip = git(&work, &["rev-parse", "HEAD"]);
     (work, head, tip)
+}
+
+/// #2997: a gate whose trees somebody deleted makes them anew, and leaves the record of a tree
+/// that another git is adding in the same checkout.
+#[test]
+fn the_gate_makes_its_deleted_trees_anew_and_leaves_an_add_under_way() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head, tip) = reducer_pr(t.path());
+    let db = t.path().join("events.db");
+    let env = [("AGENT_FLEET_REPLAY_DB", db.to_str().unwrap())];
+    let trees = ["merge-gate.result", "merge-gate.replay"].map(|n| t.path().join(n));
+    let begun = work.join(".git/worktrees/other-add");
+    for again in [false, true] {
+        if again {
+            for tree in &trees {
+                std::fs::remove_dir_all(tree).unwrap();
+            }
+            std::fs::create_dir(&begun).unwrap();
+        }
+        let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
+        assert!(ok, "{err}");
+        assert!(trees.iter().all(|t| t.join(".git").exists()), "{trees:?}");
+        assert_eq!(begun.exists(), again);
+    }
 }
 
 /// With memory to spare both programs are built before clippy, so that the fold runs beside every
