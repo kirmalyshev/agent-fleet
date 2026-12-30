@@ -150,6 +150,7 @@ pub(crate) fn card(host: &str, trees: &[Tree]) -> AskRaised {
         why: None,
         addressee: None,
         passes: vec![],
+        merge_yes: None,
     }
 }
 
@@ -456,6 +457,7 @@ async fn pass(host: &Host, may_look: bool) -> Result<(), String> {
             reference: after.card().id.clone(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         host.publish(host.presence(tell)).await;
     }
