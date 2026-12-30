@@ -50,6 +50,10 @@ pub enum PromptPhase {
     Blocked,
     /// A turn since the last prompt, or since the rest after it (`prompted` false).
     Working {
+        /// Its wire name is one nothing in [`Prompted`] has: flattened there, the two were one
+        /// key, and no state with this phase read back (#2923). Absent in what that build
+        /// wrote: the clock then starts anew, as it does in doubt.
+        #[serde(rename = "working_since", default)]
         since: DateTime<Utc>,
         prompted: bool,
     },
@@ -498,6 +502,49 @@ pub(crate) mod tests {
             s.apply(&state(from + 50, AgentState::Done));
         }
         assert!(s.rung_out(A, &new.id));
+    }
+
+    /// #2923: every phase, inside its clock, inside the state, reads back as it was.
+    #[test]
+    fn a_state_with_a_clock_in_any_phase_reads_back() {
+        use PromptPhase::{Blocked, Rest, Working};
+        let working = |prompted| Working {
+            since: t0() + Duration::seconds(90),
+            prompted,
+        };
+        for phase in [Blocked, working(true), working(false), Rest] {
+            match phase {
+                // A new phase goes into the list above.
+                Blocked | Working { .. } | Rest => {}
+            }
+            let (mut s, _) = case();
+            s.prompts.get_mut(A).unwrap().phase = phase;
+            let text = serde_json::to_string(&s).unwrap();
+            let back: State = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.prompts, s.prompts, "{phase:?}");
+            let back: State = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+            assert_eq!(back.prompts, s.prompts, "{phase:?}");
+        }
+    }
+
+    /// What the build of #2903 wrote through a map (#2923): one `since`, the phase's time. It is
+    /// read, and the clock starts anew at the next prompt.
+    #[test]
+    fn the_shape_with_one_since_is_read() {
+        let (s, _) = case();
+        let mut v = serde_json::to_value(&s).unwrap();
+        let p = &mut v["prompts"][A];
+        p["at"] = "working".into();
+        p["prompted"] = true.into();
+        let mut back: State = serde_json::from_value(v).unwrap();
+        let since = DateTime::<Utc>::default();
+        let prompted = true;
+        assert_eq!(
+            back.prompts[A].phase,
+            PromptPhase::Working { since, prompted }
+        );
+        back.apply(&state(100, AgentState::Blocked));
+        assert_eq!(back.prompts[A].since, t0() + Duration::seconds(100));
     }
 
     /// #2891: what got somewhere starts the time anew, and rings again.

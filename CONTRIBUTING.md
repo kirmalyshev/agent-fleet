@@ -93,7 +93,7 @@ installers goes there.
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
 | `src/cli/peek.rs` | `peek`: the visible screen of an agent of this machine, read through the multiplexer and printed with no control characters. Nothing on the wire (#1884). |
 | `src/cli/found.rs` | `found` (#2193): the agents the fleet does not know, from T3 Code's chats and the hosts' scan. `found/windows.rs` says which tmux pane or Orca terminal a process of this machine sits in, by proof; `found/take.rs` takes a chat in on the person's yes and gives it back. |
-| `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/chat.rs` offers a new fleet the coordinator as a chat in T3 Code, asks at once for all that needs the person, and moves it (#2227). `onboard/closing.rs` has what the end of a good run says of a repository where nothing could merge, and once to a new fleet (#2823). `onboard/merge_mode.rs` asks who says yes to a merge and writes it (#2823), off while `src/writers.rs` is. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `onboard/proof.rs` runs the last test (#2151): one small task through the fleet, read from the state, and its agent taken away. `onboard/skill.rs` writes the `fleet` skill (`skills/fleet/SKILL.md`) into the person's own folders for `setup --chat-skill` (on trial), and takes it away. `scripts/setup-e2e.sh` runs it all on a clean HOME. `onboard/units.rs` makes and takes away the systemd user services of `setup --service`. `onboard/steps/migrate.rs` moves a running fleet from panes into services and back (`--no-service`); `onboard/shift.rs` is the table of where that move stands. `scripts/setup-service-e2e.sh` runs the services and the move in a container with its own systemd. |
+| `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/chat.rs` offers a new fleet the coordinator as a chat in T3 Code, asks at once for all that needs the person, and moves it (#2227). `onboard/closing.rs` has what the end of a good run says of a repository where nothing could merge, and once to a new fleet (#2823). `onboard/merge_mode.rs` asks who says yes to a merge and writes it (#2823), off while `src/writers.rs` is. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `onboard/proof.rs` runs the last test (#2151): one small task through the fleet, read from the state, and its agent taken away. `onboard/skill.rs` writes the `fleet` skill (`skills/fleet/SKILL.md`) into the person's own folders for `setup --chat-skill` (on trial), and takes it away. `scripts/setup-e2e.sh` runs it all on a clean HOME. `onboard/units.rs` makes and takes away the systemd user services of `setup --service`. `onboard/steps/moved_hub.rs` stops a run before it starts or writes anything when the host of this computer talks to another hub (#2780). `onboard/steps/migrate.rs` moves a running fleet from panes into services and back (`--no-service`); `onboard/shift.rs` is the table of where that move stands. `scripts/setup-service-e2e.sh` runs the services and the move in a container with its own systemd. |
 | `src/cli/peers.rs` | `peer add`, `rm` and `ls`: the links to other hubs (#2570), refused to an agent. |
 | `src/cli/phones.rs` | `pair` (the QR code and link, only for a person's terminal) and `devices` (#1853). |
 | `src/cli/onboard/last_words.rs` | `setup` (#2773): the hub or the host it typed into a pane stopped as it started; its last words from that pane, and for a taken port what to run. |
@@ -143,6 +143,7 @@ installers goes there.
 | `src/state/tokens.rs` | The reducer's token counts (#1721): `State.tokens`, one entry per day, agent, task and host, the larger count kept, the newest 90 days. |
 | `src/state/restarts.rs` | The reducer's restarts: each `restart.requested`, who may ask it, and its one result. |
 | `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns, an agent started by hand and adopted. |
+| `src/state/reads_back_tests.rs` | The guard that every shape `State` can hold, made from its schema, is written and read back equal (#2923). |
 | `src/state/succession.rs` | A successor takes its predecessor's name (`agent.renamed` rule `succeed`): the hub's check, the fold, and the one place that says which agent an id or a short name means now (`State::current`, `State::agents_named`). |
 | `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, the release of a gone owner's tasks, and the GitHub record a task names (`record_of`, `names_record`). |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
@@ -533,10 +534,12 @@ programs and their sums as a third argument, and install the result from a local
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
 checks formatting and runs clippy with warnings as errors in one job (`clippy`) and tests in another
 (`test`), both required of a PR; on macOS it runs
-the tests on the Intel macOS runner image, without debug info, with the whole job bounded at
-44 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
-build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
-the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
+the tests on the Intel macOS runner image, without debug info, in two jobs that each build only
+what they run: `mac-unit` the program's unit tests, `mac-rest` every test of `tests/`, the install
+check and the Homebrew formula. `build-macos` is their sum, the one name to ask for. Every step
+has its own timeout; a cache step that hits its timeout leaves a cold build, not a failed job. The
+macOS jobs have no separate build step because `cargo test` already compiles what it runs;
+`mac-rest` alone saves their cache. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
 beside the crate's own; the few it names run in `setup-e2e` instead (`ci-test.sh elsewhere`). Both
 runs get an empty `TMPDIR` that must be empty afterwards: a test takes away what
 it makes, also when it fails. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
@@ -547,11 +550,11 @@ builds clean. The `test` job alone optimises the dependencies (`.github/cargo-te
 cache key). After each push `prune-caches` leaves the newest 2 Rust caches of each job.
 
 **No PR waits for a Mac before its merge** (#1563). `main` is checked on a Mac after each merge or
-lot of merges: a push to `main` always runs `build-macos`, a macOS host takes only a commit that it
+lot of merges: a push to `main` always runs the Mac jobs, a macOS host takes only a commit that it
 passed on, and a release needs it green on its very commit. The label `mac` is a tool, not a gate:
 an author sets it to see a Mac run before the merge, for code no Mac has run (code only macOS
 compiles, or a change to how processes are found, stopped or files deleted there). Nobody waits
-for that job: it is not a required check, and this repository sets no `[merge] label_checks`.
+for them: `build-macos` is not a required check, and this repository sets no `[merge] label_checks`.
 
 The phone app's `ios` job (`.github/workflows/mobile.yml`) follows the same rule: on a PR only with
 the label `mac`; on each push to `main` that can change the app, one running and one waiting, a
@@ -570,9 +573,10 @@ the Mac target on Linux (`scripts/clippy-mac.sh`: it finds what a Mac would not 
 not what it would do differently) and, on a PR, `scripts/lint-agents.sh`.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes (beside a PR that no red workflow's `paths` can reach) only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
-macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs two at a
+macOS runners. Each push to `main` runs its Linux jobs at once; each Mac job there runs two at a
 time (a push takes the second slot when its run's number is odd), a running one is not cancelled,
-and GitHub replaces a waiting one of the same slot with a newer push's. The web tests
+and GitHub replaces a waiting one of the same slot with a newer push's. `build-macos` is then
+skipped, unless a part failed. The web tests
 run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
 the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
 did, and `setup-e2e`, which runs `agent-fleet setup` on a clean machine beside them. One of the three builds the page from `web/` and fails if the committed file differs.

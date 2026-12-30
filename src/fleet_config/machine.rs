@@ -1011,6 +1011,23 @@ struct Here {
     /// When [`SERVED`] beside it was written. A host from before this file, rolled back to by
     /// an exec, keeps pid and start and writes only that one.
     noted: (i64, i64),
+    /// The hub it took as it started, one URL or a list, with no user or password (#2780). A
+    /// host from before this field writes none, which says nothing of its hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hub: Option<String>,
+}
+
+/// `hub`, one URL or a list, as it may be written to a file.
+fn no_login(hub: &str) -> String {
+    let one = |u: &str| match reqwest::Url::parse(u.trim()) {
+        Ok(mut u) if !u.username().is_empty() || u.password().is_some() => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.to_string()
+        }
+        _ => u.trim().to_string(),
+    };
+    hub.split(',').map(one).collect::<Vec<_>>().join(",")
 }
 
 fn served_written(data_dir: &Path) -> Option<(i64, i64)> {
@@ -1021,13 +1038,14 @@ fn served_written(data_dir: &Path) -> Option<(i64, i64)> {
 
 /// Only for the host that holds the lock, after [`note_flags`]. Written only when it changes:
 /// Linux reads a start off the boot time, which a stepped clock moves.
-pub(crate) fn note_here(data_dir: &Path, name: &str) -> Result<()> {
+pub(crate) fn note_here(data_dir: &Path, name: &str, hub: &str) -> Result<()> {
     let pid = std::process::id();
     let here = Here {
         name: name.into(),
         pid,
         started: crate::platform::started_exact(pid).context("no start time of this process")?,
         noted: served_written(data_dir).context("its repositories are not noted")?,
+        hub: Some(no_login(hub)),
     };
     let bytes = serde_json::to_vec(&here)?;
     if std::fs::read(data_dir.join(HERE)).ok().as_ref() != Some(&bytes) {
@@ -1039,6 +1057,15 @@ pub(crate) fn note_here(data_dir: &Path, name: &str) -> Result<()> {
 /// The name of the host that provably runs on this computer on this data dir; `None` on any
 /// doubt.
 pub(crate) fn host_here(data_dir: &Path) -> Option<String> {
+    running_here(data_dir).map(|here| here.name)
+}
+
+/// The hub of the host that [`host_here`] names, as that host wrote it.
+pub(crate) fn host_hub(data_dir: &Path) -> Option<String> {
+    running_here(data_dir)?.hub
+}
+
+fn running_here(data_dir: &Path) -> Option<Here> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     let mut file = std::fs::File::open(data_dir.join(HERE)).ok()?;
@@ -1052,7 +1079,7 @@ pub(crate) fn host_here(data_dir: &Path) -> Option<String> {
     let is = served_written(data_dir) == Some(here.noted)
         && host_runs(data_dir).ok()?
         && crate::platform::started_exact(here.pid) == Some(here.started);
-    is.then_some(here.name)
+    is.then_some(here)
 }
 
 /// [`note_flags`], and the lock kept for as long as the process runs. A host that could not take
@@ -1062,10 +1089,11 @@ pub(crate) async fn hold_flags(
     data_dir: &Path,
     flags: &BTreeMap<String, PathBuf>,
     name: &str,
+    hub: &str,
     every: std::time::Duration,
 ) {
-    let say = |data_dir: &Path, name: &str| {
-        if let Err(e) = note_here(data_dir, name) {
+    let say = |data_dir: &Path, name: &str, hub: &str| {
+        if let Err(e) = note_here(data_dir, name, hub) {
             eprintln!("agent-fleet host: its name not noted for the hub's panes: {e:#}");
         }
     };
@@ -1074,9 +1102,10 @@ pub(crate) async fn hold_flags(
         flags_not_noted(e);
     }
     if first.is_ok() {
-        say(data_dir, name);
+        say(data_dir, name, hub);
     }
-    let (data_dir, flags, name) = (data_dir.to_owned(), flags.clone(), name.to_owned());
+    let (data_dir, flags) = (data_dir.to_owned(), flags.clone());
+    let (name, hub) = (name.to_owned(), hub.to_owned());
     tokio::spawn(async move {
         let mut held = first.ok();
         loop {
@@ -1085,7 +1114,7 @@ pub(crate) async fn hold_flags(
                 held = note_flags(&data_dir, &flags).await.ok();
             }
             if held.is_some() {
-                say(&data_dir, &name);
+                say(&data_dir, &name, &hub);
             }
         }
     });
@@ -1230,7 +1259,10 @@ mod served_tests {
             tokio::time::sleep(std::time::Duration::from_secs(6)).await;
             drop(held);
         };
-        tokio::join!(hold_flags(dir.path(), &flags, "box", soon), second);
+        tokio::join!(
+            hold_flags(dir.path(), &flags, "box", "http://127.0.0.1:1", soon),
+            second
+        );
         for _ in 0..500 {
             if host_runs(dir.path()).unwrap() {
                 return;
@@ -1247,8 +1279,21 @@ mod served_tests {
         let (at, flags) = (dir.path(), BTreeMap::new());
         let held = note_flags(at, &flags).await.unwrap();
         assert_eq!(host_here(at), None);
-        note_here(at, "box").unwrap();
+        note_here(at, "box", "http://u:pw@h:1, http://127.0.0.1:2").unwrap();
         assert_eq!(host_here(at).as_deref(), Some("box"));
+        assert_eq!(
+            host_hub(at).as_deref(),
+            Some("http://h:1/,http://127.0.0.1:2")
+        );
+        // As a host from before the field wrote it: still this computer's host, of no known hub.
+        let file = at.join(HERE);
+        let new = std::fs::read(&file).unwrap();
+        let mut old: serde_json::Value = serde_json::from_slice(&new).unwrap();
+        old.as_object_mut().unwrap().remove("hub").unwrap();
+        std::fs::write(&file, old.to_string()).unwrap();
+        assert_eq!(host_here(at).as_deref(), Some("box"));
+        assert_eq!(host_hub(at), None);
+        std::fs::write(&file, new).unwrap();
 
         let said = std::fs::read(at.join(HERE)).unwrap();
         for (key, other) in [
