@@ -30,7 +30,7 @@ fn heredoc_marker(w: &str) -> Option<Option<String>> {
     }
 }
 
-fn commands(line: &str) -> Vec<Vec<String>> {
+pub(super) fn commands(line: &str) -> Vec<Vec<String>> {
     let (mut cmds, mut cmd, mut word) = (Vec::new(), Vec::new(), String::new());
     let mut quoted = false;
     // Set after an unquoted redirect operator: the next word is its target, not an argument.
@@ -177,12 +177,67 @@ pub(super) fn base(w: &str) -> &str {
     w.rsplit('/').next().unwrap_or(w)
 }
 
-fn is_assignment(w: &str) -> bool {
+pub(super) fn is_assignment(w: &str) -> bool {
     w.split_once('=').is_some_and(|(k, _)| {
         !k.is_empty()
             && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             && !k.starts_with(|c: char| c.is_ascii_digit())
     })
+}
+
+/// A simple command without the assignments and wrappers before it, and those assignments.
+pub(super) fn stripped(words: &[String]) -> (Vec<String>, &[String]) {
+    let mut w: &[String] = words;
+    let mut assigns: Vec<String> = Vec::new();
+    loop {
+        // `base` would cut `GIT_DIR=/r/.git` at its last `/`, so test the raw word.
+        match w.first().map(|s| {
+            if is_assignment(s) {
+                s.as_str()
+            } else {
+                base(s)
+            }
+        }) {
+            Some(f) if is_assignment(f) => {
+                assigns.push(w[0].clone());
+                w = &w[1..];
+            }
+            // `command -v|-V` asks where a program lives; it runs nothing.
+            Some("command") if matches!(w.get(1).map(String::as_str), Some("-v" | "-V")) => {
+                break;
+            }
+            Some(f) if WRAPPERS.contains(&f) => {
+                let opts = value_opts(f);
+                w = &w[1..];
+                while let Some(a) = w.first() {
+                    if a.starts_with('-') {
+                        // Options that take a value lose it too: `sudo -u bob`, `exec -a x`,
+                        // `env -u FOO`, `timeout -k 2`.
+                        w = &w[if opts.contains(&a.as_str()) { 2 } else { 1 }.min(w.len())..];
+                    } else {
+                        if is_assignment(a) {
+                            assigns.push(a.clone());
+                        } else if !(a.parse::<f64>().is_ok() || is_duration(a)) {
+                            break;
+                        }
+                        w = &w[1..];
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    (assigns, w)
+}
+
+/// The line `ssh <options> <host> …` runs on that host.
+pub(super) fn ssh_line(w: &[String]) -> String {
+    let mut i = 1;
+    while let Some(a) = w.get(i).filter(|a| a.starts_with('-')) {
+        let takes = a.len() == 2 && "bcDEeFIiJLlmOopQRSWw".contains(&a[1..]);
+        i += if takes { 2 } else { 1 };
+    }
+    w.get(i + 1..).unwrap_or_default().join(" ")
 }
 
 /// Each simple command in `line` gets `hit` on its argv stripped of assignments and wrappers, and
@@ -210,46 +265,7 @@ pub(super) fn scan_cmds_full<T>(
         return None;
     }
     for words in commands(line) {
-        let mut w: &[String] = &words;
-        let mut assigns: Vec<String> = Vec::new();
-        loop {
-            // `base` would cut `GIT_DIR=/r/.git` at its last `/`, so test the raw word.
-            match w.first().map(|s| {
-                if is_assignment(s) {
-                    s.as_str()
-                } else {
-                    base(s)
-                }
-            }) {
-                Some(f) if is_assignment(f) => {
-                    assigns.push(w[0].clone());
-                    w = &w[1..];
-                }
-                // `command -v|-V` asks where a program lives; it runs nothing.
-                Some("command") if matches!(w.get(1).map(String::as_str), Some("-v" | "-V")) => {
-                    break;
-                }
-                Some(f) if WRAPPERS.contains(&f) => {
-                    let opts = value_opts(f);
-                    w = &w[1..];
-                    while let Some(a) = w.first() {
-                        if a.starts_with('-') {
-                            // Options that take a value lose it too: `sudo -u bob`, `exec -a x`,
-                            // `env -u FOO`, `timeout -k 2`.
-                            w = &w[if opts.contains(&a.as_str()) { 2 } else { 1 }.min(w.len())..];
-                        } else {
-                            if is_assignment(a) {
-                                assigns.push(a.clone());
-                            } else if !(a.parse::<f64>().is_ok() || is_duration(a)) {
-                                break;
-                            }
-                            w = &w[1..];
-                        }
-                    }
-                }
-                _ => break,
-            }
-        }
+        let (assigns, w) = stripped(&words);
         let Some(first) = w.first().map(|s| base(s)) else {
             continue;
         };
@@ -266,12 +282,7 @@ pub(super) fn scan_cmds_full<T>(
         } else if first == "eval" {
             vec![w[1..].join(" ")]
         } else if first == "ssh" {
-            let mut i = 1;
-            while let Some(a) = w.get(i).filter(|a| a.starts_with('-')) {
-                let takes = a.len() == 2 && "bcDEeFIiJLlmOopQRSWw".contains(&a[1..]);
-                i += if takes { 2 } else { 1 };
-            }
-            vec![w.get(i + 1..).unwrap_or_default().join(" ")]
+            vec![ssh_line(w)]
         } else {
             w.iter()
                 .enumerate()
@@ -543,7 +554,7 @@ fn names_a_guard(path: &Path) -> bool {
 
 /// `path` with its symlinks followed, for a file that may not exist yet. `None` when that cannot
 /// be said: a link that leads nowhere, or `..` after a folder that is not there.
-fn resolved(path: &Path) -> Option<PathBuf> {
+pub(super) fn resolved(path: &Path) -> Option<PathBuf> {
     let mut there = path;
     while there.symlink_metadata().is_err() {
         there = there.parent()?;

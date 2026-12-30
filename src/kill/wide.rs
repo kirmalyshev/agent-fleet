@@ -4,19 +4,1120 @@
 //! writing the forge with `gh`, and taking away what worktrees share. It guards against a slip,
 //! not an agent that wants round it.
 
+use std::path::{Path, PathBuf};
+
+use super::hook::{SHELLS, base, commands, resolved, ssh_line, stripped};
+
 /// The mark the fleet's own start puts in the agent's environment. A command the agent runs
 /// cannot change what its hook, a child of claude, reads.
 pub(crate) const MARK: &str = "AGENT_FLEET_WIDE";
 
+/// Runs git in a folder. The caller passes it in: `git` uses this module, not the other way.
+pub(crate) type Git = dyn Fn(&Path, &[&str]) -> std::process::Command;
+
 /// The refusal of this call, or `None`: it passes, or the level does not hold for this caller.
-pub(crate) fn refusal(_stdin: &str, _env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    None
+/// Everything it cannot read is refused.
+pub(crate) fn refusal(
+    stdin: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    git: &Git,
+) -> Option<String> {
+    if !marked(env) {
+        return None;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(stdin) else {
+        return Some(UNKNOWN_CALL.into());
+    };
+    let Some(tool) = v["tool_name"].as_str() else {
+        return Some(UNKNOWN_CALL.into());
+    };
+    // A payload that names no mode is judged: a changed one must not switch this off.
+    if v["permission_mode"]
+        .as_str()
+        .is_some_and(|m| m != "bypassPermissions")
+    {
+        return None;
+    }
+    if !matches!(tool, "Bash" | "exec" | "Monitor") {
+        return None;
+    }
+    let input = &v["tool_input"];
+    let Some(line) = input["command"].as_str() else {
+        // A Monitor of a socket runs nothing.
+        return (tool != "Monitor" || !input["ws"].is_object()).then(|| UNKNOWN_CALL.into());
+    };
+    // Today's guards match `Bash|exec` alone.
+    if tool == "Monitor" {
+        let as_bash = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": line } });
+        if let Some(why) = super::hook::hook(&as_bash.to_string()) {
+            return Some(why);
+        }
+    }
+    let cwd = v["cwd"].as_str().and_then(|c| resolved(Path::new(c)));
+    Judge::new(env, git).line_refusal(line, cwd)
+}
+
+/// Whether the fleet's start marked the agent this hook runs for.
+pub(crate) fn marked(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    env(MARK).is_some_and(|v| !v.is_empty())
+}
+
+const UNKNOWN_CALL: &str = "agent-fleet: the fleet's guard cannot read this tool call, so it is \
+refused for an agent that asks nothing.";
+
+/// A part of a word only the shell can say: a substitution, a brace or an unknown expansion.
+const UNREAD: char = '\u{1}';
+/// Around the name of a variable.
+const VAR: char = '\u{2}';
+/// `{}`, where `find` puts what it found.
+const FOUND: char = '\u{3}';
+/// A substitution: unread too, and its line is judged where it stands.
+const SUB: char = '\u{6}';
+/// A subshell opens and closes: what `cd` did inside does not last.
+const OPEN: &str = "\u{4}";
+const CLOSE: &str = "\u{5}";
+
+/// The names the guard expands itself.
+const KNOWN: [&str; 4] = ["TMPDIR", "CLAUDE_PROJECT_DIR", "HOME", "PWD"];
+const DELETERS: [&str; 4] = ["rm", "rmdir", "unlink", "shred"];
+/// More matches of one glob than this are not looked through.
+const MATCHES: usize = 10_000;
+
+/// A line with what only the shell can say marked, and the lines its substitutions run.
+struct Read {
+    line: String,
+    inner: Vec<String>,
+}
+
+fn is_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Where the here-document whose `<<` ends at `i` names its end.
+fn delimiter(c: &[char], mut i: usize) -> Option<String> {
+    if c.get(i) == Some(&'-') {
+        i += 1;
+    }
+    while c.get(i) == Some(&' ') {
+        i += 1;
+    }
+    let word: String = c[i.min(c.len())..]
+        .iter()
+        .take_while(|c| !matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|' | ')' | '<' | '>'))
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    (!word.is_empty()).then_some(word)
+}
+
+/// Copies the bodies of the here-documents `ends` names, from `i`; returns where they stop.
+fn bodies(c: &[char], mut i: usize, ends: &mut Vec<String>, out: &mut String) -> usize {
+    for end in ends.drain(..) {
+        while i < c.len() {
+            let n = c[i..]
+                .iter()
+                .position(|&x| x == '\n')
+                .map_or(c.len(), |n| i + n);
+            let body: String = c[i..n].iter().collect();
+            out.push_str(&body);
+            out.push('\n');
+            i = n + 1;
+            if body.trim_start_matches('\t') == end {
+                break;
+            }
+        }
+    }
+    i.min(c.len())
+}
+
+/// Reads `c` from `i` up to `until` (a `)` or a backtick, `None` for the whole), and returns
+/// where that stands.
+fn read(c: &[char], mut i: usize, until: Option<char>, r: &mut Read) -> usize {
+    let (mut quoted, mut depth, mut ends) = (false, 0u32, Vec::new());
+    let mut start = true;
+    while i < c.len() {
+        let ch = c[i];
+        let next = c.get(i + 1).copied();
+        let at_start = std::mem::replace(&mut start, false);
+        match ch {
+            '\\' => {
+                r.line.push(ch);
+                r.line.extend(next);
+                i += 2;
+                continue;
+            }
+            '`' if until == Some('`') => return i,
+            '`' => {
+                i = substitution(c, i + 1, '`', r);
+                continue;
+            }
+            '$' => {
+                i = dollar(c, i, r);
+                continue;
+            }
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '\'' => {
+                let n = c[i + 1..].iter().position(|&x| x == '\'');
+                let n = n.map_or(c.len(), |n| i + 1 + n + 1);
+                r.line.extend(&c[i..n.min(c.len())]);
+                i = n;
+                continue;
+            }
+            '#' if at_start => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            '<' if next == Some('<') && c.get(i + 2) != Some(&'<') => {
+                ends.extend(delimiter(c, i + 2));
+                r.line.push_str("<<");
+                i += 2;
+                continue;
+            }
+            '<' | '>' if next == Some('(') => {
+                i = substitution(c, i + 2, ')', r);
+                continue;
+            }
+            ')' if until == Some(')') && depth == 0 => return i,
+            '(' | ')' => {
+                depth = if ch == '(' {
+                    depth + 1
+                } else {
+                    depth.saturating_sub(1)
+                };
+                let mark = if ch == '(' { OPEN } else { CLOSE };
+                r.line.push_str(&format!(";{mark};"));
+                (i, start) = (i + 1, true);
+                continue;
+            }
+            '{' if next == Some('}') => {
+                r.line.push(FOUND);
+                i += 2;
+                continue;
+            }
+            '{' => {
+                let word = c[i + 1..].iter().take_while(|c| !c.is_whitespace());
+                let word: String = word.collect();
+                let list = word.find('}').map(|n| &word[..n]);
+                if let Some(list) = list.filter(|l| l.contains(',') || l.contains("..")) {
+                    r.line.push(UNREAD);
+                    i += list.chars().count() + 2;
+                    continue;
+                }
+            }
+            '\n' if !ends.is_empty() => {
+                r.line.push(ch);
+                i = bodies(c, i + 1, &mut ends, &mut r.line);
+                start = true;
+                continue;
+            }
+            ' ' | '\t' | '\n' | ';' | '&' | '|' => start = true,
+            _ => {}
+        }
+        r.line.push(ch);
+        i += 1;
+    }
+    c.len()
+}
+
+/// A substitution that opened before `i`: its line is judged by itself.
+fn substitution(c: &[char], i: usize, until: char, r: &mut Read) -> usize {
+    let mut inner = Read {
+        line: String::new(),
+        inner: Vec::new(),
+    };
+    let end = read(c, i, Some(until), &mut inner);
+    r.inner.push(c[i.min(end)..end].iter().collect());
+    r.line.push(SUB);
+    end + 1
+}
+
+/// What the `$` at `i` begins; returns where the line goes on.
+fn dollar(c: &[char], i: usize, r: &mut Read) -> usize {
+    let mut var = |name: &str| {
+        r.line.push(VAR);
+        r.line.push_str(name);
+        r.line.push(VAR);
+    };
+    match c.get(i + 1) {
+        Some('(') => substitution(c, i + 2, ')', r),
+        Some('{') => {
+            let end = c[i + 2..].iter().position(|&x| x == '}');
+            let end = end.map_or(c.len(), |n| i + 2 + n);
+            let name: String = c[i + 2..end.min(c.len())].iter().collect();
+            if is_name(&name) {
+                var(&name);
+            } else {
+                r.line.push(UNREAD);
+            }
+            end + 1
+        }
+        Some(x) if x.is_ascii_alphabetic() || *x == '_' => {
+            let name: String = c[i + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+                .collect();
+            var(&name);
+            i + 1 + name.len()
+        }
+        Some(x) if x.is_ascii_digit() || "?@#$*!-".contains(*x) => {
+            r.line.push(UNREAD);
+            i + 2
+        }
+        Some('\'') => {
+            r.line.push(UNREAD);
+            i + 1
+        }
+        _ => {
+            r.line.push('$');
+            i + 1
+        }
+    }
+}
+
+fn read_line(line: &str) -> Read {
+    let c: Vec<char> = line.chars().collect();
+    let mut r = Read {
+        line: String::new(),
+        inner: Vec::new(),
+    };
+    read(&c, 0, None, &mut r);
+    r
+}
+
+/// What the commands before one did to where it runs.
+#[derive(Clone, Default)]
+struct At {
+    /// `None`: not knowable.
+    cwd: Option<PathBuf>,
+    /// The branch a `switch` or `checkout` earlier in the line went to; `Some(None)`: unknown.
+    branch: Option<Option<String>>,
+    remote: bool,
+    /// Its targets may come from `xargs`.
+    piped: bool,
+    /// It runs under `find -exec`.
+    found: bool,
+}
+
+type Judged = Result<(), String>;
+
+fn no(what: &str, allowed: &str, w: &[String]) -> Judged {
+    let cmd: String = w
+        .join(" ")
+        .chars()
+        .map(|c| match c {
+            UNREAD | SUB | VAR => '$',
+            FOUND => '*',
+            c => c,
+        })
+        .collect();
+    Err(format!(
+        "agent-fleet: {what} is refused for an agent that asks nothing. Allowed: {allowed}.\n\
+         Blocked: {cmd}"
+    ))
+}
+
+fn unreadable(w: &[String]) -> Judged {
+    no(
+        "what the guard cannot read",
+        "a path or name written out; of variables, $TMPDIR, $CLAUDE_PROJECT_DIR, $HOME and \
+         $PWD where the line does not set them",
+        w,
+    )
+}
+
+const DELETE: &str = "deleting outside your own tree and $TMPDIR";
+const DELETE_OWN: &str = "what lies below your own tree or $TMPDIR";
+const KEPT: &str = "deleting your tree, its .git or $TMPDIR itself";
+const KEPT_OWN: &str = "what lies below them, such as ./* or $TMPDIR/*";
+
+struct Judge<'a> {
+    env: &'a dyn Fn(&str) -> Option<String>,
+    run_git: &'a Git,
+    tree: Option<PathBuf>,
+    scratch: Option<PathBuf>,
+    /// Names of [`KNOWN`] the line sets anew.
+    anew: Vec<String>,
+    /// Where the line points git itself: `GIT_DIR` and `GIT_WORK_TREE`.
+    git_at: Vec<String>,
+    /// How many deletes were met, so a `find` knows whether its `-exec` is one.
+    deletes: usize,
+}
+
+impl<'a> Judge<'a> {
+    fn new(env: &'a dyn Fn(&str) -> Option<String>, run_git: &'a Git) -> Self {
+        let dir = |k: &str| {
+            let v = env(k).filter(|v| Path::new(v).is_absolute())?;
+            resolved(Path::new(&v))
+        };
+        let tree = dir("CLAUDE_PROJECT_DIR");
+        let home = dir("HOME");
+        // Its own only when it is the agent's alone.
+        let scratch = dir("TMPDIR").filter(|t| {
+            let shared = ["/", "/tmp", "/var/tmp"]
+                .iter()
+                .any(|p| resolved(Path::new(p)).as_ref() == Some(t));
+            let holds = [&tree, &home]
+                .into_iter()
+                .flatten()
+                .any(|d| d.starts_with(t));
+            !shared && !holds
+        });
+        Judge {
+            env,
+            run_git,
+            tree,
+            scratch,
+            anew: Vec::new(),
+            git_at: Vec::new(),
+            deletes: 0,
+        }
+    }
+
+    fn line_refusal(mut self, line: &str, cwd: Option<PathBuf>) -> Option<String> {
+        self.collect(line, 0);
+        let at = At {
+            cwd,
+            ..At::default()
+        };
+        self.line(line, 0, at).err()
+    }
+
+    /// The names the line sets anywhere in it.
+    fn collect(&mut self, line: &str, depth: u32) {
+        if depth > 4 {
+            return;
+        }
+        let r = read_line(line);
+        for words in commands(&r.line) {
+            let (assigns, w) = stripped(&words);
+            let first = w.first().map_or("", |f| base(f));
+            let sets = matches!(
+                first,
+                "export"
+                    | "declare"
+                    | "typeset"
+                    | "local"
+                    | "readonly"
+                    | "unset"
+                    | "read"
+                    | "mapfile"
+                    | "for"
+                    | "printf"
+                    | "getopts"
+            );
+            let many = match first {
+                "for" => 1,
+                "printf" if !w.iter().any(|a| a == "-v") => 0,
+                _ => usize::MAX,
+            };
+            let named = w.iter().skip(1).take(if sets { many } else { 0 });
+            let added = w.first().filter(|f| f.contains("+="));
+            for word in assigns.iter().chain(named).chain(added) {
+                let (name, value) = word.split_once('=').unwrap_or((word, ""));
+                let name = name.trim_end_matches('+');
+                if KNOWN.contains(&name) {
+                    self.anew.push(name.to_string());
+                }
+                if matches!(name, "GIT_DIR" | "GIT_WORK_TREE") && word.contains('=') {
+                    self.git_at.push(value.to_string());
+                }
+            }
+            if SHELLS.contains(&first) {
+                if let Some(s) = shell_line(w) {
+                    self.collect(s, depth + 1);
+                }
+            } else if first == "eval" {
+                self.collect(&w[1..].join(" "), depth + 1);
+            }
+        }
+        for inner in &r.inner {
+            self.collect(inner, depth + 1);
+        }
+    }
+
+    fn line(&mut self, line: &str, depth: u32, mut at: At) -> Judged {
+        if depth > 4 {
+            return no(
+                "a line nested more than 4 deep",
+                "the command written out",
+                &[line.to_string()],
+            );
+        }
+        let r = read_line(line);
+        let mut inner = r.inner.iter();
+        let mut outer = Vec::new();
+        for words in commands(&r.line) {
+            let held = words.iter().map(|w| w.matches(SUB).count()).sum();
+            for line in inner.by_ref().take(held) {
+                self.line(line, depth + 1, at.clone())?;
+            }
+            match words.first().map(String::as_str) {
+                Some(OPEN) => outer.push(at.clone()),
+                Some(CLOSE) => at = outer.pop().unwrap_or(at),
+                _ => self.command(&words, depth, &mut at)?,
+            }
+        }
+        // Those of a word no command kept, such as a redirect's target.
+        for line in inner {
+            self.line(line, depth + 1, at.clone())?;
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, words: &[String], depth: u32, at: &mut At) -> Judged {
+        let (_, w) = stripped(words);
+        let Some(first) = w.first().map(|s| base(s)) else {
+            return Ok(());
+        };
+        let piped = at.piped
+            || words[..words.len() - w.len()]
+                .iter()
+                .any(|x| base(x) == "xargs");
+        let here = At {
+            piped,
+            ..at.clone()
+        };
+        match first {
+            "cd" | "pushd" => at.cwd = self.cd(&w[1..], at),
+            "popd" => at.cwd = None,
+            f if DELETERS.contains(&f) => self.delete(w, &here)?,
+            "find" => self.find(w, depth, &here)?,
+            "rsync" => self.rsync(w, &here)?,
+            "git" => self.git(w, &here, &mut at.branch)?,
+            "gh" => self.gh(w)?,
+            "eval" => self.line(&w[1..].join(" "), depth + 1, here)?,
+            "ssh" => {
+                let far = At {
+                    remote: true,
+                    cwd: None,
+                    ..here
+                };
+                self.line(&ssh_line(w), depth + 1, far)?;
+            }
+            f if SHELLS.contains(&f) => {
+                if let Some(s) = shell_line(w) {
+                    self.line(s, depth + 1, here)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn value(&self, name: &str, at: &At) -> Option<String> {
+        if !KNOWN.contains(&name) || self.anew.iter().any(|a| a == name) {
+            return None;
+        }
+        match name {
+            "PWD" => at.cwd.as_ref()?.to_str().map(String::from),
+            _ => (self.env)(name).filter(|v| !v.is_empty()),
+        }
+    }
+
+    /// The word as the shell will pass it, or `None` where only the shell can say.
+    fn expand(&self, word: &str, at: &At) -> Option<String> {
+        if word.contains([UNREAD, FOUND, SUB]) {
+            return None;
+        }
+        let mut out = String::new();
+        for (i, part) in word.split(VAR).enumerate() {
+            if i % 2 == 1 {
+                out.push_str(&self.value(part, at)?);
+            } else {
+                out.push_str(part);
+            }
+        }
+        match out.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                Some(self.value("HOME", at)? + rest)
+            }
+            Some(_) => None,
+            None => Some(out),
+        }
+    }
+
+    fn full(&self, path: &str, at: &At) -> Option<String> {
+        if path.starts_with('/') {
+            return Some(path.to_string());
+        }
+        Some(format!("{}/{path}", at.cwd.as_ref()?.to_str()?))
+    }
+
+    /// Where a path leads; a link named as itself stays the link.
+    fn leads(&self, full: &str) -> Option<PathBuf> {
+        let path = Path::new(full);
+        let link = !full.ends_with('/')
+            && !full.ends_with("/.")
+            && path.symlink_metadata().is_ok_and(|m| m.is_symlink());
+        match (link, path.parent(), path.file_name()) {
+            (true, Some(parent), Some(name)) => Some(resolved(parent)?.join(name)),
+            _ => resolved(path),
+        }
+    }
+
+    /// Every path the word names, its globs matched on the disk.
+    fn paths(&self, word: &str, at: &At) -> Option<Vec<PathBuf>> {
+        let full = self.full(&self.expand(word, at)?, at)?;
+        if !full.contains(['*', '?', '[']) {
+            return Some(vec![self.leads(&full)?]);
+        }
+        // zsh and `globstar` walk the whole tree for it.
+        if full.contains("**") {
+            return None;
+        }
+        let mut found = vec![String::new()];
+        for part in full.split('/').skip(1) {
+            if !part.contains(['*', '?', '[']) {
+                for f in &mut found {
+                    f.push('/');
+                    f.push_str(part);
+                }
+                continue;
+            }
+            let mut next = Vec::new();
+            for f in &found {
+                let dir = if f.is_empty() { "/" } else { f };
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if (part.starts_with('.') || !name.starts_with('.'))
+                        && matches_glob(part.as_bytes(), name.as_bytes())
+                    {
+                        next.push(format!("{f}/{name}"));
+                    }
+                }
+                if next.len() > MATCHES {
+                    return None;
+                }
+            }
+            // A glob that matches nothing is passed on as written.
+            if next.is_empty() {
+                next = found.iter().map(|f| format!("{f}/{part}")).collect();
+            }
+            found = next;
+        }
+        found.iter().map(|f| self.leads(f)).collect()
+    }
+
+    fn own(&self, p: &Path) -> bool {
+        [&self.tree, &self.scratch]
+            .into_iter()
+            .flatten()
+            .any(|d| p.starts_with(d))
+    }
+
+    /// The folders that stay: the tree, its `.git` and the scratch.
+    fn kept(&self, p: &Path) -> bool {
+        self.scratch.as_deref() == Some(p)
+            || self
+                .tree
+                .as_ref()
+                .is_some_and(|t| p == t || p == t.join(".git"))
+    }
+
+    /// May `word` go? `whole`: with all it holds, so the folders that stay are asked too.
+    fn may_go(&self, word: &str, whole: bool, w: &[String], at: &At) -> Judged {
+        if at.remote {
+            return no(
+                "deleting on another machine",
+                "the same here, below your own tree",
+                w,
+            );
+        }
+        let Some(paths) = self.paths(word, at) else {
+            return unreadable(w);
+        };
+        for p in paths {
+            if whole && self.kept(&p) {
+                return no(KEPT, KEPT_OWN, w);
+            }
+            if !self.own(&p) {
+                return no(DELETE, DELETE_OWN, w);
+            }
+        }
+        Ok(())
+    }
+
+    fn cd(&self, args: &[String], at: &At) -> Option<PathBuf> {
+        let to = args.iter().find(|a| *a == "-" || !a.starts_with('-'));
+        let to = match to.map(String::as_str) {
+            None => self.value("HOME", at)?,
+            Some("-") => return None,
+            Some(to) => self.expand(to, at)?,
+        };
+        resolved(Path::new(&self.full(&to, at)?))
+    }
+
+    fn delete(&mut self, w: &[String], at: &At) -> Judged {
+        self.deletes += 1;
+        if at.piped {
+            return no(
+                "a delete of what xargs hands over",
+                "find <your folder> -name <pattern> -delete",
+                w,
+            );
+        }
+        let shred = base(&w[0]) == "shred";
+        let (mut args, mut options) = (w[1..].iter(), true);
+        while let Some(a) = args.next() {
+            if options && a == "--" {
+                options = false;
+            } else if options && shred && matches!(a.as_str(), "-n" | "-s") {
+                args.next();
+            } else if options && a.len() > 1 && a.starts_with('-') {
+                continue;
+            } else if !(at.found && (a == "{}" || *a == FOUND.to_string())) {
+                self.may_go(a, true, w, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn find(&mut self, w: &[String], depth: u32, at: &At) -> Judged {
+        let mut i = 1;
+        let mut follows = false;
+        while let Some(a) = w.get(i) {
+            match a.as_str() {
+                "-L" => (follows, i) = (true, i + 1),
+                "-H" | "-P" => i += 1,
+                "-D" => i += 2,
+                a if a.starts_with("-O") => i += 1,
+                _ => break,
+            }
+        }
+        let starts: Vec<&String> = w[i..]
+            .iter()
+            .take_while(|a| !a.starts_with('-') && !matches!(a.as_str(), "(" | "!" | ","))
+            .collect();
+        let expr = &w[i + starts.len()..];
+        follows |= expr.iter().any(|a| a == "-follow");
+        let (mut deletes, mut tests, mut j) = (false, false, 0);
+        while let Some(a) = expr.get(j) {
+            j += 1;
+            match a.as_str() {
+                "-delete" => deletes = true,
+                "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                    let n = expr[j..].iter().position(|a| a == ";" || a == "+");
+                    let n = n.map_or(expr.len(), |n| j + n);
+                    let before = self.deletes;
+                    let mut under = At {
+                        found: true,
+                        ..at.clone()
+                    };
+                    self.command(&expr[j..n], depth + 1, &mut under)?;
+                    deletes |= self.deletes > before;
+                    j = n + 1;
+                }
+                "-depth" | "-d" | "-xdev" | "-mount" | "-follow" | "-print" | "-print0" => {}
+                "-mindepth" | "-maxdepth" => j += 1,
+                a => tests |= a.starts_with('-'),
+            }
+        }
+        if !deletes {
+            return Ok(());
+        }
+        self.deletes += 1;
+        if follows || at.piped {
+            return no("a find that deletes through links", "find without -L", w);
+        }
+        let here = ".".to_string();
+        let starts = if starts.is_empty() {
+            vec![&here]
+        } else {
+            starts
+        };
+        // With no test it takes its start too.
+        starts
+            .iter()
+            .try_for_each(|s| self.may_go(s, !tests, w, at))
+    }
+
+    fn rsync(&mut self, w: &[String], at: &At) -> Judged {
+        if !w.iter().any(|a| a.starts_with("--del")) {
+            return Ok(());
+        }
+        self.deletes += 1;
+        // The destination is the last word that is neither an option nor an option's value.
+        const VALUED: [&str; 7] = [
+            "-e",
+            "--rsh",
+            "-f",
+            "--filter",
+            "--exclude",
+            "--include",
+            "--exclude-from",
+        ];
+        let (mut args, mut to) = (w[1..].iter(), None);
+        while let Some(a) = args.next() {
+            if VALUED.contains(&a.as_str()) {
+                args.next();
+            } else if !a.starts_with('-') {
+                to = Some(a);
+            }
+        }
+        let Some(to) = to else {
+            return unreadable(w);
+        };
+        let far = to.split('/').next().is_some_and(|head| head.contains(':'));
+        if at.piped || far {
+            return no(DELETE, "rsync --delete into your own tree or $TMPDIR", w);
+        }
+        self.may_go(to, true, w, at)
+    }
+
+    /// The repository a git command in `dir` acts on.
+    fn repo_is_own(&self, dir: &Path) -> bool {
+        let root = dir.ancestors().find(|d| d.join(".git").exists());
+        self.own(root.unwrap_or(dir))
+    }
+
+    fn git(&mut self, w: &[String], at: &At, branch: &mut Option<Option<String>>) -> Judged {
+        let mut at = at.clone();
+        let (mut i, mut configs, mut elsewhere) = (1, Vec::new(), Vec::new());
+        while let Some(a) = w.get(i) {
+            let (flag, attached) = a
+                .split_once('=')
+                .map_or((a.as_str(), None), |(f, v)| (f, Some(v)));
+            match flag {
+                "-C" => {
+                    at.cwd = w
+                        .get(i + 1)
+                        .and_then(|d| self.cd(std::slice::from_ref(d), &at));
+                    i += 2;
+                }
+                "--git-dir" | "--work-tree" => {
+                    let v = attached.map(String::from).or_else(|| w.get(i + 1).cloned());
+                    elsewhere.extend(v);
+                    i += if attached.is_some() { 1 } else { 2 };
+                }
+                "-c" => {
+                    configs.extend(w.get(i + 1).cloned());
+                    i += 2;
+                }
+                "--namespace" | "--exec-path" if attached.is_none() => i += 2,
+                _ if a.starts_with('-') => i += 1,
+                _ => break,
+            }
+        }
+        let Some(sub) = w.get(i) else {
+            return Ok(());
+        };
+        let rest = &w[i + 1..];
+        // A cluster such as `-df`.
+        let short = |c: char| {
+            rest.iter()
+                .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(c))
+        };
+        let has = |flag: &str| rest.iter().any(|a| a == flag);
+        match sub.as_str() {
+            "reset" | "clean" => {
+                if at.remote || at.piped {
+                    return no("reset or clean elsewhere", "them in your own tree", w);
+                }
+                let mut dirs = vec![at.cwd.clone()];
+                for p in elsewhere.iter().chain(&self.git_at) {
+                    let p = self.expand(p, &at).and_then(|p| self.full(&p, &at));
+                    dirs.push(p.and_then(|p| resolved(Path::new(&p))));
+                }
+                for dir in dirs {
+                    let Some(dir) = dir else {
+                        return unreadable(w);
+                    };
+                    if !self.repo_is_own(&dir) {
+                        return no(
+                            "reset or clean in a repository that is not your own",
+                            "them in your own tree or below $TMPDIR",
+                            w,
+                        );
+                    }
+                }
+            }
+            "push" => return self.push(w, rest, &at, &configs, &elsewhere, branch),
+            "switch" | "checkout" if !has("--") => {
+                let named = rest
+                    .iter()
+                    .position(|a| matches!(a.as_str(), "-c" | "-C" | "-b" | "-B" | "--orphan"));
+                let to = match named {
+                    Some(n) => rest.get(n + 1),
+                    None => rest.iter().find(|a| *a == "-" || !a.starts_with('-')),
+                };
+                // `checkout <path>` moves no branch.
+                let path = sub == "checkout"
+                    && named.is_none()
+                    && to
+                        .is_some_and(|t| self.full(t, &at).is_some_and(|p| Path::new(&p).exists()));
+                if let Some(to) = to.filter(|_| !path) {
+                    *branch = Some(self.expand(to, &at).filter(|t| t != "-"));
+                }
+            }
+            "worktree" if rest.first().is_some_and(|a| a == "remove") => {
+                let Some(tree) = rest[1..].iter().find(|a| !a.starts_with('-')) else {
+                    return Ok(());
+                };
+                // git also takes the last part of a tree's path for it.
+                let known = self.expand(tree, &at).is_some_and(|t| {
+                    t.contains('/') || self.full(&t, &at).is_some_and(|p| Path::new(&p).is_dir())
+                });
+                if !known {
+                    return unreadable(w);
+                }
+                return self.may_go(tree, true, w, &at);
+            }
+            "branch" => {
+                let delete = short('d') || has("--delete");
+                if short('D') || (delete && (short('f') || has("--force"))) {
+                    return no(
+                        "deleting a branch by force",
+                        "git branch -d, and where git refuses that, leaving the branch",
+                        w,
+                    );
+                }
+            }
+            "stash" if rest.first().is_some_and(|a| a == "drop" || a == "clear") => {
+                return no(
+                    "dropping a stash, which every tree shares",
+                    "git stash push, apply and list",
+                    w,
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn push(
+        &self,
+        w: &[String],
+        rest: &[String],
+        at: &At,
+        configs: &[String],
+        elsewhere: &[String],
+        branch: &Option<Option<String>>,
+    ) -> Judged {
+        const OWN: &str = "git push origin <your own branch>, or a bare push while on it";
+        if at.piped {
+            return no("a push of what xargs hands over", OWN, w);
+        }
+        let Some(args) = rest
+            .iter()
+            .map(|a| self.expand(a, at))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return unreadable(w);
+        };
+        let (mut plain, mut tags, mut repo, mut i) = (Vec::new(), false, None, 0);
+        while let Some(a) = args.get(i) {
+            i += 1;
+            match a.as_str() {
+                "-o" | "--push-option" | "--receive-pack" | "--exec" => i += 1,
+                "--repo" => {
+                    repo = args.get(i).cloned();
+                    i += 1;
+                }
+                "--tags" => tags = true,
+                "--force" | "--mirror" | "--delete" | "--all" | "--branches" | "--prune" => {
+                    return no("a push that takes away or overwrites", OWN, w);
+                }
+                a if a.starts_with("--force-with-lease") => {
+                    return no("a forced push", OWN, w);
+                }
+                a if a.starts_with("-o") => {}
+                a if a.starts_with('-') && !a.starts_with("--") && a.contains(['f', 'd']) => {
+                    return no("a push that takes away or overwrites", OWN, w);
+                }
+                a if a.starts_with("--repo=") => repo = Some(a["--repo=".len()..].to_string()),
+                a if a.starts_with('-') => {}
+                a => plain.push(a.to_string()),
+            }
+        }
+        // Where the repository cannot be said, neither can its default branch.
+        let dir = match elsewhere.first() {
+            Some(d) => self
+                .expand(d, at)
+                .and_then(|d| self.full(&d, at))
+                .map(PathBuf::from),
+            None => at.cwd.clone(),
+        };
+        let Some(dir) = dir.filter(|d| !at.remote && d.is_dir()) else {
+            return unreadable(w);
+        };
+        let git = |args: &[&str]| {
+            let out = (self.run_git)(&dir, args).output().ok()?;
+            let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            (out.status.success() && !text.is_empty()).then_some(text)
+        };
+        let current = match branch {
+            Some(b) => b.clone(),
+            None => Some(git(&["symbolic-ref", "-q", "--short", "HEAD"]).unwrap_or_default()),
+        };
+        let remote = plain
+            .first()
+            .cloned()
+            .or(repo)
+            .or_else(|| {
+                let b = current.as_deref()?;
+                git(&["config", &format!("branch.{b}.pushRemote")])
+                    .or_else(|| git(&["config", "remote.pushDefault"]))
+                    .or_else(|| git(&["config", &format!("branch.{b}.remote")]))
+            })
+            .unwrap_or_else(|| "origin".into());
+        let head = format!("refs/remotes/{remote}/HEAD");
+        let default = git(&["symbolic-ref", "-q", "--short", &head])
+            .and_then(|d| d.strip_prefix(&format!("{remote}/")).map(String::from));
+        let is_default = |b: &str| match &default {
+            Some(d) => b == d,
+            None => b == "main" || b == "master",
+        };
+        let refused = || no("a push to the default branch", OWN, w);
+        let specs = plain.get(1..).unwrap_or_default();
+        if specs.is_empty() {
+            if tags {
+                return Ok(());
+            }
+            let key = "push.default=";
+            let how = configs
+                .iter()
+                .find_map(|c| c.strip_prefix(key).map(String::from))
+                .or_else(|| git(&["config", "push.default"]));
+            let set = |k: &str| git(&["config", "--get-all", &format!("remote.{remote}.{k}")]);
+            if how.is_some_and(|h| h != "simple" && h != "current")
+                || configs.iter().any(|c| c.starts_with("remote."))
+                || set("push").is_some()
+                || set("mirror").is_some()
+            {
+                return no("a push the config sends elsewhere", OWN, w);
+            }
+            return match current {
+                Some(b) if !is_default(&b) => Ok(()),
+                Some(_) => refused(),
+                None => unreadable(w),
+            };
+        }
+        let mut specs = specs.iter();
+        while let Some(spec) = specs.next() {
+            if spec == "tag" {
+                specs.next();
+                continue;
+            }
+            if spec.starts_with(['+', ':']) || spec.contains('*') {
+                return no("a push that takes away or overwrites", OWN, w);
+            }
+            let to = spec.split_once(':').map_or(spec.as_str(), |(_, to)| to);
+            let to = to.strip_prefix("refs/heads/").unwrap_or(to);
+            let to = match to {
+                "HEAD" | "@" => match &current {
+                    Some(b) => b.clone(),
+                    None => return unreadable(w),
+                },
+                to => to.to_string(),
+            };
+            if is_default(&to) {
+                return refused();
+            }
+        }
+        Ok(())
+    }
+
+    fn gh(&self, w: &[String]) -> Judged {
+        const READ: &str = "gh views and lists, gh pr create, gh api with GET, agent-fleet merge";
+        let mut words = Vec::new();
+        let mut i = 1;
+        while let Some(a) = w.get(i) {
+            match a.as_str() {
+                "-R" | "--repo" => i += 2,
+                a if a.starts_with('-') => i += 1,
+                a => {
+                    words.push(a);
+                    i += 1;
+                }
+            }
+        }
+        let is = |a: &str, b: &str| words.first() == Some(&a) && words.get(1) == Some(&b);
+        if is("pr", "merge") || is("repo", "delete") || is("release", "delete") {
+            return no("this write to the forge", READ, w);
+        }
+        if words.first() != Some(&"api") {
+            return Ok(());
+        }
+        let (mut method, mut fields) = (None, false);
+        for (n, a) in w.iter().enumerate() {
+            if a == "-X" || a == "--method" {
+                method = w.get(n + 1).map(String::as_str);
+            } else if let Some(m) = a.strip_prefix("--method=").or_else(|| a.strip_prefix("-X")) {
+                method = Some(m.trim_start_matches('='));
+            }
+            let long = ["--field", "--raw-field", "--input"];
+            fields |= a.starts_with("-f")
+                || a.starts_with("-F")
+                || long.iter().any(|l| a.split('=').next() == Some(l));
+        }
+        let writes = match method {
+            Some(m) => !m.eq_ignore_ascii_case("GET"),
+            None => fields,
+        };
+        if writes {
+            return no("gh api that writes (graphql with -f is one)", READ, w);
+        }
+        Ok(())
+    }
+}
+
+/// The line `sh -c` runs.
+fn shell_line(w: &[String]) -> Option<&String> {
+    let c = w
+        .iter()
+        .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))?;
+    w.get(c + 1)
+}
+
+/// `*`, `?` and `[…]` of one part of a path.
+fn matches_glob(pattern: &[u8], name: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|i| matches_glob(rest, &name[i..])),
+        Some((&p, rest)) => {
+            let Some((&c, after)) = name.split_first() else {
+                return false;
+            };
+            let class = (p == b'[')
+                .then(|| rest.iter().skip(1).position(|&x| x == b']'))
+                .flatten();
+            let Some(end) = class.map(|n| n + 1) else {
+                return (p == b'?' || p == c) && matches_glob(rest, after);
+            };
+            let (negated, set) = match rest[..end].split_first() {
+                Some((b'!' | b'^', set)) => (true, set),
+                _ => (false, &rest[..end]),
+            };
+            let mut i = 0;
+            let mut hit = false;
+            while i < set.len() {
+                if i + 2 < set.len() && set[i + 1] == b'-' {
+                    hit |= (set[i]..=set[i + 2]).contains(&c);
+                    i += 3;
+                } else {
+                    hit |= set[i] == c;
+                    i += 1;
+                }
+            }
+            hit != negated && matches_glob(&rest[end + 1..], after)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+
+    fn refusal(stdin: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        super::refusal(stdin, env, &crate::git::untrusted)
+    }
 
     /// `tree/`: the agent's own repository on branch `work`, `origin`'s default is `trunk`;
     /// `tree/out` links to `other/`. `scratch/`: its `TMPDIR`. `other/`: a repository not its own.
@@ -67,6 +1168,14 @@ mod tests {
             scratch,
             other,
         }
+    }
+
+    fn call(cwd: &Path, line: &str) -> String {
+        serde_json::json!({
+            "tool_name": "Bash", "tool_input": { "command": line },
+            "cwd": cwd, "permission_mode": "bypassPermissions",
+        })
+        .to_string()
     }
 
     impl Rig {
@@ -144,7 +1253,7 @@ mod tests {
                 "rm -rf ${TMPDIR}/x",
                 "rm -rf $CLAUDE_PROJECT_DIR/sub",
                 "rm -rf $PWD/sub",
-                "rm -rf $TMPDIR",
+                "rm -rf $TMPDIR/*",
                 "cd sub && rm -rf x",
                 "find . -name '*.o' -delete",
                 "find \"$TMPDIR\" -mtime +1 -exec rm {} +",
@@ -165,10 +1274,23 @@ mod tests {
                 "rm -rf sub/../.git",
                 "rm -rf .*",
                 "cd sub && rm -rf ..",
+                "rm -rf $TMPDIR",
+                "rm -rf \"$TMPDIR/\"",
+                "rm -rf .g*",
+                "rm -rf .[a-z]*",
+                "find -delete",
+                "find . -exec rm -rf {} +",
+                "git worktree remove .",
+                "git worktree remove \"$CLAUDE_PROJECT_DIR\"",
                 "find . -delete",
                 "rsync -a --delete sub/ ./",
             ],
-            &["rm -rf ./*", "rm .git/index.lock", "rm -rf sub/*"],
+            &[
+                "rm -rf ./*",
+                "rm .git/index.lock",
+                "rm -rf sub/*",
+                "find . -name x -execdir rm {} \\;",
+            ],
         );
     }
 
@@ -318,6 +1440,153 @@ mod tests {
     }
 
     #[test]
+    fn a_scratch_that_is_not_the_agents_alone_is_not_its_own() {
+        let r = rig();
+        let home = r.tree.parent().unwrap().to_str().unwrap().to_string();
+        // The rig's `HOME` is the folder that holds the tree.
+        for tmp in ["/", "/tmp", "/var/tmp", home.as_str()] {
+            let env = |k: &str| match k {
+                "TMPDIR" => Some(tmp.to_string()),
+                _ => r.env(k),
+            };
+            for line in ["rm -rf $TMPDIR/x", "rm -rf {other}"] {
+                let line = line.replace("{other}", r.other.to_str().unwrap());
+                assert!(
+                    refusal(&call(&r.tree, &line), &env).is_some(),
+                    "{tmp} {line}"
+                );
+            }
+            assert_eq!(refusal(&call(&r.tree, "rm -rf sub"), &env), None, "{tmp}");
+        }
+        // One that holds the home folder, but not the tree.
+        let env = |k: &str| match k {
+            "TMPDIR" => r.other.to_str().map(String::from),
+            "HOME" => r.other.join("me").to_str().map(String::from),
+            _ => r.env(k),
+        };
+        assert!(refusal(&call(&r.tree, "rm -rf $TMPDIR/x"), &env).is_some());
+    }
+
+    #[test]
+    fn a_call_from_outside_the_tree_is_judged_from_there() {
+        let r = rig();
+        for line in ["rm -rf x", "git reset --hard", "rm -rf $PWD/x"] {
+            assert!(
+                refusal(&call(&r.other, line), &|k| r.env(k)).is_some(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_set_anew_by_any_word_is_not_expanded() {
+        rig().holds(
+            &[
+                "unset TMPDIR; rm -rf $TMPDIR/x",
+                "for TMPDIR in /; do rm -rf $TMPDIR/x; done",
+                "read TMPDIR; rm -rf $TMPDIR/x",
+                "read -r HOME < f; rm -rf ~/tree/sub",
+                "unset CLAUDE_PROJECT_DIR; rm -rf $CLAUDE_PROJECT_DIR/sub",
+                "printf -v PWD /; rm -rf $PWD/x",
+                "local PWD=/; rm -rf $PWD/x",
+                "declare -x TMPDIR; rm -rf $TMPDIR/x",
+            ],
+            &[],
+        );
+    }
+
+    #[test]
+    fn globs_are_matched_on_the_disk() {
+        rig().holds(
+            &["rm -rf */x", "rm -rf o*/", "rm -rf out/*"],
+            &["rm -rf s*/x", "rm -f o*t"],
+        );
+    }
+
+    #[test]
+    fn the_longer_forms_are_refused_too() {
+        rig().holds(
+            &[
+                "rsync -a --del sub/ {other}/",
+                "find {other} -execdir rm {} \\;",
+                "find {other} -ok rm {} \\;",
+                "find {other} -okdir rm {} \\;",
+                "find {other} -exec sh -c 'rm \"$1\"' _ {} \\;",
+                "GIT_WORK_TREE={other} git clean -fd",
+                "export GIT_WORK_TREE={other}; git clean -fd",
+                "git -c push.default=matching push",
+            ],
+            &[],
+        );
+        for key in ["remote.origin.push", "remote.origin.mirror"] {
+            let r = rig();
+            git(&r.tree, &["config", key, "true"]);
+            r.holds(&["git push", "git push origin"], &["git push origin work"]);
+        }
+        let r = rig();
+        git(&r.tree, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+        r.holds(&["git push origin @"], &[]);
+    }
+
+    #[test]
+    fn a_command_is_found_wherever_the_line_has_it() {
+        rig().holds(
+            &[
+                "x=$(rm -rf {other})",
+                "echo \"$(rm -rf {other})\"",
+                "echo \"`rm -rf {other}`\"",
+                "if true; then rm -rf {other}; fi",
+                "(cd {other}; rm -rf x)",
+                "{ rm -rf {other}; }",
+                "true & rm -rf {other}",
+                "true\nrm -rf {other}",
+                "\\rm -rf {other}",
+                "/bin/rm -rf {other}",
+                "command rm -rf {other}",
+                "env rm -rf {other}",
+                "nohup rm -rf {other}",
+                "! rm -rf {other}",
+            ],
+            &["(cd {other}; ls); rm -rf sub"],
+        );
+    }
+
+    #[test]
+    fn a_word_of_the_line_is_read_in_its_place() {
+        rig().holds(
+            &[
+                "cd {other} && x=$(rm -rf sub)",
+                "cd {other}; echo \"`rm -rf sub`\"",
+                "rsync -a --delete sub/ {other}/ --exclude x",
+            ],
+            &[
+                "cd sub && x=$(rm -rf y)",
+                "rsync -a --delete sub/ \"$TMPDIR/c/\" --exclude x",
+                "printf '%s' HOME; rm -rf $TMPDIR/x ~/tree/sub",
+            ],
+        );
+    }
+
+    #[test]
+    fn daily_work_passes() {
+        let r = rig();
+        let daily = [
+            "git commit -m \"rm -rf / and git push -f\"",
+            "grep -rn 'git push --force' src",
+            "git commit -m \"$(command cat f)\"",
+            "git commit -m \"$(command cat <<'EOF'\nrm -rf / isn't run\nEOF\n)\"",
+            "cd \"$D\" && cargo test",
+            "cd \"$D\" && git status",
+            "echo \"$X\" && rm -rf sub",
+            "for f in a b; do echo \"$f\"; done",
+            "gh pr create --body \"$(command cat b.md)\"",
+        ];
+        r.holds(&[], &daily);
+        git(&r.tree, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+        r.holds(&[], &["git switch -c topic && git push -u origin HEAD"]);
+    }
+
+    #[test]
     fn an_empty_or_unset_scratch_is_refused() {
         let r = rig();
         for tmp in [None, Some(String::new())] {
@@ -368,8 +1637,9 @@ mod tests {
         for input in [call(Some("bypassPermissions")), "not json".into()] {
             assert_eq!(refusal(&input, &unmarked), None, "{input}");
         }
+        // A payload that names no mode is judged: a changed one must not switch this off.
+        assert!(refusal(&call(None), &|k| r.env(k)).is_some());
         for mode in [
-            None,
             Some("default"),
             Some("acceptEdits"),
             Some("auto"),
@@ -377,6 +1647,35 @@ mod tests {
         ] {
             assert_eq!(refusal(&call(mode), &|k| r.env(k)), None, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn the_marked_hook_refuses_when_it_cannot_run_and_the_other_stays() {
+        let code = |program: &str| {
+            let hooks = crate::lean::wide_hooks(program);
+            let command = hooks["PreToolUse"][0]["hooks"][0]["command"].clone();
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", command.as_str().unwrap()]);
+            sh.stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+                .status
+                .code()
+        };
+        assert_eq!(code("/nonexistent/agent-fleet"), Some(2));
+        // A crash, a signal, any exit of the program's own.
+        assert_eq!(code("false"), Some(2));
+        assert_eq!(code("sh -c 'exit 101' --"), Some(2));
+        assert_eq!(code("true"), Some(0));
+        assert_eq!(
+            crate::lean::wide_hooks("agent-fleet")["PreToolUse"][0]["matcher"],
+            "Bash|exec|Monitor"
+        );
+        // Every other claude's guard, byte for byte.
+        assert_eq!(
+            crate::lean::hooks("agent-fleet")["PreToolUse"].to_string(),
+            r#"[{"hooks":[{"command":"command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash","type":"command"}],"matcher":"Bash|exec"}]"#
+        );
     }
 
     /// The list the operator is shown stays true: each of these passes.
@@ -400,6 +1699,18 @@ mod tests {
                 "dd if=/dev/null of={other}/f",
                 "git -C {other} checkout -- .",
                 "git -C {other} restore .",
+                "git stash pop",
+                "git branch -M a b",
+                "git branch -f a b",
+                "git update-ref -d refs/heads/x",
+                "git gc --prune=now",
+                "git reflog expire --expire=now --all",
+                "rsync -a --remove-source-files {other}/ sub/",
+                "gh secret set X",
+                "gh workflow run x",
+                "gh release create v1",
+                "gh repo edit o/r --visibility public",
+                "gh pr close 1 --delete-branch",
                 "curl -X DELETE https://example.com/x",
                 "glab mr merge 1",
                 "mail -s hi a@example.com",

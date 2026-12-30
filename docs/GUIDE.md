@@ -1570,6 +1570,25 @@ show each tell twice.
 - An agent that keeps asking for permissions (3 prompts in 15 min, or one waiting 15 min) is
   told to its lead once, and shows in `ps` and `doctor`. Questions it puts to you are not counted.
   Nothing is changed: its level stays as its profile set it.
+- A `claude` the fleet widens to no questions (no fleet does yet) is refused more, with the
+  allowed form named. Refused: deleting outside its own worktree and `$TMPDIR`, or either of them
+  whole, or the worktree's `.git`; a push by force, one that deletes, or one to the default
+  branch; `git reset` or `git clean` in another repository; `gh pr merge`, `gh repo delete`,
+  `gh release delete` and `gh api` that writes; removing another worktree, `git branch -D`,
+  `git stash drop` and `clear`; and whatever the guard cannot read in such a place. A shell line
+  of `Monitor` is judged too, and a hook that cannot run refuses the call.
+  **What it does not see:** sending and paying (a mail, a message, a paid or foreign service is an
+  ordinary command to it); what a script, a `make`, `npm` or `just` target or a build deletes or
+  pushes; `python -c`, `node -e` and other languages; git and shell aliases, functions, a command
+  name from a variable, text piped to `sh`, a here-document fed to a shell or a `$(…)` inside one; `>` over a file,
+  `Write` and `Edit`, `mv`, `truncate`, `dd`, `git checkout` and `git restore`;
+  `git stash pop` (the stash is shared, so it can take another agent's), `git branch -M` and `-f`,
+  `git update-ref -d`, `git gc --prune`, `git reflog expire`, `rsync --remove-source-files`;
+  other `gh` writes (`secret set`, `workflow run`, `release create`, `repo edit`,
+  `pr close --delete-branch`); another forge client, `curl`, the web or an MCP tool; a `cd` that
+  fails at run time or happens inside a function. A hook that runs past its time limit passes,
+  and the agent can edit the settings file that names it. It guards against a slip, not against an
+  agent that wants round it.
 - Antigravity gets `hook bash` from the fleet: a spawn writes a plugin of the fleet's,
   `.agents/plugins/agent-fleet/`, into the agent's worktree and keeps that folder out of git. It
   asks about `run_command` and the keys sent to a running command, and whatever keeps it from
