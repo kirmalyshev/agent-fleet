@@ -22,7 +22,7 @@ import {isUploading, plain} from '../attach.ts';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
 import {useGrowing} from '../useGrowing.ts';
-import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth, Tick, WhyYou} from './Inbox.tsx';
+import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, MergeChoice, NoteBox, OnTheWay, Options, lateLine, manyReposOf, mergeAnswered, Name, useActions, useBoardTruth, Tick, WhyYou} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
 import {named} from '../team.ts';
 import {Members} from './marks.tsx';
@@ -165,7 +165,7 @@ function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: K
               {!going && (late ? <Text display="block" wordBreak="break-word">{late}</Text> : item?.answer && (
                 <>
                   <SentFiles text={item.answer.answer} />
-                  <Small>{`Answered: ${plain(item.answer.answer)}`}</Small>
+                  <Small>{item.merge ? mergeAnswered(item.merge, item.answer) : `Answered: ${plain(item.answer.answer)}`}</Small>
                 </>
               ))}
               {item && !item.answer && !going && (
@@ -173,8 +173,8 @@ function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: K
                   {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
                   {kept.note === undefined ? (
                     <>
-                      {!item.ask.options?.length && <Small>No options: write your answer in the Inbox.</Small>}
-                      <Options item={item} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />
+                      {!item.ask.options?.length && !item.merge && <Small>No options: write your answer in the Inbox.</Small>}
+                      {item.merge ? <MergeChoice item={item} kept={kept} actions={actions} /> : <Options item={item} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />}
                       {!!item.ask.options?.length && <Tick item={item} kept={kept} />}
                       {kept.draft?.trim() && <Small>{`Your note goes with the pick: “${kept.draft.trim()}”`}</Small>}
                     </>

@@ -184,8 +184,8 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     }
     posts.push(body);
     if (item.pending) {
-      const {answer, held, until} = item.pending;
-      return answer === body.answer ? json(200, {held, until}) : json(409, {error: 'Another answer is pending.', pending: {answer, held, until}});
+      const {answer, approve, held, until} = item.pending;
+      return answer === body.answer && approve === body.approve ? json(200, {held, until}) : json(409, {error: 'Another answer is pending.', pending: {answer, approve, held, until}});
     }
     if (item.answer && item.answer.answer !== body.replaces) return json(409, {error: 'This question was answered elsewhere.'});
     const held = `h${++holds}`;

@@ -278,7 +278,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
               <VStack gap={4}>
                 {banner}
                 <HStack gap={2} vAlign="start" hAlign="between" wrap="wrap">
-                  <Heading level={2} accessibilityLevel={1}><PlainWords text={heading} /></Heading>
+                  <Heading level={2} accessibilityLevel={1}><span style={{overflowWrap: 'anywhere'}}><PlainWords text={heading} /></span></Heading>
                   <Blocks item={item} />
                 </HStack>
                 <HStack gap={1.5} vAlign="center" wrap="wrap">

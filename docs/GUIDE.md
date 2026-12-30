@@ -2120,6 +2120,13 @@ context with its links, the options (a list above the field, one row each with i
 with the detail under the label, the recommended one marked at the row's end), and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
+A card that asks for your yes to a merge (`--rule "merge approval"`, `--ref owner/repo#n` and the
+full 40-character head in the question) has two buttons of its own in place of the options, which
+are text there: **Approve this merge**, with the pull request and the head beside it, and **Not
+yet…**, which asks what should change. Only the first is an approval, and no number key presses
+either. Words in the field go with the button you press; an approved merge does not wait for them. A
+card of that rule without the pull request or the full head says that an answer to it approves no
+merge.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker. A mark beside the name is that agent's state, the same
 shapes as in Panes and in the Agents and Tree tables: a spinner while it works, a question while it

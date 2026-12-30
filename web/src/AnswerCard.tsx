@@ -6,7 +6,7 @@ import {FIELD} from './Attach.tsx';
 import {isUploading} from './attach.ts';
 import {type Item} from './inbox.ts';
 import {type Card as Kept} from './inboxStore.ts';
-import {NoteBox, Options, PressOne, Reply, type Actions} from './tabs/Inbox.tsx';
+import {MergeChoice, NoteBox, Options, PressOne, Reply, type Actions} from './tabs/Inbox.tsx';
 
 export function AnswerCard({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
   return (
@@ -15,7 +15,7 @@ export function AnswerCard({item, kept, actions}: {item: Item; kept: Kept; actio
     ) : (
       <VStack gap={2}>
         <PressOne item={item} kept={kept} />
-        <Options item={item} current={item.answer?.answer} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />
+        {item.merge ? <MergeChoice item={item} kept={kept} actions={actions} /> : <Options item={item} current={item.answer?.answer} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />}
         {/* It grows, and a phone's keyboard leaves little room. */}
         <Reply item={item} kept={kept} actions={actions} text={{rows: kept.draft ? 3 : 1, style: {...FIELD, maxHeight: '5lh'}}} />
       </VStack>
