@@ -380,7 +380,9 @@ struct App {
     /// The question on the whole screen.
     open: Option<question::Open>,
     /// Words typed for a question and not sent, by its id.
-    drafts: BTreeMap<String, String>,
+    drafts: BTreeMap<String, question::Words>,
+    /// The screen as last drawn, once it was: columns and rows.
+    screen: std::cell::Cell<Option<(u16, u16)>>,
     tables: [TableState; 10],
     state: State,
     /// Read off `state` at each refresh.
@@ -472,6 +474,7 @@ impl App {
             known: false,
             open: None,
             drafts: BTreeMap::new(),
+            screen: Default::default(),
             tables: Default::default(),
             state: State::default(),
             goals: Goals::default(),
@@ -1333,6 +1336,7 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
 
 fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
     let on = app.label(fleets[app.on].instance());
+    app.screen.set(Some((f.area().width, f.area().height)));
     match &app.open {
         Some(o) => question::draw_open(f, app, o, &on, now),
         None => draw_tabs(f, app, &on, &fleets[app.on], now),
@@ -1784,7 +1788,7 @@ fn found<'a>(app: &'a App, host: &str, width: u16) -> View<'a> {
             Row::new(vec![
                 Cell::from(cut(f.kind, kind)).style(kind_style(f)),
                 Cell::from(cut(&home(&f.subject), subject)),
-                Cell::from(cut(&f.detail.replace('\n', " "), rest - subject)),
+                Cell::from(cut(&f.detail, rest - subject)),
             ])
         })
         .collect();

@@ -251,7 +251,7 @@ pub(super) fn reading(
     if whole {
         add(
             &mut l,
-            Line::styled(i.ask.question.clone(), Style::new().bold()),
+            Line::styled(flat(&i.ask.question), Style::new().bold()),
             0,
         );
         let mut who = vec![Span::raw(format!(
@@ -274,7 +274,7 @@ pub(super) fn reading(
         }
     }
     if let Some(goal) = for_goal(s, &i.ask).filter(|_| !named) {
-        add(&mut l, Line::raw(goal), 0);
+        add(&mut l, Line::raw(flat(&goal)), 0);
     }
     if whole {
         gap(&mut l);
@@ -289,6 +289,7 @@ pub(super) fn reading(
     }
     let best = recommended(&i.ask);
     for (n, o) in i.ask.options.iter().enumerate() {
+        let o = &flat(o);
         let (label, detail) = parts(o);
         let bold = if best == Some(n) {
             Style::new().bold()
@@ -307,7 +308,7 @@ pub(super) fn reading(
     if let Some(r) = &i.ask.recommendation
         && best.is_none()
     {
-        add(&mut l, Line::raw(format!("Recommended: {r}")), 0);
+        add(&mut l, Line::raw(flat(&format!("Recommended: {r}"))), 0);
     }
     if whole && is_open(i) {
         gap(&mut l);
@@ -315,7 +316,7 @@ pub(super) fn reading(
     }
     if whole && let Some(why) = why_you(&i.ask) {
         gap(&mut l);
-        add(&mut l, Line::raw(why), 0);
+        add(&mut l, Line::raw(flat(&why)), 0);
     }
     let given = match (&i.pending, &i.answer) {
         (Some(p), _) => Some((p.at, &p.answer)),
@@ -326,7 +327,7 @@ pub(super) fn reading(
         gap(&mut l);
         add(
             &mut l,
-            Line::raw(format!("{ANSWERED} {} ago: {answer}", age(now, at))),
+            Line::raw(flat(&format!("{ANSWERED} {} ago: {answer}", age(now, at)))),
             0,
         );
     }
@@ -354,7 +355,7 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             let word = Some(word(i)).filter(|w| *w != ANSWERED).unwrap_or("");
             let style = if word == BLOCKS { waits() } else { dim() };
             Row::new(vec![
-                Cell::from(cut(&i.ask.question.replace('\n', " "), room)),
+                Cell::from(cut(&i.ask.question, room)),
                 Cell::from(cut(short(&i.ask.by), 16)),
                 Cell::from(age(now, i.ask.since)),
                 Cell::from(word).style(style),
@@ -375,8 +376,9 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
         };
         let mut l = Vec::new();
         // The row has cut it, so it is whole here.
-        if cut(&i.ask.question, room) != i.ask.question || i.ask.question.contains('\n') {
-            let whole = Line::styled(i.ask.question.replace('\n', " "), Style::new().bold());
+        let question = flat(&i.ask.question);
+        if cut(&question, room) != question {
+            let whole = Line::styled(question, Style::new().bold());
             l.extend(wrap(&whole, width as usize, 0));
         }
         l.extend(reading(

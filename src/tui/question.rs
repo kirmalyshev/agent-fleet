@@ -2,10 +2,10 @@
 //! `y` only, and at most once.
 
 use super::*;
-use crate::state::InboxItem;
+use crate::state::{Ask, InboxItem};
 
-/// What words are typed for.
-#[derive(Clone, Debug, PartialEq)]
+/// What words are typed for. They belong to it: a field never opens with the words of another.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum For {
     /// An answer of their own.
     Own,
@@ -14,6 +14,9 @@ pub(super) enum For {
     /// The approval `A` gives.
     Approval,
 }
+
+/// The words typed for one question and not sent, each with what they were typed for.
+pub(super) type Words = BTreeMap<For, String>;
 
 /// An answer as it goes to the hub.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,8 +87,7 @@ pub(super) struct Open {
     pub(super) scroll: usize,
     /// How far it can scroll, as last drawn.
     last: std::cell::Cell<usize>,
-    /// The words typed so far.
-    pub(super) words: String,
+    pub(super) words: Words,
     /// Why the last answer did not go out.
     pub(super) refused: Option<Unsent>,
 }
@@ -115,7 +117,7 @@ impl Open {
     }
 }
 
-/// Opens `item`, with the words left in its field before.
+/// Opens `item`, with the words left in its fields before.
 pub(super) fn open(app: &mut App, item: InboxItem) {
     let words = app.drafts.remove(&item.id).unwrap_or_default();
     app.note = None;
@@ -132,7 +134,7 @@ pub(super) fn open(app: &mut App, item: InboxItem) {
 /// Back to the list, on this question; words not sent are kept for it.
 fn close(app: &mut App) -> Option<String> {
     let o = app.open.take()?;
-    if !o.words.trim().is_empty() && !matches!(o.step, Step::Sent(_)) {
+    if !o.words.is_empty() {
         app.drafts.insert(o.item.id.clone(), o.words);
     }
     if !app.choose(Tab::Inbox, &o.item.id) {
@@ -187,7 +189,7 @@ fn settled(app: &App, o: &Open) -> Option<String> {
         return Some("this question no longer waits for you.".into());
     };
     let given = (i.pending.as_ref().map(|p| &p.answer)).or(i.answer.as_ref().map(|a| &a.answer))?;
-    let given = parts(given).0;
+    let given = named(&i.ask, given);
     Some(format!("this question is already answered: “{given}”."))
 }
 
@@ -224,6 +226,8 @@ pub(super) fn key(app: &mut App, code: KeyCode) {
     match (&o.step, code) {
         // Nothing but its end moves an answer under way.
         (Step::Sending(_), _) => {}
+        // What is not on the screen is not sent.
+        (Step::Asking(_), KeyCode::Char('y')) if !asked_whole(app, o) => {}
         (Step::Asking(_), KeyCode::Char('y')) => {
             let settled = settled(app, o).is_some();
             let o = app.open.as_mut().expect("open above");
@@ -246,12 +250,13 @@ pub(super) fn key(app: &mut App, code: KeyCode) {
 }
 
 fn write(o: &mut Open, code: KeyCode, what: For) {
+    let typed = o.words.entry(what.clone()).or_default();
     match code {
         KeyCode::Esc => {
             o.go(Move::No);
         }
-        KeyCode::Enter if !o.words.trim().is_empty() => {
-            let words = o.words.trim();
+        KeyCode::Enter if !typed.trim().is_empty() => {
+            let words = typed.trim();
             let text = match &what {
                 For::Option(option) => format!("{option} — {words}"),
                 For::Own | For::Approval => words.to_string(),
@@ -263,9 +268,9 @@ fn write(o: &mut Open, code: KeyCode, what: For) {
             }));
         }
         KeyCode::Backspace => {
-            o.words.pop();
+            typed.pop();
         }
-        KeyCode::Char(c) => o.words.push(c),
+        KeyCode::Char(c) => typed.push(c),
         _ => {}
     }
 }
@@ -322,7 +327,11 @@ pub(super) fn paste(app: &mut App, text: &str) {
     let text = text.replace("\r\n", "\n").replace(['\r', '\n'], " ");
     match (&mut app.mode, &mut app.open) {
         (Mode::Input(_, buf), _) => buf.push_str(&text),
-        (Mode::Normal, Some(o)) if matches!(o.step, Step::Writing(_)) => o.words.push_str(&text),
+        (Mode::Normal, Some(o)) => {
+            if let Step::Writing(what) = &o.step {
+                o.words.entry(what.clone()).or_default().push_str(&text);
+            }
+        }
         _ => {}
     }
 }
@@ -394,38 +403,61 @@ fn unsent(app: &App, o: &Open, why: &Unsent) -> String {
     }
 }
 
+/// How an answer is named: by its label, or whole where another option has the same label.
+fn named<'a>(ask: &Ask, answer: &'a str) -> &'a str {
+    let label = parts(answer).0;
+    let like = ask.options.iter().filter(|o| parts(o).0 == label);
+    if like.count() > 1 { answer } else { label }
+}
+
+/// Whether the line that asks back has room on the screen as last drawn.
+fn asked_whole(app: &App, o: &Open) -> bool {
+    (app.screen.get()).is_none_or(|(w, h)| said(app, o, w as usize).len() <= h as usize)
+}
+
+/// `status` in the lines it takes.
+fn said(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
+    let lines = status(app, o, width);
+    lines.iter().flat_map(|l| wrap(l, width, 0)).collect()
+}
+
 /// What stands above the keys: what was refused, what is typed or asked back, what became of it.
+/// Under `tui --all` each begins with the instance it goes to.
 fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
+    let on = app.label_at(app.on);
     let mut out: Vec<Line> = Vec::new();
     if let Some(why) = &o.refused {
-        out.push(Line::styled(unsent(app, o, why), waits()));
+        out.push(Line::styled(
+            flat(&format!("{on}{}", unsent(app, o, why))),
+            waits(),
+        ));
     }
     let to = receiver(&app.state, &o.item);
     match &o.step {
         Step::Reading => {}
         Step::Writing(what) => {
             let head = match what {
-                For::Option(o) => format!("{}: ", parts(o).0),
+                For::Option(option) => format!("{}: ", named(&o.item.ask, option)),
                 For::Own => "Your words: ".into(),
                 For::Approval => "Approve: ".into(),
             };
             out.push(Line::from(vec![
-                Span::styled(head, Style::new().bold()),
-                Span::raw(o.words.clone()),
+                Span::styled(flat(&format!("{on}{head}")), Style::new().bold()),
+                Span::raw(o.words.get(what).cloned().unwrap_or_default()),
                 Span::styled("█", dim()),
             ]));
         }
         Step::Asking(a) => {
-            // A picked one is on the screen whole; typed words are read here once more.
+            // Typed words are read here once more.
             let said = match a.typed {
-                None => parts(&a.text).0,
+                None => named(&o.item.ask, &a.text),
                 Some(_) => &a.text,
             };
             let ask = match a.approves() {
-                true => format!("Approve, and tell {to} “{said}”?   "),
-                false => format!("Send “{said}” to {to}?   "),
+                true => format!("{on}Approve, and tell {to} “{said}”?   "),
+                false => format!("{on}Send “{said}” to {to}?   "),
             };
-            let ask = Span::styled(ask, waits());
+            let ask = Span::styled(flat(&ask), waits());
             let line = |no| {
                 let yes = if a.approves() { "approve" } else { "send" };
                 let keys = keys_line(&[("y", yes), no]);
@@ -437,8 +469,11 @@ fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
                 false => line(("any other key:", "no")),
             });
         }
-        Step::Sending(_) => out.push(Line::raw(format!("Sending to {to} …"))),
-        Step::Sent(_) => out.push(Line::styled(format!("Sent to {to}."), Style::new().bold())),
+        Step::Sending(_) => out.push(Line::raw(format!("{on}Sending to {to} …"))),
+        Step::Sent(_) => out.push(Line::styled(
+            format!("{on}Sent to {to}."),
+            Style::new().bold(),
+        )),
     }
     let quiet = out.is_empty() || matches!(o.step, Step::Sent(_));
     let note = app.fresh_note().filter(|_| quiet);
@@ -468,23 +503,35 @@ fn keys_of(app: &App, o: &Open, width: usize) -> Line<'static> {
 pub(super) fn draw_open(f: &mut Frame, app: &App, o: &Open, on: &str, now: DateTime<Utc>) {
     let area = f.area();
     let width = area.width as usize;
-    let mut foot = vec![Line::styled("─".repeat(width), dim())];
-    let said: Vec<Line> = (status(app, o, width).iter())
-        .flat_map(|l| wrap(l, width, 0))
-        .collect();
-    // The end of a long text is where the person writes.
-    let most = (area.height as usize / 2).max(3);
-    foot.extend(said.iter().skip(said.len().saturating_sub(most)).cloned());
-    if said.is_empty() || !matches!(o.step, Step::Asking(_) | Step::Sending(_)) {
-        if !said.is_empty() {
-            foot.push(Line::raw(""));
+    let rows = area.height as usize;
+    let mut foot = said(app, o, width);
+    match o.step {
+        // Whole or not at all: `y` sends only what can be read here.
+        Step::Asking(_) if !asked_whole(app, o) => {
+            let small = Line::styled("Too small a window to ask back.", waits());
+            foot = wrap(&small, width, 0);
         }
-        foot.push(keys_of(app, o, width));
+        Step::Asking(_) | Step::Sending(_) => {}
+        _ => {
+            // The end of a long text is where the person writes.
+            let most = (rows / 2).max(3);
+            foot.drain(..foot.len().saturating_sub(most));
+            if !foot.is_empty() && foot.len() + 2 < rows {
+                foot.push(Line::raw(""));
+            }
+            foot.push(keys_of(app, o, width));
+        }
     }
+    if foot.len() < rows {
+        foot.insert(0, Line::styled("─".repeat(width), dim()));
+    }
+    // The question gives way to it, then the title.
+    let low = foot.len().min(rows);
+    let top = (rows - low).min(2);
     let [head, body, low] = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Min(3),
-        Constraint::Length(foot.len() as u16),
+        Constraint::Length(top as u16),
+        Constraint::Length((rows - low - top) as u16),
+        Constraint::Length(low as u16),
     ])
     .areas(area);
     let (all, at) = place(&app.state, &o.item.id);

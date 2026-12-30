@@ -218,7 +218,7 @@ impl GoalAsk {
             Wants::Wait(..) => ": waits for you",
             Wants::Start => ": start it?",
         };
-        let text = self.text.replace('\n', " ");
+        let text = flat(&self.text);
         let room = room.saturating_sub(end.chars().count());
         cut(open_end(&text), room) + end
     }
@@ -237,23 +237,23 @@ impl GoalAsk {
         let by = self.by.as_deref().map_or("Its lead", short);
         let mut l = Vec::new();
         if !named {
-            l.push(Line::styled(self.text.clone(), Style::new().bold()));
+            l.push(Line::styled(flat(&self.text), Style::new().bold()));
         }
         l.extend(known_line(&self.known));
         match &self.wants {
             Wants::Close(why) => {
                 l.push(Line::raw(format!("Is it reached? {by} says yes.")));
-                l.extend(why.iter().map(|w| Line::raw(format!("- {w}"))));
+                l.extend(why.iter().map(|w| Line::raw(flat(&format!("- {w}")))));
             }
             Wants::Change(text, why) => {
-                l.push(Line::raw(format!(
+                l.push(Line::raw(flat(&format!(
                     "Change it? {by} asks for new words: “{text}”"
-                )));
-                l.push(Line::raw(format!("Why: {why}")));
+                ))));
+                l.push(Line::raw(flat(&format!("Why: {why}"))));
             }
             Wants::Wait(what, pr) => {
                 let pr = pr.as_ref().map_or(String::new(), |pr| format!(" ({pr})"));
-                l.push(Line::raw(format!("Waits for you: {what}{pr}")));
+                l.push(Line::raw(flat(&format!("Waits for you: {what}{pr}"))));
             }
             Wants::Start => l.push(Line::raw(format!(
                 "A new goal, written by {by}. Nobody works for it until you say yes."
@@ -270,7 +270,7 @@ impl GoalAsk {
 
 fn known_line(known: &Option<String>) -> Option<Line<'static>> {
     let known = known.as_ref().filter(|k| !k.trim().is_empty())?;
-    Some(Line::raw(format!("Reached when: {known}")))
+    Some(Line::raw(flat(&format!("Reached when: {known}"))))
 }
 
 /// The columns beside the goal's text, as wide as what is in them.
@@ -297,7 +297,7 @@ pub(super) fn goals(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             let lead = Cell::from(cut(&lead, columns[0] as usize)).style(g.lead.style());
             let moved = Cell::from(age(now, g.moved)).style(g.moved_style());
             Row::new(vec![
-                Cell::from(cut(&g.text.replace('\n', " "), room)),
+                Cell::from(cut(&g.text, room)),
                 lead,
                 Cell::from(g.done_word()),
                 moved,
@@ -317,7 +317,7 @@ pub(super) fn goals(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
 }
 
 fn about_goal(g: &GoalRow, now: DateTime<Utc>) -> Vec<Line<'static>> {
-    let mut l = vec![Line::styled(g.text.clone(), Style::new().bold())];
+    let mut l = vec![Line::styled(flat(&g.text), Style::new().bold())];
     l.extend(known_line(&g.known));
     let mut said: Vec<Span> = Vec::new();
     if g.waits > 0 {
@@ -362,11 +362,11 @@ fn about_goal(g: &GoalRow, now: DateTime<Utc>) -> Vec<Line<'static>> {
     }
     if let Some(s) = &g.said {
         let who = short(&s.by);
-        l.push(Line::raw(format!(
+        l.push(Line::raw(flat(&format!(
             "{who}, {} ago: “{}”",
             age(now, s.at),
             s.text
-        )));
+        ))));
     }
     l
 }
@@ -381,7 +381,7 @@ pub(super) fn goals_below(app: &App, now: DateTime<Utc>, width: usize) -> Vec<Li
     let room = width.saturating_sub(lead + done + moved + 6);
     let mut l = vec![Line::styled("  Goals", Style::new().bold())];
     l.extend(all.iter().map(|g| {
-        let text = cut(&g.text.replace('\n', " "), room);
+        let text = cut(&g.text, room);
         let text = text.clone() + &" ".repeat(room.saturating_sub(Span::raw(text).width()));
         let who = cut(&g.lead.word(now), lead);
         Line::from(vec![

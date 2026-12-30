@@ -4,10 +4,16 @@ use super::goals::with_goals;
 use super::inbox::step;
 use super::inbox::*;
 use super::*;
-use question::Step as At;
+use question::{For, Step as At};
 
 fn note(app: &App) -> &str {
     app.fresh_note().unwrap_or_default()
+}
+
+fn words(all: &[(For, &str)]) -> question::Words {
+    all.iter()
+        .map(|(f, w)| (f.clone(), w.to_string()))
+        .collect()
 }
 
 /// Every key on every list: it goes there, or says in a sentence that there is nothing.
@@ -116,29 +122,28 @@ async fn an_open_question_and_its_words_wait_for_the_way_back() {
     // While one writes, the four are letters.
     keys(&mut app, &hub, "gpto").await;
     let o = app.open.as_ref().unwrap();
-    assert!(o.words == "gpto" && matches!(o.step, At::Writing(_)));
-    keys(&mut app, &hub, "⎋").await;
+    assert!(o.words == words(&[(For::Own, "gpto")]) && matches!(o.step, At::Writing(_)));
+    // Each field has its own words on the way back.
+    keys(&mut app, &hub, "⎋Ayes⎋").await;
+    let both = words(&[(For::Own, "gpto"), (For::Approval, "yes")]);
     for (there, tab) in [("g", Tab::Goals), ("t", Tab::Tasks)] {
         keys(&mut app, &hub, there).await;
         assert!(app.open.is_none() && app.tab == tab, "{there}");
         refresh(&mut app, &hub).await;
         keys(&mut app, &hub, "⎋").await;
         let o = app.open.as_ref().expect("the question again");
-        assert_eq!(
-            (o.item.ask.question.as_str(), o.words.as_str()),
-            (PLAN, "gpto")
-        );
+        assert_eq!((o.item.ask.question.as_str(), &o.words), (PLAN, &both));
         assert_eq!(o.step, At::Reading);
     }
     // Through its own goal's questions into the same one, and by a number out of it all.
     keys(&mut app, &hub, "g⏎⏎").await;
-    assert_eq!(app.open.as_ref().unwrap().words, "gpto");
+    assert_eq!(app.open.as_ref().unwrap().words, both);
     keys(&mut app, &hub, "g1").await;
     assert!(app.back.is_empty());
     let plan = id_of(&app.state, PLAN);
     assert!(app.choose(Tab::Inbox, &plan));
     keys(&mut app, &hub, "⏎").await;
-    assert_eq!(app.open.as_ref().unwrap().words, "gpto");
+    assert_eq!(app.open.as_ref().unwrap().words, both);
     // Asked back, a letter is still "any other key": nothing goes out and nothing is left.
     keys(&mut app, &hub, "1g").await;
     assert_eq!(step(&app), &At::Reading);
@@ -261,7 +266,7 @@ async fn an_agent_says_what_holds_it_up() {
         let mut s = hub[0].state.lock().unwrap();
         for (task, what) in [
             (Some("task:shop/11"), "the card terminal is not here"),
-            (None, "the night build"),
+            (None, "the night\nbuild"),
         ] {
             let raised = Known::BlockerRaised(BlockerRaised {
                 what: what.into(),
@@ -323,7 +328,7 @@ async fn an_answer_on_the_list_of_one_goal_stays_with_it() {
     app.tab = Tab::Goals;
     assert!(app.choose(Tab::Goals, "goal:one-page"));
     keys(&mut app, &hub, "⏎A").await;
-    assert_eq!(*step(&app), At::Writing(question::For::Approval));
+    assert_eq!(*step(&app), At::Writing(For::Approval));
     keys(&mut app, &hub, "yes⏎y").await;
     send(&mut app, &hub).await;
     keys(&mut app, &hub, "⎋").await;

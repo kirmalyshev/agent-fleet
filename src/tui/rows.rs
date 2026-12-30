@@ -78,10 +78,10 @@ fn held_up(s: &State, id: &str, a: &crate::state::Agent) -> Vec<Line<'static>> {
             .filter_map(|(task, t)| Some(format!("Blocked: {}", s.why_blocked(task, t)?)));
         l.extend(own);
         let asked = (s.asks.values().filter_map(|q| q.open())).filter(|q| q.by == id);
-        l.extend(asked.map(|q| format!("Waits for an answer: {}", q.question.replace('\n', " "))));
+        l.extend(asked.map(|q| format!("Waits for an answer: {}", q.question)));
         l.extend(s.wait_of(id).map(|b| format!("Waits for: {}", b.what)));
     }
-    l.into_iter().map(|t| Line::styled(t, waits())).collect()
+    l.iter().map(|t| Line::styled(flat(t), waits())).collect()
 }
 
 pub(super) fn agents(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
