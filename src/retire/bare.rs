@@ -277,7 +277,9 @@ pub(super) mod tests {
     /// Writes `line` to the shell of `h` and waits until `seen` holds of it.
     pub(crate) fn tell(h: &mut Held, line: &str, seen: impl Fn(&crate::scan::Procs, u32) -> bool) {
         writeln!(h.child.stdin.as_mut().unwrap(), "{line}").unwrap();
-        for _ in 0..500 {
+        // Bounded by time: one read of the process table takes long on some systems.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < end {
             if seen(&crate::scan::Procs::read(), h.child.id()) {
                 return;
             }
@@ -293,10 +295,10 @@ pub(super) mod tests {
     }
 
     pub(crate) fn leave_the_tree(h: &mut Held) {
-        let wt = h.child.id();
-        let was = crate::scan::Procs::read().0.get(&wt).unwrap().cwd.clone();
-        tell(h, "cd /", move |p, shell| {
-            p.0.get(&shell).is_some_and(|s| s.cwd != was)
+        // Asked of the one process: the table of `Procs::read` holds no folder on macOS.
+        let was = crate::platform::cwd(h.child.id()).expect("the folder of the shell is readable");
+        tell(h, "cd /", move |_, shell| {
+            crate::platform::cwd(shell).is_some_and(|now| now != was)
         });
     }
 
