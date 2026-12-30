@@ -103,17 +103,22 @@ impl RulesRead {
     }
 }
 
-/// The projects to ask for now: none while another tab is shown.
+/// The projects to ask for now: a new one at once, none while another tab is shown.
 pub(super) fn to_ask(app: &mut App) -> Vec<String> {
     let due = app.rules.at.is_none_or(|at| at.elapsed() >= AGAIN);
-    if app.tab != Tab::Rules || !due || app.goals.projects.is_empty() {
+    if app.tab != Tab::Rules {
         return Vec::new();
     }
-    app.rules.at = Some(Instant::now());
-    let asked = |p: &&String| !app.rules.asking.contains(p);
-    let new: Vec<String> = app.goals.projects.iter().filter(asked).cloned().collect();
-    app.rules.asking.extend(new.iter().cloned());
-    new
+    if due {
+        app.rules.at = Some(Instant::now());
+    }
+    let read = &app.rules;
+    let wanted = |p: &&String| {
+        !read.asking.contains(p) && (due || !read.by_project.contains_key(p.as_str()))
+    };
+    let ask: Vec<String> = app.goals.projects.iter().filter(wanted).cloned().collect();
+    app.rules.asking.extend(ask.iter().cloned());
+    ask
 }
 
 /// Takes in what the hub said of `project`.

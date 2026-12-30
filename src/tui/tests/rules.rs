@@ -79,6 +79,9 @@ async fn each_project_has_its_row_in_the_boards_order_and_is_asked_for_itself() 
     let shown = flat_screen(&app, &hub);
     assert!(shown.contains(&format!("Cannot be read: {why}")), "{shown}");
     assert!(shown.contains("You, for what a user sees"), "{shown}");
+    // A new project does not wait for the ten seconds of the others.
+    app.goals.projects.push("new".into());
+    assert_eq!(to_ask(&mut app), ["new"]);
     // Nothing is asked from another tab.
     app.rules.again();
     keys(&mut app, &hub, "4").await;
