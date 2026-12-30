@@ -385,6 +385,17 @@ pub(crate) fn prove_landed(
     now: SystemTime,
     landed: &[String],
 ) -> Result<Proof, String> {
+    prove_saved(tree, now, landed, &|_| Some(false))
+}
+
+/// [`prove_landed`] where a HEAD on no remote of the tree may be `saved` in another repository
+/// (#2882); `None`: that one did not answer.
+pub(crate) fn prove_saved(
+    tree: &Path,
+    now: SystemTime,
+    landed: &[String],
+    saved: &dyn Fn(&str) -> Option<bool>,
+) -> Result<Proof, String> {
     if crate::sweep::kept_by_name(tree) {
         return Err(format!("{}: a `keep` holds it", tree.display()));
     }
@@ -398,8 +409,23 @@ pub(crate) fn prove_landed(
     });
     let ahead =
         text(tree, &["rev-list", "--count", "HEAD", "--not", "--remotes"]).map_err(unread)?;
-    if stopped || ahead != "0" {
-        return Err(holds_work(tree));
+    if stopped {
+        return Err(format!(
+            "{}: a rebase or bisect in progress",
+            holds_work(tree)
+        ));
+    }
+    if ahead != "0" {
+        let silent = match saved(&tip) {
+            Some(true) => None,
+            Some(false) => Some(String::new()),
+            None => Some(format!("; {}", crate::retire::reviewed::SILENT)),
+        };
+        if let Some(silent) = silent {
+            let s = if ahead == "1" { "" } else { "s" };
+            let work = holds_work(tree);
+            return Err(format!("{work}: {ahead} commit{s} on no remote{silent}"));
+        }
     }
     let landed = here(tree, landed.to_vec())?;
     let Listing {

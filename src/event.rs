@@ -1131,6 +1131,8 @@ pub enum TellKind {
     Orphan,
     Unread,
     StillWaiting,
+    /// #2967: the hub's word to the sender of a question that nobody answered.
+    Unanswered,
     Unblocked,
     Deadletter,
     TellDigest,
@@ -1211,6 +1213,7 @@ impl TellKind {
             | Self::Orphan
             | Self::Unread
             | Self::StillWaiting
+            | Self::Unanswered
             | Self::Unblocked
             | Self::Deadletter
             | Self::TellDigest
@@ -1238,7 +1241,7 @@ impl TellKind {
     }
 
     /// Every named kind and its wire spelling.
-    pub const NAMED: [(TellKind, &'static str); 55] = [
+    pub const NAMED: [(TellKind, &'static str); 56] = [
         (Self::Ready, "READY"),
         (Self::Done, "DONE"),
         (Self::Merged, "MERGED"),
@@ -1266,6 +1269,7 @@ impl TellKind {
         (Self::Orphan, "ORPHAN"),
         (Self::Unread, "UNREAD"),
         (Self::StillWaiting, "STILL-WAITING"),
+        (Self::Unanswered, "UNANSWERED"),
         (Self::Unblocked, "UNBLOCKED"),
         (Self::Deadletter, "DEADLETTER"),
         (Self::TellDigest, "TELL-DIGEST"),
@@ -2372,6 +2376,31 @@ pub struct AskRaised {
     /// Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<String>,
+    /// The one option that is a yes to merges, and to which (#2898). `State::refuses_merge_yes`
+    /// says which mark the hub takes. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_yes: Option<MergeYes>,
+}
+
+/// What a merge card's yes is: `option`, pressed as it is written, approves each of `merges` at
+/// exactly its head. Any other answer, the option with a note included, approves none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeYes {
+    /// The text of one of the card's options.
+    pub option: String,
+    pub merges: Vec<MergeAsked>,
+}
+
+/// One merge the operator is asked for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeAsked {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    /// The full head, 40 hex: the yes is of this one.
+    pub head: String,
 }
 
 /// The answer to the `ask.raised` named by `re`: the operator's, given on the board, or, for a
@@ -2476,6 +2505,10 @@ pub struct MsgSent {
     /// A broadcast: every recipient's `msg.sent` shares this id (`agent-fleet broadcast`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// By when its sender needs the answer (#2967). Read, not written yet: an older binary
+    /// refuses the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_by: Option<DateTime<Utc>>,
 }
 
 /// The `msg.sent` named by `re` reached the agent, which then turned `observed`.
@@ -2832,7 +2865,7 @@ pub struct AgentSignal {
     /// The agent program, e.g. `claude`; a plain string, so a new program needs no schema change.
     pub program: String,
     /// What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,
-    /// `question`, `asked` (the tool a permission is asked for), `sandbox` (why it has none; no `detail`: it has one), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,
+    /// `question`, `asked` (the tool a permission is asked for), `sandbox` (why it has none; no `detail`: it has one), `unguarded` (it asks nothing and has no guard), `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,
     /// `turn_end`.
     pub signal: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3235,10 +3268,28 @@ pub enum MergeWait {
     /// The gate of another PR runs.
     Gate {
         pr: u64,
+        /// This merge's place in the line for the gate, 1 the next (#2979). Read by every
+        /// reader; no host writes it yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<u32>,
+        /// When this merge was asked for, which its place goes by. As `place`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<DateTime<Utc>>,
     },
     Other {
         text: String,
     },
+}
+
+impl MergeWait {
+    /// The gate of `pr` runs, with no word of the line behind it.
+    pub(crate) fn gate(pr: u64) -> Self {
+        Self::Gate {
+            pr,
+            place: None,
+            since: None,
+        }
+    }
 }
 
 impl std::fmt::Display for MergeWait {
@@ -3249,7 +3300,7 @@ impl std::fmt::Display for MergeWait {
                 "a self-update of its host to {} goes first",
                 target.chars().take(12).collect::<String>()
             ),
-            Self::Gate { pr } => write!(f, "the merge gate of #{pr} runs first"),
+            Self::Gate { pr, .. } => write!(f, "the merge gate of #{pr} runs first"),
             Self::Other { text } => f.write_str(text),
         }
     }
@@ -4635,6 +4686,30 @@ mod tests {
         assert_eq!(serde_json::to_value(&stats).unwrap(), new);
     }
 
+    /// #2979: the place in the line for the gate is read before any host writes it.
+    #[test]
+    fn a_merges_wait_reads_with_and_without_its_place_and_is_written_without() {
+        let old = serde_json::json!({"why": {"kind": "gate", "pr": 6}});
+        let read: MergeWaiting = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(read.why, MergeWait::gate(6));
+        assert_eq!(serde_json::to_value(&read).unwrap(), old);
+        let new = serde_json::json!({"why": {"kind": "gate", "pr": 6, "place": 2,
+            "since": "2026-01-01T07:20:00Z"}});
+        let read: MergeWaiting = serde_json::from_value(new.clone()).unwrap();
+        assert!(matches!(
+            read.why,
+            MergeWait::Gate {
+                pr: 6,
+                place: Some(2),
+                since: Some(_)
+            }
+        ));
+        assert_eq!(read.why.to_string(), MergeWait::gate(6).to_string());
+        assert_eq!(serde_json::to_value(&read).unwrap(), new);
+        let odd = serde_json::json!({"why": {"kind": "gate", "pr": 6, "places": 2}});
+        assert!(serde_json::from_value::<MergeWaiting>(odd).is_err());
+    }
+
     #[test]
     fn a_blocker_reads_the_old_shape_and_wake_at_stays_absent_when_unset() {
         let old: BlockerRaised =
@@ -4739,6 +4814,7 @@ mod tests {
                     text: "t".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             );
             parse_strict(&serde_json::to_value(e).unwrap())

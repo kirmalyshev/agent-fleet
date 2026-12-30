@@ -40,12 +40,19 @@ pub struct Ask {
     /// `ask.raised`'s `passes` (#1750).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<String>,
+    /// `ask.raised`'s `merge_yes` (#2898).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_yes: Option<crate::event::MergeYes>,
     /// How far the reminders of the one it waits on are (#1750, #2823).
     #[serde(flatten, default, with = "reminder_wire")]
     #[schemars(with = "reminder_wire::Wire")]
     pub reminder: Reminder,
     pub since: DateTime<Utc>,
 }
+
+/// What the hub's refusal of a withdrawal without words says of a card whose answer is in its
+/// Undo time; a host reads it as "later".
+pub const BEING_ANSWERED: &str = "is being answered: retry in a few seconds";
 
 /// The host's `--waiting-min` when not set, in minutes: the term of a reminder. The hub, which
 /// does not know a host's flag, reads it too.
@@ -484,6 +491,8 @@ impl AskState {
                 claimed_to: Vec::new(),
             })),
             (
+                // Pending without words too: the hub refuses to write one ([`BEING_ANSWERED`]), but a
+                // log that has it already must fold as it always did.
                 AskState::Open(ask)
                 | AskState::Passed(Passed { ask, .. })
                 | AskState::Pending(Pending { ask, .. }),
@@ -654,21 +663,62 @@ pub mod ask_wire {
 const UNKNOWN_PR_KEPT: chrono::Duration = chrono::Duration::days(30);
 
 impl State {
+    /// The closed asks whose time in the state is up at `now`. On a merge card a word that holds
+    /// stays past its own time while a yes to the same pull request, not newer than it, stands
+    /// (#2898): without the word that yes would count again. A yes is kept by no other card, so
+    /// no two keep each other.
+    pub(super) fn asks_to_forget(&self, now: DateTime<Utc>) -> Vec<String> {
+        let is_over = |a: &AskState| {
+            let (ask, since) = match a {
+                AskState::Answered(a) => (&a.ask, a.acked.unwrap_or(a.at)),
+                AskState::Withdrawn(w) if w.answer.is_some() => (&w.ask, w.at),
+                AskState::Withdrawn(w) => return now - w.at > ANSWER_KEPT,
+                AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => return false,
+            };
+            // The age first: this runs on every event.
+            let age = now - since;
+            age > ANSWER_KEPT && (self.answer_kept_for(ask)).is_some_and(|kept| age > kept)
+        };
+        let mut over: Vec<(&String, &AskState)> =
+            self.asks.iter().filter(|(_, a)| is_over(a)).collect();
+        if over
+            .iter()
+            .any(|(_, a)| !self.merge_prs(a.ask()).is_empty())
+        {
+            let yeses: Vec<(DateTime<Utc>, Vec<String>)> = (self.asks.iter())
+                .filter(|(id, _)| !over.iter().any(|(gone, _)| gone == id))
+                .filter_map(|(_, a)| Some((a.merge_yes_at()?, self.merge_prs(a.ask()))))
+                .collect();
+            over.retain(|(_, a)| {
+                let prs = self.merge_prs(a.ask());
+                !a.merge_word().is_some_and(|(at, word)| {
+                    word != MergeWord::Yes
+                        && (yeses.iter())
+                            .any(|(yes, of)| *yes <= at && of.iter().any(|pr| prs.contains(pr)))
+                })
+            });
+        }
+        over.into_iter().map(|(id, _)| id.clone()).collect()
+    }
+
     /// How long the answer of `ask` stays once read; `None`: as long as its pull request has not
     /// ended. Longer than `ANSWER_KEPT` for a merge card alone, so that a no is not forgotten
     /// (#2823).
     pub(super) fn answer_kept_for(&self, ask: &Ask) -> Option<chrono::Duration> {
-        let rule = ask.rule.as_deref().map(str::trim).unwrap_or_default();
-        let Some(reference) = ask
-            .reference
-            .as_deref()
-            .filter(|_| rule.eq_ignore_ascii_case("merge approval"))
-        else {
+        if !is_merge_approval(ask.rule.as_deref()) {
             return Some(ANSWER_KEPT);
-        };
-        let Some((repo, pr)) = self.referred_pr(reference) else {
-            return Some(ANSWER_KEPT);
-        };
+        }
+        let marked = ask.merge_yes.iter().flat_map(|m| &m.merges);
+        let mut prs: Vec<(&str, u64)> = marked.map(|m| (m.repo.as_str(), m.pr)).collect();
+        prs.extend(ask.reference.as_deref().and_then(|r| self.referred_pr(r)));
+        // As long as the one that needs it longest: one card may ask for several merges.
+        prs.into_iter()
+            .map(|(repo, pr)| self.pr_kept_for(repo, pr))
+            .try_fold(ANSWER_KEPT, |longest, kept| Some(longest.max(kept?)))
+    }
+
+    /// [`Self::answer_kept_for`] of one pull request a merge card asks for.
+    fn pr_kept_for(&self, repo: &str, pr: u64) -> Option<chrono::Duration> {
         let key = Self::verdict_key(repo, pr);
         if let Some(lifecycle) = self.prs.get(&key) {
             return match lifecycle {
@@ -1085,7 +1135,7 @@ impl State {
     /// Whether the term of a reminder to `to` is over. It begins when the tell that carries the
     /// question was delivered, or at `from` where no tell is known, and begins again when a turn
     /// of `to` ends. Three terms after `from` it is over whatever the tell and the turn say.
-    fn term_over(
+    pub(super) fn term_over(
         &self,
         tell: Option<&str>,
         from: DateTime<Utc>,
@@ -1121,17 +1171,38 @@ impl State {
         }
     }
 
-    /// The question that the tell `d` puts to somebody: `agent-fleet ask` names it as the ref,
-    /// `tell <x> ASK` only in the words of [`how_to_answer`].
-    pub(super) fn ask_carried<'a>(&self, d: &'a crate::event::MsgSent) -> Option<&'a str> {
+    /// The open question that the tell `d` of `by` puts to its recipient: `agent-fleet ask` names
+    /// it as the ref, `tell <x> ASK` only in the words of [`how_to_answer`]. One that `by` did not
+    /// raise, or that is not for the recipient, is only talked about (#2967): a lead that asks the
+    /// coordinator about its agent's ask names that one as the ref and its own in the words.
+    pub(super) fn ask_carried<'a>(
+        &self,
+        by: &str,
+        d: &'a crate::event::MsgSent,
+    ) -> Option<&'a str> {
         if d.kind != "ASK" {
             return None;
         }
-        if self.asks.contains_key(&d.reference) {
-            return Some(&d.reference);
-        }
-        let (_, tail) = d.text.rsplit_once("[ask ")?;
-        tail.split_once(':').map(|(id, _)| id)
+        let name = |id: &str| self.running_now(self.recipient(id).unwrap_or(id));
+        let to = name(&d.to);
+        let put = |id: &str| {
+            matches!(self.asks.get(id), Some(AskState::Open(a))
+                if name(&a.by) == name(by)
+                    && (self.asked_of(a).is_some_and(|x| name(x) == to)
+                        || self.answerer(a).as_ref() == Some(&to)
+                        // `agent-fleet ask` goes to the coordinator when the addressee is not
+                        // up, also past a project lead that waits on it then.
+                        || self.coordinator() == Some(to.as_str())
+                            && (self.asked_of(a))
+                                .is_some_and(|x| !self.agents.contains_key(&name(x)))))
+        };
+        let quoted = (d.text.rsplit_once("[ask "))
+            .and_then(|(_, tail)| tail.split_once(':'))
+            .map(|(id, _)| id);
+        [Some(d.reference.as_str()), quoted]
+            .into_iter()
+            .flatten()
+            .find(|id| put(id))
     }
 
     /// A host rang `to` about `ask` by the tell `tell`.
@@ -1512,6 +1583,7 @@ impl State {
                         why: d.why.clone(),
                         addressee: d.addressee.clone(),
                         passes: d.passes.clone(),
+                        merge_yes: d.merge_yes.clone(),
                         reminder: Reminder::default(),
                         since: ts,
                     }),
@@ -1684,6 +1756,7 @@ mod tests {
         AskRaised {
             addressee: None,
             passes: vec![],
+            merge_yes: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -1758,6 +1831,7 @@ mod tests {
                     text: "t".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             );
             tell.re = re.map(str::to_string);
@@ -1879,6 +1953,7 @@ mod tests {
             text: text.into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let kind = match re {
             Some(_) => ActorKind::Host,
@@ -2048,6 +2123,37 @@ mod tests {
                 pr(&mut s, merged, later + 1);
                 assert!(!s.asks.contains_key(&card), "{rule} {reference} {end}");
             }
+        }
+        // A card of several merges stays for the one that is still open.
+        for other_open in [true, false] {
+            let (mut s, card) = answered("merge approval", "o/r#8", "answered");
+            let mark = serde_json::json!({"option": "yes", "merges": [
+                {"repo": "o/r", "pr": 8, "head": "a".repeat(40)},
+                {"repo": "o/r", "pr": 7, "head": "a".repeat(40)}]});
+            match s.asks.get_mut(&card).unwrap() {
+                AskState::Answered(a) => a.ask.merge_yes = serde_json::from_value(mark).unwrap(),
+                other => panic!("{other:?}"),
+            }
+            pr(
+                &mut s,
+                if other_open {
+                    crate::event::PrPhase::Open
+                } else {
+                    merged
+                },
+                3,
+            );
+            // Over the 30 days of `o/r#8`, which the state does not know.
+            pr(
+                &mut s,
+                if other_open {
+                    crate::event::PrPhase::Open
+                } else {
+                    merged
+                },
+                31 * 24 * 60,
+            );
+            assert_eq!(s.asks.contains_key(&card), other_open);
         }
         // Where an issue and a pull request are numbered apart, `#7` names the issue: as any
         // other card.
@@ -2246,6 +2352,7 @@ mod tests {
                 Known::AskRaised(AskRaised {
                     addressee: to.map(Into::into),
                     passes,
+                    merge_yes: None,
                     ..raised("q")
                 }),
             )
@@ -2519,6 +2626,7 @@ mod tests {
         );
         assert!(offered(a, Some(" Product Choice ")).is_some());
         assert!(offered(a, Some("merge approval")).is_none());
+        assert!(offered(a, Some(" Merge Approval ")).is_none());
         assert!(offered(a, Some("weakening a guard")).is_none());
         assert!(offered(a, None).is_none());
         assert!(offered(a, Some("money")).is_none());
@@ -2796,6 +2904,7 @@ mod tests {
         let ask = agent_ev(Known::AskRaised(AskRaised {
             addressee: None,
             passes: vec![],
+            merge_yes: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -2818,6 +2927,7 @@ mod tests {
                 text: "hi".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         let mid = m.id.clone();
@@ -2857,6 +2967,7 @@ mod tests {
             Known::AskRaised(AskRaised {
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2989,6 +3100,7 @@ mod tests {
                 text: "b".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         msg.actor.id = "human:board".into();
@@ -3055,6 +3167,7 @@ mod tests {
                 text: "b".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         msg.actor.id = crate::event::BOARD_ACTOR.into();

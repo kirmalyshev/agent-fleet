@@ -199,6 +199,19 @@ pub fn chat_may_close(rule: &str) -> bool {
         .any(|(name, chat)| *chat && name.eq_ignore_ascii_case(rule))
 }
 
+/// Whether `rule` is one of the listed names.
+pub fn is_listed(rule: &str) -> bool {
+    RULES
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case(rule.trim()))
+}
+
+/// Whether a card under `rule` asks what users see, what to build, how it looks or its name: the
+/// decisions Stats counts as the person's (#2725).
+pub fn is_product_choice(rule: &str) -> bool {
+    rule.trim().eq_ignore_ascii_case("product choice")
+}
+
 /// `[decide]` as the two files of one repository say it. `None`: what that file says cannot be
 /// known, so it hands nothing over.
 #[derive(Debug, Clone, Default)]

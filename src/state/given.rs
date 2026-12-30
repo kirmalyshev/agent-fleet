@@ -18,7 +18,7 @@ use crate::event::{BOARD_ACTOR, Known, TaskState};
 /// The kind of the tell the board's prompt sends.
 pub const BOARD_TASK: &str = "TASK";
 /// The kind of the tell that links its recipient.
-const PASSES: &str = "GO";
+pub(crate) const PASSES: &str = "GO";
 /// The reports that come all day and touch no task and no board work, nine events in ten:
 /// `finished_at` is not worked out after them. A type not named here is worked out.
 const PASSED_OVER: [&str; 11] = [
@@ -579,6 +579,7 @@ mod tests {
                 text: "do it".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         )
         .into_event()
@@ -655,7 +656,9 @@ mod tests {
         let e = tell(by, "coordinator", kind, reference);
         s.apply(&e);
         let window = chrono::Duration::seconds(crate::fleet_config::DEFAULT_TELL_DIGEST_SEC as i64);
-        s.tell_digest("h", e.ts, window).held.contains(&e.id)
+        s.tell_digest("h", e.ts, window, &|_| false)
+            .held
+            .contains(&e.id)
     }
 
     /// A chat's work with `A` started for it, on its first task.
@@ -1122,6 +1125,7 @@ mod tests {
             text: "do it".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let task = f.fold(BOARD_ACTOR, body, None).id;
         f.s.apply(&tell("agent:h/s/boss", NAME, "GO", &task));

@@ -148,6 +148,7 @@ pub(crate) async fn project_lead(
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         send(ctx, Envelope::new(me.clone(), project, tell)).await?;
     }
@@ -582,6 +583,7 @@ async fn tell_proposer(
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     });
     send(ctx, Envelope::new(me, project, tell)).await
 }

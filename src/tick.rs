@@ -874,6 +874,7 @@ pub fn checks_rings(
                 text,
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
         }
     }
@@ -1007,6 +1008,7 @@ pub fn changes_rings(
                     text,
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 });
             }
         }
@@ -2232,6 +2234,7 @@ esac
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
 
         assert!(
@@ -2390,6 +2393,7 @@ esac
             text: "green".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
         let by = Actor {
             kind: ActorKind::Host,
@@ -2410,7 +2414,7 @@ esac
             &gh,
             "#!/bin/sh
 case \"$3\" in
-  5) printf '%s' '{\"state\":\"MERGED\",\"headRefOid\":\"abc\"}' ;;
+  5) printf '%s' '{\"state\":\"MERGED\",\"headRefOid\":\"abc\",\"title\":\"A title\"}' ;;
   6) printf '%s' '{\"state\":\"OPEN\",\"headRefOid\":\"abc\"}' ;;
   8) echo 'GraphQL: Could not resolve to a PullRequest with the number of 8.' >&2; exit 1 ;;
   9) echo \"GraphQL: Could not resolve to a Repository with the name 'r/1541'. (repository)\" >&2; exit 1 ;;
@@ -2439,6 +2443,10 @@ esac
         assert_eq!(
             (merged.state.state, merged.state.head.as_deref()),
             (crate::event::PrPhase::Merged, Some("abc"))
+        );
+        assert_eq!(
+            merged.state.title,
+            crate::event::ForgeTitle::said("A title")
         );
         assert!(rt.block_on(ended_pr(&gh, "o/r", 6)).unwrap().is_none());
         assert!(rt.block_on(ended_pr(&gh, "o/r", 7)).is_err());

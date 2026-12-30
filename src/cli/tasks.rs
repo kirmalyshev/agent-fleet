@@ -1012,6 +1012,7 @@ where
                 cause: None,
                 addressee: None,
                 passes: vec![],
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 lead: None,
@@ -1203,9 +1204,7 @@ where
                 let card = addressee.is_none() && new_fact.is_none();
                 look_back(ctx, now, s, &ctx.task_id(task), question, card).await?;
             }
-            let merge_card = rule
-                .as_deref()
-                .is_some_and(|r| r.trim().eq_ignore_ascii_case("merge approval"));
+            let merge_card = crate::state::is_merge_approval(rule.as_deref());
             if addressee.is_none()
                 && merge_card
                 && let Some((repo, pr)) = reference
@@ -1239,6 +1238,14 @@ where
                         .or_else(|| s.coordinator().map(str::to_string))
                 })
             });
+            let warn = |s: &crate::state::State, reference: &Option<String>| {
+                if merge_card
+                    && addressee.is_none()
+                    && let Err(why) = s.merge_named(reference.as_deref(), question)
+                {
+                    eprintln!("agent-fleet: an answer to this card approves no merge: {why}");
+                }
+            };
             let (lead, reference) = match state {
                 Ok(s) => {
                     let me = ctx.me().await?.id;
@@ -1249,17 +1256,20 @@ where
                             "agent-fleet: no lead is known for this work, so the card names you; name another with --lead <agent>"
                         );
                     }
+                    warn(&s, &reference);
                     (lead, reference)
                 }
                 // No hub and no replica: the ask is still spooled, with what was given.
                 Err(e) => {
                     eprintln!("agent-fleet: the lead is not looked up ({e:#})");
+                    warn(&crate::state::State::default(), reference);
                     (lead, reference.clone())
                 }
             };
             let body = Known::AskRaised(AskRaised {
                 addressee: addressee.clone(),
                 passes: passes.clone(),
+                merge_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule,
@@ -1475,6 +1485,7 @@ async fn ring_lead(
         text: format!("{text} {}", crate::state::how_to_answer(id)),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     });
     ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
         .await?;

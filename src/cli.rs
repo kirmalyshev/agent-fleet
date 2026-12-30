@@ -67,6 +67,9 @@ pub(crate) struct Cli {
     /// `--project` was typed: `default` and the variable are not the writer's word for one.
     #[arg(skip)]
     pub(crate) project_given: bool,
+    /// The hub in use, kept between the command's clients.
+    #[arg(skip)]
+    pub(crate) hubs: client::KeptHubs,
     /// This machine's name in agent and host ids; `agent-fleet host` and the CLI must agree on it
     /// [default: the system hostname].
     #[arg(long, global = true, env = "AGENT_FLEET_HOST")]

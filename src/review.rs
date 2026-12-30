@@ -621,6 +621,7 @@ fn named_word(
         text: text.clone(),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     };
     Skip {
         why: text,
@@ -719,6 +720,7 @@ pub(crate) fn handoffs(s: &State, host: &str, session: &str) -> Vec<Handoff> {
                 text,
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             },
             event: crate::event::ReviewHandoff {
                 repo: slug,
@@ -1493,6 +1495,7 @@ fn foreign_tell(
         ),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     })
 }
 
@@ -1802,6 +1805,7 @@ async fn serve_with(
                         text,
                         closes: Vec::new(),
                         group: None,
+                        answer_by: None,
                     });
                     if !host.publish(host.presence(m)).await {
                         eprintln!(
@@ -1856,6 +1860,7 @@ async fn serve_with(
                 text: format!("the reviewer that waited is being started now: {agent}"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             if !host.publish(host.presence(started)).await {
                 eprintln!("agent-fleet host: review: the lead was not told that {agent} starts");
@@ -2193,6 +2198,7 @@ mod tests {
                 text: text.into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
     }
@@ -2783,6 +2789,7 @@ mod tests {
                 text: format!("HEAD is 0123456789abcdef, not {sha8}: not reviewed"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         let retry = oks(&s, &repos(TOML, None)).remove(0);
@@ -2865,6 +2872,7 @@ mod tests {
                 text: format!("HEAD is 0123456789abcdef, not {sha8}: not reviewed"),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         (s, first, sha)

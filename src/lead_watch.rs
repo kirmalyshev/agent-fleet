@@ -325,6 +325,7 @@ async fn tell(host: &Arc<Host>, to: String, reference: String, text: String) {
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     })))
     .await;
 }

@@ -355,6 +355,7 @@ fn fyi(to: String, press: &str, text: String) -> Known {
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     })
 }
 
@@ -828,6 +829,7 @@ impl Hub {
             text: format!("the operator, on {goal} \"{}\": {said}", g.words.text),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         Ok((event(&g.project, now, body, None), coordinator))
     }
@@ -994,6 +996,7 @@ impl Hub {
                 text: text.clone(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             events.push(checked(event(&project, now, tell, Some(&re)))?);
         }

@@ -1,6 +1,7 @@
 //! `agent-fleet setup` and `setup --remove` (#1899): each step looks first, does only what is not
 //! done, and is proven before the next one starts. Nothing is installed or signed in.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -26,6 +27,7 @@ use super::merge_mode;
 use super::proof;
 use super::run::{self, Agreed, Journal, Step};
 use super::shift::At;
+use super::still;
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
 use super::{
@@ -47,7 +49,7 @@ use crate::program::start::claude_setup;
 use crate::seat::{At as SeatAt, Read, Seat};
 use crate::state::{Spawn, State};
 use crate::store::Store;
-use crate::{agent_id, forge, kill, lean, orphanpr, queued, rotate, setup, spawn};
+use crate::{agent_id, forge, kill, lean, orphanpr, queued, rotate, setup, since, spawn};
 
 /// What a person gives on the command line in place of an answer.
 #[derive(Default)]
@@ -1035,8 +1037,9 @@ fn model_of(args: &[String]) -> Option<&str> {
     None
 }
 
-/// What the coordinator runs on, and the line that changes it: it works all day, on a model that
-/// may cost more than the person expects.
+/// What the coordinator runs on, and the line that changes it. Only where `[coordinator] model`
+/// is set: without it nobody chose, and `setup --guide` has what an agent answers when asked. No
+/// profile on that model: the line shows the one it runs on instead.
 fn say_model(dir: &Path, on: &str) {
     say(fyi(format!(
         "the coordinator runs on {on}; to change it, set `model` under `[coordinator]` in \
@@ -1049,7 +1052,10 @@ fn say_model(dir: &Path, on: &str) {
 /// person is asked, before anything is changed.
 struct Choice {
     program: &'static str,
+    /// To be connected in this run.
     repo: Option<(String, PathBuf)>,
+    /// Asked for by name and connected already.
+    named: Option<String>,
     no_forge: bool,
     /// The server the repository is on, when it is not GitHub.
     server: Option<setup::OnServer>,
@@ -1060,6 +1066,13 @@ struct Choice {
 impl Choice {
     fn off_github(&self) -> bool {
         self.no_forge || self.server.is_some() || self.open.is_some()
+    }
+
+    /// Of the connected `repos` the one this run is about when it connects none: the one that was
+    /// asked for, else the first.
+    fn connected(&self, repos: BTreeMap<String, PathBuf>) -> Option<(String, PathBuf)> {
+        let asked = |slug: &String| self.named.as_ref().is_none_or(|named| named == slug);
+        repos.into_iter().find(|(slug, _)| asked(slug))
     }
 }
 
@@ -1183,10 +1196,9 @@ const PROJECT_FOLDER: &str = "your project's folder";
 fn claude_folders(dir: &Path, choice: &Choice) -> Vec<(PathBuf, &'static str)> {
     let repo = match &choice.repo {
         Some((_, checkout)) => Some(checkout.clone()),
-        None => fleet_config::registered(dir)
-            .unwrap_or_default()
-            .into_values()
-            .next(),
+        None => choice
+            .connected(fleet_config::registered(dir).unwrap_or_default())
+            .map(|(_, checkout)| checkout),
     };
     let Some(repo) = repo else { return Vec::new() };
     let repo = setup::toplevel(&repo).unwrap_or(repo);
@@ -1457,9 +1469,13 @@ fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Resu
         }
         None => here.clone(),
     };
+    let mut named = None;
     let repo = match repo {
         // With a server named, the connection is looked at again: the same one changes nothing.
-        Some(r) if registered.contains_key(&r) && answers.forge.is_none() => None,
+        Some(r) if registered.contains_key(&r) && answers.forge.is_none() => {
+            named = Some(r);
+            None
+        }
         Some(r) => {
             let is_here = here.as_ref().is_some_and(|h| h.eq_ignore_ascii_case(&r));
             let checkout = match (&answers.checkout, is_here) {
@@ -1478,6 +1494,7 @@ fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Resu
     Ok(Choice {
         program,
         repo,
+        named,
         no_forge: kept.no_forge,
         server: kept.server,
         open: kept.open,
@@ -1677,14 +1694,14 @@ async fn record_coordinator(ctx: &Ctx, panes: &mut Panes, program: &str, id: &st
     panes.note_opened(ctx, id, exe, PROGRAM_WAIT).await
 }
 
-/// Why the coordinator of `slug` waits in this host's spawn queue, when it does.
-async fn queued_coordinator(ctx: &Ctx, slug: &str) -> Option<String> {
+/// Why the coordinator waits in this host's spawn queue, when it does. Whichever repository its
+/// request names: an earlier run may have been about another one.
+async fn queued_coordinator(ctx: &Ctx) -> Option<String> {
     let host = ctx.host_name();
     let state = state(ctx).await?;
     let mine = state.queued.values().find(|q| {
         q.phase.open()
             && q.request.host == host
-            && q.request.target == slug
             && q.request.args.iter().any(|a| a == "root-coordinator")
     });
     mine.map(|q| q.request.reason.clone())
@@ -1692,8 +1709,8 @@ async fn queued_coordinator(ctx: &Ctx, slug: &str) -> Option<String> {
 
 /// Whether the coordinator `id`, queued before, is out of the queue and being started. One
 /// that was dropped or whose retry failed is not: nothing is left to wait for.
-async fn out_of_queue(ctx: &Ctx, slug: &str, id: &str) -> bool {
-    queued_coordinator(ctx, slug).await.is_none()
+async fn out_of_queue(ctx: &Ctx, id: &str) -> bool {
+    queued_coordinator(ctx).await.is_none()
         && state(ctx)
             .await
             .is_some_and(|s| starting(&s, id, Utc::now()).is_some())
@@ -1944,8 +1961,8 @@ fn connect(dir: &Path, choice: &Choice) -> Result<String> {
         say(good(format!("connected {slug} ({})", top.display())));
         return Ok(slug.clone());
     }
-    match fleet_config::registered(dir)?.into_keys().next() {
-        Some(slug) => {
+    match choice.connected(fleet_config::registered(dir)?) {
+        Some((slug, _)) => {
             say(good(format!("{slug} is connected")));
             Ok(slug)
         }
@@ -2050,9 +2067,11 @@ fn seat_lets_remove(data: &Path) -> Result<()> {
     }
 }
 
+/// Waits until the host reports `slug`, and says so where it has not yet: one that runs reports a
+/// repository connected just now with its next heartbeat.
 async fn served(ctx: &Ctx, slug: &str) {
     let name = ctx.host_name();
-    let seen = until(REPORT_WAIT, async || {
+    let reported = async || {
         let s = state(ctx).await?;
         s.hosts
             .get(&name)?
@@ -2060,10 +2079,17 @@ async fn served(ctx: &Ctx, slug: &str) {
             .iter()
             .any(|r| r == slug)
             .then_some(())
-    })
-    .await;
+    };
+    let mut seen = reported().await;
+    if seen.is_none() {
+        say(pending(format!(
+            "waiting for this computer's host to report {slug}, up to a minute"
+        )));
+        seen = until(REPORT_WAIT, reported).await;
+    }
     match seen {
-        Some(()) => say(good(format!("the host serves {slug}"))),
+        // Nothing for a person to do or to know.
+        Some(()) => {}
         None => say(note(format!("the host does not report {slug} yet"))),
     }
 }
@@ -2104,6 +2130,7 @@ async fn coordinator(
     dir: &Path,
     panes: &mut Panes,
     program: &'static str,
+    slug: &str,
     person: bool,
 ) -> Result<()> {
     let (session, socket) = (panes.session.clone(), panes.socket.clone());
@@ -2152,7 +2179,7 @@ async fn coordinator(
         ));
     }
     let repos = fleet_config::registered(dir)?;
-    let (slug, checkout) = repos.iter().next().context("no repository is connected")?;
+    let checkout = repos.get(slug).context("the repository is not connected")?;
     let folder = rotate::coordinator_folder(dir)?.unwrap_or_else(|| checkout.clone());
     let how = Program::of(program).map(|p| p.start.coordinator);
     // What the start itself answered when it failed.
@@ -2197,14 +2224,9 @@ async fn coordinator(
         match how {
             Some(Coordinator::PromptFile) if socket.is_some() => {
                 let pane = panes.start(Role::Coordinator, &folder, &env).await?;
-                let model = fleet_config::coordinator_model(dir)?;
-                say_model(
-                    dir,
-                    &match &model {
-                        Some(m) => format!("the model `{m}`"),
-                        None => format!("{program}'s own default model"),
-                    },
-                );
+                if let Some(model) = fleet_config::coordinator_model(dir)? {
+                    say_model(dir, &format!("the model `{model}`"));
+                }
                 let args = ["coordinator", program, "--pane", &pane];
                 let ran = run_own(ctx, &folder, socket, &args);
                 let exe = Program::of(program).map_or(program, |p| p.process);
@@ -2226,16 +2248,18 @@ async fn coordinator(
                 let wanted = fleet_config::coordinator_model(dir)?;
                 let profile = strongest_profile(&fleet, program, wanted.as_deref())
                     .with_context(|| format!("no profile of {program} in fleet.toml"))?;
-                let model = fleet.profiles.get(&profile).and_then(|p| model_of(&p.args));
-                say_model(
-                    dir,
-                    &match model {
-                        Some(m) => format!("the model `{m}` (profile `{profile}`)"),
-                        None => {
-                            format!("the profile `{profile}`, on {program}'s own default model")
-                        }
-                    },
-                );
+                if wanted.is_some() {
+                    let model = fleet.profiles.get(&profile).and_then(|p| model_of(&p.args));
+                    say_model(
+                        dir,
+                        &match model {
+                            Some(m) => format!("the model `{m}` (profile `{profile}`)"),
+                            None => {
+                                format!("the profile `{profile}`, on {program}'s own default model")
+                            }
+                        },
+                    );
+                }
                 let me = format!("agent:{}/{session}/me", ctx.host_name());
                 let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
                 // Only one that was not there before this start is this start's.
@@ -2250,7 +2274,7 @@ async fn coordinator(
                 let (asked_at, mut sends) = (Utc::now(), false);
                 let spawned = match under_way {
                     Some(request) => answered(ctx, &request).await,
-                    None if queued_coordinator(ctx, slug).await.is_some() => Ok(()),
+                    None if queued_coordinator(ctx).await.is_some() => Ok(()),
                     None => {
                         sends = true;
                         run_own_within(
@@ -2288,7 +2312,7 @@ async fn coordinator(
                         panes.made.save(&ctx.paths.dir)?;
                     }
                 }
-                let queued = queued_coordinator(ctx, slug).await;
+                let queued = queued_coordinator(ctx).await;
                 if let Some(reason) = &queued {
                     say(pending(format!(
                         "the coordinator is not started yet: {reason}. It waits in the queue"
@@ -2326,7 +2350,7 @@ async fn coordinator(
     if up().await.is_none() && host_gone(ctx).await? {
         return Err(no_host());
     }
-    let queued = queued_coordinator(ctx, slug).await.is_some();
+    let queued = queued_coordinator(ctx).await.is_some();
     let wait = match failed.as_deref() {
         Some(e) if session::name_taken(e) => Duration::ZERO,
         // No pane asks anybody anything while the spawn waits in the queue.
@@ -2345,7 +2369,7 @@ async fn coordinator(
     // that start still ahead, and a pane that may ask a person: it gets a wait of its own, once.
     let first = until(wait, async || match up().await {
         Some(id) => Some(Some(id)),
-        None => (queued && out_of_queue(ctx, slug, &id).await).then_some(None),
+        None => (queued && out_of_queue(ctx, &id).await).then_some(None),
     })
     .await;
     let found = match first {
@@ -2379,7 +2403,7 @@ async fn coordinator(
                      `coordinator` and answer what it asks"
                 ));
             }
-            if let Some(reason) = queued_coordinator(ctx, slug).await {
+            if let Some(reason) = queued_coordinator(ctx).await {
                 return Err(Halt::failed(
                     format!("the coordinator is not started yet: {reason}"),
                     "the host starts it by itself when that is over (it retries for up to 2 h): \
@@ -2466,16 +2490,16 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// Says once in a run that agents here get no memory or process limit, where they get none: among
-/// the marked lines, so each way through a run says it before its sentences.
+/// Says once in a run that the limits the person switched on do not hold. That nobody asked for any,
+/// the default, is left to `setup --check` and `doctor`.
 pub(super) fn say_limits(ctx: &Ctx) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if SAID.swap(true, Relaxed) {
         return;
     }
     let config = fleet_config::machine_dir(&ctx.cli.instance);
-    if let Some(line) = crate::limits::off_line(config.as_deref()) {
-        say(fyi(line));
+    if let Some(line) = crate::limits::warning_line(config.as_deref()) {
+        say(note(line));
     }
 }
 
@@ -2623,6 +2647,13 @@ async fn steps(
         wait_for_enter()?;
     }
     let found: Vec<&str> = agents.iter().map(|a| a.kind).collect();
+    // Before a hub or a host: a host that finds no line and cannot write one does not start.
+    if let Err(e) = since::setup_begins(&ctx.paths.dir) {
+        return Err(match e.downcast::<since::Unwritten>() {
+            Ok(e) => Halt::failed(e.why, e.way_out),
+            Err(e) => e,
+        });
+    }
     std::fs::create_dir_all(&ctx.paths.dir)
         .with_context(|| format!("create {}", ctx.paths.dir.display()))?;
     journal.begin()?;
@@ -2707,7 +2738,7 @@ async fn steps(
     say_if_too_full(ctx, dir, &slug).await;
     journal.reached(Step::Connected)?;
     journal.doing = Step::CoordinatorUp;
-    coordinator(ctx, dir, &mut panes, choice.program, person).await?;
+    coordinator(ctx, dir, &mut panes, choice.program, &slug, person).await?;
     journal.reached(Step::CoordinatorUp)?;
     let not_moved = chat::move_in(ctx).await?;
     let at_boot = match panes.services {
@@ -2743,13 +2774,15 @@ async fn steps(
         say(line);
     }
     let first_end = run::first_end_due(&ctx.paths.dir)?;
-    if first_end {
-        say(closing::own_rules(dir));
-    }
     if chat::seated(&ctx.paths.dir) {
         println!("{}", chat::SEATED);
     }
     show_board(ctx, &url, person).await?;
+    // Read anew: a move into T3 Code may have changed it since it was seen up.
+    let up = (self::state(ctx).await).is_some_and(|s| s.coordinator().is_some());
+    if let Some(line) = board::talk(up, chat::home(&ctx.paths.dir)) {
+        println!("{line}");
+    }
     println!();
     let signed_out: Vec<&str> = agents
         .iter()
@@ -3074,6 +3107,10 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     let stays = || {
         let brew = crate::cmdline::homebrew().is_some();
         println!("{}", kept(dir, &ctx.paths.dir, brew));
+        if let Some(line) = still::removed(&ctx.cli.instance, &ctx.paths.dir)? {
+            println!("{line}");
+        }
+        Ok(())
     };
     if made.panes.is_empty() && made.server.is_none() {
         take_skill_away(&ctx)?;
@@ -3098,8 +3135,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             remove_services(&ctx)?;
             run::forget_shift(&ctx.paths.dir)?;
         }
-        stays();
-        return Ok(());
+        return stays();
     }
     ctx.cli.hub = Some(hub_url(&ctx, None));
     let kind = match made.mux {
@@ -3307,8 +3343,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     run::forget_shift(&ctx.paths.dir)?;
     board::forget(&ctx.paths.dir);
     take_skill_away(&ctx)?;
-    stays();
-    Ok(())
+    stays()
 }
 
 #[cfg(test)]
@@ -3435,6 +3470,7 @@ mod tests {
         let all = cli.get_arguments().chain(setup.get_arguments());
         let choice = Choice {
             program: "claude",
+            named: None,
             repo: Some(("o/r".into(), PathBuf::from("/nowhere/repo"))),
             no_forge: false,
             server: None,
@@ -3463,6 +3499,7 @@ mod tests {
     fn the_next_command_adds_what_was_found_once() {
         let choice = Choice {
             program: "claude",
+            named: None,
             repo: Some(("o/r".into(), PathBuf::from("/nowhere/repo"))),
             no_forge: false,
             server: None,
@@ -3486,6 +3523,7 @@ mod tests {
     fn the_next_command_with_the_address_added_is_one_setup_takes() {
         let choice = Choice {
             program: "claude",
+            named: None,
             repo: Some(("o/r".into(), PathBuf::from("/nowhere/repo"))),
             no_forge: false,
             server: None,

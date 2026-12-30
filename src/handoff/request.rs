@@ -120,6 +120,7 @@ pub(crate) fn handoff_tell_result(
             ),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
     }
     // A handoff's why is `handoff: <old> → <profile> (<extra>)`: say the old name once.
@@ -163,6 +164,7 @@ pub(crate) fn handoff_tell_result(
         text: format!("{old} → {}{how}. {what}", r.name),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     })
 }
 
@@ -196,6 +198,7 @@ pub(crate) fn name_pending_tell(
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     }
 }
 

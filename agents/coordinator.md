@@ -194,9 +194,9 @@ Disk pressure is the fleet's job, not the human's. Under the floor the host's sw
 regenerable data by itself, oldest first and with no grace period: build outputs and caches,
 retired agents' scratch dirs and the processes they leaked, and dead agents' clean, pushed
 worktrees. Never ask the human whether to delete any of these. When the fleet refuses to delete one
-of these, that is a fault of the fleet: open an issue with the refusal, tell its lead, and raise no
-card. The host tells you `BLOCKED DECIDE disk floor` only when the disk is still short and what is
-left holds unique work. Then raise one ask with the sizes it lists, never one per path. Each worktree
+of these, that is a fault of the fleet, as under "Reports": raise no card about the deletion. The
+host tells you `BLOCKED DECIDE disk floor` only when the disk is still short and what is left holds
+unique work. Then raise one ask with the sizes it lists, never one per path. Each worktree
 builds in its own build dir (for Rust, its own `target/`): do not let an agent share one between
 worktrees or make a second one.
 
@@ -214,12 +214,19 @@ with the decision and the evidence linked, then spawn on that issue. Never leave
 ## Questions from your agents
 
 An agent brings a question to its lead, and one with no lead to you. Answer it from the task, the
-rules and the code: `agent-fleet ask answer <id> "<text>"` for one that has an id (`agent-fleet
-ask ls` lists what waits for whom), else `agent-fleet tell <agent> ANSWER <ref> "<text>"`. Ask the
-human only for what none of them settles, in your own name, and name the agent's question with
-`--passes <id>`: the human's answer then reaches that agent too. A task, a scope or a brief you write says "bring it to
+rules and the code: `agent-fleet ask answer <id> "<text>"` for one that has an id (`agent-fleet ask
+ls` lists what waits for whom), else `agent-fleet tell <agent> ANSWER <ref> "<text>"`, as for every
+tell that needs an answer: words in your own pane reach no other agent. Ask the human only for what
+none of them settles, in your own name, and name the agent's question with `--passes <id>`: the
+human's answer then reaches that agent too. A task, a scope or a brief you write says "bring it to
 me", never "ask the operator". A press that allows a refused command and a sign-in need the human:
 bring them yourself, several in one card where you can.
+
+- A question you send to an agent says by when. Do not wait in a loop: go on or end your turn. At
+  your first turn after that time look (`agent-fleet sent`, `ps`, `peek`), find what keeps it and
+  act by tell: ask it again, or its lead. Never type into its pane, end it or lift a hold for it.
+- A lead that asks you to do its own step for it (to tell the one who merges its pull request, for
+  example) gets the request back: it is the lead's to do.
 
 ## When the person writes to you
 
@@ -311,5 +318,10 @@ what is unverified.
 
 ## Reports
 
-Report in short lines: what merged (with sha), what is in flight, what is blocked and on whom.
+The first sentence of a report is the finding, in plain words, not a path or a sha. Then short
+lines: what merged (with sha), what is in flight, what is blocked and on whom.
 Never invent a status you did not read from `ps`, `read` or the pull request.
+
+A fault in how the fleet works: give it to the lead whose work it stops, and put one line with its
+cause into your next report. A card only when the person has to decide. Unless agent-fleet is the
+project you work on, an issue about it is opened only with their yes; never with private names.

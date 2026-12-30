@@ -886,6 +886,7 @@ fn pressed(
         why: None,
         addressee: None,
         passes: Vec::new(),
+        merge_yes: None,
     };
     let mut raised = envelope(host, Known::AskRaised(raised));
     // Keep mine has no pull request: a task with no issue, which a question must name.
@@ -899,6 +900,7 @@ fn pressed(
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     });
     let tell = envelope(board_operator(), tell);
     let answered = AskAnswered {
@@ -921,6 +923,7 @@ fn pressed(
                 text: text.clone(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             })
         })
     });

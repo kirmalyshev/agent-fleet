@@ -3345,6 +3345,7 @@ mod tests {
                     text: "nope".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .into_event(),
@@ -3429,6 +3430,7 @@ mod tests {
                     text: "nope".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
             .re(&iq)

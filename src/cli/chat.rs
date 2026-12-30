@@ -288,6 +288,7 @@ pub(crate) async fn give(
             text,
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         }),
     );
     e.ts = now;
@@ -661,6 +662,7 @@ mod tests {
             text: text.into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         })
     }
 
@@ -679,6 +681,7 @@ mod tests {
             reference: None,
             addressee: None,
             passes: Vec::new(),
+            merge_yes: None,
         })
     }
 

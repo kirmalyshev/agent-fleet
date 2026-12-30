@@ -17,7 +17,7 @@ the others ask it and do not write it again. The file list is the
 | Model by role | a role, its class and the profiles of a class (#2823) | `FleetConfig::models`, `of_class`, `same_class` (`fleet_config/roles.rs`); `spawn::decide` picks |
 | Decisions | which answers and notes are decisions, and which holds. Read off the log, never kept in `State` | `decisions::Book::holds` (`state/decisions.rs`); the search by words `decisions/search.rs` |
 | Coordinator's seat | where the coordinator sits when not in the host's multiplexer, whether the fleet may start one itself, and whether a shell is its chat's: no pane mark, and the seated thread's id (#2227) | `seat::read`, `seat::may_start_coordinator`, `seat::coordinator_chat`; the chat's settings: `chat_folder`; what is sent into it: `host/delivery/seat.rs` over `mux/joined.rs` |
-| Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host; one to or from another hub also `state/peers.rs` (`PeerPhase::next`) |
+| Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host; one to or from another hub also `state/peers.rs`; a question between agents until it is answered `state/owed.rs`, its reminders `State::owed_reminders`; the tables of both `state/chase.rs` (`TellPhase::next`, `Chase::next`) |
 | Tokens | what a task or an agent spent; a total only grows | `state/tokens.rs` in the fold, `tokens.rs` on the host |
 | Lead load | what waits on a lead, when a reply settles it, when a lead is over its limits | `state/load.rs` in the fold, `lead_advice.rs` |
 | Order of the queues | who goes next of what waits, for the heavy queue, the spawn queue, a batch merge and offers | `priority::key`, `priority::places` (the order of goals and tasks itself: `State::in_order`) |
@@ -26,6 +26,7 @@ the others ask it and do not write it again. The file list is the
 | Agent programs | what is true of one program; not every answer stands there yet (`tests/program_names.txt` counts the rest) | `Program::of`, `Program::of_process`; a key's provider: `provider::of` |
 | Processes | what may be stopped | `proof.rs` |
 | Forge | whether a repository is on GitHub, and so whether `gh` is asked | `forge::for_proof` before a delete, `forge::to_ask` otherwise; every `gh` command is made by `github::command` (`src/forge/github.rs`) |
+| Since when | since when this machine has a fleet, and whether a thing is older; one file for every instance (#2968). `doctor` alone asks it so far | `Line::older` (`since.rs`) |
 | Disk sweep | what goes and who hears of what stays; a reason to keep is made with its class (`sweep::Class`); only the words of a repository's own `retire` script are classed by their text (`Keep::hook_said`) | `sweep::Keep`, `sweep::select_told` |
 
 ## One word, several meanings

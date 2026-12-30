@@ -210,7 +210,8 @@ pub enum Standing {
     Local,
     /// The hub has it.
     Accepted,
-    /// The hub refused its replay: out of the log this host folds, for good.
+    /// The hub refused its replay: out of the log this host folds, until the hub itself sends
+    /// the event (`Store::replace_refused`).
     Refused { status: u16, why: String },
 }
 
@@ -219,7 +220,7 @@ impl Standing {
     pub fn next(self, to: Standing) -> Option<Standing> {
         use Standing::*;
         match (self, &to) {
-            (Local, Accepted | Refused { .. }) | (Accepted, Accepted) => Some(to),
+            (Local, Accepted | Refused { .. }) | (Accepted | Refused { .. }, Accepted) => Some(to),
             _ => None,
         }
     }
@@ -574,15 +575,16 @@ impl Store {
 
     /// Moves the event `id` to `to` if the table allows it from where the row stands. Returns
     /// whether the row changed. The write names the source state, so it cannot skip the table.
+    /// A refused row is not moved in its place, where no follower would fold it:
+    /// `replace_refused` does that.
     pub fn advance(&self, id: &str, to: Standing) -> Result<bool> {
-        let row: Option<Option<String>> = self
-            .conn
-            .query_row("SELECT standing FROM events WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let Some(old) = row else { return Ok(false) };
+        let Some(old) = self.standing(id)? else {
+            return Ok(false);
+        };
         let from = Standing::from_column(old.as_deref());
+        if matches!(from, Standing::Refused { .. }) {
+            return Ok(false);
+        }
         let Some(new) = from.clone().next(to) else {
             return Ok(false);
         };
@@ -594,6 +596,53 @@ impl Store {
             params![id, old, new.column()],
         )?;
         Ok(n == 1)
+    }
+
+    /// The `standing` column of the event `id`; `None` without such a row.
+    fn standing(&self, id: &str) -> Result<Option<Option<String>>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT standing FROM events WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn is_refused(&self, id: &str) -> Result<bool> {
+        let row = self.standing(id)?;
+        Ok(row.is_some_and(|s| {
+            matches!(
+                Standing::from_column(s.as_deref()),
+                Standing::Refused { .. }
+            )
+        }))
+    }
+
+    /// Puts `e`, as the hub's log has it, in the place of the refused row with its id, at the
+    /// end of this log, where a follower folds it (#2974). `None`: there is no refused row.
+    /// Else whether the two say the same: an id made from tells says nothing of the text.
+    pub fn replace_refused(&self, e: &Event) -> Result<Option<bool>> {
+        let Some(old) = self.standing(&e.id)? else {
+            return Ok(None);
+        };
+        let from = Standing::from_column(old.as_deref());
+        if !matches!(from, Standing::Refused { .. }) {
+            return Ok(None);
+        }
+        let Some(to) = from.next(Standing::Accepted) else {
+            return Ok(None);
+        };
+        let had = self.event(&e.id)?;
+        // Dropped without a commit, it rolls back.
+        let tx = self.conn.unchecked_transaction()?;
+        let gone = self.conn.execute(
+            "DELETE FROM events WHERE id = ?1 AND standing IS ?2",
+            params![e.id, old],
+        )?;
+        if gone != 1 || !self.insert(e, to)? {
+            return Ok(None);
+        }
+        tx.commit()?;
+        Ok(Some(had.as_ref() == Some(e)))
     }
 
     fn insert(&self, e: &Event, standing: Standing) -> Result<bool> {
@@ -996,7 +1045,12 @@ mod tests {
     fn standing_moves_only_as_the_table_says() {
         use Standing::{Accepted, Local};
         let all = [Local, Accepted, refused()];
-        let legal = [(Local, Accepted), (Local, refused()), (Accepted, Accepted)];
+        let legal = [
+            (Local, Accepted),
+            (Local, refused()),
+            (Accepted, Accepted),
+            (refused(), Accepted),
+        ];
         for from in &all {
             for to in &all {
                 let want = legal
@@ -1034,9 +1088,41 @@ mod tests {
         assert_eq!(s.all().unwrap(), vec![a.clone(), c.clone()]);
         assert_eq!(s.after(Some(&b.id), 10).unwrap(), vec![c.clone()]);
         assert!(!s.advance(&b.id, refused()).unwrap(), "already refused");
-        assert!(!s.advance(&b.id, Standing::Accepted).unwrap(), "final");
+        assert!(
+            !s.advance(&b.id, Standing::Accepted).unwrap(),
+            "not in its place"
+        );
         assert!(!s.advance(&a.id, refused()).unwrap(), "the hub has it");
         assert!(!s.advance("nope", refused()).unwrap(), "no such row");
+    }
+
+    /// #2974: what the hub's log sends takes the place of a refused row, at the end; nothing
+    /// else does, and it is not refused again.
+    #[test]
+    fn only_the_hubs_event_replaces_a_refused_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replica.db");
+        let s = Store::open(&path).unwrap();
+        let (a, b, c) = (ev(1), ev(2), ev(3));
+        s.append(&a).unwrap();
+        s.append_local(&b).unwrap();
+        assert_eq!(s.replace_refused(&b).unwrap(), None, "a local row");
+        s.advance(&b.id, refused()).unwrap();
+        s.append(&c).unwrap();
+        assert!(!s.append_local(&b).unwrap() && !s.append(&b).unwrap());
+        assert!(
+            s.is_refused(&b.id).unwrap(),
+            "a local rewrite changes nothing"
+        );
+        let mut hubs = b.clone();
+        hubs.ts += chrono::Duration::seconds(1);
+        assert_eq!(s.replace_refused(&hubs).unwrap(), Some(false));
+        assert_eq!(s.after(Some(&c.id), 10).unwrap(), vec![hubs.clone()]);
+        assert_eq!(s.replace_refused(&b).unwrap(), None, "once");
+        assert!(!s.advance(&b.id, refused()).unwrap(), "the old verdict");
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.all().unwrap(), vec![a, c, hubs]);
     }
 
     #[test]

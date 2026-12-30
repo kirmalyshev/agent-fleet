@@ -680,7 +680,13 @@ pub fn server_entry(
     Ok(None)
 }
 
-/// `src` with `required_jobs` in `slug`'s `[forge]` table, which has none.
+/// Whether a merge wants a job by name: an empty list says no more than none.
+fn names_jobs(entry: &crate::fleet_config::ForgeServer) -> bool {
+    entry.required_jobs.as_ref().is_some_and(|j| !j.is_empty())
+}
+
+/// `src` with `required_jobs` in `slug`'s `[forge]` table, which names none: its line is new, or
+/// an empty list on one line is filled.
 fn with_jobs(src: &str, slug: &str, jobs: &[String]) -> Result<String> {
     let named = |line: &str| {
         toml::from_str::<toml::Table>(line).is_ok_and(|t| {
@@ -699,7 +705,18 @@ fn with_jobs(src: &str, slug: &str, jobs: &[String]) -> Result<String> {
         .iter()
         .map(|j| toml::Value::String(j.clone()).to_string())
         .collect();
-    lines.insert(header + 1, format!("required_jobs = [{}]", jobs.join(", ")));
+    let jobs = jobs.join(", ");
+    let end = (header + 1..lines.len()).find(|i| is_header(&lines[*i], None));
+    let table = header + 1..end.unwrap_or(lines.len());
+    let empty = |line: &str| {
+        let t = toml::from_str::<toml::Table>(line).ok()?;
+        let none = t.get("required_jobs")?.as_array()?.is_empty();
+        none.then_some((line.find('[')?, line.find(']')?))
+    };
+    match table.clone().find_map(|i| Some((i, empty(&lines[i])?))) {
+        Some((i, (open, close))) => lines[i].replace_range(open + 1..close, &jobs),
+        None => lines.insert(header + 1, format!("required_jobs = [{jobs}]")),
+    }
     let new = format!("{}\n", lines.join("\n").trim_end());
     toml::from_str::<toml::Table>(&new).with_context(by_hand)?;
     Ok(new)
@@ -711,7 +728,7 @@ fn same_entry(cfg_dir: &Path, slug: &str, server: &OnServer) -> Result<()> {
         e.kind == server.kind
             && e.url.as_deref() == Some(server.url.as_str())
             && (server.required_jobs.is_empty()
-                || e.required_jobs.is_none()
+                || !names_jobs(&e)
                 || e.required_jobs.as_ref() == Some(&server.required_jobs))
     });
     if !same {
@@ -814,7 +831,7 @@ pub struct OnServer {
 /// branches for `slug`'s issues. `no_forge` connects an `origin` of no known forge and writes
 /// `[forge."<slug>"]` saying so. Returns the checkout and whether the file changed. `server` is
 /// written as `slug`'s `[forge]` entry. An entry that is there is never written over: the same one
-/// again is no change, but for `required_jobs` added to one that has none; another is refused.
+/// again is no change, but for `required_jobs` added to one that names none; another is refused.
 pub fn add_on(
     cfg_dir: &Path,
     slug: &str,
@@ -886,7 +903,7 @@ pub fn add_on(
             new = with_server(cfg_dir, &new, slug, server)
                 .with_context(|| format!("{}", p.display()))?;
         } else if !server.required_jobs.is_empty()
-            && server_entry(cfg_dir, slug)?.is_some_and(|e| e.required_jobs.is_none())
+            && server_entry(cfg_dir, slug)?.is_some_and(|e| !names_jobs(&e))
         {
             new = with_jobs(&new, slug, &server.required_jobs)
                 .with_context(|| format!("{}", p.display()))?;
@@ -2371,6 +2388,45 @@ digest_sec = 0
         assert!(src.contains(entry), "{src}");
         assert!(registered(cfg.path()).unwrap().contains_key("team/app"));
         crate::fleet_config::FleetConfig::parse(&src).unwrap();
+    }
+
+    /// An empty `required_jobs` counts as none: the jobs named later are written into it.
+    #[test]
+    fn required_jobs_go_into_an_entry_that_names_none() {
+        let url = "https://git.example.com/team/app";
+        let asked = |job: &str| OnServer {
+            kind: "gitlab".into(),
+            url: url.into(),
+            required_jobs: vec![job.into()],
+        };
+        let co = checkout("https://git.example.com/team/app.git");
+        for (was, now) in [
+            ("", "required_jobs = [\"check\"]\n"),
+            (
+                "required_jobs = [ ] # none [yet]\n",
+                "required_jobs = [\"check\"] # none [yet]\n",
+            ),
+        ] {
+            let cfg = tempfile::tempdir().unwrap();
+            init(cfg.path(), &[]).unwrap();
+            let file = cfg.path().join("fleet.toml");
+            let head = format!("\n[forge.\"team/app\"]\nkind = \"gitlab\"\nurl = \"{url}\"\n");
+            let src = std::fs::read_to_string(&file).unwrap() + &head + was + "\n[limits]\n";
+            std::fs::write(&file, src).unwrap();
+            let on = |job| add_on(cfg.path(), "team/app", co.path(), false, Some(&asked(job)));
+            assert!(on("check").unwrap().1);
+            let src = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                src.contains(now) && src.matches("required_jobs = [\"").count() == 1,
+                "{src}"
+            );
+            let entry = server_entry(cfg.path(), "team/app").unwrap().unwrap();
+            assert_eq!(entry.required_jobs, Some(vec!["check".to_string()]));
+            // The same again is no change, and another one is still refused.
+            assert!(!on("check").unwrap().1);
+            let e = on("other").unwrap_err();
+            assert!(e.to_string().contains("something else"), "{e}");
+        }
     }
 
     /// #2141 PR 2: `--no-forge` writes the entry, only there; `repo rm` takes it away again.

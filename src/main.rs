@@ -119,6 +119,7 @@ mod shipped;
 mod short_cmd;
 mod shown;
 mod signal;
+mod since;
 mod slow;
 mod spawn;
 mod stall;
@@ -149,6 +150,7 @@ mod version;
 mod wakes;
 mod watch;
 mod whose;
+mod work_ended;
 mod worktree;
 mod writers;
 
@@ -367,9 +369,18 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         Err(why) => refuse(why),
                     }
                 } else {
+                    // Claude passes any exit but 2 (#2894).
+                    if read.is_err() && kill::wide_marked(&|k| std::env::var(k).ok()) {
+                        refuse("agent-fleet: the fleet's guard cannot read this tool call");
+                    }
                     read?;
                 }
                 if let Some(msg) = kill::hook(&input) {
+                    refuse(&msg);
+                }
+                // What a claude the fleet widened to no questions is refused beside that.
+                let env = |k: &str| std::env::var(k).ok();
+                if let Some(msg) = kill::wide_refusal(&input, &env, &git::untrusted, *agy) {
                     refuse(&msg);
                 }
                 let queue = paths
@@ -593,7 +604,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         // then be listed. It starts on that instance when it is listed, else on the first.
         let fleets = every_instance(&matches, &Paths::base()?)?;
         let on = fleets.iter().position(|c| c.cli.instance == cli.instance);
-        return tui::run(&fleets, on.unwrap_or(0)).await;
+        return cli::ctx::screen(&fleets, on.unwrap_or(0)).await;
     }
     // Before the context, as `setup --check`: it only looks.
     if let Cmd::Repo {
@@ -941,6 +952,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 stuck_act: *stuck_act,
                 scratch,
             };
+            // Before anything of this host is on the disk (#2968).
+            let settled = since::host_starts(&cfg.data_dir)?;
             // Held while this host runs; the exec of a self-update lets it go and takes it anew.
             let every = std::time::Duration::from_secs(5);
             let hub = ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url());
@@ -965,9 +978,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let mut tick = ctx.cli.passed_on();
             tick.extend(["coordinator".into(), "tick".into()]);
             let instance = ctx.cli.instance.clone();
-            host_loops::run(cfg, ctx.client()?, ctx.paths.hub_db(), tick, instance).await?;
+            let (client, hub_db) = (ctx.client()?, ctx.paths.hub_db());
+            host_loops::run(cfg, settled, client, hub_db, tick, instance).await?;
         }
-        Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
+        Cmd::Tui { all: false } => cli::ctx::screen(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
         Cmd::Dev { cmd } => {
             let read = match worktree::ownership(&ctx).await {
@@ -1495,11 +1509,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if !forge::any_connected_on_github() {
                 missing.retain(|(program, _)| *program != "gh");
             }
-            let missing = doctor::missing_findings(missing);
+            let mut missing = doctor::missing_findings(missing);
             let config = fleet_config::machine_dir(&ctx.cli.instance);
             if !*json && let Some(line) = limits::off_line(config.as_deref()) {
                 println!("{line}");
             }
+            let (line, since) = cli::onboard::since_here(&ctx, now);
+            if !*json {
+                println!("{line}");
+            }
+            missing.extend(since);
             let state = match ctx.state().await {
                 Ok(s) => s,
                 Err(e) => {
@@ -1639,6 +1658,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 let here = doctor::rotate_refused_here(refused, &f);
                 f.extend(here);
             }
+            let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            f.extend(doctor::digest_findings(
+                &state,
+                &ctx.host_name(),
+                dir.as_deref(),
+                now,
+            ));
             let listed = state.coordinator().is_some();
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
             f.extend(doctor::free_lead_findings(&lead_watch::offered(
@@ -2331,6 +2357,7 @@ async fn tell_root(ctx: &Ctx, s: &state::State, key: &str, text: &str) -> String
             text: format!("{key} has no live agent: {text}"),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         };
         ctx.write(Envelope::new(
             ctx.me().await?,

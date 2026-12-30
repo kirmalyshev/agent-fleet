@@ -10,6 +10,15 @@ const BEFORE: &str = "The board: setup opened it in your browser before. `agent-
 const BY_HAND: &str = "The board: run `agent-fleet ui` in your own terminal on this machine. It \
                        opens it signed in, or says how to reach it.";
 
+/// The next line, whatever the one on the board says: the board is where the person talks to it.
+const TALK: &str = "Talk to the coordinator there, in the tab Panes.";
+
+/// Where the person talks to the coordinator, when it is `up` and at `home`. One in T3 Code has
+/// lines of its own.
+pub(super) fn talk(up: bool, home: bool) -> Option<&'static str> {
+    (up && home).then_some(TALK)
+}
+
 fn record(data_dir: &Path) -> PathBuf {
     data_dir.join("board-opened")
 }
@@ -69,8 +78,16 @@ mod tests {
     }
 
     #[test]
+    fn only_a_coordinator_that_is_up_and_in_no_chat_is_talked_to_in_panes() {
+        assert_eq!(talk(true, true), Some(TALK));
+        for (up, home) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(talk(up, home), None, "{up} {home}");
+        }
+    }
+
+    #[test]
     fn no_line_names_an_address_or_the_token() {
-        for line in [OPENED, BEFORE, BY_HAND] {
+        for line in [OPENED, BEFORE, BY_HAND, TALK] {
             assert!(!line.contains("http") && !line.contains("token"), "{line}");
         }
     }

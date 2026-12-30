@@ -300,13 +300,15 @@ type Props = Omit<ComponentProps<typeof ChatComposer>, 'onSubmit' | 'input' | 'h
   hasNoSend?: boolean;
   /** Text only: no attach button, and a file dropped or pasted stays out (#2500). */
   hasNoFiles?: boolean;
+  /** The field of a question the Inbox does not list: its files are kept as `beside` (#3001). */
+  isBeside?: true;
 };
 
-export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel = 'Send', hasNoFiles, ...rest}: Props) {
+export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel = 'Send', hasNoFiles, isBeside, ...rest}: Props) {
   const {draft = '', files = []} = useKept().cards[field] ?? {};
   const box = useRef<HTMLDivElement>(null);
   const noBox = useRef<HTMLDivElement>(null);
-  const add = (some: File[]) => attachFiles(field, some);
+  const add = (some: File[]) => attachFiles(field, some, isBeside && {beside: true});
   useDropTarget(hasNoFiles ? noBox : box, add);
   useFailedFiles(files, file => detachFile(field, file.key));
   const shown = hasNoFiles ? [] : files.filter(file => file.phase !== 'failed');

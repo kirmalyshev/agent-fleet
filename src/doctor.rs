@@ -206,6 +206,35 @@ pub struct Finding {
     pub detail: String,
 }
 
+/// The kinds a person must act on now: the rows of `FINDING_PLAIN` (`web/src/findings.ts`) that
+/// say `you`. The same test as above fails while the two differ.
+pub const ONLY_YOU: [&str; 17] = [
+    "panes",
+    "spool",
+    "battery",
+    "away",
+    "coordinator-unlisted",
+    "coordinator-unproved",
+    "coordinator-move",
+    "coordinator-seat",
+    "rotate",
+    "missing",
+    "program-refused",
+    "model-class",
+    "program-unknown",
+    "forge-broken",
+    "unproven",
+    "tick",
+    "bug",
+];
+
+impl Finding {
+    /// Only the person can fix it; every other finding the fleet or a lead handles.
+    pub fn only_you(&self) -> bool {
+        ONLY_YOU.contains(&self.kind)
+    }
+}
+
 pub(crate) fn finding(kind: &'static str, subject: impl Into<String>, detail: String) -> Finding {
     Finding {
         kind,
@@ -1445,6 +1474,56 @@ pub fn tick_findings(
         format!(
             "{what}: red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is \
              not refreshed. {fix}"
+        ),
+    ))
+}
+
+/// `undelivered`, of the coordinator's host: relayed tells it holds for a digest more than two
+/// windows after they were sent (#2975). `dir`: the config dir of the machine `here`, whose
+/// window counts only where the coordinator is up; no host reports its own, so elsewhere the
+/// default is taken and named. One tell alone gets no digest: it rings as itself.
+pub fn digest_findings(
+    s: &State,
+    here: &str,
+    dir: Option<&std::path::Path>,
+    now: DateTime<Utc>,
+) -> Option<Finding> {
+    let host = &s.agents.get(s.coordinator()?)?.host;
+    let default = crate::fleet_config::DEFAULT_TELL_DIGEST_SEC;
+    let (sec, from) = if host != here {
+        let from = format!("the default: the setting of {host} is not known on this machine");
+        (default, from)
+    } else {
+        match dir.map(crate::fleet_config::tell_digest_sec) {
+            Some(Ok(sec)) => (sec, "[tells] digest_sec".into()),
+            Some(Err(_)) => (
+                default,
+                "the default: [tells] digest_sec does not load".into(),
+            ),
+            None => (default, "the default".into()),
+        }
+    };
+    let window = Duration::try_seconds(i64::try_from(sec).ok()?)?;
+    // No window is that long, so the plan holds every tell that waits for a digest.
+    let waits = s.tell_digest(host, now, Duration::MAX, &|_| false).held;
+    let late: Vec<DateTime<Utc>> = waits
+        .iter()
+        .filter_map(|id| s.mail.get(id))
+        .filter(|m| *m.state() == crate::tell::MailState::Sent)
+        .map(|m| m.msg.since)
+        .filter(|since| (now - *since) / 2 > window)
+        .collect();
+    let oldest = late.iter().min().filter(|_| late.len() > 1)?;
+    Some(finding(
+        "undelivered",
+        host,
+        format!(
+            "{} relayed tells to the coordinator wait for a digest that {host} owes, the oldest \
+             since {} ({}): over two windows of {sec} s ({from}). The log of that host says why \
+             each waits",
+            late.len(),
+            at(now, *oldest),
+            ago(now, *oldest),
         ),
     ))
 }
@@ -2777,6 +2856,21 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             ));
         }
     }
+    for o in s.owed_rung(now) {
+        if (s.agents.get(&o.from)).is_some_and(|a| a.state != AgentState::Working) {
+            out.push(finding(
+                "unanswered",
+                &o.from,
+                format!(
+                    "{} {} to {} {} ago, no reply",
+                    o.kind,
+                    o.reference,
+                    o.to,
+                    ago(now, o.since)
+                ),
+            ));
+        }
+    }
     // Worktree key → the live agents working in it.
     let mut occupied: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
     for (id, a) in &s.agents {
@@ -2800,6 +2894,13 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             .get(id)
             .map(|st| format!("; {}", st.cause.kind().name()))
             .unwrap_or_default();
+        if crate::asking::unguarded(s, id) {
+            out.push(finding(
+                "unguarded",
+                id,
+                format!("on {}: {}", a.host, crate::asking::UNGUARDED),
+            ));
+        }
         if let Some(asks) = crate::asking::too_often(s, id, now) {
             out.push(finding(
                 "asking",
@@ -8358,6 +8459,70 @@ profile = "devin"
             .find(|l| l.starts_with("agent:h/s/held"))
             .unwrap();
         assert!(row.contains(" held "), "{row}");
+    }
+
+    #[test]
+    fn a_digest_overdue_by_two_windows_is_named_with_the_host_that_owes_it() {
+        use super::*;
+        let now: DateTime<Utc> = "2026-12-30T12:00:00Z".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("fleet.toml");
+        let mut s = State::default();
+        let tell = |s: &mut State, id: &str, kind: &str, secs: i64| {
+            let msg = crate::state::Msg {
+                from: "agent:h/s/worker".into(),
+                to: "coordinator".into(),
+                kind: kind.into(),
+                reference: "r".into(),
+                text: "private words".into(),
+                since: now - Duration::seconds(secs),
+            };
+            s.mail.insert(id.into(), crate::tell::Mail::sent(msg));
+        };
+        let find = |s: &State, here: &str| digest_findings(s, here, Some(dir.path()), now);
+        tell(&mut s, "t1", "INFO", 660);
+        tell(&mut s, "t2", "DONE", 610);
+        let root = "agent:h/s/root";
+        s.roles.insert(
+            root.into(),
+            crate::state::Role {
+                level: Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: root.into(),
+                since: now,
+            },
+        );
+        assert!(find(&s, "h").is_none(), "no coordinator is up");
+        s.agents
+            .insert(root.into(), agent(AgentState::Idle, now, "/r", 0, 0));
+
+        tell(&mut s, "asked", "ASK", 9000);
+        tell(&mut s, "fresh", "INFO", 600);
+        let f = find(&s, "h").unwrap();
+        assert_eq!((f.kind, f.subject.as_str()), ("undelivered", "h"));
+        assert!(f.detail.starts_with("2 relayed tells"), "{}", f.detail);
+        assert!(
+            f.detail.contains("300 s ([tells] digest_sec)"),
+            "{}",
+            f.detail
+        );
+        assert!(!f.detail.contains("private"), "{}", f.detail);
+
+        // The coordinator's host has its own window; another machine does not know it.
+        std::fs::write(&toml, "[tells]\ndigest_sec = 3600\n").unwrap();
+        assert!(find(&s, "h").is_none(), "within two of its windows");
+        let other = find(&s, "k").unwrap().detail;
+        assert!(
+            other.contains("300 s (the default: the setting of h is not known on this machine)"),
+            "{other}"
+        );
+        std::fs::write(&toml, "[tells]\ndigest_sec = 0\n").unwrap();
+        let bad = find(&s, "h").unwrap().detail;
+        assert!(bad.contains("does not load"), "{bad}");
+
+        s.mail.remove("t2");
+        assert!(find(&s, "k").is_none(), "one alone gets no digest");
     }
 
     /// #1361: never ran, stale, fresh, unreadable; silent off the root's host or with no root.
