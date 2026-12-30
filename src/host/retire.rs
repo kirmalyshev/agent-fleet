@@ -4591,6 +4591,57 @@ mod tests {
         }
     }
 
+    /// #2957: `setup` says that an ended agent's uncommitted changes are saved as a patch first.
+    /// New files are in it; with no patch written, or a person's own lock, the tree stays.
+    #[tokio::test]
+    async fn an_ended_agents_changes_are_saved_before_its_tree_goes_or_it_stays() {
+        // Not this machine's processes: one of them would keep the tree before the rule does.
+        fn nobody(
+            _: &Path,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<scan::Probe, String>> + Send + '_>>
+        {
+            Box::pin(async { Ok(scan::Probe::default()) })
+        }
+        for case in ["saved", "patch fails", "locked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let host = dead_host(dir.path(), crate::sweep::roomy_fs).await;
+            host.dead_probe.set(nobody).unwrap();
+            let (co, wt) = down_agents_tree(&host, &root, "ended", "pane closed", 7);
+            std::fs::write(wt.join("new.txt"), "never added\n").unwrap();
+            match case {
+                // A file stands where the folder of the patches is made.
+                "patch fails" => std::fs::write(root.join("retired-patches"), "").unwrap(),
+                "locked" => {
+                    let out = std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&wt)
+                        .args(["worktree", "lock", "."])
+                        .output()
+                        .unwrap();
+                    assert!(out.status.success(), "{out:?}");
+                }
+                _ => {}
+            }
+            let kept = dead_pass(&host, &[(co, wt.clone())], false).await;
+            let new = wt.join("new.txt");
+            let why = match case {
+                "saved" => {
+                    assert!(!wt.exists(), "{kept:?}");
+                    let saved = patches(&root);
+                    assert_eq!(saved.len(), 1, "{saved:?}");
+                    let text = std::fs::read_to_string(&saved[0]).unwrap();
+                    assert!(text.contains("+never added"), "{text}");
+                    continue;
+                }
+                "patch fails" => "could not stash",
+                _ => "locked",
+            };
+            assert_eq!(std::fs::read_to_string(new).unwrap(), "never added\n");
+            assert!(kept.iter().any(|w| w.contains(why)), "{case}: {kept:?}");
+        }
+    }
+
     /// The lost agent's tree goes last: once the others made room, it stays.
     #[tokio::test]
     async fn under_the_floor_a_lost_agents_tree_goes_after_all_others() {

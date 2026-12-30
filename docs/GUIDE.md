@@ -659,8 +659,9 @@ not locked: the agent removes it itself. When the tree of an up agent vanishes a
 (`rm -rf`), its lead is told at once.
 
 A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
-its branch: the disk sweep and `dev clean` share this one rule. All of these must hold, and one
-that fails or cannot be read keeps the tree:
+its branch: the disk sweep and `dev clean` share this one rule. The disk sweep takes one without a
+branch in a temporary folder, and any in Claude's scratch folder, after 6 hours already, under the
+same proofs of its work. All of these must hold, and one that fails or cannot be read keeps the tree:
 
 - no instance on this machine knows an owner: no agent in it, no spawn or retire naming it, no
   attributed or marked agent that is not proven gone (a dead owner still on record is one);

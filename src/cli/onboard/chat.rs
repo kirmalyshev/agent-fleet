@@ -76,6 +76,30 @@ pub(super) fn say_later(data: &Path, kind: MuxKind, program: Option<&str>, said_
     }
 }
 
+/// What the fleet removes and stops by itself, and how a person keeps one of each (#2957). A
+/// `setup` that connects a repository says it before anything starts, and `setup --guide` in the
+/// same words. The rules:
+/// `worktree::idle_tree`, `sweep::sweep_orphans`, `scan::unheld_strays`.
+pub(super) const CLEANS: &str = "\
+What the fleet will clean up by itself in your project:
+  - Old worktrees (extra folders of the project, made with `git worktree`).
+    One can be deleted after 3 days without a commit or a checkout in it, if
+    everything in it is committed and pushed and no program runs in it. A
+    temporary one that is on no branch: after 6 hours. The whole folder goes,
+    with the files git ignores, such as .env. The branch stays.
+      To keep one:  git -C <its folder> worktree lock .
+  - The worktree of an agent that has ended: after 6 hours. Changes that are
+    not committed are saved as a patch first; the files git ignores are not.
+    With commits that are not pushed it stays. So do not keep your own work
+    there.
+  - Programs left running in the background in a worktree that no agent uses,
+    such as a preview server whose terminal was closed. They can be stopped
+    after 10 minutes. Programs you started in the project's main folder are
+    left alone.
+      To keep one: run it in a terminal window that stays open, not in the
+      background.
+  - When the disk is nearly full: build caches, which fill again by themselves.";
+
 fn choice(herdr: &str) -> String {
     format!(
         "  Your choice: where you talk to the coordinator, who takes your wishes.
@@ -211,7 +235,7 @@ impl Stop {
         };
         format!(
             "\nShow this to the person and ask. Do not answer for them.\nsetup has started \
-             nothing yet.\n\nWhat needs you:\n{}\n\n{next}\n    {}\n",
+             nothing yet.\n\n{CLEANS}\n\nWhat needs you:\n{}\n\n{next}\n    {}\n",
             parts.join("\n\n"),
             self.command
         )
@@ -433,6 +457,7 @@ mod tests {
             ..Stop::default()
         }
         .said();
+        let said = said.replace(&format!("{CLEANS}\n\n"), "");
         assert_eq!(
             said,
             "\nShow this to the person and ask. Do not answer for them.\n\
@@ -444,6 +469,37 @@ mod tests {
              What to do next, after their yes, with the words of each yes added:\n\
              \x20   agent-fleet setup --program claude --agreed work-without-asking\n"
         );
+    }
+
+    /// #2957: the person reads what goes by itself before what they are asked for.
+    #[test]
+    fn the_stop_says_what_the_fleet_cleans_up_before_it_asks() {
+        let said = Stop {
+            command: command(),
+            ..Stop::default()
+        }
+        .said();
+        let at = |part: &str| said.find(part).unwrap_or_else(|| panic!("{part}: {said}"));
+        assert!(at("setup has started nothing yet.") < at(CLEANS));
+        assert!(at(CLEANS) < at("What needs you:"));
+    }
+
+    /// The agent shows it as the program prints it.
+    #[test]
+    fn the_setup_guide_says_what_the_fleet_cleans_up_in_the_same_words() {
+        assert!(super::super::GUIDE.contains(&format!("```text\n{CLEANS}\n```")));
+    }
+
+    /// The times it names are those the rules go by.
+    #[test]
+    fn the_cleanup_lines_name_the_rules_own_times() {
+        let hours = |n: u64| std::time::Duration::from_secs(n * 3600);
+        assert_eq!(crate::worktree::IDLE, hours(3 * 24));
+        assert_eq!(crate::sweep::TREE_IDLE, hours(6));
+        assert_eq!(crate::scan::UNHELD_MIN, chrono::Duration::minutes(10));
+        for said in ["after 3 days", "after 6 hours", "after 10 minutes"] {
+            assert!(CLEANS.contains(said), "{said}");
+        }
     }
 
     #[test]

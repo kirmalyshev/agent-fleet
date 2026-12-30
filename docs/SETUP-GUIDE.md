@@ -114,6 +114,30 @@ Where does it run, and who pays?
 If the project is not on GitHub, say where it is kept instead: the last item of the drawing is for
 GitHub.
 
+Show them this too, as it stands. A worktree or a program they want to keep is kept that way before
+you run setup.
+
+```text
+What the fleet will clean up by itself in your project:
+  - Old worktrees (extra folders of the project, made with `git worktree`).
+    One can be deleted after 3 days without a commit or a checkout in it, if
+    everything in it is committed and pushed and no program runs in it. A
+    temporary one that is on no branch: after 6 hours. The whole folder goes,
+    with the files git ignores, such as .env. The branch stays.
+      To keep one:  git -C <its folder> worktree lock .
+  - The worktree of an agent that has ended: after 6 hours. Changes that are
+    not committed are saved as a patch first; the files git ignores are not.
+    With commits that are not pushed it stays. So do not keep your own work
+    there.
+  - Programs left running in the background in a worktree that no agent uses,
+    such as a preview server whose terminal was closed. They can be stopped
+    after 10 minutes. Programs you started in the project's main folder are
+    left alone.
+      To keep one: run it in a terminal window that stays open, not in the
+      background.
+  - When the disk is nearly full: build caches, which fill again by themselves.
+```
+
 Then ask the person for a yes. Tell them, in your own plain words:
 
 - setup starts programs on this computer that keep running after you are done;
