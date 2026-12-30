@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
-import {diskOf, fieldOf} from './fieldFixture.ts';
+import {didOf, diskOf, fieldOf, namesOf} from './fieldFixture.ts';
 import {ACROSS, acrossAt} from './acrossFixture.ts';
 import {FLOW, NOW, rest, STATS} from './fleetFixture.ts';
 import {cutTables, fakeHub, overflow, shortened, widen} from './harness.ts';
 import type {Page} from 'playwright';
 
 let data = rest();
-const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW, '/disk': diskOf(), '/did/field': fieldOf()})[path], {now: NOW});
+const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW, '/disk': diskOf(), '/did': didOf(), '/did/names': namesOf(), '/did/field': fieldOf()})[path], {now: NOW});
 beforeEach(() => {
   data = rest();
   asked.length = 0;

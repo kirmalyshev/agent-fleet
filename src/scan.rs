@@ -24,6 +24,10 @@ pub(crate) use crate::platform::{
 pub(crate) use attribution::*;
 pub(crate) use leftbehind::*;
 pub(crate) use locks::*;
+
+/// How often a host scans.
+pub(crate) const EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub(crate) use open_files::*;
 pub(crate) use stop::*;
 pub(crate) use worktrees::*;

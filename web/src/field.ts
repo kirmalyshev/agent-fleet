@@ -1,6 +1,7 @@
 // What the Stats page draws (#2573): the rows of `GET /did/field` and `GET /disk`, made into the
 // squares of one view. What the hub does not say stays unsaid: no team, title or text is guessed.
 import type {Told} from './freed.ts';
+import {webUrl} from './inbox.ts';
 import {shortName} from './panes.ts';
 import {count} from './tokens.ts';
 
@@ -181,7 +182,7 @@ export function tilesOf(field: Field): Tile[] {
       title: 'Time', big: duration(sorted[Math.floor(sorted.length / 2)].minutes),
       said: 'Half of the tasks had their first change in your software within this time of being written down.',
       better: slow ? `${slow} ${slow === 1 ? 'task' : 'tasks'} took a day or more; the longest, ${duration(sorted[0].minutes)}.` : undefined,
-      examples: sorted.map(f => ({name: f.title, note: duration(f.minutes), url: f.url})),
+      examples: sorted.map(f => ({name: f.title, note: duration(f.minutes), url: webUrl(f.url) ? f.url : undefined})),
     });
   }
   const {teams, rates} = field.tokens;

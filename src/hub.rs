@@ -108,9 +108,8 @@ pub struct Hub {
     did: Arc<tokio::sync::Mutex<(crate::did::Tally, i64)>>,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
-    /// While a test holds this, each `/stats` fold waits after it was counted.
     #[cfg(test)]
-    stats_hold: Arc<tokio::sync::Mutex<()>>,
+    stats_hold: Arc<StatsHold>,
     /// Events read into `freed` and `did`: a test counts what a second opening reads.
     tally_reads: u64,
     /// What this machine can show of the leads' panes (#1397).
@@ -138,6 +137,16 @@ pub struct Hub {
 /// fold holds the gate even if the request that started it goes away; queued callers then
 /// take the cached `log` instead of folding again (#774). `Some((when, window seconds, log))`.
 type StatsGate = Arc<tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>>;
+
+/// While a test holds `lock`, each `/stats` fold waits at the first event it reads.
+#[cfg(test)]
+#[derive(Default)]
+struct StatsHold {
+    lock: tokio::sync::Mutex<()>,
+    /// The folds that have read an event. A test asks here and not the hub, whose lock a broken
+    /// fold may hold: it then fails and does not hang.
+    reading: std::sync::atomic::AtomicU64,
+}
 
 /// How long a `/stats` answer may be served again: the page polls every 30 s, so a 25 s
 /// answer is never older than one poll.
@@ -3122,6 +3131,8 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/disk", get(get_disk))
         .route("/did", get(get_did))
         .route("/did/field", get(get_field))
+        .route("/did/names", get(get_names))
+        .route("/did/sent-back", get(get_sent_back))
         .route("/kept", get(get_kept))
         .route("/tokens", get(get_tokens))
         .route("/board", get(get_board))
@@ -4193,13 +4204,22 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
         (h.db.clone(), h.state.clone(), h.quiet_tells)
     };
     #[cfg(test)]
-    {
-        let hold = hub.lock().unwrap().stats_hold.clone();
-        drop(hold.blocking_lock());
-    }
+    let (hold, mut first) = (hub.lock().unwrap().stats_hold.clone(), true);
     let mut fold = stats::Window::new(chrono::Utc::now(), window).quiet(quiet);
     let from = fold.read_from_ms();
-    let mut read = |s: &Store| s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| fold.add(e, at));
+    let mut read = |s: &Store| {
+        s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| {
+            #[cfg(test)]
+            {
+                if std::mem::take(&mut first) {
+                    hold.reading
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                drop(hold.lock.blocking_lock());
+            }
+            fold.add(e, at)
+        })
+    };
     match db {
         Some(db) => read(&Store::open_readonly(&db)?)?,
         None => read(&hub.lock().unwrap().store)?,
@@ -4294,6 +4314,74 @@ async fn get_field(
         tally.field(&hub.state, &hub.prices, chrono::Utc::now(), days)
     });
     match answer.await {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct OfNames {
+    days: Option<u64>,
+    list: Option<crate::did::names::List>,
+}
+
+/// The logged event of an id, read beside the hub: only one kept in memory needs its lock.
+fn logged(hub: &Shared) -> anyhow::Result<impl Fn(&str) -> anyhow::Result<Option<event::Event>>> {
+    let db = hub.lock().unwrap().db.clone();
+    let own = db.as_deref().map(Store::open_readonly).transpose()?;
+    let hub = hub.clone();
+    Ok(move |id: &str| {
+        if let Some(own) = &own
+            && let Some(e) = own.event(id)?
+        {
+            return Ok(Some(e));
+        }
+        hub.lock().unwrap().store.event(id)
+    })
+}
+
+/// `GET /did/names?days=<n>&list=<list>`: what the fleet did, by name (#2725). As open as
+/// `/did/field`, and stored by no page either.
+async fn get_names(
+    AxState(hub): AxState<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<OfNames>,
+) -> Response {
+    use crate::did::names::Held;
+    let answer = read_tally(hub, move |tally, hub| {
+        // The lists are sorted, and their words read, without the lock.
+        let held = {
+            let hub = hub.lock().unwrap();
+            Held::of(&hub.state, hub.book.get())
+        };
+        let mut names = tally.names(held, chrono::Utc::now(), q.days, q.list);
+        names.titles(&hub.lock().unwrap().state);
+        names.fill(logged(hub)?)?;
+        anyhow::Ok(names)
+    });
+    match answer.await.and_then(|v| v) {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct OfChange {
+    repo: String,
+    pr: u64,
+}
+
+/// `GET /did/sent-back?repo=<owner/repo>&pr=<n>`: why that change was sent back, each `CHANGES`
+/// whole.
+async fn get_sent_back(
+    AxState(hub): AxState<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<OfChange>,
+) -> Response {
+    let answer = read_tally(hub, move |tally, hub| {
+        crate::did::names::sent_back(&tally.sent_back_by(&q.repo, q.pr), logged(hub)?)
+    });
+    match answer.await.and_then(|v| v) {
         Ok(v) => zipped_json(&headers, &v),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -6847,63 +6935,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("hub.db")).unwrap();
         store
-            .bulk(&(0..60_000).map(task_event).collect::<Vec<_>>())
+            .bulk(&(0..300).map(task_event).collect::<Vec<_>>())
             .unwrap();
         let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
-        let gate = shared.lock().unwrap().stats_gate.clone();
+        let hold = shared.lock().unwrap().stats_hold.clone();
+        let held = hold.lock.lock().await;
         let app = router_shared(shared.clone(), Tokens::new("tok".into()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::new();
-        let stats = tokio::spawn({
-            let (http, base) = (http.clone(), base.clone());
-            async move {
-                let t = Instant::now();
-                http.get(format!("{base}/stats?since=86400"))
-                    .bearer_auth("tok")
-                    .send()
-                    .await
-                    .unwrap()
-                    .bytes()
-                    .await
-                    .unwrap();
-                t.elapsed()
-            }
-        });
-        // The poll fires only once the fold is really running: the gate is held for the fold's
-        // whole run, so the first moment it cannot be taken is the fold's start signal.
+        let get = |path: &str| {
+            let get = http.get(format!("{base}{path}")).bearer_auth("tok");
+            async move { get.timeout(Duration::from_secs(10)).send().await }
+        };
+        let stats = tokio::spawn(get("/stats?since=86400"));
+        // Not asked of the hub: a fold that holds the hub's lock would stop this test there.
         let t = Instant::now();
-        while gate.try_lock().is_ok() {
+        while hold.reading.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             assert!(
                 t.elapsed() < Duration::from_secs(10),
                 "the stats fold never started"
             );
-            std::thread::yield_now();
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let board = {
-            let t = Instant::now();
-            let r = http
-                .get(format!("{base}/board"))
-                .bearer_auth("tok")
-                .send()
-                .await
-                .unwrap();
-            assert!(r.status().is_success());
-            r.bytes().await.unwrap();
-            t.elapsed()
-        };
-        let board_done = Instant::now();
-        let stats_took = stats.await.unwrap();
-        assert!(
-            stats_took > Duration::from_millis(400),
-            "the fold was not slow enough to race: {stats_took:?}"
-        );
-        let lead = Instant::now() - board_done;
-        assert!(
-            lead > Duration::from_millis(300),
-            "the board waited on the stats fold: board {board:?} answered, stats still {stats_took:?} (lead {lead:?})"
-        );
+        let board = get("/board").await;
+        let board = board.expect("the board waited on the stats fold");
+        assert!(board.status().is_success());
+        assert!(!stats.is_finished(), "the fold was not held");
+        drop(held);
+        assert!(stats.await.unwrap().unwrap().status().is_success());
     }
 
     /// #774: two `/stats` calls in flight share one fold; a whole-log read each was the waste
@@ -6920,7 +6981,7 @@ mod tests {
             let h = shared.lock().unwrap();
             (h.stats_gate.clone(), h.stats_hold.clone())
         };
-        let held = hold.lock().await;
+        let held = hold.lock.lock().await;
         let app = router_shared(shared.clone(), Tokens::new("tok".into()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -6936,7 +6997,7 @@ mod tests {
                     .unwrap()
             }
         };
-        let folds = || shared.lock().unwrap().stats_folds;
+        let folds = || hold.reading.load(std::sync::atomic::Ordering::SeqCst);
         let until = async |what: &str, so: &dyn Fn() -> bool| {
             let t = Instant::now();
             while !so() {
@@ -6958,7 +7019,8 @@ mod tests {
         for r in [a.unwrap(), b.unwrap()] {
             assert!(r.status().is_success());
         }
-        assert_eq!(folds(), 1, "two callers in flight must run one fold");
+        let folds = shared.lock().unwrap().stats_folds;
+        assert_eq!(folds, 1, "two callers in flight must run one fold");
     }
 
     /// #1722: `types` narrows the read, and its cursor works on an event of any type.
@@ -7112,6 +7174,61 @@ mod tests {
             assert_eq!(got.headers()[header::CONTENT_ENCODING], "gzip", "{path}");
         }
         assert_eq!(shared.lock().unwrap().tally_reads, read);
+    }
+
+    /// #2725: the words of the lists come from the log, for a hub on a file and one in memory.
+    #[tokio::test]
+    async fn names_and_why_a_change_was_sent_back_are_read_from_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        for store in [
+            Store::open(&dir.path().join("hub.db")).unwrap(),
+            Store::memory().unwrap(),
+        ] {
+            let ago = |min: i64| chrono::Utc::now() - chrono::Duration::minutes(min);
+            let agent = |id: &str| json!({"kind": "agent", "id": id});
+            for (i, (by, ty, re, data)) in [
+                ("agent:h/s/w", "ask.raised", None, json!({"question": "Which?", "options": [], "addressee": "agent:h/s/l"})),
+                ("agent:h/s/l", "ask.answered", Some("01J00000000000000000000000"), json!({"answer": "This.", "msg": "01J"})),
+                ("agent:h/s/l", "msg.sent", None, json!({"to": "agent:h/s/w", "kind": "CHANGES", "ref": "o/r#7", "text": "Too slow."})),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut v = json!({"id": format!("01J{i:023}"), "v": 1, "ts": ago(9 - i as i64),
+                    "actor": agent(by), "project": "p", "type": ty, "data": data});
+                if let Some(re) = re {
+                    v["re"] = re.into();
+                }
+                store.append(&serde_json::from_value(v).unwrap()).unwrap();
+            }
+            let app = router(Hub::new(store).unwrap(), "tok".into());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let get = async |path: &str| {
+                let got = reqwest::Client::new().get(format!("{base}{path}"));
+                got.bearer_auth("tok").send().await.unwrap()
+            };
+            for path in ["/did/names?days=7", "/did/names?list=settled"] {
+                let names: Value = get(path).await.json().await.unwrap();
+                let row = &names["lists"]["settled"]["rows"][0];
+                assert_eq!(
+                    (&row["text"], &row["said"]),
+                    (&json!("Which?"), &json!("This.")),
+                    "{path}"
+                );
+            }
+            let why: Value = get("/did/sent-back?repo=o/r&pr=7")
+                .await
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                (&why[0]["by"], &why[0]["text"]),
+                (&json!("l"), &json!("Too slow."))
+            );
+            assert_eq!(get("/did/names?list=made_up").await.status(), 400);
+        }
     }
 
     /// #1716: `/kept` answers what the state holds of sweeps' kept items.

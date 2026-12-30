@@ -80,7 +80,7 @@ impl Seat {
 /// What a lock's file says of the process now under the pid it names. A reused pid is another
 /// process: `Stranger`. Doubt has a word of its own: it holds the lock and stops nobody.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Claim {
+pub(crate) enum Claim {
     Ours,
     Stranger,
     Unknown,
@@ -113,6 +113,12 @@ fn claim_by_time(
         }
         _ => Claim::Unknown,
     }
+}
+
+/// Whether the process now under `pid` wrote the file of the time `written`; `None`: no process
+/// has that number.
+pub(crate) fn wrote_file(pid: u32, written: Option<DateTime<Utc>>) -> Option<Claim> {
+    alive(pid).then(|| claim_by_time(started_beside_files(pid), written, Utc::now()))
 }
 
 /// The start a `running/<pid>` mark (the heavy queue's layout) recorded pins the attempt, to
