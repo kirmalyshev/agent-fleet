@@ -645,6 +645,7 @@ mod tests {
                     text: "t".into(),
                     closes: Vec::new(),
                     group: None,
+                    answer_by: None,
                 }),
             )
         };
@@ -721,6 +722,7 @@ mod tests {
                 text: "t".into(),
                 closes: closes.iter().map(|e| e.id.clone()).collect(),
                 group: None,
+                answer_by: None,
             }),
         );
         at(
@@ -901,6 +903,7 @@ mod tests {
                 text: "t".into(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             }),
         );
         let send = at(send, t0);

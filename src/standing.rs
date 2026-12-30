@@ -533,6 +533,7 @@ async fn tell(host: &Arc<Host>, repo: &str, text: String) -> bool {
         text,
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     });
     host.publish(host.presence(m)).await
 }

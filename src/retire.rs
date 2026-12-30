@@ -5062,6 +5062,7 @@ fn blocked(
         text: why.to_string(),
         closes: Vec::new(),
         group: None,
+        answer_by: None,
     }
 }
 

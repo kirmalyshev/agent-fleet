@@ -571,6 +571,7 @@ impl Host {
                 text: text.clone(),
                 closes: Vec::new(),
                 group: None,
+                answer_by: None,
             });
             if !self.publish(self.presence(m)).await {
                 eprintln!(

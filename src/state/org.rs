@@ -11,8 +11,9 @@ pub const RENAME: &str = "rename";
 
 /// The state fields that hold what a session said, was told and left of its presence: all that a
 /// herdr pane renamed for a while leaves under the other name (#1533).
-const SESSION_RECORDS: [&str; 14] = [
+const SESSION_RECORDS: [&str; 15] = [
     "mail",
+    "owed",
     "recent_tells",
     "escalated",
     "reports",
@@ -1037,6 +1038,7 @@ mod tests {
             text: "t".into(),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let mut s = State::default();
         s.apply(&at(0, sent));

@@ -602,6 +602,7 @@ impl Host {
             ),
             closes: Vec::new(),
             group: None,
+            answer_by: None,
         });
         let event = self.comeback_event(list, agent, "turn", body);
         !matches!(

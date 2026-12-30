@@ -10,6 +10,7 @@ src/fleet_config/
 src/idle_state.rs
 src/agent_id.rs
 src/batch.rs
+src/cmdline.rs
 src/decide.rs
 src/handoff.rs
 src/handoff/
