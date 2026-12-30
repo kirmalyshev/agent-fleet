@@ -292,6 +292,11 @@ pub(super) fn scan_cmds_full<T>(
                     w = &w[1..];
                     while let Some(a) = w.first() {
                         if a.starts_with('-') {
+                            if f == "env"
+                                && matches!(a.as_str(), "-i" | "--ignore-environment" | "-")
+                            {
+                                assigns.push(super::mux_stop::CLEARED_ENV.to_string());
+                            }
                             // Options that take a value lose it too: `sudo -u bob`, `exec -a x`,
                             // `env -u FOO`, `timeout -k 2`.
                             w = &w[if opts.contains(&a.as_str()) { 2 } else { 1 }.min(w.len())..];
@@ -601,7 +606,7 @@ fn names_a_guard(path: &Path) -> bool {
 
 /// `path` with its symlinks followed, for a file that may not exist yet. `None` when that cannot
 /// be said: a link that leads nowhere, or `..` after a folder that is not there.
-fn resolved(path: &Path) -> Option<PathBuf> {
+pub(super) fn resolved(path: &Path) -> Option<PathBuf> {
     let mut there = path;
     while there.symlink_metadata().is_err() {
         there = there.parent()?;
@@ -628,6 +633,9 @@ pub fn hook(stdin: &str) -> Option<String> {
     let line = v["tool_input"]["command"].as_str()?;
     if let Some(hit) = raw_kill(line) {
         return Some(format!("{HOOK_REFUSAL}\nBlocked: {hit}"));
+    }
+    if let Some(why) = super::mux_stop::refusal(line, &|k| std::env::var(k).ok()) {
+        return Some(why);
     }
     let hit = agent_start(line, std::env::var("HERDR_ENV").is_ok_and(|v| v == "1"))?;
     Some(format!("{UNMANAGED_REFUSAL}\nBlocked: {hit}"))

@@ -1567,6 +1567,10 @@ show each tell twice.
   `git checkout <ref>` and its switching forms, `git switch`, `gh pr checkout`,
   `git reset <ref>` or `git rebase` (use a worktree or `gh pr diff`; restores and recoveries
   pass, and so does a target the hook cannot resolve — see `docs/PROTOCOL.md`).
+- `hook bash` refuses a command that ends a whole multiplexer server with every agent on it:
+  `tmux kill-server` and `kill-session`, `herdr server stop`, `herdr session stop` and
+  `herdr update`. An agent's own throwaway server stays free, as
+  `tmux -S "$TMPDIR/s" kill-server`; what you type in your own shell is not touched.
 - An agent that keeps asking for permissions (3 prompts in 15 min, or one waiting 15 min) is
   told to its lead once, and shows in `ps` and `doctor`. Questions it puts to you are not counted.
   Nothing is changed: its level stays as its profile set it.
