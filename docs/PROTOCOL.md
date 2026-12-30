@@ -5982,6 +5982,17 @@ A hub start uses the saved state only when the same binary wrote it (its content
 its last event stands in this log at the same place under the same id; otherwise, or when the file
 cannot be read, it folds the whole log. It logs which, and why. Deleting the file is always safe.
 
+A host does the same with its replica (`replica.state.json`, 0600: it holds texts of tells). Once an
+update put the new program in place, and before the old host stops, the old host runs
+`<binary> host --check` with its own arguments, in its low priority class and for at most 15
+minutes. That only reads the replica and the recorded refusals, asks the hub nothing, takes no
+lock of the host and saves the state. New merge gates may start meanwhile; after it they are held
+until the restart, and one that runs is waited for, as before. It is left out while memory or the
+disk is under the fleet's floor. When it is left out, fails or is ended, the host's log says so and
+the update goes on; the next start then folds what is missing. The saved state also names the
+refusals it was folded with: one recorded since is taken out as in a running host. A start that
+folded 10,000 events or more saves its state itself. An older program ignores the file.
+
 A replacement that fails any of them is not followed: the hub keeps running and logs why. When
 the failure is definite (an older or unrelated build, a log or table the binary cannot read, a
 line with no commit) it looks again only when the file is replaced again (restart the hub by
@@ -6380,7 +6391,7 @@ hub, with nothing set in their environment.
 
 Everything of an instance lives in one data directory: `AGENT_FLEET_HOME`, or the platform data
 directory (`directories` crate) for the default instance and `instances/<name>` under it for
-the others: `hub.db`, `hub.state.json` (the hub's saved state), `replica.db`, `spool.jsonl`, `spool.rejected.jsonl`, `spool.verdicts.jsonl`, `token`,
+the others: `hub.db`, `hub.state.json` (the hub's saved state), `replica.db`, `replica.state.json` (the host's), `start-last.json` (how long the host's last start took), `spool.jsonl`, `spool.rejected.jsonl`, `spool.verdicts.jsonl`, `token`,
 `files/` (the hub's attached files), `phone-key` and `phones.json` (see Phones) and `received/` (a host's copies), `hub-tokens` (the hub's scoped tokens), `hub` (the
 hub's URL, written by `agent-fleet hub` unless `--db` names another db), and the lock files `spool.lock` and `spool.flush`. `AGENT_FLEET_TOKEN_FILE` and `agent-fleet hub --db` move
 the token and the hub database elsewhere.

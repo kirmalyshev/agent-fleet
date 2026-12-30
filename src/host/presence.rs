@@ -995,7 +995,10 @@ impl Host {
     /// herdr's current list, reconciled against what the hub believes about this session: agents
     /// it has but herdr does not are marked down. Returns the panes to watch.
     pub(super) async fn inventory(self: &Arc<Self>) -> Result<Vec<(String, u64)>> {
-        self.inventory_keeping(false).await
+        let read = self.inventory_keeping(false).await?;
+        let first = crate::host_start::First::Panes;
+        self.start.first(&self.cfg.data_dir, first);
+        Ok(read)
     }
 
     /// Why the agent of `pane` goes down: `reason`, unless it is a taken chat given back.

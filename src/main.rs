@@ -53,6 +53,7 @@ mod hidden;
 mod hog;
 mod host;
 mod host_loops;
+mod host_start;
 mod hostseal;
 mod hub;
 mod idle;
@@ -833,7 +834,22 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             stall_min,
             waiting_min,
             stuck_act,
+            check,
         } => {
+            if *check {
+                // Whoever started it may be gone: it never runs on for good.
+                std::thread::spawn(|| {
+                    std::thread::sleep(update::FOLD_AHEAD_MAX + std::time::Duration::from_secs(60));
+                    std::process::exit(1)
+                });
+                // Read before the log: a refusal that comes later is new to the host's start.
+                let refused = client::verdicts_of(&ctx.paths.spool())?;
+                let refused = refused.into_iter().map(|v| v.id).collect();
+                let events = checkpoint::host::ahead(&ctx.paths.replica(), refused)?;
+                println!("the state of {events} events is saved");
+                return Ok(());
+            }
+            host_start::clock();
             // Before the host hides itself: after that it cannot set its own score (#2216).
             limits::leave("host", &ctx.paths.dir);
             hostseal::adopt();
@@ -1654,6 +1670,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             ));
             let listed = state.coordinator().is_some();
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
+            f.extend(doctor::host_start_finding(&ctx.host_name(), &ctx.paths.dir));
             f.extend(doctor::free_lead_findings(&lead_watch::offered(
                 &state,
                 crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),

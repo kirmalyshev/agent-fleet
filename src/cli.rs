@@ -214,6 +214,10 @@ pub(crate) enum Cmd {
         /// host only classifies, records `agent.stuck`, and tells the lead.
         #[arg(long)]
         stuck_act: bool,
+        /// Start nothing: read this host's log and save the state beside it, so that the next
+        /// start of this very program is short. An update runs it while the old host still serves.
+        #[arg(long)]
+        check: bool,
     },
     /// Linux, run as root once per host: keep the host's token where its agents cannot read
     /// it (#547). Needs `--token-file` (the host's own minted `host:<name>` token) and `--hub`

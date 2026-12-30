@@ -1,6 +1,8 @@
-//! The hub's folded state saved beside its log (`hub.db` -> `hub.state.json`, #1374), so a start
-//! folds only the events after it. A cache, never a source: whatever is wrong with the file, the
-//! whole log is folded instead.
+//! The folded state saved beside its log, the hub's (`hub.db` -> `hub.state.json`, #1374) and a
+//! host's (`replica.db` -> `replica.state.json`, #3019), so a start folds only the events after
+//! it. A cache, never a source: whatever is wrong with the file, the whole log is folded instead.
+
+pub(crate) mod host;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -15,6 +17,7 @@ use crate::presence::{Agents, Presence};
 use crate::state::decisions::Book;
 use crate::state::{HostUpdate, State};
 use crate::store::Store;
+use host::Kept;
 
 /// Events read from the log at a time. A start that folded as many saves the state for the next.
 const PAGE: usize = 10_000;
@@ -40,29 +43,47 @@ struct Saved<S> {
     /// In the decision book's file only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     book: Option<Book>,
+    /// In a host's file only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept: Option<Kept>,
 }
 
-/// The hub's own file beside its log that holds what `restore` folds.
+/// The file beside a log that holds what `restore` folds.
 #[derive(Clone, Copy)]
 enum File {
     /// `hub.state.json`: the state alone.
     State,
     /// `hub.book.json`: the decision book, and the state it needs to be read on.
     Book,
+    /// `replica.state.json`: a host's state, and what its loops read beside it.
+    Host,
 }
 
 impl File {
     fn extension(self) -> &'static str {
         match self {
-            Self::State => "state.json",
+            Self::State | Self::Host => "state.json",
             Self::Book => "book.json",
         }
+    }
+
+    fn who(self) -> &'static str {
+        match self {
+            Self::State | Self::Book => "hub",
+            Self::Host => "host",
+        }
+    }
+
+    fn fits(self, f: &Folded) -> bool {
+        f.book.is_some() == matches!(self, Self::Book)
+            && f.kept.is_some() == matches!(self, Self::Host)
     }
 }
 
 struct Folded {
     state: State,
     book: Option<Book>,
+    kept: Option<Kept>,
     /// The last event in it.
     last: Option<String>,
 }
@@ -72,14 +93,22 @@ impl Folded {
         Self {
             state: State::default(),
             book: matches!(file, File::Book).then(Book::default),
+            kept: matches!(file, File::Host).then(Kept::default),
             last: None,
         }
+    }
+
+    fn kept_refused(&self) -> Option<&Vec<String>> {
+        self.kept.as_ref().map(|k| &k.refused)
     }
 
     fn apply(&mut self, e: &Event) {
         self.state.apply(e);
         if let Some(book) = &mut self.book {
             book.apply(&self.state, e);
+        }
+        if let Some(kept) = &mut self.kept {
+            kept.apply(e);
         }
     }
 }
@@ -119,13 +148,20 @@ impl Rest {
 /// The state of the whole log in `store`: the saved one and the events after it, or a fold of
 /// every event. Says on stderr which it was and why.
 pub fn state_of(store: &Store) -> Result<State> {
-    Ok(restore(store, File::State, this_build, PAGE)?.state)
+    Ok(restore(
+        store,
+        Folded::new(File::State),
+        File::State,
+        this_build,
+        PAGE,
+    )?
+    .state)
 }
 
 /// The decision book of the whole log in `store`, read the same way, with the state at its end
 /// and the id of its last event: what the caller reads the book on with.
 pub fn book_of(store: &Store) -> Result<(State, Book, Option<String>)> {
-    let f = restore(store, File::Book, this_build, PAGE)?;
+    let f = restore(store, Folded::new(File::Book), File::Book, this_build, PAGE)?;
     Ok((f.state, f.book.unwrap_or_default(), f.last))
 }
 
@@ -139,34 +175,41 @@ fn this_build() -> Result<String> {
     Ok(format!("{commit} {:016x}", std::hash::Hasher::finish(&h)))
 }
 
+/// `empty` is what a fold of the whole log begins with.
 fn restore(
     store: &Store,
+    empty: Folded,
     kind: File,
     build: impl Fn() -> Result<String>,
     page: usize,
 ) -> Result<Folded> {
     let file = store.path().map(|p| p.with_extension(kind.extension()));
     let loaded = file.as_ref().map(|f| load(f, store, &build));
-    let what = kind.extension();
+    let (who, what) = (kind.who(), kind.extension());
     let mut f = match loaded {
-        Some(Ok(f)) if f.book.is_some() == matches!(kind, File::Book) => {
+        Some(Ok(f)) if kind.fits(&f) && f.kept_refused() == empty.kept_refused() => {
             let id = f.last.as_deref().unwrap_or_default();
-            eprintln!("agent-fleet hub: {what}: starts from the saved one at {id}");
+            eprintln!("agent-fleet {who}: {what}: starts from the saved one at {id}");
             f
         }
-        Some(Ok(_)) => Folded::new(kind),
+        Some(Ok(_)) => empty,
         Some(Err(e)) => {
-            eprintln!("agent-fleet hub: {what}: folds the whole log: {e:#}");
-            Folded::new(kind)
+            eprintln!("agent-fleet {who}: {what}: folds the whole log: {e:#}");
+            empty
         }
-        None => Folded::new(kind),
+        None => empty,
     };
     let keep = |f: &Folded, folded: usize| {
         let Some(file) = &file else { return };
-        match save(file, store, &build, f) {
-            Ok(()) => eprintln!("agent-fleet hub: {what}: folded {folded} events and saved"),
+        if matches!(kind, File::Host) && host::short_of_disk(file) {
+            eprintln!("agent-fleet {who}: {what}: not saved: the disk is short");
+            return;
+        }
+        let saved = seq_of_last(store, f).and_then(|seq| save(file, seq, &build, f));
+        match saved {
+            Ok(()) => eprintln!("agent-fleet {who}: {what}: folded {folded} events and saved"),
             Err(e) => {
-                eprintln!("agent-fleet hub: {what}: folded {folded} events; not saved: {e:#}")
+                eprintln!("agent-fleet {who}: {what}: folded {folded} events; not saved: {e:#}")
             }
         }
     };
@@ -174,19 +217,26 @@ fn restore(
     loop {
         let events = store.after(f.last.as_deref(), page)?;
         let Some(end) = events.last() else { break };
+        if let Some(kept) = &f.kept {
+            kept.hold_no_refused(store, &events)?;
+        }
         for e in &events {
             f.apply(e);
         }
+        if let Some(kept) = &mut f.kept {
+            kept.trim();
+        }
         folded += events.len();
         f.last = Some(end.id.clone());
-        if folded - saved >= SAVE_EVERY * page && f.state.unknown == 0 {
+        if folded - saved >= SAVE_EVERY * page && (f.state.unknown == 0 || f.kept.is_some()) {
             keep(&f, folded);
             saved = folded;
         }
     }
     // The hub only ever appends events it validated: one it cannot fold now means the binary and
     // the log drifted apart, and a skipped `task.assigned` would let a task be granted twice.
-    if f.state.unknown > 0 {
+    // A host goes on with what it knows, and says that the hub is newer.
+    if f.state.unknown > 0 && f.kept.is_none() {
         bail!(
             "the log holds {} events this hub cannot read; run the build that wrote them",
             f.state.unknown
@@ -216,45 +266,85 @@ fn load(file: &Path, store: &Store, build: impl Fn() -> Result<String>) -> Resul
         store.seq_of(&key.id)? == Some(key.seq),
         "the saved state is of another log"
     );
-    let (state, book) = parse(&json)?;
+    let (state, book, kept) = parse(&json)?;
     Ok(Folded {
         state,
         book,
+        kept,
         last: Some(key.id),
     })
 }
 
-fn parse(json: &[u8]) -> Result<(State, Option<Book>)> {
+fn parse(json: &[u8]) -> Result<(State, Option<Book>, Option<Kept>)> {
     let saved: Saved<State> =
         serde_json::from_slice(json).context("the saved state cannot be read")?;
     let mut state = saved.state;
     state.read_starts();
     saved.rest.put_back(&mut state);
-    Ok((state, saved.book))
+    Ok((state, saved.book, saved.kept))
 }
 
-/// Replaces `file` in one step, and only with a file that reads back as `state`.
-fn save(file: &Path, store: &Store, build: impl Fn() -> Result<String>, f: &Folded) -> Result<()> {
+/// The place in the log of the last event in `f`.
+fn seq_of_last(store: &Store, f: &Folded) -> Result<i64> {
+    let id = f.last.as_deref().context("an empty log")?;
+    store
+        .seq_of(id)?
+        .context("the last event is not in the log")
+}
+
+/// Removes what a save that was killed left beside `file`. A part has its writer's pid in its
+/// name; one of a process that runs stays.
+fn sweep_parts(file: &Path) {
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
+        return;
+    };
+    let ours = format!(".{}.", name.to_string_lossy());
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| {
+                n.strip_prefix(&ours)?
+                    .strip_suffix(".part")?
+                    .split('.')
+                    .next()
+            })
+            .and_then(|pid| pid.parse().ok());
+        if pid.is_some_and(|pid| !crate::scan::alive(pid)) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Replaces `file` in one step, and only with a file that reads back as `f`, whose last event is
+/// at `seq` in the log.
+fn save(file: &Path, seq: i64, build: impl Fn() -> Result<String>, f: &Folded) -> Result<()> {
     let id = f.last.clone().context("an empty log")?;
     let state = &f.state;
     let saved = Saved {
         key: Key {
             build: build()?,
-            seq: store
-                .seq_of(&id)?
-                .context("the last event is not in the log")?,
+            seq,
             id,
         },
         state,
         rest: Rest::of(state),
         book: f.book.clone(),
+        kept: f.kept.clone(),
     };
     let dir = file.parent().context("no directory")?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    sweep_parts(file);
+    let name = file.file_name().context("no file name")?.to_string_lossy();
+    // Of this user alone, as the log is: it holds texts of tells.
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{name}.{}.", std::process::id()))
+        .suffix(".part")
+        .tempfile_in(dir)?;
     tmp.write_all(&serde_json::to_vec(&saved)?)?;
     tmp.as_file().sync_all()?;
-    let (back, book) = parse(&std::fs::read(tmp.path())?)?;
+    let (back, book, kept) = parse(&std::fs::read(tmp.path())?)?;
     ensure!(book == f.book, "the book reads back as another");
+    ensure!(kept == f.kept, "the kept events read back as others");
     ensure!(
         back == *state,
         "it reads back with another {}",
@@ -344,7 +434,7 @@ mod tests {
     fn a_saved_state_and_the_rest_of_the_log_fold_as_the_whole_log() {
         let dir = tempfile::tempdir().unwrap();
         let (store, late) = log(dir.path());
-        restore(&store, File::State, build("b"), 1).unwrap();
+        restore(&store, Folded::new(File::State), File::State, build("b"), 1).unwrap();
         let saved = load(&saved_file(dir.path()), &store, build("b"))
             .unwrap()
             .state;
@@ -352,7 +442,15 @@ mod tests {
         // Refused only by a state that still knows which session of the agent ended.
         store.append(&late).unwrap();
         store.append(&up(6, "agent:h/s/b")).unwrap();
-        let s = restore(&store, File::State, build("b"), 100).unwrap().state;
+        let s = restore(
+            &store,
+            Folded::new(File::State),
+            File::State,
+            build("b"),
+            100,
+        )
+        .unwrap()
+        .state;
         assert!(!s.agents.contains_key(GONE) && s.agents.contains_key("agent:h/s/b"));
         assert_eq!(s, whole(&store));
     }
@@ -377,9 +475,16 @@ mod tests {
         let folded = Folded {
             state: state.clone(),
             book: None,
+            kept: None,
             last: Some(ask.id.clone()),
         };
-        save(&file, &store, build("b"), &folded).unwrap();
+        save(
+            &file,
+            seq_of_last(&store, &folded).unwrap(),
+            build("b"),
+            &folded,
+        )
+        .unwrap();
         assert_eq!(load(&file, &store, build("b")).unwrap().state, state);
 
         let mut other = state.clone();
@@ -399,7 +504,7 @@ mod tests {
             store.append(e).unwrap();
         }
         store.append(&ev(99, "no.such", json!({}))).unwrap();
-        assert!(restore(&store, File::State, build("b"), 1).is_err());
+        assert!(restore(&store, Folded::new(File::State), File::State, build("b"), 1).is_err());
         let f = load(&saved_file(dir.path()), &store, build("b")).unwrap();
         let (saved, id) = (f.state, f.last.unwrap());
         assert_eq!(id, events[SAVE_EVERY - 1].id);
@@ -410,7 +515,7 @@ mod tests {
     fn a_file_of_another_build_or_log_or_a_broken_one_is_not_used() {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = log(dir.path());
-        restore(&store, File::State, build("b"), 1).unwrap();
+        restore(&store, Folded::new(File::State), File::State, build("b"), 1).unwrap();
         let file = saved_file(dir.path());
         let why = |store: &Store, b| load(&file, store, build(b)).err().unwrap().to_string();
         assert!(why(&store, "c").contains("another build"));
@@ -433,7 +538,9 @@ mod tests {
             std::fs::write(&file, bad).unwrap();
             assert!(why(&store, "b").contains("cannot be read"));
             assert_eq!(
-                restore(&store, File::State, build("b"), 1).unwrap().state,
+                restore(&store, Folded::new(File::State), File::State, build("b"), 1)
+                    .unwrap()
+                    .state,
                 whole(&store)
             );
             load(&file, &store, build("b")).unwrap();
@@ -454,7 +561,7 @@ mod tests {
             store.append(&ev(n, "agent.state", data)).unwrap();
         }
         for kind in [File::State, File::Book] {
-            restore(&store, kind, build("b"), 1).unwrap();
+            restore(&store, Folded::new(kind), kind, build("b"), 1).unwrap();
             let file = dir.path().join(format!("hub.{}", kind.extension()));
             let saved = load(&file, &store, build("b")).unwrap().state;
             assert_eq!(saved, whole(&store));
@@ -464,7 +571,9 @@ mod tests {
             std::fs::write(&file, old).unwrap();
             let why = load(&file, &store, build("b")).err().unwrap();
             assert!(format!("{why:#}").contains("duplicate field"), "{why:#}");
-            let folded = restore(&store, kind, build("b"), 1).unwrap().state;
+            let folded = restore(&store, Folded::new(kind), kind, build("b"), 1)
+                .unwrap()
+                .state;
             assert_eq!(folded, whole(&store));
         }
     }
@@ -475,7 +584,9 @@ mod tests {
         let (store, _) = log(dir.path());
         std::fs::create_dir(saved_file(dir.path())).unwrap();
         assert_eq!(
-            restore(&store, File::State, build("b"), 1).unwrap().state,
+            restore(&store, Folded::new(File::State), File::State, build("b"), 1)
+                .unwrap()
+                .state,
             whole(&store)
         );
         // Nothing is left beside the log but the log and what was there.
@@ -490,7 +601,7 @@ mod tests {
     fn a_short_start_saves_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = log(dir.path());
-        restore(&store, File::State, build("b"), 5).unwrap();
+        restore(&store, Folded::new(File::State), File::State, build("b"), 5).unwrap();
         assert!(!saved_file(dir.path()).exists());
     }
 
@@ -509,10 +620,11 @@ mod tests {
             json!({"words": "yes", "said": "chat"}),
         );
         store.append(&noted).unwrap();
-        restore(&store, File::Book, build("b"), 1).unwrap();
+        restore(&store, Folded::new(File::Book), File::Book, build("b"), 1).unwrap();
         let later = ev(91, "decision.noted", json!({"words": "no", "said": "chat"}));
         store.append(&later).unwrap();
-        let read_on = restore(&store, File::Book, build("b"), 100).unwrap();
+        let read_on =
+            restore(&store, Folded::new(File::Book), File::Book, build("b"), 100).unwrap();
         let all = store.after(None, 1000).unwrap();
         assert_eq!(read_on.book, Some(Book::fold(&all).1));
         assert_eq!(read_on.last, Some(later.id));
