@@ -438,27 +438,7 @@ async fn clean(dir: &Path) -> Result<(), String> {
     if !say(dir, &status).await?.trim().is_empty() {
         return Err("has uncommitted or untracked files".into());
     }
-    let marked = say(dir, &["ls-files", "-v", "-z"]).await?;
-    for entry in marked.split('\0') {
-        let Some((tag, path)) = entry.split_once(' ') else {
-            continue;
-        };
-        if tag != "S" && !tag.starts_with(|c: char| c.is_ascii_lowercase()) {
-            continue;
-        }
-        // One left out by a sparse checkout is not there to differ.
-        if std::fs::symlink_metadata(dir.join(path)).is_err() {
-            continue;
-        }
-        let index = say(dir, &["ls-files", "-s", "--", path]).await?;
-        let file = say(dir, &["hash-object", "--no-filters", "--", path]).await?;
-        if index.split_whitespace().nth(1) != Some(file.trim()) {
-            return Err(format!(
-                "{path}, which git is told not to look at, is changed"
-            ));
-        }
-    }
-    Ok(())
+    super::nothing_hidden(dir).await.map_err(|k| k.to_string())
 }
 
 /// The hooks and settings of the clone at `dir` that the checkout does not have. A value is never
@@ -1321,6 +1301,42 @@ mod tests {
         git(&f.checkout, &["submodule", "deinit", "-q", "-f", "s"]);
         let why = f.judge(&copy).await.fails.unwrap();
         assert!(why.contains("submodule s: has ignored files"), "{why}");
+    }
+
+    /// #2960: the floor pass moves a retired agent's scratch aside and this judges it: a hidden
+    /// change in the repository or in its submodule keeps it.
+    #[tokio::test]
+    async fn hidden_changes_keep_a_scratch_repository_and_its_submodule() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let f = Fixture::new();
+            let lib = f.origin.parent().unwrap().join("lib");
+            std::fs::create_dir(&lib).unwrap();
+            git(&lib, &["init", "-q", "-b", "main"]);
+            put(&lib.join("a"), "x\n");
+            git(&lib, &["add", "a"]);
+            git(&lib, &["commit", "-qm", "lib"]);
+            let allow = ["-c", "protocol.file.allow=always"];
+            let add = ["submodule", "add", "-q", lib.to_str().unwrap(), "s"];
+            git(&f.origin, &[&allow[..], &add].concat());
+            git(&f.origin, &["commit", "-qm", "with a submodule"]);
+            git(&f.checkout, &["pull", "-q", "origin", "main"]);
+            let copy = f.clone_of("copy");
+            let update = [&allow[..], &["submodule", "update", "-q", "--init"]].concat();
+            git(&copy, &update);
+            assert_eq!(f.judge(&copy).await.fails, None);
+            for (repo, file) in [(copy.clone(), ".gitignore"), (copy.join("s"), "a")] {
+                let was = std::fs::read(repo.join(file)).unwrap();
+                git(&repo, &["update-index", flag, file]);
+                put(&repo.join(file), "hidden\n");
+                let why = f.judge(&copy).await.fails.unwrap_or_default();
+                assert!(
+                    why.contains("which git is told not to look at"),
+                    "{flag} {file}: {why}"
+                );
+                std::fs::write(repo.join(file), was).unwrap();
+                assert_eq!(f.judge(&copy).await.fails, None, "{flag} {file}");
+            }
+        }
     }
 
     #[tokio::test]

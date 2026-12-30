@@ -4642,6 +4642,46 @@ mod tests {
         }
     }
 
+    /// #2960: the end of an agent takes its tree and leaves a hidden change as a patch, under
+    /// the disk floor too.
+    #[tokio::test]
+    async fn hidden_changes_of_an_ended_agent_leave_a_patch() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            for floor in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let host = dead_host(dir.path(), full_fs).await;
+                let t = down_agents_tree(&host, &root, "hid", "pane closed", 2);
+                std::fs::write(t.1.join("a"), "x\n").unwrap();
+                let run = |args: &[&str]| crate::worktree::git(&t.1, args).unwrap();
+                run(&["add", "a"]);
+                run(&[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-qm",
+                    "a",
+                ]);
+                run(&["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+                run(&["update-index", flag, "a"]);
+                std::fs::write(t.1.join("a"), "hidden\n").unwrap();
+                // The commit just made is no sign of life after the agent's end.
+                crate::sweep::made_long_ago(&t.1);
+                let kept = dead_pass(&host, std::slice::from_ref(&t), floor).await;
+                assert!(went(&t.1, &kept), "{flag} {floor}: {kept:?}");
+                if t.1.exists() {
+                    continue;
+                }
+                let saved = patches(&root);
+                assert_eq!(saved.len(), 1, "{flag} {floor}: {kept:?}");
+                let text = std::fs::read_to_string(&saved[0]).unwrap();
+                assert!(text.contains("+hidden"), "{text}");
+            }
+        }
+    }
+
     /// The lost agent's tree goes last: once the others made room, it stays.
     #[tokio::test]
     async fn under_the_floor_a_lost_agents_tree_goes_after_all_others() {
