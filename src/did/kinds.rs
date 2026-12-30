@@ -690,7 +690,7 @@ impl Tally {
                         continue;
                     }
                     let rule = k.asks.get(ask).and_then(|a| a.rule.as_deref());
-                    match rule.filter(|r| crate::decide::is_listed(r)) {
+                    match rule.filter(|r| crate::decide::says_what(r)) {
                         Some(rule) => {
                             d.product += u64::from(crate::decide::is_product_choice(rule))
                         }
@@ -1044,6 +1044,9 @@ pub(super) mod tests {
             Some("money"),
             Some("how it looks"),
             None,
+            // The program's own name says what it is about; "other" does not.
+            Some("only a person can clear it"),
+            Some("other"),
         ] {
             let id = card(&mut log, rule);
             answered.push(log.with(ME, "ask.answered", answer.clone(), &[("re", &id)]));
@@ -1053,11 +1056,11 @@ pub(super) mod tests {
         let said = json!({"reason": "answered in chat", "answer": "yes"});
         log.with(LEAD, "ask.withdrawn", said, &[("re", &id)]);
         let of = |product, unnamed| Some(Decided { product, unnamed });
-        assert_eq!(log.week().decisions, of(3, 2));
+        assert_eq!(log.week().decisions, of(3, 3));
         // Only a comment, as the book has it.
         let mark = json!({"decision": false});
         log.with(ME, "answer.marked", mark, &[("re", &answered[0])]);
-        assert_eq!(log.week().decisions, of(2, 2));
+        assert_eq!(log.week().decisions, of(2, 3));
     }
 
     /// The hub that has not read its decisions says none, and never 0.

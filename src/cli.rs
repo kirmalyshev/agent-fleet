@@ -669,8 +669,9 @@ pub(crate) enum Cmd {
         task: Option<String>,
         /// At most 300 characters; put the facts in --context and the choices in --option.
         question: Option<String>,
-        /// The rule by which this is the operator's decision, e.g. "merge approval"; the card
-        /// shows it and the record groups on it. Required to raise an ask.
+        /// The rule by which this is the operator's decision, e.g. "merge approval": a name of a
+        /// fixed list, which `ask` prints when it is missing or another ("other" when none fits).
+        /// The card shows it and the record groups on it. Required to raise an ask.
         #[arg(long)]
         rule: Option<String>,
         /// One sentence: why the rule applies here. Required to raise an ask.

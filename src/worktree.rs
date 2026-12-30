@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
+use crate::retire::containers::Looks;
 use crate::scan::Procs;
 use crate::state::{State, worktree_key};
 use crate::sweep::Keep;
@@ -1279,6 +1280,7 @@ async fn remove_idle(
     repo: &Path,
     path: &str,
     machine: Option<&Path>,
+    looks: &Looks,
 ) -> Result<String, (String, bool)> {
     let (own, _) = ownership(fleet)
         .await
@@ -1286,7 +1288,7 @@ async fn remove_idle(
     let (probe, pr_head) = (crate::sweep::real_probe, crate::sweep::real_pr_head);
     let now = chrono::Utc::now();
     let host = fleet.host();
-    match reap_idle(repo, path, &own, &host, now, probe, pr_head, machine).await {
+    match reap_idle(repo, path, &own, &host, now, probe, pr_head, machine, looks).await {
         Ok((unseen, note)) => {
             let mut line = format!("removed {path}");
             if !unseen.is_empty() {
@@ -1319,8 +1321,12 @@ pub(crate) async fn reap_idle(
     probe: crate::sweep::Prober,
     pr_head: crate::sweep::PrHead,
     machine: Option<&Path>,
+    looks: &Looks,
 ) -> Result<(Vec<u32>, Option<String>), Idle> {
-    reap_by(repo, path, own, host, now, probe, pr_head, machine, None).await
+    reap_by(
+        repo, path, own, host, now, probe, pr_head, machine, looks, None,
+    )
+    .await
 }
 
 /// Asked with the tree's tip, and the repository's own script that is about to remove it, once
@@ -1338,6 +1344,7 @@ pub(crate) async fn reap_by(
     probe: crate::sweep::Prober,
     pr_head: crate::sweep::PrHead,
     machine: Option<&Path>,
+    looks: &Looks,
     yes: Option<Yes<'_>>,
 ) -> Result<(Vec<u32>, Option<String>), Idle> {
     let script = crate::retire::caller_script(repo, machine)
@@ -1355,8 +1362,24 @@ pub(crate) async fn reap_by(
     if let Some(yes) = yes {
         yes(&tip, script.as_deref()).map_err(Idle::Keep)?;
     }
-    if let Some(script) = script {
-        let note = crate::retire::run_caller_script(repo, path, &script, &held)
+    // The person's yes named the script that runs; else another repository's tree has none.
+    let mut left = None;
+    let mut by = script.as_deref();
+    if !old_too {
+        let marked = crate::scan::marked_agent(path);
+        let (of, tree) = (
+            crate::fleet_config::slug_of(repo).unwrap_or_default(),
+            Path::new(path),
+        );
+        let who = marked.as_deref();
+        let (judge, look) = crate::retire::judged_by(by, looks, &own.state, who, &of, tree).await;
+        by = judge;
+        if let Some(look) = look {
+            left = Some(look.look(tree).await.map_err(Idle::Keep)?);
+        }
+    }
+    if let Some(script) = by {
+        let note = crate::retire::run_caller_script(repo, path, script, &held)
             .await
             .map_err(|n| match n.ran_past {
                 true => Idle::RanPast(n.why),
@@ -1372,7 +1395,7 @@ pub(crate) async fn reap_by(
     crate::sweep::remove_tree(Path::new(path), &tip)
         .await
         .map_err(|e| Idle::Keep(e.remove_failed()))?;
-    Ok((unseen, None))
+    Ok((unseen, left))
 }
 
 /// `dev ls` (`clean` false) or `dev clean`, over `repos`; the report.
@@ -1383,6 +1406,7 @@ pub async fn run(
     clean: bool,
 ) -> String {
     let here = std::env::current_dir().unwrap_or_default();
+    let looks = Looks::default();
     let host = fleet.host();
     let gh = crate::forge::program();
     let procs = crate::scan::table();
@@ -1608,7 +1632,7 @@ pub async fn run(
             if hung {
                 break;
             }
-            match remove_idle(fleet, dir, &r.path, machine.as_deref()).await {
+            match remove_idle(fleet, dir, &r.path, machine.as_deref(), &looks).await {
                 Ok(line) => {
                     out += &format!("  {line}\n");
                     if r.stale.is_some() {
@@ -2733,6 +2757,21 @@ mod tests {
         Box::pin(async { Ok(false) })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn reap_idle(
+        repo: &Path,
+        path: &str,
+        own: &Ownership,
+        host: &str,
+        now: chrono::DateTime<Utc>,
+        probe: crate::sweep::Prober,
+        pr_head: crate::sweep::PrHead,
+        machine: Option<&Path>,
+    ) -> Result<(Vec<u32>, Option<String>), Idle> {
+        let looks = Looks::default();
+        super::reap_idle(repo, path, own, host, now, probe, pr_head, machine, &looks).await
+    }
+
     /// `checkout` with every commit on a remote ref.
     fn pushed() -> (tempfile::TempDir, PathBuf, String, String) {
         let (dir, repo, tree, tip) = checkout();
@@ -2824,6 +2863,51 @@ mod tests {
         }
         let got = reap_idle(&repo, &tree, &own, "h", now, nobody, no_pr, None).await;
         assert!(got.is_ok() && !at.exists(), "{got:?}");
+    }
+
+    /// #2882: the hook of the clone an idle tree stands in is not asked about a head another
+    /// repository holds; about any other it is, and a container that works in the tree keeps it.
+    #[tokio::test]
+    async fn an_idle_tree_of_another_repository_goes_past_the_hook_of_its_clone() {
+        use crate::retire::{containers::tests as docker, reviewed::tests::elsewhere};
+        for (case, asked, goes) in [
+            ("reviewed elsewhere", false, true),
+            ("the clone's own pull request", true, false),
+            ("a running container", false, false),
+        ] {
+            let (dir, repo, tree, _) = pushed();
+            let slug = match case {
+                "the clone's own pull request" => "o/r",
+                _ => "other/lib",
+            };
+            let why = elsewhere(dir.path(), Path::new(&tree), slug);
+            let request = serde_json::json!({
+                "name": "rv", "agent": "agent:h/s/gone", "host": "h", "session": "s",
+                "repo": "o/r", "branch": "rv", "profile": "y", "brief": "b", "why": why,
+            });
+            let request = serde_json::from_value(request).unwrap();
+            let asked_at = Utc::now() - chrono::Duration::days(9);
+            let sp = crate::state::Spawn::requested(request, "host:h".into(), "p".into(), asked_at);
+            let mut s = State::default();
+            s.spawns.insert("e1".into(), sp);
+            let log = stand_in(&repo, "echo no merged PR names this HEAD >&2; exit 1");
+            if case == "a running container" {
+                docker::fake(
+                    dir.path(),
+                    &[docker::container("db-1", "running", &tree, "")],
+                );
+            }
+            let (own, now) = (alone(s), Utc::now() + chrono::Duration::days(4));
+            let got = reap_idle(&repo, &tree, &own, "h", now, nobody, no_pr, None).await;
+            assert_eq!(log.exists(), asked, "{case}: {got:?}");
+            assert_eq!(!Path::new(&tree).exists(), goes, "{case}: {got:?}");
+            match got {
+                Ok((_, note)) => assert!(note.unwrap().contains("may remain"), "{case}"),
+                Err(Idle::Keep(why)) if asked => assert!(why.contains("no merged PR"), "{why}"),
+                Err(Idle::Keep(why)) => assert!(why.contains("docker stop db-1"), "{why}"),
+                Err(other) => panic!("{case}: {other:?}"),
+            }
+        }
     }
 
     /// A second linked tree beside `done`, pushed as it is.

@@ -51,6 +51,30 @@ pub(crate) fn stands_on(tree: &Path, held: &dyn Fn(&Path, &str) -> bool) -> bool
         && git(tree, &["rev-parse", "HEAD"]).is_some_and(|h| held(tree, h.trim()))
 }
 
+/// Whether `tree`, in a checkout of `repo`, is another repository's: its HEAD is on no ref of its
+/// `origin`, and ANOTHER repository holds it, by [`on_forge`] of the pull requests on record there.
+/// The retire hook of `repo` has no say over such a tree. No answer, or a `repo` nobody can name, is
+/// no proof: then the hook judges the tree as any other.
+pub(crate) async fn foreign(state: &State, agent: Option<&str>, repo: &str, tree: &Path) -> bool {
+    let Some(head) = git(tree, &["rev-parse", "HEAD"]) else {
+        return false;
+    };
+    let head = head.trim().to_string();
+    let mut prs = state.reviewed_prs(agent, &head);
+    prs.retain(|(slug, _)| !slug.eq_ignore_ascii_case(repo));
+    if repo.is_empty() || prs.is_empty() {
+        return false;
+    }
+    let (tree, repo) = (tree.to_path_buf(), repo.to_string());
+    tokio::task::spawn_blocking(move || {
+        let own = ["rev-list", "--count", &head, "--not", "--remotes=origin"];
+        git(&tree, &own).is_some_and(|n| n.trim() != "0")
+            && on_forge(&tree, &repo, &prs, &head) == Some(true)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 fn one(tree: &Path, repo: &str, slug: &str, prs: &[u64], sha: &str) -> Option<bool> {
     // As written: `get-url` would name what an `insteadOf` makes of it.
     let origin = git(tree, &["config", "--get", "remote.origin.url"]).unwrap_or_default();
@@ -230,8 +254,48 @@ pub(crate) async fn looks(wanted: Vec<Wanted>, until: tokio::time::Instant) -> V
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Names the `origin` of `dir` `o/r` on GitHub, and lets nothing reach the network: it never
+    /// answers. An address git rewrites to a folder would be no name.
+    pub(crate) fn named_o_r(dir: &Path) {
+        crate::forge::NO_GH.set(true);
+        for (key, value) in [
+            ("remote.origin.url", "https://github.com/o/r.git"),
+            ("http.proxy", "http://127.0.0.1:1"),
+        ] {
+            super::git(dir, &["config", key, value]).unwrap();
+        }
+    }
+
+    /// Puts `wt` on the head of `slug`'s pull request 7, in a clone of `o/r`: `other/lib` is a
+    /// folder under `root` and holds it, `o/r` has it on a branch. The `why` of a host's spawn of
+    /// its reviewer.
+    pub(crate) fn elsewhere(root: &Path, wt: &Path, slug: &str) -> String {
+        let git = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            c.args(["-c", "user.email=t@t", "-c", "user.name=t", "-C"]);
+            assert!(c.arg(wt).args(args).status().unwrap().success(), "{args:?}");
+        };
+        named_o_r(wt);
+        git(&["checkout", "-q", "--detach"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "the PR"]);
+        if slug == "o/r" {
+            git(&["update-ref", "refs/remotes/origin/pr", "HEAD"]);
+        } else {
+            let to = root.join("other.git").to_string_lossy().into_owned();
+            git(&["init", "-q", "--bare", &to]);
+            let key = format!("url.{to}.insteadOf");
+            git(&["config", &key, &format!("https://github.com/{slug}.git")]);
+            git(&["push", "-q", &to, "HEAD:refs/pull/7/head"]);
+        }
+        let head = super::git(wt, &["rev-parse", "HEAD"]).unwrap();
+        format!(
+            "agent:h/s/w READY {slug}#7 at {}; profile x has review = \"y\"",
+            head.trim()
+        )
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
 

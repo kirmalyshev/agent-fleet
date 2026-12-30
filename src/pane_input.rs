@@ -2,11 +2,13 @@
 //! its own panes, a host's for the panes its owner lets the hub type into. Which may be written
 //! at all is the caller's to say ([`Gate`]), and it is asked before each write.
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::mux::view::View;
+use crate::mux::view::{Fault, Proof, View};
 
 /// What the browser may send: never a pane id, never a command.
 #[derive(Deserialize, Serialize)]
@@ -68,6 +70,17 @@ pub(crate) struct Sent {
 }
 
 impl Input {
+    fn is_typed(&self) -> bool {
+        match self {
+            Input::Text { .. }
+            | Input::Paste { .. }
+            | Input::File { .. }
+            | Input::Send { .. }
+            | Input::Key { .. } => true,
+            Input::History { .. } | Input::Fit { .. } | Input::Release | Input::Probe => false,
+        }
+    }
+
     fn is_plain(&self) -> bool {
         matches!(self, Input::Text { text } if printable(text))
     }
@@ -100,7 +113,7 @@ impl Arrow {
 /// What stands between the browser and one pane.
 pub(crate) trait Gate: Sync {
     /// Why nothing may be written into the pane now, if so. Asked right before each write.
-    fn may(&self) -> impl Future<Output = Result<(), String>> + Send;
+    fn may(&self) -> impl Future<Output = Result<(), Fault>> + Send;
     /// Whether the agent waits at a prompt, where a paste and an Enter would pick an answer.
     fn blocked(&self) -> bool;
     /// What is pasted for an uploaded file; `None` for one there is none of.
@@ -115,6 +128,15 @@ pub(crate) enum Took {
     Quiet,
     /// This is said back, under the input's number.
     Answer(String),
+    /// Not known to be written. `gave_up`: it was tried again until its time was over.
+    Failed { fault: Fault, gave_up: bool },
+}
+
+impl Took {
+    fn failed(fault: Fault) -> Took {
+        let gave_up = fault.proof == Proof::Unsent;
+        Took::Failed { fault, gave_up }
+    }
 }
 
 pub(crate) trait Typist: Sync {
@@ -148,7 +170,7 @@ pub(crate) struct Timely<'a, G, C> {
 }
 
 impl<G: Gate, C: Fn() -> u64 + Sync> Gate for Timely<'_, G, C> {
-    async fn may(&self) -> Result<(), String> {
+    async fn may(&self) -> Result<(), Fault> {
         self.gate.may().await?;
         // Last, right before the write. One from the future is not one of this clock's.
         let in_time = match self.beat {
@@ -156,7 +178,7 @@ impl<G: Gate, C: Fn() -> u64 + Sync> Gate for Timely<'_, G, C> {
             None => self.may_lack,
         };
         if !in_time {
-            return Err("it came too late".into());
+            return Err(Fault::new(Proof::Late, "it came too late"));
         }
         Ok(())
     }
@@ -174,9 +196,34 @@ pub(crate) fn refused(why: &str) -> String {
     json!({ "type": "refused", "reason": why }).to_string()
 }
 
+/// What became of typed keys that are not confirmed (#2879), for a page to list them by it.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Fate {
+    NotSent,
+    MayHaveArrived,
+    TooLate,
+}
+
+impl From<Proof> for Fate {
+    fn from(proof: Proof) -> Fate {
+        match proof {
+            Proof::Refused | Proof::Unsent => Fate::NotSent,
+            Proof::Unsure => Fate::MayHaveArrived,
+            Proof::Late => Fate::TooLate,
+        }
+    }
+}
+
+/// `refused`, of typed keys.
+pub(crate) fn refused_keys(why: &str, fate: Fate) -> Value {
+    json!({ "type": "refused", "reason": why, "fate": fate })
+}
+
 fn at_prompt() -> String {
-    json!({ "type": "refused", "reason": "the agent waits at a prompt", "blocked": true })
-        .to_string()
+    let mut said = refused_keys("the agent waits at a prompt", Fate::NotSent);
+    said["blocked"] = true.into();
+    said.to_string()
 }
 
 /// Everything numbered up to `n` is written to the pane, or was refused by a message before this one.
@@ -184,9 +231,74 @@ fn confirmed(n: u64) -> String {
     json!({ "type": "typed", "n": n }).to_string()
 }
 
+/// One call that types.
+enum Call<'a> {
+    Text(&'a str),
+    Paste(&'a str),
+    Key(&'a str),
+    /// The Enter of a composed message; not into a prompt, unless the person chose that.
+    Enter {
+        anyway: bool,
+    },
+}
+
+/// Of what waited behind a call that was given up.
+const BEHIND: &str = "what was typed before it did not go through";
+
+/// How long one call has, from its first try, to go out, and the pause between two tries.
+const TRIES: Duration = Duration::from_secs(1);
+const PAUSE: Duration = Duration::from_millis(50);
+
+/// Asks the gate and makes the call, again within `TRIES` while it is certain that nothing of it
+/// was sent (#2879). The caller waits meanwhile, so nothing typed later goes past it.
+async fn put(gate: &impl Gate, target: &View, call: Call<'_>) -> Result<(), Fault> {
+    let until = Instant::now() + TRIES;
+    loop {
+        let fault = match once(gate, target, &call, until).await {
+            Err(fault) if fault.proof == Proof::Unsent => fault,
+            ended => return ended,
+        };
+        if Instant::now() + PAUSE >= until {
+            return Err(fault);
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+}
+
+/// One try. The check has what is left of the time; the write keeps its own limit, as one cut
+/// short may have arrived.
+async fn once(
+    gate: &impl Gate,
+    target: &View,
+    call: &Call<'_>,
+    until: Instant,
+) -> Result<(), Fault> {
+    // A check types nothing: after one that failed, nothing of the call was sent.
+    match tokio::time::timeout_at(until.into(), gate.may()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(fault)) if fault.proof == Proof::Unsure => {
+            return Err(Fault::new(Proof::Unsent, fault.why));
+        }
+        Ok(Err(fault)) => return Err(fault),
+        Err(_) => {
+            let why = "the check of the pane was not answered in time";
+            return Err(Fault::new(Proof::Unsent, why));
+        }
+    }
+    match call {
+        Call::Text(text) => target.text(text).await,
+        Call::Paste(text) => target.paste(text).await,
+        Call::Key(key) => target.key(key).await,
+        Call::Enter { anyway } if !anyway && gate.blocked() => {
+            Err("the agent waits at a prompt".into())
+        }
+        Call::Enter { .. } => target.text("\r").await,
+    }
+}
+
 /// Writes what `input` types, once the gate lets it.
 pub(crate) async fn write(gate: &impl Gate, target: &View, input: Input) -> Took {
-    let written = match input {
+    let written = match &input {
         Input::Send {
             text,
             files,
@@ -196,29 +308,22 @@ pub(crate) async fn write(gate: &impl Gate, target: &View, input: Input) -> Took
             if !anyway && gate.blocked() {
                 return Took::Answer(at_prompt());
             }
-            compose(gate, target, &text, &files, anyway).await
+            return compose(gate, target, text, files, *anyway).await;
         }
-        typed => match gate.may().await {
-            Ok(()) => match typed {
-                Input::Text { text } => target.text(&text).await,
-                Input::Paste { text } => target.paste(&text).await,
-                Input::File { file } => match gate.file(&file) {
-                    Some(path) => target.paste(&path).await,
-                    None => Err("the hub no longer has that file".into()),
-                },
-                Input::Key { key } => target.key(key.name()).await,
-                Input::Send { .. }
-                | Input::History { .. }
-                | Input::Fit { .. }
-                | Input::Release
-                | Input::Probe => return Took::Quiet,
-            },
-            Err(why) => Err(why),
+        Input::Text { text } => put(gate, target, Call::Text(text)).await,
+        Input::Paste { text } => put(gate, target, Call::Paste(text)).await,
+        Input::Key { key } => put(gate, target, Call::Key(key.name())).await,
+        Input::File { file } => match gate.file(file) {
+            Some(path) => put(gate, target, Call::Paste(&path)).await,
+            None => Err("the hub no longer has that file".into()),
         },
+        Input::History { .. } | Input::Fit { .. } | Input::Release | Input::Probe => {
+            return Took::Quiet;
+        }
     };
     match written {
         Ok(()) => Took::Written,
-        Err(why) => Took::Answer(refused(&why)),
+        Err(fault) => Took::failed(fault),
     }
 }
 
@@ -261,15 +366,31 @@ async fn compose(
     text: &str,
     files: &[String],
     anyway: bool,
-) -> Result<(), String> {
-    gate.may().await?;
-    target.paste(&message(gate, text, files)?).await?;
-    let entered = match gate.may().await {
-        Ok(()) if !anyway && gate.blocked() => Err("the agent waits at a prompt".into()),
-        Ok(()) => target.text("\r").await,
-        Err(why) => Err(why),
+) -> Took {
+    let pasted = match message(gate, text, files) {
+        Ok(message) => put(gate, target, Call::Paste(&message)).await,
+        Err(why) => Err(why.into()),
     };
-    entered.map_err(|why| format!("it was pasted into the pane, but Enter was not typed: {why}"))
+    if let Err(fault) = pasted {
+        return Took::failed(fault);
+    }
+    match put(gate, target, Call::Enter { anyway }).await {
+        Ok(()) => Took::Written,
+        Err(fault) => {
+            let not = match fault.proof {
+                Proof::Unsure => "may not have been typed",
+                _ => "was not typed",
+            };
+            let why = format!(
+                "it was pasted into the pane, but Enter {not}: {}",
+                fault.why
+            );
+            Took::Failed {
+                fault: Fault::new(Proof::Unsure, why),
+                gave_up: fault.proof == Proof::Unsent,
+            }
+        }
+    }
 }
 
 /// Types what comes in, one call at a time, so the pane gets it in the order typed, and says on
@@ -282,6 +403,9 @@ pub(crate) async fn type_in<M: From<String> + Send>(
     let mut held = None;
     // The last number written and not yet said. It waits for room, never the typing.
     let mut unsaid = None;
+    // How much had come in when a call was given up: none of it is typed after a gap that its
+    // writer had not seen, and none has tries of its own.
+    let mut behind = 0_usize;
     loop {
         let next = match held.take() {
             Some(input) => Some(input),
@@ -305,10 +429,13 @@ pub(crate) async fn type_in<M: From<String> + Send>(
         else {
             return;
         };
+        let from = n;
+        let is_behind = behind > 0;
+        behind = behind.saturating_sub(1);
         // A call can take 100 ms while panes render: what was typed meanwhile goes as one
         // write. Enter and every control key stay their own write, so a program cannot read a
         // burst ending in one as a paste.
-        while input.is_plain() {
+        while !is_behind && input.is_plain() {
             let Ok(more) = inputs.try_recv() else { break };
             match (&mut input, &more.input) {
                 // Never one with a beat into one without: it would be judged by the other's.
@@ -326,7 +453,11 @@ pub(crate) async fn type_in<M: From<String> + Send>(
                 }
             }
         }
-        let answer = match typist.take(input, beat).await {
+        let took = match is_behind && input.is_typed() {
+            true => Took::failed(Fault::from(BEHIND)),
+            false => typist.take(input, beat).await,
+        };
+        let answer = match took {
             Took::Quiet => None,
             Took::Written => {
                 unsaid = n.or(unsaid);
@@ -339,6 +470,12 @@ pub(crate) async fn type_in<M: From<String> + Send>(
                 None
             }
             Took::Answer(answer) => Some(answer),
+            Took::Failed { fault, gave_up } => {
+                if gave_up {
+                    behind = inputs.len() + usize::from(held.is_some());
+                }
+                Some(refused_keys(&fault.why, fault.proof.into()).to_string())
+            }
         };
         if let Some(mut answer) = answer {
             // What was written before it is said first, so it does not cover this one.
@@ -351,6 +488,8 @@ pub(crate) async fn type_in<M: From<String> + Send>(
                 && let Ok(Value::Object(mut said)) = serde_json::from_str(&answer)
             {
                 said.insert("n".into(), n.into());
+                // The keys of one write, first to last.
+                said.insert("from".into(), from.unwrap_or(n).into());
                 answer = Value::Object(said).to_string();
             }
             if out.send(answer.into()).await.is_err() {
@@ -369,7 +508,7 @@ mod tests {
     struct Open;
 
     impl Gate for Open {
-        async fn may(&self) -> Result<(), String> {
+        async fn may(&self) -> Result<(), Fault> {
             Ok(())
         }
         fn blocked(&self) -> bool {
@@ -397,7 +536,8 @@ mod tests {
         assert_eq!(may(Some(10_000)).await, Ok(()));
         assert_eq!(may(Some(10_000 - LATE_MS)).await, Ok(()));
         for late in [None, Some(10_001), Some(10_000 - LATE_MS - 1)] {
-            assert_eq!(may(late).await, Err("it came too late".into()), "{late:?}");
+            let no = Err(Fault::new(Proof::Late, "it came too late"));
+            assert_eq!(may(late).await, no, "{late:?}");
         }
         // The hub's own panes take a page that says none, and still refuse a late one.
         assert_eq!(may_lack(None, true).await, Ok(()));

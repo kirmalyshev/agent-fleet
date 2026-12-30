@@ -64,7 +64,7 @@ pub(super) fn tasks_shown(app: &App) -> Vec<(&String, &crate::state::Task)> {
 }
 
 /// From this width on a table shows its further columns.
-const WIDE: u16 = 120;
+pub(super) const WIDE: u16 = 120;
 
 /// The room of the last column beside `columns`, the space between them and the row's mark.
 pub(super) fn left_of(width: u16, columns: &[u16]) -> usize {

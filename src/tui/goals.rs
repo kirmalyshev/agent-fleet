@@ -87,6 +87,8 @@ pub(super) struct GoalAsk {
 pub(super) struct Goals {
     pub(super) rows: Vec<GoalRow>,
     pub(super) asks: Vec<GoalAsk>,
+    /// The projects the board lists, in its order.
+    pub(super) projects: Vec<String>,
     /// The leads that are up.
     pub(super) leads: Vec<String>,
     /// The number of the Inbox, the board's too.
@@ -174,7 +176,10 @@ pub(super) fn goals_of(s: &State, now: DateTime<Utc>) -> Goals {
     // it off the same number.
     let pressed = s.inbox();
     let pressed = pressed.iter().filter(|i| i.answer.is_none() && !is_open(i));
+    let projects = s.projects_shown(rows.iter().map(|(_, r)| r.project.as_str()));
+    let projects = projects.into_iter().map(str::to_string).collect();
     Goals {
+        projects,
         rows: rows.into_iter().map(|(_, r)| r).collect(),
         asks,
         leads: s.leads_up(now),

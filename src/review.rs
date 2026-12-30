@@ -62,10 +62,10 @@ You are @@NAME@@, an independent reviewer: you review pull request @@SLUG@@#@@PR
 
 @@TREE@@
 
-1. `git rev-parse HEAD` must print @@SHA@@. If it prints anything else, post one PR comment saying `not reviewed: HEAD of the tree is <what it printed>, not @@SHA8@@` (no `REVIEW:` line), `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, and stop with your task left open: the host closes it and re-asks the review in a fresh worktree; the lead decides only what the re-ask cannot fix.
-2. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist).
-3. Review the commit, not the working files: `git diff <merge base> @@SHA@@` and `git show @@SHA@@:<path>`. Check correctness, tests, what the issue asks, the repository's rules. Build and run tests only while `git status --porcelain` prints nothing (they reuse the tree's own build output); otherwise say in your comment that they were not run because the tree had uncommitted changes.
-4. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
+1. `git rev-parse HEAD` should print @@SHA@@. If it prints another commit, the tree has moved: go on, and do what steps 2, 3 and 4 say of a moved tree. Stop only when the commit itself cannot be read (`git cat-file -e '@@SHA@@^{commit}'` fails): post one PR comment saying `not reviewed: HEAD of the tree is <what it printed>, not @@SHA8@@` (no `REVIEW:` line), `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, and stop with your task left open: the host closes it and re-asks the review in a fresh worktree; the lead decides only what the re-ask cannot fix.
+2. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist). In a moved tree read the rules at the commit too (`git show @@SHA@@:AGENTS.md`): the ones in the tree, also those your program loaded at its start, may be another commit's.
+3. Review the commit, not the working files: `git diff <base>...@@SHA@@`, and every file with `git show @@SHA@@:<path>`, never from the tree. Check correctness, tests, what the issue asks, the repository's rules. Build and run tests only while HEAD is @@SHA@@ and `git status --porcelain` prints nothing (they reuse the tree's own build output); with uncommitted changes, say in your comment that they were not run because of them. In a moved tree build and run nothing, check nothing out and stash nothing.
+4. Right before you post, run `git rev-parse HEAD` again: the tree can move during the review too, and tests you ran in it then do not count. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. If HEAD was another commit at either look, the comment also says that you read @@SHA@@, `the tree moved to <what it printed>: tests not run`, and how the checks stand at that commit (`gh api repos/@@SLUG@@/commits/@@SHA@@/check-runs`, and `/status` in place of `/check-runs`), or, where it has none, that nobody ran the tests. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
 5. Never write a `VERDICT`, never push, never merge: the lead decides.
 6. `agent-fleet task done @@TASK@@`, then `agent-fleet tell @@LEAD@@ DONE @@SLUG@@#@@PR@@ \"review at @@SHA8@@: <n> findings\"`, and stop.
 ";
@@ -2975,20 +2975,24 @@ mod tests {
             "a running review asks nothing"
         );
         let sha8 = &sha[..8];
-        apply(
-            &mut s,
-            ActorKind::Agent,
-            &first.request.agent,
-            Known::MsgSent(MsgSent {
-                to: "agent:h/s/lead".into(),
-                kind: "BLOCKED".into(),
-                reference: "o/r#12".into(),
-                text: format!("HEAD is 0123456789abcdef, not {sha8}: not reviewed"),
-                closes: Vec::new(),
-                group: None,
-                answer_by: None,
-            }),
-        );
+        // Older briefs order this text for every other HEAD, and today's for a commit that cannot be
+        // read: the words are the same.
+        let text = format!("HEAD is <what it printed>, not {sha8}: not reviewed");
+        assert!(first.request.brief.contains(&format!("\"{text}\"")));
+        let stop = Known::MsgSent(MsgSent {
+            to: "agent:h/s/lead".into(),
+            kind: "BLOCKED".into(),
+            reference: "o/r#12".into(),
+            text: text.replace("<what it printed>", "0123456789abcdef"),
+            closes: Vec::new(),
+            group: None,
+            answer_by: None,
+        });
+        let agent = &first.request.agent;
+        apply(&mut s, ActorKind::Agent, agent, stop.clone());
+        // One second reviewer, also where the first says it again.
+        apply(&mut s, ActorKind::Agent, agent, stop);
+        assert_eq!(oks(&s, &repos(TOML, None)).len(), 1);
         let retry = oks(&s, &repos(TOML, None)).remove(0);
         assert!(
             retry.request.name.ends_with("-r2"),
@@ -4556,7 +4560,7 @@ mod tests {
             !b.contains("git checkout"),
             "no checkout in the author's tree: {b}"
         );
-        assert!(!b.contains("git fetch"), "{b}");
+        assert!(!b.contains("git fetch") && !b.contains("git stash"), "{b}");
         assert!(b.contains("Never write a `VERDICT`, never push, never merge"));
         assert!(b.contains("agent-fleet review-posted o/r#12"));
         let mismatch = &b[..b.find("2. ").unwrap()];
@@ -4568,6 +4572,49 @@ mod tests {
         assert!(b.contains("agent-fleet task done task:r/s-rv12-01234567"));
         assert!(b.contains("agent-fleet tell agent:h/s/lead DONE o/r#12"));
         assert!(!b.contains("@@"), "{b}");
+    }
+
+    /// #2830: a tree whose HEAD is another commit, at the start or once the review is done, ends no
+    /// review: the commit is read, nothing is run, and the comment says so.
+    #[test]
+    fn a_reviewer_whose_tree_moved_reads_the_commit_and_says_that_no_tests_ran() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let b = oks(&s, &repos(TOML, None)).remove(0).request.brief;
+        let step = |n: u32| {
+            let from = b.find(&format!("\n{n}. ")).unwrap() + 1;
+            let to = b[from..].find(&format!("\n{}. ", n + 1)).unwrap();
+            &b[from..from + to]
+        };
+        for (n, words) in [
+            (
+                1,
+                "the tree has moved: go on, and do what steps 2, 3 and 4 say",
+            ),
+            (1, "Stop only when the commit itself cannot be read"),
+            (1, &format!("git cat-file -e '{SHA}^{{commit}}'")),
+            (
+                2,
+                &format!(
+                    "In a moved tree read the rules at the commit too (`git show {SHA}:AGENTS.md`)"
+                ),
+            ),
+            (3, &format!("git diff <base>...{SHA}")),
+            (3, &format!("git show {SHA}:<path>`, never from the tree")),
+            (3, &format!("only while HEAD is {SHA} and")),
+            (
+                3,
+                "build and run nothing, check nothing out and stash nothing",
+            ),
+            (4, "Right before you post, run `git rev-parse HEAD` again"),
+            (4, &format!("that you read {SHA}")),
+            (4, "the tree moved to <what it printed>: tests not run"),
+            (4, &format!("repos/o/r/commits/{SHA}/check-runs")),
+            (4, "that nobody ran the tests"),
+        ] {
+            assert!(step(n).contains(words), "step {n}: {words}: {}", step(n));
+        }
+        assert!(!step(3).contains("BLOCKED") && !step(4).contains("BLOCKED"));
     }
 
     #[test]
