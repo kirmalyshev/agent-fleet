@@ -326,7 +326,14 @@ async fn nothing_is_promised_before_the_fleet_was_read() {
     assert!(shown.contains("cannot be read") && shown.contains("no route to the hub"));
     assert!(!shown.contains("waits for you"), "{shown}");
     refresh(&mut app, &hub).await;
-    assert!(drawn(&app, &hub, 80, 24).contains("No question waits for you."));
+    // Said once, on the page: the line above leaves a zero out.
+    let shown = drawn(&app, &hub, 80, 24);
+    assert_eq!(
+        shown.matches("No question waits for you.").count(),
+        1,
+        "{shown}"
+    );
+    assert!(shown.starts_with(" 1 Inbox "), "{shown}");
 }
 
 #[tokio::test]
@@ -785,6 +792,46 @@ async fn agents_and_tasks_begin_with_what_is_blocked_and_a_refresh_keeps_the_cho
             "{shown}"
         );
     }
+}
+
+#[tokio::test]
+async fn what_is_cut_has_a_mark_and_what_is_not_known_is_left_out() {
+    let (mut app, hub) = started().await;
+    app.tab = Tab::Tasks;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains(" Publish the pricing p…\n"), "{shown}");
+    assert!(
+        shown.contains("task:shop/90  Publish the pricing page\n"),
+        "{shown}"
+    );
+    app.tab = Tab::Agents;
+    assert!(app.choose(Tab::Agents, &agent("prices-lead")));
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains(" 88 Compare the plans side b…\n"), "{shown}");
+    assert!(
+        !shown.contains("· pane") && !shown.contains(" · -"),
+        "{shown}"
+    );
+    assert!(shown.contains("prices-lead  working for 0s\n"), "{shown}");
+    keys(&mut app, &hub, "t").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Enter read it back   Esc cancel"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_refresh_keeps_the_second_of_two_like_findings() {
+    let (mut app, _) = started().await;
+    let like = |n: u32| crate::doctor::finding("missing", "gh", format!("line {n}"));
+    let ids = vec!["missing gh".to_string(); 2];
+    app.found = vec![like(1), like(2)];
+    assert_eq!(app.ids(Tab::Findings), ids);
+    app.tables[Tab::Findings as usize].select(Some(1));
+    app.keep(vec![(Tab::Findings, Some(ids[1].clone()))]);
+    assert_eq!(app.tables[Tab::Findings as usize].selected(), Some(1));
+    // Gone from its place, the choice follows the id; gone altogether, it stays in the table.
+    app.found = vec![like(1), crate::doctor::finding("tick", "h", String::new())];
+    app.keep(vec![(Tab::Findings, Some(ids[1].clone()))]);
+    assert_eq!(app.tables[Tab::Findings as usize].selected(), Some(0));
 }
 
 #[test]

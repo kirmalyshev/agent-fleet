@@ -294,13 +294,7 @@ fn the_board_draws_agents_and_their_findings() {
         .iter()
         .map(|c| c.symbol())
         .collect();
-    for want in [
-        "No question waits for you.",
-        "hub unreachable",
-        "builder",
-        "idle",
-        "q quit",
-    ] {
+    for want in ["hub unreachable", "builder", "idle", "q quit"] {
         assert!(screen.contains(want), "missing {want:?}");
     }
 }
@@ -956,7 +950,7 @@ async fn all_instances_each_show_their_own_state_and_a_down_hub_breaks_none() {
     assert!(text[2].1.starts_with("replica: "), "{text:?}");
     let shown = screen(&app, &fleets);
     assert!(
-        shown.contains("alpha · No question waits for you."),
+        shown.starts_with("alpha ") && shown.contains("No question waits for you."),
         "{shown}"
     );
     assert!(shown.contains(" beta  no state"), "{shown}");

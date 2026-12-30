@@ -50,9 +50,20 @@ pub(super) fn tasks_in_order(s: &State) -> Vec<(&String, &crate::state::Task)> {
 /// From this width on a table shows its further columns.
 const WIDE: u16 = 120;
 
+/// The room of the last column beside `columns`, the space between them and the row's mark.
+fn left_of(width: u16, columns: &[u16]) -> usize {
+    let taken = columns.iter().map(|c| c + 1).sum::<u16>() + 2;
+    width.saturating_sub(taken) as usize
+}
+
 pub(super) fn agents(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let s = &app.state;
     let wide = width >= WIDE;
+    let columns: &[u16] = match wide {
+        true => &[24, 18, 5, 9, 14, 22],
+        false => &[24, 18, 5],
+    };
+    let room = left_of(width, columns);
     let owned = |id: &str| {
         (s.tasks.iter())
             .find(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
@@ -84,22 +95,24 @@ pub(super) fn agents(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
                     Cell::from(cut(&wt.unwrap_or_default(), 22)),
                 ]);
             }
-            cells.push(Cell::from(owned(id)));
+            cells.push(Cell::from(cut(&owned(id), room)));
             Row::new(cells)
         })
         .collect();
     let about = match all.get(app.at()).copied() {
         None => vec![],
         Some((id, a)) => {
+            let mut said = format!("  {} for {}", state_name(a.state), ago(now, a.since));
+            if let Some(pane) = &a.pane {
+                said += &format!(" · pane {pane}");
+            }
+            if a.kind.is_some() || s.profile_of(id).is_some() {
+                let runs = crate::ui::kind_profile(s, id, a.kind.as_deref());
+                said += &format!(" · {runs}");
+            }
             let mut l = vec![Line::from(vec![
                 Span::styled(id.clone(), Style::new().bold()),
-                Span::raw(format!(
-                    "  {} for {} · pane {} · {}",
-                    state_name(a.state),
-                    ago(now, a.since),
-                    a.pane.as_deref().unwrap_or("-"),
-                    crate::ui::kind_profile(s, id, a.kind.as_deref())
-                )),
+                Span::raw(said),
             ])];
             if let Some(st) = s.episodes.get(id) {
                 l.push(Line::raw(format!(
@@ -132,13 +145,9 @@ pub(super) fn agents(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             true => vec!["AGENT", "STATE", "FOR", "ROLE", "HOST", "BRANCH", "TASK"],
             false => vec!["AGENT", "STATE", "FOR", "TASK"],
         },
-        match wide {
-            true => [24, 18, 5, 9, 14, 22].map(Constraint::Length).to_vec(),
-            false => [24, 18, 5].map(Constraint::Length).to_vec(),
-        }
-        .into_iter()
-        .chain([Constraint::Min(16)])
-        .collect(),
+        (columns.iter().copied().map(Constraint::Length))
+            .chain([Constraint::Min(16)])
+            .collect(),
         rows,
         about,
     )
@@ -196,6 +205,8 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let all = tasks_in_order(s);
     // The short name says enough of the project where the room is small.
     let name = if width >= WIDE { 34 } else { 20 };
+    let columns = [name as u16, 11, 5, 16];
+    let room = left_of(width, &columns);
     let rows = (all.iter())
         .map(|(id, t)| {
             let (word, style) = match stands(s, id, t) {
@@ -208,7 +219,7 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
                 Cell::from(word).style(style),
                 Cell::from(age(now, t.since)),
                 Cell::from(cut(t.owner_or_finisher().map_or("-", short), 16)),
-                Cell::from(t.title.clone()),
+                Cell::from(cut(&t.title, room)),
             ])
         })
         .collect();
@@ -216,12 +227,9 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
         let id = *id;
         let mut l = vec![Line::from(vec![
             Span::styled(id.clone(), Style::new().bold()),
-            Span::raw(format!(
-                "  {} · {}",
-                t.title,
-                t.url.as_deref().unwrap_or("")
-            )),
+            Span::raw(format!("  {}", t.title)),
         ])];
+        l.extend(t.url.clone().map(Line::raw));
         for b in s
             .blockers
             .values()
@@ -244,13 +252,9 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     });
     (
         vec!["TASK", "STATE", "FOR", "OWNER", "TITLE"],
-        vec![
-            Constraint::Length(name as u16),
-            Constraint::Length(11),
-            Constraint::Length(5),
-            Constraint::Length(16),
-            Constraint::Min(20),
-        ],
+        (columns.into_iter().map(Constraint::Length))
+            .chain([Constraint::Min(20)])
+            .collect(),
         rows,
         about,
     )

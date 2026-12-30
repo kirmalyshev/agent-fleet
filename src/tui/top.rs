@@ -86,34 +86,44 @@ pub(super) fn strip(app: &App, width: usize) -> Vec<Line<'_>> {
 }
 
 /// "3 questions wait for you · 1 alarm only you can fix", a zero left out; the instance's name
-/// before it under `tui --all`. Until a state was read it promises nothing.
-pub(super) fn headline(app: &App, instance: &str) -> Line<'static> {
-    let mut spans = Vec::new();
+/// before it under `tui --all`. `None`: there is nothing to say. Until a state was read it says so.
+pub(super) fn headline(app: &App, instance: &str) -> Option<Line<'static>> {
+    let mut said = Vec::new();
     if app.multi() {
-        spans.push(Span::styled(format!("{instance} · "), Style::new().bold()));
+        said.push(Span::styled(instance.to_string(), Style::new().bold()));
     }
-    if !app.known {
-        spans.push(match app.warn {
+    if app.known {
+        let count = |n: usize, one: &str, more: &str, style: Style| match n {
+            0 => None,
+            1 => Some(Span::styled(format!("1 {one}"), style)),
+            n => Some(Span::styled(format!("{n} {more}"), style)),
+        };
+        said.extend(count(
+            waiting(&app.state),
+            "question waits for you",
+            "questions wait for you",
+            Style::new().bold(),
+        ));
+        said.extend(count(
+            app.found.iter().filter(|f| f.only_you()).count(),
+            "alarm only you can fix",
+            "alarms only you can fix",
+            alarm(),
+        ));
+    } else {
+        said.push(match app.warn {
             None => Span::raw("Reading the fleet …"),
             Some(_) => Span::styled("The fleet cannot be read.", waits()),
         });
-        return Line::from(spans);
     }
-    let alarms = app.found.iter().filter(|f| f.only_you()).count();
-    spans.push(match waiting(&app.state) {
-        0 => Span::raw(NOTHING_WAITS),
-        1 => Span::styled("1 question waits for you", Style::new().bold()),
-        n => Span::styled(format!("{n} questions wait for you"), Style::new().bold()),
-    });
-    if alarms > 0 {
-        let s = if alarms == 1 { "" } else { "s" };
-        spans.push(Span::raw(" · "));
-        spans.push(Span::styled(
-            format!("{alarms} alarm{s} only you can fix"),
-            alarm(),
-        ));
+    let mut line = Line::default();
+    for span in said {
+        if !line.spans.is_empty() {
+            line.push_span(" · ");
+        }
+        line.push_span(span);
     }
-    Line::from(spans)
+    (!line.spans.is_empty()).then_some(line)
 }
 
 pub(super) const NOTHING_WAITS: &str = "No question waits for you.";

@@ -501,6 +501,24 @@ impl App {
         at.is_some()
     }
 
+    /// After a refresh: each table's choice stays on the row it was on.
+    fn keep(&mut self, chosen: impl IntoIterator<Item = (Tab, Option<String>)>) {
+        for (tab, id) in chosen {
+            // Two findings can be of one kind about one thing: a row that still has its id stays.
+            let at = self.tables[tab as usize].selected();
+            let stays = id.is_some() && at.and_then(|at| self.ids(tab).into_iter().nth(at)) == id;
+            if stays || id.is_some_and(|id| self.choose(tab, &id)) {
+                continue;
+            }
+            let n = self.ids(tab).len();
+            let t = &mut self.tables[tab as usize];
+            t.select(match n {
+                0 => None,
+                n => Some(t.selected().unwrap_or(0).min(n - 1)),
+            });
+        }
+    }
+
     /// Nothing is open that a question or an output would cover.
     fn is_free(&self) -> bool {
         matches!(self.mode, Mode::Normal) && self.open.is_none()
@@ -707,17 +725,7 @@ fn loaded(app: &mut App, i: usize, got: Result<(State, Option<String>)>, now: Da
         }
         Err(e) => app.warn = Some(format!("{e:#}")),
     }
-    for (tab, id) in chosen {
-        if id.is_some_and(|id| app.choose(tab, &id)) {
-            continue;
-        }
-        let n = app.ids(tab).len();
-        let t = &mut app.tables[tab as usize];
-        t.select(match n {
-            0 => None,
-            n => Some(t.selected().unwrap_or(0).min(n - 1)),
-        });
-    }
+    app.keep(chosen);
     question::refreshed(app);
 }
 
@@ -1211,7 +1219,7 @@ fn foot(app: &App, on: &str) -> Vec<Line<'static>> {
             let (prompt, keys) = match what {
                 Input::Tell(agent) => (
                     format!("tell {}: ", short(agent)),
-                    vec![("Enter", "send"), ("Esc", "cancel")],
+                    vec![("Enter", "read it back"), ("Esc", "cancel")],
                 ),
                 Input::Command => (
                     ":".to_string(),
@@ -1243,7 +1251,7 @@ fn foot(app: &App, on: &str) -> Vec<Line<'static>> {
 fn draw_tabs(f: &mut Frame, app: &App, on: &str, instance: &str, now: DateTime<Utc>) {
     let area = f.area();
     let width = area.width as usize;
-    let mut top = vec![headline(app, instance)];
+    let mut top: Vec<Line> = headline(app, instance).into_iter().collect();
     top.extend(strip(app, width));
     if let Some(w) = &app.warn {
         top.extend(
