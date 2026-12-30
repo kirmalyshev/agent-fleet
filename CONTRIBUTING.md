@@ -183,6 +183,7 @@ installers goes there.
 | `src/hub/unread.rs` | A refusal given before the request's body is read (#2546): the rest of the body is dropped first, within a limit of bytes and of time. |
 | `src/hub/phones.rs` | The phones' port (#1853): its own listener, the Noise XK handshake, the carried stream and its limits (docs/PROTOCOL.md, Phones). `src/hub/phones/store.rs`: the hub's key, the paired devices and the pairing code with its transition table. `src/hub/phones/routes.rs`: the routes a paired phone has, and the operator's `/phones/*`. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
+| `src/hub_file.rs` | The file `hub` where the hub is on another machine: a host writes it, `doctor` names an old one (#3016). |
 | `src/host.rs` | The host agent: config, replica, the scan (`scan_once` and its steps, called in order); starts the presence and delivery loops. |
 | `src/host_loops.rs` | What `agent-fleet host` runs: the host's own loops, and beside them those built on the host: `watch`, `update`, `tick`, and `requests_loop`, which every 5 s lets each context serve what was asked of this host. |
 | `src/quiet.rs` | How long a finished agent's pane has stood still: the clock the `task.ended` retire asks. And what was seen of a person's keys at the window of an agent at a prompt. |
