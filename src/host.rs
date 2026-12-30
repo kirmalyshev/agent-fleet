@@ -1578,7 +1578,7 @@ impl Host {
 
     /// Every `SCAN_EVERY`: each agent's process tree cost, and every worktree of the repositories
     /// agents work in, sent when it changed.
-    async fn scan_loop(self: Arc<Self>) {
+    async fn scan_loop(self: Arc<Self>, _: crate::since::Settled) {
         // agent → (cpu ms so far, when sampled); CPU % needs two samples.
         let mut prev: HashMap<String, (u64, Instant)> = HashMap::new();
         let mut hogwatch = crate::hog::Watch::default();
@@ -3605,7 +3605,15 @@ pub(crate) async fn init_path() {
 /// poisoned lock) ends the process, for a supervisor to restart, instead of leaving a host that
 /// looks healthy and no longer syncs or delivers. `above` runs the loops of the modules built on
 /// the host (`host_loops`); it starts with the host's own and ends when one of them stops.
-pub async fn run<F>(cfg: Config, client: Client, above: impl FnOnce(Arc<Host>) -> F) -> Result<()>
+///
+/// `settled`: it is written down since when this machine has a fleet, before this host makes its
+/// copy of the log or looks at a worktree (#2968).
+pub async fn run<F>(
+    cfg: Config,
+    settled: crate::since::Settled,
+    client: Client,
+    above: impl FnOnce(Arc<Host>) -> F,
+) -> Result<()>
 where
     F: Future<Output = Result<()>>,
 {
@@ -3632,7 +3640,7 @@ where
         r = tokio::spawn(host.clone().health_loop()) => bail!("health reports stopped: {r:?}"),
         r = tokio::spawn(host.clone().delivery_loop()) => bail!("doorbell delivery stopped: {r:?}"),
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
-        r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
+        r = tokio::spawn(host.clone().scan_loop(settled)) => bail!("scans stopped: {r:?}"),
         r = tokio::spawn(host.clone().ran_loop()) => bail!("the look at who runs stopped: {r:?}"),
         r = tokio::spawn(host.clone().handover_loop()) => bail!("hand-overs stopped: {r:?}"),
         r = tokio::spawn(host.clone().prove_loop()) => bail!("session proofs stopped: {r:?}"),
