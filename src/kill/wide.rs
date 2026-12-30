@@ -400,6 +400,9 @@ fn unreadable(w: &[String]) -> Judged {
 
 const DELETE: &str = "deleting outside your own tree and $TMPDIR";
 const DELETE_OWN: &str = "what lies below your own tree or $TMPDIR";
+const RSYNC_OWN: &str = "rsync --delete into your own tree or $TMPDIR, an option's value written \
+                         as --option=value";
+const VALUE_OWN: &str = "for rsync, an option's value written as --option=value";
 const KEPT: &str = "deleting your tree, its .git or $TMPDIR itself";
 const KEPT_OWN: &str = "what lies below them, such as ./* or $TMPDIR/*";
 
@@ -914,32 +917,36 @@ impl<'a> Judge<'a> {
             return Ok(());
         }
         self.deletes += 1;
-        // The destination is the last word that is neither an option nor an option's value.
-        const VALUED: [&str; 7] = [
-            "-e",
-            "--rsh",
-            "-f",
-            "--filter",
-            "--exclude",
-            "--include",
-            "--exclude-from",
-        ];
-        let (mut args, mut to) = (w[1..].iter(), None);
-        while let Some(a) = args.next() {
-            if VALUED.contains(&a.as_str()) {
-                args.next();
-            } else if !a.starts_with('-') {
-                to = Some(a);
+        // Which options take a value is rsync's to know, so none is guessed: every plain word after
+        // the first may be the destination.
+        let mut options = true;
+        let mut plain = Vec::new();
+        for a in &w[1..] {
+            if options && a == "--" {
+                options = false;
+            } else if !(options && a.starts_with('-')) {
+                plain.push(a);
             }
         }
-        let Some(to) = to else {
+        // The first is the source, unless it stands alone or the shell may make several words of it.
+        let source = plain.len() > 1
+            && self
+                .expand(plain[0], at)
+                .is_some_and(|f| !f.contains(['*', '?', '[']));
+        let targets = &plain[usize::from(source)..];
+        if targets.is_empty() {
             return unreadable(w);
-        };
-        let far = to.split('/').next().is_some_and(|head| head.contains(':'));
-        if at.piped || far {
-            return no(DELETE, "rsync --delete into your own tree or $TMPDIR", w);
         }
-        self.may_go(to, true, w, at)
+        for to in targets {
+            let far = to.split('/').next().is_some_and(|head| head.contains(':'));
+            if at.piped || far {
+                return no(DELETE, RSYNC_OWN, w);
+            }
+            // The word may be an option's value, and only `=` says so.
+            self.may_go(to, true, w, at)
+                .map_err(|why| why.replacen(".\n", &format!("; {VALUE_OWN}.\n"), 1))?;
+        }
+        Ok(())
     }
 
     /// The repository a git command in `dir` acts on.
@@ -1857,6 +1864,18 @@ mod tests {
                 "rsync -a --delete --exclude=.git --rsh=ssh ./ \"$TMPDIR/c/\"",
             ],
         );
+    }
+
+    #[test]
+    fn a_refused_rsync_says_how_to_write_a_value() {
+        let r = rig();
+        for line in [
+            "rsync -a --delete sub/ \"$TMPDIR/c/\" --exclude .git",
+            "rsync -a --delete -e ssh box:/srv/x/ sub/",
+        ] {
+            let why = r.says("Bash", line).unwrap();
+            assert!(why.contains("--option=value"), "{line}: {why}");
+        }
     }
 
     #[test]

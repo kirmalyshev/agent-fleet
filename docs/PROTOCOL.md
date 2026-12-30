@@ -3767,7 +3767,8 @@ holds `AGENT_FLEET_WIDE` (not empty) and the payload's `permission_mode` is `byp
 or absent, `hook bash` also refuses, each time naming the allowed form (`src/kill/wide.rs`):
 a delete (`rm`, `rmdir`, `unlink`, `shred`, `find` that deletes, `rsync --del…`) outside the
 tree (`CLAUDE_PROJECT_DIR`) and the scratch (`TMPDIR`), or of the tree, its `.git` or the scratch
-whole, links followed and globs matched on the disk; `TMPDIR` counts only when it is not `/`,
+whole, links followed and globs matched on the disk; of `rsync` every plain word after the first
+is judged, since only `rsync` knows which options take a value; `TMPDIR` counts only when it is not `/`,
 `/tmp`, `/var/tmp` and holds neither the tree nor `HOME`; a delete over `ssh` or through `xargs`;
 `git push` that forces, deletes, mirrors, prunes, takes all branches or reaches the remote's
 default branch (where none is known, as for a URL: `main`, `master` and the default of each remote), and a bare push the config sends

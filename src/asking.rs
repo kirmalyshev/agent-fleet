@@ -285,6 +285,28 @@ mod tests {
         assert!(named(&s).is_empty());
     }
 
+    /// The wire rule: an older binary's record and state still read, and say nothing.
+    #[test]
+    fn what_an_older_binary_wrote_names_no_missing_guard() {
+        let (mut s, _) = case();
+        s.apply(&signal(70, "unguarded", None));
+        let mut v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["permission_asks"][A]["unguarded"], true);
+        let asks = v["permission_asks"][A].as_object_mut().unwrap();
+        asks.remove("unguarded");
+        let back: State = serde_json::from_value(v).unwrap();
+        assert!(!unguarded(&back, A));
+
+        let mut v = serde_json::to_value(crate::starts::Record {
+            asks_nothing: true,
+            ..Default::default()
+        })
+        .unwrap();
+        v.as_object_mut().unwrap().remove("asks_nothing").unwrap();
+        let back: crate::starts::Record = serde_json::from_value(v).unwrap();
+        assert!(!back.asks_nothing);
+    }
+
     #[test]
     fn a_tell_of_it_is_marked() {
         let mut s = asked(3, "Bash");
