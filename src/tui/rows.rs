@@ -51,7 +51,7 @@ pub(super) fn tasks_in_order(s: &State) -> Vec<(&String, &crate::state::Task)> {
 const WIDE: u16 = 120;
 
 /// The room of the last column beside `columns`, the space between them and the row's mark.
-fn left_of(width: u16, columns: &[u16]) -> usize {
+pub(super) fn left_of(width: u16, columns: &[u16]) -> usize {
     let taken = columns.iter().map(|c| c + 1).sum::<u16>() + 2;
     width.saturating_sub(taken) as usize
 }

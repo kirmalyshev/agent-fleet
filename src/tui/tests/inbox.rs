@@ -285,7 +285,7 @@ async fn it_opens_on_what_waits_and_says_how_much() {
         for want in [
             "4 questions wait for you",
             " 1 Inbox 4 ",
-            " 9 Usage",
+            " 7 Health",
             "› Which plan should the pricing page show",
             "Blocks work",
             "Not urgent",
@@ -856,7 +856,7 @@ async fn red_is_only_what_the_person_alone_can_fix() {
     }
     app.tab = Tab::Inbox;
     app.found.push(found("battery"));
-    assert_eq!(red(&app), "1 alarm only you can fix: see 5 Findings");
+    assert_eq!(red(&app), "1 alarm only you can fix: see 7 Health");
 }
 
 /// Reads on a light and on a dark ground: no cell has a fixed colour, and only the chosen row
@@ -989,8 +989,112 @@ fn the_help_fits_the_smallest_screen_and_names_every_tab() {
         assert!(line.chars().count() <= 76, "{line}");
         assert!(shown.contains(line.trim_end()), "cut: {line}\n{shown}");
     }
-    for (i, (_, name)) in TABS.iter().enumerate() {
-        assert!(HELP.contains(&format!("\n{} {name}", i + 1)), "{name}");
+    for page in &PAGES {
+        let named = format!("\n{} {}", page.number, page.name);
+        assert!(HELP.contains(&named), "{named}");
+        for list in page.lists.iter().filter(|_| page.lists.len() > 1) {
+            assert!(HELP.contains(&format!("{}: ", list.name())));
+        }
+    }
+}
+
+/// Every list is in one tab, and `TABS` stands in the order of `Tab`: a table is found by it.
+#[test]
+fn every_list_has_its_place() {
+    for (i, (tab, name)) in TABS.iter().enumerate() {
+        assert_eq!((*tab as usize, tab.name()), (i, *name));
+        assert_eq!(PAGES.iter().filter(|p| p.lists.contains(tab)).count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn the_tabs_are_one_line_and_a_tab_of_three_names_them() {
+    let (mut app, hub) = started().await;
+    for (tab, _) in TABS {
+        app.tab = tab;
+        let lines: Vec<String> = tab_lines(&app, 80).iter().map(Line::to_string).collect();
+        assert!(
+            lines[0].starts_with(" 1 Inbox 4 ") && lines[0].contains(" 7 Health "),
+            "{lines:?}"
+        );
+        let three = PAGES[tab.page()].lists.len() == 3;
+        assert_eq!(lines.len(), 1 + usize::from(three), "{lines:?}");
+    }
+    let press = async |app: &mut App, code| {
+        assert!(press(app, &hub, code).await);
+        app.tab
+    };
+    app.tab = Tab::Inbox;
+    let one = |c| KeyCode::Char(c);
+    assert!(press(&mut app, one('6')).await == Tab::Worktrees);
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(
+        shown.contains("Worktrees   Resources   Flow   Tab next"),
+        "{shown}"
+    );
+    assert!(press(&mut app, KeyCode::Tab).await == Tab::Resources);
+    assert!(press(&mut app, KeyCode::Tab).await == Tab::Flow);
+    assert!(press(&mut app, KeyCode::Tab).await == Tab::Worktrees);
+    assert!(press(&mut app, KeyCode::BackTab).await == Tab::Flow);
+    assert!(press(&mut app, KeyCode::Right).await == Tab::Findings);
+    assert!(press(&mut app, KeyCode::Right).await == Tab::Inbox);
+    assert!(press(&mut app, KeyCode::Left).await == Tab::Findings);
+    assert!(press(&mut app, KeyCode::Tab).await == Tab::Machines);
+    assert!(press(&mut app, one('7')).await == Tab::Findings);
+    // No tab yet: it says so and stays.
+    assert!(press(&mut app, one('5')).await == Tab::Findings);
+    assert_eq!(app.fresh_note(), Some("Rules are not here yet."));
+    assert!(!tab_lines(&app, 80)[0].to_string().contains('5'));
+}
+
+#[tokio::test]
+async fn a_machines_numbers_are_whole_at_80_columns() {
+    let (mut app, hub) = started().await;
+    let host = serde_json::json!({
+        "ts": Utc::now(), "agents": 3,
+        "disk_free": 1_210_400_000_000u64, "disk_total": 3_994_700_000_000u64,
+        "machine": {
+            "load1": 112.4, "load5": 101.5, "load15": 100.2, "cores": 128,
+            "memory_used": 128_100_000_000u64, "memory_total": 274_900_000_000u64,
+            "swap_used": 0, "swap_total": 0,
+        },
+    });
+    let host: crate::state::Host = serde_json::from_value(host).unwrap();
+    app.state
+        .hosts
+        .insert("a-machine-with-a-long-name".into(), host);
+    app.tab = Tab::Machines;
+    let shown = drawn(&app, &hub, 80, 24);
+    for whole in [
+        "112.4/101.5/100.2 · 128",
+        "128.1/274.9 GB",
+        "1210.4/3994.7 GB",
+        " 0s",
+        "…",
+    ] {
+        assert!(shown.contains(whole), "lacks {whole}\n{shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_limit_is_removed_only_where_one_is_chosen() {
+    let (mut app, hub) = started().await;
+    let hold = serde_json::json!({
+        "host": "studio", "resource": "sim", "holder": null, "waiting": [],
+    });
+    let limit = serde_json::json!({
+        "host": "studio", "name": "native", "resources": ["sim"], "max": 1,
+    });
+    let held = serde_json::from_value(hold).unwrap();
+    app.state.resources.insert("studio:sim".into(), held);
+    let limit = serde_json::from_value(limit).unwrap();
+    app.state.limits.insert("studio:native".into(), limit);
+    app.tab = Tab::Resources;
+    for (at, offered) in [(0, false), (1, true)] {
+        app.tables[Tab::Resources as usize].select(Some(at));
+        assert_eq!(drawn(&app, &hub, 80, 24).contains("U remove it"), offered);
+        keys(&mut app, &hub, "U").await;
+        assert_eq!(matches!(app.mode, Mode::Confirm(..)), offered);
     }
 }
 

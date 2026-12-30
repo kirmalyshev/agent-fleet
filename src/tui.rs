@@ -91,26 +91,86 @@ const FLOW_REFRESH: Duration = Duration::from_secs(300);
 enum Tab {
     Inbox,
     Agents,
-    Worktrees,
     Tasks,
-    Findings,
+    Worktrees,
     Resources,
-    Hosts,
     Flow,
+    Findings,
+    Machines,
     Usage,
 }
 
+/// Every list, in the order of `Tab`.
 const TABS: [(Tab, &str); 9] = [
     (Tab::Inbox, "Inbox"),
     (Tab::Agents, "Agents"),
-    (Tab::Worktrees, "Worktrees"),
     (Tab::Tasks, "Tasks"),
-    (Tab::Findings, "Findings"),
+    (Tab::Worktrees, "Worktrees"),
     (Tab::Resources, "Resources"),
-    (Tab::Hosts, "Hosts"),
     (Tab::Flow, "Flow"),
+    (Tab::Findings, "Findings"),
+    (Tab::Machines, "Machines"),
     (Tab::Usage, "Usage"),
 ];
+
+/// One tab of the line at the top: its number, its name and the lists it holds, one shown at a
+/// time.
+struct Page {
+    number: char,
+    name: &'static str,
+    lists: &'static [Tab],
+}
+
+const PAGES: [Page; 5] = [
+    Page {
+        number: '1',
+        name: "Inbox",
+        lists: &[Tab::Inbox],
+    },
+    Page {
+        number: '3',
+        name: "Agents",
+        lists: &[Tab::Agents],
+    },
+    Page {
+        number: '4',
+        name: "Tasks",
+        lists: &[Tab::Tasks],
+    },
+    Page {
+        number: '6',
+        name: "Work",
+        lists: &[Tab::Worktrees, Tab::Resources, Tab::Flow],
+    },
+    Page {
+        number: '7',
+        name: "Health",
+        lists: &[Tab::Findings, Tab::Machines, Tab::Usage],
+    },
+];
+
+impl Tab {
+    fn name(self) -> &'static str {
+        TABS[self as usize].1
+    }
+
+    /// The tab of the top line that holds this list: its place in `PAGES`.
+    fn page(self) -> usize {
+        (PAGES.iter().position(|p| p.lists.contains(&self))).expect("every list is in a tab")
+    }
+
+    /// `by` tabs further, on the first list there.
+    fn further(self, by: usize) -> Tab {
+        PAGES[(self.page() + by) % PAGES.len()].lists[0]
+    }
+
+    /// `by` lists further in the same tab.
+    fn beside(self, by: usize) -> Tab {
+        let lists = PAGES[self.page()].lists;
+        let at = lists.iter().position(|t| *t == self).unwrap_or(0);
+        lists[(at + by) % lists.len()]
+    }
+}
 
 /// An action waiting for `y`.
 enum Pending {
@@ -474,7 +534,7 @@ impl App {
                 .chain(s.quotas.keys())
                 .cloned()
                 .collect(),
-            Tab::Hosts => s.hosts.keys().cloned().collect(),
+            Tab::Machines => s.hosts.keys().cloned().collect(),
             Tab::Flow => (self.flow.iter())
                 .flat_map(|(p, f)| f.waiting.iter().map(move |w| format!("{p}#{}", w.pr)))
                 .collect(),
@@ -837,13 +897,19 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
         KeyCode::PageDown => app.select(10),
         KeyCode::PageUp => app.select(-10),
         KeyCode::Char('r') => app.loaded = None,
-        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
-            app.tab = TABS[(app.tab as usize + 1) % TABS.len()].0
+        KeyCode::Right | KeyCode::Char('l') => app.tab = app.tab.further(1),
+        KeyCode::Left | KeyCode::Char('h') => app.tab = app.tab.further(PAGES.len() - 1),
+        KeyCode::Tab => app.tab = app.tab.beside(1),
+        KeyCode::BackTab => {
+            let lists = PAGES[app.tab.page()].lists.len();
+            app.tab = app.tab.beside(lists - 1);
         }
-        KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
-            app.tab = TABS[(app.tab as usize + TABS.len() - 1) % TABS.len()].0
-        }
-        KeyCode::Char(c @ '1'..='9') => app.tab = TABS[(c as u8 - b'1') as usize].0,
+        KeyCode::Char(c @ '1'..='9') => match PAGES.iter().find(|p| p.number == c) {
+            Some(p) => app.tab = p.lists[0],
+            None if c == '2' => app.say("Goals are not here yet."),
+            None if c == '5' => app.say("Rules are not here yet."),
+            None => {}
+        },
         KeyCode::Enter if app.tab == Tab::Findings => jump(app),
         KeyCode::Enter if app.tab == Tab::Inbox => {
             if let Some(item) = app.state.inbox_ordered().into_iter().nth(app.at()) {
@@ -889,6 +955,12 @@ fn jump(app: &mut App) {
         }
         None => app.say("It is about nothing in these tabs."),
     }
+}
+
+/// The limit the chosen row of Resources is about.
+fn limit_at(app: &App) -> Option<&crate::event::ResourceLimit> {
+    let at = app.at().checked_sub(app.state.resources.len())?;
+    app.state.limits.values().nth(at)
 }
 
 async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
@@ -950,11 +1022,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
         }
         (Tab::Resources, 'L') => command(app, "resource limit "),
         (Tab::Resources, 'U') => {
-            let rule = app
-                .at()
-                .checked_sub(app.state.resources.len())
-                .and_then(|i| app.state.limits.values().nth(i));
-            let Some(l) = rule else {
+            let Some(l) = limit_at(app) else {
                 return app.say("Choose a limit first.");
             };
             let args = ["resource", "unlimit", &l.name, "--host", &l.host].map(str::to_string);
@@ -1288,7 +1356,7 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
         Tab::Tasks => tasks(app, now, area.width),
         Tab::Findings => found(app, area.width),
         Tab::Resources => resources(app, now, area.width),
-        Tab::Hosts => hosts(app, now),
+        Tab::Machines => machines(app, now, area.width),
         Tab::Flow => flow(app),
         Tab::Usage => usage(app, now),
     };
@@ -1468,15 +1536,12 @@ fn worktrees(app: &App, now: DateTime<Utc>) -> View<'_> {
     )
 }
 
-fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
+/// Every number whole at 80 columns: the columns are as wide as what is in them, and only the
+/// machine's name gives way.
+fn machines(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let gb = |b: u64| b as f64 / 1e9;
-    let rows = app
-        .state
-        .hosts
-        .iter()
+    let all: Vec<_> = (app.state.hosts.iter())
         .map(|(name, h)| {
-            let pressure = h.pressure(&crate::state::Limits::default());
-            let bad = !pressure.is_empty();
             let load_bad = h.machine.as_ref().is_some_and(|m| {
                 m.cores > 0
                     && m.load5 > crate::fleet_config::DEFAULT_MAX_LOAD_PER_CORE * m.cores as f64
@@ -1486,35 +1551,39 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
                     < crate::fleet_config::disk_floor_bytes(
                         crate::fleet_config::DEFAULT_MIN_DISK_FREE_GB,
                     );
-            let (load, mem) = h.machine.as_ref().map_or_else(
-                || ("-".into(), "-".into()),
-                |m| {
-                    (
-                        format!(
-                            "{:.1}/{:.1}/{:.1} · {}c",
-                            m.load1, m.load5, m.load15, m.cores
-                        ),
-                        format!("{:.1}/{:.1} GB", gb(m.memory_used), gb(m.memory_total)),
-                    )
-                },
-            );
+            let over = !h.pressure(&crate::state::Limits::default()).is_empty();
+            let load = h.machine.as_ref().map_or(String::new(), |m| {
+                let (one, five, fifteen) = (m.load1, m.load5, m.load15);
+                format!("{one:.1}/{five:.1}/{fifteen:.1} · {}", m.cores)
+            });
+            let memory = h.machine.as_ref().map_or(String::new(), |m| {
+                format!("{:.1}/{:.1} GB", gb(m.memory_used), gb(m.memory_total))
+            });
+            let disk = format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total));
+            let seen = age(now, h.ts);
+            (name, [load, memory, disk, seen], load_bad, disk_bad, over)
+        })
+        .collect();
+    let heads = ["LOAD · CORES", "MEMORY", "DISK FREE", "SEEN"];
+    let columns: [u16; 4] = std::array::from_fn(|i| {
+        let cells = all.iter().map(|(_, c, ..)| c[i].chars().count());
+        cells.chain([heads[i].len()]).max().unwrap_or(0) as u16
+    });
+    let over = 4;
+    let room = left_of(width, &[&columns[..], &[over]].concat());
+    let named = (all.iter()).map(|(name, ..)| name.chars().count());
+    let room = room.min(named.max().unwrap_or(0).max(7));
+    let yellow = |bad: bool| Style::new().fg(if bad { Color::Yellow } else { Color::Reset });
+    let rows = (all.iter())
+        .map(|(name, cells, load_bad, disk_bad, is_over)| {
+            let [load, memory, disk, seen] = cells.clone();
             Row::new(vec![
-                Cell::from(name.clone()),
-                Cell::from(load).fg(if load_bad {
-                    Color::Yellow
-                } else {
-                    Color::Green
-                }),
-                Cell::from(mem),
-                Cell::from(format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total))).fg(
-                    if disk_bad {
-                        Color::Yellow
-                    } else {
-                        Color::Reset
-                    },
-                ),
-                Cell::from(ago(now, h.ts)),
-                Cell::from(if bad { "OVER" } else { "" }).fg(Color::Yellow),
+                Cell::from(cut(name, room)),
+                Cell::from(load).style(yellow(*load_bad)),
+                Cell::from(memory),
+                Cell::from(disk).style(yellow(*disk_bad)),
+                Cell::from(seen),
+                Cell::from(if *is_over { "OVER" } else { "" }).style(waits()),
             ])
         })
         .collect();
@@ -1566,15 +1635,10 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
             l
         });
     (
-        vec!["HOST", "LOAD 1/5/15", "MEMORY", "DISK FREE", "SEEN", "OVER"],
-        vec![
-            Constraint::Length(18),
-            Constraint::Length(22),
-            Constraint::Length(16),
-            Constraint::Length(16),
-            Constraint::Length(8),
-            Constraint::Min(5),
-        ],
+        vec!["MACHINE", heads[0], heads[1], heads[2], heads[3], ""],
+        ([room as u16].into_iter().chain(columns).chain([over]))
+            .map(Constraint::Length)
+            .collect(),
         rows,
         about,
     )

@@ -85,8 +85,8 @@ pub(super) fn strip(app: &App, width: usize) -> Vec<Line<'_>> {
     lines
 }
 
-/// "3 questions wait for you · 1 alarm only you can fix: see 5 Findings", a zero left out; the instance's name
-/// before it under `tui --all`. `None`: there is nothing to say. Until a state was read it says so.
+/// "3 questions wait for you · 1 alarm only you can fix: see 7 Health", a zero left out; the instance's
+/// name before it under `tui --all`. `None`: there is nothing to say. Until a state was read it says so.
 pub(super) fn headline(app: &App, instance: &str) -> Option<Line<'static>> {
     let mut said = Vec::new();
     if app.multi() {
@@ -104,11 +104,12 @@ pub(super) fn headline(app: &App, instance: &str) -> Option<Line<'static>> {
             "questions wait for you",
             Style::new().bold(),
         ));
-        let at = (TABS.iter().position(|(t, _)| *t == Tab::Findings)).map_or(0, |at| at + 1);
+        let at = &PAGES[Tab::Findings.page()];
+        let see = format!("see {} {}", at.number, at.name);
         said.extend(count(
             app.found.iter().filter(|f| f.only_you()).count(),
-            &format!("alarm only you can fix: see {at} Findings"),
-            &format!("alarms only you can fix: see {at} Findings"),
+            &format!("alarm only you can fix: {see}"),
+            &format!("alarms only you can fix: {see}"),
             alarm(),
         ));
     } else {
@@ -129,33 +130,40 @@ pub(super) fn headline(app: &App, instance: &str) -> Option<Line<'static>> {
 
 pub(super) const NOTHING_WAITS: &str = "No question waits for you.";
 
-/// The tabs with their numbers, the Inbox with how many wait; in as many lines as they need.
+/// The tabs with their numbers, the Inbox with how many wait, and under a tab of several lists
+/// their names; in as many lines as they need.
 pub(super) fn tab_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let on = |is: bool| match is {
+        true => Style::new().reversed().bold(),
+        false => Style::new(),
+    };
     let mut lines = vec![Line::default()];
-    for (i, (tab, name)) in TABS.iter().enumerate() {
-        let waits = match tab {
-            Tab::Inbox => waiting(&app.state),
-            _ => 0,
-        };
-        let count = if waits > 0 {
-            format!(" {waits}")
-        } else {
-            String::new()
-        };
-        let style = if *tab == app.tab {
-            Style::new().reversed().bold()
-        } else {
-            Style::new()
-        };
-        let entry = Span::styled(format!(" {} {name}{count} ", i + 1), style);
-        if lines
-            .last()
-            .is_some_and(|l| l.width() + entry.width() > width)
-        {
+    let mut add = |entry: Span<'static>| {
+        let last = lines.last_mut().expect("one line at least");
+        if last.width() + entry.width() > width {
             lines.push(Line::default());
         }
         let last = lines.last_mut().expect("one line at least");
         last.extend([entry, Span::raw(" ")]);
+    };
+    let here = app.tab.page();
+    for (i, page) in PAGES.iter().enumerate() {
+        let count = match (page.lists, waiting(&app.state)) {
+            ([Tab::Inbox], n) if n > 0 => format!(" {n}"),
+            _ => String::new(),
+        };
+        let name = format!(" {} {}{count} ", page.number, page.name);
+        add(Span::styled(name, on(i == here)));
+    }
+    if let lists @ [_, _, ..] = PAGES[here].lists {
+        let mut line = Line::raw("  ");
+        for list in lists {
+            let name = format!(" {} ", list.name());
+            line.extend([Span::styled(name, on(*list == app.tab)), Span::raw(" ")]);
+        }
+        line.push_span(" ");
+        line.extend(keys_line(&[("Tab", "next")]).spans);
+        lines.push(line);
     }
     lines
 }
@@ -171,7 +179,7 @@ pub(super) fn nothing(app: &App) -> &'static str {
         Tab::Tasks => "No open task.",
         Tab::Findings => "No finding.",
         Tab::Resources => "Nothing is shared or limited.",
-        Tab::Hosts => "No machine reports.",
+        Tab::Machines => "No machine reports.",
         Tab::Flow if app.flow.is_empty() => "Nothing was read about reviews yet.",
         Tab::Flow => "Nothing waits for a reviewer.",
         Tab::Usage => "No agent was measured yet.",
@@ -201,8 +209,11 @@ pub(super) fn footer(app: &App, host: &str) -> Line<'static> {
             }
             keys
         }
-        Tab::Resources => vec![("L", "add a limit"), ("U", "remove it")],
-        Tab::Hosts | Tab::Flow | Tab::Usage => vec![],
+        Tab::Resources => match limit_at(app) {
+            Some(_) => vec![("L", "add a limit"), ("U", "remove it")],
+            None => vec![("L", "add a limit")],
+        },
+        Tab::Machines | Tab::Flow | Tab::Usage => vec![],
     };
     if app.multi() {
         keys.push(("[ ]", "instance"));

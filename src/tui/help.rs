@@ -7,22 +7,22 @@ pub(super) const HELP: &str = "\
 agent-fleet tui
 
 ↑ ↓ or j k   move               PgUp PgDn   ten rows
-← → or 1-9   tabs               r   read again now (it does every 2 s)
-Esc   back   q   quit, from the tabs   [ ]   other instance (tui --all)
+← → or 1-7   tabs               Tab   next list, in Work and Health
+r   read again now              Esc   back      q   quit, from the tabs
 
 1 Inbox      Enter opens a question: 1-9 pick, w your own words, n next
-2 Agents     t tell, f its pane, R role, H hand over
-3 Worktrees  x remove a free one, K kill what a removed one left running
+3 Agents     t tell, f its pane, R role, H hand over
 4 Tasks      n new, a assign, d done, u release, x cancel, b block,
              B unblock, p wait for another task, P no longer
-5 Findings   Enter goes to what it is about, K kills a hung process
-6 Resources  L add a limit, U remove the chosen one
-7 Hosts      load, memory and disk of each machine
-8 Flow       pull requests that wait for a reviewer
-9 Usage      memory and processor time of each agent
-
+6 Work       Worktrees: x remove a free one, K kill what a removed one left
+             Resources: L add a limit, U remove the chosen one
+             Flow: pull requests that wait for a reviewer
+7 Health     Findings: Enter goes to what it is about, K kills a hung one
+             Machines: load, memory and disk
+             Usage: memory and processor time of each agent
 :   any command of agent-fleet; Tab completes it
 S   spawn, tried first      c   tell the coordinator      o   last output
+[ ]   other instance (tui --all)
 
 Every action asks first. Any key closes this.";
 

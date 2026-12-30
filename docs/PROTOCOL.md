@@ -1949,7 +1949,7 @@ computes it from the log and the state, so it asks nothing new of the hub. Merge
 `ACK`; `to leads` the share sent to `coordinator` or to an agent declared a lead by then; tokens are
 cache read and output of `tokens.used`. It changes no number of the other views.
 
-`agent-fleet stats --flow` (`GET /flow`, the board's Flow tab, the tui's `8 Flow`) is the flow
+`agent-fleet stats --flow` (`GET /flow`, the board's Flow tab, the tui's `6 Work`, Flow) is the flow
 per project (`src/flow.rs`, pure over the log and the folded PR lifecycles): the lead time from a
 PR's first READY tell to its `merge.done` (p50, p90 and fix rounds, i.e. later READYs at another
 sha, over merges of the last 7 days); two lists of PRs, oldest first; and the seconds

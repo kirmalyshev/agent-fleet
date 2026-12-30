@@ -874,7 +874,7 @@ fn the_usage_tab_lists_sampled_agents_heaviest_first() {
     };
     assert_eq!(app.rows(), 2);
     let out = screen(&app, &[Inst::new("a", Some(app.state.clone()), None)]);
-    assert!(out.contains("9 Usage") && out.contains("6.0G"), "{out}");
+    assert!(out.contains(" Usage ") && out.contains("6.0G"), "{out}");
 }
 
 fn screen<F: Fleet>(app: &App, fleets: &[F]) -> String {
