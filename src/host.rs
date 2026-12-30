@@ -1182,6 +1182,13 @@ impl Host {
             Ok(Sent::Accepted { .. }) => false,
             Err(err) => {
                 let refused = err.downcast_ref::<Refused>().is_some();
+                // No fault: the operator has just pressed, and each pass asks again.
+                if let Some(r) = err.downcast_ref::<Refused>()
+                    && r.message.contains(crate::state::BEING_ANSWERED)
+                {
+                    eprintln!("agent-fleet host: {ty} {}: later: {}", e.id, r.message);
+                    return PublishOutcome::Unwritten(r.message.clone());
+                }
                 // Never `recovered`: a later event of this type is not this one sent again.
                 let what = if refused {
                     "The hub refused this event, so it is not in the record."
@@ -4954,7 +4961,7 @@ pub(crate) mod tests {
         fake_host_at(nobody, status, program, screen_echo, config_dir, fs).await
     }
 
-    async fn fake_host_at(
+    pub(super) async fn fake_host_at(
         (dir, hub): (&Path, &str),
         status: &str,
         program: &str,

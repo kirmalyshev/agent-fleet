@@ -150,6 +150,7 @@ fn card(chats: &[(Line, String, String)], says: &[String]) -> AskRaised {
         why: Some("These are your own chats, which the fleet did not start.".into()),
         addressee: None,
         passes: vec![],
+        merge_yes: None,
     }
 }
 

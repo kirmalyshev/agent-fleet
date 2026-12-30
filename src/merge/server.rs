@@ -366,6 +366,7 @@ pub(super) async fn run(
             head: found.head,
             commit: None,
             already: true,
+            title: None,
         });
     }
     if found.state != "OPEN" {
@@ -373,6 +374,7 @@ pub(super) async fn run(
             head: found.head,
             commit: None,
             already: true,
+            title: None,
         });
         return Err(NotOpen {
             pr: n,
@@ -510,6 +512,7 @@ pub(super) async fn run(
         head,
         commit: Some(merge),
         already: false,
+        title: None,
     })
 }
 

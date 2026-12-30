@@ -84,6 +84,7 @@ fn terminal_watch_done(
             head: p.head.clone(),
             commit: p.commit.clone(),
             already: true,
+            title: None,
         };
         let skip = matching.then_some(skip_review).flatten();
         return terminal_done(repo, pr, merged, skip);
@@ -174,6 +175,19 @@ async fn follow_terminal<V, P>(
                 "{repo}#{pr}: merge.done not written; tried again on the next read"
             ));
         }
+    }
+}
+
+/// The `pr.state` of a merge, one try: a refusal is logged and the PR is merged all the same.
+async fn publish_seen(
+    host: &crate::host::Host,
+    project: &str,
+    seen: Option<crate::event::PrState>,
+) {
+    if let Some(seen) = seen {
+        let body = crate::event::Known::PrState(seen);
+        host.publish(Envelope::new(host.actor(), project, body))
+            .await;
     }
 }
 
@@ -306,6 +320,7 @@ pub fn serve(
                         head: p.head,
                         commit: p.commit,
                         already: true,
+                        title: None,
                     };
                     let text = merged_line(&r.repo, r.pr, &merged);
                     let terminal = terminal_done(&r.repo, r.pr, merged, r.skip_review.as_deref());
@@ -460,6 +475,7 @@ pub fn serve(
                 }
                 Ok(merged) => {
                     text.push(merged_line(&r.repo, r.pr, &merged));
+                    let seen = merged.seen(&r.repo, r.pr);
                     if let Some(done) =
                         terminal_done(&r.repo, r.pr, merged, r.skip_review.as_deref())
                     {
@@ -469,6 +485,7 @@ pub fn serve(
                             crate::event::Known::MergeDone(done),
                         ))
                         .await;
+                        publish_seen(&host, &m.project, seen).await;
                     }
                     true
                 }
@@ -482,6 +499,7 @@ pub fn serve(
                             crate::event::Known::MergeDone(gone.done(&r.repo, &r.sha)),
                         ))
                         .await;
+                        publish_seen(&host, &m.project, gone.seen(&r.repo)).await;
                     }
                     text.push(format!("{e:#}"));
                     false
@@ -709,6 +727,7 @@ mod tests {
             base: "main".into(),
             mergeable: "MERGEABLE".into(),
             commit: (state == "MERGED").then(|| "m1".into()),
+            title: None,
         };
         let views = std::sync::Mutex::new(vec![
             Ok(pr("MERGED")),
@@ -756,6 +775,7 @@ mod tests {
             base: "main".into(),
             mergeable: "MERGEABLE".into(),
             commit: (state == "MERGED").then(|| "m1".into()),
+            title: None,
         };
         let done = terminal_watch_done("o/r", 7, H, Some("manually reviewed"), &view("MERGED", H))
             .expect("merged at the requested head");

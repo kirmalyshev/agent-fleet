@@ -395,18 +395,22 @@ fn tasks_ended(s: &State, id: &str) -> bool {
     mine.peek().is_some() && mine.all(|t| t.state().is_terminal())
 }
 
-/// Whether `by` is the direct lead of `id`, and every message `id` has not read is an `INFO` of
-/// that lead, or of the one it followed.
-fn only_its_word(s: &State, id: &str, by: &str, now: DateTime<Utc>) -> bool {
+/// The unread messages of `id` that may want something of it. A host's status line (`Msg::silent`)
+/// wants nothing and rings nobody, so an agent at rest never reads it.
+fn unread_work<'a>(s: &'a State, id: &str, now: DateTime<Utc>) -> Vec<&'a crate::state::Msg> {
+    let unread = s.unread_for(id, now).into_iter().map(|(_, m)| m);
+    unread.filter(|m| !m.silent()).collect()
+}
+
+/// Whether `by` is the direct lead of `id`, and each of `unread` is an `INFO` of that lead, or of
+/// the one it followed.
+fn only_its_word(s: &State, id: &str, by: &str, unread: &[&crate::state::Msg]) -> bool {
     let recorded = s.roles.get(id).and_then(|r| r.lead.as_deref());
     let Some(lead) = recorded.or_else(|| s.coordinator()).map(|l| s.current(l)) else {
         return false;
     };
     let own = |from: &str| s.current(from) == lead || s.superseded(from) == Some(lead);
-    s.current(by) == lead
-        && s.unread_for(id, now)
-            .iter()
-            .all(|(_, m)| m.kind == "INFO" && own(&m.from))
+    s.current(by) == lead && unread.iter().all(|m| m.kind == "INFO" && own(&m.from))
 }
 
 /// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, which
@@ -440,8 +444,10 @@ pub(crate) fn ended_keeps(
             _ => true,
         });
     }
-    // #2797: what its own lead told it for information holds no retire of that same lead.
-    if by.is_some_and(|by| only_its_word(s, id, by, now)) {
+    // #2797: a host's status line holds nothing, and what its own lead told it for information
+    // holds no retire of that same lead.
+    let unread = unread_work(s, id, now);
+    if unread.is_empty() || by.is_some_and(|by| only_its_word(s, id, by, &unread)) {
         keeps.retain(|k| *k != Keep::Unread);
     }
     // #2891: at a prompt it reads nothing and answers nothing, so what only waits for that,
@@ -454,7 +460,7 @@ pub(crate) fn ended_keeps(
         let level = s.roles.get(id).map(|r| r.level);
         let leads = level == Some(Level::RootCoordinator) || !s.leads_nobody(id, now);
         keeps.retain(|k| match k {
-            Keep::Unread => !s.unread_for(id, now).iter().all(|(_, m)| own(&m.from)),
+            Keep::Unread => !unread.iter().all(|m| own(&m.from)),
             Keep::UnansweredTell => s.told.get(id) != s.lead_told.get(id),
             Keep::Lead => false,
             _ => true,
@@ -544,13 +550,14 @@ pub fn due(
             let waiting = waiting_work(s, id, a)
                 || crate::recommend::keeps(s, id, a, now).iter().any(|k| {
                     use crate::recommend::Keep;
-                    !matches!(
-                        k,
+                    match k {
                         Keep::OpenTasks(_)
-                            | Keep::Unpushed(_)
-                            | Keep::Dirty(_)
-                            | Keep::UnansweredTell
-                    )
+                        | Keep::Unpushed(_)
+                        | Keep::Dirty(_)
+                        | Keep::UnansweredTell => false,
+                        Keep::Unread => !unread_work(s, id, now).is_empty(),
+                        _ => true,
+                    }
                 });
             if !waiting && !open && !asked {
                 out.push((id.clone(), Act::RetireReviewed));
@@ -1996,6 +2003,38 @@ mod tests {
             got.is_empty(),
             "the unanswered lead message still retired the reviewer: {got:?}"
         );
+    }
+
+    /// #2797: a host's unread status line asks nothing of a finished reviewer; its call to act
+    /// and its lead's word do.
+    #[test]
+    fn an_unread_status_line_of_a_host_holds_no_finished_reviewer() {
+        const BOSS: &str = "agent:h/s/boss";
+        for (unread, goes) in [
+            (vec![], true),
+            (vec![("host:h", "FYI")], true),
+            (vec![("host:h", "STILL-WAITING")], false),
+            (vec![("host:h", "FYI"), ("host:h", "STILL-WAITING")], false),
+            (vec![(BOSS, "INFO")], false),
+        ] {
+            let (mut s, reviewer) = reviewed_reviewer();
+            for (from, kind) in &unread {
+                let told = Known::MsgSent(MsgSent {
+                    to: reviewer.clone(),
+                    kind: (*kind).into(),
+                    reference: "x".into(),
+                    text: "t".into(),
+                    closes: Vec::new(),
+                    group: None,
+                });
+                fold(&mut s, ev(from, told));
+            }
+            assert_eq!(s.unread_for(&reviewer, Utc::now()).len(), unread.len());
+            let asked = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+                .into_iter()
+                .any(|(id, act)| id == reviewer && act == Act::RetireReviewed);
+            assert_eq!(asked, goes, "{unread:?}");
+        }
     }
 
     /// #712: an open task assigned in this idle stretch is new work even before the reviewer
@@ -4694,7 +4733,8 @@ mod tests {
         assert_eq!(retire_asks(&host).len(), 1, "none while one is open");
     }
 
-    /// #1390: a message it has not read keeps a finished agent.
+    /// #1390: a message it has not read keeps a finished agent. Here a host's call to act: its
+    /// status line keeps nobody (`an_unread_status_line_of_a_host_holds_no_cleanup`).
     #[tokio::test]
     async fn an_unread_message_keeps_a_finished_agent() {
         let dir = tempfile::tempdir().unwrap();
@@ -4708,7 +4748,7 @@ mod tests {
                 "host:h",
                 Known::MsgSent(MsgSent {
                     to: id,
-                    kind: "FYI".into(),
+                    kind: "STILL-WAITING".into(),
                     reference: "x".into(),
                     text: "read me".into(),
                     closes: Vec::new(),
@@ -5750,6 +5790,61 @@ mod work_ended_tests {
                     crate::retire::merged_pr_keeps(&down, A, by == LEAD, &not_asked),
                 );
                 assert_eq!(looks, (None, None), "{what}, {by}");
+            }
+        }
+    }
+
+    /// A status line of a host asks for nothing and rings nobody: unread, it is no waiting work,
+    /// alone or beside what else is let through. Its calls to act and an agent's FYI are.
+    #[test]
+    fn an_unread_status_line_of_a_host_holds_no_cleanup() {
+        let host = |kind| ("host:h", kind);
+        let lead = |kind| (LEAD, kind);
+        // Who may still take it: its lead, and the cleanup by itself.
+        for (unread, by_lead, by_itself) in [
+            (vec![], true, true),
+            (vec![host("FYI")], true, true),
+            (vec![host("FYI"), lead("QUESTION")], false, false),
+            (vec![host("FYI"), lead("FIX")], false, false),
+            (vec![host("FYI"), lead("INFO")], true, false),
+            (vec![host("STILL-WAITING")], false, false),
+            (vec![host("DECISION")], false, false),
+            (vec![(B, "FYI")], false, false),
+            (vec![lead("FYI")], false, false),
+        ] {
+            let mut s = fleet();
+            assign(&mut s, 2, LEAD, A);
+            let mut done = ev(20, A, "task.state", json!({ "state": "completed" }));
+            done.task = Some(T.into());
+            done.re = s.tasks[T].attempt().map(str::to_string);
+            s.apply(&done);
+            rest(&mut s);
+            for (n, (from, kind)) in unread.iter().enumerate() {
+                s.apply(&ev(70 + n as i64, from, "msg.sent", tell(kind)));
+            }
+            assert_eq!(s.unread_for(A, at(90)).len(), unread.len());
+            assert_eq!(
+                missing(&s).is_empty(),
+                by_lead,
+                "{unread:?}: {}",
+                missing(&s)
+            );
+            assert_eq!(taken(&s), by_itself, "{unread:?}");
+            // The last look before the close judges the same. It reads the real clock, so what
+            // is unread is sent anew, now.
+            let (now, mut s) = (Utc::now(), s);
+            s.mail.clear();
+            for (from, kind) in &unread {
+                let mut e = ev(70, from, "msg.sent", tell(kind));
+                e.ts = now;
+                e.id = ulid::Ulid::new().to_string();
+                s.apply(&e);
+            }
+            for (by, goes) in [(LEAD, by_lead), ("host:h", by_itself)] {
+                let mut ask = asked_by(&s, by);
+                ask.since = now;
+                let why = crate::retire::stale(&s, &ask);
+                assert_eq!(why.is_none(), goes, "{unread:?}, {by}: {why:?}");
             }
         }
     }
