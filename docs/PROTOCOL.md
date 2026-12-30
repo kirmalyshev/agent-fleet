@@ -1913,16 +1913,18 @@ none away. Read now, written by nothing yet: an older binary refuses a `[merge]`
 - A merge card is an ask to the operator with `--rule "merge approval"` (any case) and
   `--ref owner/repo#n`. The yes is the operator's approved (`approve`) answer to one, not an
   agent's, whose question names exactly one full 40-hex head and, where it names a pull request
-  (the first `owner/repo#n`), the one of `--ref`. Any other card of the rule approves no merge,
-  and under `visible` still holds it; `ask` warns of one. While the operator's new answer to a card
-  waits for its Undo time the card is no yes, and no older yes counts before it. The yes holds over
-  clean merges of the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it.
+  (the first `owner/repo#n`), the one of `--ref`. Any other card of the rule approves no merge;
+  `ask` warns of one. The newest card that speaks of this head or of the whole pull request
+  decides, and the merge passes only if it is a yes at this head (or, under `visible`, if no card
+  of the rule stands at all). A card that names no one merge speaks of the whole pull request, unless its answer is a yes, which approves nothing. An
+  answer in its Undo time is no yes. The yes holds over clean merges of the base, by the proof a
+  `READY` is carried by; a change of the PR's own lines ends it.
   The answer to a merge card, and a withdrawal with the operator's words, stay while the PR is
   open (`ask.answered`), 30 days where the hub does not know it.
-- A merge card withdrawn with the operator's words from the chat (`ask.withdrawn`'s `answer`)
-  marks the change under `visible` and is never a yes: what is said in chat decides nothing, the
-  press on the board does. One withdrawn with no answer leaves no mark: the lead took back its
-  own judgement.
+- A merge card withdrawn with the operator's words from the chat (`ask.withdrawn`'s `answer`) is
+  never a yes, whatever they say: the yes is a press on the board. From the withdrawal on it holds
+  the merge like a no, in both modes, and no older yes counts over it; a newer card with a yes
+  lifts it. One withdrawn with no answer leaves no mark: the lead took back its own judgement.
 - `ask` raises no merge card where the merge could not happen: the base requires no status
   check and the repository has no `[merge]` gate of its own. What cannot be read counts as
   possible.

@@ -37,67 +37,86 @@ enum Word {
     Answered {
         yes: bool,
     },
+    /// Withdrawn with the operator's words from the chat: never a yes, whatever they say, as the
+    /// yes is a press on the board. It holds like a no.
+    InChat,
+}
+
+/// What a merge card speaks of.
+#[derive(Debug, Clone, PartialEq)]
+enum About {
+    /// The one head its question names, 40 hex.
+    One(String),
+    /// The pull request as a whole: it names no one merge, and this is why. A yes to it approves
+    /// nothing; any other word of it holds every head.
+    Whole(&'static str),
 }
 
 /// The operator's answered or open card about the merge of this pull request.
 #[derive(Debug)]
 struct Card {
-    /// The head a yes to it would approve, 40 hex; `None`: a yes to it approves none.
-    head: Option<String>,
+    about: About,
     at: DateTime<Utc>,
     word: Word,
 }
 
 /// The operator's merge cards, those of [`RULE`] whose `--ref` is this pull request, the newest
 /// first. An answer that another agent gave is not the operator's. One withdrawn with the
-/// operator's words from the chat marks the change and is no yes; with none, the lead took back
+/// operator's words from the chat holds like a no; with none, the lead took back
 /// its own judgement and it leaves nothing.
 fn cards(s: &State, repo: &str, pr: u64) -> Vec<Card> {
-    let about = |a: &crate::state::Ask| {
+    let is_its = |a: &crate::state::Ask| {
         s.merge_card_pr(a)
             .is_some_and(|(r, n)| n == pr && r.eq_ignore_ascii_case(repo))
     };
-    let head = |a: &crate::state::Ask, question: &str| {
-        let named = s.merge_named(a.reference.as_deref(), question);
-        named.ok().map(|m| m.head)
+    let about = |a: &crate::state::Ask, question: &str| match s
+        .merge_named(a.reference.as_deref(), question)
+    {
+        Ok(merge) => About::One(merge.head),
+        Err(why) => About::Whole(why),
     };
     // Each state by its name: one added later says here what it means for a merge.
     let card = |ask: &AskState| match ask {
-        AskState::Open(a) | AskState::Passed(crate::state::Passed { ask: a, .. }) => {
-            about(a).then(|| Card {
-                head: head(a, &a.question),
+        AskState::Open(a) | AskState::Passed(crate::state::Passed { ask: a, .. }) => is_its(a)
+            .then(|| Card {
+                about: about(a, &a.question),
                 at: a.since,
                 word: Word::NotYet,
-            })
-        }
-        AskState::Pending(p) => about(&p.ask).then(|| Card {
-            head: head(&p.ask, &p.ask.question),
+            }),
+        AskState::Pending(p) => is_its(&p.ask).then(|| Card {
+            about: about(&p.ask, &p.ask.question),
             at: p.at,
             word: match p.prior {
                 Some(_) => Word::Changing,
                 None => Word::NotYet,
             },
         }),
-        AskState::Answered(a) => (a.by.is_none() && about(&a.ask)).then(|| Card {
+        AskState::Answered(a) => (a.by.is_none() && is_its(&a.ask)).then(|| Card {
             // An approval is of the exact question text it names.
-            head: head(&a.ask, a.approves.as_deref().unwrap_or(&a.ask.question)),
+            about: about(&a.ask, a.approves.as_deref().unwrap_or(&a.ask.question)),
             at: a.at,
             word: Word::Answered { yes: a.approve },
         }),
-        // No head: what is said in chat decides nothing, the press on the board does.
-        AskState::Withdrawn(w) => (w.answer.is_some() && about(&w.ask)).then_some(Card {
-            head: None,
+        AskState::Withdrawn(w) => (w.answer.is_some() && is_its(&w.ask)).then(|| Card {
+            about: about(&w.ask, &w.ask.question),
             at: w.at,
-            word: Word::NotYet,
+            word: Word::InChat,
         }),
     };
     let mut out: Vec<Card> = s.asks.values().filter_map(card).collect();
-    out.sort_by_key(|c| std::cmp::Reverse(c.at));
+    // Of two at one time the yes counts last.
+    out.sort_by_key(|c| {
+        (
+            std::cmp::Reverse(c.at),
+            c.word == Word::Answered { yes: true },
+        )
+    });
     out
 }
 
-/// The newest card that holds for `head`: one that names it, or a head that only clean merges
-/// of the base lead from to it, the proof a `READY` is carried by.
+/// The newest card that speaks of `head`: one that names it, or a head that only clean merges of
+/// the base lead from to it, the proof a `READY` is carried by; or one that speaks of the whole
+/// pull request and is no yes. The merge passes only if that card is a yes at this head.
 async fn card_for(
     a: &Ask<'_>,
     cards: Vec<Card>,
@@ -107,8 +126,17 @@ async fn card_for(
     say: &(dyn Fn(String) + Sync),
 ) -> Option<Card> {
     for card in cards {
-        let Some(x) = card.head.clone() else { continue };
-        if x.eq_ignore_ascii_case(head) || carried(a, base, head, &x, proven, say).await.is_ok() {
+        let speaks = match (&card.about, card.word) {
+            (About::Whole(_), Word::Answered { yes: true }) => false,
+            (
+                About::Whole(_),
+                Word::NotYet | Word::Changing | Word::InChat | Word::Answered { yes: false },
+            ) => true,
+            (About::One(x), _) => {
+                x.eq_ignore_ascii_case(head) || carried(a, base, head, x, proven, say).await.is_ok()
+            }
+        };
+        if speaks {
             return Some(card);
         }
     }
@@ -166,6 +194,20 @@ pub(super) async fn hold(
     let Some(state) = state else {
         bail!("#{n}: the hub is unreadable, so no yes of the operator shows: retry");
     };
+    operators_yes(a, mode, state, base, head, proven, say).await
+}
+
+/// `hold` in the modes `ask` and `visible`: what the operator said on the merge cards.
+async fn operators_yes(
+    a: &Ask<'_>,
+    mode: MergeMode,
+    state: &State,
+    base: &str,
+    head: &str,
+    proven: &mut HashSet<String>,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<()> {
+    let (repo, n) = (a.repo, a.pr);
     let all = cards(state, repo, n);
     let card = format!(
         "`agent-fleet ask <task> \"Merge {repo}#{n} at {head}?\" --ref {repo}#{n} --rule \"{RULE}\" --why \"...\"`"
@@ -175,23 +217,28 @@ pub(super) async fn hold(
     if mode == MergeMode::Visible && all.is_empty() {
         return Ok(());
     }
-    match card_for(a, all, base, head, proven, say)
-        .await
-        .map(|c| c.word)
-    {
-        Some(Word::Answered { yes: true }) => {
-            say(format!("#{n}: the operator's yes is on record"));
-            Ok(())
-        }
-        Some(Word::Answered { yes: false }) => {
-            bail!("#{n}: the operator's answer on its card was not an approval")
-        }
-        Some(Word::Changing) => {
-            bail!("#{n}: the operator is changing the answer on its card: retry")
-        }
-        Some(Word::NotYet) => bail!("#{n}: the operator has not answered its card yet"),
-        None => bail!(
+    let Some(newest) = card_for(a, all, base, head, proven, say).await else {
+        bail!(
             "#{n}: this merge needs the operator's yes at {head}, and none is on record. Raise {card}"
+        );
+    };
+    let refused = match newest.word {
+        Word::Answered { yes: true } => {
+            say(format!("#{n}: the operator's yes is on record"));
+            return Ok(());
+        }
+        Word::Answered { yes: false } => "the operator's answer on its card was not an approval",
+        Word::Changing => "the operator is changing the answer on its card: retry",
+        Word::NotYet => "the operator has not answered its card yet",
+        Word::InChat => {
+            "the operator answered this card in the chat; the yes is a press on the board"
+        }
+    };
+    match newest.about {
+        About::One(_) if newest.word == Word::InChat => bail!("#{n}: {refused}. Raise {card}"),
+        About::One(_) => bail!("#{n}: {refused}"),
+        About::Whole(why) => bail!(
+            "#{n}: {refused}. That card holds every head of the pull request, as {why}. Raise {card}"
         ),
     }
 }
@@ -264,7 +311,7 @@ mod tests {
         .collect();
         let found = cards(&State::fold(&events), "O/R", 7);
         assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].head.as_deref(), Some(HEAD));
+        assert_eq!(found[0].about, About::One(HEAD.into()));
         assert_eq!(found[0].word, Word::NotYet);
     }
 
@@ -290,6 +337,196 @@ mod tests {
         };
         let mut proven = HashSet::new();
         hold(&ask, &cfg, Some(state), "main", head, &mut proven, &|_| {}).await
+    }
+
+    /// The words a question can have and what can have become of the card, for the table below.
+    const QUESTIONS: [&str; 5] = [
+        "this head",
+        "another head",
+        "no head",
+        "two heads",
+        "another PR",
+    ];
+    const WORDS: [&str; 8] = [
+        "open",
+        "first press pending",
+        "no",
+        "yes",
+        "no being changed",
+        "yes being changed",
+        "withdrawn with words",
+        "withdrawn without",
+    ];
+
+    /// The events of one card `id` that has `question` and got as far as `word`, from `minute` on.
+    fn a_card(id: &str, question: &str, word: &str, minute: u32) -> Vec<crate::event::Event> {
+        let other = "abcdef0123".repeat(4);
+        let question = match question {
+            "this head" => format!("Merge o/r#7 at {HEAD}?"),
+            "another head" => format!("Merge o/r#7 at {other}?"),
+            "no head" => "Merge o/r#7 at 0123456?".to_string(),
+            "two heads" => format!("Merge o/r#7 at {HEAD} or {other}?"),
+            "another PR" => format!("After o/r#9, merge o/r#7 at {HEAD}?"),
+            _ => unreachable!("{question}"),
+        };
+        let event = |n: u32, kind: &str, data: serde_json::Value| {
+            let who = match kind {
+                "ask.raised" | "ask.withdrawn" => ("agent", "agent:h/s/lead"),
+                _ => ("human", "human:board"),
+            };
+            serde_json::from_value(serde_json::json!({
+                "id": if n == 0 { id.to_string() } else { format!("{id}-{n}") },
+                "re": (n > 0).then_some(id), "v": 1, "project": "p", "type": kind,
+                "actor": {"kind": who.0, "id": who.1},
+                "ts": format!("2026-12-01T00:{:02}:00Z", minute + n), "data": data,
+            }))
+            .unwrap()
+        };
+        let answered = |yes: bool| {
+            let data = serde_json::json!({"answer": if yes { "yes" } else { "no" },
+                "approve": yes, "msg": "m", "approves": yes.then_some(&question)});
+            event(1, "ask.answered", data)
+        };
+        let held = |n: u32, yes: bool, replaces: Option<&str>| {
+            let data = serde_json::json!({"answer": if yes { "yes" } else { "no" },
+                "approve": yes, "replaces": replaces, "press": "p",
+                "until": "2026-12-01T01:00:00Z"});
+            event(n, "answer.held", data)
+        };
+        let withdrawn = |answer: Option<&str>| {
+            let data = serde_json::json!({"reason": "settled", "answer": answer});
+            event(1, "ask.withdrawn", data)
+        };
+        let data = serde_json::json!({"question": question, "reference": "o/r#7", "rule": RULE});
+        let mut events = vec![event(0, "ask.raised", data)];
+        events.extend(match word {
+            "open" => vec![],
+            "first press pending" => vec![held(1, true, None)],
+            "no" => vec![answered(false)],
+            "yes" => vec![answered(true)],
+            "no being changed" => vec![answered(false), held(2, true, Some("no"))],
+            "yes being changed" => vec![answered(true), held(2, false, Some("yes"))],
+            "withdrawn with words" => vec![withdrawn(Some("yes, merge it"))],
+            "withdrawn without" => vec![withdrawn(None)],
+            _ => unreachable!("{word}"),
+        });
+        events
+    }
+
+    /// #2898: the merge passes only if the newest card that speaks of this head or of the whole
+    /// pull request is a yes at this head, or, in `visible`, if no card of the rule stands at
+    /// all. Every pair of cards, each alone too, in both modes; what is expected is written here
+    /// from that sentence and asks none of the code's own functions.
+    #[tokio::test]
+    async fn the_newest_card_that_speaks_of_the_merge_decides() {
+        #[derive(PartialEq)]
+        enum Says {
+            Yes,
+            Holds,
+            /// It speaks of another head, or approves nothing, but stands.
+            Nothing,
+            Gone,
+        }
+        let says = |(question, word): (&str, &str)| match (question, word) {
+            (_, "withdrawn without") => Says::Gone,
+            ("another head", _) => Says::Nothing,
+            ("this head", "yes") => Says::Yes,
+            (_, "yes") => Says::Nothing,
+            _ => Says::Holds,
+        };
+        let machine = Config::default();
+        let checkout = || -> Result<std::path::PathBuf> { bail!("no head is carried here") };
+        let ask = Ask {
+            gh: "/no-gh",
+            repo: "o/r",
+            pr: 7,
+            sha: HEAD,
+            allow_pin_rewind: None,
+            skip_review: None,
+            caller: None,
+            hub: None,
+            hub_now: None,
+            machine: &machine,
+            checkout: &checkout,
+            tick: std::time::Duration::ZERO,
+            gh_limit: std::time::Duration::from_secs(5),
+        };
+        let kinds: Vec<(&str, &str)> = (QUESTIONS.iter())
+            .flat_map(|q| WORDS.iter().map(move |w| (*q, *w)))
+            .collect();
+        let (mut passed, mut refused) = (0, 0);
+        for older in std::iter::once(None).chain(kinds.iter().copied().map(Some)) {
+            for &newer in &kinds {
+                // The cards' ids say nothing of their order.
+                for (first, second) in [("a1", "a2"), ("a2", "a1")] {
+                    let mut events = Vec::new();
+                    if let Some((question, word)) = older {
+                        events.extend(a_card(first, question, word, 0));
+                    }
+                    events.extend(a_card(second, newer.0, newer.1, 10));
+                    let state = State::fold(&events);
+                    let said: Vec<Says> = [Some(newer), older]
+                        .into_iter()
+                        .flatten()
+                        .map(says)
+                        .collect();
+                    let speaks = said.iter().find(|s| matches!(s, Says::Yes | Says::Holds));
+                    for mode in [MergeMode::Visible, MergeMode::Ask] {
+                        let expected = match speaks {
+                            Some(s) => *s == Says::Yes,
+                            None => {
+                                mode == MergeMode::Visible && said.iter().all(|s| *s == Says::Gone)
+                            }
+                        };
+                        let mut proven = HashSet::new();
+                        let got =
+                            operators_yes(&ask, mode, &state, "main", HEAD, &mut proven, &|_| {})
+                                .await;
+                        assert_eq!(
+                            got.is_ok(),
+                            expected,
+                            "{mode:?}, older {older:?}, newer {newer:?}: {got:?}"
+                        );
+                        match got {
+                            Ok(()) => passed += 1,
+                            Err(_) => refused += 1,
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(passed + refused, 41 * 40 * 2 * 2);
+        assert!(passed > 0 && refused > 0);
+    }
+
+    /// The refusal of a card that names no one merge says why and how to raise a right one.
+    #[tokio::test]
+    async fn a_card_that_holds_the_whole_pull_request_says_why() {
+        let raise = "agent-fleet ask <task>";
+        let in_chat = "answered this card in the chat; the yes is a press on the board";
+        for (question, word, parts) in [
+            (
+                "two heads",
+                "no",
+                ["was not an approval", "more than one full head", raise],
+            ),
+            (
+                "no head",
+                "withdrawn with words",
+                [in_chat, "names no full head", raise],
+            ),
+            (
+                "this head",
+                "withdrawn with words",
+                [in_chat, raise, "o/r#7"],
+            ),
+        ] {
+            let state = State::fold(&a_card("a1", question, word, 0));
+            let said = held(&state, "o/r", 7, HEAD).await.unwrap_err().to_string();
+            for part in parts {
+                assert!(said.contains(part), "{said}");
+            }
+        }
     }
 
     /// #2898: from the board's own route through the hub to the merge: `approve: true` on the
