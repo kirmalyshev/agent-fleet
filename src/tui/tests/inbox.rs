@@ -263,8 +263,8 @@ pub(super) async fn keys(app: &mut App, hub: &[Hub; 1], keys: &str) {
 
 /// Sends what is under way, as the main loop does between keys.
 pub(super) async fn send(app: &mut App, hub: &[Hub; 1]) {
-    let (ask, a) = question::sending(app).expect("an answer under way");
-    let got = hub[0].answer(&ask, &a.text, a.approves()).await;
+    let (ask, text, approves) = question::sending(app).expect("an answer under way");
+    let got = hub[0].answer(&ask, &text, approves).await;
     question::answered(app, got);
 }
 
@@ -782,8 +782,8 @@ async fn options_with_one_label_are_asked_back_whole_and_line_ends_are_spaces() 
     }
     // What goes out is the option as the asker wrote it.
     keys(&mut app, &hub, "2y").await;
-    let (_, sent) = question::sending(&app).unwrap();
-    assert_eq!(sent.text, "Yes — merge\nB");
+    let (_, sent, _) = question::sending(&app).unwrap();
+    assert_eq!(sent, "Yes — merge\nB");
 }
 
 /// At every size either all of what is asked back is on the screen, or `y` sends nothing.

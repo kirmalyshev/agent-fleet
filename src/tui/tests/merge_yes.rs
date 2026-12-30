@@ -1,0 +1,388 @@
+//! A card whose asker marked the yes to a merge (#2898), from the key to what the hub records.
+
+use super::inbox::*;
+use super::*;
+use crate::event::{Actor, ActorKind, Envelope};
+
+const HEAD: &str = "0123456789012345678901234567890123456789";
+const OTHER: &str = "abcdef0123abcdef0123abcdef0123abcdef0123";
+const NO_MERGE: &str = "Your words approve no merge.";
+
+/// The hub itself, asked over its own routes by the client the terminal has.
+struct Real {
+    client: crate::client::Client,
+    http: reqwest::Client,
+    base: String,
+    _spool: tempfile::TempDir,
+}
+
+impl Real {
+    async fn new() -> [Real; 1] {
+        let hub = crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(hub, "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let spool = tempfile::tempdir().unwrap();
+        [Real {
+            client: crate::client::Client::new(&base, "tok".into(), spool.path().into()),
+            http: reqwest::Client::new(),
+            base,
+            _spool: spool,
+        }]
+    }
+
+    /// Raises a card and returns its id. `merges`: those its option `yes` is marked for.
+    async fn raise(
+        &self,
+        question: &str,
+        options: &[&str],
+        yes: &str,
+        merges: &[(u64, &str)],
+    ) -> String {
+        let mut data = serde_json::json!({"question": question, "options": options,
+            "reference": "acme/shop#7", "rule": "merge approval"});
+        if !merges.is_empty() {
+            let merges: Vec<_> = (merges.iter())
+                .map(|(pr, head)| serde_json::json!({"repo": "acme/shop", "pr": pr, "head": head}))
+                .collect();
+            data["merge_yes"] = serde_json::json!({"option": yes, "merges": merges});
+        }
+        let body = serde_json::json!({"type": "ask.raised", "data": data});
+        self.post(serde_json::from_value(body).unwrap()).await
+    }
+
+    async fn post(&self, body: Known) -> String {
+        let by = Actor {
+            kind: ActorKind::Agent,
+            id: agent("prices-lead"),
+        };
+        let e = Envelope::new(by, "shop", body).task("task:shop/1");
+        let to = self.http.post(format!("{}/events", self.base));
+        let got = to.bearer_auth("tok").json(&e).send().await.unwrap();
+        let ok = got.status().is_success();
+        assert!(ok, "{}", got.text().await.unwrap());
+        e.id
+    }
+
+    /// Whether the hub has the answer to `ask` as an approval; `None`: it has none.
+    async fn record(&self, ask: &str) -> Option<(String, bool)> {
+        let s = self.client.state().await.unwrap();
+        let a = s.asks[ask].answered()?;
+        // The merge's own reading of the card agrees with the flag wherever a mark is.
+        if a.ask.merge_yes.is_some() {
+            assert_eq!(s.asks[ask].merge_yes_at().is_some(), a.approve);
+        }
+        Some((a.answer.clone(), a.approve))
+    }
+}
+
+impl Fleet for Real {
+    async fn snapshot(&self) -> Result<(State, Option<String>)> {
+        Ok((self.client.state().await?, None))
+    }
+    async fn task(&self, _: &str, _: Known, _: Option<String>) -> Result<String> {
+        unreachable!()
+    }
+    async fn tell(&self, _: &str, _: &str) -> Result<String> {
+        unreachable!()
+    }
+    async fn answer(&self, ask: &str, text: &str, approve: bool) -> Result<String> {
+        self.client.answer(ask, text, approve).await
+    }
+    fn cli(&self) -> Vec<String> {
+        vec!["agent-fleet".into()]
+    }
+    fn instance(&self) -> &str {
+        "demo"
+    }
+    async fn hub(&self) -> String {
+        self.base.clone()
+    }
+    fn host(&self) -> String {
+        "studio".into()
+    }
+}
+
+/// The screen as one line, however it is wrapped.
+fn screen(app: &App, hub: &[Real; 1], (w, h): (u16, u16)) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| draw(f, app, hub, Utc::now())).unwrap();
+    let cells = term.backend().buffer().content();
+    let text: String = (cells.chunks(w as usize))
+        .flat_map(|l| l.iter().map(|c| c.symbol()).chain([" "]))
+        .collect();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+async fn typed(app: &mut App, hub: &[Real; 1], keys: &str) {
+    for c in keys.chars() {
+        let code = match c {
+            '⏎' => KeyCode::Enter,
+            '⎋' => KeyCode::Esc,
+            c => KeyCode::Char(c),
+        };
+        assert!(press(app, hub, code).await, "{c} ended the app");
+    }
+}
+
+/// Sends what is under way and reads the fleet again, as the main loop does.
+async fn sent(app: &mut App, hub: &[Real; 1]) {
+    let (ask, text, approves) = question::sending(app).expect("an answer under way");
+    let got = hub[0].answer(&ask, &text, approves).await;
+    question::answered(app, got);
+    refresh(app, hub).await;
+}
+
+async fn opened_on(hub: &[Real; 1], ask: &str) -> App {
+    let mut app = App::new();
+    refresh(&mut app, hub).await;
+    assert!(app.choose(Tab::Inbox, ask));
+    app
+}
+
+const OPTIONS: [&str; 3] = ["Yes, merge", "Yes, merge — after the release", "No, wait"];
+
+/// Each way to answer: what is asked back, and what the hub then has.
+#[tokio::test]
+async fn on_a_marked_card_the_marked_option_alone_approves() {
+    let yes = "Approve the merge of acme/shop#7 at 01234567? y approve";
+    let to = "to prices-lead?";
+    for (keys, asked, answer, approves) in [
+        ("⏎1", yes.to_string(), "Yes, merge", true),
+        ("⏎A", yes.into(), "Yes, merge", true),
+        // From the list too.
+        ("A", yes.into(), "Yes, merge", true),
+        (
+            "⏎2",
+            format!("Send “Yes, merge — after the release” {to} y send"),
+            OPTIONS[1],
+            false,
+        ),
+        (
+            "⏎3",
+            format!("Send “No, wait” {to} y send"),
+            "No, wait",
+            false,
+        ),
+        (
+            "⏎wFine, merge it⏎",
+            format!("Send “Fine, merge it” {to} {NO_MERGE} y send"),
+            "Fine, merge it",
+            false,
+        ),
+        (
+            "⏎wYes, merge — the title first⏎",
+            format!("Send “Yes, merge — the title first” {to} {NO_MERGE} y send"),
+            "Yes, merge — the title first",
+            false,
+        ),
+        // The option's own text, to the letter, is the yes for the hub: so it is said.
+        ("⏎w Yes, merge ⏎", yes.into(), "Yes, merge", true),
+    ] {
+        for size in SIZES {
+            let hub = Real::new().await;
+            let question = "Merge acme/shop#7?";
+            let ask = hub[0]
+                .raise(question, &OPTIONS, OPTIONS[0], &[(7, HEAD)])
+                .await;
+            let mut app = opened_on(&hub, &ask).await;
+            typed(&mut app, &hub, keys).await;
+            let shown = screen(&app, &hub, size);
+            assert!(shown.contains(&asked), "{keys}: {asked}\n{shown}");
+            assert_eq!(shown.contains("Approve"), approves, "{keys}\n{shown}");
+            assert_eq!(hub[0].record(&ask).await, None, "nothing goes before y");
+            typed(&mut app, &hub, "y").await;
+            sent(&mut app, &hub).await;
+            let has = hub[0].record(&ask).await.unwrap();
+            assert_eq!(has, (answer.to_string(), approves), "{keys}");
+            // On the question and on the list: the word is the record's.
+            for back in ["", "⎋"] {
+                typed(&mut app, &hub, back).await;
+                assert!(app.choose(Tab::Inbox, &ask));
+                let shown = screen(&app, &hub, size);
+                assert_eq!(shown.contains("Approved "), approves, "{keys}\n{shown}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_card_of_two_merges_names_both_and_its_yes_is_of_both() {
+    for key in ["1", "A"] {
+        let hub = Real::new().await;
+        let question = "Merge acme/shop#7 and acme/shop#8?";
+        let options = ["Merge both", "Only the first", "No"];
+        let both = [(7, HEAD), (8, OTHER)];
+        let ask = hub[0].raise(question, &options, options[0], &both).await;
+        let mut app = opened_on(&hub, &ask).await;
+        typed(&mut app, &hub, "⏎2").await;
+        let shown = screen(&app, &hub, SIZES[0]);
+        assert!(
+            shown.contains("Send “Only the first” to prices-lead? y send"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Approve"), "{shown}");
+        typed(&mut app, &hub, &format!("x{key}")).await;
+        let want = "Approve the merges of acme/shop#7 at 01234567 and acme/shop#8 at abcdef01? \
+                    y approve any other key";
+        let shown = screen(&app, &hub, SIZES[0]);
+        assert!(shown.contains(want), "{shown}");
+        // Where it is not whole on the screen, y sends nothing.
+        screen(&app, &hub, (30, 3));
+        typed(&mut app, &hub, "y").await;
+        assert!(question::sending(&app).is_none());
+        screen(&app, &hub, SIZES[0]);
+        typed(&mut app, &hub, "y").await;
+        sent(&mut app, &hub).await;
+        assert_eq!(hub[0].record(&ask).await, Some(("Merge both".into(), true)));
+        let ended = &app.state.asks[&ask];
+        for (pr, head) in both {
+            let about = app
+                .state
+                .merge_about(ended.ask(), question, "acme/shop", pr);
+            assert_eq!(about, Some(crate::state::MergeAbout::One(head.into())));
+        }
+    }
+}
+
+/// The yes is of the head the card names, and that one is asked back: not the one of today.
+#[tokio::test]
+async fn a_head_that_moved_is_not_what_is_approved() {
+    let hub = Real::new().await;
+    let question = "Merge acme/shop#7?";
+    let ask = hub[0]
+        .raise(question, &OPTIONS, OPTIONS[0], &[(7, HEAD)])
+        .await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎A").await;
+    let moved = serde_json::json!({"type": "pr.state", "data":
+        {"repo": "acme/shop", "pr": 7, "state": "open", "head": OTHER}});
+    hub[0].post(serde_json::from_value(moved).unwrap()).await;
+    refresh(&mut app, &hub).await;
+    let key = State::verdict_key("acme/shop", 7);
+    assert_eq!(app.state.pr_states[&key].state.head.as_deref(), Some(OTHER));
+    let shown = screen(&app, &hub, SIZES[0]);
+    assert!(
+        shown.contains("Approve the merge of acme/shop#7 at 01234567?"),
+        "{shown}"
+    );
+    typed(&mut app, &hub, "y").await;
+    sent(&mut app, &hub).await;
+    assert_eq!(hub[0].record(&ask).await, Some(("Yes, merge".into(), true)));
+    let about = (app.state).merge_about(app.state.asks[&ask].ask(), question, "acme/shop", 7);
+    assert_eq!(about, Some(crate::state::MergeAbout::One(HEAD.into())));
+}
+
+/// Without a mark a pick approves nothing and `A` takes words, as before.
+#[tokio::test]
+async fn a_card_without_the_mark_is_as_it_was() {
+    for (keys, asked, answer, approves) in [
+        (
+            "⏎1",
+            "Send “Yes, merge” to prices-lead? y send",
+            "Yes, merge",
+            false,
+        ),
+        (
+            "⏎wfine⏎",
+            "Send “fine” to prices-lead? y send",
+            "fine",
+            false,
+        ),
+        (
+            "Ayes, go⏎",
+            "Approve, and tell prices-lead “yes, go”? y approve",
+            "yes, go",
+            true,
+        ),
+    ] {
+        let hub = Real::new().await;
+        let options = ["Yes, merge", "No, wait"];
+        let ask = hub[0].raise("Merge acme/shop#7?", &options, "", &[]).await;
+        let mut app = opened_on(&hub, &ask).await;
+        typed(&mut app, &hub, keys).await;
+        let shown = screen(&app, &hub, SIZES[0]);
+        assert!(shown.contains(asked), "{asked}\n{shown}");
+        typed(&mut app, &hub, "y").await;
+        sent(&mut app, &hub).await;
+        let has = hub[0].record(&ask).await;
+        assert_eq!(has, Some((answer.to_string(), approves)), "{keys}");
+    }
+}
+
+/// Any keys in any order, on cards with a mark and without: an answer goes out only after it was
+/// asked back, and the hub has it as an approval exactly where that line said Approve.
+#[tokio::test]
+async fn whatever_is_pressed_the_screen_says_what_the_hub_will_have() {
+    const KEYS: [&str; 14] = [
+        "1",
+        "2",
+        "3",
+        "w",
+        "A",
+        "y",
+        "y",
+        "⏎",
+        "⏎",
+        "⎋",
+        "n",
+        "Yes, merge",
+        " — so",
+        "o",
+    ];
+    let (mut yes, mut no, mut marked) = (0, 0, 0);
+    let mut seed = 2898_u32;
+    let mut any = |of: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize % of
+    };
+    for round in 0..12 {
+        let hub = Real::new().await;
+        for n in 0..6 {
+            let merges: &[(u64, &str)] = match n % 3 {
+                0 => &[],
+                1 => &[(7, HEAD)],
+                _ => &[(7, HEAD), (8, OTHER)],
+            };
+            let at = any(2);
+            let question = format!("Merge acme/shop#7 and acme/shop#8, part {n}?");
+            hub[0].raise(&question, &OPTIONS, OPTIONS[at], merges).await;
+        }
+        let mut app = App::new();
+        refresh(&mut app, &hub).await;
+        for _ in 0..300 {
+            typed(&mut app, &hub, KEYS[any(KEYS.len())]).await;
+            let shown = screen(&app, &hub, SIZES[0]);
+            let Some((ask, text, _)) = question::sending(&app) else {
+                continue;
+            };
+            assert!(shown.contains("Sending to"), "{shown}");
+            // Back to the line `y` was pressed on.
+            question::answered(&mut app, Err(anyhow::anyhow!("not yet")));
+            let o = app.open.as_mut().unwrap();
+            let has_mark = o.item.ask.merge_yes.is_some();
+            if matches!(o.step, question::Step::Writing(_)) {
+                typed(&mut app, &hub, "⏎").await;
+            } else {
+                let at = OPTIONS.iter().position(|o| *o == text).unwrap();
+                typed(&mut app, &hub, &(at + 1).to_string()).await;
+            }
+            let asked = screen(&app, &hub, SIZES[0]);
+            let says = asked.contains("y approve");
+            assert_eq!(
+                says,
+                asked.contains("Approve the merge") || asked.contains("Approve, and tell")
+            );
+            typed(&mut app, &hub, "y").await;
+            sent(&mut app, &hub).await;
+            let (answer, approves) = hub[0].record(&ask).await.unwrap();
+            assert_eq!((&answer, approves), (&text, says), "round {round}\n{asked}");
+            marked += usize::from(has_mark);
+            if approves { yes += 1 } else { no += 1 }
+        }
+    }
+    assert!(yes > 5 && no > 5 && marked > 10, "{yes} {no} {marked}");
+}

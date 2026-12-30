@@ -191,7 +191,7 @@ fn fetch_pr_head(tree: &Path, number: u64) {
 pub(crate) struct Ownership {
     pub state: State,
     /// Each other instance that has a fleet, by name; an `Err` could not be read.
-    others: Result<Vec<(String, Result<State>)>>,
+    others: Others,
     /// The extra trees any instance attributes to an agent.
     attribution: Result<crate::sweep::Attribution>,
     /// The checkout of every connected repository, of any instance.
@@ -201,7 +201,7 @@ pub(crate) struct Ownership {
 impl Ownership {
     pub(crate) fn new(
         state: State,
-        others: Result<Vec<(String, Result<State>)>>,
+        others: Others,
         attribution: Result<crate::sweep::Attribution>,
         checkouts: Result<Vec<PathBuf>>,
     ) -> Self {
@@ -382,13 +382,35 @@ fn lock_yields(own: &Ownership, reason: &str) -> bool {
     let Some(agent) = crate::treelock::agent_of(reason) else {
         return false;
     };
-    !own.state.agents.contains_key(agent)
-        && (knows(&own.state, agent)
-            || own.others.as_ref().is_ok_and(|others| {
+    !up_in_any_fleet(&own.state, &own.others, agent)
+}
+
+/// The state of each other fleet on this machine, by name; an `Err` could not be read.
+pub(crate) type Others = Result<Vec<(String, Result<State>)>>;
+
+/// Whether `agent` is up in this fleet or another on this machine. One that this fleet knows and
+/// that is down is not; for any other a fleet that cannot be read counts as one it is up in.
+pub(crate) fn up_in_any_fleet(own: &State, others: &Others, agent: &str) -> bool {
+    own.agents.contains_key(agent)
+        || !knows(own, agent)
+            && !others.as_ref().is_ok_and(|others| {
                 others
                     .iter()
                     .all(|(_, s)| s.as_ref().is_ok_and(|s| !s.agents.contains_key(agent)))
-            }))
+            })
+}
+
+/// Whether the lock on one of `trees` is for an agent that only another fleet's state can tell
+/// of: then `up_in_any_fleet` needs the `others`, which take a while to read.
+pub(crate) fn asks_other_fleets<'a>(own: &State, trees: impl Iterator<Item = &'a str>) -> bool {
+    let of = |tree: &str| crate::lockowner::owner_of(Path::new(tree), |a| knows(own, a));
+    let mut trees = trees;
+    trees.any(|t| {
+        matches!(
+            of(t),
+            Some(crate::lockowner::Owner::Fleet { up: false, .. })
+        )
+    })
 }
 
 /// What keeps a locked worktree. A lock whose reason names a pid that is gone (Claude Code locks

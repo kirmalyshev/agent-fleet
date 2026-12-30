@@ -2188,8 +2188,8 @@ mod tests {
         }
     }
 
-    /// Whether the call is refused in a main checkout, and in a linked worktree. `MAIN` and `WT`
-    /// in the line are their folders.
+    /// Whether the call is refused in a main checkout, and in a linked worktree. `{MAIN}` and
+    /// `{WT}` in the line are their folders.
     fn refused_in(line: &str) -> (bool, bool) {
         let root = tempfile::tempdir().unwrap();
         let (main, wt) = (root.path().join("main"), root.path().join("wt"));
@@ -2197,8 +2197,8 @@ mod tests {
         std::fs::create_dir(&wt).unwrap();
         std::fs::write(wt.join(".git"), "gitdir: /somewhere/worktrees/wt").unwrap();
         let line = line
-            .replace("MAIN", main.to_str().unwrap())
-            .replace("WT", wt.to_str().unwrap());
+            .replace("{MAIN}", main.to_str().unwrap())
+            .replace("{WT}", wt.to_str().unwrap());
         let refused = |cwd: &Path| {
             let call =
                 json!({ "tool_name": "Bash", "tool_input": { "command": line }, "cwd": cwd });
@@ -2211,60 +2211,60 @@ mod tests {
     #[test]
     fn a_later_cd_does_not_move_a_switch_with_a_comment() {
         for line in [
-            "cd WT; git switch b # note\ncd MAIN",
-            "cd WT; git switch b # note\ncd MAIN # back",
-            "cd WT && git switch b # it's\ncd MAIN\n# it's",
-            "sh -c 'cd WT; git switch b # note\ncd MAIN'",
-            "cd WT; env -S 'git switch b' # note\ncd MAIN",
+            "cd {WT}; git switch b # note\ncd {MAIN}",
+            "cd {WT}; git switch b # note\ncd {MAIN} # back",
+            "cd {WT} && git switch b # it's\ncd {MAIN}\n# it's",
+            "sh -c 'cd {WT}; git switch b # note\ncd {MAIN}'",
+            "cd {WT}; env -S 'git switch b' # note\ncd {MAIN}",
         ] {
             assert_eq!(refused_in(line), (false, false), "{line:?}");
         }
         // From the worktree itself; in the main checkout the switch is refused as ever.
-        let line = "git switch b # note\ncd MAIN";
+        let line = "git switch b # note\ncd {MAIN}";
         assert_eq!(refused_in(line), (true, false));
     }
 
     #[test]
     fn a_switch_some_mix_of_readings_puts_in_the_main_checkout_is_refused() {
         for line in [
-            "cd MAIN; git switch b # note",
-            "cd MAIN # note\ngit switch b # note",
-            "cd WT # note\ncd MAIN\ngit switch b # note\ncd WT",
-            "sh -c 'cd MAIN # it is\ngit switch b # note'",
+            "cd {MAIN}; git switch b # note",
+            "cd {MAIN} # note\ngit switch b # note",
+            "cd {WT} # note\ncd {MAIN}\ngit switch b # note\ncd {WT}",
+            "sh -c 'cd {MAIN} # it is\ngit switch b # note'",
             // No one reading has both the `cd` and the switch.
-            "x=${y%% #*}; cd MAIN\n{ ls; }# don't\ngit switch b # it's",
-            "# don't\ncd MAIN\nls # it's\nx=\"$(echo \"a # b\")\"; git switch b",
+            "x=${y%% #*}; cd {MAIN}\n{ ls; }# don't\ngit switch b # it's",
+            "# don't\ncd {MAIN}\nls # it's\nx=\"$(echo \"a # b\")\"; git switch b",
             // Text that runs again, or later than it stands.
-            "while read x; do\ngit switch b # note\ncd MAIN\ndone",
-            "for x in 1 2; do git switch b # note\ncd MAIN; done",
-            "f() {\ngit switch b # note\n}\ncd MAIN\nf",
-            "f ( ) {\ngit switch b # note\n}\ncd MAIN\nf",
-            "function f {\ngit switch b # note\n}\ncd MAIN\nf",
-            "trap 'git switch b # note' EXIT\ncd MAIN\neval 'git switch b # x'",
-            "x='git switch b'; git switch b # note\ncd MAIN; ev\\al \"$x\"",
+            "while read x; do\ngit switch b # note\ncd {MAIN}\ndone",
+            "for x in 1 2; do git switch b # note\ncd {MAIN}; done",
+            "f() {\ngit switch b # note\n}\ncd {MAIN}\nf",
+            "f ( ) {\ngit switch b # note\n}\ncd {MAIN}\nf",
+            "function f {\ngit switch b # note\n}\ncd {MAIN}\nf",
+            "trap 'git switch b # note' EXIT\ncd {MAIN}\neval 'git switch b # x'",
+            "x='git switch b'; git switch b # note\ncd {MAIN}; ev\\al \"$x\"",
             // The same words twice, and each reading sees another one of them.
-            "git switch b # don't\ncd MAIN\nls # it's\nx=\"$(echo \"a # b\")\"; git switch b # don't",
+            "git switch b # don't\ncd {MAIN}\nls # it's\nx=\"$(echo \"a # b\")\"; git switch b # don't",
         ] {
             assert!(refused_in(line).1, "{line:?}");
         }
         // No reading has the last switch: it stands in what they take for a quote.
-        let line = "git switch b # note\ncd MAIN\nx=\"$(cat <<'E'\nsay \"a # b\" don't\nE\n)\" # don't\n\
+        let line = "git switch b # note\ncd {MAIN}\nx=\"$(cat <<'E'\nsay \"a # b\" don't\nE\n)\" # don't\n\
                     git switch b # say \"x";
         assert!(refused_in(line).1);
         // A `cd` before the switch that may not have moved its shell.
         for line in [
-            "sh -c 'cd WT'; git switch b # note\ncd MAIN",
-            "(cd WT); git switch b # note\ncd MAIN",
-            "cd WT | cat; git switch b # note\ncd MAIN",
-            "cd WT & git switch b # note\ncd MAIN",
-            "false && cd WT; git switch b # note\ncd MAIN",
-            "true || cd WT; git switch b # note\ncd MAIN",
-            "if false; then cd WT; fi; git switch b # note\ncd MAIN",
+            "sh -c 'cd {WT}'; git switch b # note\ncd {MAIN}",
+            "(cd {WT}); git switch b # note\ncd {MAIN}",
+            "cd {WT} | cat; git switch b # note\ncd {MAIN}",
+            "cd {WT} & git switch b # note\ncd {MAIN}",
+            "false && cd {WT}; git switch b # note\ncd {MAIN}",
+            "true || cd {WT}; git switch b # note\ncd {MAIN}",
+            "if false; then cd {WT}; fi; git switch b # note\ncd {MAIN}",
         ] {
             assert!(refused_in(line).0, "{line:?}");
         }
         // The first of these readings has it right, and passes; the last one misses the `cd`.
-        let line = "# don't\ncd WT\n# it's\ngit switch b";
+        let line = "# don't\ncd {WT}\n# it's\ngit switch b";
         assert_eq!(refused_in(line), (false, false));
     }
 
@@ -2318,10 +2318,13 @@ mod tests {
             (false, false)
         );
         // A `cd` in there is another process's.
-        assert_eq!(refused_in("env -S 'cd WT'; git switch b"), (true, false));
-        assert_eq!(refused_in("env -S 'cd MAIN'; git switch b"), (true, false));
+        assert_eq!(refused_in("env -S 'cd {WT}'; git switch b"), (true, false));
         assert_eq!(
-            refused_in("env -S 'sh -c \"cd WT; git switch b\"'"),
+            refused_in("env -S 'cd {MAIN}'; git switch b"),
+            (true, false)
+        );
+        assert_eq!(
+            refused_in("env -S 'sh -c \"cd {WT}; git switch b\"'"),
             (false, false)
         );
         within(20, || {

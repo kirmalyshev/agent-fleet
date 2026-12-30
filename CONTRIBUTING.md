@@ -135,6 +135,7 @@ installers goes there.
 | `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised, the broadcast loop window (`LOOP_WINDOW`). |
 | `src/state/merge_card.rs` | Which card asks the operator's yes to a merge, to which pull requests and heads, and which answer is that yes (#2898): one rule for the merge, the hub and `ask`. |
 | `src/state/chase.rs` | The tables of a tell that waits for an answer: how far it got (`TellPhase`) and how far the reminding got (`Chase`), used by the next two. |
+| `src/state/closing.rs` | The reducer's closing words of a lead (#3004): the `DONE`, `MERGED` and `INFO` that hold no finished agent once read, and the tell before them that still does. |
 | `src/state/owed.rs` | The reducer's questions between agents (#2967): what answers one, which reminders are due, and what `tell` says of the open ones. |
 | `src/state/peers.rs` | The reducer's tells across hubs (#2570): who asked whom, and which records are dropped. |
 | `src/state/prompts.rs` | The reducer's clock of an agent at its program's prompts (#2891): since its first question, over the gaps in which nothing got done, and the messages no ring brings again. |
@@ -279,6 +280,7 @@ installers goes there.
 | `src/sweep/images.rs` | The disk sweep's removal of old untagged Docker images a build left (#2473): the proof for each, and what stays is reported with its size. |
 | `src/sweep/keep.rs` | Why a sweep keeps something, as a value: its class (who hears of it), the reason its dedupe key names, and the text. |
 | `src/tree.rs` | Who owns a worktree (`owners`), and its ownership as one explicit state: `Tree`, the transition table `next` (refuses unlisted moves and late results), pure. The host's dead-tree retire and kill scan, and `dev clean`, ask it. |
+| `src/lockowner.rs` | Whose git lock a worktree carries (#2965): a person's, the fleet's own, git's unfinished one, a program's that runs or is gone, or unknown. |
 | `src/treelock.rs` | The fleet's git lock on a worktree an agent has (#1544): the host scan puts it on and takes off a gone agent's where no removal would, every removal of the fleet's lifts it after its proofs (`lift`, back on if the tree stays). |
 | `src/top.rs` | `top`: this host's process table by owner and kind (agent CLI, MCP server by name, browser, dev server, tests, build, other), resident memory summed; unowned processes last. Read locally, nothing on the wire (#245). |
 | `src/standin.rs` | A test stand-in (#1801): whether a tmux tree in an agent's own scratch is proven that agent's, so `kill` and `retire` may end what goes by an agent's name; read from the processes, again before each signal. Linux only. |
@@ -372,6 +374,7 @@ installers goes there.
 | `src/prs.rs` | `dev agents` and `dev prs`: open PRs, their health, and the agents on them. |
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |
 | `src/update.rs` | `self-update`: the host pulls its clone, rebuilds and restarts. |
+| `src/update/hold.rs` | What holds back the update a host on `main` would ask itself for (#3019): the hour after the last one, merges, tells, and where that time is kept. |
 | `src/release.rs` | What the next release is: its commit, number and notes (`release --plan`). |
 | `src/version.rs` | The version a binary carries and how versions compare; `build.rs` compiles it too. |
 | `src/ui.rs` | Text views. |
