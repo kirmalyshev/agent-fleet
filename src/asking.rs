@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::event::{AgentState, Level};
 use crate::program::Program;
-use crate::state::{ASKS_REF, EpisodeCause, State};
+use crate::state::{EpisodeCause, State};
 
 /// The prompts of one agent life that are too many when they fall within [`WINDOW`].
 pub(crate) const TIMES: usize = 3;
@@ -62,7 +62,7 @@ pub(crate) fn too_often(s: &State, id: &str, now: DateTime<Utc>) -> Option<Asks>
     }
     let times = times(s, id, now);
     let program = a.kind.as_deref().and_then(Program::of);
-    let cause = s.episodes.get(id).map(|e| e.cause.clone());
+    let cause = s.episodes.get(id).map(|e| e.cause);
     let permission = match cause {
         Some(EpisodeCause::Permission) => true,
         Some(_) => false,
@@ -85,6 +85,7 @@ pub(crate) fn too_often(s: &State, id: &str, now: DateTime<Utc>) -> Option<Asks>
 mod tests {
     use super::*;
     use crate::event::{AgentSignal, Event, Known};
+    use crate::state::ASKS_REF;
     use crate::state::prompts_tests::{A, LEAD, at, case, state, t0};
 
     fn signal(secs: i64, signal: &str, tool: Option<&str>) -> Event {
