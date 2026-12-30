@@ -377,7 +377,7 @@ installers goes there.
 | `src/lead_advice.rs` | `leads` (#2009): each lead's load and status by the `[lead_limits]`, which lead new work goes to, which is not needed, and the advice on one over its limits. Pure; it starts nobody. |
 | `src/lead_advice/offers.rs` | #2576: which task nobody holds each lead that was free for 30 min could be given, and why; how many are too old to offer. Pure. |
 | `src/lead_watch.rs` | The host's pass that tells the coordinator and an overloaded lead each new advice on it, once until it has been inside its limits for 6 h, from the root coordinator's host; `lead_advice.json` in the data dir says what was said. It also tells the coordinator of work for a free lead, once per free stretch (`lead_offers.json`). |
-| `src/asking.rs` | The rule for an agent that keeps asking for permissions (#2894): which prompts count, and when they are too many. |
+| `src/asking.rs` | The rule for an agent that keeps asking for permissions (#2894): which prompts count, and when they are too many; and whether a question form is one its agent declared it waits at (#3035). |
 | `src/battery.rs` | The host's watch of its battery (#2472): the root coordinator is told once at 20%, once at 10%, and once when AC is back. |
 | `src/load_watch.rs` | The host's pass for the HIGH LOAD warning (#2367): while a heavy job runs, a minute of high load with memory short (or of very high load) is told to the job's owner and the root coordinator, once per job, with its processes. |
 | `src/worktree.rs` | `dev ls` and `dev clean`: every connected repo's worktrees and finished branches. Also `idle_tree`, the one rule for removing a linked tree nobody owns (#1229), which the host's disk sweep shares. |

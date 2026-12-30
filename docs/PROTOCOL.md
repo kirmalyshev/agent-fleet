@@ -1308,7 +1308,12 @@ nor inverse), nor while that read fails. After 10 minutes the recipient's lead i
 above it (the coordinator) is put into the operator's Inbox instead (cause `box:<agent>@<host>`:
 who, since when, how many tells wait), and the card leaves once no tell waits or the pane takes
 tells again (before the host has listed its panes, a missing pane proves nothing). No `CARD` tell
-carries it: it would wait behind what it tells of. The same goes for a ring held by a dialog or an unreadable screen. A doorbell of the fleet left there
+carries it: it would wait behind what it tells of. The same goes for a ring held by a dialog or an unreadable screen. One dialog is told of to nobody and makes no
+card (#3035): a question form of an agent that declared its wait (`agent-fleet wait`), where the
+screen ends in a question's footer and the program said since that wait that its last prompt is a
+question: one prompt at most, and no work, since it. The tell stays held until the form closes,
+and what follows the form counts its 10 minutes from its own start. Where one of the three is missing, as in a
+tmux pane, which records no signal of its program, the lead is told as above. A doorbell of the fleet left there
 unsent, and nothing else, holds nothing. A program with no reader of its box, a box that is not on
 the screen, a read with no style in it (Orca, T3 Code) and a T3 Code chat are typed into as
 before. The nudge's `continue` looks the same way, and so does the `/exit` of a coordinator's
