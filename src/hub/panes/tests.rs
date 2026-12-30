@@ -32,6 +32,10 @@ struct Mux {
     calls: Vec<(String, Value)>,
     /// How far the pane is scrolled back, and whether `pane.scroll` is refused.
     scrolled: (u64, bool),
+    /// How many calls of a method are acted on and get no answer.
+    lost: BTreeMap<&'static str, u32>,
+    /// The pane is gone.
+    closed: bool,
 }
 
 struct Rig {
@@ -103,6 +107,9 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
                     "pane.scroll" if mux.scrolled.1 => {
                         json!({ "error": { "code": "unknown_method" } })
                     }
+                    "pane.process_info" if mux.closed => {
+                        json!({ "error": { "code": "pane_not_found" } })
+                    }
                     "pane.process_info" => {
                         json!({ "result": { "process_info": { "shell_pid": mux.cols } } })
                     }
@@ -126,7 +133,16 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
                     }
                 }
             };
-            let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
+            let is_lost = match mux.lock().unwrap().lost.get_mut(method.as_str()) {
+                Some(left @ 1..) => {
+                    *left -= 1;
+                    true
+                }
+                _ => false,
+            };
+            if !is_lost {
+                let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
+            }
         }
     });
 }
@@ -225,6 +241,8 @@ esac
         prompts: None,
         calls: Vec::new(),
         scrolled: (0, false),
+        lost: BTreeMap::new(),
+        closed: false,
     }));
     serve_mux(&sock, mux.clone());
     let mut hub = Hub::new(Store::memory().unwrap()).unwrap();
@@ -898,7 +916,7 @@ async fn an_uploaded_file_is_pasted_as_its_path_with_no_enter() {
     say(&mut socket, json!({"type": "file", "file": "../secret"})).await;
     assert_eq!(
         said(&mut socket).await,
-        json!({"type": "refused", "reason": "the hub no longer has that file"})
+        json!({"type": "refused", "reason": "the hub no longer has that file", "fate": "not_sent"})
     );
     say(&mut socket, json!({"type": "file", "file": file})).await;
     until("pasted", || !rig.calls().is_empty()).await;
@@ -1155,8 +1173,19 @@ async fn words_reach_another_machine_only_when_its_host_says_it_types() {
     assert_eq!(next(&mut host).await, Value::Null);
 }
 
-/// The next message that is not a frame: a scroll is said whenever the check finds it.
+/// The next message that is not a frame: a scroll is said whenever the check finds it. A machine
+/// too slow for a check in time says so between any two others.
 async fn said(socket: &mut Socket) -> Value {
+    loop {
+        let v = word(socket).await;
+        if v["type"] != "stale" {
+            return v;
+        }
+    }
+}
+
+/// The same with the word that the view may be old.
+async fn word(socket: &mut Socket) -> Value {
     loop {
         let v = next(socket).await;
         if v["type"] != "terminal.frame" {
@@ -1383,4 +1412,166 @@ async fn a_host_of_this_computer_under_another_name_opens_here_while_it_runs() {
             break;
         }
     }
+}
+
+impl Rig {
+    /// herdr's socket is away, as a bridge between two starts, or back: no connection is made.
+    fn away(&self, away: bool) {
+        let (here, there) = (self.dir.path().join("h.sock"), self.dir.path().join("off"));
+        let (from, to) = if away { (here, there) } else { (there, here) };
+        std::fs::rename(from, to).unwrap();
+    }
+
+    /// What was typed, a call after the other.
+    fn typed(&self) -> String {
+        let of = |(_, v): (String, Value)| match v["keys"][0].as_str() {
+            Some(key) => format!("<{key}>"),
+            None => v["text"].as_str().unwrap_or_default().to_string(),
+        };
+        self.calls().into_iter().map(of).collect()
+    }
+}
+
+/// Past everything until `n` is confirmed; a refusal on the way fails the test.
+async fn typed_up_to(socket: &mut Socket, n: u64) {
+    loop {
+        let said = said(socket).await;
+        assert_ne!(said["type"], "refused", "{said}");
+        if said["type"] == "typed" && said["n"] == n {
+            return;
+        }
+    }
+}
+
+/// #2879: a call that never reached herdr is made again, and no later key goes past it.
+#[tokio::test]
+async fn keys_typed_while_herdr_is_away_for_a_moment_arrive_once_and_in_order() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    let (mut n, mut expected) = (0, String::new());
+    for round in 0..4 {
+        // With the check's answer lost in the middle too: it types nothing, so it is asked again.
+        rig.mux.lock().unwrap().lost.insert("agent.get", round % 2);
+        for i in 0..24 {
+            match i {
+                8 => rig.away(true),
+                16 => rig.away(false),
+                _ => {}
+            }
+            n += 1;
+            let input = match i % 6 {
+                3 => json!({"type": "key", "key": "up", "n": n}),
+                5 => json!({"type": "text", "text": "\r", "n": n}),
+                _ => json!({"type": "text", "text": format!("{n},"), "n": n}),
+            };
+            expected += &match i % 6 {
+                3 => "<up>".to_string(),
+                5 => "\r".to_string(),
+                _ => format!("{n},"),
+            };
+            say(&mut socket, input).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        typed_up_to(&mut socket, n).await;
+    }
+    assert_eq!(rig.typed(), expected);
+}
+
+/// #2879: herdr typed it and only its answer was lost.
+#[tokio::test]
+async fn a_key_whose_answer_was_lost_is_typed_once_and_said_as_perhaps_arrived() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    for (n, method, input) in [
+        (
+            1,
+            "pane.send_text",
+            json!({"type": "text", "text": "a", "n": 1}),
+        ),
+        (
+            2,
+            "pane.send_input",
+            json!({"type": "paste", "text": "b", "n": 2}),
+        ),
+        (
+            3,
+            "pane.send_keys",
+            json!({"type": "key", "key": "up", "n": 3}),
+        ),
+    ] {
+        rig.mux.lock().unwrap().lost.insert(method, 1);
+        say(&mut socket, input).await;
+        let no = said(&mut socket).await;
+        assert_eq!(no["fate"], "may_have_arrived", "{no}");
+        assert_eq!((&no["from"], &no["n"]), (&json!(n), &json!(n)), "{no}");
+        assert_eq!(no["type"], "refused", "a page from before says its reason");
+    }
+    say(&mut socket, json!({"type": "text", "text": "c", "n": 4})).await;
+    typed_up_to(&mut socket, 4).await;
+    let calls = rig.calls().len();
+    assert_eq!((rig.typed().as_str(), calls), ("ab<up>c", 4));
+}
+
+/// #2879: the tries end after a second, for all that waits behind the call too.
+#[tokio::test]
+async fn with_herdr_away_every_waiting_key_is_named_as_not_sent_after_one_second() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    rig.away(true);
+    let started = Instant::now();
+    for n in 1..=60 {
+        // An Enter is a write of its own, so these are 40 writes.
+        let text = if n % 3 == 0 { "\r" } else { "x" };
+        say(&mut socket, json!({"type": "text", "text": text, "n": n})).await;
+    }
+    let mut named = Vec::new();
+    while named.last() != Some(&60) {
+        let no = said(&mut socket).await;
+        assert_eq!(
+            (&no["type"], &no["fate"]),
+            (&json!("refused"), &json!("not_sent"))
+        );
+        named.extend(no["from"].as_u64().unwrap()..=no["n"].as_u64().unwrap());
+    }
+    let took = started.elapsed();
+    assert_eq!(named, (1..=60).collect::<Vec<_>>());
+    assert!(took >= Duration::from_millis(800), "tried again: {took:?}");
+    assert!(
+        took < Duration::from_secs(4),
+        "not a second for each: {took:?}"
+    );
+    rig.away(false);
+    say(
+        &mut socket,
+        json!({"type": "text", "text": "back", "n": 61}),
+    )
+    .await;
+    typed_up_to(&mut socket, 61).await;
+    assert_eq!(rig.typed(), "back");
+}
+
+/// #2879: a check that fails says that the view may be old; only a long failure ends it.
+#[tokio::test]
+async fn a_view_outlives_a_failed_check_and_ends_when_none_is_good_or_the_pane_is_gone() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    let stale = |on| json!({"type": "stale", "on": on});
+    rig.mux.lock().unwrap().lost.insert("pane.process_info", 2);
+    assert_eq!(word(&mut socket).await, stale(true));
+    assert_eq!(word(&mut socket).await, stale(false));
+    // Away for longer than a view waits.
+    rig.away(true);
+    let since = Instant::now();
+    assert_eq!(word(&mut socket).await, stale(true));
+    assert_eq!(word(&mut socket).await["type"], "gone");
+    assert!(
+        since.elapsed() >= Duration::from_millis(900),
+        "not at the first"
+    );
+    rig.away(false);
+
+    let mut socket = rig.pane(LEAD).await;
+    rig.mux.lock().unwrap().closed = true;
+    let end = word(&mut socket).await;
+    assert_eq!(end, json!({"type": "gone", "reason": "the pane is closed"}));
 }

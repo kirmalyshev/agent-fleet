@@ -49,6 +49,19 @@ impl std::fmt::Display for NotTaken {
 
 impl std::error::Error for NotTaken {}
 
+/// Beside [`NotTaken`], of a request of which not one byte was sent: the one failure after which
+/// it may be sent again. A refusal has none, and neither has a connection that broke later.
+#[derive(Debug)]
+pub(crate) struct NotReached;
+
+impl std::fmt::Display for NotReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nothing was sent")
+    }
+}
+
+impl std::error::Error for NotReached {}
+
 impl NotTaken {
     /// The refusal's own code, never one quoted in its message. Shapes: herdr's
     /// `herdr <method>: {"code":..,"message":..}`; `orca|tmux|t3code <what>: <code>: ..`; bare `<code>: ..`.
@@ -112,8 +125,10 @@ async fn send_within(
 ) -> Result<(Value, Sub)> {
     let req = json!({ "id": "fleet", "method": method, "params": params });
     let req = format!("{req}\n").into_bytes();
-    let (stream, sent) = connect_and_write(sock, &req)
-        .map_err(|e| NotTaken(format!("connect herdr at {}: {e}", sock.display())))?;
+    let (stream, sent) = connect_and_write(sock, &req).map_err(|e| {
+        let why = format!("connect herdr at {}: {e}", sock.display());
+        anyhow::Error::new(NotReached).context(NotTaken(why))
+    })?;
     let (rd, mut wr) = stream.into_split();
     wr.write_all(&req[sent..]).await?;
     let mut lines = BufReader::new(rd).lines();

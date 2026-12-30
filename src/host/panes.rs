@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
@@ -21,8 +21,10 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::Host;
 use crate::event::AgentState;
-use crate::mux::view::{Output, View, sessions};
-use crate::pane_input::{self, Gate, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms};
+use crate::mux::view::{AGAIN, Checks, Fault, Output, View, answered, sessions};
+use crate::pane_input::{
+    self, Fate, Gate, Input, Sent, Timely, Took, Typist, beat, refused_keys, wall_ms,
+};
 use crate::remote_pane::{
     self, CONNECTED, LINK, MAX_MESSAGE, MAX_VIEWS, Muxes, Open, OrcaPanes, gone,
 };
@@ -336,7 +338,7 @@ struct Pane {
 }
 
 impl Gate for Pane {
-    async fn may(&self) -> Result<(), String> {
+    async fn may(&self) -> Result<(), Fault> {
         let dir = &self.offer.config_dir;
         if !remote_pane::typing(dir) || allowed(dir).as_deref() != Some(&self.token) {
             return Err("its owner turned typing off".into());
@@ -375,7 +377,10 @@ impl Typist for Pane {
             | Input::File { .. }
             | Input::History { .. }
             | Input::Fit { .. }
-            | Input::Release => return Took::Answer(refused("that is not done there")),
+            | Input::Release => {
+                let said = refused_keys("that is not done there", Fate::NotSent);
+                return Took::Answer(said.to_string());
+            }
         }
         let timely = Timely {
             gate: self,
@@ -390,7 +395,7 @@ impl Typist for Pane {
 /// What this side answers to the browser's words on a view that does not type.
 fn refusal(text: &str) -> Option<String> {
     let v: Value = serde_json::from_str(text).ok()?;
-    let mut said = json!({ "type": "refused", "reason": "typing is not turned on there" });
+    let mut said = refused_keys("typing is not turned on there", Fate::NotSent);
     if !v["n"].is_null() {
         said["n"] = v["n"].clone();
     }
@@ -443,10 +448,22 @@ async fn show(
     mut typing: Option<Typing>,
 ) -> Option<(String, bool)> {
     let types = typing.is_some();
-    let mut size = match target.size(remote_pane::tty_size).await {
-        Ok(s) => s,
-        Err(why) => return Some((why, true)),
+    let mut checks = Checks::default();
+    let mut size = loop {
+        let asked = Instant::now();
+        match checks.heard(asked, target.size(remote_pane::tty_size).await) {
+            Ok(Some(size)) => break size,
+            Ok(None) => tokio::time::sleep(AGAIN).await,
+            Err(why) => return Some((why, true)),
+        }
     };
+    let look = async |wait: Duration| {
+        tokio::time::sleep(wait).await;
+        target.occupied(Some(name)).await?;
+        target.size(remote_pane::tty_size).await
+    };
+    // The check under way, apart from the frames: a slow one holds none back.
+    let mut asking = None;
     let mut check = tokio::time::interval(CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = tokio::time::Instant::now();
@@ -486,22 +503,30 @@ async fn show(
                     if replaced {
                         return Some(("the agent is down or was replaced".into(), true));
                     }
-                    if let Err(why) = target.occupied(Some(name)).await {
-                        return Some((why, true));
+                    let (asked, _) =
+                        asking.get_or_insert_with(|| (Instant::now(), Box::pin(look(Duration::ZERO))));
+                    if let Some(word) = checks.word(Some(*asked)) {
+                        send(socket, word).await?;
                     }
-                    match target.size(remote_pane::tty_size).await {
-                        Ok(now) if now != size => {
-                            size = now;
-                            if let Some(word) = target.back_word(&mut said_back) {
-                                send(socket, word).await?;
-                            }
-                            break;
-                        }
-                        Ok(_) => {}
+                }
+                (asked, got) = answered(&mut asking) => {
+                    asking = None;
+                    let now = match checks.heard(asked, got) {
+                        Ok(now) => now,
                         Err(why) => return Some((why, true)),
+                    };
+                    if now.is_none() {
+                        asking = Some((Instant::now(), Box::pin(look(AGAIN))));
+                    }
+                    if let Some(word) = checks.word(None) {
+                        send(socket, word).await?;
                     }
                     if let Some(word) = target.back_word(&mut said_back) {
                         send(socket, word).await?;
+                    }
+                    if let Some(now) = now.filter(|now| *now != size) {
+                        size = now;
+                        break;
                     }
                 }
                 Some(said) = async { typing.as_mut()?.answers.recv().await } => {

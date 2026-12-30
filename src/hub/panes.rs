@@ -28,7 +28,7 @@ use super::{Scope, Shared, Tokens, error, operator_only, reject};
 use crate::event::AgentState;
 use crate::event::Level;
 use crate::mux::ORCA_BIN;
-use crate::mux::view::{Fit, Output, View, sessions};
+use crate::mux::view::{AGAIN, Checks, Fault, Fit, Output, View, answered, sessions};
 use crate::pane_input::{self, Gate, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms};
 use crate::program::Program;
 use crate::remote_pane::{Muxes, OrcaPanes, WHO_READS, find, tty_size};
@@ -378,9 +378,9 @@ fn replaced(hub: &Shared, seat: &Seat) -> Option<String> {
 
 /// Refused unless the fold still has this agent in this pane and the multiplexer still sees it
 /// running there: text must never reach a shell or a new occupant.
-async fn still_there(hub: &Shared, seat: &Seat, target: &View) -> Result<(), String> {
+async fn still_there(hub: &Shared, seat: &Seat, target: &View) -> Result<(), Fault> {
     if let Some(why) = replaced(hub, seat).or_else(|| no_longer_here(hub, seat)) {
-        return Err(why);
+        return Err(why.into());
     }
     target
         .occupied(session_and_name(&seat.agent).map(|(_, n)| n))
@@ -536,7 +536,7 @@ struct Own {
 }
 
 impl Gate for Own {
-    async fn may(&self) -> Result<(), String> {
+    async fn may(&self) -> Result<(), Fault> {
         still_there(&self.hub, &self.seat, &self.target).await
     }
 
@@ -568,7 +568,7 @@ impl Typist for Own {
                     let _ = self.sizes.send(Size::Fit(cols, rows)).await;
                     Took::Quiet
                 }
-                Err(why) => Took::Answer(refused(&why)),
+                Err(fault) => Took::Answer(refused(&fault.why)),
             },
             Input::Probe => Took::Quiet,
             typed => {
@@ -606,10 +606,21 @@ async fn show(
     resize: &mut mpsc::Receiver<Size>,
     heard: &Mutex<Instant>,
 ) -> Option<String> {
-    let mut size = match target.size(local.size).await {
-        Ok(s) => s,
-        Err(why) => return Some(why),
+    let mut checks = Checks::default();
+    let mut size = loop {
+        let asked = Instant::now();
+        match checks.heard(asked, target.size(local.size).await) {
+            Ok(Some(size)) => break size,
+            Ok(None) => tokio::time::sleep(AGAIN).await,
+            Err(why) => return Some(why),
+        }
     };
+    let look = async |wait: Duration| {
+        tokio::time::sleep(wait).await;
+        target.size(local.size).await
+    };
+    // The check under way, apart from the frames: a slow one holds none back.
+    let mut asking = None;
     let mut check = tokio::time::interval(CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ping = tokio::time::interval_at((Instant::now() + local.ping).into(), local.ping);
@@ -669,15 +680,30 @@ async fn show(
                     if let Some(why) = replaced(hub, seat).or_else(|| no_longer_here(hub, seat)) {
                         return Some(why);
                     }
-                    match target.size(local.size).await {
-                        Ok(now) if now != size => {
-                            size = now;
-                            break;
-                        }
-                        Ok(_) => {}
+                    let (asked, _) = asking.get_or_insert_with(|| {
+                        (Instant::now(), Box::pin(look(Duration::ZERO)))
+                    });
+                    if let Some(word) = checks.word(Some(*asked)) {
+                        send(word).await?;
+                    }
+                }
+                (asked, got) = answered(&mut asking) => {
+                    asking = None;
+                    let now = match checks.heard(asked, got) {
+                        Ok(now) => now,
                         Err(why) => return Some(why),
+                    };
+                    if now.is_none() {
+                        asking = Some((Instant::now(), Box::pin(look(AGAIN))));
+                    }
+                    if let Some(word) = checks.word(None) {
+                        send(word).await?;
                     }
                     tell_back(&mut said_back).await?;
+                    if let Some(now) = now.filter(|now| *now != size) {
+                        size = now;
+                        break;
+                    }
                 }
                 // A phone that left the network sends no close, and a still pane writes nothing.
                 _ = ping.tick() => {

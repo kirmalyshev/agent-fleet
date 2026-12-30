@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, Split};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use super::{OPT_FLEET, OPT_NAME, Tmux, agent_proc, key_name, scrubbed, still_under};
-use crate::mux::view::{DETACHED, Fit, Held, Output, base64};
+use crate::mux::view::{DETACHED, Fault, Fit, Held, Output, Proof, base64};
 
 /// Runs a control client until the hub's pipe closes, then ends it: it can outlive its closed
 /// pipes while output waits in it. A tmux client hands its stdin to the server, which makes it
@@ -95,12 +95,12 @@ impl Row {
 
 /// The pane's row, from the session's own list: tmux answers some `-t` at a gone pane with
 /// nothing, not an error. A row without the fleet's mark or the agent's name is refused.
-async fn row(tmux: &Tmux, pane: &str, name: &str) -> Result<Row, String> {
+async fn row(tmux: &Tmux, pane: &str, name: &str) -> Result<Row, Fault> {
     let target = tmux.target();
     let list = tmux
         .run(&["list-panes", "-s", "-t", &target, "-F", ROW_FMT])
         .await
-        .map_err(|_| "no such session on the fleet's tmux server".to_string())?;
+        .map_err(|e| Fault::of_check(&e, "tmux", "no such session on the fleet's tmux server"))?;
     let row = list
         .lines()
         .filter_map(Row::parse)
@@ -110,12 +110,10 @@ async fn row(tmux: &Tmux, pane: &str, name: &str) -> Result<Row, String> {
         return Err("the pane's program has exited".into());
     }
     if !row.fleet {
-        return Err(format!(
-            "its window is not the fleet's: it has no {OPT_FLEET} mark"
-        ));
+        return Err(format!("its window is not the fleet's: it has no {OPT_FLEET} mark").into());
     }
     if row.name != name {
-        return Err(format!("the pane's {OPT_NAME} is not this agent"));
+        return Err(format!("the pane's {OPT_NAME} is not this agent").into());
     }
     Ok(row)
 }
@@ -199,7 +197,7 @@ impl View {
         })
     }
 
-    async fn row(&self) -> Result<Row, String> {
+    async fn row(&self) -> Result<Row, Fault> {
         let row = row(&self.tmux, &self.pane, &self.name).await?;
         if (row.server, row.pid) != (self.server, self.pid) {
             return Err("the pane was replaced".into());
@@ -207,7 +205,7 @@ impl View {
         Ok(row)
     }
 
-    pub(crate) async fn occupied(&self) -> Result<(), String> {
+    pub(crate) async fn occupied(&self) -> Result<(), Fault> {
         let row = self.row().await?;
         // Keys would run copy mode's commands, not reach the agent.
         if row.in_mode {
@@ -224,13 +222,13 @@ impl View {
         let table = table
             .ok()
             .and_then(Result::ok)
-            .ok_or("the processes cannot be read")?;
+            .ok_or_else(|| Fault::new(Proof::Unsure, "the processes cannot be read"))?;
         let (agent, _) = agent_proc(&table, row.pid).ok_or("the agent left the pane")?;
         self.agent.store(agent, Ordering::Relaxed);
         Ok(())
     }
 
-    pub(crate) async fn size(&self) -> Result<(u16, u16), String> {
+    pub(crate) async fn size(&self) -> Result<(u16, u16), Fault> {
         self.row().await.map(|r| r.pane)
     }
 
@@ -313,7 +311,7 @@ impl View {
 
     /// `text` into the pane byte for byte, through a paste buffer of this call's own: no
     /// command line holds it, and tmux reads nothing in it.
-    async fn send(&self, text: &str, bracketed: bool) -> Result<(), String> {
+    async fn send(&self, text: &str, bracketed: bool) -> Result<(), Fault> {
         static BUFFERS: AtomicU64 = AtomicU64::new(0);
         if text.is_empty() {
             return Ok(());
@@ -333,29 +331,29 @@ impl View {
         if self.can.verbatim_paste {
             paste.push("-S");
         }
-        if self.tmux.run_then(&load, &paste, Some(text)).await.is_err() {
+        if let Err(e) = self.tmux.run_then(&load, &paste, Some(text)).await {
             // What was typed must not stay in the server.
             let _ = self.tmux.run(&["delete-buffer", "-b", &buf]).await;
-            return Err("tmux did not take the input".into());
+            return Err(Fault::of_write(&e, "tmux"));
         }
         Ok(())
     }
 
-    pub(crate) async fn text(&self, text: &str) -> Result<(), String> {
+    pub(crate) async fn text(&self, text: &str) -> Result<(), Fault> {
         self.send(text, false).await
     }
 
-    pub(crate) async fn paste(&self, text: &str) -> Result<(), String> {
+    pub(crate) async fn paste(&self, text: &str) -> Result<(), Fault> {
         self.send(text, true).await
     }
 
-    pub(crate) async fn key(&self, key: &str) -> Result<(), String> {
+    pub(crate) async fn key(&self, key: &str) -> Result<(), Fault> {
         let key = key_name(key).map_err(|_| "tmux has no such key")?;
         self.tmux
             .run(&["send-keys", "-t", &self.pane, &key])
             .await
             .map(|_| ())
-            .map_err(|_| "tmux did not take the input".into())
+            .map_err(|e| Fault::of_write(&e, "tmux"))
     }
 
     pub(crate) async fn history(&self, lines: u32) -> Result<String, String> {
