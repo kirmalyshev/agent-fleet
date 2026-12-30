@@ -2045,7 +2045,9 @@ impl Hub {
                 AskState::Answered(a)
                     if a.acked.is_none()
                         && host_of(&a.ask).is_none()
-                        && !(a.by.is_none() && a.answer.starts_with(SENT_BACK_FOR)) =>
+                        && !(a.by.is_none()
+                            && a.avoidable == Some(true)
+                            && a.answer.starts_with(SENT_BACK_FOR)) =>
                 {
                     Some((ask, a))
                 }
@@ -9450,6 +9452,16 @@ console.log("ok");
         h.answer(&card, "b", false, Some(SENT_BACK)).unwrap();
         let record = h.state.asks[&passed].answered().unwrap();
         assert_eq!((record.answer.as_str(), record.avoidable), ("b", None));
+        // The same beginning typed by a person is an answer like any other: it is handed on.
+        let typed = "Sent back: by courier";
+        h.answer(&card, typed, false, Some("b")).unwrap();
+        let root = "agent:h/s/root";
+        lead_asks(&mut h, root, Level::RootCoordinator);
+        agent_up(&mut h, root);
+        h.hand_on(chrono::Utc::now() + HAND_ON + secs(1));
+        let handed = told_to(&h, root);
+        let relayed = handed.iter().filter(|(_, t)| t.contains("passed on by"));
+        assert_eq!(relayed.count(), 1, "{handed:?}");
     }
 
     /// #2881: the order to decide is acted on and handed on, and reading it acks no card.
