@@ -4555,42 +4555,6 @@ mod tests {
         assert_eq!(kept, ["unproven: 1 unreadable process of this uid"]);
     }
 
-    #[tokio::test]
-    async fn a_lost_agents_clean_tree_waits_a_day_and_then_goes() {
-        for (down_h, goes) in [(2, false), (25, true)] {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().canonicalize().unwrap();
-            let host = dead_host(dir.path(), crate::sweep::roomy_fs).await;
-            let t = down_agents_tree(&host, &root, "gone", "gone from herdr", down_h);
-            let kept = dead_pass(&host, std::slice::from_ref(&t), false).await;
-            match goes {
-                true => assert!(went(&t.1, &kept), "{down_h} h: {kept:?}"),
-                false => assert!(t.1.exists(), "{down_h} h: {kept:?}"),
-            }
-        }
-    }
-
-    /// Under the floor nothing of a lost agent is stashed: a dirty tree stays as it is. The
-    /// closed one is the control, whose work is written out.
-    #[tokio::test]
-    async fn under_the_floor_a_lost_agents_dirty_tree_stays_and_is_not_stashed() {
-        for (reason, lost) in [("gone from herdr", true), ("pane closed", false)] {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().canonicalize().unwrap();
-            let host = dead_host(dir.path(), full_fs).await;
-            let t = down_agents_tree(&host, &root, "dirty", reason, 2);
-            std::fs::write(t.1.join("new.txt"), "uncommitted\n").unwrap();
-            let kept = dead_pass(&host, std::slice::from_ref(&t), true).await;
-            if lost {
-                assert!(t.1.join("new.txt").exists(), "{kept:?}");
-                assert_eq!(patches(&root), Vec::<PathBuf>::new(), "{kept:?}");
-            } else {
-                assert!(went(&t.1, &kept), "{kept:?}");
-                assert!(!t.1.exists() == !patches(&root).is_empty(), "{kept:?}");
-            }
-        }
-    }
-
     /// #2957: `setup` says that an ended agent's uncommitted changes are saved as a patch first.
     /// New files are in it; with no patch written, or a person's own lock, the tree stays.
     #[tokio::test]
@@ -4639,6 +4603,42 @@ mod tests {
             };
             assert_eq!(std::fs::read_to_string(new).unwrap(), "never added\n");
             assert!(kept.iter().any(|w| w.contains(why)), "{case}: {kept:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_agents_clean_tree_waits_a_day_and_then_goes() {
+        for (down_h, goes) in [(2, false), (25, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let host = dead_host(dir.path(), crate::sweep::roomy_fs).await;
+            let t = down_agents_tree(&host, &root, "gone", "gone from herdr", down_h);
+            let kept = dead_pass(&host, std::slice::from_ref(&t), false).await;
+            match goes {
+                true => assert!(went(&t.1, &kept), "{down_h} h: {kept:?}"),
+                false => assert!(t.1.exists(), "{down_h} h: {kept:?}"),
+            }
+        }
+    }
+
+    /// Under the floor nothing of a lost agent is stashed: a dirty tree stays as it is. The
+    /// closed one is the control, whose work is written out.
+    #[tokio::test]
+    async fn under_the_floor_a_lost_agents_dirty_tree_stays_and_is_not_stashed() {
+        for (reason, lost) in [("gone from herdr", true), ("pane closed", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let host = dead_host(dir.path(), full_fs).await;
+            let t = down_agents_tree(&host, &root, "dirty", reason, 2);
+            std::fs::write(t.1.join("new.txt"), "uncommitted\n").unwrap();
+            let kept = dead_pass(&host, std::slice::from_ref(&t), true).await;
+            if lost {
+                assert!(t.1.join("new.txt").exists(), "{kept:?}");
+                assert_eq!(patches(&root), Vec::<PathBuf>::new(), "{kept:?}");
+            } else {
+                assert!(went(&t.1, &kept), "{kept:?}");
+                assert!(!t.1.exists() == !patches(&root).is_empty(), "{kept:?}");
+            }
         }
     }
 
