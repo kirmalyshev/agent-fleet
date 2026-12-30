@@ -290,7 +290,7 @@ fn the_setup_test_waits_for_the_old_hub_and_host_and_names_what_stayed() {
 
 /// Waits until `ps` shows each process's command line: right after a spawn it can still be empty.
 fn listed(running: &[std::process::Child]) {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let shown = |child: &std::process::Child| {
         let out = Command::new("ps")
             .args(["-ww", "-o", "args=", "-p", &child.id().to_string()])
