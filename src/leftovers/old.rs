@@ -991,7 +991,7 @@ mod tests {
         old_trees::write(dir, &asked).unwrap();
         for _ in 0..2 {
             pass(&host, true).await.unwrap();
-            assert_eq!(cards(), [id.clone()]);
+            assert_eq!(cards(), std::slice::from_ref(&id));
         }
         let Ok(Some(Card::Asked { sent: true, .. })) = old_trees::read(dir) else {
             panic!("the file does not say it was sent")
