@@ -1989,7 +1989,7 @@ others.
 
 | Tab | Shows | Keys |
 |---|---|---|
-| 1 Inbox | What waits for you, in the board's words: the questions, "Blocks work" first, then the oldest; what a goal asks (reached? new words? a wait on you, a new goal to start); the answered questions | `Enter` open a question; then `1`–`9` pick, `w` your own words, `A` approve with your words, `n` the next one, `Esc` back. What a goal asks is answered on the board: `o` |
+| 1 Inbox | What waits for you, in the board's words: the questions, "Blocks work" first, then the oldest; what a goal asks (reached? new words? a wait on you, a new goal to start); the answered questions, "Approved" for an approval | `Enter` open a question; then `1`–`9` pick, `w` your own words, `A` approve with your words, `n` the next one, `Esc` back. What a goal asks is answered on the board: `o` |
 | 2 Goals | By project, in the board's order: who leads it, tasks done, when it last moved; below, when it is reached, what waits, what is blocked, the lead's last words | `Enter` its questions, `t` its tasks, `p` its lead's pane, `L` give it to a lead (`goal give`; the leads who are up stand there and `Tab` completes them) |
 | 3 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch; below, what holds the chosen one up | `Enter` or `p` its pane, `m` send a message (`tell`), `R` set or clear its role, `H` hand it off (`handoff --to`) |
 | 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title | `Enter` or `p` its owner's pane, `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `w` / `W` add / remove a task it waits for |

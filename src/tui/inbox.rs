@@ -6,6 +6,7 @@ use crate::state::{Ask, InboxItem};
 pub(super) const BLOCKS: &str = "Blocks work";
 pub(super) const NOT_URGENT: &str = "Not urgent";
 pub(super) const ANSWERED: &str = "Answered";
+pub(super) const APPROVED: &str = "Approved";
 pub(super) const WHY_YOU: &str = "Why you: ";
 
 /// A command line of an ask (#1641) stands out under the machine it is for, and shows what a
@@ -85,8 +86,11 @@ pub(super) fn entries_of<'a>(app: &'a App, of: Option<&str>) -> Vec<Entry<'a>> {
 
 /// The board's word for where a question stands; an open one that blocks nothing has none.
 fn word(i: &InboxItem) -> &'static str {
+    // An answer pressed and not sent yet stands for the one it replaces.
+    let given = (i.pending.as_ref().map(|p| p.approve)).or(i.answer.as_ref().map(|a| a.approve));
     match i {
-        i if !is_open(i) => ANSWERED,
+        _ if given == Some(true) => APPROVED,
+        _ if given.is_some() => ANSWERED,
         i if i.blocks => BLOCKS,
         i if i.ask.not_urgent => NOT_URGENT,
         _ => "",
@@ -327,7 +331,7 @@ pub(super) fn reading(
         gap(&mut l);
         add(
             &mut l,
-            Line::raw(flat(&format!("{ANSWERED} {} ago: {answer}", age(now, at)))),
+            Line::raw(flat(&format!("{} {} ago: {answer}", word(i), age(now, at)))),
             0,
         );
     }
