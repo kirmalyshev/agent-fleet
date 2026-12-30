@@ -435,6 +435,11 @@ pub(super) fn note_chat_tried(data_dir: &Path) -> Result<()> {
     Record::change(data_dir, |r| r.chat_tried = true)
 }
 
+/// Whether a run before this one is on record. This one is, where the data dir was there.
+pub(super) fn earlier(data_dir: &Path) -> Result<bool> {
+    Ok(Record::load(data_dir)?.run.attempt > 1)
+}
+
 /// Whether what a new fleet is told once, at the end of its first good run, is still to be said.
 pub(super) fn first_end_due(data_dir: &Path) -> Result<bool> {
     Ok(Record::load(data_dir)?.first_end_due)

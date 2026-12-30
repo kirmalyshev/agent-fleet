@@ -39,7 +39,7 @@ const FILE: &str = "agent-trees.json";
 const PRESSURE_EVERY: Duration = Duration::from_secs(30 * 60);
 pub(crate) const DAILY: Duration = Duration::from_secs(24 * 3600);
 /// An orphan tree must be untouched this long.
-const TREE_IDLE: Duration = Duration::from_secs(6 * 3600);
+pub(crate) const TREE_IDLE: Duration = Duration::from_secs(6 * 3600);
 /// An orphan cargo target must be older than this.
 const TARGET_IDLE: Duration = Duration::from_secs(3600);
 const UV_LIMIT: Duration = Duration::from_secs(120);
@@ -5161,6 +5161,40 @@ mod tests {
         )
         .await;
         assert!(rep.removed.is_empty(), "{rep:?}");
+    }
+
+    /// #2957: `setup` tells a person that `git worktree lock` keeps a worktree. This sweep reads
+    /// no lock: git refuses the removal, and the fleet lifts only its own locks.
+    #[tokio::test]
+    async fn a_worktree_a_person_locked_outlives_the_orphan_sweep() {
+        let root = tmp("person-lock");
+        let scratch = root.join("claude-1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (_, tree) = repo_with_tree(&scratch, "mine", true);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&tree)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        let sweep = async || {
+            old(&tree);
+            let (none, trees) = (set(&[]), [tree.clone()]);
+            let a = Attribution::new();
+            sweep_orphans(&trees, &a, &none, &none, None, idle_probe(), no_pr).await
+        };
+        // On no branch, as the 6 hours hold for; the lock as the lines of `setup` write it.
+        git(&["checkout", "-q", "--detach"]);
+        git(&["worktree", "lock", "."]);
+        let rep = sweep().await;
+        assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
+        assert!(rep.kept[0].2.contains("locked"), "{rep:?}");
+        git(&["worktree", "unlock", "."]);
+        let rep = sweep().await;
+        assert!(!tree.exists(), "only the lock kept it: {rep:?}");
     }
 
     type Answer<'a> = Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
