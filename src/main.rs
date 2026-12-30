@@ -66,6 +66,7 @@ mod leftovers;
 mod limits;
 mod load_watch;
 mod lock;
+mod lockowner;
 mod mask;
 mod merge;
 mod mux;
@@ -1810,12 +1811,15 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let seen: std::collections::HashSet<String> =
                 f.iter().map(|x| x.subject.clone()).collect();
             f.extend(extra.into_iter().filter(|x| !seen.contains(&x.subject)));
-            f.extend(doctor::ownerless_findings(&state, &ctx.host_name()));
-            f.extend(leftovers::old::findings(
-                &state,
-                &ctx.host_name(),
-                &ctx.paths.dir,
-            ));
+            let host = ctx.host_name();
+            let trees = doctor::ownerless(&state, &host).into_iter();
+            let mut trees = trees.map(|(_, w)| w.state.path.as_str());
+            let others = match worktree::asks_other_fleets(&state, &mut trees) {
+                true => tui::Fleet::other_states(&ctx).await,
+                false => Ok(Vec::new()),
+            };
+            f.extend(doctor::ownerless_findings(&state, &host, &others));
+            f.extend(leftovers::old::findings(&state, &host, &ctx.paths.dir));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
             // the finding says "fleet bug" and offers no kill (#449).

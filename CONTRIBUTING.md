@@ -279,6 +279,7 @@ installers goes there.
 | `src/sweep/images.rs` | The disk sweep's removal of old untagged Docker images a build left (#2473): the proof for each, and what stays is reported with its size. |
 | `src/sweep/keep.rs` | Why a sweep keeps something, as a value: its class (who hears of it), the reason its dedupe key names, and the text. |
 | `src/tree.rs` | Who owns a worktree (`owners`), and its ownership as one explicit state: `Tree`, the transition table `next` (refuses unlisted moves and late results), pure. The host's dead-tree retire and kill scan, and `dev clean`, ask it. |
+| `src/lockowner.rs` | Whose git lock a worktree carries (#2965): a person's, the fleet's own, git's unfinished one, a program's that runs or is gone, or unknown. |
 | `src/treelock.rs` | The fleet's git lock on a worktree an agent has (#1544): the host scan puts it on and takes off a gone agent's where no removal would, every removal of the fleet's lifts it after its proofs (`lift`, back on if the tree stays). |
 | `src/top.rs` | `top`: this host's process table by owner and kind (agent CLI, MCP server by name, browser, dev server, tests, build, other), resident memory summed; unowned processes last. Read locally, nothing on the wire (#245). |
 | `src/standin.rs` | A test stand-in (#1801): whether a tmux tree in an agent's own scratch is proven that agent's, so `kill` and `retire` may end what goes by an agent's name; read from the processes, again before each signal. Linux only. |

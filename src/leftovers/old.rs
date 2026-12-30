@@ -579,12 +579,14 @@ mod tests {
             let own = || -> Owned<'_> {
                 Box::pin(async {
                     let none = Ok(Default::default());
-                    Some(Ownership::new(
-                        State::default(),
-                        Ok(vec![]),
-                        none,
-                        Ok(vec![]),
-                    ))
+                    let mut up = State::default();
+                    let agent = serde_json::json!({
+                        "host": "h", "kind": null, "pane": null, "state": "idle",
+                        "since": Utc::now(),
+                    });
+                    let agent = serde_json::from_value(agent).unwrap();
+                    up.agents.insert("agent:h/s/up".into(), agent);
+                    Some(Ownership::new(up, Ok(vec![]), none, Ok(vec![])))
                 })
             };
             f(&Eyes {
@@ -628,11 +630,44 @@ mod tests {
     }
 
     impl World {
-        /// The fleet's own lock, of an agent that is gone.
-        fn lock_as_ours(&self, name: &str) {
-            let reason = crate::treelock::reason("agent:h/s/gone");
-            let lock = ["worktree", "lock", "--reason", &reason, &self.path(name)];
-            git(&self.root.join("co"), &lock);
+        /// One tree for each owner a lock can have, by its name: what it stays with, `None` where
+        /// the lock says nothing against the yes.
+        fn owners() -> [(&'static str, String, Option<String>); 7] {
+            let me = std::process::id();
+            let ours = crate::treelock::reason;
+            let of = |s: &str| Some(s.to_string());
+            [
+                ("by-person", "my demo".into(), of("locked: my demo")),
+                ("by-us-down", ours("agent:h/s/gone"), None),
+                (
+                    "by-us-up",
+                    ours("agent:h/s/up"),
+                    of("locked by the fleet for agent:h/s/up"),
+                ),
+                ("by-git", "initializing".into(), of("did not finish")),
+                (
+                    "by-running",
+                    format!("claude agent a (pid {me} start 1)"),
+                    of("a program that runs"),
+                ),
+                (
+                    "by-gone",
+                    "claude agent a (pid 4000000 start 1)".into(),
+                    of("a program that is gone"),
+                ),
+                (
+                    "by-unknown",
+                    "agent-fleet: later".into(),
+                    of("cannot be told by whom: agent-fleet: later"),
+                ),
+            ]
+        }
+
+        fn lock_all(&self) {
+            for (name, reason, _) in Self::owners() {
+                let lock = ["worktree", "lock", "--reason", &reason, &self.path(name)];
+                git(&self.root.join("co"), &lock);
+            }
         }
     }
 
@@ -643,10 +678,9 @@ mod tests {
     #[tokio::test]
     async fn the_card_asks_for_every_tree_that_only_its_age_keeps() {
         let _line = since::fleet_comes_later();
-        let w = World::new(&["a", "b", "dirty", "locked", "ours", "kept", "given-up"]);
+        let w = World::new(&["a", "b", "dirty", "locked", "kept", "given-up"]);
         std::fs::write(w.root.join("dirty/new"), "x").unwrap();
         git(&w.root.join("co"), &["worktree", "lock", &w.path("locked")]);
-        w.lock_as_ours("ours");
         let mut ledger = Ledger::default();
         ledger.trees.insert(w.path("kept"), Stage::Kept);
         let up = Stage::GivenUp { at: Utc::now() };
@@ -770,9 +804,7 @@ mod tests {
     #[tokio::test]
     async fn a_tree_that_no_longer_fits_the_card_stays_and_says_why() {
         let _line = since::fleet_comes_later();
-        let all = [
-            "dirty", "unpushed", "used", "prog", "link", "anew", "locked", "ours", "fine",
-        ];
+        let all = ["dirty", "unpushed", "used", "prog", "link", "anew", "fine"];
         let w = World::new(&all);
         let asked = w.asked().await;
         let at = |name: &str| w.root.join(name);
@@ -794,9 +826,6 @@ mod tests {
         std::os::unix::fs::symlink(at("moved"), at("link")).unwrap();
         git(&co, &["worktree", "remove", &w.path("anew")]);
         git(&co, &["worktree", "add", "-q", &w.path("anew"), "anew"]);
-        let lock = ["worktree", "lock", "--reason", "mine", &w.path("locked")];
-        git(&co, &lock);
-        w.lock_as_ours("ours");
         w.say(&delete(all.len()));
         let done = w.follow(&asked).await;
         assert!(matches!(done, Card::Done { .. }), "{done:?}");
@@ -816,13 +845,44 @@ mod tests {
             ("prog", "4000000"),
             ("link", "a link to another place"),
             ("anew", "another worktree"),
-            ("locked", "locked: mine"),
-            ("ours", "locked: agent-fleet: agent:h/s/gone is up"),
         ] {
             assert!(why(name).contains(want), "{name}: {}", why(name));
         }
         let text = told("h", &asked, &done).unwrap();
         assert!(text.contains("a link to another place"), "{text}");
+    }
+
+    /// Only the fleet's own lock, of an agent that is not up, says nothing against a tree: with
+    /// any other it is on no card, and one locked since the card stays with whose lock it is.
+    #[tokio::test]
+    async fn a_lock_keeps_an_old_tree_whoever_made_it_but_our_own_of_an_agent_not_up() {
+        let _line = since::fleet_comes_later();
+        let all = World::owners().map(|(name, ..)| name);
+        let w = World::new(&all);
+        w.lock_all();
+        assert_eq!(names(&w.look().await.unwrap()), ["by-us-down"]);
+
+        let w = World::new(&all);
+        let asked = w.asked().await;
+        w.lock_all();
+        w.say(&delete(all.len()));
+        let done = w.follow(&asked).await;
+        let judged = done.judged().unwrap();
+        assert_eq!(judged.gone, [w.path("by-us-down")]);
+        for (name, _, want) in World::owners() {
+            let stayed = judged.stayed.iter().find(|s| s.path == w.path(name));
+            let why = stayed.map(|s| s.why.as_str());
+            match want {
+                Some(want) => assert!(why.unwrap().contains(&want), "{name}: {why:?}"),
+                None => assert_eq!(why, None, "{name}"),
+            }
+            assert_eq!(w.stands(&[name]), [stayed.is_some()], "{name}");
+        }
+        // The way out is a command that works as it stands.
+        let gone = w.path("by-gone");
+        let why = &judged.stayed.iter().find(|s| s.path == gone).unwrap().why;
+        let out = format!("worktree unlock {gone}`");
+        assert!(why.contains(&out), "{why}");
     }
 
     /// The host stopped after a tree went and before it was written down: the next start goes on

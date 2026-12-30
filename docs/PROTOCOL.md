@@ -2240,7 +2240,17 @@ was there to ask is asked about once somebody is. A tree in use goes on no card:
 running in it, or whose `worktree.state` changed in the last hour. A tree from before the fleet, or
 of unknown age (#2968), is asked of no agent and is on no such card. An answer to a card that still
 lists one counts: given up there, an agent may remove it for a day, and `doctor` names one that still
-stands. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up` (from another
+stands.
+A tree a person locked
+(`git worktree lock` with no reason or in free words), or one locked by a program that still runs
+or by a fleet for an agent that is up in any instance on this machine (one that cannot be read
+counts), is asked about by nobody while the lock is on (#2965), and one from before the fleet is on no card of its own then either. Every
+other lock leaves it on the card, and all but
+the fleet's own are named there: one of a program that is gone (its pid too, or that is now a process
+started after the lock), git's `initializing` of an add that broke off, and one that cannot be
+read or does not tell who made it. A tree locked while the card is open leaves with the next card
+that is due anyway; a card with only such trees is withdrawn. Any lock but the fleet's own refuses a
+give-up, the operator's too. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up` (from another
 machine with `--host <host>`, which writes `giveup.requested` and waits for the answer),
 on the tree's host: `ownerless.json` stands in for the proof that the fleet made the tree. It
 takes the operator's answer, the one asked about the tree, or the root coordinator; the tree must
@@ -2277,7 +2287,9 @@ removes; the hub cannot tell a press from the same line typed. For any other wor
 with the answer), and the board shows the card for as long as the hub has it, to change the answer. The state keeps
 this card for 30 days after its answer is read, not one: its host may be off for days. The host does it
 itself, tree by tree: it reads the answer again before each and right before the removal, and proves the
-tree again. One with another tip or time of making, used since, or whose path is a link by then, stays. While it stands in the file as
+tree again. One with another tip or time of making, used since, or whose path is a link by then, stays. So does one with any lock but the fleet's own
+of an agent that is up in no instance here (`lockowner::owner_of`); for a program that is gone the reason
+names `git worktree unlock`. Such a lock also keeps a tree off the card. While it stands in the file as
 to be removed, `retire` takes the yes too. A changed answer counts until every tree was looked at; a
 withdrawn card, or an answer the state no longer holds, ends it. When something stayed the root
 coordinator gets an `OWNERLESS` tell, `ref` the card. A file that cannot be read is no yes and raises no
@@ -2984,7 +2996,8 @@ the host re-reads it each minute.
   names). Each holds no commit that is not on a remote (stash and reflogs included), each
   checked-out one has a clean status with untracked files shown; anything unreadable keeps it. Then `git worktree remove` removes
   it, with one `--force` only when it has submodules (git refuses any such tree otherwise;
-  never two, which would also take a locked tree); a kept tree is a `kept` line with why. A sweep is due every
+  never two, which would also take a locked tree); a kept tree is a `kept` line with why, a locked
+  one `locked` with the reason of the lock, which is read before the removal (#2965). A sweep is due every
   `[sweep] every` (machine file, `<n>d` or `<n>h`, at least 1h, default 3h; a broken `[sweep]`
   keeps a day), under disk pressure at most every 30 min, and 6 h after a successful retire on
   this host (when the retired agent's trees can be idle) unless a sweep ran since, also at most

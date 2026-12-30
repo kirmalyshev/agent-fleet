@@ -19,6 +19,18 @@ pub(crate) async fn asker(ctx: &Ctx) -> Result<Actor> {
     }
 }
 
+/// What `sweep` says while it waits (#2965). A host starts the sweep at one of its scans and
+/// answers at a later one.
+fn waiting(hosts: &[String]) -> String {
+    format!(
+        "asked {}; waiting for the sweep. It often takes about {} minutes; after {} this command \
+         stops waiting and the sweep goes on.",
+        hosts.join(", "),
+        2 * crate::scan::EVERY.as_secs() / 60,
+        crate::sweep::ASK_WAIT.as_secs() / 60,
+    )
+}
+
 pub(crate) async fn sweep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let Cmd::Sweep { host } = &ctx.cli.cmd else {
         unreachable!()
@@ -48,7 +60,7 @@ pub(crate) async fn sweep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     }
     let body = Known::SweepRequested(crate::event::SweepRequested { host: host.clone() });
     let id = ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
-    eprintln!("asked {}; waiting for the sweep", hosts.join(", "));
+    eprintln!("{}", waiting(&hosts));
     let client = ctx.client()?;
     crate::sweep::wait_asked(
         || client.state(),
@@ -987,5 +999,14 @@ mod tests {
         let long = std::time::Duration::from_secs(60);
         let got = wait_giveup(state, &id, none, long).await.unwrap();
         assert_eq!(got, Some(result));
+    }
+
+    #[test]
+    fn a_sweep_says_how_long_its_answer_can_take() {
+        assert_eq!(
+            waiting(&["a".into(), "b".into()]),
+            "asked a, b; waiting for the sweep. It often takes about 10 minutes; after 20 this \
+             command stops waiting and the sweep goes on."
+        );
     }
 }
