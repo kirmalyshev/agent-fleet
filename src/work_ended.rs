@@ -32,16 +32,16 @@ const NONE: &str = "it has no task that ended";
 pub(crate) const MORE: &str = "after the last word of its lead";
 
 /// What ended the work of `id`; `Err`: nothing did, and why. `by_lead`: a lead above asks. The
-/// cleanup by itself asks more: a lead may give the next work by a tell, or have taken a task
-/// to give another one.
+/// cleanup by itself asks more: a lead may give the next work by a tell, and of a task given back
+/// that nobody holds only a lead knows that this agent's part of it is done (#3010).
 pub(crate) fn ended(s: &State, id: &str, by_lead: bool) -> Result<Ended, String> {
     if s.superseded(id).is_some() || s.tasks.values().any(|t| t.owner_or_finisher() == Some(id)) {
         return Ok(Ended::Task);
     }
     let (ended, at) = if let Some(back) = s.given_back.get(id) {
-        for (task, b) in back {
+        for task in back.keys() {
             let holder = s.tasks.get(task).and_then(|t| t.owner_or_finisher());
-            if holder.is_none() && !(by_lead && b.by_lead) {
+            if holder.is_none() && !by_lead {
                 return Err(format!("{NONE}: {task}, which it held, is nobody's now"));
             }
         }
@@ -54,6 +54,18 @@ pub(crate) fn ended(s: &State, id: &str, by_lead: bool) -> Result<Ended, String>
         return Err(format!("{NONE} {MORE}"));
     }
     Ok(ended)
+}
+
+/// The open tasks `id` gave back that nobody holds now: a lead that ends it is told them.
+pub(crate) fn nobodys<'a>(s: &'a State, id: &str) -> Vec<&'a str> {
+    let back = s.given_back.get(id).into_iter().flat_map(|b| b.keys());
+    back.filter(|task| {
+        s.tasks
+            .get(*task)
+            .is_some_and(|t| t.owner_or_finisher().is_none() && !t.state().is_terminal())
+    })
+    .map(String::as_str)
+    .collect()
 }
 
 /// The pull request of `id` that merged, and when: named by its READY, or of its spawn's branch,

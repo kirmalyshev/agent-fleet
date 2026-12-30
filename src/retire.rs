@@ -8989,9 +8989,17 @@ profile = "p"
     /// is on another branch than its spawn's, clean, as an agent leaves it for a second PR.
     #[tokio::test]
     async fn a_rules_retire_refuses_a_tree_with_commits_on_no_remote() {
-        let retire = async |rule: bool, pushed: bool| {
+        let retire = async |rule: bool, pushed: bool, gave: bool| {
             let f = fx();
-            let (s, sp) = no_hook_spawn(&f);
+            let (mut s, sp) = no_hook_spawn(&f);
+            if gave {
+                let back = crate::state::GivenBack {
+                    by_lead: false,
+                    at: chrono::Utc::now(),
+                };
+                let back = [("task:p/t".to_string(), back)].into();
+                s.given_back.insert(sp.request.agent.clone(), back);
+            }
             sh(&f.wt, &["checkout", "-qb", "late"]);
             std::fs::write(f.wt.join("new.txt"), "committed, pushed nowhere\n").unwrap();
             sh(&f.wt, &["add", "new.txt"]);
@@ -9007,13 +9015,16 @@ profile = "p"
             let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close");
             (d, closed, f.wt.exists())
         };
-        let (d, closed, there) = retire(true, false).await;
-        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
-        assert!(d.text.contains("on no remote"), "{}", d.text);
-        assert!(d.blocked.is_some(), "the lead is told");
-        assert!(!closed && there, "pane and tree stay: {}", d.text);
+        // #3010: also of an agent that gave its task up, whose lead asks with no card.
+        for gave in [false, true] {
+            let (d, closed, there) = retire(true, false, gave).await;
+            assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+            assert!(d.text.contains("on no remote"), "{}", d.text);
+            assert!(d.blocked.is_some(), "the lead is told");
+            assert!(!closed && there, "pane and tree stay: {}", d.text);
+        }
         for (rule, pushed) in [(true, true), (false, false)] {
-            let (d, closed, there) = retire(rule, pushed).await;
+            let (d, closed, there) = retire(rule, pushed, false).await;
             assert_eq!(d.outcome, RetireOutcome::Retired, "{rule}: {}", d.text);
             assert!(closed && !there, "{rule}: {}", d.text);
         }

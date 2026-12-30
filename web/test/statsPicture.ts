@@ -9,13 +9,13 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 import {appFile, boardPage} from './appFiles.ts';
-import {diskOf, fieldOf, TODAY} from './fieldFixture.ts';
+import {didOf, diskOf, fieldOf, namesOf, TODAY} from './fieldFixture.ts';
 import {BOARD} from './fixture.ts';
 import {fontAt} from './fontFiles.ts';
 
 const OUT = fileURLToPath(new URL('../../docs/images/stats.png', import.meta.url));
 const HUB = 'http://hub.invalid/';
-const answers: Record<string, unknown> = {'/board': BOARD, '/did/field': fieldOf(), '/disk': diskOf(), '/kept': []};
+const answers: Record<string, unknown> = {'/board': BOARD, '/did': didOf(), '/did/names': namesOf(), '/did/field': fieldOf(), '/disk': diskOf(), '/kept': []};
 
 const work = mkdtempSync(join(tmpdir(), 'stats-picture-'));
 const shot = join(work, 'stats.png');
