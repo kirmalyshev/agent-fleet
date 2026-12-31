@@ -11,7 +11,8 @@ pub const NAMED: usize = 20;
 pub enum Reason {
     /// `clean` exits non-zero, times out or cannot start.
     Fails,
-    /// `clean` succeeded and `left` still lists something.
+    /// `clean` succeeded and `left` still lists something; or there is a `retire` and no `clean`,
+    /// and `left` lists something (#3183).
     Leftovers,
     /// No `clean` and no `retire`, and something shows it is needed.
     Missing,

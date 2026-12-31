@@ -2596,7 +2596,7 @@ mod tests {
         }
         day(&host, &repo, &state, &mut schedule).await;
         assert_eq!(schedule.offer(cause), Some(Offer::Suspect));
-        let cards = |host: &crate::host::Host| -> Vec<(String, String)> {
+        let cards = |host: &crate::host::Host| -> Vec<(String, String, String)> {
             host.replica
                 .lock()
                 .unwrap()
@@ -2604,9 +2604,11 @@ mod tests {
                 .unwrap()
                 .iter()
                 .filter_map(|e| match &e.body {
-                    crate::event::Body::Known(Known::AskRaised(a)) => {
-                        Some((a.cause.clone()?, a.question.clone()))
-                    }
+                    crate::event::Body::Known(Known::AskRaised(a)) => Some((
+                        a.cause.clone()?,
+                        a.question.clone(),
+                        a.context.clone().unwrap_or_default(),
+                    )),
                     _ => None,
                 })
                 .collect()
@@ -2623,6 +2625,11 @@ mod tests {
                 .starts_with("o/r on h: things stay there that belong to no worktree."),
             "{}",
             raised[0].1
+        );
+        assert!(
+            raised[0].2.contains("left: - db_of_a_gone_tree"),
+            "the card names what stays: {}",
+            raised[0].2
         );
     }
 
