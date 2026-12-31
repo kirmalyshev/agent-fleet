@@ -470,7 +470,9 @@ fn a_message_has_the_numbers_the_biggest_and_what_to_do() {
         "browser 11.0 GB, cargo 2.0 GB (the fleet's), node 2.0 GB (1.5 GB of it the fleet's)",
         "together 15.2 GB of the 27.0 GB in use",
         "1 process could be read only in part",
-        "Start no new agents and no heavy work on h",
+        "Start no new agents and no heavy work on h for the next hour. Then look again with \
+         `agent-fleet top` on that machine: they may start when under 18.0 GB of memory is used, \
+         also before the message that it is over.",
         "only the operator can close",
     ] {
         assert!(text.contains(part), "{part:?} is not in: {text}");
@@ -479,10 +481,36 @@ fn a_message_has_the_numbers_the_biggest_and_what_to_do() {
     assert!(text.starts_with("MACHINE CRITICAL on h: memory"), "{text}");
     let text = said("h", What::Disk, News::Over, &calm(0), "", &[]);
     assert!(text.starts_with("MACHINE OK on h: disk"), "{text}");
-    assert!(text.contains("may start there again"), "{text}");
+    assert!(
+        text.ends_with("New agents and heavy work may start there."),
+        "{text}"
+    );
+    // Another episode is open, and the machine can be used all the same.
     let text = said("h", What::Disk, News::Over, &calm(0), "", &[What::Memory]);
-    assert!(text.contains("Still short there: memory"), "{text}");
-    assert!(!text.contains("may start"), "{text}");
+    assert!(
+        text.ends_with("New agents and heavy work may start there."),
+        "{text}"
+    );
+    let text = said(
+        "h",
+        What::Disk,
+        News::Over,
+        &deep_in_swap(0),
+        "",
+        &[What::Memory],
+    );
+    assert!(
+        text.contains("Still short there: memory. Start no new"),
+        "{text}"
+    );
+    // Two that are short: both numbers, in the units of `agent-fleet top`.
+    let both = Look {
+        load1: 40.0,
+        ..full(4 * GB)(0)
+    };
+    let text = said("h", What::Disk, News::Short, &both, "", &[What::Load]);
+    let when = "when over 10.0 GB of disk is free and the load is under 36, also";
+    assert!(text.contains(when), "{text}");
 }
 
 /// A full disk: its own words, kinds and no folder, and what the host did itself.

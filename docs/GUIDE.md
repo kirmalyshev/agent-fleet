@@ -1601,6 +1601,11 @@ those that are not the fleet's, and how much of them is; a process that could be
 is counted as such. For a full disk it has what fills it by kind, and what the host freed itself;
 what the host kept and why is in the sweep's own `DECIDE disk floor`. The host stops nothing for it.
 
+The message asks for no new agents and no heavy work there for an hour, not until it is over: a Mac
+gives its swap back late, so an episode can stay open for days after the machine can be used again.
+`agent-fleet top` on that machine prints the numbers. Work may start when over 25% of the memory
+(of 40 GB at most) and over 10 GB of the disk are free and the load is under 3 a core.
+
 What was told stands in `machine-watch.json` in the host's data folder, so a restart rings nothing
 twice. `machine-watch.log` beside it has one line of numbers every 5 minutes, for two weeks at most
 (250 KB): time, free memory, swap, load, free disk, macOS' level, Linux' percent. It is there to check

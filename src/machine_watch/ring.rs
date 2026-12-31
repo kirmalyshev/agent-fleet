@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 
-use super::{GB, GIB, Look, News, What};
+use super::{DISK_WELL, GB, GIB, LITTLE, Look, MEMORY_COUNTED, News, What};
 use crate::event::DiskReport;
 use crate::host::Freeing;
+use crate::load_watch::LOAD_PER_CORE;
 use crate::platform::MemoryWord;
 use crate::scan::{Attrib, Procs, Whose};
 use crate::state::State;
@@ -228,8 +229,40 @@ fn numbers(l: &Look) -> String {
     out.join(", ")
 }
 
+/// The memory that is to be free before work starts again: with it no rule of numbers rings.
+fn memory_wanted(l: &Look) -> u64 {
+    (l.memory_total.min(MEMORY_COUNTED) as f64 * LITTLE) as u64
+}
+
+/// When work may start again, in the numbers `agent-fleet top` prints.
+fn may_start(what: What, l: &Look) -> String {
+    match what {
+        What::Memory => format!(
+            "under {} of memory is used",
+            gib(l.memory_total.saturating_sub(memory_wanted(l)))
+        ),
+        What::Disk => format!(
+            "over {:.1} GB of disk is free",
+            l.line(DISK_WELL) as f64 / GB as f64
+        ),
+        What::Load => format!(
+            "the load is under {:.0}",
+            LOAD_PER_CORE * f64::from(l.cores)
+        ),
+    }
+}
+
+/// Whether the numbers of [`may_start`] are met now.
+fn usable(what: What, l: &Look) -> bool {
+    match what {
+        What::Memory => l.memory_free.is_some_and(|f| f > memory_wanted(l)),
+        What::Disk => l.disk_free.is_some_and(|f| f > l.line(DISK_WELL)),
+        What::Load => l.load().is_some_and(|a| a < LOAD_PER_CORE),
+    }
+}
+
 /// The whole message. `users` is a sentence with a space before it, or nothing; `open` is what
-/// else of this machine is still short.
+/// else has an episode that is not over.
 pub(super) fn said(
     host: &str,
     what: What,
@@ -240,19 +273,31 @@ pub(super) fn said(
 ) -> String {
     let thing = what.name();
     let numbers = numbers(look);
+    // An episode stays open long after the machine can be used again: what holds is the numbers.
+    let short: Vec<What> = open.iter().copied().filter(|w| !usable(*w, look)).collect();
+    let wait = |these: &[What]| {
+        let when: Vec<String> = these.iter().map(|w| may_start(*w, look)).collect();
+        format!(
+            "Start no new agents and no heavy work on {host} for the next hour. Then look again \
+             with `agent-fleet top` on that machine: they may start when {}, also before the \
+             message that it is over.",
+            when.join(" and ")
+        )
+    };
     let state = match news {
         News::Over => {
             let hours = match what {
                 What::Disk => "three hours",
                 _ => "an hour",
             };
-            let rest = match open {
-                [] => "New agents and heavy work may start there again.".to_string(),
-                open => {
-                    let open: Vec<&str> = open.iter().map(|w| w.name()).collect();
+            let rest = match short[..] {
+                [] => "New agents and heavy work may start there.".to_string(),
+                _ => {
+                    let names: Vec<&str> = short.iter().map(|w| w.name()).collect();
                     format!(
-                        "Still short there: {}; so no new agents and no heavy work yet.",
-                        open.join(" and ")
+                        "Still short there: {}. {}",
+                        names.join(" and "),
+                        wait(&short)
                     )
                 }
             };
@@ -271,8 +316,8 @@ pub(super) fn said(
         _ => "is getting short",
     };
     format!(
-        "{state} on {host}: {thing} {is}. Now: {numbers}.{users} Start no new agents and no \
-         heavy work on {host} until the message that it is over. A program that is not the \
-         fleet's only the operator can close: ask by a card. The host stopped nothing."
+        "{state} on {host}: {thing} {is}. Now: {numbers}.{users} {} A program that is not the \
+         fleet's only the operator can close: ask by a card. The host stopped nothing.",
+        wait(&[&[what], &short[..]].concat())
     )
 }
