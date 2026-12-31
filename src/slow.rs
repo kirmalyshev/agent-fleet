@@ -3840,7 +3840,7 @@ mod tests {
         assert!(!s.ask_blocks(s.asks["c3"].ask()));
         // And the one about the worktrees from before the fleet. A host of an older version knows
         // only how the cause begins.
-        let ask = crate::leftovers::old::card("h", &[]);
+        let ask = crate::leftovers::old::card(&crate::old_trees::About::Start, "h", &[]);
         assert!(ask.cause.as_ref().unwrap().starts_with("ownerless@"));
         let mut card = log.last().unwrap().clone();
         card.id = "c4".into();

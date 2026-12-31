@@ -1714,17 +1714,27 @@ impl Host {
     /// Which worktrees are the fleet's to act on by itself, read now (#3060).
     pub(crate) fn ground(&self, state: &State) -> crate::connected::Ground {
         #[cfg(not(test))]
-        let list = crate::connected::list("default");
+        let list = crate::connected_since::named("default");
         #[cfg(test)]
         let Some(list) = crate::connected::tests::pretended() else {
             return crate::connected::Ground::every();
         };
+        #[cfg(test)]
+        let list = list.map(|all| all.into_iter().map(|at| (None, at)).collect::<Vec<_>>());
         // And this host's own, a flag with no name for its repository too.
         let list = list.and_then(|mut all| {
-            all.extend(self.cfg.checkouts_now()?.into_values());
-            all.extend(self.cfg.repos.iter().map(PathBuf::from));
+            let own = self.cfg.checkouts_now()?;
+            let named = |at: &PathBuf| own.values().any(|o| o == at);
+            let flags = self.cfg.repos.iter().map(PathBuf::from);
+            all.extend(flags.filter(|at| !named(at)).map(|at| (None, at)));
+            all.extend(crate::connected_since::with_names(own));
             Ok(all)
         });
+        // Before any pass uses it: none sees a project connected and not noted.
+        #[cfg(not(test))]
+        let list = list.map(|all| crate::connected::noted(all, &self.cfg.data_dir));
+        #[cfg(test)]
+        let list = list.map(|all| all.into_iter().map(|(_, at)| at).collect());
         let here = (state.spawns.values()).filter(|s| s.request.host == self.cfg.host);
         let spawned = here.filter_map(|s| Some(scan::real(s.fleet_made()?)));
         crate::connected::Ground::new(list, spawned.collect())

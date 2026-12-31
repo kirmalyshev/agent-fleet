@@ -1394,10 +1394,21 @@ async fn folded_ahead(c: tokio::process::Command, limit: Duration) -> String {
     let took = begun.elapsed().as_secs();
     match done {
         Ok(()) => format!("update: the new program read the log ahead in {took} s"),
+        // The start says itself how much was left and how long it took.
         Err(Refusal::Definite(why) | Refusal::Retry(why)) => format!(
-            "update: the new program did not read the log ahead ({took} s), so its start is slow: {why}"
+            "update: the log was not wholly read ahead ({took} s), the start reads the rest itself: {}",
+            error_first(&why)
         ),
     }
+}
+
+/// `said` from its `Error:` line on, and what came before it after that: the first line is the one
+/// a search of the log shows.
+fn error_first(said: &str) -> String {
+    let lines: Vec<&str> = said.lines().collect();
+    let at = lines.iter().position(|l| l.starts_with("Error: "));
+    let (before, error) = lines.split_at(at.unwrap_or(0));
+    [error, before].concat().join("\n")
 }
 
 impl Io for HostIo {
@@ -5237,14 +5248,31 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
 
         let said = run("echo \"unexpected argument '--check'\" >&2; exit 2", long).await;
         assert!(
-            said.contains("did not read") && said.contains("unexpected argument"),
+            said.contains("not wholly read ahead") && said.contains("unexpected argument"),
             "{said}"
         );
+
+        // The reason stands on the first line, and nothing is said of a slow start.
+        let said = run(
+            "echo 'folded 250000 events and saved' >&2; echo 'Error: the state could not be saved' >&2; exit 1",
+            long,
+        )
+        .await;
+        let lines: Vec<_> = said.lines().collect();
+        assert!(
+            lines[0].ends_with("itself: Error: the state could not be saved"),
+            "{said}"
+        );
+        assert!(
+            lines[1].ends_with("folded 250000 events and saved"),
+            "{said}"
+        );
+        assert!(!said.contains("slow"), "{said}");
 
         let child = t.path().join("child");
         let hang = format!("sleep 600 & echo $! > '{}'; wait", child.display());
         let said = run(&hang, Duration::from_secs(1)).await;
-        assert!(said.contains("did not read"), "{said}");
+        assert!(said.contains("not wholly read ahead"), "{said}");
         let pid = std::fs::read_to_string(&child).unwrap();
         let pid: u32 = pid.trim().parse().unwrap();
         let ended = async {

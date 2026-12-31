@@ -1940,6 +1940,50 @@ async fn a_name_is_known_only_where_it_was_given() {
     assert!(!Named::on(&rig, LEAD, "p", 1, 1).await.1, "another life");
 }
 
+/// #2879: a page holds what was typed while its line was cut, and may be back before its board
+/// says that the agent was replaced. Of a pane here and of one on another computer.
+#[tokio::test]
+async fn a_page_opened_for_another_life_is_told_so_for_good_and_types_nothing() {
+    let rig = rig().await;
+    let life = |agent: &str| rig.hub.lock().unwrap().state.agents[agent].life.clone();
+    for (agent, host, pane) in [(LEAD, "h", "w1:p2"), (FAR, "elsewhere", "w9:p1")] {
+        up(&rig.hub, agent, host, pane);
+        role(&rig.hub, agent, Level::DomainLead, Some("pay"));
+        let first = life(agent);
+        let of = |life: &str| format!("{agent}&life={}", life.replace('+', "%2B"));
+        let own = of(&first);
+        let mut open = rig.open(&own, Some("shared"), None).await.unwrap();
+        assert_ne!(next(&mut open).await["type"], "gone", "{agent}: its own");
+        let down = crate::event::AgentDown {
+            agent: agent.into(),
+            reason: None,
+            session: None,
+        };
+        post(
+            &rig.hub,
+            &format!("host:{host}"),
+            ActorKind::Host,
+            Known::AgentDown(down),
+        );
+        up(&rig.hub, agent, host, pane);
+        assert_ne!(life(agent), first);
+        let mut late = rig.open(&own, Some("shared"), None).await.unwrap();
+        assert_eq!(
+            next(&mut late).await,
+            json!({"type": "gone", "reason": "the agent was replaced", "final": true})
+        );
+        assert!(next(&mut late).await.is_null(), "{agent}: and closed");
+        // One from before says no life, and opens as it did.
+        let mut older = rig.open(agent, Some("shared"), None).await.unwrap();
+        assert_ne!(
+            next(&mut older).await["type"],
+            "gone",
+            "{agent}: an older page"
+        );
+    }
+    assert_eq!(rig.typed(), "");
+}
+
 /// As after a hub that was killed: what has no answer may have arrived, and nothing is typed
 /// until the page says that it knows.
 #[tokio::test]

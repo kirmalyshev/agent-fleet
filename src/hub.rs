@@ -8471,7 +8471,11 @@ console.log("ok");
             kind: ActorKind::Host,
             id: "host:h".into(),
         };
-        let card = Known::AskRaised(crate::leftovers::old::card("h", &[tree]));
+        let card = Known::AskRaised(crate::leftovers::old::card(
+            &crate::old_trees::About::Start,
+            "h",
+            &[tree],
+        ));
         let card = Envelope::new(host, "p", card);
         let ask = card.id.clone();
         let raw = serde_json::to_value(&card).unwrap();
