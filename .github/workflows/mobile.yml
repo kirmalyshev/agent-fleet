@@ -282,6 +282,15 @@ jobs:
       run: |
         rustup target add aarch64-apple-ios-sim
         npm install -g @tauri-apps/cli@2.13.1
+    # TRIAL: how a Mac reports a client that closed (kqueue). A red one does not stop the trial.
+    - name: The forwarder's tests on macOS
+      id: closed
+      continue-on-error: true
+      timeout-minutes: 15
+      run: cargo test --locked --manifest-path mobile/Cargo.toml -p agent-fleet-phone --lib forwarder
+    - name: What they said
+      timeout-minutes: 1
+      run: echo "MACOS FORWARDER TESTS ${{ steps.closed.outcome }}"
     - name: Build the scratch hub
       timeout-minutes: 20
       run: cargo build --locked
