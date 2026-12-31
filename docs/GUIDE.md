@@ -926,8 +926,10 @@ that fails proves nothing.
 The daily run is a day apart for each repository; a host's first one waits between 5 and 65
 minutes, by host and repository, and none starts while an agent is being started on that host.
 It offers a cleanup only on proof: `clean` fails (`fails`), `left` still lists something after it
-(`leftovers`), or there is neither `clean` nor `retire` and `left` lists something or the sweep
-keeps a finished tree for files it cannot read (`missing`). Two daily runs in a row raise one card
+(`leftovers`), or there is a `retire` and no `clean` and `left` lists something (`leftovers`, the
+card says that things stay there that belong to no worktree), or there is neither `clean` nor
+`retire` and `left` lists something or the sweep keeps a finished tree for files it cannot read
+(`missing`). Two daily runs in a row raise one card
 on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordinator starts that
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.

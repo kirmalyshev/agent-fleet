@@ -2531,6 +2531,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retire_and_left_without_clean_is_told_on_the_second_bad_day() {
+        use crate::cleanup_watch::{Clean, Left, Offer};
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        crate::write_script(
+            &repo.join(".agent-fleet").join("retire.sh"),
+            "#!/bin/sh\nexit 0\n",
+        );
+        crate::write_script(
+            &repo.join(".agent-fleet").join("left.sh"),
+            "#!/bin/sh\necho '- db_of_a_gone_tree'\n",
+        );
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "maintenance.auto", "false"],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "c"],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        }
+        let cause = "cleanup:leftovers:o/r@h";
+        let mut schedule = crate::sweep::Schedule::default();
+        let state = State::default();
+        async fn day(
+            host: &crate::host::Host,
+            repo: &Path,
+            state: &State,
+            schedule: &mut crate::sweep::Schedule,
+        ) {
+            let done = host
+                .run_repo_cleans(
+                    vec![("o/r".to_string(), repo.to_path_buf())],
+                    "daily",
+                    HashSet::new(),
+                    BTreeSet::from(["o/r".to_string()]),
+                    BTreeSet::new(),
+                )
+                .await;
+            assert!(done.ran, "a finished run keeps its claim");
+            let seen = done.seen.clone();
+            assert_eq!(seen[0].clean, Clean::None, "{:?}", done.report);
+            assert!(seen[0].has_retire, "a retire script is there");
+            assert_eq!(
+                seen[0].left,
+                Left::Listed(vec!["- db_of_a_gone_tree".into()])
+            );
+            host.offer_cleanups(state, schedule, seen).await;
+        }
+        day(&host, &repo, &state, &mut schedule).await;
+        assert_eq!(schedule.offer(cause), Some(Offer::Suspect));
+        let cards = |host: &crate::host::Host| -> Vec<(String, String)> {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    crate::event::Body::Known(Known::AskRaised(a)) => {
+                        Some((a.cause.clone()?, a.question.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(cards(&host).is_empty(), "one bad day is not news");
+        day(&host, &repo, &state, &mut schedule).await;
+        assert_eq!(schedule.offer(cause), Some(Offer::Asked { good: 0 }));
+        let raised = cards(&host);
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert_eq!(raised[0].0, cause);
+        assert!(
+            raised[0]
+                .1
+                .starts_with("o/r on h: things stay there that belong to no worktree."),
+            "{}",
+            raised[0].1
+        );
+    }
+
+    #[tokio::test]
     async fn a_repo_clean_failure_is_told_once_by_the_clean_task() {
         let dir = tempfile::tempdir().unwrap();
         let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
