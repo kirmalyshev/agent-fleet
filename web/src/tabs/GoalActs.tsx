@@ -251,9 +251,40 @@ function Move({goal, projects, token, onClose}: WindowProps & {projects: string[
 }
 
 /** "Change" on a goal's page. An ended goal has none. `projects`: the ones the board has. */
+const STAGE_ACTS = {
+  interview: {title: 'Ask me first', words: 'The lead asks you its questions. Nothing new starts before your yes to its summary. What runs goes on.'},
+  skip: {title: 'Start without questions', words: 'Work on this goal may start at once, without the lead’s questions and without your yes to a summary.'},
+  pause: {title: 'Pause', words: 'New work stops. What runs goes on.'},
+} as const;
+type StageAct = keyof typeof STAGE_ACTS;
+
+/** The moves of a goal's stages (#3035) that the person may make from where it stands. */
+function stageActs({stages, course}: GoalPage): StageAct[] {
+  if (!stages || course?.state === 'paused') return [];
+  const stage = course?.at.stage;
+  if (!stage) return ['interview'];
+  return stage === 'placed' || stage === 'interview' || stage === 'summary' ? ['skip', 'pause'] : ['interview', 'pause'];
+}
+
+function Stages({goal, act, token, onClose}: {goal: GoalPage; act: StageAct; token: string; onClose: () => void}) {
+  const press = usePress(token);
+  const [why, setWhy] = useState('');
+  const [ends, setEnds] = useState('');
+  const {title, words} = STAGE_ACTS[act];
+  const isPause = act === 'pause';
+  const send = () => void press.send({do: 'stages', goal: goal.id, act, ...(isPause && {why: why.trim(), ends: ends.trim()})}, onClose);
+  return (
+    <Window title={title} onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label={title} isOff={isPause && (!why.trim() || !ends.trim())} onPress={send} /></>}>
+      <Text>{words}</Text>
+      {isPause && <TextArea label="Why" value={why} onChange={setWhy} rows={2} />}
+      {isPause && <TextArea label="What ends the pause" value={ends} onChange={setEnds} rows={2} />}
+    </Window>
+  );
+}
+
 export function ChangeGoal({goal, projects, token}: {goal: GoalPage; projects: string[]; token: string}) {
   const {isMobile} = useAppShellMobile();
-  const [open, setOpen] = useState<'reached' | 'dropped' | 'move' | 'link' | null>(null);
+  const [open, setOpen] = useState<'reached' | 'dropped' | 'move' | 'link' | StageAct | null>(null);
   const others = projects.filter(name => name !== goal.project);
   // A proposed goal has its own buttons, in the version line's place; a link it can still get.
   const isRunning = goal.phase === 'open' || goal.phase === 'closing';
@@ -266,11 +297,13 @@ export function ChangeGoal({goal, projects, token}: {goal: GoalPage; projects: s
         alignment="end"
         items={[
           ...(goal.writes ? [{label: 'Add a link', onClick: () => setOpen('link')}] : []),
+          ...(isRunning ? stageActs(goal).map(act => ({label: STAGE_ACTS[act].title, onClick: () => setOpen(act)})) : []),
           ...(isRunning && others.length ? [{label: 'Move to another project', onClick: () => setOpen('move')}] : []),
           ...(isRunning ? [{label: 'Close it myself', onClick: () => setOpen('reached')}, {label: 'Give it up', onClick: () => setOpen('dropped')}] : []),
         ]}
       />
       {open === 'link' && <AddLink goal={goal.id} token={token} onClose={() => setOpen(null)} />}
+      {(open === 'interview' || open === 'skip' || open === 'pause') && <Stages goal={goal} act={open} token={token} onClose={() => setOpen(null)} />}
       {open === 'move' && <Move {...props} projects={others} />}
       {(open === 'reached' || open === 'dropped') && <End {...props} outcome={open} />}
     </>

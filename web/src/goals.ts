@@ -177,6 +177,8 @@ export type GoalPage = {
   waits: number;
   /** The goal's stages (#3035); absent: it has none, and from an older hub. */
   course?: Course;
+  /** The page offers to move them; absent: the release does not write stages. */
+  stages?: boolean;
   /** Open questions, by the id of their Inbox card, and what each holds up. */
   asks: {id: string; holds?: {title: string; url?: string; ref?: string; pr?: Pull; /** Absent from an older hub. */ task?: string}}[];
   /** `left` is the goal's open tasks as the hub counts them; `why`, the text the lead wrote in

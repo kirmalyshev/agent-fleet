@@ -704,6 +704,9 @@ pub(super) struct GoalPage {
     /// The goal's stages (#3035) as the state holds them: the open round, the summary, a pause.
     #[serde(skip_serializing_if = "crate::state::Course::is_none")]
     course: crate::state::Course,
+    /// Whether the page offers to move them: [`crate::writers::STAGES_ON`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stages: bool,
     asks: Vec<PageAsk>,
     #[serde(skip_serializing_if = "Option::is_none")]
     closing: Option<PageClosing>,
@@ -1344,6 +1347,7 @@ pub(super) fn page(
         between,
         decided: decided_by_leads,
         course: g.course().clone(),
+        stages: false,
         writes: crate::writers::WRITERS_ON,
         rules: false,
         decisions_all: decided.as_ref().map(|d| d.1),
@@ -1452,6 +1456,7 @@ impl Hub {
     pub(super) fn goal_page(&self, id: &str, now: DateTime<Utc>) -> Option<GoalPage> {
         let mut page = page(&self.state, id, self.book.get(), now)?;
         page.decisions_failed = self.book.failure();
+        page.stages = self.stages_on;
         let dir = self.machine_dir.as_deref();
         page.rules = dir.is_some_and(|d| rules::connected(d, &page.project).is_some());
         Some(page)

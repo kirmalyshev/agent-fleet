@@ -85,3 +85,20 @@ test('a paused goal calls for no answer, only for its end', () => {
     assert.deepEqual(without(sent[0]!), {do: 'stages', goal: CHECKOUT, act: 'resume'});
   });
 });
+
+test('Change offers only the moves of where the goal stands', () => {
+  page = {...goalPage(), stages: true, course: interview};
+  return at(goal, COMPUTER, async (tab, sent) => {
+    await tab.getByRole('button', {name: 'Change'}).first().click();
+    await tab.getByRole('menuitem', {name: 'Start without questions'}).waitFor();
+    assert.equal(await tab.getByRole('menuitem', {name: 'Ask me first'}).count(), 0);
+    await tab.getByRole('menuitem', {name: 'Pause'}).click();
+    const press = tab.getByRole('dialog').getByRole('button', {name: 'Pause'});
+    assert.equal(await press.isDisabled(), true);
+    await tab.getByLabel('Why', {exact: true}).fill('the bank');
+    await tab.getByLabel('What ends the pause').fill('its word');
+    await press.click();
+    await until(tab, () => sent.length === 1);
+    assert.deepEqual(without(sent[0]!), {do: 'stages', goal: CHECKOUT, act: 'pause', why: 'the bank', ends: 'its word'});
+  });
+});
