@@ -738,6 +738,8 @@ fn a_row_says_how_far_its_goal_is_and_why_it_stands() {
     let a = row("goal:a");
     assert_eq!(a["way"]["todo"], 1, "{a}");
     assert_eq!(a["holds"]["line"], "stuck");
+    assert_eq!(a["mark"], "idle");
+    assert_eq!(row("goal:b")["mark"], "asking");
     assert_eq!(a["holds"]["text"], "Nobody works on it");
     let waits = row("goal:b")["holds"].clone();
     assert_eq!(waits["line"], "operator");

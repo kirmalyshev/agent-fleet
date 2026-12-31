@@ -359,7 +359,11 @@ impl<'a> Index<'a> {
             _ if matches!(g.asked(), Asked::Waiting(_)) => Some("change"),
             _ => None,
         };
-        let mark = if n > 0 {
+        let holds = stands::holds(self.state, id, now);
+        // Only a proposed goal stands nowhere, and keeps the mark of its questions and tasks.
+        let mark = if let Some(h) = &holds {
+            h.mark
+        } else if n > 0 {
             "asking"
         } else if in_work > 0 {
             "working"
@@ -396,7 +400,7 @@ impl<'a> Index<'a> {
             waits: (n > 0 || proposed).then_some(Waits { n, ask }),
             tasks,
             way: stands::way(self.state, self.rows(id).map(|(_, task, _)| task), now),
-            holds: stands::holds(self.state, id, now),
+            holds,
             moved: g.moved,
             still_days: marks.does_not_move.then(|| (now - g.moved).num_days()),
             not_a_goal: None,

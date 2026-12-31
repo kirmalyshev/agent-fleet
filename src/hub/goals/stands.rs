@@ -21,6 +21,9 @@ pub(super) struct Way {
 
 #[derive(Serialize, Debug)]
 pub(super) struct Holds {
+    /// The mark beside the goal, which says the same as the line.
+    #[serde(skip)]
+    pub(super) mark: &'static str,
     line: &'static str,
     text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,11 +148,30 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
         Why::NoTask => "No task is open".into(),
     };
     Some(Holds {
+        mark: mark(&stands.why),
         line,
         text,
         since,
         rest,
     })
+}
+
+/// The spinner only where the goal moves, the triangle at every "Held: …", the circle at every
+/// other goal that stands.
+fn mark(why: &Why) -> &'static str {
+    match why.line() {
+        Line::Moves => "working",
+        Line::Operator => "asking",
+        Line::Stuck => match why {
+            Why::Outside { .. }
+            | Why::Blocked { .. }
+            | Why::Agent {
+                rest: Rest::Held(_),
+                ..
+            } => "stuck",
+            _ => "idle",
+        },
+    }
 }
 
 /// The goal's tasks done in the last day.
@@ -174,5 +196,45 @@ fn rests(why: &Rest) -> &'static str {
         Rest::Held(_) | Rest::OwesTask | Rest::OwnJob | Rest::Ended | Rest::Full | Rest::Free => {
             "rests and gives no reason"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::goal_stands::What;
+
+    fn agent(rest: Rest) -> Why {
+        let (agent, task) = ("a".into(), "t".into());
+        Why::Agent { agent, task, rest }
+    }
+
+    fn shared(moved: bool) -> Why {
+        let agent = "a".into();
+        Why::Shared {
+            agent,
+            tasks: 2,
+            moved,
+        }
+    }
+
+    #[test]
+    fn the_mark_says_what_the_line_says() {
+        let (what, id) = (What::Question, "q".into());
+        assert_eq!(mark(&Why::Operator { what, id, n: 1 }), "asking");
+        assert_eq!(mark(&Why::Moves { agents: 1 }), "working");
+        assert_eq!(mark(&shared(true)), "working");
+        assert_eq!(mark(&shared(false)), "idle");
+        let wait = "the bank".into();
+        assert_eq!(mark(&Why::Outside { wait, n: 1 }), "stuck");
+        assert_eq!(mark(&Why::Blocked { task: "t".into() }), "stuck");
+        assert_eq!(mark(&agent(Rest::Held("a wait".into()))), "stuck");
+        assert_eq!(mark(&agent(Rest::InReview)), "idle");
+        assert_eq!(mark(&agent(Rest::Limit)), "idle");
+        let (task, pr) = ("t".into(), "o/r#1".into());
+        assert_eq!(mark(&Why::HandedIn { task, pr }), "idle");
+        let task = "t".into();
+        assert_eq!(mark(&Why::Nobody { task, last: None }), "idle");
+        assert_eq!(mark(&Why::NoTask), "idle");
     }
 }
