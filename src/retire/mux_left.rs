@@ -415,7 +415,7 @@ fn judge(
             agent: None,
             pane: marks_of_env(env).pane,
         };
-        attrib.owner(procs, pid).as_ref().is_some_and(up)
+        attrib.owners(procs, pid).iter().any(up)
             || mark_owner(&pane, &attrib.panes, &attrib.spawned, p.started)
                 .as_ref()
                 .is_some_and(up)
