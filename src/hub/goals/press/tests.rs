@@ -1386,6 +1386,7 @@ async fn nobody_but_a_signed_in_board_writes_a_lead_or_an_order_as_the_person() 
         json!({"press": "p1", "do": "lead", "project": "p", "lead": LEAD}),
         json!({"press": "p2", "do": "order", "projects": ["p"]}),
         json!({"press": "p3", "do": "proposal", "proposal": "one", "accept": true}),
+        json!({"press": "p4", "do": "place", "goal": "goal:a", "up": true, "past": "goal:b"}),
     ] {
         let post = || http.post(format!("{base}/board/goals")).json(&press);
         assert_eq!(post().send().await.unwrap().status(), 401, "no sign-in");
@@ -1418,6 +1419,131 @@ async fn nobody_but_a_signed_in_board_writes_a_lead_or_an_order_as_the_person() 
         let got = post().bearer_auth(token).send().await.unwrap().status();
         assert_eq!(got, 403, "{token}");
     }
+}
+
+/// Goals `a`, `b` and `c`, each in a project of its own, `a` with three tasks nobody has begun.
+fn ordered() -> Hub {
+    let mut h = hub();
+    for p in ["a", "b", "c"] {
+        let body = Known::GoalCreated(GoalCreated {
+            goal: format!("goal:{p}"),
+            project: p.into(),
+            text: p.into(),
+            known: None,
+            proposed: false,
+        });
+        says(&mut h, ROOT, body);
+    }
+    for n in ["1", "2", "3"] {
+        let task = format!("task:a/{n}");
+        let body = Known::TaskCreated(serde_json::from_value(json!({ "title": n })).unwrap());
+        says_of(&mut h, ROOT, &task, body);
+        let under = Known::TaskGoalSet(crate::event::TaskGoalSet {
+            goal: Some("goal:a".into()),
+        });
+        says_of(&mut h, ROOT, &task, under);
+    }
+    h
+}
+
+/// The goals as "In order" lists them, and the first one's tasks nobody has begun.
+fn listed(h: &Hub) -> (Vec<String>, Vec<String>) {
+    let view = serde_json::to_value(board(&h.state, &Default::default(), None, now())).unwrap();
+    let goals = view["inOrder"]["goals"].as_array().unwrap();
+    let id = |x: &Value| x["id"].as_str().unwrap().to_string();
+    let a = goals.iter().find(|g| g["id"] == "goal:a").unwrap();
+    (
+        goals.iter().map(id).collect(),
+        a["free"].as_array().unwrap().iter().map(id).collect(),
+    )
+}
+
+fn place(
+    h: &mut Hub,
+    n: u32,
+    what: &str,
+    id: &str,
+    up: bool,
+    past: &str,
+) -> Result<Value, Refused> {
+    let mut action = json!({"do": "place", "up": up, "past": past});
+    action[what] = json!(id);
+    press(h, &format!("press-{n}"), now(), action)
+}
+
+fn written(h: &Hub) -> Vec<crate::event::Event> {
+    let all = h
+        .store
+        .of_types(&["goal.ordered", "task.ordered"], 0, "", 100);
+    all.unwrap().into_iter().map(|(_, e)| e).collect()
+}
+
+#[test]
+fn an_arrow_moves_one_row_past_the_one_the_page_showed_beside_it() {
+    let mut h = ordered();
+    let (goals, tasks) = listed(&h);
+    assert_eq!(goals, ["goal:a", "goal:b", "goal:c"]);
+    assert_eq!(tasks, ["task:a/1", "task:a/2", "task:a/3"]);
+    place(&mut h, 1, "goal", "goal:c", true, "goal:b").unwrap();
+    assert_eq!(listed(&h).0, ["goal:a", "goal:c", "goal:b"]);
+    place(&mut h, 2, "goal", "goal:a", false, "goal:c").unwrap();
+    assert_eq!(listed(&h).0, ["goal:c", "goal:a", "goal:b"]);
+    // Down with one row left below: that one is written above instead.
+    place(&mut h, 3, "goal", "goal:a", false, "goal:b").unwrap();
+    assert_eq!(listed(&h).0, ["goal:c", "goal:b", "goal:a"]);
+    place(&mut h, 4, "task", "task:a/1", false, "task:a/2").unwrap();
+    assert_eq!(listed(&h).1, ["task:a/2", "task:a/1", "task:a/3"]);
+    place(&mut h, 5, "task", "task:a/1", false, "task:a/3").unwrap();
+    assert_eq!(listed(&h).1, ["task:a/2", "task:a/3", "task:a/1"]);
+    place(&mut h, 6, "task", "task:a/1", true, "task:a/3").unwrap();
+    assert_eq!(listed(&h).1, ["task:a/2", "task:a/1", "task:a/3"]);
+    let all = written(&h);
+    assert_eq!(all.len(), 6);
+    assert!(all.iter().all(|e| e.actor.id == crate::event::BOARD_ACTOR));
+}
+
+#[test]
+fn an_arrow_on_an_old_page_moves_nothing() {
+    let mut h = ordered();
+    place(&mut h, 1, "task", "task:a/3", true, "task:a/2").unwrap();
+    // The page that still shows 1, 2, 3: what it showed beside the row is not there.
+    for (what, id, up, past) in [
+        ("task", "task:a/2", true, "task:a/1"),
+        ("task", "task:a/2", false, "task:a/3"),
+        ("task", "task:a/1", true, "task:a/2"),
+        ("task", "task:a/9", true, "task:a/1"),
+        ("goal", "goal:a", true, "goal:b"),
+        ("goal", "goal:c", false, "goal:b"),
+    ] {
+        let got = place(&mut h, 2, what, id, up, past);
+        assert_eq!(
+            why(got),
+            "the order changed; look again",
+            "{id} past {past}"
+        );
+    }
+    assert_eq!(written(&h).len(), 1);
+    assert_eq!(listed(&h).1, ["task:a/1", "task:a/3", "task:a/2"]);
+}
+
+#[test]
+fn a_goal_arrow_does_not_cross_the_place_of_a_project() {
+    let mut h = ordered();
+    // One project placed, two not: those two share a place.
+    let first = Known::ProjectOrdered(crate::event::ProjectOrdered {
+        project: "b".into(),
+        before: None,
+    });
+    the_person_says(&mut h, first);
+    assert_eq!(listed(&h).0, ["goal:b", "goal:a", "goal:c"]);
+    for (id, up, past) in [("goal:a", true, "goal:b"), ("goal:b", false, "goal:a")] {
+        let got = place(&mut h, 1, "goal", id, up, past);
+        let said = "projects stand in their own order first; change it there";
+        assert_eq!(why(got), said);
+    }
+    assert!(written(&h).is_empty());
+    place(&mut h, 2, "goal", "goal:c", true, "goal:a").unwrap();
+    assert_eq!(listed(&h).0, ["goal:b", "goal:c", "goal:a"]);
 }
 
 #[test]

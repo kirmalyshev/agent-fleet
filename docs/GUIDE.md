@@ -1599,7 +1599,8 @@ check the job that has waited longest has a turn, if it asked before every merge
 checks back to back starve no older job, and a younger one does not go first. While a merge check
 runs, the next one has no precedence. The same order picks
 among queued spawns and offers of work. `agent-fleet priority` prints it; `agent-fleet goal before`
-and `agent-fleet task before` change it, for the coordinator or you
+and `agent-fleet task before` change it, for the coordinator or you, and so do the arrows of **In
+order** on the board's Goals tab, for you
 ([PROTOCOL](PROTOCOL.md#the-one-order)).
 
 ## A machine that gets short
@@ -2646,6 +2647,14 @@ own. What waits for you in a row (**Start it?**, **Close it?**) is a link to the
 answer. A project's **Decisions** and, where its Rules screen answers, **Rules** stand beside its
 name. By project, a goal whose lead is gone or missing has **Give to another** or **Give to a lead**,
 the window of the goal's page. The row then names the new lead, or says when the coordinator was asked for one.
+
+**In order** lists the goals as the queues take them: the projects you put in order first, then the
+order of goals. Under a goal, its tasks under way and blocked are one line that opens, and the list
+holds what nobody has begun, five rows and then **more**; the first says whose next task it is. A pin
+marks what you placed. The arrows move a goal or a task one row; on a computer they show on the row
+under the pointer or with the focus, on a phone after **Change order**. What you move stays where you
+put it: an agent's later move cannot carry anything past it. An arrow does not take a goal past a
+project's place; **Order of projects** changes that. Under a filter there are no arrows.
 
 A goal's page starts with one sentence and one action. A wait of yours is said in its own words,
 and a **Next** line says what to do: look at its pull request (**Open PR**), else tell the lead in
