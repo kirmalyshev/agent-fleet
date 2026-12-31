@@ -5,8 +5,33 @@
 
 use super::*;
 use crate::event::{
-    GoalRoundAnswered, GoalRoundAsked, GoalSummedUp, Question, RoundAnswer, Stage, WorkflowMode,
+    Envelope, GoalRoundAnswered, GoalRoundAsked, GoalSummedUp, Question, RoundAnswer, Stage,
+    WorkflowMode,
 };
+
+/// The event and its goal, where the hub may owe something of its own after it.
+fn followed(e: &Event) -> Option<(&Known, &String)> {
+    let crate::event::Body::Known(k) = &e.body else {
+        return None;
+    };
+    let goal = match k {
+        Known::GoalCreated(d) => &d.goal,
+        Known::GoalAccepted(d) => &d.goal,
+        Known::GoalRoundAsked(d) => &d.goal,
+        Known::GoalRoundAnswered(d) => &d.goal,
+        Known::GoalWorkflow(d) => &d.goal,
+        _ => return None,
+    };
+    Some((k, goal))
+}
+
+/// Whether `State::stage_follows` has to look at `e`.
+pub fn stage_followed(e: &Event) -> bool {
+    followed(e).is_some()
+}
+
+/// The words of the wait a round stands for, before its number.
+const ROUND_WAIT: &str = "Questions on the board: round ";
 
 /// How many "Start without questions" presses are kept.
 const MAX_NO_QUESTIONS: usize = 200;
@@ -541,6 +566,9 @@ impl State {
         if let Some(Ok((goal, next))) = self.course_step(e, k)
             && let Some(g) = self.goals.get_mut(&goal)
         {
+            if matches!(k, Known::GoalResumed(_)) {
+                g.resumed = Some(e.ts);
+            }
             g.course = next;
             g.moved = e.ts;
         }
@@ -578,6 +606,62 @@ impl State {
         })
     }
 
+    /// Since when the 2 hours of a queued spawn count: from when it was queued, or a later end
+    /// of a pause. `None`: a pause holds it, so none count: it waits and starts afterwards.
+    /// A pause holds it where its goal is paused (the one `args` name, else the one `by` would
+    /// hand on: of its open tasks, else the one it leads), and where `by` may start nothing and
+    /// leads a paused goal. A pause of a lead's other goal holds nothing.
+    pub(crate) fn queue_clock(
+        &self,
+        by: &str,
+        args: &[String],
+        since: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        let named = (args.iter())
+            .find_map(|a| a.strip_prefix("--goal="))
+            .or_else(|| {
+                args.windows(2)
+                    .find(|w| w[0] == "--goal")
+                    .map(|w| w[1].as_str())
+            })
+            .map(|g| format!("goal:{}", g.trim_start_matches("goal:")));
+        let led = |id: &str| {
+            let g = self.goals.get(id);
+            g.is_some_and(|g| g.answers.lead() == Some(by))
+        };
+        let its: Vec<&str> = match &named {
+            Some(named) => vec![named],
+            None => {
+                let mut own: Vec<&str> = (self.open_tasks_of(by)).filter_map(|(_, g)| g).collect();
+                own.sort_unstable();
+                own.dedup();
+                if own.is_empty() {
+                    own = (self.goals.keys().map(String::as_str))
+                        .filter(|g| led(g))
+                        .collect();
+                }
+                match own.len() {
+                    1 if !args.iter().any(|a| a == "--no-goal") => own,
+                    _ => Vec::new(),
+                }
+            }
+        };
+        let shut = named.is_none() && self.refuses_start_by(by).is_some();
+        let mut clock = since;
+        for (id, g) in &self.goals {
+            let holds = its.contains(&id.as_str()) || (named.is_none() && led(id));
+            if !holds || g.phase.ended() {
+                continue;
+            }
+            let paused = matches!(g.course, Course::Paused { .. });
+            if paused && (its.contains(&id.as_str()) || shut) {
+                return None;
+            }
+            clock = clock.max(g.resumed.unwrap_or(since));
+        }
+        Some(clock)
+    }
+
     /// The open tasks `agent` holds: each with its goal, if it has one.
     fn open_tasks_of<'a>(
         &'a self,
@@ -609,6 +693,85 @@ impl State {
 
     pub(crate) fn is_lead_role(&self, agent: &str) -> bool {
         (self.roles.get(agent)).is_some_and(|r| is_lead_level(r.level))
+    }
+
+    /// A goal's stages (#3035) at the hub's door: their events, with the release's switch (`on`)
+    /// and the table, and what a stage that is not passed yet refuses.
+    pub(crate) fn refuses_stages(&self, on: bool, e: &Event) -> Option<String> {
+        match self.refuses_course(e) {
+            Some(_) if !on => Some("this release does not write a goal's stages yet".into()),
+            Some(why) => why.err(),
+            None => self.refuses_locked(e),
+        }
+    }
+
+    /// What the hub writes of its own after `e`, which it is about to log: a new open goal
+    /// begins with its interview, and a round that waits for answers is a wait on the person,
+    /// which every older page and terminal shows.
+    pub(crate) fn stage_follows(&self, e: &Event) -> Vec<Event> {
+        let Some((k, goal)) = followed(e) else {
+            return Vec::new();
+        };
+        let mut after = self.clone();
+        after.apply(e);
+        let Some(g) = after.goals.get(goal) else {
+            return Vec::new();
+        };
+        let write = |actor: &Actor, body: Known| {
+            let mut f = Envelope::new(actor.clone(), e.project.clone(), body);
+            f.ts = e.ts;
+            f
+        };
+        let hub = Actor {
+            kind: ActorKind::Hub,
+            id: "hub".into(),
+        };
+        let mut out = Vec::new();
+        // Only a goal that `e` itself opens: the person's accept of new words for a goal that
+        // works, or a second `goal.created` of its id, starts no interview.
+        let new = matches!(k, Known::GoalCreated(_) | Known::GoalAccepted(_))
+            && (self.goals.get(goal)).is_none_or(|g| g.phase == GoalPhase::Proposed);
+        let asked_not = g
+            .start
+            .as_ref()
+            .is_some_and(|s| after.no_questions.contains(s));
+        if new && g.phase == GoalPhase::Open && g.course.is_none() && !asked_not {
+            let body = Known::GoalWorkflow(crate::event::GoalWorkflow {
+                goal: goal.clone(),
+                mode: WorkflowMode::Interview,
+                words: None,
+            });
+            out.push(write(&hub, body).into_event());
+        }
+        let open = matches!(
+            &g.course,
+            Course::Active {
+                at: Step::Interview { round: Some(_) }
+            }
+        );
+        match k {
+            // As its lead: an older fold takes a wait from nobody else.
+            Known::GoalRoundAsked(d) if open => {
+                let body = Known::GoalWaitAdded(crate::event::GoalWaitAdded {
+                    goal: goal.clone(),
+                    what: format!("{ROUND_WAIT}{}", d.round),
+                    on: "operator".into(),
+                    pr: None,
+                    since: None,
+                });
+                out.push(write(&e.actor, body).into_event());
+            }
+            Known::GoalRoundAnswered(_) | Known::GoalWorkflow(_) if !open => {
+                for (wait, w) in &g.waits {
+                    if w.what.starts_with(ROUND_WAIT) {
+                        let body = Known::GoalWaitEnded(crate::event::GoalWaitEnded {});
+                        out.push(write(&hub, body).re(wait.clone()).into_event());
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
     }
 
     /// The doors a locked goal shuts. A host's and the hub's own events pass: they follow what

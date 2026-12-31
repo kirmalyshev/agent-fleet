@@ -462,6 +462,173 @@ fn a_press_puts_no_task_on_a_goal_that_waits_for_the_persons_yes() {
     assert_eq!(under(&h, "task:p/1"), None);
 }
 
+/// #3035: with the switch on, the hub writes what a goal's stages bring along, and the person's
+/// presses move them.
+#[test]
+fn the_hub_writes_a_goals_stages_and_the_person_answers_by_press() {
+    let mut h = hub();
+    h.stages_on = true;
+    let submit = |h: &mut Hub, agent: &str, body: Known| {
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: agent.into(),
+        };
+        let mut e = Envelope::new(actor, "project:p", body);
+        e.ts = now();
+        let id = e.id.clone();
+        let raw = serde_json::to_value(e).unwrap();
+        h.submit_as(&raw, &Scope::Shared(Default::default()))
+            .unwrap();
+        id
+    };
+    let waits = |h: &Hub| {
+        let waits = &h.state.goals["goal:a"].waits;
+        waits.values().map(|w| w.what.clone()).collect::<Vec<_>>()
+    };
+    let stage = |h: &Hub| serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    submit(&mut h, ROOT, created(false));
+    assert_eq!(stage(&h)["at"]["stage"], "placed");
+    submit(
+        &mut h,
+        ROOT,
+        Known::GoalGiven(GoalGiven {
+            goal: "goal:a".into(),
+            lead: LEAD.into(),
+        }),
+    );
+    let asked = |n: u32| {
+        let data = json!({"goal": "goal:a", "round": n, "questions": [
+            {"q": 1, "title": "t", "text": "x", "recommended": ["r"]},
+        ]});
+        let body = json!({"type": "goal.round_asked", "data": data});
+        serde_json::from_value::<Known>(body).unwrap()
+    };
+    let round = submit(&mut h, LEAD, asked(1));
+    assert_eq!(waits(&h), ["Questions on the board: round 1"]);
+    let press_it = |h: &mut Hub, id: &str, action: Value| press(h, id, now(), action);
+    let answer = json!({"do": "round", "goal": "goal:a", "round": round, "rest": true,
+        "via": "board"});
+    press_it(&mut h, "s1", answer.clone()).unwrap();
+    assert!(waits(&h).is_empty());
+    assert_eq!(told(&h).last().unwrap().0, LEAD);
+    why(press_it(&mut h, "s2", answer));
+    let summed = json!({"goal": "goal:a", "means": "m", "reached_when": "r", "form": "f",
+        "not_wanted": "n", "risks": "k"});
+    let summed_up = |h: &mut Hub| {
+        let body = json!({"type": "goal.summed_up", "data": summed});
+        submit(h, LEAD, serde_json::from_value(body).unwrap())
+    };
+    let first = summed_up(&mut h);
+    let no = json!({"do": "not-understood", "goal": "goal:a", "summary": first,
+        "words": "not that", "via": "phone"});
+    press_it(&mut h, "s3", no).unwrap();
+    assert_eq!(stage(&h)["at"]["stage"], "interview");
+    let second = summed_up(&mut h);
+    let yes = |summary: &str| json!({"do": "understood", "goal": "goal:a", "summary": summary});
+    why(press_it(&mut h, "s4", yes(&first)));
+    press_it(&mut h, "s5", yes(&second)).unwrap();
+    assert_eq!(stage(&h)["at"]["stage"], "understood");
+    let change = |act: &str| json!({"do": "stages", "goal": "goal:a", "act": act, "why": "the bank", "ends": "its word"});
+    press_it(&mut h, "s6", change("pause")).unwrap();
+    assert_eq!(stage(&h)["state"], "paused");
+    press_it(&mut h, "s7", change("resume")).unwrap();
+    press_it(&mut h, "s8", change("interview")).unwrap();
+    submit(&mut h, LEAD, asked(2));
+    press_it(&mut h, "s9", change("skip")).unwrap();
+    assert_eq!(stage(&h)["at"]["stage"], "work");
+    assert!(waits(&h).is_empty(), "a skip ends the round's wait");
+}
+
+/// A goal the hub writes itself, not from a submitted event (a proposal started, a new goal for
+/// a sent text), begins with its interview too.
+#[test]
+fn a_goal_the_hub_writes_itself_begins_with_its_interview() {
+    let mut h = hub();
+    h.stages_on = true;
+    let actor = crate::event::Actor {
+        kind: crate::event::ActorKind::Human,
+        id: "human:board".into(),
+    };
+    let e = Envelope::new(actor, "project:p", created(false)).into_event();
+    let id = e.id.clone();
+    assert_eq!(h.append_all(vec![e]).unwrap().id, id);
+    let written = serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    // No lead yet: it waits for one, and its interview begins with the lead.
+    assert_eq!(written["at"]["stage"], "placed");
+}
+
+/// A goal that works already, from before the switch: it has a lead and no stages.
+fn working_goal() -> Hub {
+    let mut h = hub();
+    says(&mut h, ROOT, created(false));
+    let given = GoalGiven {
+        goal: "goal:a".into(),
+        lead: LEAD.into(),
+    };
+    says(&mut h, ROOT, Known::GoalGiven(given));
+    h.stages_on = true;
+    h
+}
+
+/// No interview came of what was just done, and new work still goes on the goal.
+fn works_as_before(h: &Hub) {
+    let written = serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    assert_eq!(written["state"], "none", "{written}");
+    let held = h
+        .state
+        .refuses_holding("goal:a", "task:p/1", Some(ROOT), false);
+    assert_eq!(held, None);
+}
+
+#[test]
+fn the_persons_accept_of_a_working_goals_words_starts_no_interview() {
+    let mut h = working_goal();
+    let accept = json!({"do": "accept", "goal": "goal:a", "version": 1});
+    press(&mut h, "p1", now(), accept).unwrap();
+    works_as_before(&h);
+}
+
+#[test]
+fn a_reword_with_accept_of_a_working_goal_starts_no_interview() {
+    let mut h = working_goal();
+    let reword = json!({"do": "reword", "goal": "goal:a", "on": 1, "text": "other words",
+        "why": "w", "accept": true});
+    press(&mut h, "p1", now(), reword).unwrap();
+    assert_eq!(h.state.goals["goal:a"].words.version, 2);
+    works_as_before(&h);
+}
+
+#[test]
+fn a_second_goal_created_of_a_working_goals_id_starts_no_interview() {
+    let mut h = working_goal();
+    says(&mut h, ROOT, created(false));
+    works_as_before(&h);
+}
+
+#[test]
+fn a_proposed_goal_the_person_accepts_begins_with_its_interview() {
+    let mut h = hub();
+    h.stages_on = true;
+    says(&mut h, ROOT, created(true));
+    let accept = json!({"do": "accept", "goal": "goal:a", "version": 1});
+    press(&mut h, "p1", now(), accept).unwrap();
+    let written = serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    assert_eq!(written["at"]["stage"], "placed", "{written}");
+}
+
+/// "Start without questions" at a Start new text is kept by the text. With the switch off the
+/// press is refused.
+#[test]
+fn a_start_without_questions_is_pressed_and_refused_with_the_switch_off() {
+    let mut h = hub();
+    let press_it = json!({"do": "no-questions", "start": "01TEXT"});
+    let no = why(press(&mut h, "p1", now(), press_it.clone()));
+    assert!(no.contains("does not write"), "{no}");
+    h.stages_on = true;
+    press(&mut h, "p2", now(), press_it).unwrap();
+    assert!(h.state.no_questions.contains("01TEXT"));
+}
+
 /// A Start new text with `tasks` given for it.
 fn sent(h: &mut Hub, tasks: &[&str]) {
     let work = json!({ "text": "A", "since": now(), "agents": {
