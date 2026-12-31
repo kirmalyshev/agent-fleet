@@ -5789,7 +5789,8 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    beside the machine's `fleet.toml`), and for a PR that of the default branch when it is longer; an expression, a called
    workflow or two steps of one name with other limits have none known, and are not judged. One `CHECKS` for each
    run, job and attempt goes to the agent on the PR's branch and its lead, else to the root and the leads. With fewer than
-   500 REST requests left this hour there is no look.
+   500 REST requests left this hour, as the headers of a real answer say it (`rate_limit` gives another count), there is
+   no look.
    Such a job is started again once for each job name and head, where the base has a `gate` and the run is the default
    branch's or of a PR on the branch of an agent of the fleet, on its first attempt, the newest of its workflow there,
    with one lost job, whose step is no action of the repository (`uses: ./...`). `ci-lost.json`, beside `ci-files.json`,

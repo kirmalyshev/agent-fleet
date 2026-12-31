@@ -200,9 +200,11 @@ pub async fn push_runs(gh: &str, repo: &str, commit: &str) -> Result<Vec<serde_j
     github::push_runs(gh, repo, commit).await
 }
 
-/// GitHub's time now, and how many REST calls are left this hour. Asking it counts as none.
-pub async fn clock_and_calls(gh: &str) -> Result<(chrono::DateTime<chrono::Utc>, u64)> {
-    github::clock_and_calls(gh).await
+/// GitHub's time now, and how many REST calls are left this hour, from the headers of a real answer
+/// about `repo`. It costs one call: `rate_limit` costs none and gives another count, which said
+/// 4,999 left in the second a call was refused with none left.
+pub async fn clock_and_calls(gh: &str, repo: &str) -> Result<(chrono::DateTime<chrono::Utc>, u64)> {
+    github::clock_and_calls(gh, repo).await
 }
 
 /// The newest 100 CI runs of `repo` whose status is `status`.
