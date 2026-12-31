@@ -1942,13 +1942,78 @@ mod tests {
         std::fs::write(origin.join(".agent-fleet/a"), "a").unwrap();
         push_one(&origin);
         git_in(root, &["clone", "-q", "origin", "co"]);
-        // No upkeep: with git 2.56 what a fetch starts in the background can still be in the checkout
-        // at the look right before the merge (#3158). The host has that fault too (#3159), and no
-        // test on this checkout shows it.
+        // No upkeep of the test's own: what a pull's merge starts may not be over by the next look.
         git_in(&co, &["config", "maintenance.auto", "false"]);
         crate::write_script(&origin.join(".agent-fleet/clean.sh"), "#!/bin/sh\n");
         push_one(&origin);
         (origin, co)
+    }
+
+    /// Gives the checkout `co` an upkeep that is due and takes 3 s, and leaves `mark` as it runs.
+    fn slow_upkeep(co: &Path, mark: &Path) {
+        git_in(co, &["config", "maintenance.auto", "true"]);
+        git_in(co, &["config", "maintenance.strategy", "gc"]);
+        git_in(co, &["config", "gc.autoPackLimit", "1"]);
+        let hook = format!("sh -c 'echo ran >> \"{}\"; sleep 3'", mark.display());
+        git_in(co, &["config", "gc.recentObjectsHook", &hook]);
+        let loose = |text: &str| {
+            std::fs::write(co.join(".git/x"), text).unwrap();
+            let out = crate::git::command(co, &["hash-object", "-w", ".git/x"]).output();
+            String::from_utf8(out.unwrap().stdout).unwrap()
+        };
+        // Two packs make it due; an old object nothing names makes git ask the hook.
+        for text in ["one", "two"] {
+            let id = loose(text);
+            let pack = crate::git::command(co, &["pack-objects", "-q", ".git/objects/pack/pack"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn();
+            let mut pack = pack.unwrap();
+            std::io::Write::write_all(&mut pack.stdin.take().unwrap(), id.as_bytes()).unwrap();
+            assert!(pack.wait().unwrap().success());
+        }
+        let id = loose("old");
+        let (head, tail) = id.trim().split_at(2);
+        let object = co.join(".git/objects").join(head).join(tail);
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(40 * 24 * 3600);
+        let object = std::fs::File::open(object).unwrap();
+        object.set_modified(long_ago).unwrap();
+    }
+
+    /// #3159: the upkeep the host starts is not in the checkout at the look before its own merge,
+    /// and runs all the same, also where nothing is merged.
+    #[tokio::test]
+    async fn the_hosts_own_upkeep_holds_no_pull_and_runs() {
+        for case in ["behind", "up to date", "no scripts"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (host, _fake, _) = fake_host_cfg(&root, "idle", "claude", ("", false), None).await;
+            let (origin, co) = behind_checkout(&root);
+            match case {
+                "up to date" => git_in(&co, &["pull", "-q"]),
+                "no scripts" => {
+                    git_in(&origin, &["rm", "-rq", ".agent-fleet"]);
+                    git_in(&origin, &["commit", "-qm", "none"]);
+                }
+                _ => {}
+            }
+            let mark = root.join("upkeep-ran");
+            slow_upkeep(&co, &mark);
+            host.catch_up("o/r", &co).await;
+            if case == "behind" {
+                let record = std::fs::read_to_string(host.cfg.data_dir.join("checkouts-held.json"));
+                assert!(co.join(".agent-fleet/clean.sh").exists(), "{record:?}");
+            }
+            let lock = co.join(".git/objects/maintenance.lock");
+            let over = async || mark.exists() && !lock.exists();
+            for _ in 0..600 {
+                if over().await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(over().await, "{case}: the upkeep did not run to its end");
+        }
     }
 
     fn git_in(dir: &Path, args: &[&str]) {
@@ -2082,7 +2147,11 @@ mod tests {
             let procs = scan::table().unwrap();
             procs.0.values().filter(|p| p.ppid == pid).count()
         };
-        pty.type_in(&format!("sleep 60 & touch '{}'\n", ran.display()));
+        // The child stands elsewhere: the shell alone is in the checkout.
+        pty.type_in(&format!(
+            "(cd / && exec sleep 60) & touch '{}'\n",
+            ran.display()
+        ));
         for _ in 0..500 {
             if ran.exists() && children() == 1 {
                 break;
@@ -2105,6 +2174,8 @@ mod tests {
             }
             before = now;
         }
+        // What the second says, not the first.
+        let _ = std::fs::remove_file(host.cfg.data_dir.join("checkouts-held.json"));
         host.catch_up("o/r", &co).await;
         let pulled = moved();
         let record = std::fs::read_to_string(host.cfg.data_dir.join("checkouts-held.json"));
