@@ -1870,6 +1870,10 @@ mod tests {
         std::fs::write(origin.join(".agent-fleet/a"), "a").unwrap();
         push_one(&origin);
         git_in(root, &["clone", "-q", "origin", "co"]);
+        // No upkeep: with git 2.56 what a fetch starts in the background can still be in the checkout
+        // at the look right before the merge (#3158). The host has that fault too (#3159), and no
+        // test on this checkout shows it.
+        git_in(&co, &["config", "maintenance.auto", "false"]);
         crate::write_script(&origin.join(".agent-fleet/clean.sh"), "#!/bin/sh\n");
         push_one(&origin);
         (origin, co)
@@ -2016,20 +2020,27 @@ mod tests {
         host.catch_up("o/r", &co).await;
         let pulled_over_a_child = moved();
         pty.type_in("kill %1; wait\n");
-        for _ in 0..500 {
-            if children() == 0 {
+        // At rest: two looks agree, as `catch_up` asks. Its prompt is drawn after its child is gone.
+        let at = scan::real(&co.to_string_lossy());
+        let mut before = Look::now(&at).await;
+        let mut held = None;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = Look::now(&at).await;
+            held = holds(before.as_ref(), now.as_ref());
+            if held.is_none() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            before = now;
         }
-        // Its prompt is drawn after its child is gone.
-        tokio::time::sleep(Duration::from_millis(500)).await;
         host.catch_up("o/r", &co).await;
         let pulled = moved();
+        let record = std::fs::read_to_string(host.cfg.data_dir.join("checkouts-held.json"));
         shell.kill().unwrap();
         shell.wait().unwrap();
         assert!(!pulled_over_a_child, "a shell with a child holds it");
-        assert!(pulled, "an idle shell does not");
+        assert_eq!(held, None, "the shell came to no rest");
+        assert!(pulled, "an idle shell does not: {record:?}");
     }
 
     /// #2011: the processes are read after the fetch, so one that started during it holds the

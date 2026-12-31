@@ -595,6 +595,11 @@ impl Ctx {
     }
 
     pub(crate) async fn write(&self, e: Envelope<Known>) -> Result<String> {
+        Ok(self.write_queued(e).await?.0)
+    }
+
+    /// [`Ctx::write`], and whether the event only waits in the spool.
+    pub(crate) async fn write_queued(&self, e: Envelope<Known>) -> Result<(String, bool)> {
         let (ty, id) = (e.body.type_name(), e.id.clone());
         // A handoff request is a state-machine move: it is decided against the hub's present
         // and never spooled into a future the table may already have moved on (#640).
@@ -608,16 +613,18 @@ impl Ctx {
                     ""
                 }
             ));
-            return Ok(id);
+            return Ok((id, false));
         }
+        let mut queued = false;
         self.wrote(&match self.client()?.write(&e).await? {
             Sent::Accepted { duplicate: false } => format!("{ty} {id}"),
             Sent::Accepted { duplicate: true } => format!("{ty} {id} (already in the log)"),
             Sent::Spooled(why) => {
+                queued = true;
                 format!("{ty} {id} spooled ({why}); replays on the next write")
             }
         });
-        Ok(id)
+        Ok((id, queued))
     }
 
     pub(crate) async fn task_event(&self, task: &str, body: Known) -> Result<String> {
