@@ -11,8 +11,11 @@ use crate::event::{
     LinkRole, LookOutcome, PrPhase, PrState, TaskLooked, is_goal_id, over_goal_limit,
 };
 
+mod course;
 mod marks;
 mod order;
+#[allow(unused_imports)] // for the commands and the board (#3035)
+pub use course::{Course, Step};
 #[allow(unused_imports)] // for the commands and the board (#2130)
 pub use marks::*;
 pub use order::Place;
@@ -33,6 +36,9 @@ pub struct Goal {
     answers: Answers,
     #[serde(default, skip_serializing_if = "Asked::is_none")]
     asked: Asked,
+    /// Its stage (#3035). `None`: the goal works with none.
+    #[serde(default, skip_serializing_if = "Course::is_none")]
+    course: Course,
     /// The lead's own sentences on where it stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<Said>,
@@ -571,6 +577,7 @@ impl Goal {
             self.answers = next;
         }
         self.fall();
+        self.course.end();
         self.said = None;
         self.waits.clear();
         self.words.why = None;
@@ -785,6 +792,7 @@ impl State {
             if let Some(s) = &mut g.said {
                 swap(&mut s.by);
             }
+            g.course.renamed(&swap);
         }
         for t in self.tasks.values_mut() {
             if let Some(by) = &mut t.created_by {
@@ -900,6 +908,7 @@ impl State {
                 },
                 answers,
                 asked: Asked::None,
+                course: Course::None,
                 links: Vec::new(),
                 said: None,
                 waits: BTreeMap::new(),
@@ -958,6 +967,15 @@ impl State {
         }
         let re = e.re.as_deref();
         match k {
+            Known::GoalWorkflow(_)
+            | Known::GoalRoundAsked(_)
+            | Known::GoalRoundAnswered(_)
+            | Known::GoalSummedUp(_)
+            | Known::GoalUnderstood(_)
+            | Known::GoalStage(_)
+            | Known::GoalPaused(_)
+            | Known::GoalResumed(_)
+            | Known::GoalNoQuestions(_) => self.fold_course(e, k),
             Known::GoalCreated(d) => self.create_goal(e, d),
             Known::GoalChanged(d) => {
                 if let Some((g, by)) = self.goal_for(&d.goal, e) {
