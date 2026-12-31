@@ -44,7 +44,8 @@ const MAY_LOSE: &str = "This page did not answer. Unsent words on it may be lost
 /// A press on the strip is being looked into: the next one is not heard.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// How long a row of the list waits for its hub.
+/// How long a row of the list waits for its hub, each time it is asked: one that refuses is asked
+/// again before it is believed.
 const ANSWERS: Duration = Duration::from_secs(3);
 /// The clearing of the web view's data is not waited for by the system's own call: this long at
 /// least, and then until no launch cookie is left.
@@ -195,13 +196,14 @@ async fn pair(app: State<'_, App>, link: String, device: String) -> Result<HubVi
 }
 
 /// Whether the hub `id` answers, for its row in the list: `ok`, `refused`, or `away` when it has
-/// not answered in three seconds. The app's own connection: no web view, cookie or forwarder.
+/// not answered in three seconds. One refusal alone is not believed. The app's own connection: no
+/// web view, cookie or forwarder.
 #[tauri::command]
 async fn check(app: State<'_, App>, id: String) -> Result<&'static str, Trouble> {
     let hubs = hubs_of(&app)?;
-    let answer = match tokio::time::timeout(ANSWERS, hubs.probe(&id)).await {
-        Ok(Ok(Some(Ok(())))) => "ok",
-        Ok(Ok(Some(Err(agent_fleet_phone::Failure::Refused)))) => "refused",
+    let answer = match hubs.probe_within(&id, ANSWERS).await {
+        Ok(Some(Ok(()))) => "ok",
+        Ok(Some(Err(Failure::Refused))) => "refused",
         _ => "away",
     };
     // Nothing of a refused hub's kept board can be sent: it is not kept, nor asked about.

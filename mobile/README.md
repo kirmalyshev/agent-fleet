@@ -19,8 +19,9 @@ are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
   reaches the hub. Every app on a phone can reach a loopback port, so a connection is served, and
   the hub dialled, only when its first request carries the secret of this launch (the launch
   address, then an `HttpOnly`, `SameSite=Strict` cookie), with its own `Host` and no other
-  `Origin`. One refused handshake is not believed: the web view gets a 401 only after four in
-  a row, half a second apart.
+  `Origin`. The web view gets a 401 only for a refusal that is believed.
+- **A refusal** is believed only after four in a row, half a second apart: a handshake cut short
+  looks like one, and a hub that refuses has its kept board dropped.
 - **The key**: one item in the platform's key store holds the paired hubs and their private keys.
   The app writes no file of its own with them and nothing to web storage.
 

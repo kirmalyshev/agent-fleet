@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use keyring_core::Entry;
 use serde::{Deserialize, Serialize};
@@ -180,10 +181,21 @@ impl Hubs {
 
     /// Whether the hub `id` lets this phone in now; `None` when the phone knows no such hub.
     pub async fn probe(&self, id: &str) -> Result<Option<Result<(), Failure>>, VaultError> {
+        self.probe_within(id, noise::PATIENCE).await
+    }
+
+    /// [`Hubs::probe`], for a hub that is away once it has not answered for `each`. One that
+    /// refuses is asked a few times, each time that long at most.
+    pub async fn probe_within(
+        &self,
+        id: &str,
+        each: Duration,
+    ) -> Result<Option<Result<(), Failure>>, VaultError> {
         let Some(paired) = self.find(id)? else {
             return Ok(None);
         };
-        Ok(Some(noise::dial(&paired.peer(), &[]).await.map(drop)))
+        let looked = noise::dial_paired(&paired.peer(), each, || true).await;
+        Ok(Some(looked.map(drop)))
     }
 
     /// A loopback forwarder to the hub `id`, with a secret of its own. Hold one at a time: a web
@@ -261,6 +273,17 @@ pub(crate) mod tests {
         )
         .parse()
         .unwrap()
+    }
+
+    /// A phone that is paired with `hub` alone, and the hub's id.
+    pub(crate) fn paired_with(hub: &Paired) -> (Hubs, String) {
+        let hubs = Hubs::new(memory());
+        let kept = Kept {
+            hubs: vec![hub.clone()],
+            last: None,
+        };
+        write(&hubs.entry(), &kept).unwrap();
+        (hubs, hex(&hub.hub_key))
     }
 
     #[tokio::test]
