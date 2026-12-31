@@ -790,3 +790,54 @@ fn a_row_whose_lead_was_at_work_a_while_ago_says_who_and_when() {
         );
     }
 }
+
+/// #3035: a paused goal is counted apart, and "In order" offers nothing of it, nor of one before
+/// the person's yes, as anybody's next.
+#[test]
+fn a_paused_goal_is_said_counted_apart_and_offers_no_next_task() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(LEAD, "goal:b", "B", false);
+    l.given("goal:a", LEAD);
+    l.given("goal:b", LEAD);
+    l.task("task:p/1", Some("goal:a"));
+    l.task("task:p/2", Some("goal:b"));
+    let next = |l: &Log| {
+        let b = l.board();
+        let goals = b["inOrder"]["goals"].as_array().unwrap().clone();
+        let next = goals.iter().filter(|g| !g["next"].is_null());
+        next.map(|g| g["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(next(&l), ["goal:a"]);
+
+    let interview = Known::GoalWorkflow(GoalWorkflow {
+        goal: "goal:a".into(),
+        mode: WorkflowMode::Interview,
+        words: None,
+    });
+    l.say(BOARD_ACTOR, interview, None);
+    assert_eq!(next(&l), ["goal:b"], "before the yes");
+
+    let paused = Known::GoalPaused(GoalPaused {
+        goal: "goal:a".into(),
+        why: "the bank".into(),
+        ends: "its answer".into(),
+        until: None,
+    });
+    l.say(BOARD_ACTOR, paused, None);
+    assert_eq!(next(&l), ["goal:b"], "paused");
+
+    let b = l.board();
+    let rows = b["rows"].as_array().unwrap();
+    let a = rows.iter().find(|r| r["id"] == "goal:a").unwrap();
+    assert_eq!(a["holds"]["line"], "paused", "{a}");
+    assert_eq!(a["holds"]["text"], "Paused by you");
+    assert_eq!(a["holds"]["rest"], "the bank");
+    assert!(a["holds"]["since"].is_string());
+    assert_eq!(a["mark"], "idle");
+    assert_eq!(
+        b["sums"],
+        json!({"goals": 2, "moving": 0, "waiting": 0, "stuck": 1, "paused": 1})
+    );
+}

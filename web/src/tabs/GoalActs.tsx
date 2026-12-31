@@ -60,6 +60,8 @@ export function usePress(token: string, told?: string) {
   return {
     state,
     send,
+    /** `retry` with other words: what follows the first press follows this one. */
+    resend: (body: PressBody) => void send(body, then.current),
     retry: () => void (held.current.at === 'failed' && send(held.current.body, then.current)),
     /** Nothing more to press: on its way, or taken and the page not yet told. */
     isOff: state.at === 'sending' || (state.at === 'done' && sentOn.current === told),
@@ -69,7 +71,7 @@ export function usePress(token: string, told?: string) {
 export type Press = ReturnType<typeof usePress>;
 
 /** A press the hub did not take. `again`: a button to repeat it, where the first one is gone or moved. */
-export function Failed({press, again = true, lead, onClose, typed, resend}: {press: Press; again?: boolean; lead?: string; onClose?: () => void; /** The words in the field now, and how a press with them is sent: “Try again” never sends older ones. */ typed?: string; resend?: (body: PressBody) => void}) {
+export function Failed({press, again = true, lead, onClose, typed, resend, now}: {press: Press; again?: boolean; lead?: string; onClose?: () => void; /** The words in the field now, and how a press with them is sent: “Try again” never sends older ones. */ typed?: string; resend?: (body: PressBody) => void; /** In place of `typed` where the words are not the body's `words`: the press as the fields stand now, none where they are empty. */ now?: (body: PressBody) => PressBody | undefined}) {
   const {isMobile} = useAppShellMobile();
   if (press.state.at !== 'failed') return null;
   const {error, newest} = press.state;
@@ -81,7 +83,8 @@ export function Failed({press, again = true, lead, onClose, typed, resend}: {pre
   const {body} = press.state;
   const words = 'words' in body && body.words && resend ? typed : undefined;
   // With the field emptied there is nothing to send again: the buttons beside it say the rest.
-  const retry = !again || words === '' ? undefined : words === undefined ? press.retry : () => resend!({...body, words} as PressBody);
+  const next = now ? now(body) : words === undefined ? body : words ? ({...body, words} as PressBody) : undefined;
+  const retry = !again || !next ? undefined : next === body ? press.retry : () => (resend ?? press.resend)(next);
   return <NotSaved lead={lead} error={error} words={newest && `The words now, version ${newest.version}: “${newest.text}”`} onRetry={retry} />;
 }
 

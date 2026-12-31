@@ -33,7 +33,8 @@ const lasted = (since: string, now: number) => spelled(since, now).replace(/^1 d
 /** The line under a goal's words; the goal's page is where it is answered. */
 export function Holds({id, holds, now}: {id: string; holds?: Held; now: number}) {
   if (!holds) return null;
-  const color = holds.line === 'moves' ? 'var(--color-text-secondary)' : 'var(--color-text-orange)';
+  // A pause is somebody's choice, not a fault.
+  const color = holds.line === 'moves' || holds.line === 'paused' ? 'var(--color-text-secondary)' : 'var(--color-text-orange)';
   return (
     <Link href={goalAddress(id)}>
       <Text type="supporting" display="block" wordBreak="break-word" maxLines={2}>

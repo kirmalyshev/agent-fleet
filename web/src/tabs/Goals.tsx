@@ -341,9 +341,9 @@ function ByLead({goals, filter, paneOf, now, skew, board}: ListProps & {board: B
   );
 }
 
-/** Each goal that stands somewhere is in exactly one of the three (#2576). */
-const sums = ({goals, moving, waiting, stuck}: NonNullable<GoalsBoard['sums']>) =>
-  goals ? `${plural(goals, 'goal')}: ${moving} ${moving === 1 ? 'moves' : 'move'}, ${waiting} ${waiting === 1 ? 'waits' : 'wait'} for you, ${stuck} stuck.` : '';
+/** Each goal that stands somewhere is in exactly one of the three, or paused (#2576, #3035). */
+const sums = ({goals, moving, waiting, stuck, paused}: NonNullable<GoalsBoard['sums']>) =>
+  goals ? `${plural(goals, 'goal')}: ${moving} ${moving === 1 ? 'moves' : 'move'}, ${waiting} ${waiting === 1 ? 'waits' : 'wait'} for you, ${stuck} stuck${paused ? `, ${paused} paused` : ''}.` : '';
 
 function summary({counts: c}: GoalsBoard): string {
   const said = [

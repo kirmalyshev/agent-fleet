@@ -5,7 +5,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 
 use crate::agent_id::short;
-use crate::goal_stands::{Bar, Line, What, Why, goal_stands, task_stands};
+use crate::goal_stands::{Bar, Line, Preparing, What, Why, goal_stands, task_stands};
 use crate::idle_work::Why as Rest;
 use crate::state::{State, TaskRow};
 
@@ -33,13 +33,20 @@ pub(super) struct Holds {
     rest: Option<String>,
 }
 
-/// The line over the lists: each goal that stands somewhere is in exactly one of the three.
+/// The line over the lists: each goal that stands somewhere is in exactly one of the three, or
+/// paused.
 #[derive(Serialize, Default, Debug, PartialEq)]
 pub(super) struct Sums {
     goals: usize,
     moving: usize,
     waiting: usize,
     stuck: usize,
+    #[serde(skip_serializing_if = "none")]
+    paused: usize,
+}
+
+fn none(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Sums {
@@ -50,6 +57,7 @@ impl Sums {
             match h.line {
                 "moves" => sums.moving += 1,
                 "operator" => sums.waiting += 1,
+                "paused" => sums.paused += 1,
                 _ => sums.stuck += 1,
             }
         }
@@ -83,6 +91,7 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
         Line::Moves => "moves",
         Line::Operator => "operator",
         Line::Stuck => "stuck",
+        Line::Paused => "paused",
     };
     let mut since = stands.since;
     let mut rest = None;
@@ -108,6 +117,43 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
             });
             head.into()
         }
+        Why::Paused { by, why } => {
+            rest = Some(why.clone());
+            let by = match by.as_str() {
+                by if by.starts_with("human:") => "you",
+                crate::event::COORDINATOR => "the coordinator",
+                by => short(by),
+            };
+            format!("Paused by {by}")
+        }
+        Why::Preparing { lead } => match lead {
+            Preparing::Works => {
+                since = None;
+                "Its lead prepares the questions".into()
+            }
+            Preparing::Between => {
+                let ago = since.take().map_or(0, |at| (now - at).num_minutes());
+                format!(
+                    "Its lead prepares the questions, at work {} min ago",
+                    ago.max(1)
+                )
+            }
+            Preparing::Rests { agent, rest: why } => {
+                let why = match why {
+                    Rest::Held(what) => format!("is held: {what}"),
+                    why => rests(why).into(),
+                };
+                format!("No questions yet: {} {why}", short(agent))
+            }
+            Preparing::Silent { agent } => {
+                format!(
+                    "No questions yet: {} rests and gives no reason",
+                    short(agent)
+                )
+            }
+            Preparing::Gone => "No questions yet: its lead is gone".into(),
+            Preparing::Nobody => "Nobody leads it, so nobody asks you its questions".into(),
+        },
         Why::Moves { agents } => {
             since = None;
             match (finished_lately(state, goal, now), agents) {
@@ -180,12 +226,20 @@ fn mark(why: &Why) -> &'static str {
     match why.line() {
         Line::Moves => "working",
         Line::Operator => "asking",
+        Line::Paused => "idle",
         Line::Stuck => match why {
             Why::Outside { .. }
             | Why::Blocked { .. }
             | Why::Agent {
                 rest: Rest::Held(_),
                 ..
+            }
+            | Why::Preparing {
+                lead:
+                    Preparing::Rests {
+                        rest: Rest::Held(_),
+                        ..
+                    },
             } => "stuck",
             _ => "idle",
         },
