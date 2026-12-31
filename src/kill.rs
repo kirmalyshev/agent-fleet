@@ -870,7 +870,7 @@ impl Claim {
         match whose {
             Whose::Nobody => Self::Unmarked,
             Whose::Unread => Self::Unread,
-            Whose::Agent(id) => match crate::scan::now_named(s, &id) {
+            Whose::Agent(id) => match s.now_named(&id) {
                 id if id == me => Self::Mine,
                 id if s.agents.contains_key(&id) => Self::Other(id),
                 _ => Self::Gone,

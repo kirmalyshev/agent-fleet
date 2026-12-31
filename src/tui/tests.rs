@@ -326,6 +326,7 @@ fn a_rule_row_puts_expiry_in_for_and_explains_itself() {
     };
     let hold = |pid: u32, cwd: &str, mins: i64, waiting: bool| {
         let h = ResourceHold {
+            agent: None,
             host: "h".into(),
             resource: "sim".into(),
             pid,

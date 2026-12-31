@@ -1828,6 +1828,11 @@ pub struct HeavyJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub scope: Option<ShortCmd>,
+    /// The agent it is of, by the marks of its process: nobody else is charged for it (#3066).
+    /// Absent: not told, and it is whoever's tree `cwd` is in. Read only until every host and the
+    /// hub read it; no writer sets it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// The host agent's own vitals. Counters run from the host's start, so a drop in `uptime_s`
@@ -2044,6 +2049,11 @@ pub struct ResourceHold {
     pub scope: Option<String>,
     /// When it took the resource or joined the queue.
     pub since: DateTime<Utc>,
+    /// The agent it is of, by the marks of its process: nobody else is charged for it (#3066).
+    /// Absent: not told, and it is whoever's tree `cwd` is in. Read only until every host and the
+    /// hub read it; no writer sets it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// `pid` let go of the resource or left its queue. Without `pid`: nobody holds or waits for it.

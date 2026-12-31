@@ -8209,6 +8209,7 @@ console.log("ok");
                 host: "h".into(),
                 resource: "sim".into(),
                 holder: Some(crate::state::Hold {
+                    agent: None,
                     pid: 4,
                     started: Some(now),
                     cwd: Some("/wt".into()),

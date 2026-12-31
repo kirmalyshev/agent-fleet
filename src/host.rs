@@ -508,6 +508,7 @@ async fn stop_scratch(view: Arc<View>, host: String, them: Vec<scan::Leftover>) 
 /// A hold or queue seat on the wire, pinned to its process attempt.
 fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
     ResourceHold {
+        agent: None,
         host: host.to_string(),
         resource: resource.to_string(),
         pid: h.pid(),

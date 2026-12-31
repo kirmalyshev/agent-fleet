@@ -383,7 +383,7 @@ pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Caus
     {
         return Cause::simple(StuckCause::Permission, "a permission or trust prompt waits");
     }
-    if let Some((detail, _, _)) = crate::doctor::resource_wait(s, a) {
+    if let Some((detail, _, _)) = crate::doctor::resource_wait(s, id, a) {
         return Cause {
             kind: StuckCause::Resource,
             detail,
@@ -766,7 +766,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             if told {
                 None
             } else {
-                let (_, since, eta) = crate::doctor::resource_wait(s, a)?;
+                let (_, since, eta) = crate::doctor::resource_wait(s, id, a)?;
                 // the wait is overdue once it beats 2× the holder's stated ETA or 60 min
                 let waited = now - since;
                 if waited > Duration::minutes(60) || eta.is_some_and(|e| waited > e * 2) {
@@ -4675,6 +4675,7 @@ profile = "work"
                 host: "h".into(),
                 resource: "sim".into(),
                 holder: Some(crate::state::Hold {
+                    agent: None,
                     pid: 1,
                     started: None,
                     cwd: Some("/w/other".into()),
@@ -4682,6 +4683,7 @@ profile = "work"
                     since: now - Duration::minutes(30),
                 }),
                 waiting: vec![crate::state::Hold {
+                    agent: None,
                     pid: 2,
                     started: None,
                     cwd: Some("/w/a".into()),
@@ -5118,6 +5120,7 @@ profile = "work"
                         host: "h".into(),
                         resource: "sim".into(),
                         holder: Some(crate::state::Hold {
+                            agent: None,
                             pid: 9,
                             started: None,
                             cwd: Some("/w/a".into()),
@@ -5127,7 +5130,10 @@ profile = "work"
                         waiting: vec![],
                     },
                 );
-                assert!(crate::doctor::resource_wait(&s, &s.agents["agent:h/s/a"]).is_some());
+                assert!(
+                    crate::doctor::resource_wait(&s, "agent:h/s/a", &s.agents["agent:h/s/a"])
+                        .is_some()
+                );
             }
             stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
             let kinds: Vec<String> = msgs(&host).into_iter().map(|m| m.kind).collect();
@@ -5764,6 +5770,7 @@ profile = "work"
                 host: "h".into(),
                 resource: "sim".into(),
                 holder: Some(crate::state::Hold {
+                    agent: None,
                     pid: 9,
                     started: None,
                     cwd: Some("/w/b".into()),
@@ -5771,6 +5778,7 @@ profile = "work"
                     since: now,
                 }),
                 waiting: vec![crate::state::Hold {
+                    agent: None,
                     pid: 11,
                     started: None,
                     cwd: Some("/w/a".into()),

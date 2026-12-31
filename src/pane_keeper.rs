@@ -1095,6 +1095,8 @@ mod tests {
         does: Mutex<VecDeque<Does>>,
         typed: Mutex<String>,
         free: Mutex<Vec<Option<Duration>>>,
+        /// Calls that came as far as doing it.
+        calls: AtomicU64,
         asks: Mutex<Option<u64>>,
         started: Instant,
         jumped: AtomicU64,
@@ -1113,6 +1115,7 @@ mod tests {
             tokio::time::sleep(free.unwrap_or_default()).await;
             let does = self.does.lock().unwrap().pop_front();
             (self.begun).store(!matches!(does, Some(Does::Looks)), Relaxed);
+            self.calls.fetch_add(1, Relaxed);
             let types = || {
                 let text = match (input, part) {
                     (Input::Text { text } | Input::Send { text, .. }, 0) => text,
@@ -1181,6 +1184,7 @@ mod tests {
             does: Mutex::new(does.iter().copied().collect()),
             typed: Mutex::default(),
             free: Mutex::default(),
+            calls: AtomicU64::new(0),
             asks: Mutex::default(),
             started: Instant::now(),
             jumped: AtomicU64::new(0),
@@ -1253,6 +1257,23 @@ mod tests {
             ended.await.unwrap();
         }
 
+        /// Until the pane was called for the `n`th time, and that call is under way or over: a busy
+        /// machine takes its time to come so far.
+        async fn called(&self, n: u64) {
+            let until = Instant::now() + Duration::from_secs(10);
+            while self.pane.calls.load(Relaxed) < n {
+                assert!(Instant::now() < until, "the pane was not called {n} times");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// Until its line is away.
+        async fn is_away(&mut self) {
+            let away = self.seen.wait_for(|line| matches!(line, Line::Away { .. }));
+            let away = tokio::time::timeout(Duration::from_secs(10), away).await;
+            away.expect("its line stayed open").unwrap();
+        }
+
         fn typed(&self) -> String {
             self.pane.typed.lock().unwrap().clone()
         }
@@ -1271,9 +1292,11 @@ mod tests {
     /// The answer was lost with the page's socket: the page sends it again, joined otherwise.
     #[tokio::test]
     async fn what_a_page_sends_again_is_typed_once() {
-        let mut rig = rig(&[Does::Slow(40)]);
+        // What waits behind the slow call is not too late, however busy the machine is.
+        let holds = Duration::from_secs(60);
+        let mut rig = rig_with(&[Does::Slow(300)], Times { holds, ..TIMES });
         rig.say(1, "a").await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig.called(1).await;
         rig.comes_back().await;
         for (n, text) in [(1, "a"), (2, "b"), (3, "c")] {
             rig.pressed(n, text, rig.pane.now(), true).await;
@@ -1291,12 +1314,12 @@ mod tests {
     /// The call under way is not made again for a page that is gone.
     #[tokio::test]
     async fn nothing_is_tried_again_for_a_page_that_is_away() {
-        let rig = rig(&[Does::Unsent; 1_000]);
+        let mut rig = rig(&[Does::Unsent; 1_000]);
         rig.say(1, "a").await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        rig.called(2).await;
         let line = rig.line;
         rig.words.send(Word::Closed { line }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        rig.is_away().await;
         let tries = rig.pane.free.lock().unwrap().len();
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(rig.pane.free.lock().unwrap().len(), tries);
@@ -1349,7 +1372,7 @@ mod tests {
         let mut rig3 = rig(&[Does::Unsent; 1_000]);
         rig3.say(1, "a").await;
         rig3.say(2, "\r").await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        rig3.called(2).await;
         rig3.pane.jumped.store(550, Ordering::Relaxed);
         assert_eq!(rig3.next().await, "1-1 not_sent");
         assert_eq!(rig3.next().await, "2-2 not_sent");
@@ -1362,7 +1385,7 @@ mod tests {
     #[tokio::test]
     async fn what_was_queued_before_a_sleep_is_not_typed_after_it() {
         let mut rig = rig_with(
-            &[Does::Slow(30)],
+            &[Does::Slow(300)],
             Times {
                 tick: Duration::from_secs(600),
                 holds: Duration::from_secs(60),
@@ -1371,7 +1394,7 @@ mod tests {
         );
         rig.say(1, "a").await;
         rig.say(2, "\r").await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig.called(1).await;
         rig.pane.jumped.store(550, Ordering::Relaxed);
         assert_eq!(rig.next().await, "typed 1", "it was under way");
         assert_eq!(rig.next().await, "2-2 too_late");
@@ -1451,13 +1474,10 @@ mod tests {
         for does in [&[][..], &[Does::Unsent; 1_000], &[Does::Slow(40)]] {
             let mut rig = rig(does);
             rig.say(1, "a").await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            rig.called(1).await;
             let (_, nobody) = mpsc::unbounded_channel();
             rig.said = nobody;
-            let is_away = |line: &Line| matches!(line, Line::Away { .. });
-            let away = rig.seen.wait_for(is_away);
-            let away = tokio::time::timeout(Duration::from_secs(10), away).await;
-            away.expect("its line stayed open").unwrap();
+            rig.is_away().await;
             tokio::time::sleep(Duration::from_millis(60)).await;
             let tries = rig.pane.free.lock().unwrap().len();
             tokio::time::sleep(Duration::from_millis(60)).await;
@@ -1474,7 +1494,7 @@ mod tests {
     async fn stopped_ends_the_call_and_answers_what_still_comes() {
         let mut rig = rig(&[Does::Hangs]);
         rig.say(1, "a").await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        rig.called(1).await;
         let why = "off".to_string();
         rig.words.send(Word::Stop { why }).await.unwrap();
         assert_eq!(rig.next().await, "1-1 may_have_arrived");
@@ -1486,10 +1506,11 @@ mod tests {
     #[tokio::test]
     async fn the_last_word_covers_what_was_not_typed_and_is_not_said_after_a_gap() {
         // The call ends as typed; what waits goes to the next program.
-        let mut rig1 = rig(&[Does::Slow(30)]);
+        let last = Duration::from_secs(10);
+        let mut rig1 = rig_with(&[Does::Slow(300)], Times { last, ..TIMES });
         rig1.say(1, "\r").await;
         rig1.say(2, "b").await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig1.called(1).await;
         rig1.ends().await;
         assert_eq!(rig1.next().await, "typed 1");
         assert_eq!(rig1.next().await, "last 1");
@@ -1501,14 +1522,14 @@ mod tests {
         // Surely nothing of it was sent.
         let mut rig2 = rig(&[Does::Unsent; 1_000]);
         rig2.say(1, "\r").await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig2.called(2).await;
         rig2.ends().await;
         assert_eq!(rig2.next().await, "last 0");
 
         // It only looked at the pane: nothing of it was sent either.
         let mut rig4 = rig(&[Does::Looks]);
         rig4.say(1, "\r").await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig4.called(1).await;
         rig4.ends().await;
         assert_eq!(rig4.next().await, "last 0");
 
@@ -1516,7 +1537,7 @@ mod tests {
         let mut rig3 = rig(&[Does::Hangs]);
         rig3.say(1, "\r").await;
         rig3.say(2, "b").await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig3.called(1).await;
         rig3.ends().await;
         assert_eq!(rig3.next().await, "1-1 may_have_arrived");
         assert_eq!(rig3.next().await, "2-2 not_sent");
