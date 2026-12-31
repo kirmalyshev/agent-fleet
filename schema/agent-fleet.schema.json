@@ -1006,6 +1006,13 @@
         "BlockerRaised": {
           "additionalProperties": false,
           "properties": {
+            "agent": {
+              "description": "The agent a lead keeps at rest on purpose (#2576), on an event with no task. Readers only\nfor now: no writer sets it until the hub and every host read it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "owner": {
               "description": "Who or what has to act: an agent, a resource, an ask.",
               "type": [
@@ -8898,6 +8905,13 @@
         },
         "Blocker": {
           "properties": {
+            "agent": {
+              "description": "The agent somebody above it keeps at rest on purpose (#2576): `State::kept`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "by": {
               "type": "string"
             },

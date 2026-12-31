@@ -2945,6 +2945,7 @@ mod tests {
     fn blockers_asks_msgs_open_and_close() {
         let mut s = State::default();
         let b = agent_ev(Known::BlockerRaised(BlockerRaised {
+            agent: None,
             what: "sim".into(),
             owner: None,
             unblocks_when: None,

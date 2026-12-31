@@ -50,6 +50,16 @@ set -a; eval "$(./dev env)"; set +a   # this shell's agent-fleet talks to it
 ./dev down --release                  # stops them and deletes the throwaway data
 ```
 
+A trial that starts Codex gives it a `CODEX_HOME` of the trial's own, never yours, and writes
+`app-server-daemon/settings.json` there before the first start:
+
+```json
+{"updater": {"autoUpdateEnabled": false}}
+```
+
+Else Codex can start an updater that outlives the trial. Its `codex app-server` can stay too:
+`agent-fleet kill` refuses it, as any agent program outside a trial server (#3082).
+
 `agent-fleet kill` refuses every `agent-fleet` process that proves to be a real instance's
 daemon, and an agent must not use a raw `kill`; `./dev down` is how an agent stops the daemons
 it started, and `kill` also takes a provable test hub or host (an instance no
@@ -243,6 +253,7 @@ installers goes there.
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
 | `src/scan/leftbehind.rs` | What a gone agent left running: its origin from the environment, scratch or a remembered worktree, and whether the fleet may stop it. |
 | `src/scan/worktrees.rs` | The git worktrees on this machine: discovery, the spawn mark, each tree's state. |
+| `src/scan/mux.rs` | Session multiplexers: which process is one, by every name it takes, and the socket a tmux process talks on. |
 | `src/scan/locks.rs` | Lock directories (`host --lock`): holder and waiter seats, their diff, a dead owner's orphans. |
 | `src/held.rs` | A run held by host load (#246): the `held` scope marker on a lock seat, the 5 min threshold, and the coordinator tell text naming the busiest worktrees. |
 | `src/cmdline.rs` | Command lines: a word quoted for a shell, a line cut for a notice, the end of an output (`tail`), a word found in a text, the path of this program to start it again, the commit it was built from. |
@@ -285,6 +296,7 @@ installers goes there.
 | `src/red_main/night.rs` | #2254: the scheduled runs of a gated repository's default branch; a red or three silent nights are told to the leads once and hold no merge. |
 | `src/sweep.rs` | Disk cleanup inside the host: extra worktrees attributed per agent (`agent-trees.json` — a cwd sighting, or a linked tree named for the agent alone and made while it was up, which gets the spawn marker), the reap at retire, the orphan sweep under disk pressure and daily, the idle-tree pass's git proofs and removal (the rule is `worktree::idle_tree`), per-agent cargo targets, stale `*-target` caches under disk pressure (`[sweep]`), a connected repo's own `[sweep] clean` from its committed fleet.toml, the retire of a dead agent's own worktree (`[sweep] dead_tree_after`), `uv cache prune`, and the floor pass (#577): under the disk floor, regenerable data goes oldest first with no grace, and one decision card names what is left. |
 | `src/sweep/fetch_left.rs` | The files a cut-off fetch leaves in a connected repository's `objects/pack` (#2650): removed by name once old and open in no process. |
+| `src/sweep/gone.rs` | What the `/tmp` pass removed, by name, in a file of the host's data dir (#3133): written before an entry goes, its bounds, and what is said of a repository's remote. |
 | `src/sweep/handover.rs` | The proofs for a folder a living agent hands over (#2473), and its removal. |
 | `src/sweep/copies.rs` | The proof that a plain copy of a connected repository in a scratchpad (no `.git`) holds nothing a pushed commit does not (#1956). |
 | `src/sweep/proof.rs` | The proof that a repository an agent leaves behind holds nothing its connected checkout or remote does not (#2567): the scratch dirs moved aside, what a retire and doctor say of them. |

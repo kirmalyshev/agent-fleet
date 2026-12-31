@@ -495,6 +495,7 @@ impl Host {
                     continue;
                 }
                 let body = Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: b.what.clone(),
                     owner: b.owner.clone(),
                     unblocks_when: b.until.clone(),

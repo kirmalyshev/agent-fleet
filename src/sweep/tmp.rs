@@ -8,13 +8,26 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use super::scratchpad::{Found, KEEP, lends, prove, remove_trees, walk};
-use super::{Keep, Phrase, PrHead, Prober, Report};
+use super::scratchpad::{Found, KEEP, lends, prove, refused, remove_trees, walk};
+use super::{Keep, Phrase, PrHead, Prober, Report, gone};
 
 const IDLE: Duration = Duration::from_secs(4 * 24 * 3600);
 
 const BESIDE: &str = "holds files beside its clones and worktrees";
 const CHANGED: &str = "changed since the proof";
+const UNWRITTEN: &str = "its removal could not be written down";
+
+/// What the pass is given besides the entries.
+pub struct Around<'a> {
+    /// The user whose leftovers go.
+    pub uid: u32,
+    /// An entry that is, or holds, one of these is not a leftover and is passed over.
+    pub protected: &'a [PathBuf],
+    /// Clones elsewhere that may borrow a leftover's objects.
+    pub others: &'a [PathBuf],
+    /// Where what goes is written down.
+    pub data_dir: &'a Path,
+}
 
 /// The temp dirs the pass looks in, canonical.
 pub fn tmp_roots() -> Vec<PathBuf> {
@@ -93,18 +106,20 @@ pub fn memory_full(
         .any(|r| in_memory(r) && fs(r).is_some_and(|(_, free, total)| free < total / 2))
 }
 
-/// Remove the old leftovers of `uid` directly under `roots`. An entry that is, or holds, one of
-/// `protected` is not a leftover and is passed over; `others` are clones elsewhere that may
-/// borrow a leftover's objects.
+/// Remove the old leftovers directly under `roots`.
 pub async fn sweep_tmp(
     roots: &[PathBuf],
-    uid: u32,
-    protected: &[PathBuf],
-    others: &[PathBuf],
+    around: &Around<'_>,
     probe: Prober,
     pr_head: PrHead,
     rep: &mut Report,
 ) {
+    let Around {
+        uid,
+        protected,
+        others,
+        ..
+    } = *around;
     let protected: Vec<PathBuf> = protected
         .iter()
         .flat_map(|p| [Some(p.clone()), std::fs::canonicalize(p).ok()])
@@ -159,17 +174,24 @@ pub async fn sweep_tmp(
             rep.keep(path.display().to_string(), size.held, why);
             continue;
         }
-        match remove(&path, uid, others, probe, pr_head).await {
+        match remove(&path, bytes, around, probe, pr_head).await {
             Ok(()) => {
                 if rep.took(&path, bytes) {
                     rep.measured += size.measured();
                     rep.cleared.add(None, crate::cleared::TEMPORARY, bytes);
                 }
                 let at = path.display().to_string();
+                eprintln!("agent-fleet host: removed {at} ({bytes} bytes)");
                 rep.removed
                     .push(format!("{at} ({})", super::size_said(&at, bytes)));
             }
-            Err(why) => rep.keep(path.display().to_string(), size.held, why),
+            Err(stopped) => {
+                let Stopped { why, went, left } = *stopped;
+                // Counted here only: a folder that went whole held its worktrees.
+                rep.absorb(went);
+                let held = super::measured_sizes(&left).await.held;
+                rep.keep(left.display().to_string(), held, why);
+            }
         }
     }
 }
@@ -214,55 +236,109 @@ async fn judge(
     if let Err((_, why)) = prove(path, found, first, pr_head).await {
         return Some(why);
     }
+    if let Some((_, why)) = refused(found) {
+        return Some(why);
+    }
     match beside(path, found) {
         Err(e) => Some(Keep::unproven(e)),
-        Ok(Some(at)) => Some(Keep::plain(BESIDE).seen_now(&at.display().to_string())),
+        Ok(Some(at)) => Some(Keep::plain(BESIDE).seen_here(&at.display().to_string())),
         Ok(None) => None,
     }
 }
 
-/// Remove `path`, proven by `judge`. The PR lookups take time: it is walked and proven again.
+/// A removal that did not take all of `path`.
+struct Stopped {
+    why: Keep,
+    /// The worktrees that went before it stopped.
+    went: Report,
+    /// Where the rest is.
+    left: PathBuf,
+}
+
+/// Remove `path` of `bytes`, proven by `judge`. The PR lookups take time: it is walked and proven
+/// again. It is written down (`gone`) before anything of it goes.
 async fn remove(
     path: &Path,
-    uid: u32,
-    checkouts: &[PathBuf],
+    bytes: u64,
+    around: &Around<'_>,
     probe: Prober,
     pr_head: PrHead,
-) -> Result<(), Keep> {
-    let mut again = Found::new(uid);
+) -> Result<(), Box<Stopped>> {
+    let whole = |why| {
+        Box::new(Stopped {
+            why,
+            went: Report::default(),
+            left: path.to_path_buf(),
+        })
+    };
+    let mut again = Found::new(around.uid);
     if walk(path, &mut again).is_err()
         || again.foreign
         || !old(&again)
         || prove(
             path,
             &again,
-            &mut super::proof::Prover::new(checkouts, pr_head),
+            &mut super::proof::Prover::new(around.others, pr_head),
             pr_head,
         )
         .await
         .is_err()
+        || refused(&again).is_some()
         || !matches!(beside(path, &again), Ok(None))
     {
-        return Err(Keep::plain(CHANGED));
+        return Err(whole(Keep::plain(CHANGED)));
     }
+    let repos = gone::repos(&again).await.map_err(whole)?;
+    // Those questions take time too: what is written down is what goes.
+    let mut last = Found::new(around.uid);
+    if walk(path, &mut last).is_err() || !last.same_as(&again) {
+        return Err(whole(Keep::plain(CHANGED)));
+    }
+    let going = gone::begin(around.data_dir, path, &again, bytes, &repos)
+        .map_err(|e| whole(Keep::plain(UNWRITTEN).seen_now(&e.to_string())))?;
     // Worktrees first, through git, so no repository elsewhere keeps a dead registration.
-    remove_trees(&again.trees, pr_head, &mut Report::default())
-        .await
-        .map_err(|(_, why)| why)?;
-    if !path.exists() {
-        return Ok(());
-    }
-    // Asked before the folder is moved aside and again after: nothing new can reach it then.
-    let still = |p: &Path| match beside(p, &again) {
-        Ok(None) => Ok(()),
-        _ => Err(CHANGED.to_string()),
+    let mut went = Report::default();
+    let why = match remove_trees(&again.trees, pr_head, &mut went).await {
+        Err((_, why)) => Some(why),
+        Ok(()) if !path.exists() => None,
+        Ok(()) => {
+            // Asked before the folder is moved aside and again after: nothing new can reach it
+            // then.
+            let still = |p: &Path| match beside(p, &again) {
+                Ok(None) => Ok(()),
+                _ => Err(CHANGED.to_string()),
+            };
+            match crate::cache::remove_unused_while(path, probe, still).await {
+                Ok(Some(_)) => None,
+                Ok(None) => Some(Keep::plain("in use")),
+                Err(e) if e == CHANGED => Some(Keep::plain(CHANGED)),
+                Err(e) => Some(Keep::unproven(e)),
+            }
+        }
     };
-    match crate::cache::remove_unused_while(path, probe, still).await {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => Err(Keep::plain("in use")),
-        Err(e) if e == CHANGED => Err(Keep::plain(CHANGED)),
-        Err(e) => Err(Keep::unproven(e)),
-    }
+    let Some(why) = why else {
+        going.end(gone::End::Gone);
+        return Ok(());
+    };
+    let aside = crate::cache::aside(path).filter(|a| a.exists() && !path.exists());
+    let left = aside.unwrap_or_else(|| path.to_path_buf());
+    let said = why.to_string();
+    let trees: Vec<String> = again
+        .trees
+        .iter()
+        .filter(|t| !left.join(t.strip_prefix(path).unwrap_or(t)).exists())
+        .map(|t| t.display().to_string())
+        .collect();
+    going.end(if trees.is_empty() && left == path {
+        gone::End::Stayed { why: said }
+    } else {
+        gone::End::Partly {
+            went: &trees,
+            left: &left,
+            why: said,
+        }
+    });
+    Err(Box::new(Stopped { why, went, left }))
 }
 
 #[cfg(test)]
@@ -348,9 +424,26 @@ mod tests {
     }
 
     async fn run(root: &Path, uid: u32, protected: &[PathBuf], probe: Prober) -> Report {
+        let data = tempfile::tempdir().unwrap();
+        run_in(data.path(), root, uid, protected, probe, no_pr).await
+    }
+
+    async fn run_in(
+        data_dir: &Path,
+        root: &Path,
+        uid: u32,
+        protected: &[PathBuf],
+        probe: Prober,
+        pr_head: PrHead,
+    ) -> Report {
         let mut rep = Report::default();
-        let roots = [root.to_path_buf()];
-        sweep_tmp(&roots, uid, protected, &[], probe, no_pr, &mut rep).await;
+        let around = Around {
+            uid,
+            protected,
+            others: &[],
+            data_dir,
+        };
+        sweep_tmp(&[root.to_path_buf()], &around, probe, pr_head, &mut rep).await;
         rep
     }
 
@@ -568,6 +661,320 @@ mod tests {
             if came {
                 std::fs::remove_file(late).unwrap();
             }
+        }
+    }
+
+    type Yes<'a> = std::pin::Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
+
+    /// A root and a data dir, `tmp` and `data` of one folder, so that a probe finds the data dir.
+    fn root_and_data() -> (tempfile::TempDir, PathBuf, PathBuf, u32) {
+        let (tmp, base, uid) = root();
+        let (at, data) = (base.join("tmp"), base.join("data"));
+        std::fs::create_dir(&at).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        (tmp, at, data, uid)
+    }
+
+    /// A folder `x` under `at` of two worktrees, each with a commit of its own on no remote.
+    fn two_trees(repos: &Path, at: &Path) -> PathBuf {
+        let (repo, x) = (repos.join("repo"), at.join("x"));
+        clone_at(&repo);
+        std::fs::create_dir(&x).unwrap();
+        for name in ["one", "two"] {
+            let tree = x.join(name);
+            tree_at(&repo, &tree);
+            std::fs::write(tree.join("f"), vec![7; 300_000]).unwrap();
+            sh(&tree, &["add", "f"]);
+            sh(&tree, &["commit", "-q", "-m", name]);
+        }
+        age(at);
+        x
+    }
+
+    /// #3133: what went of an entry that did not go whole is said, once, wherever it is said.
+    #[tokio::test]
+    async fn an_entry_that_goes_only_partly_says_what_went() {
+        /// The commits are in a pull request until one of the two trees is gone.
+        fn while_both<'a>(tree: &'a Path, _: &'a str) -> Yes<'a> {
+            let x = tree.parent().unwrap();
+            let both = x.join("one").exists() && x.join("two").exists();
+            Box::pin(async move { Ok(both) })
+        }
+        let (_tmp, at, data, uid) = root_and_data();
+        let repos = tempfile::tempdir().unwrap();
+        let x = two_trees(repos.path(), &at);
+        let before = crate::sweep::measured_sizes(&x).await;
+        let rep = run_in(&data, &at, uid, &[], idle(), while_both).await;
+        let (went, left): (Vec<_>, Vec<_>) = ["one", "two"]
+            .map(|n| x.join(n).display().to_string())
+            .into_iter()
+            .partition(|t| !Path::new(t).exists());
+        assert_eq!((went.len(), left.len()), (1, 1), "{rep:?}");
+        assert_eq!(rep.removed.len(), 1, "{rep:?}");
+        assert!(rep.removed[0].starts_with(&format!("{} (", went[0])));
+        let after = crate::sweep::measured_sizes(&x).await;
+        let freed = rep.freed + rep.memory;
+        assert!(freed >= 300_000, "{rep:?}");
+        assert!(freed + after.disk <= before.disk, "counted once: {rep:?}");
+        assert_eq!(rep.kept.len(), 1, "{rep:?}");
+        assert_eq!(rep.kept[0].0, x.display().to_string());
+        assert_eq!(rep.kept[0].1, after.held, "measured again");
+        let lines = gone::tests::lines(&data);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["state"], "going");
+        assert_eq!(lines[1]["state"], "partly");
+        assert_eq!(lines[0]["id"], lines[1]["id"]);
+        assert_eq!(lines[1]["went"], serde_json::json!(went));
+        assert_eq!(lines[1]["left"], x.display().to_string());
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_goes_whole_is_counted_once() {
+        fn in_a_pr<'a>(_: &'a Path, _: &'a str) -> Yes<'a> {
+            Box::pin(async { Ok(true) })
+        }
+        let (_tmp, at, data, uid) = root_and_data();
+        let repos = tempfile::tempdir().unwrap();
+        let x = two_trees(repos.path(), &at);
+        let before = crate::sweep::measured_sizes(&x).await.disk;
+        let rep = run_in(&data, &at, uid, &[], idle(), in_a_pr).await;
+        assert!(!x.exists(), "{rep:?}");
+        assert_eq!(rep.freed + rep.memory, before, "{rep:?}");
+        assert_eq!(rep.removed.len(), 1, "{rep:?}");
+        assert_eq!(gone::tests::lines(&data)[1]["state"], "gone");
+    }
+
+    /// #3151: a worktree from before the fleet keeps its folder, and nothing "failed".
+    #[tokio::test]
+    async fn a_worktree_from_before_the_fleet_keeps_the_others_of_its_folder() {
+        fn in_a_pr<'a>(_: &'a Path, _: &'a str) -> Yes<'a> {
+            Box::pin(async { Ok(true) })
+        }
+        for old in ["one", "two"] {
+            let (_tmp, at, data, uid) = root_and_data();
+            let repos = tempfile::tempdir().unwrap();
+            let x = two_trees(repos.path(), &at);
+            crate::sweep::made_long_ago(&x.join(old));
+            let _line = crate::since::tests::fleet_of_ten_days();
+            let rep = run_in(&data, &at, uid, &[], idle(), in_a_pr).await;
+            let both = x.join("one").exists() && x.join("two").exists();
+            assert!(both && rep.removed.is_empty(), "{rep:?}");
+            assert_eq!(why(&rep, &x), Phrase::BeforeFleet.text());
+            assert_eq!(rep.kept[0].2.class(), crate::sweep::Class::Quiet);
+            assert!(gone::tests::lines(&data).is_empty());
+        }
+    }
+
+    /// #3151: the same for one from before its project was connected, read first or second.
+    #[tokio::test]
+    async fn a_worktree_from_before_its_project_keeps_the_others_of_its_folder() {
+        let mut read = std::collections::BTreeSet::new();
+        for old in ["one", "two"] {
+            let (_tmp, at, data, uid) = root_and_data();
+            let repos = tempfile::tempdir().unwrap();
+            let (later, other) = (repos.path().join("later"), repos.path().join("other"));
+            clone_at(&later);
+            clone_at(&other);
+            let x = at.join("x");
+            for name in ["one", "two"] {
+                let repo = if name == old { &later } else { &other };
+                tree_at(repo, &x.join(name));
+            }
+            age(&at);
+            let mut found = Found::new(uid);
+            walk(&x, &mut found).unwrap();
+            read.insert(found.trees.iter().position(|t| t.ends_with(old)));
+            {
+                let _list = crate::connected_since::tests::connected(&later, 1);
+                let rep = run_in(&data, &at, uid, &[], idle(), no_pr).await;
+                let both = x.join("one").exists() && x.join("two").exists();
+                assert!(both && rep.removed.is_empty(), "{rep:?}");
+                assert_eq!(why(&rep, &x), Phrase::BeforeProject.text());
+                assert_eq!(rep.kept[0].2.class(), crate::sweep::Class::Quiet);
+                assert!(gone::tests::lines(&data).is_empty());
+            }
+            // Connected before they were made, both go.
+            let _list = crate::connected_since::tests::connected(&later, -1);
+            let rep = run_in(&data, &at, uid, &[], idle(), no_pr).await;
+            assert!(!x.exists(), "{rep:?}");
+        }
+        assert_eq!(read.len(), 2, "the old one was read first and second");
+    }
+
+    /// A refusal known beforehand takes nothing of the entry.
+    #[tokio::test]
+    async fn one_locked_worktree_keeps_the_others_of_its_folder() {
+        fn in_a_pr<'a>(_: &'a Path, _: &'a str) -> Yes<'a> {
+            Box::pin(async { Ok(true) })
+        }
+        let repos = tempfile::tempdir().unwrap();
+        for (n, locked) in ["one", "two"].into_iter().enumerate() {
+            let (_tmp, at, data, uid) = root_and_data();
+            let repos = repos.path().join(n.to_string());
+            let x = two_trees(&repos, &at);
+            let tree = x.join(locked);
+            let tree = tree.to_str().unwrap();
+            sh(&repos.join("repo"), &["worktree", "lock", tree]);
+            age(&at);
+            let rep = run_in(&data, &at, uid, &[], idle(), in_a_pr).await;
+            let both = x.join("one").exists() && x.join("two").exists();
+            assert!(both && rep.removed.is_empty(), "{rep:?}");
+            assert!(gone::tests::lines(&data).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_process_that_comes_after_the_worktrees_went_leaves_a_partly() {
+        fn once_empty(p: &Path) -> Probed<'_> {
+            let holders = if p.join("one").exists() {
+                vec![]
+            } else {
+                vec![1]
+            };
+            Box::pin(async {
+                Ok(Probe {
+                    holders,
+                    unseen: vec![],
+                })
+            })
+        }
+        fn in_a_pr<'a>(_: &'a Path, _: &'a str) -> Yes<'a> {
+            Box::pin(async { Ok(true) })
+        }
+        let (_tmp, at, data, uid) = root_and_data();
+        let repos = tempfile::tempdir().unwrap();
+        let x = two_trees(repos.path(), &at);
+        let rep = run_in(&data, &at, uid, &[], once_empty, in_a_pr).await;
+        assert_eq!(why(&rep, &x), "in use", "{rep:?}");
+        assert_eq!(rep.removed.len(), 2, "{rep:?}");
+        let lines = gone::tests::lines(&data);
+        assert_eq!(lines[1]["state"], "partly");
+        assert_eq!(lines[1]["went"].as_array().unwrap().len(), 2);
+        // A commit of a pull request only: a fetch of the branches does not bring it.
+        assert_eq!(lines[0]["repos"][0]["found"], "no branch of the remote");
+        assert_eq!(lines[0]["repos"][0]["kind"], "worktree");
+    }
+
+    type Probed<'a> = std::pin::Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + 'a>>;
+
+    #[tokio::test]
+    async fn a_folder_whose_removal_fails_half_way_is_named_where_it_lies() {
+        use std::os::unix::fs::PermissionsExt as _;
+        /// Once the folder is moved aside, nothing can be taken out of its parent.
+        fn locks_the_root(p: &Path) -> Probed<'_> {
+            if p.file_name().unwrap().to_str().unwrap().starts_with('.') {
+                let locked = std::fs::Permissions::from_mode(0o555);
+                std::fs::set_permissions(p.parent().unwrap(), locked).unwrap();
+            }
+            Box::pin(async { Ok(Probe::default()) })
+        }
+        let (_tmp, at, data, uid) = root_and_data();
+        if uid == 0 {
+            return;
+        }
+        clone_at(&at.join("x"));
+        age(&at);
+        let rep = run_in(&data, &at, uid, &[], locks_the_root, no_pr).await;
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let aside = at.join(".x.agent-fleet-removing").display().to_string();
+        assert_eq!(rep.kept[0].0, aside, "{rep:?}");
+        let lines = gone::tests::lines(&data);
+        assert_eq!(lines[0]["aside"], aside);
+        assert_eq!(lines[1]["state"], "partly");
+        assert_eq!(lines[1]["left"], aside);
+    }
+
+    #[tokio::test]
+    async fn what_goes_is_written_down_before_it_goes() {
+        /// The last question before the delete.
+        fn asks_for_the_line(p: &Path) -> Probed<'_> {
+            if p.file_name().unwrap().to_str().unwrap().starts_with('.') {
+                let data = p.parent().unwrap().with_file_name("data");
+                assert_eq!(gone::tests::lines(&data)[0]["state"], "going");
+            }
+            Box::pin(async { Ok(Probe::default()) })
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_tmp, at, data, uid) = root_and_data();
+        let x = at.join("x");
+        clone_at(&x.join("pushed"));
+        let address = "https://me:s3cret@github.com/o/r.git";
+        sh(&x.join("pushed"), &["remote", "add", "origin", address]);
+        // A trial merge: detached, and only the merge itself is on no remote.
+        let trial = x.join("trial");
+        clone_at(&trial);
+        sh(&trial, &["checkout", "-q", "-b", "side"]);
+        sh(&trial, &["commit", "-q", "--allow-empty", "-m", "s"]);
+        sh(&trial, &["update-ref", "refs/remotes/origin/side", "HEAD"]);
+        sh(&trial, &["checkout", "-q", "--detach", "main"]);
+        sh(&trial, &["merge", "-q", "--no-ff", "-m", "m", "side"]);
+        age(&at);
+        let rep = run_in(&data, &at, uid, &[], asks_for_the_line, no_pr).await;
+        assert!(!x.exists(), "{rep:?}");
+        assert_eq!(rep.removed.len(), 1, "{rep:?}");
+        let lines = gone::tests::lines(&data);
+        assert_eq!(lines[1]["state"], "gone");
+        let of = |at: &str| {
+            let repos = lines[0]["repos"].as_array().unwrap();
+            repos.iter().find(|r| r["at"] == at).unwrap().clone()
+        };
+        assert_eq!(of("pushed")["repo"], "github.com/o/r");
+        assert_eq!(of("pushed")["found"], "branch origin/main");
+        assert_eq!(of("pushed")["commit"].as_str().unwrap().len(), 40);
+        assert_eq!(of("trial")["repo"], "no remote on a forge");
+        let merged = of("trial")["found"].as_str().unwrap().to_string();
+        assert!(merged.starts_with("local merge of "), "{merged}");
+        let file = data.join(gone::FILE);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("s3cret") && !text.contains("me:"), "{text}");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_written_down_stays() {
+        let (_tmp, at, data, uid) = root_and_data();
+        std::fs::create_dir(data.join(gone::FILE)).unwrap();
+        clone_at(&at.join("x"));
+        age(&at);
+        let rep = run_in(&data, &at, uid, &[], idle(), no_pr).await;
+        assert!(at.join("x/.git").exists(), "{rep:?}");
+        assert!(why(&rep, &at.join("x")).starts_with(UNWRITTEN), "{rep:?}");
+    }
+
+    /// The first 100 repositories of an entry are named, and how many more there are.
+    #[tokio::test]
+    async fn an_entry_of_many_repositories_names_a_hundred() {
+        let (_tmp, at, data, uid) = root_and_data();
+        let first = at.join("x/0");
+        clone_at(&first);
+        for n in 1..=100 {
+            let to = at.join(format!("x/{n}"));
+            let copied = std::process::Command::new("cp");
+            let done = { copied }.arg("-R").arg(&first).arg(to).status();
+            assert!(done.unwrap().success());
+        }
+        let mut found = Found::new(uid);
+        walk(&at.join("x"), &mut found).unwrap();
+        let repos = gone::repos(&found).await.unwrap();
+        assert_eq!(repos.len(), 100);
+        gone::begin(&data, &at.join("x"), &found, 1, &repos).unwrap();
+        assert_eq!(gone::tests::lines(&data)[0]["more_repos"], 1);
+    }
+
+    /// #3133: the hub's log keeps a card and an answer, so neither names a person's file.
+    #[tokio::test]
+    async fn a_file_beside_a_clone_is_named_on_this_machine_only() {
+        let (_tmp, root, uid) = root();
+        clone_at(&root.join("a/clone"));
+        std::fs::write(root.join("a/secret-plan.docx"), "x").unwrap();
+        age(&root);
+        let rep = run(&root, uid, &[], idle()).await;
+        assert!(rep.text("due").contains("secret-plan.docx"), "{rep:?}");
+        let card = crate::sweep::floor_card(&["/: 1 GB free".into()], &rep.kept).unwrap();
+        for sent in [rep.text_sent("due"), rep.notice("due"), card] {
+            assert!(!sent.contains("secret-plan"), "{sent}");
+            assert!(sent.contains(BESIDE), "{sent}");
         }
     }
 

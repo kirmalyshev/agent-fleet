@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Board} from '../src/board.ts';
-import {boardWaits, fleetAlarm, codeParts, findingPlain, findingsSummary, groupFindings, home, matches, reportAddress, waitsFor} from '../src/findings.ts';
+import {boardWaits, fleetAlarm, codeParts, FINDING_PLAIN, findingParts, findingPlain, findingsSummary, groupFindings, home, matches, reportAddress, waitsFor} from '../src/findings.ts';
 
 const finding = (kind: string, subject = 'x', detail = '') => ({kind, subject, detail});
 
@@ -117,5 +117,14 @@ test('the public report of a bug takes no word from its detail (#2881)', () => {
     assert.equal(url.origin + url.pathname, 'https://github.com/kirmalyshev/agent-fleet/issues/new');
     assert.equal(url.searchParams.get('body'), `agent-fleet reports: ${words}.\n\nAdd what you may share: the finding stands on your board under Findings.`);
     for (const word of ['cart', 'bigbox', '42', 'quarterly', 'merger', 'secretshop', 'impossible state']) assert.ok(!url.href.includes(word) && !decodeURIComponent(url.href).includes(word), word);
+  }
+});
+
+// C13: one line first, and the rest behind "Details"; no sentence goes.
+test('the line and what Details opens hold every sentence of a kind’s words', () => {
+  for (const [kind, [who, next]] of Object.entries(FINDING_PLAIN)) {
+    const {line, rest} = findingParts(kind);
+    const first = who ? line.slice(0, -` Handled by ${who}.`.length) : line;
+    assert.equal([first, rest].filter(Boolean).join(' '), next, kind);
   }
 });

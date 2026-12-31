@@ -457,6 +457,7 @@ fn fleet_state() -> State {
         ),
         ev(
             Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "CI".into(),
                 owner: None,
                 unblocks_when: None,

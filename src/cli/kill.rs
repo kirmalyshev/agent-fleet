@@ -276,13 +276,20 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         .filter(|&p| kill::is_agent_program(&t, p))
         .collect();
     let named = |p: u32| agent_named.contains(&p);
-    let mut standins: std::collections::HashMap<u32, (u32, standin::Member)> = Default::default();
+    let mut standins: std::collections::HashMap<
+        u32,
+        (std::sync::Arc<standin::Tree>, standin::Member),
+    > = Default::default();
     let mut trial_servers: std::collections::HashSet<u32> = Default::default();
     if let Some(owner) = &owner {
         for &pid in pids {
+            if standins.contains_key(&pid) {
+                continue;
+            }
             if let Some(tree) = standin::holding(&live, pid, owner, &named) {
                 // In a trial only its agent programs take the new way, and its server when
                 // nothing but they and what they started would end with it.
+                let tree = std::sync::Arc::new(tree);
                 let server = tree.server;
                 let programs = || tree.members.iter().filter(|m| named(m.pid));
                 let only_programs = tree.members.iter().all(|m| {
@@ -297,13 +304,14 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     tree.members
                         .iter()
                         .filter(|m| !tree.trial || new_way(m.pid))
-                        .map(|&m| (m.pid, (server, m))),
+                        .map(|&m| (m.pid, (tree.clone(), m))),
                 );
             }
         }
     }
     for &pid in standins.keys() {
         homes.marked.insert(pid);
+        homes.proven.insert(pid);
         // A server the proof covers loses the multiplexer's refusal with its programs.
         if let Some(p) = t.get_mut(&pid)
             && (named(pid) || trial_servers.contains(&pid))
@@ -448,10 +456,11 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     why = format!("{why}; {hint}");
                 }
                 if let Some(owner) = &owner
-                    && named(pid)
+                    && (named(pid) || t.get(&pid).is_some_and(|p| scan::mux_of(&p.name).is_some()))
                     && let Some(no) = standin::why_not(&live, pid, owner, &named)
                 {
-                    why = format!("{why}; not a trial of yours: {no}; ask your lead");
+                    let what = if named(pid) { "trial" } else { "test server" };
+                    why = format!("{why}; not a {what} of yours: {no}; ask your lead");
                 }
                 if let Some(Err(no)) = in_pad.get(&pid) {
                     why = format!("{why}; not a throwaway of your session: {no}");
@@ -505,13 +514,14 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     }
     let mut failed: std::collections::BTreeMap<u32, String> = Default::default();
     let mut signal = |pid: u32, sig| {
-        let unproven =
-            owner
-                .as_ref()
-                .zip(standins.get(&pid))
-                .is_some_and(|(owner, &(server, member))| {
-                    !standin::still(server, member, owner, &named)
-                });
+        let unproven = owner
+            .as_ref()
+            .zip(standins.get(&pid))
+            .is_some_and(|(owner, (tree, member))| !standin::still(tree, *member, owner, &named));
+        // Gone with its server, which a signal before this one ended: nothing is left to do.
+        if unproven && !scan::alive(pid) {
+            return false;
+        }
         if let Some(err) = unproven
             .then(|| "no longer proven a test stand-in; not signalled".to_string())
             .or_else(|| send(pid, sig))

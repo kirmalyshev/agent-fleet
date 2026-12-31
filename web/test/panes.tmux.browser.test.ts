@@ -2,7 +2,7 @@
 // default one), and a real browser. Skipped without `AGENT_FLEET_BIN`, a built `agent-fleet`.
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
-import {chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {connect, createServer} from 'node:net';
 import type {AddressInfo, Socket} from 'node:net';
 import {hostname, tmpdir} from 'node:os';
@@ -11,9 +11,19 @@ import {test} from 'node:test';
 import {chromium, type Page} from 'playwright';
 
 const bin = process.env.AGENT_FLEET_BIN;
-const instance = `web${process.pid}`;
+const instance = `w${process.pid}`;
 const socket = `agent-fleet-${instance}`;
-const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socket, '-f', '/dev/null', ...args], {encoding: 'utf8'}).trim();
+/** The test's own folder, with the server's socket in it: a server that a stopped run leaves in an agent's
+ * scratch can be ended by that agent (#3082). */
+let room = '';
+const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socket, '-f', '/dev/null', ...args], {encoding: 'utf8', env: {...process.env, TMUX_TMPDIR: room}}).trim();
+
+/** A new folder for `room`: in the temp folder, or in `/tmp` where the socket's path would be too long for a Mac. */
+function newRoom() {
+  const temp = realpathSync(tmpdir());
+  const fits = Buffer.byteLength(join(temp, 'pt-XXXXXX', `tmux-${process.getuid!()}`, socket)) <= 103;
+  return mkdtempSync(join(fits ? temp : '/tmp', 'pt-'));
+}
 
 /** A `bash` named `claude`, so the process tree shows an agent. At its start, and again when `$2` appears,
  * it asks its terminal what a real program may ask, and for mouse and focus reports. It writes what it
@@ -44,7 +54,7 @@ type Pane = {port: number; base: string; dir: string; got: string; pane: string;
 
 /** A hub of its own on a tmux server of its own, with a coordinator and a lead that write down what they read. */
 async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'panes-tmux-'));
+  const dir = (room = newRoom());
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const got = join(dir, 'got');
@@ -75,7 +85,7 @@ async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {
     if (hasField) writeFileSync(join(dir, 'fleet.toml'), '[hub]\npane_message_field = true\n');
     const start = () => {
       hub = spawn(bin!, ['--instance', instance, '--token-file', join(dir, 'token'), 'hub', '--listen', `127.0.0.1:${port}`], {
-        env: {PATH: process.env.PATH, HOME: dir, AGENT_FLEET_HOME: join(dir, 'fleet'), AGENT_FLEET_CONFIG_DIR: dir},
+        env: {PATH: process.env.PATH, HOME: dir, AGENT_FLEET_HOME: join(dir, 'fleet'), AGENT_FLEET_CONFIG_DIR: dir, TMUX_TMPDIR: dir},
         stdio: 'ignore',
       });
       return until('the hub answers', () => fetch(`${base}/board`, {headers: {authorization: 'Bearer good'}}).then(r => r.ok, () => false));
@@ -114,7 +124,6 @@ async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {
     } catch {
       // It never started.
     }
-    rmSync(join(process.env.TMUX_TMPDIR ?? '/tmp', `tmux-${process.getuid!()}`, socket), {force: true});
     rmSync(dir, {recursive: true, force: true});
   }
 }
