@@ -316,7 +316,22 @@ fn words(s: &State, id: &str, why: &Why) -> Option<String> {
         Why::OwnJob => "waits: its own job".into(),
         Why::ReviewToAnswer => format!("has a review of {} to answer", pull(true)?),
         Why::InReview => format!("waits: review of {}", pull(false)?),
-        Why::Told => "was told something just now".into(),
+        Why::Told => "was told something and has not answered".into(),
         Why::OwesTask | Why::Ended | Why::Full | Why::Free => return None,
     })
+}
+
+#[cfg(test)]
+mod told {
+    use super::*;
+
+    /// The rest holds for half an hour, so its words name no moment.
+    #[test]
+    fn an_agent_told_something_has_not_answered() {
+        let said = words(&State::default(), "agent:h/s/a", &Why::Told);
+        assert_eq!(
+            said.as_deref(),
+            Some("was told something and has not answered")
+        );
+    }
 }

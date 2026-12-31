@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use super::{Lead, PageTask, lead_of, page_task, stands};
+use super::{Lead, PageTask, lead_of, page_task};
 use crate::event::TaskState;
 use crate::priority::{goals_in_queue, project_at};
 use crate::state::{State, TaskRow};
@@ -23,9 +23,6 @@ struct Goal {
     text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     lead: Option<Lead>,
-    way: stands::Way,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    holds: Option<stands::Holds>,
     /// The person placed it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     person: bool,
@@ -104,14 +101,6 @@ pub(super) fn in_order(state: &State, now: DateTime<Utc>) -> InOrder {
             project: g.project.clone(),
             text: g.words.text.clone(),
             lead,
-            way: stands::way(
-                state,
-                (state.tasks.iter())
-                    .filter(|(_, t)| state.goal_of(t) == Some(*id))
-                    .map(|(task, _)| task.as_str()),
-                now,
-            ),
-            holds: stands::holds(state, id, now),
             person: state.goal_order.iter().any(|p| p.id == *id && p.person),
             up: beside(at.checked_sub(1).and_then(|i| queue.get(i))),
             down: beside(queue.get(at + 1)),

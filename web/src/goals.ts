@@ -121,8 +121,6 @@ export type GoalRow = {
 export type GoalsOrder = {goals: OrderedGoal[]};
 
 export type OrderedGoal = {
-  way?: Way;
-  holds?: Holds;
   id: string;
   project: string;
   text: string;

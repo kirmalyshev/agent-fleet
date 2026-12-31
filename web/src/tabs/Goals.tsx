@@ -393,7 +393,7 @@ function Lists({board, goals, token, filter, onFilter, view, now, skew}: {board:
         </SegmentedControl>
         {goals.writes && (goals.order?.length ?? 0) > 1 && <OrderOfProjects order={goals.order!} token={token} />}
       </HStack>
-      {shown === 'order' ? <GoalsOrder order={goals.inOrder!} filter={filter} token={token} now={now} /> : shown === 'map' ? <GoalsMap goals={goals} filter={filter} onFilter={onFilter} /> : <List_ board={board} token={token} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />}
+      {shown === 'order' ? <GoalsOrder order={goals.inOrder!} rows={goals.rows} filter={filter} token={token} now={now} /> : shown === 'map' ? <GoalsMap goals={goals} filter={filter} onFilter={onFilter} /> : <List_ board={board} token={token} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />}
     </Page>
   );
 }

@@ -752,9 +752,6 @@ fn a_row_says_how_far_its_goal_is_and_why_it_stands() {
         b["sums"],
         json!({"goals": 2, "moving": 0, "waiting": 1, "stuck": 1})
     );
-    assert!(
-        b["inOrder"]["goals"][0]["holds"]["line"].is_string(),
-        "{}",
-        b["inOrder"]
-    );
+    // "In order" takes both from the row of the same id.
+    assert!(b["inOrder"]["goals"][0].get("holds").is_none());
 }

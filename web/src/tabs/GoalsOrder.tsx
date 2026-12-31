@@ -13,7 +13,7 @@ import {Token} from '@astryxdesign/core/Token';
 import {ArrowDown, ArrowUp, ChevronDown, ChevronRight, Pin} from 'lucide-react';
 import {AgentLink} from '../agentLink.tsx';
 import {pressId} from '../answers.ts';
-import type {GoalsOrder as Order, OrderedGoal} from '../goals.ts';
+import type {GoalRow, GoalsOrder as Order, OrderedGoal} from '../goals.ts';
 import {postPress, type PressBody} from '../goalsPress.ts';
 import {goalAddress, matches, short} from '../goalsView.ts';
 import {taskAddress} from '../taskView.ts';
@@ -69,7 +69,7 @@ function Opener({isOpen, onToggle, children}: {isOpen: boolean; onToggle: () => 
   );
 }
 
-function OneGoal({now, goal, number, before, after, isChanging, isWaiting, isMore, onMore, onMove}: {now: number; goal: OrderedGoal; number: number; /** The goals drawn beside it. */ before?: string; after?: string; isChanging: boolean; isWaiting: boolean; isMore: boolean; onMore: () => void; onMove: (move: Move) => void}) {
+function OneGoal({now, row, goal, number, before, after, isChanging, isWaiting, isMore, onMore, onMove}: {now: number; /** The same goal's row in the lists: its bar and its line. */ row?: GoalRow; goal: OrderedGoal; number: number; /** The goals drawn beside it. */ before?: string; after?: string; isChanging: boolean; isWaiting: boolean; isMore: boolean; onMore: () => void; onMove: (move: Move) => void}) {
   const {isMobile} = useAppShellMobile();
   const [isBegun, setBegun] = useState(false);
   const blocked = goal.begun.filter(t => t.kind === 'blocked').length;
@@ -90,9 +90,9 @@ function OneGoal({now, goal, number, before, after, isChanging, isWaiting, isMor
         </div>
         {isChanging && <Arrows isWaiting={isWaiting} id={goal.id} name={goal.text} up={goal.up ? goalMove(true, before) : undefined} down={goal.down ? goalMove(false, after) : undefined} onMove={onMove} />}
       </div>
-      <Holds id={goal.id} holds={goal.holds} now={now} />
+      <Holds id={goal.id} holds={row?.holds} now={now} />
       <HStack gap={3} vAlign="center" wrap="wrap">
-        <Bar way={goal.way} />
+        <Bar way={row?.way} />
         {said && <Opener isOpen={isBegun} onToggle={() => setBegun(!isBegun)}>{said}</Opener>}
       </HStack>
       {isBegun &&
@@ -132,7 +132,7 @@ function OneGoal({now, goal, number, before, after, isChanging, isWaiting, isMor
   );
 }
 
-export function GoalsOrder({order, filter, token, now}: {order: Order; filter: string; token: string; now: number}) {
+export function GoalsOrder({order, rows, filter, token, now}: {rows: GoalRow[]; order: Order; filter: string; token: string; now: number}) {
   const {isMobile} = useAppShellMobile();
   const [isAsked, setAsked] = useState(false);
   const [more, setMore] = useState<ReadonlySet<string>>(new Set());
@@ -203,6 +203,7 @@ export function GoalsOrder({order, filter, token, now}: {order: Order; filter: s
           <OneGoal
             key={goal.id}
             now={now}
+            row={rows.find(r => r.id === goal.id)}
             goal={goal}
             number={at + 1}
             before={order.goals[at - 1]?.id}

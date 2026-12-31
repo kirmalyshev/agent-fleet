@@ -150,10 +150,20 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
     Some(Holds {
         mark: mark(&stands.why),
         line,
-        text,
+        text: cut(text),
         since,
-        rest,
+        rest: rest.map(cut),
     })
+}
+
+/// Far more than the page's two lines: a wait or a blocker may be a page long.
+const LONGEST: usize = 300;
+
+fn cut(text: String) -> String {
+    match text.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
 }
 
 /// The spinner only where the goal moves, the triangle at every "Held: …", the circle at every
@@ -192,7 +202,7 @@ fn rests(why: &Rest) -> &'static str {
         Rest::Asked => "waits for an answer",
         Rest::ReviewToAnswer => "has a review to answer",
         Rest::InReview => "waits for a review",
-        Rest::Told => "was told something a moment ago",
+        Rest::Told => "was told something and has not answered",
         Rest::Held(_) | Rest::OwesTask | Rest::OwnJob | Rest::Ended | Rest::Full | Rest::Free => {
             "rests and gives no reason"
         }
@@ -216,6 +226,16 @@ mod tests {
             tasks: 2,
             moved,
         }
+    }
+
+    #[test]
+    fn words_that_hold_as_long_as_their_rest_does_and_no_longer_than_a_row_needs() {
+        assert_eq!(
+            rests(&Rest::Told),
+            "was told something and has not answered"
+        );
+        assert_eq!(cut("é".repeat(LONGEST)), "é".repeat(LONGEST));
+        assert_eq!(cut("é".repeat(5000)), format!("{}…", "é".repeat(LONGEST)));
     }
 
     #[test]
