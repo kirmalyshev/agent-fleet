@@ -744,7 +744,8 @@ mod catch_up_tests {
         git(dir, &["rev-parse", "HEAD"])
     }
 
-    /// An origin one commit ahead of its clone.
+    /// An origin one commit ahead of its clone. Neither has an upkeep: nobody waits for that one, and
+    /// its lock in `.git/objects` keeps the folder while the test's end deletes it (#2306).
     fn behind() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
         let d = tempfile::tempdir().unwrap();
         let (origin, co) = (d.path().join("origin"), d.path().join("co"));
@@ -753,6 +754,7 @@ mod catch_up_tests {
         git(&origin, &["config", "maintenance.auto", "false"]);
         let old = commit(&origin, ".agent-fleet/a");
         git(d.path(), &["clone", "-q", "origin", "co"]);
+        git(&co, &["config", "maintenance.auto", "false"]);
         let new = commit(&origin, ".agent-fleet/b");
         (d, co, old, new)
     }
@@ -808,10 +810,13 @@ mod catch_up_tests {
         commit(&origin, ".agent-fleet/a");
         let clone = ["clone", "-q", "--recurse-submodules", "origin", "co"];
         git(d.path(), &[&local[..], &clone].concat());
+        let co = d.path().join("co");
+        for dir in [&co, &origin.join("sub")] {
+            git(dir, &["config", "maintenance.auto", "false"]);
+        }
         let next = commit(&lib, "two");
         git(&origin.join("sub"), &["pull", "-q"]);
         let new = commit(&origin, ".agent-fleet/b");
-        let co = d.path().join("co");
         match catch_up(&co, free).await {
             CaughtUp::Moved { to, .. } => assert_eq!(to, new),
             other => panic!("{other:?}"),
