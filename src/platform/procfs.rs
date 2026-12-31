@@ -69,6 +69,24 @@ pub(super) fn parse_glance(stat: &str) -> Option<Glance> {
     })
 }
 
+/// `/proc/pressure/memory`: the percent of the last minute in which some task waited.
+pub fn parse_waiting(s: &str) -> Option<f64> {
+    let some = s.lines().find_map(|l| l.strip_prefix("some "))?;
+    let avg = some.split(' ').find_map(|f| f.strip_prefix("avg60="))?;
+    avg.parse().ok()
+}
+
+/// `/proc/<pid>/status`: the bytes that are this process' own, in memory and swapped. What it
+/// shares with others is left out, or a program of many processes would count it many times. A
+/// kernel thread has none.
+pub fn parse_held(s: &str) -> u64 {
+    s.lines()
+        .filter_map(|l| l.strip_prefix("RssAnon:").or(l.strip_prefix("VmSwap:")))
+        .filter_map(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+        .map(|kb| kb * 1024)
+        .sum()
+}
+
 /// `/proc/meminfo` in bytes.
 /// `MemAvailable` is the free measure that matters; without it fall back to the older
 /// free+buffers+cached approximation.

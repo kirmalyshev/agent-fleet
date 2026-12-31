@@ -64,6 +64,11 @@ Rules:
   https://github.com/kirmalyshev/agent-fleet/blob/main/docs/DEV.md.
 - Start a test hub or host of agent-fleet with `./dev up hub host` in its checkout and end it with
   `./dev down --release`, never by hand: `agent-fleet kill` may refuse one started by hand.
+- `agent-fleet kill` refuses a trial whose conversation cannot be told. Look first which
+  conversation runs in its pane. Only when it is none of the fleet's, and only as the one who
+  started that tmux server: `tmux -S <full path of its socket> kill-server`, never without `-S`.
+  Otherwise ask your lead. This is the one way that refusal itself names, for a trial you started;
+  it is no exception for any other refusal.
 - Commit on `@@BRANCH@@`, push it, and open a pull request. Never push to the default branch.
 - Then tell @@LEAD@@ `READY <owner/repo>#<pr> <what is done> <full head sha>`. Your own READY is
   what records you as the pull request's implementer: an INFO does not, and your lead's READY

@@ -10,7 +10,7 @@ mod link;
 mod noise;
 mod vault;
 
-pub use forwarder::Forwarder;
+pub use forwarder::{Forwarder, Watch};
 pub use hubs::{ForwardError, Hub, Hubs, PairError};
 pub use link::{LinkError, PairLink};
 pub use noise::Failure;

@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::hubs::Paired;
 use crate::link::hex;
-use crate::noise::{self, Failure, Tunnel};
+use crate::noise::{self, Failure};
 
 /// The longest request head read before the secret is seen.
 const MAX_HEAD: usize = 16 * 1024;
@@ -27,10 +27,11 @@ const HEAD_TIME: Duration = Duration::from_secs(5);
 /// Connections that have not shown the secret; a new one beyond them ends the oldest, so who only
 /// holds connections open keeps the web view out of none.
 const MAX_UNPROVEN: usize = 32;
-/// How often in a row the hub must refuse before the web view is told: the board stops at a 401,
-/// and one handshake cut short (a suspended app, a hub that restarts) looks like a refusal.
-const REFUSALS: usize = 4;
-const REFUSAL_PAUSE: Duration = Duration::from_millis(500);
+
+/// Called as a request sets out for the hub; what it returns is called if the hub refuses that
+/// request, once the refusal is believed and before the 401. So who listens knows what was on the
+/// screen when the request began.
+pub type Watch = Box<dyn Fn() -> Box<dyn FnOnce() + Send> + Send + Sync>;
 
 /// Stops listening, and ends every connection, when dropped.
 pub struct Forwarder {
@@ -55,7 +56,7 @@ impl fmt::Debug for Forwarder {
 }
 
 impl Forwarder {
-    pub(crate) async fn start(hub: Paired) -> std::io::Result<Self> {
+    pub(crate) async fn start(hub: Paired, watch: Option<Watch>) -> std::io::Result<Self> {
         let mut random = Zeroizing::new([0; 32]);
         getrandom::fill(&mut *random).map_err(|_| std::io::Error::other("no random bytes"))?;
         let secret = Arc::new(Zeroizing::new(hex(&*random)));
@@ -65,6 +66,7 @@ impl Forwarder {
             port,
             secret: secret.clone(),
             hub,
+            watch,
         });
         let (accepted, _) = broadcast::channel(64);
         let task = tokio::spawn(accept(listener, door, accepted.clone()));
@@ -147,6 +149,7 @@ struct Door {
     port: u16,
     secret: Arc<Zeroizing<String>>,
     hub: Paired,
+    watch: Option<Watch>,
 }
 
 /// What a request's head earns.
@@ -254,37 +257,28 @@ async fn serve(mut client: TcpStream, door: Arc<Door>, evicted: oneshot::Receive
             let on = "<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=/#token=phone\">";
             answer(client, "200 OK", &set, "text/html", on).await;
         }
-        Verdict::Carry => match dial(&door.hub, &client).await {
-            // Asked again here: the page may have given it up while the hub admitted.
-            _ if gone(&client) => {}
-            Ok(tunnel) => {
-                let _ = tunnel.carry(client, &head).await;
+        Verdict::Carry => {
+            let refused = door.watch.as_ref().map(|watch| watch());
+            match noise::dial_paired(&door.hub.peer(), noise::PATIENCE, || !gone(&client)).await {
+                // Asked again here: the page may have given it up while the hub admitted.
+                _ if gone(&client) => {}
+                Ok(tunnel) => {
+                    let _ = tunnel.carry(client, &head).await;
+                }
+                Err(why) => {
+                    if let (Failure::Refused, Some(refused)) = (why, refused) {
+                        refused();
+                    }
+                    let status = match why {
+                        Failure::Unreachable => "503 Service Unavailable",
+                        Failure::NotThisHub => "502 Bad Gateway",
+                        Failure::Refused => "401 Unauthorized",
+                    };
+                    answer(client, status, "", "text/plain", &why.to_string()).await;
+                }
             }
-            Err(why) => {
-                let status = match why {
-                    Failure::Unreachable => "503 Service Unavailable",
-                    Failure::NotThisHub => "502 Bad Gateway",
-                    Failure::Refused => "401 Unauthorized",
-                };
-                answer(client, status, "", "text/plain", &why.to_string()).await;
-            }
-        },
-    }
-}
-
-/// A connection for one request, of which the hub has seen nothing until it is admitted: so
-/// dialling again sends nothing twice. Not again for a `client` that is [`gone`].
-async fn dial(hub: &Paired, client: &TcpStream) -> Result<Tunnel, Failure> {
-    for _ in 1..REFUSALS {
-        match noise::dial(&hub.peer(), &[]).await {
-            Err(Failure::Refused) => tokio::time::sleep(REFUSAL_PAUSE).await,
-            done => return done,
-        }
-        if gone(client) {
-            return Err(Failure::Refused);
         }
     }
-    noise::dial(&hub.peer(), &[]).await
 }
 
 /// Whether the web view has closed its side: it gave the request up, and what the person does

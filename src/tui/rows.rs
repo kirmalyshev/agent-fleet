@@ -87,6 +87,7 @@ fn held_up(s: &State, id: &str, a: &crate::state::Agent) -> Vec<Line<'static>> {
         let asked = (s.asks.values().filter_map(|q| q.open())).filter(|q| q.by == id);
         l.extend(asked.map(|q| format!("Waits for an answer: {}", q.question)));
         l.extend(s.wait_of(id).map(|b| format!("Waits for: {}", b.what)));
+        l.extend(s.kept(id).map(|(_, b)| format!("Kept at rest: {}", b.what)));
     }
     l.iter().map(|t| Line::styled(flat(t), waits())).collect()
 }

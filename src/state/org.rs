@@ -310,6 +310,11 @@ impl State {
             Known::DepAdded(d) | Known::DepRemoved(d) => swap(&mut d.on),
             Known::AgentCleared(d) => swap(&mut d.agent),
             Known::GoalGiven(d) => swap(&mut d.lead),
+            Known::BlockerRaised(d) => {
+                if let Some(agent) = d.agent.as_mut() {
+                    swap(agent);
+                }
+            }
             Known::Handoff(h) => swap(&mut h.to),
             Known::ReviewerNamed(d) => swap(&mut d.reviewer),
             Known::TaskAssigned(a) => swap(&mut a.agent),

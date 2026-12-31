@@ -2372,6 +2372,11 @@ pub enum AgentHold<'a> {
     Dep { task: &'a str, dep: &'a str },
     /// Its own `agent-fleet wait`.
     Wait(&'a crate::state::Blocker),
+    /// Somebody above it keeps it at rest on purpose (`State::kept`, #2576).
+    Kept {
+        id: &'a str,
+        b: &'a crate::state::Blocker,
+    },
 }
 
 impl AgentHold<'_> {
@@ -2389,7 +2394,7 @@ impl AgentHold<'_> {
                 d
             }
             AgentHold::Dep { dep, .. } => format!("held: waits for {dep}"),
-            AgentHold::Wait(b) => match &b.unblocks_when {
+            AgentHold::Wait(b) | AgentHold::Kept { b, .. } => match &b.unblocks_when {
                 Some(w) => format!("held: {} · until {w}", b.what),
                 None => format!("held: {}", b.what),
             },
@@ -2399,14 +2404,16 @@ impl AgentHold<'_> {
     /// When it was set; a dependency records no such moment.
     pub fn since(&self) -> Option<DateTime<Utc>> {
         match self {
-            AgentHold::Blocker { b, .. } | AgentHold::Wait(b) => Some(b.since),
+            AgentHold::Blocker { b, .. } | AgentHold::Wait(b) | AgentHold::Kept { b, .. } => {
+                Some(b.since)
+            }
             AgentHold::Dep { .. } => None,
         }
     }
 }
 
 /// Every intentional hold on `id`: per open task of its, the open blockers and unfinished deps,
-/// then its own declared wait.
+/// then its own declared wait, then the word of a lead that keeps it.
 pub fn holds_of<'a>(s: &'a State, id: &'a str) -> impl Iterator<Item = AgentHold<'a>> {
     let tasks = s
         .tasks
@@ -2428,6 +2435,7 @@ pub fn holds_of<'a>(s: &'a State, id: &'a str) -> impl Iterator<Item = AgentHold
                 .chain(deps.map(|dep| AgentHold::Dep { task: tid, dep }))
         })
         .chain(s.wait_of(id).map(AgentHold::Wait))
+        .chain(s.kept(id).map(|(id, b)| AgentHold::Kept { id, b }))
 }
 
 /// The intentional hold on an agent: the first of [`holds_of`]. `None` when nothing holds it.
@@ -7943,6 +7951,7 @@ mod tests {
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:p/1".into()),
                 what: "waits for the perf run".into(),
                 owner: None,
@@ -8687,6 +8696,7 @@ profile = "devin"
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:r/1".into()),
                 what: "waits for the sim".into(),
                 owner: None,

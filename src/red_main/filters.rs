@@ -1,5 +1,6 @@
 //! The `paths` filters of a workflow file (#2254), read from its text without a YAML reader. What
-//! it does not know gives no filter, so a red of that workflow holds every PR.
+//! it does not know gives no filter, so a red of that workflow holds every PR. And the limit of a step
+//! ([`limit`]), by the same rule.
 
 /// A workflow's `name`, and the patterns of its `push` and `pull_request` together: `None` when
 /// either has no `paths`, or anything in them is not known.
@@ -73,6 +74,121 @@ pub(super) fn local_uses<'a>(text: &'a str, repo: &str) -> Option<Vec<&'a str>> 
             (start.eq_ignore_ascii_case(repo)).then(|| value[repo.len()..].strip_prefix('/'))?
         });
         out.extend(own.map(|p| p.split('@').next().unwrap_or(p)));
+    }
+    Some(out)
+}
+
+/// The `timeout-minutes` of a step, and whether the step is an action of the repository itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Limit {
+    pub minutes: i64,
+    pub is_action: bool,
+}
+
+/// The limit of the step GitHub shows as `step` in the job it shows as `job` (#3173), the same in
+/// every leg of a matrix; `None` where the file does not say it plainly: another form, an
+/// expression, a job of a called workflow, a step inside an action, or two steps of that name
+/// with other limits.
+pub(super) fn limit(text: &str, job: &str, step: &str) -> Option<Limit> {
+    let lines = text.lines().map(uncommented);
+    let lines: Vec<(usize, &str)> = lines
+        .map(|l| (l.len() - l.trim_start().len(), l.trim()))
+        .filter(|(_, said)| !said.is_empty())
+        .collect();
+    let start = lines.iter().position(|l| *l == (0, "jobs:"))? + 1;
+    let jobs = block(&lines[start..], 0);
+    let mut found = Vec::new();
+    for (id, body) in entries(jobs) {
+        let keys: Vec<_> = entries(body).collect();
+        let value = |key: &str| {
+            keys.iter()
+                .find_map(|(k, _)| k.strip_prefix(key)?.strip_prefix(':'))
+        };
+        let name = match value("name") {
+            Some(v) => plain_value(v.trim()),
+            None => id.strip_suffix(':'),
+        };
+        // A leg is shown as `name (its values)`.
+        let is_leg = |rest: &str| value("strategy").is_some() && rest.starts_with(" (");
+        let rest = name.and_then(|n| job.strip_prefix(n));
+        if !rest.is_some_and(|rest| rest.is_empty() || is_leg(rest)) {
+            continue;
+        }
+        if value("steps") != Some("") {
+            return None;
+        }
+        let margin = body.first()?.0;
+        let steps = body.iter().position(|l| *l == (margin, "steps:"))? + 1;
+        // The list may stand at the margin of its key.
+        let is_of = |(at, said): &(usize, &str)| *at > margin || said.starts_with("- ");
+        let end = body[steps..].iter().position(|l| !is_of(l));
+        let end = end.map_or(body.len(), |e| steps + e);
+        found.extend(limits(&body[steps..end], step)?);
+    }
+    let first = *found.first()?;
+    found.iter().all(|l| *l == first).then_some(first)
+}
+
+/// The lines at the front of `lines` that are set in deeper than `than`.
+fn block<'a, 'b>(lines: &'b [(usize, &'a str)], than: usize) -> &'b [(usize, &'a str)] {
+    let end = lines.iter().position(|(at, _)| *at <= than);
+    &lines[..end.unwrap_or(lines.len())]
+}
+
+/// Each line at the margin of `lines`, with what is set in under it.
+fn entries<'a, 'b>(
+    lines: &'b [(usize, &'a str)],
+) -> impl Iterator<Item = (&'a str, &'b [(usize, &'a str)])> {
+    let margin = lines.first().map_or(0, |(at, _)| *at);
+    let at_margin = lines
+        .iter()
+        .enumerate()
+        .filter(move |(_, (at, _))| *at == margin);
+    at_margin.map(move |(i, (_, said))| (*said, block(&lines[i + 1..], margin)))
+}
+
+/// The limit of each step shown as `step`; `None` when one of them has none that is plain.
+fn limits(steps: &[(usize, &str)], step: &str) -> Option<Vec<Limit>> {
+    let margin = steps.first()?.0;
+    let mut out = Vec::new();
+    let starts = |(at, said): &(usize, &str)| *at == margin && said.starts_with("- ");
+    let mut rest = steps;
+    while let Some(first) = rest.first().filter(|l| starts(l)) {
+        let end = rest[1..]
+            .iter()
+            .position(&starts)
+            .map_or(rest.len(), |e| e + 1);
+        let said = first.1[2..].trim_start();
+        let keys_at = margin + first.1.len() - said.len();
+        let keys: Vec<&str> = std::iter::once(said)
+            .chain(
+                rest[1..end]
+                    .iter()
+                    .filter(|(at, _)| *at == keys_at)
+                    .map(|(_, s)| *s),
+            )
+            .collect();
+        let value = |key: &str| {
+            let v = keys
+                .iter()
+                .find_map(|k| k.strip_prefix(key)?.strip_prefix(": "))?;
+            plain_value(v.trim())
+        };
+        let has = |key: &str| keys.iter().any(|k| k.starts_with(key));
+        let shown = match has("name:") {
+            true => value("name").map(String::from),
+            false => value("uses")
+                .or_else(|| value("run"))
+                .map(|v| format!("Run {v}")),
+        };
+        if shown.as_deref() == Some(step) {
+            let minutes = value("timeout-minutes")?.parse().ok().filter(|m| *m > 0)?;
+            // One written in a way this reader does not know may be one.
+            let is_other = |v: &str| v.contains('@') && !v.starts_with("./");
+            let is_action = has("uses") && !value("uses").is_some_and(is_other);
+            out.push(Limit { minutes, is_action });
+        }
+        rest = &rest[end..];
     }
     Some(out)
 }
@@ -181,6 +297,85 @@ pub(super) fn names(pattern: &str, file: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_steps_limit_is_read_only_where_the_file_says_it_plainly() {
+        let file = r#"
+name: ci
+on: push
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [a, b]
+    steps:
+      - name: Tests
+        timeout-minutes: 9
+  # set in deeper, and a name of its own
+  mac:
+    name: "Mac tests" # shown so
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 3
+      - name: Tests
+        env:
+          timeout-minutes: 99
+        run: |
+          timeout-minutes: 98
+          - name: Lint
+        timeout-minutes: 35 # long
+      - run: make lint
+        timeout-minutes: 4
+      - name: Asked
+        timeout-minutes: ${{ inputs.minutes }}
+      - name: None
+        run: make
+      - name: Twice
+        timeout-minutes: 1
+      - name: Twice
+        timeout-minutes: 2
+  called:
+    uses: ./.github/workflows/other.yml
+  flat:
+    runs-on: x
+    steps:
+    - name: Lint
+      timeout-minutes: 3
+    - timeout-minutes: 6
+      name: Late
+    needs: mac
+"#;
+        for (job, step, limit) in [
+            ("Mac tests", "Run actions/checkout@v4", Some(3)),
+            ("Mac tests", "Tests", Some(35)),
+            ("Mac tests", "Run make lint", Some(4)),
+            ("Mac tests", "Asked", None),
+            ("Mac tests", "None", None),
+            ("Mac tests", "Twice", None),
+            ("Mac tests", "Lint", None),
+            ("Mac tests", "Post Run actions/checkout@v4", None),
+            ("mac", "Tests", None),
+            ("build", "Tests", Some(9)),
+            ("build (a)", "Tests", Some(9)),
+            ("Mac tests (a)", "Tests", None),
+            ("called", "Tests", None),
+            ("flat", "Lint", Some(3)),
+            ("flat", "Late", Some(6)),
+            ("absent", "Lint", None),
+        ] {
+            let got = super::limit(file, job, step);
+            assert_eq!(got.map(|l| l.minutes), limit, "{job} / {step}");
+        }
+        let own = |uses: &str| {
+            let file = format!(
+                "jobs:\n  a:\n    steps:\n    - uses: {uses}\n      name: s\n      timeout-minutes: 1\n"
+            );
+            super::limit(&file, "a", "s").unwrap().is_action
+        };
+        assert!(own("./.github/actions/cache") && own("\"${{ x }}\"") && !own("actions/cache@v4"));
+        assert_eq!(super::limit("on: push\n", "mac", "Tests"), None);
+    }
+
     #[test]
     fn a_name_is_read_only_where_the_file_says_it_plainly() {
         for (text, name) in [

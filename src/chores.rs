@@ -1763,6 +1763,7 @@ mod tests {
         s.blockers.insert(
             "b".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("t".into()),
                 what: "the build".into(),
                 owner: None,
@@ -2512,6 +2513,7 @@ mod tests {
                 actor(agent, crate::event::ActorKind::Agent),
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: "waiting on a review".into(),
                     owner: None,
                     unblocks_when: None,

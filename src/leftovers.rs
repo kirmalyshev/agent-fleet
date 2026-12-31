@@ -993,6 +993,7 @@ async fn raise(host: Arc<Host>, paths: Vec<String>) {
         addressee: None,
         passes: vec![],
         merge_yes: None,
+        builds: None,
     }));
     if !host.publish(card).await {
         eprintln!("agent-fleet host: the ownerless-worktree card was not sent");
@@ -2265,6 +2266,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
             });
             event(id, mins, ActorKind::Host, body, None)
         };

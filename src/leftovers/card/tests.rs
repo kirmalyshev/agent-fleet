@@ -103,6 +103,7 @@ fn card(f: &mut Fx, question: &str, context: &str, answer: &str, by: ActorKind) 
         addressee: None,
         passes: vec![],
         merge_yes: None,
+        builds: None,
     });
     // Raised after everything in the folder was written.
     std::thread::sleep(std::time::Duration::from_millis(1100));
