@@ -1789,7 +1789,8 @@ terminal's `fleet:` title; on tmux the pane's `@fleet_name` and its window, the 
 herdr its own workspace follows (#795): a workspace with no other agent in it, still labelled with the
 old name or with the old name and its issue (`name #12`, as its spawn labels it), is relabelled,
 keeping that suffix. A pane at a shell does not make it shared (#1503). A shared or hand-relabelled
-workspace keeps its label, and a missing one is skipped. `agent-fleet rename` says when a label stays
+workspace keeps its label, and a missing one is skipped. The workspace of an agent that was
+taken in keeps its label too when its successor takes the name (#3075). `agent-fleet rename` says when a label stays
 and why, read from herdr just before the write; from another host, or outside herdr, it gives the
 rule instead, as it cannot read that workspace. A herdr rename, of the pane or of that workspace, that fails is tried
 again 5 minutes later. A re-listing of a pane the hub holds under the new id
