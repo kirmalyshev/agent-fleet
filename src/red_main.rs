@@ -21,6 +21,7 @@ pub mod lost;
 pub mod mend;
 pub mod night;
 pub mod silent;
+pub mod usual;
 
 /// One workflow with a failure on the branch that no newer commit has passed.
 #[derive(Clone, Debug, PartialEq)]
@@ -175,6 +176,8 @@ pub struct Cache {
     used: Mutex<BTreeMap<String, Value>>,
     /// Whether the last [`read`] with this cache found a red on a Mac.
     mac_red: AtomicBool,
+    /// The newest push runs of each repository's default branch, as the last [`read`] listed them.
+    pushes: Mutex<BTreeMap<String, Value>>,
 }
 
 impl Cache {
@@ -187,6 +190,7 @@ impl Cache {
             old: old.unwrap_or_default(),
             used: Mutex::default(),
             mac_red: AtomicBool::default(),
+            pushes: Mutex::default(),
         }
     }
 
@@ -652,6 +656,8 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         vec!["--branch".into(), branch.into()],
     )
     .await?;
+    let listed_now = push.clone();
+    cache.pushes.lock().unwrap().insert(repo.into(), listed_now);
     let runs_of = push.as_array().map(Vec::as_slice).unwrap_or_default();
     // Each workflow's newest run is green: no second call.
     let workflows: BTreeSet<&str> = runs_of.iter().map(name_of).collect();
