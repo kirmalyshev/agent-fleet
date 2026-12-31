@@ -3811,7 +3811,9 @@ fn the_kill_guard_holds_in_a_marked_chat() {
 #[test]
 fn a_task_is_kept_off_a_goal_and_taken_off_one() {
     const LEAD: &str = "agent:h/s/lead";
-    let fleet = ReviewHub::start(&[]);
+    // A goal from before the interview: a new one would hold the lead to one task (#3035).
+    let created = r#"{"goal":"goal:ship","project":"s","text":"ship"}"#;
+    let fleet = ReviewHub::start_by(&[("agent:h/s/lead", "goal.created", created)]);
     let run = |me: &str, args: &[&str]| {
         let out = fleet.cli().args(["--as", me]).args(args).output().unwrap();
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -3824,15 +3826,6 @@ fn a_task_is_kept_off_a_goal_and_taken_off_one() {
         said
     };
     let goal_of = |task: &str| fleet.state()["tasks"][task]["goal"]["goal"].clone();
-    ok(&[
-        "goal",
-        "add",
-        "ship",
-        "it ships",
-        "--project",
-        "s",
-        "--new-project",
-    ]);
     ok(&["task", "add", "task:s/1", "--goal", "ship"]);
     assert_eq!(goal_of("task:s/1"), "goal:ship");
     // The writer's own open work hangs on a goal: the next task would inherit it.

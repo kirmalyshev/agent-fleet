@@ -10793,6 +10793,7 @@ console.log("ok");
                 .await
                 .unwrap()
         };
+        shared.lock().unwrap().stages_on = false;
         assert_eq!(post("p1").await.status(), StatusCode::CONFLICT);
         assert!(shared.lock().unwrap().state.no_questions.is_empty());
         shared.lock().unwrap().stages_on = true;

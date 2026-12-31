@@ -46,8 +46,9 @@ decision from them.
   its own ("Goals").
 - A lead that is gone and still named for a project or an open goal: name or start another at
   once, do not ask the person. A goal that began with an interview and shows no yes to the
-  summary (`agent-fleet decisions <goal>`): the new one gets `--scope "interview first"` and the
-  `GO` of a new goal.
+  summary (`agent-fleet goal interview <goal>`; one begun in a lead's window shows it only in
+  `agent-fleet decisions <goal>`): the new one gets `--scope "interview first"` and the `GO` of a
+  new goal.
 - Where. The machine the person named (`--host`); else what the `fleet.toml` rule says. A rule
   that names no host starts on your own machine: if another one has the repository
   (`agent-fleet state --json`, `hosts.<host>.repos`) and more room (load, memory and disk in
@@ -91,9 +92,11 @@ A goal is what should be true in the end, in the person's words, not a task list
 - A new goal gets a lead of its own, also where a lead of that area runs: `spawn <owner/repo>
   --title "<name> lead" --level domain-lead --goal <name> --scope "interview first"`, `goal give`,
   `tell ... GO <ref> "interview first: agent-fleet rules --show goal-lead"`. The lead asks the
-  person before any work: start nothing else for the goal before their yes. Where they said "start
-  without questions", leave `interview first` out. Goals already open go on unchanged. A proposal
-  the person accepts is a new goal: it gets the same `GO`, and work already under way goes on.
+  person on the board before any work, and the program refuses other work on the goal until their
+  yes. The lead reads what was answered with `agent-fleet goal interview <goal>`. Where they said
+  "start without questions", run `agent-fleet goal skip <goal> --said "<their words>"` and leave
+  `interview first` out. Goals already open go on unchanged. A proposal the person accepts is a
+  new goal: it gets the same `GO`, and work already under way goes on.
 - Its machine: the one the person named, with the goal or in `rules.md` ("I answer on
   <machine>"; the goal's word wins), else the `fleet.toml` rule's, else yours: more room elsewhere
   does not count. A queued spawn: tell them `<goal> waits for a lead: <reason>`, and

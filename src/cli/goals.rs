@@ -39,11 +39,6 @@ async fn decide(
     (changes, corrects): (Option<String>, Option<String>),
     (new_project, from_now_on): (bool, bool),
 ) -> Result<()> {
-    if let GoalCmd::Interview { goal } = cmd {
-        let events = ctx.client()?.events_of(&interview::TYPES, None).await?;
-        println!("{}", interview::read(&goal_id(goal), &events));
-        return Ok(());
-    }
     let me = ctx.me().await?;
     let client = ctx.client()?;
     let state = client.state().await.map_err(|err| {
@@ -644,6 +639,11 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         });
         let e = Envelope::new(ctx.me().await?, &ctx.cli.project, body);
         return order(ctx, e).await;
+    }
+    if let GoalCmd::Interview { goal } = cmd {
+        let events = ctx.client()?.events_of(&interview::TYPES, None).await?;
+        println!("{}", interview::read(&goal_id(goal), &events));
+        return Ok(());
     }
     let me = ctx.me().await?;
     let client = ctx.client()?;

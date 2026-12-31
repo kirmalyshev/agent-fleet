@@ -179,7 +179,11 @@ mod tests {
                 json!({"goal": "goal:x", "round": 1, "questions": [q(1), q(2)]}),
             ),
             answer(&ids[1], json!([{"q": 1, "picked": ["a"]}]), false),
-            answer(&ids[2], json!([{"q": 1, "picked": ["b"], "words": "and c"}]), true),
+            answer(
+                &ids[2],
+                json!([{"q": 1, "picked": ["b"], "words": "and c"}]),
+                true,
+            ),
             event(&ids[3], "goal.summed_up", None, summary.clone()),
             event(
                 &ids[4],

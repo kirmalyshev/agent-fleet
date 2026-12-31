@@ -832,7 +832,9 @@ impl Hub {
                 let events = vec![at(Known::GoalRoundAnswered(d), Some(round))];
                 (
                     events,
-                    format!("answered your questions (`agent-fleet goal interview {id}` shows them)"),
+                    format!(
+                        "answered your questions (`agent-fleet goal interview {id}` shows them)"
+                    ),
                     "these answers change nothing",
                 )
             }

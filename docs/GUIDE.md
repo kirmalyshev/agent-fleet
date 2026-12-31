@@ -2622,18 +2622,17 @@ after it behind it. Escape, Ctrl+C or removing the file takes that Enter back (s
 Ctrl+C does that alone: the program does not get it), and an upload that
 fails sends none.
 
-A new goal begins with questions to you. The coordinator gives it a lead of its own, and before any
-work that lead interviews you in rounds, in its own window: in its program's choice form where it
-has one, where you can also write an answer of your own, else as a numbered list you type to. Write
-that answer in the form's own field, not in the board's message field. Each question has a
-recommendation first. The goal's page and your Inbox say how many questions wait, in which window
-and on which machine. Say "I answer on <machine>" with the goal, or keep it as a line in your
-rules, and the lead starts there. When nothing is open you get one card with what the goal means,
-when it is reached, the form of the solution, what is not wanted and the open risks: **Yes, that
-is it** or **Not yet**. The yes counts only as a press on that card. For a small goal, say "start
-without questions". Goals already open go on as before. The program does not enforce any of this
-yet: the agents' texts ask them to. The method is that of `grilling` in [mattpocock/skills](https://github.com/mattpocock/skills) (MIT), in our own
-words.
+A new goal begins with questions to you. The coordinator gives it a lead of its own, and before
+any work that lead asks you in rounds, on the goal's page (your Inbox leads there). Each question
+has options and a recommendation; you can write an answer of your own, or take **All as
+recommended**. When nothing is open the lead writes what the goal means, when it is reached, the
+form of the solution, what is not wanted and the open risks, and you press **Yes, that is it** or
+**Not yet**. Until your yes the program starts nothing new on the goal: no new task, and no task or
+agent for anyone but its lead. For a small goal, press **Start without questions**. **Change**
+pauses a goal or asks you first again; a paused goal starts nothing new, and what runs goes on.
+Goals already open go on as before. The lead reads the rounds with `agent-fleet goal interview
+<goal>`. The method is that of `grilling` in [mattpocock/skills](https://github.com/mattpocock/skills)
+(MIT), in our own words.
 
 **Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
 asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
@@ -2647,10 +2646,10 @@ work seen for it leaves a day after it was read. The × on a line clears it at o
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
 prompt says so and keeps your text.
 
-Over the lists one line counts the goals that move, wait for you and are stuck. Each goal has a bar,
-a part a task (past 20 a block a kind): done, with an agent, for you or held, not begun; and one
-line under its words says why it moves or does not, the first that fits of: what waits for you, who
-works, when a lead with a task of it was last at work, whom outside it waits for, why its agent rests, what blocks
+Over the lists one line counts the goals that move, wait for you, are stuck and are paused. Each
+goal has a bar, a part a task (past 20 a block a kind): done, with an agent, for you or held, not
+begun; and one line under its words says why it moves or does not, the first that fits of: what
+waits for you, its pause, before your yes what its lead does, who works, when a lead with a task of it was last at work, whom outside it waits for, why its agent rests, what blocks
 it, work handed in that waits for the merge, an agent with several tasks, work that nobody does. The
 mark beside the goal says the same: it turns only while the goal moves, is a red triangle where it
 is held, a circle where it stands for another reason. The line leads to the goal, where you answer.

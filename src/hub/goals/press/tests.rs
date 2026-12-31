@@ -15,6 +15,8 @@ fn now() -> DateTime<Utc> {
 fn hub() -> Hub {
     let mut h = Hub::new(Store::memory().unwrap()).unwrap();
     h.state = Log::new().s;
+    // Goals with no stages, as those from before them. A test of the stages turns them on.
+    h.stages_on = false;
     h
 }
 
