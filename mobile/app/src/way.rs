@@ -41,16 +41,20 @@ impl std::fmt::Display for Turn {
 }
 
 impl Way {
-    /// `by`: who asks, for the log, as in the two below.
+    /// A call of the app's page. `by`: who asks, for the log, as in the two below.
+    ///
+    /// While a board is up it changes nothing, and its turn never holds: the page it comes from is
+    /// on its way out. Tauri sends a call again whose answer a navigation cut off (iOS), so the
+    /// call that showed the board can come twice, and the second must not end the first one's visit.
     pub fn ask(&mut self, by: &'static str) -> Turn {
         self.cancel(by);
         Turn(self.turn)
     }
 
-    /// Every call made before this is stale.
+    /// Every call made before this is stale. Of the app's page too: nothing while a board is up.
     pub fn cancel(&mut self, by: &'static str) {
-        if let Some(over) = self.over(by) {
-            crate::told(&over);
+        if matches!(self.place, Place::Board { .. }) {
+            return crate::told(&format!("way: visit {} stays, over {by}", self.turn));
         }
         self.turn += 1;
     }
@@ -65,7 +69,10 @@ impl Way {
     /// To the app's page, from a board that was at `at`; it is kept. Not one that was still at its
     /// launch address: it never got the launch's cookie, so it is opened anew.
     pub fn leave(&mut self, at: Option<String>, by: &'static str) {
-        self.cancel(by);
+        if let Some(over) = self.over(by) {
+            crate::told(&over);
+        }
+        self.turn += 1;
         if let Place::Board { origin } = &self.place {
             let root = format!("{origin}/");
             let launching = format!("{root}__launch");
@@ -102,7 +109,7 @@ impl Way {
     }
 
     /// Whether the board the call `turn` showed is still the one up, so that an answer it left
-    /// waiting may act. Not once anything else was asked, or the board was left.
+    /// waiting may act. Not once the board was left.
     pub fn still_up(&self, turn: Turn) -> bool {
         turn.0 == self.turn && matches!(self.place, Place::Board { .. })
     }
@@ -257,10 +264,13 @@ mod tests {
             turn
         };
 
-        // A newer call.
+        // The same call once more, and what the page did after its answer: the board is up still.
         let back = again(&mut way);
+        let twice = way.ask("a test");
+        assert_eq!(way.back(twice), None);
         way.ask("a test");
-        assert!(!way.still_up(back));
+        way.cancel("a test");
+        assert!(way.still_up(back));
 
         // The list.
         let back = again(&mut way);
