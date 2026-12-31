@@ -181,6 +181,19 @@ pub struct Ready {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<String>,
     pub at: DateTime<Utc>,
+    /// Whether its author was told CHANGES, FIX or REVIEW since (#3185). `None`: not known, as in a
+    /// state from before the field and for a READY that is counted only later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<ToldSince>,
+}
+
+/// What tells asked of the author after a READY: a tell writes no verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToldSince {
+    Nothing,
+    /// The newest one.
+    Changes(DateTime<Utc>),
 }
 
 /// The independent-review evidence at the READY's sha.
@@ -1178,6 +1191,7 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence, gone: &[S
                 repo: evidence.repo.clone(),
                 lead: evidence.lead.clone(),
                 at: evidence.at,
+                told: Some(ToldSince::Nothing),
             });
             // #1386: a sha with a posted independent review owes no other while its verdict
             // stands or its writer is up to give one. Back from another sha, or after a
@@ -1449,6 +1463,10 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                         evidence.lead = lead.clone();
                     }
                     apply_ready(open.as_mut(), key, &evidence, gone);
+                    // What was told between that READY and now was not counted for it.
+                    if let Some(ready) = open.ready.as_mut().filter(|r| r.at == evidence.at) {
+                        ready.told = None;
+                    }
                 }
                 refuse_verdict(&mut open.verdict, new, implementer_refusal(key, new));
             }

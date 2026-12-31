@@ -13,7 +13,8 @@ use crate::fleet_config::LeadLimits;
 use crate::state::{CARD, LeadPhase, NoLead, State, Wait};
 
 mod offers;
-pub use offers::{OLD, Offer, Offers, offers};
+pub use offers::{OLD, Offers, offers};
+pub(crate) use offers::{ranked, unheld_now};
 
 /// The window the waited hours are summed over.
 const WINDOW: Duration = Duration::hours(4);

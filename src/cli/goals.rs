@@ -35,7 +35,7 @@ async fn decide(
     (goal, question, answer): (Option<String>, Option<String>, String),
     said: &str,
     (changes, corrects): (Option<String>, Option<String>),
-    new_project: bool,
+    (new_project, from_now_on): (bool, bool),
 ) -> Result<()> {
     let me = ctx.me().await?;
     let client = ctx.client()?;
@@ -64,7 +64,7 @@ async fn decide(
         said: said.into(),
         corrects,
         changes,
-        standing: None,
+        standing: Some(from_now_on),
     };
     let e = Envelope::new(me, &project, Known::DecisionNoted(body));
     let written = client.write_exclusive_id(&e).await;
@@ -74,6 +74,8 @@ async fn decide(
     };
     match written? {
         (true, id) => println!("written down already: {id}"),
+        // Also a note said again to add the flag: the hub wrote it as a correction.
+        (false, id) if from_now_on => println!("decision.noted {id}: it now holds from now on"),
         (false, id) => println!("decision.noted {id}"),
     }
     Ok(())
@@ -601,12 +603,13 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         changes,
         corrects,
         re,
+        from_now_on,
     } = cmd
     {
         let note = note(words, *whole_project)?;
         let said = re.as_deref().unwrap_or("chat");
         let of = (changes.clone(), corrects.clone());
-        return decide(ctx, note, said, of, *new_project).await;
+        return decide(ctx, note, said, of, (*new_project, *from_now_on)).await;
     }
     if let GoalCmd::Link {
         goal,

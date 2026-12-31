@@ -289,6 +289,7 @@ installers goes there.
 | `src/adopt.rs` | `adopt`: re-register a live herdr pane as a named agent (pure plan check; the host's tick that registers it). |
 | `src/idle.rs` | `[idle]`: rings a lead about an idle, held or hand-started agent; retires a finished one. The host's `idle`, `still_waiting` and `tell_unblocked` passes. |
 | `src/work_ended.rs` | What ends the work of an agent for the cleanup and its lead's `retire`: a task, its own merged PR, or a task that is another's now |
+| `src/release_wait.rs` | #3185: whether an agent may go while its own pull request stays open, as far as the state shows it, and which open tasks link a pull request. |
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. The host's `slow` pass. |
 | `src/ci_time.rs` | #2012: the coordinator tick reads how long each all-green head's checks took into its `pr.state`, with the required names kept a day in `ci-required.json`, and owes the CI lead the tell when they got slower. |
 | `src/chores.rs` | `[chores]`: nudges for a stuck agent, the spawn queue, the sweep command. |
@@ -381,6 +382,7 @@ installers goes there.
 | `src/retire/mux_left.rs` | #2567: the tmux server a retired agent left in its scratch, with what its panes run: ended only when every part is proved, else named. |
 | `src/retire/bare.rs` | The bare panes a retire closes: each listed with its proof, which is asked again right before its close (#2864). |
 | `src/retire/kept.rs` | What only a tree's reflog holds, written to a bundle before the retire takes the tree (#1891), and what a noted bundle still holds. |
+| `src/retire/open_pr.rs` | #3185: the host's half of `src/release_wait.rs`: the worktree, and GitHub's word on the open pull request. |
 | `src/retire/reviewed.rs` | #2882: whether the repository of a reviewed pull request holds a tree's commit, asked of its remote at that moment: one proof for retire, sweep, give-up and their questions. |
 | `src/retire/containers.rs` | #2882: the containers of a tree whose clone's retire hook does not run: a running one with a folder of it mounted keeps the tree, any other is named; none is touched. One limit for a pass (`Looks`). |
 | `src/retire/serve.rs` | The host's side: each `retire.requested` run and answered once, with its durable journal, and `trees.requested` asked of and answered by the other hosts. |
@@ -408,7 +410,11 @@ installers goes there.
 | `src/recommend.rs` | RETIRE/KEEP per agent with reasons, and the profile seat an idle agent holds while a spawn queues behind its cap; `doctor`'s `stale` finding shows it. Pure; it only recommends. |
 | `src/lead_advice.rs` | `leads` (#2009): each lead's load and status by the `[lead_limits]`, which lead new work goes to, which is not needed, and the advice on one over its limits. Pure; it starts nobody. |
 | `src/lead_advice/offers.rs` | #2576: which task nobody holds each lead that was free for 30 min could be given, and why; how many are too old to offer. Pure. |
-| `src/lead_watch.rs` | The host's pass that tells the coordinator and an overloaded lead each new advice on it, once until it has been inside its limits for 6 h, from the root coordinator's host; `lead_advice.json` in the data dir says what was said. It also tells the coordinator of work for a free lead, once per free stretch (`lead_offers.json`). |
+| `src/lead_watch.rs` | The host's pass that tells the coordinator and an overloaded lead each new advice on it, once until it has been inside its limits for 6 h, from the root coordinator's host; `lead_advice.json` in the data dir says what was said. |
+| `src/idle_work.rs` | #2576: why an agent at rest rests (`rest`), which work has no agent (`Work`), and which rings to a lead and the coordinator are due (`due`). Pure; it starts nobody. |
+| `src/idle_watch.rs` | The host's pass over it once a minute, beside the loop of the other passes: reads the issues, asks the rule, reads again and tells; `idle_work.json` in the data dir says what was said. |
+| `src/issue_list.rs` | The open issues and pull requests of the repositories a lead works in, as the forge last said them (`issues.json`), and what could not be read. |
+| `src/quota_pace.rs` | How long an account's quota lasts at the pace of the last day, and how many more agents at work it carries. |
 | `src/asking.rs` | The rule for an agent that keeps asking for permissions (#2894): which prompts count, and when they are too many; and whether a question form is one its agent declared it waits at (#3035). |
 | `src/battery.rs` | The host's watch of its battery (#2472): the root coordinator is told once at 20%, once at 10%, and once when AC is back. |
 | `src/load_watch.rs` | The host's pass for the HIGH LOAD warning (#2367): while a heavy job runs, a minute of high load with memory short (or of very high load) is told to the job's owner, once per job, with its processes. |

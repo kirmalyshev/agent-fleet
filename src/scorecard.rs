@@ -423,6 +423,14 @@ pub struct Resources {
     pub cpu_peak_pct: u32,
 }
 
+/// The largest memory of each agent since `since`, in bytes, as `room` reads it.
+pub fn peaks(events: &[Event], now: DateTime<Utc>, since: DateTime<Utc>) -> BTreeMap<String, u64> {
+    resources(events, now, now - since)
+        .into_iter()
+        .map(|r| (r.agent, (r.rss_peak_gb * (1u64 << 30) as f64) as u64))
+        .collect()
+}
+
 /// Per agent, the memory and CPU its host sampled in the window, largest peak first.
 pub fn resources(events: &[Event], now: DateTime<Utc>, window: Duration) -> Vec<Resources> {
     let since = now - window;

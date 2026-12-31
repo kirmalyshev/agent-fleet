@@ -415,7 +415,7 @@ fn open_cards(s: &State, me: &str) -> Option<String> {
         .collect();
     (!cards.is_empty()).then(|| {
         format!(
-            "agent-fleet: your card is open for the operator: {}. If this message answers one, withdraw it now: `agent-fleet ask withdraw <id> --reason '<the decision>' --answer '<what was said>'`.",
+            "agent-fleet: your card is open for the operator: {}. If this message answers one, withdraw it now: `agent-fleet ask withdraw <id> --reason '<the decision>' --answer '<what was said>'`. Add --from-now-on only where the person said it holds from now on, not for one case; in doubt leave it out.",
             cards.join("; ")
         )
     })

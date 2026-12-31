@@ -725,12 +725,20 @@ impl Hub {
         if matches!(e.body, Known::SaidKept(_)) {
             return self.keep_said(e);
         }
-        if let Some(id) = self.refuses_note(&e)? {
+        let mut retry = self.refuses_note(&e)?;
+        // The correction it was made into is held to the same rules.
+        if let Some(id) = &retry
+            && self.marks_by_correcting(&mut e, id)?
+        {
+            retry = self.refuses_note(&e)?;
+        }
+        if let Some(id) = retry {
             return Ok(Accepted {
                 id,
                 duplicate: true,
             });
         }
+        self.keeps_from_now_on(&mut e);
         let raw_event = e.clone().into_event();
         if let Some(why) = self
             .state
@@ -1161,6 +1169,68 @@ impl Hub {
         }
         Ok(None)
     }
+
+    /// #2584: a note said again with `--from-now-on`, where the one that stands has no such mark,
+    /// is no retry: it is written as a correction of that note, so the mark is not dropped. Also
+    /// where the command named a note to correct or change that no longer holds, or that note
+    /// itself. Where the one named to correct still holds beside it, nothing is written: marking
+    /// the other would leave both standing.
+    fn marks_by_correcting(
+        &self,
+        e: &mut event::Envelope<Known>,
+        retried: &str,
+    ) -> Result<bool, Reject> {
+        let Known::DecisionNoted(d) = &mut e.body else {
+            return Ok(false);
+        };
+        let book = self.book.read_or_retry().map_err(Reject::Conflict)?;
+        if d.standing != Some(true) {
+            return Ok(false);
+        }
+        if let Some(other) = &d.corrects
+            && other != retried
+            && book.holds(other)
+        {
+            return Err(Reject::Conflict(format!(
+                "{retried} already says these words and {other} still stands, so nothing is \
+                 written: word it so that it replaces {other}, or leave out --corrects to mark \
+                 {retried}"
+            )));
+        }
+        if book.entries.get(retried).and_then(|e| e.holds) == Some(true) {
+            return Ok(false);
+        }
+        if d.changes.as_deref() == Some(retried) {
+            d.changes = None;
+        }
+        d.corrects = Some(retried.into());
+        Ok(true)
+    }
+
+    /// #2584: a note that corrects or changes one that holds from now on holds so too, flag or
+    /// no flag: a forgotten one takes no standing word off the open list. And a correction of a
+    /// note that was never marked stays unmarked: a mended spelling takes nothing off that list,
+    /// while a change is a new word and keeps what its writer said of it.
+    fn keeps_from_now_on(&self, e: &mut event::Envelope<Known>) {
+        let Known::DecisionNoted(d) = &mut e.body else {
+            return;
+        };
+        let Ok(book) = self.book.read() else {
+            return;
+        };
+        let old = |id: &Option<String>| id.as_ref().and_then(|id| book.entries.get(id));
+        let held = |id| old(id).is_some_and(|e| e.holds == Some(true));
+        if held(&d.corrects) || held(&d.changes) {
+            d.standing = Some(true);
+        } else if d.standing == Some(false)
+            && let Some(was) = old(&d.corrects)
+            && was.holds.is_none()
+            && (d.changes.is_none() || d.changes == was.changes)
+        {
+            d.standing = None;
+        }
+    }
+
     /// The board's human channel: the operator answers an open Inbox question, or changes an
     /// answer already given — the asker gets a fresh `msg.sent` that says it replaces the old
     /// one. Appends the doorbell to the asker and `ask.answered` naming it in one transaction,

@@ -1,6 +1,8 @@
 //! What the end of a task asks of its issue (#3172): the open pull requests that name it, and
 //! its close.
 
+use std::collections::BTreeSet;
+
 use anyhow::Result;
 use serde_json::Value;
 
@@ -58,36 +60,47 @@ fn names(pr: &Value, repo: &str, n: u64) -> bool {
         i["number"].as_u64() == Some(n)
             && at.is_none_or(|(o, r)| format!("{o}/{r}").eq_ignore_ascii_case(repo))
     });
-    let said = |field: &str| pr[field].as_str().unwrap_or("");
-    closes || refs(said("title"), repo, n, false) || refs(said("body"), repo, n, true)
+    closes || named(pr, repo).contains(&n)
 }
 
-/// Whether `text` holds `#n` of `repo`; with `led`, only in a list that a word such as `Refs`,
+/// The issues of `repo` that the text of a pull request names: any in its title, and in its body
+/// those after a word such as `Refs`.
+pub fn named(pr: &Value, repo: &str) -> BTreeSet<u64> {
+    let said = |field: &str| pr[field].as_str().unwrap_or("");
+    let mut all = refs(said("title"), repo, false);
+    all.extend(refs(said("body"), repo, true));
+    all
+}
+
+/// The numbers `#n` of `repo` in `text`; with `led`, only in a list that a word such as `Refs`,
 /// `Closes` or `Part of` begins.
-fn refs(text: &str, repo: &str, n: u64, led: bool) -> bool {
-    text.lines().any(|line| {
+fn refs(text: &str, repo: &str, led: bool) -> BTreeSet<u64> {
+    let mut all = BTreeSet::new();
+    for line in text.lines() {
         let (mut in_list, mut after_part) = (false, false);
-        line.split(|c: char| c.is_whitespace() || "(),;[]".contains(c))
-            .filter(|w| !w.is_empty())
-            .any(|w| {
-                let bare = w.trim_end_matches(['.', ':', '*']).trim_start_matches('*');
-                let Some((at, digits)) = bare.split_once('#') else {
-                    let word = bare.to_ascii_lowercase();
-                    let leads = [
-                        "ref", "refs", "close", "closes", "closed", "fix", "fixes", "fixed",
-                        "resolve", "resolves", "resolved",
-                    ];
-                    // "the half of #7" names nothing, "part of #7" does.
-                    in_list = leads.contains(&word.as_str())
-                        || after_part && word == "of"
-                        || in_list && word == "and";
-                    after_part = word == "part";
-                    return false;
-                };
-                let here = at.is_empty() || at.eq_ignore_ascii_case(repo);
-                here && digits.parse() == Ok(n) && (in_list || !led)
-            })
-    })
+        let words = line.split(|c: char| c.is_whitespace() || "(),;[]".contains(c));
+        for w in words.filter(|w| !w.is_empty()) {
+            let bare = w.trim_end_matches(['.', ':', '*']).trim_start_matches('*');
+            let Some((at, digits)) = bare.split_once('#') else {
+                let word = bare.to_ascii_lowercase();
+                let leads = [
+                    "ref", "refs", "close", "closes", "closed", "fix", "fixes", "fixed", "resolve",
+                    "resolves", "resolved",
+                ];
+                // "the half of #7" names nothing, "part of #7" does.
+                in_list = leads.contains(&word.as_str())
+                    || after_part && word == "of"
+                    || in_list && word == "and";
+                after_part = word == "part";
+                continue;
+            };
+            let here = at.is_empty() || at.eq_ignore_ascii_case(repo);
+            if here && (in_list || !led) {
+                all.extend(digits.parse::<u64>());
+            }
+        }
+    }
+    all
 }
 
 #[cfg(test)]
@@ -133,5 +146,16 @@ mod tests {
             )
         };
         assert!(at("r") && !at("other"));
+    }
+
+    /// The end of a task and the ring about free work (#2576) ask the same rule.
+    #[test]
+    fn a_text_names_all_the_issues_of_its_lists() {
+        let of = |title: &str, body: &str| {
+            let pr = serde_json::json!({"title": title, "body": body});
+            named(&pr, "o/r")
+        };
+        assert_eq!(of("x", "Closes #1, #2 and #3. After #4"), [1, 2, 3].into());
+        assert_eq!(of("x (#5)", "Refs o/r#6, a/b#7\nsee #8"), [5, 6].into());
     }
 }
