@@ -115,27 +115,31 @@ export const protocols = (token: string) => [
   `token.${Array.from(new TextEncoder().encode(token), b => b.toString(16).padStart(2, '0')).join('')}`,
 ];
 
-export const paneUrl = (page: {protocol: string; host: string}, agent: string) =>
-  `${page.protocol === 'https:' ? 'wss' : 'ws'}://${page.host}/board/pane?agent=${encodeURIComponent(agent)}`;
+/** `life`: a hub ends the socket of a page that was opened for another one than is there now. */
+export const paneUrl = (page: {protocol: string; host: string}, agent: string, life: string) =>
+  `${page.protocol === 'https:' ? 'wss' : 'ws'}://${page.host}/board/pane?agent=${encodeURIComponent(agent)}&life=${encodeURIComponent(life)}`;
 
 /** One socket's state. */
 export type Link = {state: 'connecting'} | {state: 'live'} | {state: 'gone'; why: string; isFinal?: boolean} | {state: 'lost'};
 
-export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string; n?: number; blocked?: boolean} | {type: 'answers'} | {type: 'composes'} | {type: 'probed'; n: number} | {type: 'typed'; n: number} | {type: 'gone'; why: string; isFinal?: boolean} | {type: 'machine'; why: string; isTyping: boolean} | {type: 'fit'; on: boolean} | {type: 'reads'} | {type: 'scrolled'; isBack: boolean} | {type: 'newline'; text: string}
+export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string; n?: number; blocked?: boolean; from?: number; fate?: string} | {type: 'answers'} | {type: 'composes'} | {type: 'probed'; n: number} | {type: 'typed'; n: number} | {type: 'gone'; why: string; isFinal?: boolean} | {type: 'machine'; why: string; isTyping: boolean} | {type: 'fit'; on: boolean} | {type: 'reads'} | {type: 'scrolled'; isBack: boolean} | {type: 'newline'; text: string}
   /** Another computer's clock, each second, on a view that types there: a key says the newest it had. */
-  | {type: 'beat'; at: number};
+  | {type: 'beat'; at: number}
+  /** Of a page that gives its name (#2879). */
+  | {type: 'remembers'} | {type: 'named'; on: boolean; known: boolean} | {type: 'last'; n: number};
 
 /** One message from the hub: a terminal frame, or the hub's word. */
 export function heard(text: string): Heard | null {
   const m = JSON.parse(text);
   if (m.type === 'terminal.frame') return {type: 'frame', bytes: Uint8Array.from(atob(m.bytes), c => c.charCodeAt(0)), cols: m.width, rows: m.height};
-  if (m.type === 'reads' || m.type === 'answers' || m.type === 'composes') return {type: m.type};
-  if (m.type === 'probed' || m.type === 'typed') return {type: m.type, n: m.n};
+  if (m.type === 'reads' || m.type === 'answers' || m.type === 'composes' || m.type === 'remembers') return {type: m.type};
+  if (m.type === 'named') return {type: m.type, on: m.on === true, known: m.known === true};
+  if (m.type === 'probed' || m.type === 'typed' || m.type === 'last') return {type: m.type, n: m.n};
   if (m.type === 'newline') return {type: m.type, text: m.text};
   if (m.type === 'fit') return {type: 'fit', on: m.on};
   if (m.type === 'history') return {type: 'history', text: m.text ?? ''};
   if (m.type === 'beat') return typeof m.at === 'number' ? {type: m.type, at: m.at} : null;
-  if (m.type === 'refused') return {type: m.type, why: m.reason, ...(m.n !== undefined && {n: m.n}), ...(m.blocked && {blocked: true})};
+  if (m.type === 'refused') return {type: m.type, why: m.reason, ...(m.n !== undefined && {n: m.n}), ...(m.blocked && {blocked: true}), ...(m.from !== undefined && {from: m.from}), ...(m.fate !== undefined && {fate: m.fate})};
   if (m.type === 'scrolled') return {type: m.type, isBack: m.back === true};
   if (m.type === 'gone') return {type: m.type, why: m.reason, ...(m.final && {isFinal: true})};
   // About a pane of another computer: why nothing is typed there, and then, once it says so, that

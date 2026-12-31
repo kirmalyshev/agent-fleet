@@ -273,6 +273,8 @@ pub(super) async fn get_panes(
 #[derive(Deserialize)]
 pub(super) struct PaneQuery {
     agent: String,
+    /// The life the page was opened for (#2879). A page from before says none.
+    life: Option<String>,
 }
 
 /// Only a page this hub served may open a pane: a browser names the page's origin, and another
@@ -302,7 +304,7 @@ fn offered_token(headers: &HeaderMap) -> Option<String> {
     String::from_utf8(bytes?).ok()
 }
 
-/// `GET /board/pane?agent=<id>`, upgraded to a WebSocket. Outside the bearer middleware.
+/// `GET /board/pane?agent=<id>&life=<its life>`, upgraded to a WebSocket. Outside the bearer middleware.
 pub(super) async fn open_pane(
     AxState(hub): AxState<Shared>,
     Extension(tokens): Extension<Arc<Tokens>>,
@@ -319,7 +321,7 @@ pub(super) async fn open_pane(
     if let Err(r) = operator_only(&scope) {
         return reject(r);
     }
-    open(hub, &q.agent, ws, None).await
+    open(hub, &q, ws, None).await
 }
 
 /// The same on the phones' port: the Noise handshake said who this is, so no token is asked and
@@ -334,21 +336,28 @@ pub(super) async fn open_for_phone(
     if !same_origin(&headers) {
         return error(StatusCode::FORBIDDEN, "not this hub's own page");
     }
-    open(hub, &q.agent, ws, Some(peer)).await
+    open(hub, &q, ws, Some(peer)).await
 }
 
 async fn open(
     hub: Shared,
-    agent: &str,
+    q: &PaneQuery,
     ws: Result<WebSocketUpgrade, rejection::WebSocketUpgradeRejection>,
     peer: Option<Peer>,
 ) -> Response {
-    let (local, fleet, Some(mut seat)) = seat_of(&hub, agent) else {
+    let (local, fleet, Some(mut seat)) = seat_of(&hub, &q.agent) else {
         return error(
             StatusCode::FORBIDDEN,
             "only the coordinator and the domain leads that are up can be opened",
         );
     };
+    // The page may hold what was typed for the one before, and sends it to whoever is here.
+    if q.life.as_ref().is_some_and(|life| *life != seat.life) {
+        return match ws {
+            Ok(ws) => ws.protocols([PROTOCOL]).on_upgrade(another_life),
+            Err(e) => e.into_response(),
+        };
+    }
     seat.peer = peer;
     if !is_here(&local, &seat.host) {
         return match ws {
@@ -374,13 +383,21 @@ async fn open(
     }
 }
 
+/// Said as a message: a page cannot read an HTTP refusal, and would ask again.
+async fn another_life(mut socket: WebSocket) {
+    let said = crate::remote_pane::gone(REPLACED, true);
+    for message in [Message::Text(said.into()), Message::Close(None)] {
+        let _ = tokio::time::timeout(STALLED, socket.send(message)).await;
+    }
+}
+
+const REPLACED: &str = "the agent was replaced";
+
 /// Why `seat` is no longer the one in its pane, if so.
 fn replaced(hub: &Shared, seat: &Seat) -> Option<String> {
     match seat_of(hub, &seat.agent).2 {
         None => Some("the agent is down or no longer a lead".into()),
-        Some(now) if now.pane != seat.pane || now.life != seat.life => {
-            Some("the agent was replaced".into())
-        }
+        Some(now) if now.pane != seat.pane || now.life != seat.life => Some(REPLACED.into()),
         Some(_) => None,
     }
 }

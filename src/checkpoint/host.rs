@@ -153,16 +153,23 @@ fn ahead_by(db: &Path, refused: Vec<String>, page: usize) -> Result<u64> {
     });
     let read = restore(&store, empty, File::Host, this_build, page)?;
     // A save that failed only said so.
-    let seq = |last: Option<String>| -> Result<i64> {
-        let seq = last.map(|id| store.seq_of(&id)).transpose()?;
-        Ok(seq.flatten().unwrap_or(0))
-    };
-    let kept = seq(saved(&store).ok().and_then(|(state, _)| state.last))?;
+    let kept = saved(&store).ok().and_then(|(state, _)| state.last);
     ensure!(
-        seq(read.last)? - kept < page as i64,
+        reaches(&store, kept.as_deref(), read.last.as_deref(), page)?,
         "the state could not be saved"
     );
     store.len()
+}
+
+/// Whether fewer than `page` events are missing in a state saved at `kept` to the one at `last`,
+/// so that `restore` saved no newer one. Counted in events, as there: the log's row numbers have
+/// gaps.
+fn reaches(store: &Store, kept: Option<&str>, last: Option<&str>, page: usize) -> Result<bool> {
+    if kept == last {
+        return Ok(true);
+    }
+    let rest = store.after(kept, page - 1)?;
+    Ok(rest.iter().any(|e| Some(e.id.as_str()) == last))
 }
 
 #[cfg(test)]
@@ -319,6 +326,55 @@ mod tests {
         std::fs::write(&file, v.to_string()).unwrap();
         let why = saved(&store).unwrap_err().to_string();
         assert!(why.contains("another build"), "{why}");
+    }
+
+    /// Two of three row numbers are of no event, as rows that were taken out leave them.
+    fn with_gaps(db: &Path) {
+        let c = rusqlite::Connection::open(db).unwrap();
+        c.execute("UPDATE events SET seq = -3 * seq", []).unwrap();
+        c.execute("UPDATE events SET seq = -seq", []).unwrap();
+    }
+
+    #[test]
+    fn a_rest_under_a_page_is_no_fault_however_far_its_row_numbers_go() {
+        const P: usize = 10;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("replica.db");
+        let store = Store::open(&db).unwrap();
+        // The last save of a long fold, and all but one event of a page after it.
+        let saved_at = super::super::SAVE_EVERY * P;
+        for n in 0..saved_at + P - 1 {
+            store.append(&tell(n as u64)).unwrap();
+        }
+        with_gaps(&db);
+        ahead_by(&db, Vec::new(), P).unwrap();
+        let last = saved(&store).unwrap().0.last;
+        assert_eq!(last, Some(tell(saved_at as u64 - 1).id));
+        assert_eq!(gone_on(&store), whole(&store, &[]));
+    }
+
+    #[test]
+    fn a_state_reaches_the_end_with_fewer_events_than_a_page_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("replica.db");
+        let store = Store::open(&db).unwrap();
+        let ids: Vec<_> = (0..12).map(tell).map(|e| e.id).collect();
+        for n in 0..12 {
+            store.append(&tell(n)).unwrap();
+        }
+        with_gaps(&db);
+        let good = |kept: Option<usize>, last: usize| {
+            let kept = kept.map(|n| ids[n].as_str());
+            reaches(&store, kept, Some(&ids[last]), 5).unwrap()
+        };
+        // Four events after the saved one, five, and none.
+        assert_eq!([good(Some(2), 6), good(Some(2), 7)], [true, false]);
+        assert!(good(Some(6), 6));
+        // No saved state: a log of four events, and of five.
+        assert_eq!([good(None, 3), good(None, 4)], [true, false]);
+        // What came in since the end was read counts for nothing.
+        assert!(good(Some(0), 4));
+        assert!(reaches(&store, None, None, 5).unwrap(), "an empty log");
     }
 
     #[test]
