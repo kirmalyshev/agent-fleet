@@ -225,6 +225,29 @@ pub(crate) use os::full_swap_is_a_shortage;
 /// thing, or cannot be asked.
 pub(crate) use os::memory_pressed;
 
+/// What the system itself says of its memory, as it says it. Asked by the machine watch alone:
+/// the heavy queue admits by `memory_pressed`, which stays as it is.
+// Each system makes one of the last two.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum MemoryWord {
+    /// It says nothing, or could not be asked.
+    Silent,
+    /// macOS' pressure level: 1 normal, 2 warning, 4 critical.
+    Level(u32),
+    /// Linux: the percent of the last minute in which something waited for memory.
+    Waiting(f64),
+}
+pub(crate) use os::memory_word;
+
+/// The memory `pid` holds, what of it is swapped too. `None` where that cannot be read, as of
+/// another user's process on macOS.
+pub(crate) use os::memory_held;
+
+/// The name of the program in `pid` where the process table's own is cut at a space or names a
+/// part of an app; `None` where the table's is the one to say.
+pub(crate) use os::program_name;
+
 /// The battery of a machine that has one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Power {
@@ -800,6 +823,41 @@ mod terminal_tests {
                         127 127.0.0.1 UCS lo0\n";
         assert!(super::tools::has_default_route(bsd_up));
         assert!(!super::tools::has_default_route(bsd_down));
+    }
+
+    /// #3161: how long programs wait for memory is for the machine watch alone. The heavy queue
+    /// admits by `memory_pressed`, which on Linux stays no.
+    #[test]
+    fn the_waiting_for_memory_is_read_and_holds_no_job_back() {
+        let file = "some avg10=0.00 avg60=12.50 avg300=1.00 total=9\n\
+                    full avg10=0.00 avg60=3.00 avg300=0.00 total=8\n";
+        assert_eq!(super::procfs::parse_waiting(file), Some(12.5));
+        assert_eq!(super::procfs::parse_waiting(""), None);
+        if let super::MemoryWord::Waiting(_) = super::memory_word() {
+            assert!(!super::memory_pressed());
+        }
+    }
+
+    #[test]
+    fn what_a_process_holds_counts_its_swap_and_nothing_it_shares() {
+        let status = "Name:\tx\nVmRSS:\t 900 kB\nRssAnon:\t 100 kB\nRssFile:\t 800 kB\n\
+                      VmSwap:\t  50 kB\n";
+        assert_eq!(super::procfs::parse_held(status), 150 * 1024);
+        assert_eq!(super::procfs::parse_held("Name:\tkthreadd\n"), 0);
+        // This test itself, on the systems that can say.
+        let held = super::memory_held(std::process::id());
+        assert!(held.is_none_or(|b| b > 100_000), "{held:?}");
+    }
+
+    #[test]
+    fn a_program_is_named_by_its_app_or_its_file_and_not_by_a_version() {
+        let of = |path: &str| super::tools::name_of_path(path);
+        let helper = "/Applications/Big Browser.app/Contents/Frameworks/Helper (Tab).app/\
+                      Contents/MacOS/Helper (Tab)";
+        assert_eq!(of(helper).as_deref(), Some("Big Browser"));
+        assert_eq!(of("/opt/x/bin/node").as_deref(), Some("node"));
+        assert_eq!(of("/opt/x/versions/2.1.3"), None);
+        assert_eq!(of(""), None);
     }
 
     #[test]

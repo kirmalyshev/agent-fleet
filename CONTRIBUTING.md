@@ -403,7 +403,8 @@ installers goes there.
 | `src/lead_watch.rs` | The host's pass that tells the coordinator and an overloaded lead each new advice on it, once until it has been inside its limits for 6 h, from the root coordinator's host; `lead_advice.json` in the data dir says what was said. It also tells the coordinator of work for a free lead, once per free stretch (`lead_offers.json`). |
 | `src/asking.rs` | The rule for an agent that keeps asking for permissions (#2894): which prompts count, and when they are too many; and whether a question form is one its agent declared it waits at (#3035). |
 | `src/battery.rs` | The host's watch of its battery (#2472): the root coordinator is told once at 20%, once at 10%, and once when AC is back. |
-| `src/load_watch.rs` | The host's pass for the HIGH LOAD warning (#2367): while a heavy job runs, a minute of high load with memory short (or of very high load) is told to the job's owner and the root coordinator, once per job, with its processes. |
+| `src/load_watch.rs` | The host's pass for the HIGH LOAD warning (#2367): while a heavy job runs, a minute of high load with memory short (or of very high load) is told to the job's owner, once per job, with its processes. |
+| `src/machine_watch.rs`, `machine_watch/` | The host's watch of its own machine (#3161): memory with swap, disk and load, all the time. The file is the judge, pure: one episode for each, with its table of states. `ring.rs` has the message and the biggest programs, `serve.rs` the loop, the limit on a reading that hangs, and the notes. |
 | `src/worktree.rs` | `dev ls` and `dev clean`: every connected repo's worktrees and finished branches. Also `idle_tree`, the one rule for removing a linked tree nobody owns (#1229), which the host's disk sweep shares. |
 | `src/prs.rs` | `dev agents` and `dev prs`: open PRs, their health, and the agents on them. |
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |

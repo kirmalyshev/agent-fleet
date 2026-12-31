@@ -24,6 +24,7 @@ pub(super) const CODEX: Program = Program {
     queues_input: false,
     takes_in: false,
     token_log: TokenLog::Rollouts(rollouts),
+    conversations: &["sessions", "archived_sessions"],
     compaction: Compaction::Before,
     cache_dir: Some("codex"),
     ends_turn_with: Some(StuckCause::Quota),
