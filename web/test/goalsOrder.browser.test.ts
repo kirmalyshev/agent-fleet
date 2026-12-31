@@ -103,6 +103,20 @@ test('a press the hub refuses says why and moves nothing', () =>
     assert.deepEqual((await titles(tab)).slice(0, 2), ['Count the receipts', 'Save late payments']);
   }, /409/));
 
+test('a refusal that arrives after the new order is still said', () =>
+  at('goals/order', COMPUTER, async (tab, _sent, answer) => {
+    answer(409, {error: 'the order changed; look again'});
+    let reply = () => {};
+    const held = new Promise<void>(done => (reply = done));
+    await tab.route('**/board/goals', async route => (await held, route.fallback()));
+    board = swapped();
+    await tab.getByRole('button', {name: 'Move Count the receipts down'}).click();
+    await tab.clock.runFor(4000);
+    await tab.waitForFunction(() => document.querySelector('[role="listitem"] a')?.textContent === 'Save late payments');
+    reply();
+    await tab.getByText('Not moved: the order changed; look again').waitFor();
+  }, /409/));
+
 test('390 px: four segments fit, and the arrows are behind "Change order", for a finger', () => {
   board = ordered(goals(), true);
   return at('goals/order', PHONE, async tab => {

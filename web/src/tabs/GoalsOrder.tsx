@@ -147,17 +147,23 @@ export function GoalsOrder({order, filter, token}: {order: Order; filter: string
   /** `drawn` as it was at the press on its way: the arrows show that they take none. */
   const [waitsOn, setWaitsOn] = useState<string | null>(null);
   const box = useRef<HTMLDivElement>(null);
+  /** The newest press: a refusal of an older one says nothing. */
+  const latest = useRef('');
 
   const onMove = async (move: Move) => {
     if (sent.current?.on === drawn) return;
     const mine = (sent.current = {on: drawn, move});
+    const press = (latest.current = pressId());
     setRefused('');
     setWaitsOn(drawn);
     const body: PressBody = {do: 'place', ...(move.isTask ? {task: move.id} : {goal: move.id}), ...(move.up && {up: true}), past: move.past};
-    const reply = await postPress(token, {...body, press: pressId()} as Parameters<typeof postPress>[1]);
-    if (reply.ok || sent.current !== mine) return;
-    sent.current = null;
-    setWaitsOn(null);
+    const reply = await postPress(token, {...body, press} as Parameters<typeof postPress>[1]);
+    // Said also where the new order came first: that is how a press on an old picture is refused.
+    if (reply.ok || latest.current !== press) return;
+    if (sent.current === mine) {
+      sent.current = null;
+      setWaitsOn(null);
+    }
     setRefused(reply.error);
   };
 
