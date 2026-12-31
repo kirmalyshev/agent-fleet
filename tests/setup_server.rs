@@ -12,7 +12,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use setup_home::{Home, free_port, git, hold_port, holders, soon, tmux_machine};
+use setup_home::{
+    Home, free_port, git, hold_opened, hold_port, holders, open_lock, soon, tmux_machine,
+};
 
 /// A GitLab that signs anybody in, until `refuses` is set. Its project's address.
 fn gitlab(refuses: Arc<AtomicBool>) -> String {
@@ -231,4 +233,22 @@ fn a_port_is_one_tests_alone_until_it_ends() {
         assert!(said.contains(&format!("pid {me}: ")), "{said}");
         assert_eq!(said.lines().count(), 2, "{said}");
     }
+}
+
+/// A test opens the lock's file, its holder removes it, and a third makes it anew and holds it: the
+/// first gets no port and leaves the third's file where it is.
+#[test]
+fn a_lock_whose_file_was_removed_meanwhile_holds_nothing_and_removes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    // Held for real too, so that no test beside this one listens there.
+    let port = free_port();
+    let file = dir.path().join(port.number.to_string());
+    let opened = open_lock(&file);
+    std::fs::remove_file(&file).unwrap();
+    let third = hold_port(dir.path(), port.number).unwrap();
+    assert!(hold_opened(file.clone(), opened, port.number).is_none());
+    assert!(file.exists(), "the third's file is gone");
+    assert!(hold_port(dir.path(), port.number).is_none());
+    drop(third);
+    assert!(!file.exists());
 }

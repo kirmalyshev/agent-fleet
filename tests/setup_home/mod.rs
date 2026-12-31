@@ -245,19 +245,32 @@ impl Drop for Port {
 
 /// `number`, unless a test holds it or a program listens there. The locks are files in `locks`.
 pub fn hold_port(locks: &Path, number: u16) -> Option<Port> {
-    use std::os::unix::fs::MetadataExt as _;
     std::fs::create_dir_all(locks).unwrap();
     let file = locks.join(number.to_string());
+    let opened = open_lock(&file);
+    hold_opened(file, opened, number)
+}
+
+pub fn open_lock(file: &Path) -> std::fs::File {
     let mut open = std::fs::OpenOptions::new();
-    let held = open.create(true).append(true).open(&file).unwrap();
-    held.try_lock().ok()?;
-    // Whoever held it may have removed the file since it was opened: that lock keeps nobody out.
-    let same = std::fs::metadata(&file).is_ok_and(|m| m.ino() == held.metadata().unwrap().ino());
-    let port = same.then_some(Port {
+    open.create(true).append(true).open(file).unwrap()
+}
+
+/// `hold_port` once `file` is open as `opened`.
+pub fn hold_opened(file: PathBuf, opened: std::fs::File, number: u16) -> Option<Port> {
+    use std::os::unix::fs::MetadataExt as _;
+    opened.try_lock().ok()?;
+    // Whoever held it may have removed the file since it was opened: that lock keeps nobody out,
+    // and a file of that name is another test's. No `Port` is made then: its end removes the file.
+    let inode = opened.metadata().unwrap().ino();
+    if !std::fs::metadata(&file).is_ok_and(|m| m.ino() == inode) {
+        return None;
+    }
+    let port = Port {
         number,
         file,
-        _held: held,
-    })?;
+        _held: opened,
+    };
     let free = std::net::TcpListener::bind(("127.0.0.1", number)).is_ok();
     free.then_some(port)
 }
