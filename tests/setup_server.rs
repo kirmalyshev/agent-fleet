@@ -175,9 +175,14 @@ fn a_person_at_a_terminal_is_asked_where_the_project_is_kept() {
     type_("gitlab");
     shows("Its address on that server");
     type_("");
+    // The last question, with its default.
+    shows("Who says yes to merging a change");
+    type_("");
     shows("\nended-0");
     let said = screen();
     assert!(said.contains("The fleet has no token for"), "{said}");
+    // Enter at the merge question is "ask", and the end of the run says so.
+    assert!(said.contains("the fleet asks you every time"), "{said}");
 }
 
 /// The other test program of the next test: it holds a port until it is ended.

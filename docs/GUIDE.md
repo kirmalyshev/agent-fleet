@@ -2703,12 +2703,19 @@ cannot be read says why in its own row. A project's name opens its own screen, `
 under the table, the same in every project; a repository that sets one itself is named there with
 its file.
 
+On a project's screen **Change** on a row says who decides it, you or a lead; where the lead's line
+depends on the repository's file, **Save** opens a pull request there, and saving is your yes to it.
+The row then says what comes of it: that the lead decides once the pull request merges, that the
+merge waits for you, that the pull request changed or was closed. **Change** beside Models sets the
+class each role starts on, for every project of this computer. On the goal page, **This was mine to
+decide** beside an answer a lead gave asks what it should be: **Send** tells the lead your words;
+**Leave it, but ask me next time** keeps the decision. The old one holds until the lead changes it.
+
 Work an agent proposes waits under **Proposed by agents** at the end of the Inbox, the newest three
 and how many more each project has, outside the Inbox's number: nothing waits for it. **Start it as
 a goal** opens its words to change, then **Start** makes the goal with your yes and tells the
 coordinator to give it a lead; **Drop the goal** drops it again while no lead has it; the proposal stays decided. **No** turns it down.
 The same cards are on the project's page of proposals. A project named on a card opens its goals.
-Both presses are off until a later release.
 
 On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Goals, Coordinator,
 Panes and More. More lists Rules, then the other tabs under Work and Health, then sign out and the
@@ -3300,6 +3307,29 @@ within the hour or that cannot be told, `restart` itself refuses it (a draft, a 
 dialog), or another goes first. **Nothing is restarted by this yet.** A scheduled task is seen
 only when `/exit` is sent, so such an agent is said to be restarted and would then be left.
 
+## Goals: project leads, links, order and proposals
+
+The lead of a project stands above the leads of its goals. The coordinator names one with
+`agent-fleet role <agent> --leads <project>`. That lead can check a proposed goal of the project
+(`goal check`), except one it leads itself. The board shows the check. It opens nothing, and your
+yes does not wait for it.
+
+Agents write links: a goal and a task can carry up to 20, with `agent-fleet goal link <goal> <url>`
+and `task link <task> <url>`; `--source` marks where the work came from, `--remove` takes one away.
+
+### The order of projects
+
+Projects have an order too; the coordinator writes it with `agent-fleet priority before <project>
+[<other>]`. Tell it which comes first. What waits (the heavy queue, spawns, merges) goes by it,
+after merge gates, reviewers and what has waited half an hour; nothing that runs is stopped.
+
+### Proposals
+
+An agent proposes work with `agent-fleet proposal add`, with what it gains and what it costs. A
+lead or the coordinator takes it or turns it down, and says later what came of one it took
+(`proposal end`). Accepting starts nothing. `agent-fleet proposal ls` shows what waits; `--all`
+shows the rest too.
+
 ## Roles
 
 | Level | Does | Does not |
@@ -3326,6 +3356,9 @@ addressee again, then the coordinator (`host --waiting-min`), and that time runs
 it, not while they work. A `BLOCKED` tell raises a blocker its recipient owns, as before. A question
 that falls under a rule that is a lead's to decide (code design, the size of a pull request,
 cleanup, starting agents, the test environment) is refused as a card: the lead decides it.
+
+An agent that answers another agent's question can record by which row of the table of who decides
+what it decided (`ask answer ... --rule <row> --why <sentence>`).
 
 A lead that many agents report to is interrupted often. With `[tells] quiet_to_leads = true` in
 `fleet.toml` (off unless you set it), a domain or implementation lead is not rung at once for an
