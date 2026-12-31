@@ -431,6 +431,29 @@ for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) 
     ));
 }
 
+test('a first answer that failed on a card the hub lists no more marks nobody as asking, and a newer question goes before it (#3114)', () =>
+  asking({ask}, () =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await live(page);
+      await page.route('**/board/answer', route => route.abort());
+      const card = (id: string) => page.locator(`[data-talk] [data-card="${id}"]`);
+      const marked = page.locator('[data-talk] nav').getByLabel('needs you');
+      await marked.waitFor();
+      await page.getByRole('button', {name: 'Answer', exact: true}).click();
+      // No answer is taken for half a second after the card moved.
+      await page.waitForTimeout(600);
+      await card('q9').getByRole('button', {name: /Yes/}).click();
+      await card('q9').getByText('Not saved: The hub is unreachable.').waitFor();
+      // Answered elsewhere and long over: the copy alone is left, drawn and asking for nobody.
+      board = {...BOARD, inbox: []} as typeof BOARD;
+      await marked.waitFor({state: 'detached', timeout: 15_000});
+      await card('q9').getByText('Not saved: The hub is unreachable.').waitFor();
+      board = {...BOARD, inbox: [{id: 'q10', ask: {...ask, question: 'Drop the old export?', since: '2026-01-02T00:00:00Z'}}]} as typeof BOARD;
+      await marked.waitFor({timeout: 15_000});
+      await page.getByText('Drop the old export?').first().waitFor();
+      assert.equal(await card('q9').count(), 0);
+    }, /Failed to load resource|ERR_FAILED/)));
+
 test('a board chord pressed in the terminal stays on the board, and another one reaches the pane', () =>
   hub.open('#tab=kanban&token=good', DESK, async page => {
     const pane = await live(page);
