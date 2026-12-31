@@ -3638,6 +3638,7 @@ mod tests {
             &mut s,
             me,
             Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "w".into(),
                 owner: None,
                 unblocks_when: None,

@@ -5637,6 +5637,7 @@ mod tests {
                 },
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: "the review".into(),
                     owner: owner.map(Into::into),
                     unblocks_when: None,
@@ -8123,6 +8124,7 @@ console.log("ok");
         h.state.blockers.insert(
             "blocker".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:p/open".into()),
                 what: "wait".into(),
                 owner: Some("agent:h/s/up".into()),
