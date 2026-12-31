@@ -187,6 +187,22 @@ fn spawn_request(
     }
 }
 
+/// Sends a spawn's request. A goal's stage can refuse the one of a goal's lead (#3035), so that
+/// one is sent or refused at once: a refused line of the spool makes a host fold its whole log
+/// again.
+pub(crate) async fn send_request(
+    ctx: &Ctx,
+    state: &State,
+    request: Envelope<Known>,
+) -> Result<String> {
+    if !state.leads_staged_goal(&request.actor.id) {
+        return ctx.write(request).await;
+    }
+    ctx.client()?.write_exclusive(&request).await?;
+    println!("spawn.requested {}", request.id);
+    Ok(request.id)
+}
+
 /// What `unqueue` says once its drop is written, by what the entry did.
 fn unqueue_report(s: &State, id: &str, target: &str) -> Result<String> {
     match s.queued.get(id).map(|q| &q.phase) {
@@ -455,6 +471,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         reason: reason.as_deref().or(unreasoned),
         reviews: reviews.is_some(),
     };
+    // The work's goal.
+    let work_goal = (goal.as_deref().map(super::goals::goal_id))
+        // A caller with no name has no goal to pass on; the spawn says so further down.
+        .or_else(|| {
+            me.as_ref()
+                .ok()
+                .filter(|_| !*no_goal)
+                .and_then(|a| super::goals::inherited(&state, &a.id))
+        });
     let decided = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name());
     // Before anything is written, a queue entry included: a review that would not count starts no
     // agent (#1268). Over the limits there is no decision yet, so the one an empty fleet would get
@@ -471,6 +496,31 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         _ => None,
     };
     if let Some(d) = decided.as_ref().ok().or(unlimited.as_ref()) {
+        // A goal whose stage holds new work (#3035) starts nobody, but its own lead, and a lead
+        // with nothing but such a goal starts nobody at all: asked before the first write, the
+        // queue's too.
+        if let Ok(me) = &me
+            && let Some(why) = state.refuses_start_by(&me.id)
+        {
+            bail!(why);
+        }
+        if let Some(g) = &work_goal {
+            let name = name.clone().unwrap_or_else(|| {
+                let prefix = &cfg.profiles[&d.profile].prefix;
+                default_name(d.level, prefix, issue_n, reviews.as_ref(), &issue.title)
+            });
+            let task = match issue_n {
+                Some(n) => crate::state::task_id(&repo, n),
+                None => crate::brief::title_task_id(&repo, &name),
+            };
+            let agent = format!("agent:{}/{}/{name}", d.host, cfg.session);
+            let leads = matches!(d.level, Level::DomainLead | Level::ImplementationLead);
+            if let Some(why) =
+                state.refuses_holding(g, &task, leads.then_some(agent.as_str()), leads)
+            {
+                bail!(why);
+            }
+        }
         if let (Some((slug, pr)), Ok(me)) = (&reviews, &me) {
             let prefix = &cfg.profiles[&d.profile].prefix;
             let name = name.clone().unwrap_or_else(|| {
@@ -684,15 +734,6 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     }
     // Shown where the decision is made (#2198); a spawn goes on without it.
     let advice = super::assess::at_spawn(ctx, &repo, &issue.title, issue_n).await;
-    // The work's goal stands first in the brief: a lead cannot confirm words it has not read.
-    let work_goal = (goal.as_deref().map(super::goals::goal_id))
-        // A caller with no name has no goal to pass on; the spawn says so further down.
-        .or_else(|| {
-            me.as_ref()
-                .ok()
-                .filter(|_| !*no_goal)
-                .and_then(|a| super::goals::inherited(&state, &a.id))
-        });
     // Who may not take the task off its goal hears it before anything is started.
     if *no_goal
         && state.tasks.contains_key(&task)
@@ -827,7 +868,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         .then(|| finished_by(&state, &task))
         .flatten();
     let request = spawn_request(me.clone(), &ctx.cli.project, req, queued.as_deref());
-    let id = ctx.write(request).await?;
+    let id = send_request(ctx, &state, request).await?;
     // A kind that was given is kept also when the advice did not come in time: the kind alone.
     let assessed = match &advice {
         Some(a) => Some(a.kept(kind.clone())),

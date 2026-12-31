@@ -133,6 +133,7 @@ installers goes there.
 | `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports; and limits: the reset a limit line names (`retry_in`), when a limit stop lifts (`reset_of`), whether a limit holds an agent (`limited`). |
 | `src/state/gates.rs` | The reducer's release gate runs (#1167): one state per run, its transition table and its lanes. |
 | `src/state/goals.rs` | The reducer's goals (#2130): the tables of a goal's phase, its lead and an asked change, its versions, who may change the words, `task.goal` and `task.looked`, and what other contexts tell goals (`goals_hear`). |
+| `src/state/goals/course.rs` | A goal's stages (#3035): the table from the interview to the work, a round of questions, and what may not start before the person's yes (`State::goal_locked`). |
 | `src/state/goals/marks.rs` | What is worked out about goals: a task's place in the numbers, what waits for the person, tasks not looked at, and the marks (nobody, gone, does not move, a lead with no goal). |
 | `src/state/goals/order.rs` | The order of goals and of a goal's tasks (#2576): the moves, what the person placed, what leaves an order. |
 | `src/state/decisions.rs` | The decisions of a log (#2130), a `Book` folded beside `State` and not kept in it: answered questions and notes, their two tables, and which decision holds. |
@@ -193,6 +194,8 @@ installers goes there.
 | `src/hub/goals.rs` | What the board shows of goals (#2130): `board.goals` and one goal's page, in the types of `web/src/goals.ts`. It orders and words what `src/state/goals/marks.rs` counts. |
 | `src/hub/goals/press.rs` | The presses of that page, `POST /board/goals`, and the held "Not a goal". |
 | `src/hub/goals/proposals.rs` | The work agents propose in a project, `GET /board/goals/proposals` (#2823). |
+| `src/cli/ended.rs` | `task done`: the end of a task and what its open issue still needs, `--all`, `--rest`, `--given-up` (#3172). |
+| `src/cli/due.rs` | A task's due time: `task due`, `task add --due` (#2656). |
 | `src/cli/goals.rs` | `agent-fleet goal` and `--goal`: each event is folded first and written only if the fold takes it. |
 | `src/hub/owed.rs` | Writes the reminders of questions nobody answered (#2967). |
 | `src/hub/peers.rs` | The link between two hubs (#2570): dialing and accepting it, sending a tell, what the far hub may make this one write, receipts and the reminder. |

@@ -1702,3 +1702,6 @@ fn a_successor_of_the_project_lead_checks_in_its_place() {
     l.by(ROOT, given(OTHER));
     assert_eq!(l.s.goal_checker(l.goal()), None);
 }
+
+/// A goal's stages (#3035).
+mod course;

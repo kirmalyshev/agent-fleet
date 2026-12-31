@@ -3550,6 +3550,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake) = told_at_a_form(dir.path(), FORM, true, "AskUserQuestion").await;
         let errors = || host.stats().herdr_errors;
+        let reads = || fake.reads.lock().unwrap().len();
         // A try is due, so the wake makes one.
         tokio::time::sleep(RETRY_AFTER).await;
         let before = errors();
@@ -3557,15 +3558,25 @@ mod tests {
         host.wake.notify_one();
         assert!(until(|| errors() > before).await, "not read");
         *fake.unreadable.lock().unwrap() = false;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(stalled(&host).is_empty(), "one read: {:?}", stalled(&host));
-        // The form again, then the prompt.
+        // The next try is due a wait later; the read it makes sees the form again.
         tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        let seen = reads();
         host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(until(|| reads() > seen).await, "not read again");
+        assert!(stalled(&host).is_empty(), "one read: {:?}", stalled(&host));
+        // The form again, read by a pass of its own; only then the prompt goes up.
+        tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        let seen = reads();
+        host.wake.notify_one();
+        assert!(until(|| reads() > seen).await, "form not read");
         *fake.screen.lock().unwrap() =
             "Allow this command?\n❯ 1. Yes\n  2. No\n\nEsc to cancel · Tab to amend".into();
-        tokio::time::sleep(RETRY_AFTER - Duration::from_millis(100)).await;
+        // A try is due: a pass reads the prompt, and only then is nothing rung at once.
+        tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        let seen = reads();
+        host.wake.notify_one();
+        assert!(until(|| reads() > seen).await, "prompt not read");
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(stalled(&host).is_empty(), "at once: {:?}", stalled(&host));
         for _ in 0..3 {
             tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;

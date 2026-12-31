@@ -585,7 +585,13 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             after,
             goal,
             no_goal,
+            due,
         } => {
+            // Refused before anything is written.
+            let due = due
+                .as_deref()
+                .map(|d| cli::due::due_at(d, now))
+                .transpose()?;
             let task = ctx.task_id(task);
             let project = ctx.project_of(&task);
             let me = ctx.me().await?;
@@ -607,8 +613,19 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 None => new.then(|| cli::goals::inherited(&known, &me.id)).flatten(),
             };
             let off = *no_goal && !new && cli::goals::hung(&known, &me, &task)?.is_some();
+            if due.is_some() {
+                cli::due::may_set_due(&known, &me, &task)?;
+            }
             if let Some(g) = &goal {
                 cli::goals::open_goal(&known, g)?;
+                // Refused by its stage (#3035) before the task is made, not half-way.
+                let hung = (known.tasks.get(&task))
+                    .is_some_and(|t| t.goal.as_ref().is_some_and(|x| x.goal == *g));
+                let holder = (!*queued).then_some(agent.as_str());
+                let leads = holder.is_some_and(|a| known.is_lead_role(a));
+                if !hung && let Some(why) = known.refuses_holding(g, &task, holder, leads) {
+                    bail!(why);
+                }
             }
             if new {
                 let title = title.clone().unwrap_or_else(|| task.clone());
@@ -637,13 +654,13 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
                 on_goal(ctx, &me, &task, goal.as_deref(), off).await?;
                 println!("{task} queued, no owner");
-                return Ok(());
+                return add_due(ctx, &task, due).await;
             }
             if known.owner_of(&task) == Some(agent.as_str()) {
                 println!("{task} is already assigned to {agent}");
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
                 on_goal(ctx, &me, &task, goal.as_deref(), off).await?;
-                return Ok(());
+                return add_due(ctx, &task, due).await;
             }
             let assigned = claim_of(&known, me.clone(), &project, &task, &agent, lead.clone());
             let id = assigned.id.clone();
@@ -651,6 +668,14 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             println!("task.assigned {id}: {task} → {agent}");
             add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
             on_goal(ctx, &me, &task, goal.as_deref(), off).await?;
+            add_due(ctx, &task, due).await?;
+        }
+        TaskCmd::Due { task, when, .. } => {
+            let due = when
+                .as_deref()
+                .map(|d| cli::due::due_at(d, now))
+                .transpose()?;
+            cli::due::set_due(ctx, task, due).await?;
         }
         TaskCmd::OffGoal { task } => {
             let task = ctx.task_id(task);
@@ -705,21 +730,7 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         TaskCmd::Rm { task: None, .. } => {
             unreachable!("clap requires a task without --orphaned")
         }
-        TaskCmd::Done { task, failed } => {
-            let state = if *failed {
-                TaskState::Failed
-            } else {
-                TaskState::Completed
-            };
-            ctx.task_event(
-                task,
-                Known::TaskState(TaskStateChanged {
-                    state,
-                    reason: None,
-                }),
-            )
-            .await?;
-        }
+        TaskCmd::Done { .. } => cli::ended::done(ctx, &crate::forge::program(), now).await?,
         TaskCmd::Ls { all } => print!("{}", ui::tasks(&ctx.state_to_show().await?, *all, now)),
         TaskCmd::Rename {
             task,
@@ -767,6 +778,14 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `task add --due`, once the task is there.
+async fn add_due(ctx: &Ctx, task: &str, due: Option<DateTime<Utc>>) -> Result<()> {
+    let Some(due) = due else { return Ok(()) };
+    cli::due::set_due(ctx, task, Some(due))
+        .await
+        .context("the task is added, its due time is not")
 }
 
 /// Whether a spooled event creates `id` (`task.created`, or a rename to it).
@@ -4066,6 +4085,129 @@ mod tests {
             TaskState::Canceled,
             "one refused task must not keep the rest orphaned"
         );
+        server.abort();
+    }
+
+    /// #3035: before the person's yes, a command refuses before it writes anything, and a
+    /// lead's spawn request leaves nothing in the spool.
+    #[tokio::test]
+    async fn a_goal_that_waits_for_the_persons_yes_is_refused_before_a_write() {
+        use crate::event::{Actor, ActorKind, AgentRole, Envelope, Known, Level};
+        use crate::store::Store;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (root, lead, worker) = ("agent:h/s/root", "agent:h/s/lead", "agent:h/s/w");
+        let say = |id: &str, body: Known| {
+            let kind = match id.split(':').next() {
+                Some("human") => ActorKind::Human,
+                Some("host") => ActorKind::Host,
+                _ => ActorKind::Agent,
+            };
+            Envelope::new(
+                Actor {
+                    kind,
+                    id: id.into(),
+                },
+                "r",
+                body,
+            )
+        };
+        // Written to the log as a later release's hub would: this one refuses to.
+        let store = Store::open(&data.join("hub.db")).unwrap();
+        let mut seeded = Vec::new();
+        for (agent, level, above) in [
+            (root, Level::RootCoordinator, None),
+            (lead, Level::DomainLead, Some(root)),
+            (worker, Level::Implementer, Some(lead)),
+        ] {
+            let up = serde_json::from_value(serde_json::json!({
+                "type": "agent.up",
+                "data": {"agent": agent, "host": "h", "state": "idle", "pane": agent},
+            }));
+            seeded.push(say("host:h", up.unwrap()));
+            seeded.push(say(
+                root,
+                Known::AgentRole(AgentRole {
+                    agent: agent.into(),
+                    level: Some(level),
+                    lead: above.map(str::to_string),
+                    domain: None,
+                }),
+            ));
+        }
+        for (actor, kind, data) in [
+            (
+                crate::event::BOARD_ACTOR,
+                "goal.created",
+                serde_json::json!({"goal": "goal:a", "project": "r", "text": "A"}),
+            ),
+            (
+                crate::event::BOARD_ACTOR,
+                "goal.given",
+                serde_json::json!({"goal": "goal:a", "lead": lead}),
+            ),
+            (
+                crate::event::BOARD_ACTOR,
+                "goal.workflow",
+                serde_json::json!({"goal": "goal:a", "mode": "interview"}),
+            ),
+        ] {
+            let body = serde_json::json!({"type": kind, "data": data});
+            seeded.push(say(actor, serde_json::from_value(body).unwrap()));
+        }
+        for e in seeded {
+            store.append(&e.into_event()).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(hub::Hub::new(store).unwrap(), "tok".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let ctx = |hub: &str, extra: &[&str]| {
+            let mut args = vec!["agent-fleet", "--hub", hub, "--token-file"];
+            args.push(token.to_str().unwrap());
+            args.extend(["--as", root, "--project", "r"]);
+            args.extend(extra);
+            Ctx {
+                cli: Cli::try_parse_from(args).unwrap(),
+                paths: Paths { dir: data.clone() },
+            }
+        };
+        let client = ctx(&base, &["goals"]).client().unwrap();
+
+        let add = [
+            "task", "add", "task:r/9", "--to", worker, "--goal", "goal:a",
+        ];
+        let no = task(&ctx(&base, &add), Utc::now())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(no.contains("has not confirmed"), "{no}");
+        let state = client.state().await.unwrap();
+        assert!(!state.tasks.contains_key("task:r/9"), "nothing half-made");
+        // The lead's own one task goes through.
+        let own = ["task", "add", "task:r/8", "--to", lead, "--goal", "goal:a"];
+        task(&ctx(&base, &own), Utc::now()).await.unwrap();
+        let state = client.state().await.unwrap();
+        assert_eq!(state.goal_of(&state.tasks["task:r/8"]), Some("goal:a"));
+
+        let asked = || {
+            let data = serde_json::json!({
+                "name": "w-2", "agent": "agent:h/s/w-2", "host": "h", "session": "s",
+                "repo": "o/r", "branch": "b", "profile": "claude", "brief": "do it", "why": "w",
+            });
+            let body = serde_json::json!({"type": "spawn.requested", "data": data});
+            say(lead, serde_json::from_value(body).unwrap())
+        };
+        let spooled = || std::fs::read_to_string(data.join("spool.jsonl")).unwrap_or_default();
+        for hub in [base.as_str(), "http://127.0.0.1:1"] {
+            let sent =
+                crate::cli::spawns::send_request(&ctx(hub, &["goals"]), &state, asked()).await;
+            assert!(sent.is_err(), "{hub}: {sent:?}");
+            assert_eq!(spooled().trim(), "", "{hub}");
+        }
         server.abort();
     }
 }

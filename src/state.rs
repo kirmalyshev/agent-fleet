@@ -491,6 +491,9 @@ pub struct State {
     /// Goals by `goal:<slug>` (#2130), ended ones too: a name is used once in the fleet.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub goals: BTreeMap<String, Goal>,
+    /// The Start new texts whose goal takes no interview (#3035), the newest 200.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub no_questions: BTreeSet<String>,
     /// The placed goals, the first first: one order for the whole hub (#2576).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub goal_order: Vec<Place>,
@@ -3237,7 +3240,16 @@ impl State {
                 }
             }
             Known::TreeClaim(_) => self.fold_retire(e, k),
-            Known::GoalCreated(_)
+            Known::GoalWorkflow(_)
+            | Known::GoalRoundAsked(_)
+            | Known::GoalRoundAnswered(_)
+            | Known::GoalSummedUp(_)
+            | Known::GoalUnderstood(_)
+            | Known::GoalStage(_)
+            | Known::GoalPaused(_)
+            | Known::GoalResumed(_)
+            | Known::GoalNoQuestions(_)
+            | Known::GoalCreated(_)
             | Known::GoalChanged(_)
             | Known::GoalChangeProposed(_)
             | Known::GoalChangeAccepted(_)

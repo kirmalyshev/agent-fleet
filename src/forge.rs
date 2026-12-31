@@ -26,6 +26,7 @@ mod remote;
 mod server;
 mod writes;
 
+pub use github::issues::{close_issue, open_prs_naming};
 pub use github::orphans::{
     close_orphan_pr, open_prs_of_branch, orphan_issues, orphan_merged_prs, orphan_open_prs,
     orphan_pr_now,

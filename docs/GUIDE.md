@@ -3141,6 +3141,25 @@ any profile, and then needs `--reason` too.
    yes. Uncommitted work is shown to the lead and kept: an agent can stash or keep it, only a
    person deletes it.
 
+**When a task ends and its issue stays open** (#3172), a part of the work may be left. While an open
+pull request or another open task names the issue, `agent-fleet task done <task>` is the whole end.
+Else it ends the task too, and prints three commands, one of which says what is left:
+
+| What is so | Command | What it does |
+|---|---|---|
+| Nothing is left | `agent-fleet task done <task> --all` | closes the issue; with `--no-code "<why>"` for work that changes no code. While an open pull request or another open task names the issue, it stays open |
+| A part is left | `agent-fleet task done <task> --rest "<what>" --due 2026-03-02T03:00Z` (or `--after <task>`) | makes a task of that part on the same issue, under the same goal, with no owner. On a closed issue it writes nothing and names two ways, as the fleet ends each open task of a closed issue |
+| It will not be done | `agent-fleet task done <task> --given-up "<why>"` | cancels the task and closes the issue as not planned; only for the task's lead or the coordinator. The reason stays in the fleet and is not put on the issue |
+
+They also work once the task has ended. `agent-fleet task show <task>` shows what was said. When a rest
+could not be written, the command ends with an error and prints the one that writes what is missing.
+
+**Later.** `agent-fleet task due <task> <time>` (or `task add --due`) says when a task is due,
+`--clear` that it no longer is. From that time its owner is rung once a day while it is open. Due
+tasks that nobody holds, or a person does, go to their lead, all in one message a day, which says of
+each whether anybody has begun or who holds it. A yes on a card makes no task yet: the lead that asked makes it in the same turn, with
+`agent-fleet task add <task> --queued --due <time>`.
+
 ## When an agent stops
 
 The host classifies every stop and records it as `agent.stuck` with a cause. A question, a
