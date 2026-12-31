@@ -203,7 +203,7 @@ async fn peaks(host: &Host, s: &State, now: DateTime<Utc>) -> BTreeMap<String, u
 }
 
 /// What the pass on this machine keeps, for the Agents page; `None` when none ran of late.
-pub(crate) fn for_page(
+pub(crate) fn kept_for_board(
     data_dir: &Path,
     now: DateTime<Utc>,
 ) -> Option<crate::idle_work::page::Read> {
@@ -384,7 +384,10 @@ mod tests {
     fn the_page_trusts_a_pass_of_late_and_no_older_one() {
         let dir = tempfile::tempdir().unwrap();
         let now = Utc::now();
-        assert!(for_page(dir.path(), now).is_none(), "no pass ran here");
+        assert!(
+            kept_for_board(dir.path(), now).is_none(),
+            "no pass ran here"
+        );
         let mut kept = Kept {
             at: Some(now - Duration::minutes(5)),
             room: Some((now - Duration::minutes(5), 4)),
@@ -392,12 +395,12 @@ mod tests {
         };
         let file = dir.path().join("idle_work.json");
         save(&file, &kept).unwrap();
-        assert_eq!(for_page(dir.path(), now).unwrap().room, Some(4));
+        assert_eq!(kept_for_board(dir.path(), now).unwrap().room, Some(4));
         kept.room = Some((now - Duration::minutes(31), 4));
         save(&file, &kept).unwrap();
-        assert_eq!(for_page(dir.path(), now).unwrap().room, None);
+        assert_eq!(kept_for_board(dir.path(), now).unwrap().room, None);
         kept.at = Some(now - Duration::minutes(31));
         save(&file, &kept).unwrap();
-        assert!(for_page(dir.path(), now).is_none());
+        assert!(kept_for_board(dir.path(), now).is_none());
     }
 }

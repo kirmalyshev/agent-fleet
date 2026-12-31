@@ -3448,7 +3448,7 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
         let data = hub.local.data.clone();
         hub.rest_read = (
             minute,
-            data.and_then(|d| crate::idle_watch::for_page(&d, now)),
+            data.and_then(|d| crate::idle_watch::kept_for_board(&d, now)),
         );
     }
     let mut body = board_json(&hub, all, now)?;
