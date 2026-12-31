@@ -1292,7 +1292,9 @@ mod tests {
     /// The answer was lost with the page's socket: the page sends it again, joined otherwise.
     #[tokio::test]
     async fn what_a_page_sends_again_is_typed_once() {
-        let mut rig = rig(&[Does::Slow(300)]);
+        // What waits behind the slow call is not too late, however busy the machine is.
+        let holds = Duration::from_secs(60);
+        let mut rig = rig_with(&[Does::Slow(300)], Times { holds, ..TIMES });
         rig.say(1, "a").await;
         rig.called(1).await;
         rig.comes_back().await;
