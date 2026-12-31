@@ -248,7 +248,21 @@ pub(super) async fn clock_and_calls(bin: &str) -> Result<(chrono::DateTime<chron
 }
 
 pub(super) async fn runs_that_are(bin: &str, repo: &str, status: &str) -> Result<Vec<Value>> {
-    let path = format!("repos/{repo}/actions/runs?status={status}&per_page=100");
+    runs(bin, repo, &format!("status={status}")).await
+}
+
+pub(super) async fn runs_on(bin: &str, repo: &str, branch: &str) -> Result<Vec<Value>> {
+    let branch = super::enc(branch).replace('/', "%2F");
+    runs(bin, repo, &format!("branch={branch}")).await
+}
+
+pub(super) async fn run_now(bin: &str, repo: &str, run: u64) -> Result<Value> {
+    let path = format!("repos/{repo}/actions/runs/{run}");
+    serde_json::from_str(&text(bin, &["api", &path]).await?).context("gh api: bad JSON")
+}
+
+async fn runs(bin: &str, repo: &str, of: &str) -> Result<Vec<Value>> {
+    let path = format!("repos/{repo}/actions/runs?{of}&per_page=100");
     let said: Value = serde_json::from_str(&text(bin, &["api", &path]).await?)?;
     let runs = said["workflow_runs"].as_array();
     Ok(runs.context("no list of runs")?.clone())

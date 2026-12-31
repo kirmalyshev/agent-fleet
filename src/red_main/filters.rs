@@ -78,10 +78,18 @@ pub(super) fn local_uses<'a>(text: &'a str, repo: &str) -> Option<Vec<&'a str>> 
     Some(out)
 }
 
-/// The `timeout-minutes` of the step GitHub shows as `step` in the job it shows as `job` (#3173);
-/// `None` where the file does not say it plainly: another form, an expression, a matrix, a job of
-/// a called workflow, a step inside an action, or two steps of that name with other limits.
-pub(super) fn limit(text: &str, job: &str, step: &str) -> Option<i64> {
+/// The `timeout-minutes` of a step, and whether the step is an action of the repository itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Limit {
+    pub minutes: i64,
+    pub is_action: bool,
+}
+
+/// The limit of the step GitHub shows as `step` in the job it shows as `job` (#3173), the same in
+/// every leg of a matrix; `None` where the file does not say it plainly: another form, an
+/// expression, a job of a called workflow, a step inside an action, or two steps of that name
+/// with other limits.
+pub(super) fn limit(text: &str, job: &str, step: &str) -> Option<Limit> {
     let lines = text.lines().map(uncommented);
     let lines: Vec<(usize, &str)> = lines
         .map(|l| (l.len() - l.trim_start().len(), l.trim()))
@@ -100,10 +108,13 @@ pub(super) fn limit(text: &str, job: &str, step: &str) -> Option<i64> {
             Some(v) => plain_value(v.trim()),
             None => id.strip_suffix(':'),
         };
-        if name != Some(job) {
+        // A leg is shown as `name (its values)`.
+        let is_leg = |rest: &str| value("strategy").is_some() && rest.starts_with(" (");
+        let rest = name.and_then(|n| job.strip_prefix(n));
+        if !rest.is_some_and(|rest| rest.is_empty() || is_leg(rest)) {
             continue;
         }
-        if value("strategy").is_some() || value("steps") != Some("") {
+        if value("steps") != Some("") {
             return None;
         }
         let margin = body.first()?.0;
@@ -137,7 +148,7 @@ fn entries<'a, 'b>(
 }
 
 /// The limit of each step shown as `step`; `None` when one of them has none that is plain.
-fn limits(steps: &[(usize, &str)], step: &str) -> Option<Vec<i64>> {
+fn limits(steps: &[(usize, &str)], step: &str) -> Option<Vec<Limit>> {
     let margin = steps.first()?.0;
     let mut out = Vec::new();
     let starts = |(at, said): &(usize, &str)| *at == margin && said.starts_with("- ");
@@ -171,7 +182,11 @@ fn limits(steps: &[(usize, &str)], step: &str) -> Option<Vec<i64>> {
                 .map(|v| format!("Run {v}")),
         };
         if shown.as_deref() == Some(step) {
-            out.push(value("timeout-minutes")?.parse().ok().filter(|m| *m > 0)?);
+            let minutes = value("timeout-minutes")?.parse().ok().filter(|m| *m > 0)?;
+            // One written in a way this reader does not know may be one.
+            let is_other = |v: &str| v.contains('@') && !v.starts_with("./");
+            let is_action = has("uses") && !value("uses").is_some_and(is_other);
+            out.push(Limit { minutes, is_action });
         }
         rest = &rest[end..];
     }
@@ -340,15 +355,24 @@ jobs:
             ("Mac tests", "Lint", None),
             ("Mac tests", "Post Run actions/checkout@v4", None),
             ("mac", "Tests", None),
-            ("build", "Tests", None),
-            ("build (a)", "Tests", None),
+            ("build", "Tests", Some(9)),
+            ("build (a)", "Tests", Some(9)),
+            ("Mac tests (a)", "Tests", None),
             ("called", "Tests", None),
             ("flat", "Lint", Some(3)),
             ("flat", "Late", Some(6)),
             ("absent", "Lint", None),
         ] {
-            assert_eq!(super::limit(file, job, step), limit, "{job} / {step}");
+            let got = super::limit(file, job, step);
+            assert_eq!(got.map(|l| l.minutes), limit, "{job} / {step}");
         }
+        let own = |uses: &str| {
+            let file = format!(
+                "jobs:\n  a:\n    steps:\n    - uses: {uses}\n      name: s\n      timeout-minutes: 1\n"
+            );
+            super::limit(&file, "a", "s").unwrap().is_action
+        };
+        assert!(own("./.github/actions/cache") && own("\"${{ x }}\"") && !own("actions/cache@v4"));
         assert_eq!(super::limit("on: push\n", "mac", "Tests"), None);
     }
 

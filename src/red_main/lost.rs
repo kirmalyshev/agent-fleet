@@ -191,6 +191,11 @@ pub async fn act(
         if new.len() < to.len() || new.is_empty() {
             continue;
         }
+        // #3173: the ring said it while the job still ran, so only a start is news.
+        let is_said = super::silent::was_told(s, spooled, &reference, (l.run, &l.job));
+        if is_said && l.then != Then::Rerun {
+            continue;
+        }
         let by_hand = format!("`gh run rerun {} --failed -R {repo}`", l.run);
         let what = format!(
             "{branch}: {mark} by GitHub, at {} of {}; it says nothing about the commit, so no red",
@@ -491,5 +496,33 @@ esac
         assert_eq!(two.len(), 2);
         assert!(two[0].text.contains(command), "{two:?}");
         assert_eq!(gh.calls("-X POST"), posts);
+    }
+
+    #[tokio::test]
+    async fn a_job_the_ring_spoke_of_is_only_told_when_it_starts() {
+        let gh = lost_mac(SENTENCES[0]);
+        let ci = gh.read(&Cache::default()).await;
+        let s = coordinator();
+        let ring = "run 3 job `mac` (attempt 1) has lost its machine: and so on";
+        let ring = [checks("agent:h/s/root", "o/r@main", ring.into())];
+        let never = Lost {
+            then: Then::Never,
+            ..ci.lost[0].clone()
+        };
+        let hand = Lost {
+            then: Then::Hand,
+            ..never.clone()
+        };
+        let both = [never, hand];
+        assert_eq!(act(&gh.bin(), &s, "o/r", "main", &both, &ring).await, []);
+        assert_eq!(
+            act(&gh.bin(), &s, "o/r", "main", &both[..1], &[])
+                .await
+                .len(),
+            1
+        );
+        let started = act(&gh.bin(), &s, "o/r", "main", &ci.lost, &ring).await;
+        assert!(started[0].text.ends_with("started again, once"));
+        assert_eq!(gh.calls("POST"), 1);
     }
 }
