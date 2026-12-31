@@ -57,7 +57,7 @@ jobs:
 
   test:
     needs: proven
-    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -80,7 +80,7 @@ jobs:
   # refusal of a hub page.
   app:
     needs: proven
-    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -100,7 +100,7 @@ jobs:
   # What only a phone compiles: its key store. Checked, not linked, so no SDK and no Mac.
   targets:
     needs: proven
-    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -120,7 +120,7 @@ jobs:
   # The app as a phone runs it, driven on an emulator. Unsigned and for no shop.
   android:
     needs: proven
-    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -181,7 +181,7 @@ jobs:
   # owner's machine (platform/sign_apk.sh). Here a key of this run alone signs it for the emulator.
   android-release:
     needs: proven
-    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -269,7 +269,7 @@ jobs:
       group: mobile-ios-${{ github.event.pull_request.number || github.event_name == 'push' && github.ref || github.sha }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
@@ -296,7 +296,7 @@ jobs:
         [ -n "$app" ]
         echo "APP=$PWD/$app" >>"$GITHUB_ENV"
     - name: Drive it on a simulator
-      timeout-minutes: 30
+      timeout-minutes: 55
       run: |
         udid=$(xcrun simctl create phone "iPhone 16")
         xcrun simctl boot "$udid" && xcrun simctl bootstatus "$udid"

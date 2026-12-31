@@ -342,7 +342,8 @@ async fn away_if_bare<R: Runtime>(app: AppHandle<R>, at: String) {
     let until = tokio::time::Instant::now() + SAYS;
     let bare = answered(asks(&window, &bare), until).await;
     told(&format!("page: visit {turn}, is it bare text: {bare:?}"));
-    if bare != Some(true) {
+    // TRIAL: the rule only logs, or it would hide what 06b looks for.
+    if bare != Some(true) || option_env!("AF_TRIAL_RULE").is_none() {
         return;
     }
     if !lock(&state.way).still_up(turn) {

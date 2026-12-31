@@ -379,7 +379,7 @@ await step('06-a-hub-that-is-away-comes-back-by-itself', async () => {
 });
 // The hub must be gone before the way back, so that it is found away before the board's page is
 // there: the app's own page is still up then, and must not be taken for a board that holds words.
-await step('06b-the-open-hub-away-waits-and-goes-back-to-the-kept-board', async () => {
+const away = async () => {
   const words = 'Kept while the hub is away';
   await (await driver.$('textarea')).setValue(words);
   const origin = await page('return location.origin');
@@ -397,7 +397,30 @@ await step('06b-the-open-hub-away-waits-and-goes-back-to-the-kept-board', async 
   // The same port: gone back to, not opened anew.
   assert.equal(await page('return location.origin'), origin);
   assert.equal(await page(`return document.querySelector('textarea').value`), words);
-});
+};
+// TRIAL, never merged (#3141): 06b again and again, a red one too, with the app's own lines of each.
+const lines = since => {
+  const from = new Date(since - 1000).toISOString().slice(0, 19).replace('T', ' ');
+  const wanted = ['way:', 'late', 'home:', 'page:', 'strip:'].map(w => `eventMessage BEGINSWITH "${w}"`).join(' OR ');
+  const all = execFileSync('xcrun', ['simctl', 'spawn', process.env.UDID, 'log', 'show', '--start', from, '--style', 'compact', '--predicate', `process == "agent-fleet" AND (${wanted})`], {encoding: 'utf8', env: {...process.env, SIMCTL_CHILD_TZ: 'UTC'}, maxBuffer: 1 << 26});
+  return all.split('\n').filter(l => /^\d{4}-/.test(l)).map(l => l.slice(11));
+};
+const trialFrom = Date.now();
+for (let go = 1; go <= 20 && Date.now() - trialFrom < 25 * 60000; go++) {
+  const since = Date.now();
+  await step(`06b-trial-${String(go).padStart(2, '0')}`, away);
+  let own;
+  try {
+    own = lines(since);
+  } catch (e) {
+    own = [`no log: ${e.message}`];
+  }
+  console.log(own.map(l => `TRIAL ${go} ${results.at(-1).ok ? 'green' : 'RED'} | ${l}`).join('\n'));
+}
+const trials = results.filter(r => r.name.startsWith('06b-trial-'));
+console.log(`TRIAL COUNT: ${trials.filter(r => r.ok).length} green, ${trials.filter(r => !r.ok).length} red of ${trials.length}`);
+await driver.deleteSession();
+process.exit(trials.length === 20 && trials.every(r => r.ok) ? 0 : 1);
 // No way back here, so no look at the hub either: the page itself is what tells.
 await step('06b2-a-board-that-loads-as-bare-text-goes-to-the-waiting-screen', async () => {
   const origin = await page('return location.origin');
