@@ -3373,7 +3373,7 @@ what the first ring leaves alone: a lead with one agent at work and others at re
 
 **Who could take more.** An implementer that nothing keeps: no limit of its account, no open
 question, blocker, dependency or declared wait, no background job of its own in the last hour, no
-`CHANGES` to answer, no READY that waits for a verdict, nothing its lead told it in the last 30
+`CHANGES` to answer (as a verdict, or as a tell after its READY), no READY that waits for a verdict, nothing its lead told it in the last 30
 minutes, and no open task without a READY. Waiting for the merge keeps nobody.
 
 **Which work.** Tasks nobody holds, in [the order of goals and tasks](PROTOCOL.md#the-one-order).

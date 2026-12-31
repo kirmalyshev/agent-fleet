@@ -12,7 +12,7 @@ use crate::agent_id::short;
 use crate::event::{AgentState, ForgeTitle, Level};
 use crate::issue_list::List;
 use crate::lead_advice::{Lead, OLD};
-use crate::pr_lifecycle::{PrLifecycle, VerdictState};
+use crate::pr_lifecycle::{PrLifecycle, ToldSince, VerdictState};
 use crate::quota_pace::Pace;
 use crate::state::State;
 
@@ -50,7 +50,7 @@ pub enum Why {
     /// A blocker, a dependency or a declared wait, in its words.
     Held(String),
     OwnJob,
-    /// CHANGES stand on its pull request.
+    /// CHANGES stand on its pull request, or a tell asked for some after its READY.
     ReviewToAnswer,
     /// Its READY waits for a verdict.
     InReview,
@@ -120,6 +120,13 @@ pub fn rest(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rest> {
         }
         if let Some(r) = &pr.ready {
             ready = true;
+            // A tell writes no verdict (#3185). A report or a READY verdict since answers it.
+            if let Some(ToldSince::Changes(at)) = r.told
+                && s.reports.get(id).is_none_or(|said| said.since < at)
+                && !matches!(&pr.verdict, VerdictState::Ready { at: judged, .. } if *judged >= at)
+            {
+                return say(Why::ReviewToAnswer, Some(at));
+            }
             if pr.verdict == VerdictState::None {
                 unjudged = Some(r.at);
             }

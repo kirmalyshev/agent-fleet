@@ -549,3 +549,33 @@ fn the_words_of_an_issue_reach_no_ring_and_no_line_of_doctor() {
         assert!(all.contains(&named), "{named}: {all}");
     }
 }
+
+/// CHANGES that came as a tell stand in no verdict: who has not answered them does not look free
+/// once the half hour of a tell is over, and does again after a report or a newer READY verdict.
+#[test]
+fn an_agent_told_changes_after_its_ready_has_a_review_to_answer() {
+    let mut s = fleet();
+    worker(&mut s, "w", LEAD, Some(100));
+    let w = id("w");
+    let why = |s: &State| rest(s, &w, at(200)).map(|r| (r.why, r.since));
+    assert_eq!(why(&s), Some((Why::Free, Some(at(100)))));
+    let open = |s: &mut State, told: i64, judged: i64| {
+        let Some(PrLifecycle::Open(pr)) = s.prs.get_mut("o/r#1") else {
+            panic!("no open pull request")
+        };
+        pr.ready.as_mut().unwrap().told = Some(ToldSince::Changes(at(told)));
+        let VerdictState::Ready { at: verdict, .. } = &mut pr.verdict else {
+            panic!("no READY verdict")
+        };
+        *verdict = at(judged);
+    };
+    open(&mut s, 110, 1);
+    assert_eq!(why(&s), Some((Why::ReviewToAnswer, Some(at(110)))));
+    let mut judged = s.clone();
+    open(&mut judged, 110, 120);
+    assert_eq!(why(&judged).unwrap().0, Why::Free, "judged READY since");
+    let done = json!({"to": LEAD, "kind": "DONE", "ref": "o/r#1", "text": "done"});
+    put(&mut s, 130, &w, "msg.sent", None, done);
+    assert!(s.reports.contains_key(&w));
+    assert_eq!(why(&s).unwrap().0, Why::Free, "it reported since");
+}
