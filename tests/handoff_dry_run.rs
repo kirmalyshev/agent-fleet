@@ -542,6 +542,10 @@ fn a_lead_started_by_hand_is_taken_in_by_its_lead_and_can_then_be_handed_over() 
         said.contains("\nname      hand-next, then hand once it is up\n"),
         "{said}"
     );
+    assert!(
+        said.contains("\nplace     the main checkout of o/r\n"),
+        "{said}"
+    );
     assert!(said.contains("in the repository's main checkout"), "{said}");
     let free = [&handoff[..], &["--to", "free"]].concat();
     let out = run(&free);
