@@ -11255,7 +11255,7 @@ console.log("ok");
             (&row(&h)["agent"], &row(&h)["waits"]),
             (&Value::Null, &Value::Null)
         );
-        let text = "Set up cleanup for o/shop on h: start one agent";
+        let text = "Set up o/shop for the fleet on h: start one agent";
         h.give(text, "p1", t0).unwrap();
         // A second browser's press while the first is open.
         let again = h.give(text, "q1", t0 + secs(1));

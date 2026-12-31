@@ -820,19 +820,18 @@ It also takes the checkout you stand in, so a repository a host serves through `
 checked from its checkout.
 Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines
 with no `# agent-fleet:accepted <where>` line: such a script may repeat that tool. The scripts only wrap the repository's own tools.
-`agent-fleet repo sample [owner/repo]` has one of your agents work on them, in two steps. First it
-reads and reports: what the repository already has for a worktree, what is particular there, and
-what is missing; a command it found says "found, not tried". Then it proposes changes to the
-repository's own tools and waits: it builds only what the owner accepts, in one draft pull request
-it never merges. It is an ordinary agent: its brief asks this of it, and nothing holds it to that.
-Its new worktree is prepared like any other, so the repository's own `ready` runs first. A new file is the last resort and needs a yes for exactly that file; `repo check`
-reports a `.agent-fleet/*.sh` that the default branch lacks and that carries no
-`# agent-fleet:accepted <where>` line. The command says which program and profile it starts and asks
-once (`--yes` without a terminal); a second call names the agent that is at it.
+`agent-fleet repo sample [owner/repo]` has one of your agents set the repository up: it finds how the
+project is prepared, tested and cleaned, has the fleet use those commands, and tries them in a clone of its
+own. You get one pull request, and nothing in the project changes before it is merged. A command the agent did
+not run is not switched on: it stands there as a suggestion. It is an ordinary agent on your AI plan: its brief
+asks this of it, and nothing holds it to that. Its worktree is prepared like any other, so the
+repository's own `ready` runs before this agent. The command says which program and profile it starts and asks
+once (`--yes` without a terminal); a second call names the agent that is at it. `repo check` reports a
+`.agent-fleet/*.sh` that the default branch lacks and that carries no `# agent-fleet:accepted <where>` line.
 
 With no agent, `agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
-and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
+and it is committed. `repo sample --print brief` is the text such an agent gets.
 
 On the board, the Hosts tab lists the repositories the hosts serve, each with **Set up cleanup…**:
 it asks first, then sends the coordinator one task to start such an agent. The line names the agent
@@ -938,7 +937,7 @@ It offers a cleanup only on proof: `clean` fails (`fails`), `left` still lists s
 card says that things stay there that belong to no worktree), or there is neither `clean` nor
 `retire` and `left` lists something or the sweep keeps a finished tree for files it cannot read
 (`missing`). Two daily runs in a row raise one card
-on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordinator starts that
+on the Inbox, "Have an agent set it up" or "No"; on a yes the coordinator starts that
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
 
