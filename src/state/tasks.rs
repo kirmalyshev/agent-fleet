@@ -138,6 +138,17 @@ pub struct Task {
     /// (#3172); gone once somebody claims it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The end of its newest blocker (#3185): `None` too in a state from before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freed: Option<Freed>,
+}
+
+/// A `blocker.resolved` of a task, and what had held it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Freed {
+    pub event: String,
+    pub at: DateTime<Utc>,
+    pub what: String,
 }
 
 /// A due time, the `task.due` that set it, and whom it has rung.
@@ -234,6 +245,9 @@ impl Serialize for Task {
         }
         if let Some(reason) = &self.reason {
             out.serialize_entry("reason", reason)?;
+        }
+        if let Some(freed) = &self.freed {
+            out.serialize_entry("freed", freed)?;
         }
         out.serialize_entry("state", &self.state())?;
         out.end()
@@ -349,6 +363,8 @@ struct TaskJson {
     let_go: Option<String>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    freed: Option<Freed>,
 }
 
 impl<'de> Deserialize<'de> for Task {
@@ -380,6 +396,7 @@ impl<'de> Deserialize<'de> for Task {
             due: t.due,
             let_go: t.let_go,
             reason: t.reason,
+            freed: t.freed,
         })
     }
 }
@@ -582,6 +599,7 @@ pub(crate) fn task_for_test(
         due: None,
         let_go: None,
         reason: None,
+        freed: None,
     }
 }
 
@@ -898,6 +916,17 @@ impl State {
         (self.blockers.iter()).filter(move |(_, b)| {
             b.task.as_deref() == Some(task) && !self.blocker_answered(&b.by, b)
         })
+    }
+
+    /// The open tasks `id` gave back that nobody holds now: a lead that ends it is told them.
+    pub(crate) fn nobodys<'a>(&'a self, id: &str) -> Vec<&'a str> {
+        let back = self.given_back.get(id).into_iter().flat_map(|b| b.keys());
+        back.filter(|task| {
+            (self.tasks.get(*task))
+                .is_some_and(|t| t.owner_or_finisher().is_none() && !t.state().is_terminal())
+        })
+        .map(String::as_str)
+        .collect()
     }
 
     /// What holds a blocked task up: its open blocker's words, the task it waits for, or that it
@@ -1506,7 +1535,7 @@ impl State {
     }
 
     /// The repositories every host reports, keyed for `record_of`.
-    pub(super) fn connected_repos(&self) -> BTreeMap<String, std::path::PathBuf> {
+    pub(crate) fn connected_repos(&self) -> BTreeMap<String, std::path::PathBuf> {
         self.hosts
             .values()
             .flat_map(|h| {
@@ -1676,6 +1705,7 @@ impl State {
             due: None,
             let_go: None,
             reason: None,
+            freed: None,
         })
     }
 }
@@ -1880,8 +1910,14 @@ impl State {
                 );
             }
             Known::BlockerResolved(_) => {
-                if let Some(re) = &e.re {
-                    self.blockers.remove(re);
+                if let Some(b) = e.re.as_ref().and_then(|re| self.blockers.remove(re))
+                    && let Some(t) = b.task.as_ref().and_then(|id| self.tasks.get_mut(id))
+                {
+                    t.freed = Some(Freed {
+                        event: e.id.clone(),
+                        at: ts,
+                        what: b.what,
+                    });
                 }
             }
             Known::Handoff(_) => {

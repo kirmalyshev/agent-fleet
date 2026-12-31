@@ -614,6 +614,18 @@ names it; [the protocol](PROTOCOL.md) has the full order. A build from before th
 a fleet.toml with this table: add the lines only once the hub and every host run a version that
 knows them, and remove them before you roll a machine back.
 
+An agent whose pull request is open and only waits, for a release for example, may go too: when all
+of its work is pushed to it, its `READY` stands at that head, and an open task nobody holds links
+the pull request and says what it waits for:
+
+```sh
+agent-fleet task add 7-release --queued --url https://github.com/owner/repo/pull/7 --title "merge after the release"
+agent-fleet block 7-release "every host runs 0.1.16"
+```
+
+A `retire` that is refused names what is missing. The pull request and its branch stay as they are.
+Once nothing holds the task any more, its lead is told `UNBLOCKED` and gives it to somebody.
+
 Try a route without starting anything: `agent-fleet spawn owner/repo#123 --dry-run`. The
 keys are explained in [docs/fleet.example.toml](fleet.example.toml).
 
