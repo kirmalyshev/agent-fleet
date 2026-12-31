@@ -1447,6 +1447,10 @@ impl Hub {
         let older = sent.split_off(sent.len().min(GIVEN_SHOWN));
         let mut given =
             json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos });
+        // Start new offers "Start without questions" only where goals are asked about at all.
+        if self.stages_on {
+            given["stages"] = json!(true);
+        }
         // Absent when there is nothing of a chat, so an older page sees what it saw.
         if !older.is_empty() {
             given["older"] = Value::Array(older);
@@ -3968,6 +3972,9 @@ struct TaskBody {
     text: String,
     /// The page's id of this press.
     press: String,
+    /// "Start without questions": a goal made from this text begins with none (#3035).
+    #[serde(default)]
+    without_questions: bool,
 }
 
 /// Refuses a scoped token on the board's human channel: it is a host's or an agent's, never the
@@ -4074,8 +4081,18 @@ async fn post_task(
     };
     let mut hub = hub.lock().unwrap();
     let now = chrono::Utc::now();
-    match operator_only(&scope).and_then(|()| hub.give_after(&b.text, &b.press, now, seen.as_ref()))
-    {
+    let given = operator_only(&scope).and_then(|()| {
+        if b.without_questions && !hub.stages_on {
+            return Err(Reject::Conflict("goals have no questions here yet".into()));
+        }
+        let a = hub.give_after(&b.text, &b.press, now, seen.as_ref())?;
+        // Under the same lock: no goal is made from the text in between.
+        if b.without_questions && !a.id.is_empty() && !hub.state.no_questions.contains(&a.id) {
+            hub.no_questions(&a.id, now)?;
+        }
+        Ok(a)
+    });
+    match given {
         Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate, "now": now })).into_response(),
         Err(r) => board_reject(r, now, json!({})),
     }
@@ -10746,6 +10763,51 @@ console.log("ok");
                 assert_eq!(withdraw().await, answered, "{at}");
             }
         }
+    }
+
+    /// #3035: "Start without questions" goes in with the text; refused while goals are not asked about.
+    #[tokio::test]
+    async fn a_task_sent_without_questions_is_remembered() {
+        let shared: Shared = Arc::new(Mutex::new(hub()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let tokens = Tokens::load("tok".into(), std::path::Path::new("/nonexistent")).unwrap();
+        let app = router_shared(shared.clone(), tokens);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        {
+            let mut h = shared.lock().unwrap();
+            let role = declares("agent:h/s/root", Level::RootCoordinator, None);
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        }
+        presence(
+            &mut shared.lock().unwrap(),
+            "agent:h/s/root",
+            Some(AgentState::Idle),
+        );
+        let post = async |press: &str| {
+            reqwest::Client::new()
+                .post(format!("{base}/board/task"))
+                .bearer_auth("tok")
+                .json(&json!({ "text": "Gifts", "press": press, "without_questions": true }))
+                .send()
+                .await
+                .unwrap()
+        };
+        assert_eq!(post("p1").await.status(), StatusCode::CONFLICT);
+        assert!(shared.lock().unwrap().state.no_questions.is_empty());
+        shared.lock().unwrap().stages_on = true;
+        let said: Value = post("p1").await.json().await.unwrap();
+        let id = said["id"].as_str().unwrap().to_string();
+        assert!(
+            shared.lock().unwrap().state.no_questions.contains(&id),
+            "{said}"
+        );
+        assert_eq!(post("p1").await.status(), StatusCode::OK);
+        let log = shared.lock().unwrap().store.all().unwrap();
+        let written = log
+            .iter()
+            .filter(|e| serde_json::to_value(e).unwrap()["type"] == "goal.no_questions");
+        assert_eq!(written.count(), 1, "the same press again writes nothing");
     }
 
     /// #1496: the board's task field over HTTP: who gets it, one press once, what it refuses,

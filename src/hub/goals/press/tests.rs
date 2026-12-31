@@ -519,6 +519,7 @@ fn the_hub_writes_a_goals_stages_and_the_person_answers_by_press() {
         submit(h, LEAD, serde_json::from_value(body).unwrap())
     };
     let first = summed_up(&mut h);
+    assert_eq!(waits(&h), ["The summary on the board waits for your yes"]);
     let no = json!({"do": "not-understood", "goal": "goal:a", "summary": first,
         "words": "not that", "via": "phone"});
     press_it(&mut h, "s3", no).unwrap();
@@ -529,11 +530,16 @@ fn the_hub_writes_a_goals_stages_and_the_person_answers_by_press() {
     press_it(&mut h, "s5", yes(&second)).unwrap();
     assert_eq!(stage(&h)["at"]["stage"], "understood");
     let change = |act: &str| json!({"do": "stages", "goal": "goal:a", "act": act, "why": "the bank", "ends": "its word"});
+    assert!(waits(&h).is_empty(), "the yes ends the summary's wait");
     press_it(&mut h, "s6", change("pause")).unwrap();
     assert_eq!(stage(&h)["state"], "paused");
     press_it(&mut h, "s7", change("resume")).unwrap();
     press_it(&mut h, "s8", change("interview")).unwrap();
     submit(&mut h, LEAD, asked(2));
+    press_it(&mut h, "s9a", change("pause")).unwrap();
+    assert!(waits(&h).is_empty(), "a paused goal calls for no answer");
+    press_it(&mut h, "s9b", change("resume")).unwrap();
+    assert_eq!(waits(&h), ["Questions on the board: round 2"]);
     press_it(&mut h, "s9", change("skip")).unwrap();
     assert_eq!(stage(&h)["at"]["stage"], "work");
     assert!(waits(&h).is_empty(), "a skip ends the round's wait");
@@ -1768,6 +1774,21 @@ fn the_person_adds_a_web_link_to_a_goal() {
     let full = add(&mut h, "https://example.com/more", true);
     assert_eq!(why(full), "this goal has as many links as it can");
     add(&mut h, "https://example.com/1", true).unwrap();
+}
+
+/// The goal page is sent the goal's stages as the state holds them, and nothing where it has none.
+#[test]
+fn the_goal_page_carries_the_goals_stages() {
+    let mut h = working_goal();
+    let page = |h: &Hub| serde_json::to_value(h.goal_page("goal:a", now()).unwrap()).unwrap();
+    assert!(page(&h).get("course").is_none());
+    assert_eq!(page(&h)["stages"], true);
+    assert!(!page(&h)["behind"].is_null(), "the lead has not confirmed");
+    let stages = json!({"do": "stages", "goal": "goal:a", "act": "interview"});
+    press(&mut h, "p1", now(), stages).unwrap();
+    assert_eq!(page(&h)["course"]["at"]["stage"], "placed");
+    // Before the yes the interview is the confirming: nothing says the lead has not.
+    assert!(page(&h)["behind"].is_null(), "{}", page(&h)["behind"]);
 }
 
 #[test]
