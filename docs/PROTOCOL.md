@@ -3781,6 +3781,46 @@ event or `State` field is added.
 - Before a tell goes out the issues and the state are read again and the rule is asked anew, so what
   it names is true then.
 
+#### Work that did not reach its end
+
+The same pass, right after it has read the issues, looks for work that was begun and stopped short
+of main (#3172; in words: GUIDE, "Work that did not reach its end"). It looks at the fleet's own
+repository only for now. It sends `ADVICE` tells with `ref` `path:<receiver>`. No event or `State`
+field is added, and no call to the forge.
+
+A piece is an issue with its newest task. Its stage is worked out at each look from four facts and
+is never stored (`Facts::stage`, tested over every combination):
+
+| Held by an open task, pull request or card | Last word of `task done` | Issue | A pull request about it was merged | Stage |
+|---|---|---|---|---|
+| yes | any | any | any | in work |
+| no | `--given-up`, `--no-code` | any | any | over |
+| no | `--all` | any | no | **not on main** |
+| no | `--all` | open | yes | **left open** |
+| no | none | open | any | **unsaid** |
+| no | `--rest` | open | any | **rest lost** |
+| no | none, `--rest`, or `--all` with a merge | closed | any | over |
+
+- A stage in bold is told 24 hours after the task ended or its last pull request ended, whichever is
+  later. Only what ended after the first look counts.
+- `ready` is a stage of a pull request: open, READY for 12 hours, with no verdict `CHANGES` and
+  no merge that runs. A `CHANGES`, `FIX` or `REVIEW` told to its author since is said in the line: which
+  pull request it meant is not known. The tell says what a task of it waits for in that
+  task's own words, else that nothing is on record. A draft is named too, and as one. A pull request
+  that a ring of the section above named in the last 24 hours, itself or by its task, is left out
+  (`named` in `idle_work.json`).
+- It goes to the task's lead, else the next one above that is up, else the coordinator. What still
+  stands in the same stage 24 hours later goes once to the coordinator, and then to nobody. A
+  receiver gets one tell in 24 hours, with 20 pieces at most; the others come with the next.
+- `work_path.json` in the data dir holds the first look, what was said at which stage, who was told
+  when, and for 30 days the ends without a word. It is written before a tell goes out. Without the
+  file the first look is now.
+- A list not read within 15 minutes, or refused, says nothing and forgets nothing. `issues.json`
+  keeps for 30 days how a pull request ended (`ended`), and since when it notes that (`noted`): an
+  end before it is not known, and `--all` is then believed.
+- `doctor` has the same list as `work-path`, with how many ends of the last 7 days had no word.
+- Numbers and task ids only, never a title.
+
 `GET /board` has `rest` (`AtRest` of `web/src/atRest.ts`): `agents`, by agent that is idle or done,
 its `kind` (`waits`, `free`, `unexplained`, `full`, `over`, `lead`) and `why` in words; `counts`, in
 which each agent up is once beside `up`; `nobody` (`n`, `issues`, `unread`, `next`); and `no_new`

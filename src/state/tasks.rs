@@ -444,6 +444,14 @@ impl Task {
         }
     }
 
+    /// When the owner it has, or finished with, was given it.
+    pub(crate) fn begun_at(&self) -> Option<DateTime<Utc>> {
+        match &self.phase {
+            TaskPhase::Finished { assignment, .. } => assignment.as_deref().map(State::ulid_ts),
+            _ => self.assigned_at(),
+        }
+    }
+
     /// When its owner released it or ended, if nobody owns it since.
     pub(crate) fn released_at(&self) -> Option<DateTime<Utc>> {
         match &self.phase {
@@ -454,7 +462,7 @@ impl Task {
 
     /// Who held it last: also once it was given back (#2576), when no phase names an owner and
     /// `before` alone does.
-    fn last_held(&self) -> Option<&str> {
+    pub(crate) fn last_held(&self) -> Option<&str> {
         let given_back = || match self.phase {
             TaskPhase::Queued => self.before.as_ref().map(|b| b.agent.as_str()),
             _ => None,
@@ -1993,6 +2001,15 @@ pub(crate) fn record_of(
         }),
         _ => None,
     }
+}
+
+/// The issue the task `id` is of.
+pub(crate) fn issue_record(
+    id: &str,
+    t: &Task,
+    connected: &BTreeMap<String, PathBuf>,
+) -> Option<Record> {
+    record_of(id, t.url.as_deref(), connected).filter(|r| r.kind == RecordKind::Issue)
 }
 
 /// Whether a task names a GitHub record at all — by its `task:<project>/<n>` id or by its
