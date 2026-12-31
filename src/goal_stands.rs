@@ -1065,6 +1065,13 @@ mod tests {
             (Preparing::Silent { agent: agent() }, Line::Stuck)
         );
 
+        // Only just told of the goal: between turns, and stuck by the same hour as any rest.
+        for (since, line) in [(190, Line::Moves), (139, Line::Stuck)] {
+            let mut told = before("idle", since);
+            told.told.insert(LEAD.into(), at(195));
+            assert_eq!(why(&told).line(), line, "at rest since minute {since}");
+        }
+
         let mut held = before("idle", 190);
         let wait = json!({"what": "the bank answers"});
         put(&mut held, 191, LEAD, "blocker.raised", None, wait);

@@ -9973,6 +9973,14 @@
                 "ends": {
                   "type": "string"
                 },
+                "since": {
+                  "description": "When it was paused. `None`: a pause written by a program that kept none.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "state": {
                   "const": "paused",
                   "type": "string"
