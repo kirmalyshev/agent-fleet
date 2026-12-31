@@ -153,6 +153,17 @@ export type Run = {text: string; mark?: 'gone' | 'new'};
 export type Compare = {text?: {was: Run[]; now: Run[]}; known?: {was: Run[]; now: Run[]}};
 export type Words = {version: number; text: string; known?: string};
 
+export type Question = {q: number; title: string; text: string; options?: string[]; recommended: string[]; several?: boolean; /** What the lead looked up. */ facts?: string};
+/** One of: the recommendation, or what was picked and written. */
+export type RoundAnswer = {q: number; picked?: string[]; words?: string; as_recommended?: boolean};
+export type Round = {id: string; number: number; questions: Question[]; answers?: {answer: RoundAnswer; via: string; by: string; at: string}[]};
+export type Summary = {id: string; means: string; reached_when: string; form: string; not_wanted: string; risks: string};
+export type Stage =
+  | {stage: 'placed' | 'understood' | 'design' | 'architecture' | 'breakdown' | 'work'}
+  | {stage: 'interview'; round?: Round}
+  | ({stage: 'summary'} & Summary);
+export type Course = {state: 'active'; at: Stage} | {state: 'paused'; at: Stage; by: string; why: string; ends: string; until?: string};
+
 export type GoalPage = {
   decisionsFailed?: string;
   id: string;
@@ -164,6 +175,8 @@ export type GoalPage = {
   /** Whether "History" shows. From the log, as the history is. */
   versions: number;
   waits: number;
+  /** The goal's stages (#3035); absent: it has none, and from an older hub. */
+  course?: Course;
   /** Open questions, by the id of their Inbox card, and what each holds up. */
   asks: {id: string; holds?: {title: string; url?: string; ref?: string; pr?: Pull; /** Absent from an older hub. */ task?: string}}[];
   /** `left` is the goal's open tasks as the hub counts them; `why`, the text the lead wrote in
@@ -311,6 +324,11 @@ export type GoalPress = {press: string} & (
   /** No `lead`: the coordinator chooses. */
   | {do: 'give'; goal: string; lead?: string}
   | {do: 'move'; goal: string; project: string}
+  /** Answers to the open round (#3035). */
+  | {do: 'round'; goal: string; round: string; answers: RoundAnswer[]; via: 'board' | 'phone'}
+  | {do: 'understood'; goal: string; summary: string}
+  | {do: 'not-understood'; goal: string; summary: string; words: string; via: 'board' | 'phone'}
+  | {do: 'stages'; goal: string; act: 'interview' | 'skip' | 'pause' | 'resume'; why?: string; ends?: string; until?: string}
   /** "Who leads": no `lead` is "Nobody". */
   | {do: 'lead'; project: string; lead?: string}
   /** "Order of projects", every name of `order`, as the window left them. */

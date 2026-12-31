@@ -701,6 +701,9 @@ pub(super) struct GoalPage {
     words: Words,
     versions: u32,
     waits: usize,
+    /// The goal's stages (#3035) as the state holds them: the open round, the summary, a pause.
+    #[serde(skip_serializing_if = "crate::state::Course::is_none")]
+    course: crate::state::Course,
     asks: Vec<PageAsk>,
     #[serde(skip_serializing_if = "Option::is_none")]
     closing: Option<PageClosing>,
@@ -1340,6 +1343,7 @@ pub(super) fn page(
         project_lead,
         between,
         decided: decided_by_leads,
+        course: g.course().clone(),
         writes: crate::writers::WRITERS_ON,
         rules: false,
         decisions_all: decided.as_ref().map(|d| d.1),

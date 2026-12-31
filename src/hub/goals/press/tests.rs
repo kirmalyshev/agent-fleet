@@ -1643,3 +1643,14 @@ fn the_person_adds_a_web_link_to_a_goal() {
     assert_eq!(why(full), "this goal has as many links as it can");
     add(&mut h, "https://example.com/1", true).unwrap();
 }
+
+/// The goal page is sent the goal's stages as the state holds them, and nothing where it has none.
+#[test]
+fn the_goal_page_carries_the_goals_stages() {
+    let mut h = working_goal();
+    let page = |h: &Hub| serde_json::to_value(h.goal_page("goal:a", now()).unwrap()).unwrap();
+    assert!(page(&h).get("course").is_none());
+    let stages = json!({"do": "stages", "goal": "goal:a", "act": "interview"});
+    press(&mut h, "p1", now(), stages).unwrap();
+    assert_eq!(page(&h)["course"]["at"]["stage"], "placed");
+}

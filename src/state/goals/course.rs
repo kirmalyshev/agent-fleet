@@ -415,7 +415,7 @@ fn step(at: Option<&Step>, e: CourseEvent, m: Move) -> Result<Step, &'static str
 }
 
 impl Course {
-    pub(super) fn is_none(&self) -> bool {
+    pub(crate) fn is_none(&self) -> bool {
         *self == Self::None
     }
 

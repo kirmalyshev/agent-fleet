@@ -35,6 +35,7 @@ import {GoalsMap} from './GoalsMap.tsx';
 import {OrderOfProjects} from './ProjectOrder.tsx';
 import {ProposalsPage} from './Proposals.tsx';
 import {BetweenLeads, DecidedByLeads} from './GoalLeads.tsx';
+import {GoalStages, isRoundWait} from './GoalStages.tsx';
 import {GoalTop, topOf} from './GoalTop.tsx';
 import {GoalWay} from './GoalWay.tsx';
 import {NewNotes, NotesPage} from './Notes.tsx';
@@ -457,7 +458,7 @@ function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, topped}: {
       />,
     );
   }
-  for (const {id, what, pr, since, agentGone} of goal.forYou.filter(w => w.id !== topped?.wait)) {
+  for (const {id, what, pr, since, agentGone} of goal.forYou.filter(w => w.id !== topped?.wait && !isRoundWait(w.what))) {
     const openPull = pr && <Button size={size} variant="secondary" label={`Open PR #${pr.number}`} href={pr.url} target="_blank" />;
     rows.push(
       <ListItem
@@ -759,6 +760,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
           )}
         </VStack>
       </VStack>
+      {isRunning && <GoalStages goal={goal} token={token} />}
       {isRunning && <GoalTop goal={goal} board={board} now={now} paneOf={paneOf} leads={board.goals!.leads} token={token} />}
       <WaitsForYou goal={goal} board={board} token={token} now={now} skew={skew} askedAt={askedAt} paneOf={paneOf} topped={top_?.said} />
       {(goal.phase !== 'proposed' || goal.tasks.length > 0) && <GoalWay goal={goal} board={board} now={now} under={isEnded ? undefined : goal.id} token={token} />}
