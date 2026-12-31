@@ -1769,6 +1769,19 @@ async fn swap(
                      to exit and is still the coordinator"
                 );
             }
+            // The last moment at which a refusal leaves the old one in its seat: a session that
+            // began under its name since the look above would stop the start (#3163).
+            if let Some(held) = &held
+                && ended::elsewhere(held).context(
+                    "look once more for another session of it; it was not told to exit and is \
+                     still the coordinator",
+                )?
+            {
+                bail!(
+                    "the old session moved to the background meanwhile; it was not told to exit \
+                     and is still the coordinator"
+                );
+            }
             herdr_call(
                 sock,
                 "agent.prompt",
@@ -3732,7 +3745,12 @@ mod tests {
         at_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// The shell never gets what is typed.
         cd_lost: bool,
+        /// What happens at the n-th look at the screen.
+        at_read: Mutex<Option<AtRead>>,
     }
+
+    /// How many looks are left until it, and what then happens.
+    type AtRead = (usize, Box<dyn FnOnce() + Send>);
 
     struct Shell(std::process::Child);
 
@@ -4241,7 +4259,16 @@ mod tests {
                     }
                     "agent.get" if fake.bad_shape => json!({ "pane": "w:1" }),
                     "agent.get" => fake.get(),
-                    "agent.read" => fake.read(),
+                    "agent.read" => {
+                        let mut at = fake.at_read.lock().unwrap();
+                        if let Some((left, _)) = at.as_mut() {
+                            *left -= 1;
+                        }
+                        if at.as_ref().is_some_and(|(left, _)| *left == 0) {
+                            (at.take().unwrap().1)();
+                        }
+                        fake.read()
+                    }
                     "agent.send_keys" => {
                         for k in req["params"]["keys"].as_array().unwrap() {
                             let k = k.as_str().unwrap().to_string();
@@ -4604,6 +4631,68 @@ mod tests {
 
         assert!(why.is::<AtShell>(), "{why:#}");
         assert!(format!("{why:#}").contains("claude stop late"), "{why:#}");
+        assert_eq!(starts(d.path()), 0);
+        drop(late);
+    }
+
+    /// #3163: what would stop the start is looked for once more in the last moment before `/exit`,
+    /// at the look at the input box: the old one keeps its seat.
+    #[tokio::test]
+    async fn a_session_that_begins_right_before_exit_leaves_the_old_one_in_its_seat() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("claude");
+        std::fs::create_dir_all(records.join("sessions")).unwrap();
+        std::fs::create_dir_all(records.join("daemon")).unwrap();
+        let named = || {
+            let child = std::process::Command::new("sh")
+                .args(["-c", "read _"])
+                .env("CLAUDE_CONFIG_DIR", &records)
+                .env("AGENT_FLEET_AGENT", "test-coordinator")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Shell(child)
+        };
+        let (shell, late) = (named(), named());
+        let (pid, late_pid) = (shell.0.id(), late.0.id());
+        let now = Utc::now().timestamp_millis();
+        std::fs::write(
+            records.join(format!("sessions/{pid}.json")),
+            json!({ "pid": pid, "sessionId": "s", "startedAt": now }).to_string(),
+        )
+        .unwrap();
+        // macOS may hide the environment of a system program: then there is no record to find.
+        if crate::platform::environ(pid).is_none() {
+            return;
+        }
+        let roster = records.join("daemon/roster.json");
+        let begins = move || {
+            let worker = json!({ "sessionId": "late", "replPid": late_pid,
+                "startedAt": Utc::now().timestamp_millis(), "dispatch": { "source": "shell" } });
+            let all = json!({ "proto": 1, "workers": { "late": worker } });
+            std::fs::write(&roster, all.to_string()).unwrap();
+        };
+        let pane = Pane {
+            shell: Some(shell),
+            // The screen, the box to clear it, the box right before `/exit`.
+            at_read: Mutex::new(Some((3, Box::new(begins)))),
+            ..Pane::default()
+        };
+        let (d, fake, sock, start) = rig(pane, 0).await;
+        let watch = FinishWatch {
+            data: Some(dir.path()),
+            ..FinishWatch::default()
+        };
+        let backup = rotating_path(d.path());
+        let done = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+        let why = done.unwrap_err();
+        assert!(fake.at_read.lock().unwrap().is_none(), "it began");
+        assert!(!why.is::<AtShell>(), "{why:#}");
+        assert!(
+            format!("{why:#}").contains("still the coordinator"),
+            "{why:#}"
+        );
+        assert!(fake.prompts.lock().unwrap().is_empty(), "no /exit");
         assert_eq!(starts(d.path()), 0);
         drop(late);
     }
