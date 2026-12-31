@@ -50,6 +50,16 @@ set -a; eval "$(./dev env)"; set +a   # this shell's agent-fleet talks to it
 ./dev down --release                  # stops them and deletes the throwaway data
 ```
 
+A trial that starts Codex gives it a `CODEX_HOME` of the trial's own, never yours, and writes
+`app-server-daemon/settings.json` there before the first start:
+
+```json
+{"updater": {"autoUpdateEnabled": false}}
+```
+
+Else Codex can start an updater that outlives the trial. Its `codex app-server` can stay too:
+`agent-fleet kill` refuses it, as any agent program outside a trial server (#3082).
+
 `agent-fleet kill` refuses every `agent-fleet` process that proves to be a real instance's
 daemon, and an agent must not use a raw `kill`; `./dev down` is how an agent stops the daemons
 it started, and `kill` also takes a provable test hub or host (an instance no
