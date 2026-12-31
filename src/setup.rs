@@ -1107,6 +1107,9 @@ pub fn lean_args(cfg_dir: &Path) -> Result<Vec<String>> {
     crate::lean::root_args(&cfg_dir.join("lean"), &keep).context("lean start")
 }
 
+/// The program a rotation starts the fresh coordinator on.
+pub(crate) const ROTATES_TO: &str = "claude";
+
 /// Claude takes the prompt by file, including for a rotation. In a pane, herdr types the
 /// command into a shell, so `opening` must be one line.
 pub fn claude_argv(
@@ -1135,11 +1138,11 @@ pub fn claude_argv(
     args.extend(["--".into(), opening.into()]);
     let mut argv: Vec<String> = match pane {
         Some((p, name)) => [
-            "herdr", "agent", "start", name, "--kind", "claude", "--pane", p, "--",
+            "herdr", "agent", "start", name, "--kind", ROTATES_TO, "--pane", p, "--",
         ]
         .map(String::from)
         .into(),
-        None => vec!["claude".into()],
+        None => vec![ROTATES_TO.into()],
     };
     argv.extend(args);
     argv

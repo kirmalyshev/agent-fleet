@@ -318,9 +318,14 @@ impl Host {
         };
         let coordinator = record.source == Source::Coordinator;
         let second = || {
-            coordinator
-                .then(|| self.comeback_other_root(agent, since))
-                .flatten()
+            if !coordinator {
+                return None;
+            }
+            let dir = self.cfg.config_dir.as_deref();
+            if dir.is_some_and(crate::rotate::vacant) {
+                return Some("a rotation left no coordinator, and its look starts one".into());
+            }
+            self.comeback_other_root(agent, since)
         };
         if let Some(why) = self.comeback_elsewhere(&record).or_else(second) {
             hold(why);
@@ -411,13 +416,59 @@ impl Host {
         agent: &str,
         record: &Record,
     ) -> Result<(String, String), String> {
-        let folder = &record.folder;
+        // Only herdr lists them; the return was never tried on the others.
+        if !self.cfg.mux.is_herdr() {
+            return Err("the multiplexer does not list its workspaces".into());
+        }
+        let name = crate::agent_id::short(agent);
+        let (pane, workspace) = self.fresh_workspace(name, &record.folder).await?;
+        if let Err(e) = crate::pane_setup::pane_ready(&self.cfg.mux, &pane, name).await {
+            self.comeback_close(Some(workspace)).await;
+            return Err(format!("the shell of a new pane did not answer: {e:#}"));
+        }
+        Ok((pane, workspace))
+    }
+
+    /// Whether the return is on and brings `agent` back: it is on its list, and not given up.
+    pub(in crate::host) fn comeback_brings(&self, agent: &str) -> bool {
+        let list = self
+            .comeback_switch()
+            .then(|| load::<List>(&self.cfg.data_dir, LIST));
+        list.flatten().is_some_and(|l| {
+            let e = l.agents.get(agent);
+            e.is_some_and(|e| {
+                matches!(e.state, Return::Wanted | Return::Starting | Return::Held(_))
+            })
+        })
+    }
+
+    /// Whether the return is starting `agent` now.
+    pub(in crate::host) fn comeback_starting(&self, agent: &str) -> bool {
+        let list = load::<List>(&self.cfg.data_dir, LIST);
+        list.is_some_and(|l| {
+            let e = l.agents.get(agent);
+            e.is_some_and(|e| e.state == Return::Starting)
+        })
+    }
+
+    /// A workspace of its own in `folder`, labelled `name`, which nobody typed into: its pane
+    /// and its id. Its shell may still be starting.
+    pub(in crate::host) async fn fresh_workspace(
+        &self,
+        name: &str,
+        folder: &str,
+    ) -> Result<(String, String), String> {
         if !Path::new(folder).is_dir() {
             return Err(format!("its folder {folder} is gone"));
         }
-        let name = crate::agent_id::short(agent);
-        let open = herdr_call(&self.cfg.mux, "workspace.list", json!({})).await;
-        let open = open.ok().and_then(|l| l["workspaces"].as_array().cloned());
+        // tmux, Orca and T3 Code list none, and open a new terminal at each call.
+        let open = match self.cfg.mux.is_herdr() {
+            true => {
+                let open = herdr_call(&self.cfg.mux, "workspace.list", json!({})).await;
+                open.ok().and_then(|l| l["workspaces"].as_array().cloned())
+            }
+            false => Some(Vec::new()),
+        };
         let Some(open) = open else {
             return Err("the multiplexer does not list its workspaces".into());
         };
@@ -435,10 +486,6 @@ impl Host {
         // already open, a person may sit in it: nothing is typed there and it is not closed.
         if open.iter().any(|w| w["workspace_id"] == workspace) {
             return Err(format!("a workspace is already open on {folder}"));
-        }
-        if let Err(e) = crate::pane_setup::pane_ready(&self.cfg.mux, pane, name).await {
-            self.comeback_close(Some(workspace.to_string())).await;
-            return Err(format!("the shell of a new pane did not answer: {e:#}"));
         }
         Ok((pane.to_string(), workspace.to_string()))
     }
@@ -650,6 +697,11 @@ impl Host {
                 format!("not brought back after a crash: {why}"),
             );
         }
+        // No coordinator has a card of its own (#3163).
+        held.retain(|(agent, _)| {
+            let root = state.roles.get(agent);
+            root.is_none_or(|r| r.level != Level::RootCoordinator)
+        });
         if !held.is_empty() && !list.carded {
             self.comeback_card(state, cause, held).await;
         }
@@ -661,7 +713,10 @@ impl Host {
         let mine = format!("@{}", self.cfg.host);
         let stale = state.asks.iter().filter(|(_, a)| {
             a.open().and_then(|a| a.cause.as_deref()).is_some_and(|c| {
-                c.starts_with("comeback:") && c.ends_with(&mine) && Some(c) != current
+                c.starts_with("comeback:")
+                    && !crate::host::vacancy::is_ours(c)
+                    && c.ends_with(&mine)
+                    && Some(c) != current
             })
         });
         for (id, _) in stale {

@@ -9,6 +9,7 @@ use serde::Serialize;
 use super::*;
 use crate::doctor::AgentHold;
 use crate::fleet_config::LeadLimits;
+use crate::pr_lifecycle::Ready;
 
 /// What the coordinator's host keeps beside its log. The hub has it when it runs on that machine.
 #[derive(Debug, Default)]
@@ -282,7 +283,9 @@ fn words(s: &State, id: &str, why: &Why) -> Option<String> {
     let pull = |judged: bool| {
         s.prs.iter().find_map(|(name, p)| match p {
             PrLifecycle::Open(o) if o.implementer.as_deref() == Some(id) => {
-                let changes = matches!(o.verdict, VerdictState::Changes { .. });
+                let told = |r: &Ready| matches!(r.told, Some(ToldSince::Changes(_)));
+                let changes = matches!(o.verdict, VerdictState::Changes { .. })
+                    || o.ready.as_ref().is_some_and(told);
                 let ready = o.ready.is_some() && o.verdict == VerdictState::None;
                 let (_, name) = name.rsplit_once('/').unwrap_or(("", name));
                 (if judged { changes } else { ready }).then(|| name.to_string())

@@ -48,6 +48,12 @@ pub struct Head {
     pub branch: String,
     #[serde(rename = "isCrossRepository")]
     pub fork: bool,
+    /// Its head commit; `None` when this list does not ask for it.
+    #[serde(rename = "headRefOid", default)]
+    pub sha: Option<String>,
+    /// What the reviews decided, empty for nothing yet; `None` as for `sha`.
+    #[serde(rename = "reviewDecision", default)]
+    pub review: Option<String>,
 }
 
 /// How a PR ended, and its checks as they then stood: a merge before a tick saw it green.

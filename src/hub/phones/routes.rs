@@ -9,6 +9,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use qrcode::{Color, EcLevel, QrCode};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -159,7 +160,10 @@ async fn pair(AxState(hub): AxState<Shared>, Extension(scope): Extension<Scope>)
     match off(move || phones.offer(Moment::now())).await {
         Ok(Offered::Code(code)) => {
             let link = door.phones.link(&door.address, &door.name, &code);
-            Json(json!({ "link": link, "minutes": 10 })).into_response()
+            // The page draws these squares (#3175). A link too long for any code has none: the
+            // page then says the hub is too old to show one, as for a hub that sends none.
+            let qr = squares(&link);
+            Json(json!({ "link": link, "minutes": 10, "qr": qr })).into_response()
         }
         Ok(Offered::Paused) => error(
             StatusCode::CONFLICT,
@@ -167,6 +171,17 @@ async fn pair(AxState(hub): AxState<Shared>, Extension(scope): Extension<Scope>)
         ),
         Err(r) => r,
     }
+}
+
+/// The QR code of `link` without its quiet margin: a row of `0` and `1` per line of squares.
+fn squares(link: &str) -> Option<Vec<String>> {
+    let code = QrCode::with_error_correction_level(link, EcLevel::L).ok()?;
+    let row = |row: &[Color]| {
+        row.iter()
+            .map(|c| if *c == Color::Dark { '1' } else { '0' })
+            .collect()
+    };
+    Some(code.to_colors().chunks(code.width()).map(row).collect())
 }
 
 async fn devices(AxState(hub): AxState<Shared>, Extension(scope): Extension<Scope>) -> Response {

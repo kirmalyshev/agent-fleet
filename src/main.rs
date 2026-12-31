@@ -109,6 +109,7 @@ mod recommend;
 mod red_main;
 mod rejects;
 mod release;
+mod release_wait;
 mod remote_pane;
 mod replay;
 mod repo_scripts;

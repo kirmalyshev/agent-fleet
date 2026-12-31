@@ -36,6 +36,10 @@ pub const NUDGED: &str = "claude-rotate-nudged.json";
 /// A handover older than this is a previous rotation's, not this one's.
 const FRESH: Duration = Duration::from_secs(30 * 60);
 
+mod vacancy;
+pub(crate) use vacancy::pause;
+pub use vacancy::{Made, Vacancy};
+
 /// The coordinator rotation as one explicit state. The JSON file this is written to is the
 /// authority for whether a nudge, start, retry or finish may happen; the handover content is
 /// data of `Rotating`, not a second state carrier.
@@ -68,6 +72,13 @@ pub enum Rotation {
         step: Step,
         handover: String,
         pane: String,
+        /// What tells the old session apart, once it was asked for (#3163).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old: Option<Box<crate::ended::Held>>,
+        /// Set on a try to end a vacancy: the old session has left before it began, and the
+        /// host's own process is the owner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        again: Option<Box<Vacancy>>,
     },
     /// The fresh session is up.
     Done {
@@ -77,7 +88,15 @@ pub enum Rotation {
         session: String,
         new_session: Option<String>,
     },
-    /// This attempt failed. A retry is allowed only as the next attempt.
+    /// The old session has left its pane and no new one runs (#3163). Only a coordinator that is
+    /// up ends it: every try that fails comes back here.
+    Vacant {
+        attempt: u32,
+        session: String,
+        vacancy: Box<Vacancy>,
+    },
+    /// This attempt failed and the old session is still the coordinator. A retry is allowed only
+    /// as the next attempt. `at_shell` is true only in a file from before `Vacant`.
     Failed {
         attempt: u32,
         session: String,
@@ -92,6 +111,7 @@ impl Rotation {
         match self {
             Self::Idle { last_attempt } | Self::Nudged { last_attempt, .. } => *last_attempt,
             Self::Rotating { attempt, .. }
+            | Self::Vacant { attempt, .. }
             | Self::Done { attempt, .. }
             | Self::Failed { attempt, .. } => *attempt,
         }
@@ -145,6 +165,47 @@ pub enum RotationEvent {
         at_shell: bool,
         at: DateTime<Utc>,
     },
+    /// The swap knows what tells the old session apart.
+    Old {
+        attempt: u32,
+        session: String,
+        held: crate::ended::Held,
+    },
+    /// The host begins a try to end a vacancy.
+    Again {
+        attempt: u32,
+        session: String,
+        pid: u32,
+        pid_started: Option<DateTime<Utc>>,
+        started: DateTime<Utc>,
+    },
+    /// The try made this pane; `None`: nothing runs in it and it is closed.
+    Made {
+        attempt: u32,
+        session: String,
+        made: Option<Made>,
+    },
+    /// A look found another reason why nothing is started.
+    Held {
+        attempt: u32,
+        session: String,
+        reason: String,
+        words: Option<String>,
+    },
+    /// A `Failed` at its shell, written by a program from before `Vacant`, whose agent and pane
+    /// are known again.
+    Adopt {
+        attempt: u32,
+        session: String,
+        vacancy: Box<Vacancy>,
+    },
+    /// The old session is the coordinator in its pane again: a person brought it back before
+    /// its end was written.
+    OldBack {
+        attempt: u32,
+        session: String,
+        at: DateTime<Utc>,
+    },
     /// The host saw a new incarnation of the coordinator. For `Rotating` that is the success
     /// proof even when the finish child died before writing `Done`; for `Nudged`/`Failed` it
     /// resets the attempt's hold on the new session.
@@ -195,6 +256,62 @@ fn step_moves(step: &Step, next: &Step) -> bool {
         (Step::Starting { tries: was }, Step::Starting { tries }) => *tries == was + 1,
         _ => false,
     }
+}
+
+/// Where a rotation that failed ends. The old session is still the coordinator only where nothing
+/// says that it left; an unread pane is no word for that once its end was proved, nor in a try
+/// that began after it had left.
+fn failed(from: &Rotation, reason: &str, at_shell: bool, at: DateTime<Utc>) -> Option<Rotation> {
+    let Rotation::Rotating {
+        attempt,
+        session,
+        agent,
+        step,
+        handover,
+        pane,
+        old,
+        again,
+        ..
+    } = from
+    else {
+        return None;
+    };
+    let vacant = |vacancy| Rotation::Vacant {
+        attempt: *attempt,
+        session: session.clone(),
+        vacancy: Box::new(vacancy),
+    };
+    if let Some(was) = again {
+        let tries = was.tries + 1;
+        return Some(vacant(Vacancy {
+            reason: reason.into(),
+            words: None,
+            tries,
+            next: Some(at + pause(tries)),
+            ..(**was).clone()
+        }));
+    }
+    if at_shell || matches!(step, Step::OldGone | Step::Starting { .. }) {
+        return Some(vacant(Vacancy {
+            agent: agent.clone(),
+            pane: pane.clone(),
+            since: at,
+            reason: reason.into(),
+            words: None,
+            handover: handover.clone(),
+            tries: 0,
+            next: None,
+            old: old.as_deref().cloned(),
+            made: None,
+        }));
+    }
+    Some(Rotation::Failed {
+        attempt: *attempt,
+        session: session.clone(),
+        reason: reason.into(),
+        at_shell,
+        at,
+    })
 }
 
 /// The one rotation transition table. Pure: callers write the returned state first and perform
@@ -256,6 +373,8 @@ pub fn next_rotation(from: &Rotation, event: &RotationEvent) -> Result<Rotation,
             step: Step::WaitingRest,
             handover: handover.clone(),
             pane: pane.clone(),
+            old: None,
+            again: None,
         }),
         (
             Rotation::Nudged {
@@ -284,6 +403,8 @@ pub fn next_rotation(from: &Rotation, event: &RotationEvent) -> Result<Rotation,
             step: Step::WaitingRest,
             handover: handover.clone(),
             pane: pane.clone(),
+            old: None,
+            again: None,
         }),
         (
             Rotation::Done {
@@ -311,6 +432,8 @@ pub fn next_rotation(from: &Rotation, event: &RotationEvent) -> Result<Rotation,
             step: Step::WaitingRest,
             handover: handover.clone(),
             pane: pane.clone(),
+            old: None,
+            again: None,
         }),
         (
             Rotation::Rotating {
@@ -364,13 +487,9 @@ pub fn next_rotation(from: &Rotation, event: &RotationEvent) -> Result<Rotation,
                 at_shell,
                 at,
             },
-        ) if got_attempt == attempt && got_session == session => Ok(Rotation::Failed {
-            attempt: *attempt,
-            session: session.clone(),
-            reason: reason.clone(),
-            at_shell: *at_shell,
-            at: *at,
-        }),
+        ) if got_attempt == attempt && got_session == session => {
+            failed(from, reason, *at_shell, *at).ok_or_else(|| refuse(from, event, "not rotating"))
+        }
         (
             Rotation::Rotating {
                 attempt,
@@ -424,11 +543,146 @@ pub fn next_rotation(from: &Rotation, event: &RotationEvent) -> Result<Rotation,
                 at_shell,
                 at,
             },
+        ) if got_attempt == attempt && got_session == session => {
+            failed(from, reason, *at_shell, *at).ok_or_else(|| refuse(from, event, "not rotating"))
+        }
+        (
+            Rotation::Rotating {
+                attempt, session, ..
+            },
+            RotationEvent::Old {
+                attempt: got_attempt,
+                session: got_session,
+                held,
+            },
+        ) if got_attempt == attempt && got_session == session => {
+            let mut out = from.clone();
+            if let Rotation::Rotating { old, .. } = &mut out {
+                *old = Some(Box::new(held.clone()));
+            }
+            Ok(out)
+        }
+        (
+            Rotation::Vacant {
+                session: current,
+                vacancy,
+                ..
+            },
+            RotationEvent::Again {
+                attempt,
+                session,
+                pid,
+                pid_started,
+                started,
+            },
+        ) if session == current
+            && *attempt == from.last_attempt() + 1
+            && vacancy.made.is_none()
+            && vacancy.next.is_none_or(|t| t <= *started) =>
+        {
+            Ok(Rotation::Rotating {
+                attempt: *attempt,
+                session: session.clone(),
+                agent: vacancy.agent.clone(),
+                pid: *pid,
+                pid_started: *pid_started,
+                started: *started,
+                // It was asked to go; that it ended is proved in the try.
+                step: Step::ExitSent {
+                    dialog_answered: false,
+                },
+                handover: vacancy.handover.clone(),
+                pane: vacancy.pane.clone(),
+                old: vacancy.old.clone().map(Box::new),
+                again: Some(vacancy.clone()),
+            })
+        }
+        (
+            Rotation::Rotating {
+                attempt,
+                session,
+                again: Some(_),
+                ..
+            }
+            | Rotation::Vacant {
+                attempt, session, ..
+            },
+            RotationEvent::Made {
+                attempt: got_attempt,
+                session: got_session,
+                made,
+            },
+        ) if got_attempt == attempt
+            && got_session == session
+            && (made.is_none() || matches!(from, Rotation::Rotating { .. })) =>
+        {
+            let mut out = from.clone();
+            if let Rotation::Rotating {
+                again: Some(vacancy),
+                ..
+            }
+            | Rotation::Vacant { vacancy, .. } = &mut out
+            {
+                vacancy.made = made.clone();
+            }
+            Ok(out)
+        }
+        (
+            Rotation::Vacant {
+                attempt, session, ..
+            },
+            RotationEvent::Held {
+                attempt: got_attempt,
+                session: got_session,
+                reason,
+                words,
+            },
+        ) if got_attempt == attempt && got_session == session => {
+            let mut out = from.clone();
+            if let Rotation::Vacant { vacancy, .. } = &mut out {
+                vacancy.reason = reason.clone();
+                vacancy.words = words.clone();
+            }
+            Ok(out)
+        }
+        (Rotation::Vacant { session: old, .. }, RotationEvent::NewIncarnation { session })
+            if session != old =>
+        {
+            Ok(Rotation::Idle {
+                last_attempt: from.last_attempt(),
+            })
+        }
+        (
+            Rotation::Failed {
+                attempt,
+                session,
+                at_shell: true,
+                ..
+            },
+            RotationEvent::Adopt {
+                attempt: got_attempt,
+                session: got_session,
+                vacancy,
+            },
+        ) if got_attempt == attempt && got_session == session => Ok(Rotation::Vacant {
+            attempt: *attempt,
+            session: session.clone(),
+            vacancy: vacancy.clone(),
+        }),
+        (
+            Rotation::Vacant {
+                attempt, session, ..
+            },
+            RotationEvent::OldBack {
+                attempt: got_attempt,
+                session: got_session,
+                at,
+            },
         ) if got_attempt == attempt && got_session == session => Ok(Rotation::Failed {
             attempt: *attempt,
             session: session.clone(),
-            reason: reason.clone(),
-            at_shell: *at_shell,
+            reason: "the old session was brought back into its pane".into(),
+            at_shell: false,
             at: *at,
         }),
         _ => Err(refuse(from, event, "not a listed transition")),
@@ -466,7 +720,24 @@ fn read_rotation_now(cfg_dir: &Path) -> Result<Rotation> {
         }
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+    vacancy::from_file(&text).with_context(|| format!("parse {}", path.display()))
+}
+
+/// Whether a try to end a vacancy runs in a host that lives.
+pub(crate) fn start_under_way(cfg_dir: &Path) -> bool {
+    matches!(
+        read_rotation_now(cfg_dir),
+        Ok(Rotation::Rotating { again: Some(_), pid, pid_started, started, .. })
+            if rotation_holder_alive(pid, pid_started, started)
+    )
+}
+
+/// Whether the file says that there is no coordinator, or that a try to end that runs.
+pub(crate) fn vacant(cfg_dir: &Path) -> bool {
+    matches!(
+        read_rotation_now(cfg_dir),
+        Ok(Rotation::Vacant { .. } | Rotation::Rotating { again: Some(_), .. })
+    )
 }
 
 /// The machine's current rotation state. Missing means no rotation has ever started; a corrupt
@@ -484,7 +755,7 @@ fn write_rotation_now(cfg_dir: &Path, rotation: &Rotation) -> Result<()> {
 
     let path = rotation_path(cfg_dir);
     let tmp = path.with_extension("tmp");
-    let body = serde_json::to_vec_pretty(rotation)?;
+    let body = serde_json::to_vec_pretty(&vacancy::to_file(rotation)?)?;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -752,21 +1023,19 @@ pub struct RecoveredRotation {
     pub old_gone: bool,
 }
 
-/// What to do after a recovered rotation. Without `OldGone` nothing proved that the old session
-/// ended: it may run in the background, and starting one beside it makes a second coordinator
-/// (#2409).
+/// What to do after a recovered rotation. With the pane at its shell the host does it, and asks
+/// itself whether the old session still runs somewhere (#2409, #3163).
 pub fn after_recovery(r: &RecoveredRotation) -> String {
-    let start = format!("agent-fleet coordinator claude --pane {}", r.pane);
-    match (r.at_shell, r.old_gone) {
-        (true, true) => format!("start it with: {start}"),
-        (true, false) => format!(
-            "nothing proved that the old session ended, and it may run in the background: look \
-             first with: claude agents; end what is left of the old coordinator; only then start \
-             it with: {start}"
-        ),
-        (false, _) => "inspect the rotation and start it again".into(),
+    match r.at_shell {
+        true => LOOKS_AGAIN.into(),
+        false => "inspect the rotation and start it again".into(),
     }
 }
+
+/// Said beside a failure that left no coordinator.
+pub(crate) const LOOKS_AGAIN: &str = "The host looks again every minute and starts a new one by \
+    itself, in a workspace of its own, as soon as nothing stands in the way; the operator gets a \
+    card. Nobody need start one";
 
 /// Whether `session` is the fresh coordinator incarnation that completes `rotation`. Once the
 /// swap passed `OldGone`, a different current session of the coordinator is the success proof;
@@ -816,12 +1085,12 @@ pub async fn recover_dead_rotation(
         at: now,
     };
     match fail_under_lock(cfg_dir, &event).await? {
-        Ok(_) => Ok(Some(RecoveredRotation {
+        Ok(to) => Ok(Some(RecoveredRotation {
             agent: agent.clone(),
             attempt: *attempt,
             session: session.clone(),
             reason,
-            at_shell,
+            at_shell: at_shell || matches!(to, Rotation::Vacant { .. }),
             pane: pane.clone(),
             old_gone: matches!(step, Step::OldGone | Step::Starting { .. }),
         })),
@@ -887,6 +1156,48 @@ pub fn rotated_prompt(prompt: &str, handover: &str) -> String {
     format!("{prompt}\n\n## Handover from the previous coordinator session\n\n{handover}")
 }
 
+/// What a fresh session is started from.
+pub(crate) struct Prepared {
+    pub name: String,
+    pub kind: String,
+    pub argv: Vec<String>,
+    /// `[coordinator] cwd`, where it is set.
+    pub folder: Option<PathBuf>,
+    pub prompt: PathBuf,
+}
+
+/// The fresh session of `agent` for `pane`: its prompt with `handover` in it, written to a file
+/// of its own, and its command, from the machine's config as it is now.
+pub(crate) fn prepare(cfg_dir: &Path, agent: &str, pane: &str, handover: &str) -> Result<Prepared> {
+    use crate::setup;
+    let folder = coordinator_folder(cfg_dir)?;
+    let dir = std::path::absolute(cfg_dir)?;
+    let name = name_of(agent, pane)?.to_string();
+    let prompt = rotated_prompt(
+        &setup::with_rules(&dir, setup::coordinator_prompt(&dir)?)?,
+        handover,
+    );
+    // Its own file: a `coordinator claude` meanwhile must not drop the handover from the command
+    // a failure reports.
+    let prompt = setup::write_prompt(&dir, PROMPT_FILE, &prompt)?;
+    let argv = setup::claude_argv(
+        &prompt,
+        Some((pane, &name)),
+        ROTATED_OPENING,
+        crate::fleet_config::coordinator_model(&dir)?.as_deref(),
+        &setup::lean_args(&dir)?,
+    );
+    let kind = argv.iter().skip_while(|a| *a != "--kind").nth(1);
+    let kind = kind.context("the start command names no program")?.clone();
+    Ok(Prepared {
+        name,
+        kind,
+        argv,
+        folder,
+        prompt,
+    })
+}
+
 /// The new session's first message.
 pub const ROTATED_OPENING: &str = "You are a fresh session of the root coordinator, rotated in by `agent-fleet coordinator rotate`. Read the handover at the end of your system prompt, run `agent-fleet role me root-coordinator` and `agent-fleet read`, then start your next tick.";
 
@@ -894,6 +1205,19 @@ pub const ROTATED_OPENING: &str = "You are a fresh session of the root coordinat
 /// `rotate` is refused is `coordinator-rotation.json`'s `Rotating` state and its pinned pid.
 pub fn rotating_path(cfg_dir: &Path) -> PathBuf {
     cfg_dir.join(format!("{HANDOVER}.rotating"))
+}
+
+/// The handover a failure put back was read by the session that started since.
+pub(crate) fn mark_handover_read(cfg_dir: &Path) {
+    let (from, to) = (
+        handover_path(cfg_dir),
+        rotating_path(cfg_dir).with_extension("used"),
+    );
+    if from.exists()
+        && let Err(e) = std::fs::rename(&from, &to)
+    {
+        eprintln!("agent-fleet: rotate: move {}: {e}", from.display());
+    }
 }
 
 /// Mark a finished rotation's handover consumed. Missing means the finish child already did it;
@@ -975,6 +1299,7 @@ pub async fn finish(
             folder: None,
             tells: None,
             data: None,
+            old: None,
         },
     )
     .await
@@ -992,6 +1317,8 @@ pub struct FinishWatch<'a> {
     pub tells: Option<&'a std::collections::BTreeSet<String>>,
     /// The data folder, where the old session is noted until it is proved ended (#2409).
     pub data: Option<&'a Path>,
+    /// Hears what tells the old session apart, before it is told to exit (#3163).
+    pub(crate) old: Option<&'a tokio::sync::mpsc::UnboundedSender<Held>>,
 }
 
 /// One step fact for the rotation file. `OldGone` carries an acknowledgement: the swap may not
@@ -1113,7 +1440,10 @@ async fn leave(
             Err(e) if format!("{e:#}").contains("agent_not_found") => return Ok(left),
             // A closed pane never gets its old session back to leave: fail now, not after 24 h.
             Err(e) if crate::mux::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
-                bail!("{pane} is closed; no new session started: {e:#}")
+                // Nobody is left in it to be the coordinator.
+                bail!(AtShell(format!(
+                    "{pane} is closed; no new session started: {e:#}"
+                )))
             }
             Err(e) => {
                 let e = format!("{e:#}");
@@ -1317,6 +1647,7 @@ async fn swap(
         folder,
         tells,
         data,
+        old,
     } = watch;
     // Noted while the pane surely holds it: it may be moved to the background during the wait
     // below, and then the pane tells no session at all (#2409). The capture after the wait is
@@ -1384,6 +1715,9 @@ async fn swap(
             "note the old session; it was not told to exit and is still the coordinator",
         )?;
     }
+    if let (Some(tell), Some(held)) = (old, held.as_ref().or(early.as_ref())) {
+        let _ = tell.send(held.clone());
+    }
     // What had to be left of it, said once the new session is up.
     let mut left = Vec::new();
     if held.is_none() {
@@ -1433,6 +1767,19 @@ async fn swap(
                 bail!(
                     "its input box holds unsent text in {pane}; the old session was not told \
                      to exit and is still the coordinator"
+                );
+            }
+            // The last moment at which a refusal leaves the old one in its seat: a session that
+            // began under its name since the look above would stop the start (#3163).
+            if let Some(held) = &held
+                && ended::elsewhere(held).context(
+                    "look once more for another session of it; it was not told to exit and is \
+                     still the coordinator",
+                )?
+            {
+                bail!(
+                    "the old session moved to the background meanwhile; it was not told to exit \
+                     and is still the coordinator"
                 );
             }
             herdr_call(
@@ -1569,23 +1916,13 @@ async fn swap(
             )));
         }
     }
-    let mut cmd: Vec<_> = start.iter().map(|a| crate::cmdline::sh_quote(a)).collect();
-    if let Some(folder) = folder {
-        let cd = format!(
-            "herdr pane run {} {} &&",
-            crate::cmdline::sh_quote(pane),
-            crate::cmdline::sh_quote(&cd_line(folder.path))
-        );
-        cmd.insert(0, cd);
-    }
     let state = match &probe {
         Ok(_) => format!("{pane} is at its shell with no coordinator"),
         Err(_) => format!("{pane}'s state is unknown{}", unread(&probe)),
     };
     Err(AtShell(format!(
-        "{} failed {START_TRIES} times ({last}); {state}; start it with: {} && herdr agent rename {pane} {name}",
+        "{} failed {START_TRIES} times ({last}); {state}",
         start[0],
-        cmd.join(" ")
     ))
     .into())
 }
@@ -1780,7 +2117,7 @@ fn unread(probe: &Result<bool>) -> String {
 
 /// herdr starts the agent unnamed in a pane at its shell (#402): name it, or its tells are
 /// signed by the pane id.
-async fn named(sock: &Mux, pane: &str, name: &str) -> Result<()> {
+pub(crate) async fn named(sock: &Mux, pane: &str, name: &str) -> Result<()> {
     let named = json!({ "target": pane, "name": name });
     if let Err(e) = herdr_call(sock, "agent.rename", named).await {
         eprintln!(
@@ -1862,8 +2199,7 @@ async fn close_list(sock: &Mux, pane: &str, w: &Waits) -> Result<()> {
     // Only ever closed after the old session was ended, so nobody holds the role: the leads hear.
     Err(AtShell(format!(
         "the old session has ended, but {pane} still shows the program's list of sessions, and no \
-         new session started: close it there (ctrl+c twice), then start it with: agent-fleet \
-         coordinator claude --pane {pane}"
+         new session started there: ctrl+c twice closes it"
     ))
     .into())
 }
@@ -3068,6 +3404,7 @@ mod tests {
                 folder: None,
                 tells: None,
                 data: None,
+                old: None,
             },
         )
         .await
@@ -3408,7 +3745,12 @@ mod tests {
         at_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// The shell never gets what is typed.
         cd_lost: bool,
+        /// What happens at the n-th look at the screen.
+        at_read: Mutex<Option<AtRead>>,
     }
+
+    /// How many looks are left until it, and what then happens.
+    type AtRead = (usize, Box<dyn FnOnce() + Send>);
 
     struct Shell(std::process::Child);
 
@@ -3917,7 +4259,16 @@ mod tests {
                     }
                     "agent.get" if fake.bad_shape => json!({ "pane": "w:1" }),
                     "agent.get" => fake.get(),
-                    "agent.read" => fake.read(),
+                    "agent.read" => {
+                        let mut at = fake.at_read.lock().unwrap();
+                        if let Some((left, _)) = at.as_mut() {
+                            *left -= 1;
+                        }
+                        if at.as_ref().is_some_and(|(left, _)| *left == 0) {
+                            (at.take().unwrap().1)();
+                        }
+                        fake.read()
+                    }
                     "agent.send_keys" => {
                         for k in req["params"]["keys"].as_array().unwrap() {
                             let k = k.as_str().unwrap().to_string();
@@ -4284,6 +4635,68 @@ mod tests {
         drop(late);
     }
 
+    /// #3163: what would stop the start is looked for once more in the last moment before `/exit`,
+    /// at the look at the input box: the old one keeps its seat.
+    #[tokio::test]
+    async fn a_session_that_begins_right_before_exit_leaves_the_old_one_in_its_seat() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("claude");
+        std::fs::create_dir_all(records.join("sessions")).unwrap();
+        std::fs::create_dir_all(records.join("daemon")).unwrap();
+        let named = || {
+            let child = std::process::Command::new("sh")
+                .args(["-c", "read _"])
+                .env("CLAUDE_CONFIG_DIR", &records)
+                .env("AGENT_FLEET_AGENT", "test-coordinator")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Shell(child)
+        };
+        let (shell, late) = (named(), named());
+        let (pid, late_pid) = (shell.0.id(), late.0.id());
+        let now = Utc::now().timestamp_millis();
+        std::fs::write(
+            records.join(format!("sessions/{pid}.json")),
+            json!({ "pid": pid, "sessionId": "s", "startedAt": now }).to_string(),
+        )
+        .unwrap();
+        // macOS may hide the environment of a system program: then there is no record to find.
+        if crate::platform::environ(pid).is_none() {
+            return;
+        }
+        let roster = records.join("daemon/roster.json");
+        let begins = move || {
+            let worker = json!({ "sessionId": "late", "replPid": late_pid,
+                "startedAt": Utc::now().timestamp_millis(), "dispatch": { "source": "shell" } });
+            let all = json!({ "proto": 1, "workers": { "late": worker } });
+            std::fs::write(&roster, all.to_string()).unwrap();
+        };
+        let pane = Pane {
+            shell: Some(shell),
+            // The screen, the box to clear it, the box right before `/exit`.
+            at_read: Mutex::new(Some((3, Box::new(begins)))),
+            ..Pane::default()
+        };
+        let (d, fake, sock, start) = rig(pane, 0).await;
+        let watch = FinishWatch {
+            data: Some(dir.path()),
+            ..FinishWatch::default()
+        };
+        let backup = rotating_path(d.path());
+        let done = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+        let why = done.unwrap_err();
+        assert!(fake.at_read.lock().unwrap().is_none(), "it began");
+        assert!(!why.is::<AtShell>(), "{why:#}");
+        assert!(
+            format!("{why:#}").contains("still the coordinator"),
+            "{why:#}"
+        );
+        assert!(fake.prompts.lock().unwrap().is_empty(), "no /exit");
+        assert_eq!(starts(d.path()), 0);
+        drop(late);
+    }
+
     #[tokio::test]
     async fn an_old_session_moved_away_while_the_pane_tells_none_stops_the_start() {
         moved_during_the_wait(None, true).await;
@@ -4387,27 +4800,6 @@ mod tests {
         drop(copy);
     }
 
-    #[test]
-    fn the_start_command_follows_a_recovery_only_past_old_gone() {
-        let said = |at_shell, old_gone| {
-            after_recovery(&RecoveredRotation {
-                agent: "a".into(),
-                attempt: 1,
-                session: "s".into(),
-                reason: "gone".into(),
-                at_shell,
-                pane: "w:1".into(),
-                old_gone,
-            })
-        };
-        let start = "agent-fleet coordinator claude --pane w:1";
-        assert_eq!(said(true, true), format!("start it with: {start}"));
-        let unproved = said(true, false);
-        assert!(unproved.starts_with("nothing proved"), "{unproved}");
-        assert!(unproved.contains("claude agents") && unproved.ends_with(start));
-        assert!(!said(false, true).contains(start));
-    }
-
     #[tokio::test]
     async fn a_list_that_does_not_close_is_pressed_twice_and_said() {
         let (_d, fake, sock, _) = rig(Pane::default(), 0).await;
@@ -4416,9 +4808,8 @@ mod tests {
 
         let why = close_list(&sock, "w:1", &FAST).await.unwrap_err();
 
-        // The old one has ended by then: the standing leads hear of it, with the start command.
+        // The old one has ended by then: the standing leads hear of it.
         assert!(why.is::<AtShell>(), "{why}");
-        assert!(why.to_string().ends_with("claude --pane w:1"), "{why}");
         let calls = fake.calls.lock().unwrap().clone();
         let pressed = calls.iter().filter(|c| *c == "agent.send_keys").count();
         assert_eq!(pressed, 2, "{calls:?}");
@@ -4727,10 +5118,6 @@ mod tests {
             .to_string();
         assert_eq!(starts(d.path()), START_TRIES);
         assert!(err.contains("at its shell"), "{err}");
-        assert!(
-            err.contains("start it with: sh -c 'echo up >> "),
-            "the exact command, quoted: {err}"
-        );
         assert!(handover_path(d.path()).exists());
     }
 
