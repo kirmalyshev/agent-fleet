@@ -561,7 +561,7 @@ impl Host {
             let view = self.view()?;
             if roots(&view.state, Some((&v.agent, session))).is_empty() {
                 seen = None;
-            } else if seen.get_or_insert_with(tokio::time::Instant::now).elapsed() >= STAYS {
+            } else if self.stayed(*seen.get_or_insert_with(tokio::time::Instant::now)) {
                 return Ok(());
             }
             if left.is_zero() {
@@ -572,6 +572,16 @@ impl Host {
                 left = left.saturating_sub(RECORD_POLL);
             }
         }
+    }
+
+    /// Whether the new one, on the record since `seen`, has been there long enough.
+    fn stayed(&self, seen: tokio::time::Instant) -> bool {
+        #[cfg(test)]
+        if let Some(looks) = self.stay_held.lock().unwrap().as_mut() {
+            *looks += 1;
+            return false;
+        }
+        seen.elapsed() >= STAYS
     }
 
     /// Whether nothing runs in `pane` but its shell. Not every multiplexer names what is in front
@@ -1011,8 +1021,14 @@ pub(super) mod tests {
         while rig.starts() == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        *rig.host.stay_held.lock().unwrap() = Some(0);
         let up = rig.root_up(ROOT, "h", "n1:p1");
-        tokio::time::sleep(STAYS / 2).await;
+        // It goes once a look has seen it on the record, however long that took.
+        while *rig.host.stay_held.lock().unwrap() == Some(0)
+            && rig.host.vacancy_try.try_lock().is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         rig.fake.rooms.lock().unwrap().insert("n1:p1".into(), false);
         rig.down_of(&up);
         rig.tried().await;

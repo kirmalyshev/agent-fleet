@@ -356,6 +356,9 @@ pub(crate) struct Host {
     /// Test: how often the panes are re-read, when not `presence`'s own interval.
     #[cfg(test)]
     pub(crate) slow_reread: Mutex<Option<Duration>>,
+    /// A test keeps a new coordinator from having been up long enough: how many looks saw it.
+    #[cfg(test)]
+    pub(crate) stay_held: Mutex<Option<usize>>,
     /// Events folded into the view so far (#1245): the start's fold watchdog reads it, so a
     /// long fold that moves is never taken for a hang.
     folded: std::sync::atomic::AtomicU64,
@@ -830,6 +833,8 @@ impl Host {
             up_since: chrono::Utc::now(),
             #[cfg(test)]
             slow_reread: Mutex::default(),
+            #[cfg(test)]
+            stay_held: Mutex::default(),
             folded: Default::default(),
             start: crate::host_start::Start::default(),
             versions: Default::default(),
