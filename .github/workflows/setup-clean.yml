@@ -64,10 +64,11 @@ jobs:
       run: cargo build
     # Homebrew's own image, as old as it comes: it updates itself first. `;`, not `&&`: a
     # third-party list in it fails `apt-get update`.
+    # From GitHub's registry: Docker Hub no longer has it (31 December 2026).
     - name: brew install and setup
       timeout-minutes: 12
       run: |
-        docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" homebrew/ubuntu24.04:latest sh -c '
+        docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" ghcr.io/homebrew/ubuntu24.04:latest sh -c '
           sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq python3 >/dev/null
           brew update -q >/dev/null && /src/scripts/setup-brew.sh /src/target/debug/agent-fleet'
 
