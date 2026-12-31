@@ -505,13 +505,16 @@ await step('10-forget-drops-the-connection-and-the-cookie', async () => {
 await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
   // Hub a paired again through a relay that can hold its answers back.
   let held = 0;
+  // When each connection began and its end reached the phone: one begun after the removal, a refusal.
+  const ended = [];
   const relay = net.createServer(phone => {
     const hub = net.connect(17720, '127.0.0.1');
+    const began = Date.now();
     const later = act => setTimeout(act, held);
     phone.on('data', data => hub.write(data));
     phone.on('end', () => hub.end());
     hub.on('data', data => later(() => phone.write(data)));
-    hub.on('end', () => later(() => phone.end()));
+    hub.on('end', () => later(() => (ended.push({began, at: Date.now()}), phone.end())));
     for (const socket of [phone, hub]) socket.on('error', () => (phone.destroy(), hub.destroy()));
   });
   await new Promise(done => relay.listen(17730, '127.0.0.1', done));
@@ -521,12 +524,13 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
     await pair('a', link => link.replace(/(:|%3A)17720/, '$117730'));
     await toHubs();
     await sleep(2000);
-    // Two answers to wait for, so twice this until the refusal is heard.
-    held = 4500;
+    // A refusal is believed after four, each two held answers, with half a second between.
+    held = 2000;
+    const believed = 4 * 2 * held + 3 * 500;
     hubs('remove', 'a', 'e2e');
     const since = Date.now();
-    // Two held answers: from then on the refusal may be heard, and a press tries nothing.
-    const late = () => Date.now() - since >= 2 * held;
+    // From then on the refusal may be believed, and a press tries nothing.
+    const late = () => Date.now() - since >= believed;
     const tooLate = found => `the test was late: ${Date.now() - since} ms after the way back, the refusal may have come before the strip was pressed${found}`;
     const early = () => assert.ok(!late(), tooLate(''));
     // The press answers first, the navigation begins 250 ms later: a driver command that sees it
@@ -559,9 +563,12 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
     if (await page(`return document.getElementById('ask')?.hidden === false`)) await click('#switch');
     await onBoard();
     const took = Date.now() - since;
-    assert.ok(took < 8000, `hub b was not up before the refusal came: ${took} ms`);
+    assert.ok(took < believed, `hub b was not up before the refusal came: ${took} ms`);
     const origin = await page('return location.origin');
-    await sleep(12000);
+    await sleep(believed - took + 8000);
+    // The proof that there was a late refusal at all: four ends, the last with hub b's board up.
+    const refusals = ended.filter(e => e.began >= since).map(e => e.at - since);
+    assert.ok(refusals.length >= 4 && refusals.at(-1) > took, `no late refusal: ends after ${refusals.join(' ')} ms, hub b up after ${took} ms`);
     assert.equal(await page('return location.origin'), origin);
     assert.ok(await page(`return document.body.innerText.includes('Inbox')`), 'the board of hub b is gone');
     await driver.switchContext('NATIVE_APP');
@@ -570,7 +577,7 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
     } finally {
       await inWeb();
     }
-    return `hub b up after ${took} ms`;
+    return `hub b up after ${took} ms, refusals after ${refusals.join(' ')} ms`;
   } finally {
     held = 0;
     relay.close();

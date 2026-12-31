@@ -6,7 +6,8 @@ use snow::Builder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
-use crate::noise::{MAX_HANDSHAKE, PATTERN, PROLOGUE, receive, send};
+use crate::hubs::tests::paired_with;
+use crate::noise::{MAX_HANDSHAKE, PATTERN, PROLOGUE, REFUSAL_PAUSE, REFUSALS, receive, send};
 
 /// What the stand-in hub does with a connection.
 #[derive(Clone, Copy, PartialEq)]
@@ -302,6 +303,32 @@ async fn a_request_given_up_while_the_hub_is_dialled_never_reaches_it() {
         assert_eq!(stand.dialled.load(Ordering::SeqCst), 1);
         assert_eq!(stand.asked.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn a_look_at_a_hub_does_not_believe_one_refusal_either() {
+    let each = Duration::from_secs(3);
+    for (manner, answer, dialled) in [
+        (Manner::DropFirst, Ok(()), 2),
+        (Manner::Refuse, Err(Failure::Refused), REFUSALS),
+    ] {
+        let stand = stand(manner).await;
+        let (hubs, id) = paired_with(&stand.paired);
+        assert_eq!(hubs.probe_within(&id, each).await, Ok(Some(answer)));
+        assert_eq!(stand.dialled.load(Ordering::SeqCst), dialled);
+    }
+}
+
+#[tokio::test]
+async fn a_look_waits_for_a_silent_hub_no_longer_than_it_was_told() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut paired = stand(Manner::Echo).await.paired.clone();
+    paired.address = silent.local_addr().unwrap().to_string();
+    let (hubs, id) = paired_with(&paired);
+    let looked = hubs.probe_within(&id, Duration::from_millis(200));
+    let looked = tokio::time::timeout(Duration::from_secs(5), looked).await;
+    let looked = looked.expect("gives up");
+    assert_eq!(looked, Ok(Some(Err(Failure::Unreachable))));
 }
 
 #[tokio::test]
