@@ -7,10 +7,11 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -18,7 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::hubs::Paired;
 use crate::link::hex;
-use crate::noise::{self, Failure};
+use crate::noise::{self, Failure, Tunnel};
 
 /// The longest request head read before the secret is seen.
 const MAX_HEAD: usize = 16 * 1024;
@@ -26,6 +27,10 @@ const HEAD_TIME: Duration = Duration::from_secs(5);
 /// Connections that have not shown the secret; a new one beyond them ends the oldest, so who only
 /// holds connections open keeps the web view out of none.
 const MAX_UNPROVEN: usize = 32;
+/// How often in a row the hub must refuse before the web view is told: the board stops at a 401,
+/// and one handshake cut short (a suspended app, a hub that restarts) looks like a refusal.
+const REFUSALS: usize = 4;
+const REFUSAL_PAUSE: Duration = Duration::from_millis(500);
 
 /// Stops listening, and ends every connection, when dropped.
 pub struct Forwarder {
@@ -249,7 +254,9 @@ async fn serve(mut client: TcpStream, door: Arc<Door>, evicted: oneshot::Receive
             let on = "<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=/#token=phone\">";
             answer(client, "200 OK", &set, "text/html", on).await;
         }
-        Verdict::Carry => match noise::dial(&door.hub.peer(), &[]).await {
+        Verdict::Carry => match dial(&door.hub, &client).await {
+            // Asked again here: the page may have given it up while the hub admitted.
+            _ if gone(&client) => {}
             Ok(tunnel) => {
                 let _ = tunnel.carry(client, &head).await;
             }
@@ -263,6 +270,30 @@ async fn serve(mut client: TcpStream, door: Arc<Door>, evicted: oneshot::Receive
             }
         },
     }
+}
+
+/// A connection for one request, of which the hub has seen nothing until it is admitted: so
+/// dialling again sends nothing twice. Not again for a `client` that is [`gone`].
+async fn dial(hub: &Paired, client: &TcpStream) -> Result<Tunnel, Failure> {
+    for _ in 1..REFUSALS {
+        match noise::dial(&hub.peer(), &[]).await {
+            Err(Failure::Refused) => tokio::time::sleep(REFUSAL_PAUSE).await,
+            done => return done,
+        }
+        if gone(client) {
+            return Err(Failure::Refused);
+        }
+    }
+    noise::dial(&hub.peer(), &[]).await
+}
+
+/// Whether the web view has closed its side: it gave the request up, and what the person does
+/// next is a request of its own, so this one must not reach the hub late. Seen also behind bytes
+/// not read yet. A client that only ends its sending counts too, as it does in `Tunnel::carry`.
+fn gone(client: &TcpStream) -> bool {
+    let ready = std::pin::pin!(client.ready(Interest::READABLE));
+    let now = ready.poll(&mut Context::from_waker(Waker::noop()));
+    matches!(now, Poll::Ready(Ok(ready)) if ready.is_read_closed())
 }
 
 async fn answer(mut client: TcpStream, status: &str, headers: &str, kind: &str, body: &str) {
