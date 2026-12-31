@@ -18,6 +18,7 @@ import {loadTerm, loaded, type TermCode} from './loadTerm.ts';
 import {PHONE_KEYS, fontFor, onlyReports, paneUrl, pasted, protocols, sizeFor, shortName, typed, type Input, type Link} from './panes.ts';
 import {TERM_FONT} from './fonts.ts';
 import {followFont} from './termFont.ts';
+import {HOLDS_MS, paneMemory} from './paneMemory.ts';
 import {answerMs, described, paneSocket, type Outcome, type Typed} from './paneSocket.ts';
 import {KeptMessage, PaneComposer} from './PaneComposer.tsx';
 import {PaneField, emptied} from './PaneField.tsx';
@@ -219,6 +220,11 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
   const held = useRef<Held>(null);
   const [isHeld, setHeld] = useState(false);
   const linkNow = useRef<Link['state']>('connecting');
+  // Of the pane, not of its socket: the terminal is made anew when the theme changes.
+  const [memory] = useState(paneMemory);
+  /** Since when there is no live socket, and what then ends the wait of a held Enter. */
+  const cutAt = useRef<number | null>(null);
+  const cutEnds = useRef<ReturnType<typeof setTimeout>>(undefined);
   const toast = useToast();
   const keep = (next: Held) => {
     held.current = next;
@@ -228,8 +234,8 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
   /** What is typed into the terminal. `false`: nothing was sent. */
   const typeIn = (input: Input) => {
     const next = typedInto(held.current, input, uploading());
-    // Over a socket that is not there, nothing waits: it is said as unsent, as ever.
-    if (next.held && linkNow.current !== 'live') return send.current(input);
+    // Over a socket that is not there and with no memory, nothing waits: it is said as unsent.
+    if (next.held && linkNow.current !== 'live' && !memory.isKeeping()) return send.current(input);
     keep(next.held);
     return next.send.map(one => send.current(one)).every(Boolean);
   };
@@ -396,8 +402,14 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
       onLink: next => {
         setLink(next);
         linkNow.current = next.state;
+        clearTimeout(cutEnds.current);
+        const cut = cutAt.current ?? Date.now();
+        const isLate = Date.now() - cut >= HOLDS_MS;
+        cutAt.current = next.state === 'live' ? null : cut;
+        // A held Enter waits over a cut as long as what is typed does.
+        if (isLate || (next.state !== 'live' && !memory.isKeeping())) lose();
         if (next.state === 'live') return;
-        lose();
+        cutEnds.current = setTimeout(lose, Math.max(0, cut + HOLDS_MS - Date.now()));
         // The next hub says for itself.
         if (next.state === 'connecting') newline.current = null;
         if (next.state === 'connecting') setScrolledBack(false);
@@ -463,13 +475,18 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
         }
         else if (message.type === 'refused') setRefused(message.why);
       },
-      onUnsent: more => setUnsent(before => [...before, ...more]),
+      onUnsent: more => {
+        setUnsent(before => [...before, ...more]);
+        // Given up while the line is away: the Enter held behind it goes no more.
+        if (linkNow.current !== 'live') lose();
+      },
+      memory,
     });
     send.current = (input, name, settle) => {
       if (shut.current) return false;
       // Another computer's pane takes nothing from the moment its line is cut until a new socket has
-      // said that it takes typing, and drawn: nothing typed in between is kept or sent.
-      if (isRemote && linkNow.current !== 'live') return false;
+      // said that it takes typing, and drawn, unless that computer remembers what a page typed.
+      if (isRemote && linkNow.current !== 'live' && !memory.isKeeping()) return false;
       const isSent = socket.send(input, name, settle);
       if (isSent) setRefused(null);
       return isSent;
@@ -551,7 +568,8 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
       element.removeEventListener('touchstart', touch, true);
       element.removeEventListener('touchmove', drag, true);
       clearTimeout(turn);
-      socket.close();
+      clearTimeout(cutEnds.current);
+      socket.close(isDrawn.current);
       unfollow();
       hadKeys.current = !!host.current?.contains(document.activeElement);
       term.dispose();

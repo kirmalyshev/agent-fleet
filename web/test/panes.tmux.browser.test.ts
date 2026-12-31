@@ -8,7 +8,7 @@ import type {AddressInfo, Socket} from 'node:net';
 import {hostname, tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {chromium} from 'playwright';
+import {chromium, type Page} from 'playwright';
 
 const bin = process.env.AGENT_FLEET_BIN;
 const instance = `web${process.pid}`;
@@ -40,7 +40,7 @@ async function until(what: string, done: () => boolean | Promise<boolean>) {
   assert.fail(`never: ${what}`);
 }
 
-type Pane = {port: number; base: string; dir: string; got: string; pane: string; leadPane: string; leadGot: string; read: () => string; leadRead: () => string; answers: string; leadAnswers: string};
+type Pane = {port: number; base: string; dir: string; got: string; pane: string; leadPane: string; leadGot: string; read: () => string; leadRead: () => string; answers: string; leadAnswers: string; restart: () => Promise<void>};
 
 /** A hub of its own on a tmux server of its own, with a coordinator and a lead that write down what they read. */
 async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {}) {
@@ -73,11 +73,21 @@ async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {
 
     // The message field is off on a computer unless the fleet sets it (#2093).
     if (hasField) writeFileSync(join(dir, 'fleet.toml'), '[hub]\npane_message_field = true\n');
-    hub = spawn(bin!, ['--instance', instance, '--token-file', join(dir, 'token'), 'hub', '--listen', `127.0.0.1:${port}`], {
-      env: {PATH: process.env.PATH, HOME: dir, AGENT_FLEET_HOME: join(dir, 'fleet'), AGENT_FLEET_CONFIG_DIR: dir},
-      stdio: 'ignore',
-    });
-    await until('the hub answers', () => fetch(`${base}/board`, {headers: {authorization: 'Bearer good'}}).then(r => r.ok, () => false));
+    const start = () => {
+      hub = spawn(bin!, ['--instance', instance, '--token-file', join(dir, 'token'), 'hub', '--listen', `127.0.0.1:${port}`], {
+        env: {PATH: process.env.PATH, HOME: dir, AGENT_FLEET_HOME: join(dir, 'fleet'), AGENT_FLEET_CONFIG_DIR: dir},
+        stdio: 'ignore',
+      });
+      return until('the hub answers', () => fetch(`${base}/board`, {headers: {authorization: 'Bearer good'}}).then(r => r.ok, () => false));
+    };
+    await start();
+    /** Ends in order, as by its service, and the next one on the same log. */
+    const restart = async () => {
+      const ended = new Promise(done => hub!.once('exit', done));
+      hub!.kill('SIGTERM');
+      await ended;
+      await start();
+    };
     const host = hostname();
     const agent = `agent:${host}/s/coordinator`;
     const post = async (n: number, kind: string, id: string, type: string, data: object) => {
@@ -91,7 +101,7 @@ async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {
     await post(2, 'host', `host:${host}`, 'agent.up', {agent: lead, host, kind: 'claude', state: 'idle', pane: leadPane});
     await post(3, 'agent', lead, 'agent.role', {agent: lead, level: 'domain-lead'});
 
-    await run({port, base, dir, got, pane, leadPane, leadGot, read, leadRead, answers, leadAnswers});
+    await run({port, base, dir, got, pane, leadPane, leadGot, read, leadRead, answers, leadAnswers, restart});
   } finally {
     hub?.kill();
     try {
@@ -211,6 +221,7 @@ async function silentProxy(to: number) {
   return {
     base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     silence: () => open.filter(pair => pair.isSocket).forEach(pair => void (pair.isSilent = true)),
+    cut: () => open.filter(pair => pair.isSocket).forEach(pair => pair.ends.forEach(end => end.destroy())),
     close: () => {
       open.forEach(pair => pair.ends.forEach(end => end.destroy()));
       server.close();
@@ -218,42 +229,60 @@ async function silentProxy(to: number) {
   };
 }
 
-test('what is typed into a pane over a network gone silent is said to be unsent, and is not sent again', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
-  withPane(async ({port, read, answers}) => {
-    const proxy = await silentProxy(port);
-    const browser = await chromium.launch();
-    try {
-      const page = await (await browser.newContext({viewport: {width: 1440, height: 900}})).newPage();
-      await page.goto(`${proxy.base}/#tab=panes&token=good`);
-      const screen = page.locator('[data-pane] .xterm-rows');
-      await screen.getByText('ready').waitFor();
-      // This hub's fleet.toml says nothing of the message field: a computer has none (#2093).
-      assert.equal(await page.getByRole('textbox', {name: 'Message to the agent'}).count(), 0);
-      await page.locator('[data-pane]').click();
-      await page.keyboard.type('before');
-      await until('it was typed', () => read().endsWith('before'));
+/** A page of the pane behind a proxy, ready to be typed into. */
+async function behindProxy({port, read}: Pane, run: (page: Page, proxy: Awaited<ReturnType<typeof silentProxy>>) => Promise<void>) {
+  const proxy = await silentProxy(port);
+  const browser = await chromium.launch();
+  try {
+    const page = await (await browser.newContext({viewport: {width: 1440, height: 900}})).newPage();
+    await page.goto(`${proxy.base}/#tab=panes&token=good`);
+    await page.locator('[data-pane] .xterm-rows').getByText('ready').waitFor();
+    // This hub's fleet.toml says nothing of the message field: a computer has none (#2093).
+    assert.equal(await page.getByRole('textbox', {name: 'Message to the agent'}).count(), 0);
+    await page.locator('[data-pane]').click();
+    await page.keyboard.type('before');
+    await until('it was typed', () => read().endsWith('before'));
+    await run(page, proxy);
+  } finally {
+    await browser.close();
+    proxy.close();
+  }
+}
 
+test('what is typed into a pane over a network gone silent arrives over the next socket, once', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
+  withPane(it =>
+    behindProxy(it, async (page, proxy) => {
       proxy.silence();
       await page.keyboard.type('lost words');
       await page.keyboard.press('Enter');
-      const said = page.getByText('Not confirmed as sent');
-      const wasSaid = await said.waitFor({timeout: 10_000}).then(() => true, () => false);
-      assert.ok(
-        wasSaid,
-        `10 s after the network went silent the page says ${JSON.stringify(await page.getByText(/Typing goes to|Watching|Connect|Reconnect/).allTextContents())}, ` +
-          `its History button is ${(await page.getByRole('button', {name: 'History'}).isEnabled()) ? 'enabled' : 'disabled'}, ` +
-          `the pane read ${JSON.stringify(read().slice(answers.length))}, and nothing says that "lost words" did not arrive`,
-      );
-      assert.match((await said.textContent())!, /lost words\[Enter\]/);
-      // A new socket, a whole new screen, and it takes typing: what was lost is not among it.
-      await page.getByText('Typing goes to this pane').waitFor();
-      await screen.getByText('before').waitFor();
-      await page.locator('[data-pane]').click();
+      await until('it arrived', () => it.read().endsWith('lost words\r'));
       await page.keyboard.type('after');
-      await until('it was typed', () => read().endsWith('after'));
-      assert.equal(read().slice(answers.length), 'beforeafter');
-    } finally {
-      await browser.close();
-      proxy.close();
-    }
-  }));
+      await until('it was typed', () => it.read().endsWith('after'));
+      assert.equal(it.read().slice(it.answers.length), 'beforelost words\rafter');
+      assert.equal(await page.locator('[data-unsent]').count(), 0);
+    }),
+  ));
+
+test('600 keys typed while the line is cut, goes silent and the hub is restarted arrive whole, in order, once', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
+  withPane(it =>
+    behindProxy(it, async (page, proxy) => {
+      const words = Array.from({length: 120}, (_, i) => `${String(i).padStart(4, '0')} `).join('');
+      let isTyped = false;
+      const typing = page.keyboard.type(words, {delay: 15}).then(() => (isTyped = true));
+      const breaks = [proxy.cut, proxy.silence, it.restart];
+      let broken = 0;
+      while (!isTyped) {
+        await breaks[broken++ % breaks.length]();
+        // To where keys arrive again: a hub that ends while the line is silent cannot say its last
+        // word, and what has no answer is named then, not typed.
+        await new Promise(next => setTimeout(next, 100));
+        const arrived = it.read().length;
+        await until('keys arrive again', () => it.read().length > arrived);
+        await new Promise(next => setTimeout(next, 300));
+      }
+      await typing;
+      assert.ok(broken >= breaks.length, `${broken} breaks`);
+      await until('the last one arrived', () => it.read().endsWith(words.slice(-5)));
+      assert.deepEqual([it.read().slice(it.answers.length), await page.locator('[data-unsent]').allTextContents()], [`before${words}`, []]);
+    }),
+  ));

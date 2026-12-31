@@ -8,7 +8,8 @@ import {arrived} from './fakeHub.ts';
 import {fakeHub} from './harness.ts';
 
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
-const hub = fakeHub(path => (path === '/board' ? BOARD : path === '/board/panes' ? {panes: [seat]} : undefined));
+let seats: object[] = [seat];
+const hub = fakeHub(path => (path === '/board' ? BOARD : path === '/board/panes' ? {panes: seats} : undefined));
 
 const DESK = {viewport: {width: 1280, height: 900}};
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
@@ -17,19 +18,23 @@ const frame = (words: string) =>
   JSON.stringify({type: 'terminal.frame', width: 80, height: 24, bytes: Buffer.from(`\x1b[1;1H\x1b[2K${words}`).toString('base64')});
 
 /** The panes with a socket played here: each one's messages, and `isSilent` for a network gone under it. */
-async function open(page: Page, {answers}: {answers: boolean}) {
-  const sockets: {said: {type: string; n?: number; text?: string}[]; isSilent: boolean}[] = [];
+async function open(page: Page, {answers, remembers = false, isFar = false}: {answers: boolean; remembers?: boolean; isFar?: boolean}) {
+  const sockets: {said: {type: string; n?: number; text?: string}[]; isSilent: boolean; end: () => void}[] = [];
   await page.routeWebSocket(/\/board\/pane\?/, (route: WebSocketRoute) => {
-    const socket = {said: [] as (typeof sockets)[number]['said'], isSilent: false};
+    const socket = {said: [] as (typeof sockets)[number]['said'], isSilent: false, end: () => void route.close()};
     sockets.push(socket);
     route.onMessage(data => {
       const message = JSON.parse(String(data));
       socket.said.push(message);
       if (socket.isSilent || !answers) return;
-      if (message.type === 'probe') route.send(JSON.stringify({type: 'probed', n: message.n}));
+      if (message.type === 'name') route.send(JSON.stringify({type: 'named', on: true, known: sockets.length > 1}));
+      else if (message.type === 'probe') route.send(JSON.stringify({type: 'probed', n: message.n}));
       else if (message.n) route.send(JSON.stringify({type: 'typed', n: message.n}));
     });
+    if (isFar) route.send(JSON.stringify({type: 'machine', host: 'attic', typing: false, why: 'Not yet.'}));
     if (answers) route.send(JSON.stringify({type: 'answers'}));
+    if (isFar) route.send(JSON.stringify({type: 'machine', host: 'attic', typing: true}));
+    if (remembers) for (const said of [{type: 'remembers'}, {type: 'beat', at: 5000}]) route.send(JSON.stringify(said));
     route.send(frame(`screen ${sockets.length}`));
   });
   await page.reload();
@@ -103,4 +108,62 @@ test('with a hub that does not say it answers, the page does as before', () =>
     assert.deepEqual(sockets[0].said, [{type: 'text', text: 'a'}]);
     assert.equal(sockets.length, 1);
     assert.equal(await notice(page).count(), 0);
+  }));
+
+const letters = (socket: {said: {type: string; text?: string}[]}) => socket.said.filter(m => m.type === 'text').map(m => m.text).join('');
+
+for (const isFar of [false, true])
+  test(`what is typed while the line ${isFar ? 'to another computer ' : ''}is cut goes over the next socket, with today's words meanwhile (#2879)`, () => {
+    if (isFar) seats = [{...seat, host: 'attic', remote: true}];
+    return hub
+      .open('#tab=kanban&token=good', DESK, async page => {
+        const sockets = await open(page, {answers: true, remembers: true, isFar});
+        await typing(page);
+        await page.keyboard.type('ab');
+        await arrived(sockets[0].said, 3);
+        sockets[0].isSilent = true;
+        await page.keyboard.type('c');
+        await arrived(sockets[0].said, 4);
+        sockets[0].end();
+        await page.getByText('Connection lost. Reconnecting.').waitFor();
+        await page.keyboard.type('de');
+        await page.getByText('screen 2').waitFor();
+        await arrived(sockets[1].said, 4);
+        assert.equal(letters(sockets[1]), 'cde');
+        assert.equal(await notice(page).count(), 0);
+      })
+      .finally(() => void (seats = [seat]));
+  });
+
+test('a terminal made anew as the page turns light goes on with what was typed (#2879)', () =>
+  hub.open('#tab=kanban&token=good', {...DESK, colorScheme: 'dark'}, async page => {
+    const sockets = await open(page, {answers: true, remembers: true});
+    await typing(page);
+    sockets[0].isSilent = true;
+    await page.keyboard.type('ab');
+    await arrived(sockets[0].said, 3);
+    await page.emulateMedia({colorScheme: 'light'});
+    await page.getByText('screen 2').waitFor();
+    await arrived(sockets[1].said, 3);
+    assert.equal(letters(sockets[1]), 'ab');
+    assert.equal(sockets[1].said[0].type, 'name');
+    assert.equal(await notice(page).count(), 0);
+  }));
+
+test('what is kept for 60 s is said unsent, and never typed (#2879)', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const sockets = await open(page, {answers: true, remembers: true});
+    await typing(page);
+    await seen(page, 'hidden');
+    sockets[0].end();
+    await page.getByText('Connection lost. Reconnecting.').waitFor();
+    await page.keyboard.type('rm');
+    await page.waitForTimeout(100);
+    assert.equal(await notice(page).count(), 0);
+    await page.clock.runFor(60_000);
+    await notice(page).getByText('Not confirmed as sent: rm. Check the pane before you type it again.').waitFor();
+    await seen(page, 'visible');
+    await page.getByText('screen 2').waitFor();
+    await page.waitForTimeout(300);
+    assert.equal(letters(sockets[1]), '');
   }));
