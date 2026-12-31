@@ -25,6 +25,22 @@ test('one item a path by its newest record; one not written for two days is gone
   assert.deepEqual(items.map(i => [i.path, i.where, i.bytes, i.since]), [['/a', 'yours', 7, new Date(NOW - 30 * 3_600_000).toISOString()]]);
 });
 
+test('many small loose files are one line, counted and added up over the hosts, with nothing to decide', () => {
+  const fleetOf = {state: {agents: {}, worktrees: {'studio:/tmp': {}}}, worktree_of: {}} as unknown as Fleet;
+  const items = keptItems([
+    record('/tmp', '496_small_files_and_folders_left_loose', 1, 1e8), {...record('/private/tmp', '12_small_files_and_folders_left_loose', 1, 2e6), host: 'mini'},
+    record('/tmp/large', 'nothing_marks_it_as_an_agent_s_work', 1, 5e7), record('/tmp/both', 'holds_files_beside_its_clones_and_worktrees', 1, 3e7),
+  ], fleetOf, NOW);
+  assert.ok(items.every(i => i.where === 'left' && i.look === undefined && i.canDecide === false));
+  assert.deepEqual(byReason(items).map(r => [r.why, r.count, r.items.length, r.bytes]), [
+    ['Small files and folders left loose in a temp folder', 508, 2, 102e6],
+    ['Loose in a temp folder, with no git clone or worktree in it', 1, 1, 5e7],
+    ['Other files lie beside its git clones and worktrees', 1, 1, 3e7],
+  ]);
+  // A count of commits is no count of things.
+  assert.equal(keptItems([record('/w', '138_commits_on_no_branch')], fleet, NOW)[0].count, undefined);
+});
+
 test('an unmeasured size is unknown, never 0', () => {
   const items = keptItems([record('/a', 'dirty', 1, 0), record('/b', 'dirty', 1), record('/c', 'dirty', 1, 3e9)], fleet, NOW);
   assert.deepEqual(items.map(i => i.bytes), [3e9, undefined, undefined]);

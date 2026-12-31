@@ -3,7 +3,7 @@ import type {Kept} from '../src/kept.ts';
 
 const REASONS: [string, number][] = [
   ['written_in_the_last_4_days', 149], ['files_git_cannot_judge_written_under_24_h_ago', 102],
-  ['nothing_marks_it_as_an_agent_s_work', 51], ['dirty', 14], ['has_ignored_files', 14],
+  ['nothing_marks_it_as_an_agent_s_work', 50], ['496_small_files_and_folders_left_loose', 1], ['dirty', 14], ['has_ignored_files', 14],
   ['its_session_is_live', 12], ['unpushed', 5], ['in_use', 5], ['in_use_by_pid', 3],
   ['git_status_porcelain_untracked_files_normal_igno', 3], ['unproven_no_such_file_or_directory_os_error_2', 10],
   ['idle_too_short_goes_at_2026_12_24_09_28_utc', 6], ['down_only_2h19m', 3], ['down_only_44m20s', 2],

@@ -30,7 +30,10 @@ const Size = ({item}: {item: Item}) => (
   </StackItem>
 );
 
-const Age = ({item, now}: {item: Item; now: number}) => <Dim>{`${item.host} · kept at least ${age(now - Date.parse(item.since))}`}</Dim>;
+// Of many files in one record, none is known to have stayed that long.
+const Age = ({item, now}: {item: Item; now: number}) => (
+  <Dim>{`${item.host} · ${item.count ? `${item.count} small files and folders` : `kept at least ${age(now - Date.parse(item.since))}`}`}</Dim>
+);
 
 const Row = ({item, now}: {item: Item; now: number}) => (
   <VStack gap={1}>
@@ -102,7 +105,7 @@ function Line({reason, now}: {reason: Reason; now: number}) {
       onOpenChange={setOpen}
       trigger={
         <VStack gap={0.5} hAlign="start">
-          <Text weight="semibold" wordBreak="break-word">{`${reason.why}: ${reason.items.length}, ${sized(reason, reason.items.length)}`}</Text>
+          <Text weight="semibold" wordBreak="break-word">{`${reason.why}: ${reason.count}, ${sized(reason, reason.items.length)}`}</Text>
           <Dim>{reason.waits}</Dim>
         </VStack>
       }>

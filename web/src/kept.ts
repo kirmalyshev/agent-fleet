@@ -7,6 +7,8 @@ export type Kept = {at: string; first?: string | null; host: string; path: strin
 export type Where = 'yours' | 'later' | 'left';
 export type Item = {
   key: string; host: string; path: string;
+  /** How many things this one record is of, where it is of more than one. */
+  count?: number;
   /** Absent where the sweep did not measure it. */
   bytes?: number;
   /** When the state first and last held a record of this path. */
@@ -19,7 +21,7 @@ export type Item = {
   look?: string;
   canDecide?: boolean;
 };
-export type Reason = {why: string; waits: string; items: Item[]; bytes: number; unknown: number};
+export type Reason = {why: string; waits: string; items: Item[]; count: number; bytes: number; unknown: number};
 
 /** A kept item is written again every day it is still kept; an older record is of one that went. */
 const FRESH_MS = 48 * 3_600_000;
@@ -46,9 +48,11 @@ const RULES: Rule[] = [
   [/unreadable_(?!.*prs)/, 'left', 'Something in it cannot be read', 'It stays until someone can read it'],
   [/^git_/, 'left', 'A git command failed in it', 'It stays while git fails there'],
   [/leaked_pids/, 'left', 'A process left behind still holds it', 'The host log says why it was not stopped'],
-  [/nothing_marks_it/, 'left', 'Nothing marks it as an agent’s work', 'The sweep removes only what it can tie to an agent'],
+  [/small_files_and_folders_left_loose$/, 'left', 'Small files and folders left loose in a temp folder', 'Nothing proves whose they are, so cleanup leaves them. To see them, look in that folder on the host'],
+  [/nothing_marks_it/, 'left', 'Loose in a temp folder, with no git clone or worktree in it', 'Nothing proves whose it is, so cleanup leaves it'],
+  [/^holds_files_beside/, 'left', 'Other files lie beside its git clones and worktrees', 'Cleanup can prove only the clones and worktrees, so it leaves the whole folder until the other files are moved out'],
   [/person_keeps/, 'left', 'A person keeps it: it holds a “keep”', 'Until the “keep” is removed'],
-  [/^written_in_the_last/, 'left', 'Written in the last 4 days', 'After 4 quiet days it goes only if something marks it as an agent’s work'],
+  [/^written_in_the_last/, 'left', 'Written in the last 4 days', 'After 4 quiet days it goes only if cleanup can prove that nothing is lost with it'],
   // An agent is up: its work is its own, not yet anyone's to decide.
   [/^agent_|is_up_in|live_agent_uses/, 'later', 'An agent is up in it', 'Goes after the agent ends, if nothing in it is unique'],
   [/agent_is_up_or_unproven/, 'later', 'Its agent is up, or not proven gone', 'Goes after the agent is proven gone, if nothing in it is unique'],
@@ -67,6 +71,9 @@ const RULES: Rule[] = [
   [/patch_cannot_carry/, 'yours', 'Work a patch cannot carry', '', 'status --short'],
   [/^unproven/, 'left', 'The sweep could not prove it is safe to remove', 'It stays until the proof can be read'],
 ];
+
+/** `496_small_files_…` is one record of 496. The counts in other reasons are of commits. */
+const countIn = (code: string) => Number(/^(\d+)_small_files_and_folders_left_loose$/.exec(code)?.[1]) || undefined;
 
 const quoted = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`;
 
@@ -96,7 +103,7 @@ export function keptItems(kept: Kept[], fleet: Fleet, now = Date.now()): Item[] 
       let {where, why, waits, look} = ruled(last.reason);
       if (where === 'yours' && up.has(key)) ({where, why, waits, look} = {...ruled('is_up_in')});
       return {
-        key, host: last.host, path: last.path, bytes: last.bytes || undefined, since, at: last.at, where, why, waits,
+        key, host: last.host, path: last.path, count: countIn(last.reason), bytes: last.bytes || undefined, since, at: last.at, where, why, waits,
         look: look && `git -C ${quoted(last.path)} ${look}`,
         // `retire --decide` answers for uncommitted files in a tree; for commits there is none.
         canDecide: where === 'yours' && look === 'status --short' && key in fleet.state.worktrees,
@@ -115,11 +122,12 @@ export const total = (items: Item[]) => ({
 export function byReason(items: Item[]): Reason[] {
   const all = new Map<string, Reason>();
   for (const item of items) {
-    const reason = all.get(item.why) ?? {why: item.why, waits: item.waits, items: [], bytes: 0, unknown: 0};
+    const reason = all.get(item.why) ?? {why: item.why, waits: item.waits, items: [], count: 0, bytes: 0, unknown: 0};
     reason.items.push(item);
+    reason.count += item.count ?? 1;
     reason.bytes += item.bytes ?? 0;
     reason.unknown += item.bytes === undefined ? 1 : 0;
     all.set(item.why, reason);
   }
-  return [...all.values()].sort((a, b) => b.bytes - a.bytes || b.items.length - a.items.length);
+  return [...all.values()].sort((a, b) => b.bytes - a.bytes || b.count - a.count);
 }

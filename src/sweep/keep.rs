@@ -39,6 +39,8 @@ pub struct Keep {
     fixed: Option<Box<str>>,
     /// `stable` once a removal failed on it.
     failed: Option<Box<str>>,
+    /// It lies loose in a temp folder and nothing says whose it is: many small ones are one line.
+    loose: bool,
     /// For `Unreadable`: the proof itself, without what is written around it. One path is one ask
     /// however the sweep reached it.
     unreadable: Option<Box<str>>,
@@ -52,8 +54,21 @@ impl Keep {
             stable: None,
             fixed: None,
             failed: None,
+            loose: false,
             unreadable: None,
         }
+    }
+
+    /// The same reason, of an entry lying loose in a temp folder.
+    pub(crate) fn loose(self) -> Self {
+        Keep {
+            loose: true,
+            ..self
+        }
+    }
+
+    pub(super) fn is_loose(&self) -> bool {
+        self.loose
     }
 
     pub fn quiet(text: impl Into<String>) -> Self {
