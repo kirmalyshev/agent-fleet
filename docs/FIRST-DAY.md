@@ -69,8 +69,9 @@ cleanup, starting agents. These come to you:
 - losing work that exists nowhere else;
 - a new goal, and the end of one;
 - what your users see and what to build, unless your own rules leave it to the leads;
-- a merge or a release to your users, unless the repository's rules say who does it. What holds
-  the agents to this for a merge is in [step 3](#3-give-the-coordinator-the-first-task).
+- a merge or a release to your users, unless you or the repository's rules leave it to the leads.
+  What holds the agents to this for a merge is in
+  [step 3](#3-give-the-coordinator-the-first-task).
 
 ## What to prepare
 
@@ -110,11 +111,14 @@ decide. For example:
 > Update the services page: add three packages with the prices from prices.md. Do not change the
 > design. Show me the text and the page before anything is merged or published. Ask me and wait.
 
-Say the last two sentences whenever you want to see the work first. The agents are told to ask you
-before a merge where the repository's rules do not say who does it. That is an instruction to them:
-no program holds them to it unless the repository's settings ask for your yes. So without those two
-sentences a change may be merged into your repository after an agent's review, without asking you.
-If merging publishes your site, that puts it online.
+Say the last two sentences whenever you want to see the work first. Setup asked who says yes to a
+merge. With **Ask me every time**, which it takes when you do not choose, the fleet does not merge
+without your yes to that exact version. With **Ask me about what a user sees**, the leads judge
+which change that is. With **Leads decide**, a change may be merged into your repository after an
+agent's review and the repository's checks, without asking you; if merging publishes your site, that
+puts it online. A program holds the agents to your choice on GitHub only; elsewhere they are told
+it. A fleet set up before setup asked has no choice made: there the agents are told to ask you where
+the repository's rules do not say who merges.
 
 ### 4. Answer in the Inbox
 
@@ -122,8 +126,8 @@ When a question needs you, it appears in **Inbox**. It often comes with answers 
 a recommendation. You do not have to watch the agents work.
 
 The leads also ask each other. A goal's page on the board shows those questions, and **Answer it
-yourself** lets you step in. Its **Rules** button shows who decides what for that project. The screen only shows; it
-changes nothing.
+yourself** lets you step in. Its **Rules** button shows who decides what for that project;
+**Change**, on the rows that have it, says who does from then on, you or a lead.
 
 ### 5. Accept the result, then give a second task
 
