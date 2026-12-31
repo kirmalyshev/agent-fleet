@@ -2339,14 +2339,12 @@ fn may_run_on(why: &str) -> String {
     )
 }
 
-/// Why the pane of `old`, which somebody opened by hand, is not to be closed for what may stand in
-/// its prompt line (#3075). An agent in a turn or with a shell in the background is no reason: it
-/// handed itself over. One the log has as down may still sit in its pane, by a program not known.
-/// ponytail: a person's own pane only; every other one is #3085.
+/// Why the pane of `old` is not to be closed for what may stand in its prompt line (#3075, #3085).
+/// An agent in a turn or with a shell in the background is no reason: it handed itself over. One
+/// the log has as down may still sit in its pane, by a program not known. A program whose prompt
+/// line the fleet cannot read at all keeps only a pane somebody opened by hand: the fleet's own
+/// would never close.
 async fn unsent(host: &Host, state: &State, old: &Spawn) -> Option<&'static str> {
-    if !old.adopted {
-        return None;
-    }
     let up = state.agents.get(&old.request.agent);
     let landed = || old.result().and_then(|r| r.pane.as_deref());
     let pane = up.and_then(|a| a.pane.as_deref()).or_else(landed)?;
@@ -2354,11 +2352,14 @@ async fn unsent(host: &Host, state: &State, old: &Spawn) -> Option<&'static str>
         return None;
     }
     let kind = up.and_then(|a| a.kind.as_deref());
+    if !old.adopted && kind.is_some_and(|k| !crate::program::screen::box_reader(k)) {
+        return None;
+    }
     crate::retire::unsent_in(&host.cfg.mux, kind, pane).await
 }
 
 /// What a handoff's report says when the old pane was not closed: a forced handover held back at
-/// the close (#2506), or a person's own pane with a draft in it (#3075).
+/// the close (#2506), or a pane that may hold a draft (#3075, #3085).
 fn held_open(old: &str, why: &str) -> String {
     format!(
         " The old agent's pane was left open: {why}. Once nothing in it is wanted, \
@@ -2374,8 +2375,10 @@ fn not_proved(why: &str) -> String {
 /// How long a kept pane waits before its end is asked about again.
 const KEPT_AGAIN: Duration = Duration::from_secs(300);
 
-/// Closes each pane a handoff left up whose session is proved ended by now. Which those are is
-/// kept in this process alone: after a restart the old pane stays until `retire --pane-only`.
+/// Closes each pane a handoff left up whose session is proved ended, and whose prompt line holds
+/// nothing unsent, by now. Which those are is kept in this process alone: after a restart
+/// [`Host::handoffs_left`] asks once more of an old agent that is still up, else the pane stays
+/// until `retire --pane-only`.
 pub(crate) async fn close_kept(host: &Host, state: &State) {
     let due: Vec<String> = host
         .kept_panes
@@ -2655,6 +2658,8 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
         let mut left_open = false;
         // Why a session of the old agent may run on, outside its pane.
         let mut still = None;
+        // The fleet's own pane stays for what its prompt line may hold: asked again later.
+        let mut drafted = false;
         // Why a plain agent's old session was closed without proof that nothing of it runs on.
         let mut unproved = None;
         let old_agent = view
@@ -2707,6 +2712,7 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     {
                         eprintln!("agent-fleet host: {old_agent}'s pane stays open: {why}");
                         held_back = Some(why.into());
+                        drafted = !old.adopted;
                     }
                     // What the program moved out of the old pane goes first: closing the pane
                     // does not end it, and it would go on beside the replacement.
@@ -2737,6 +2743,18 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     {
                         eprintln!("agent-fleet host: {old_agent}'s pane stays open: {why}");
                         held_back = Some(why.into());
+                        drafted = !old.adopted;
+                    }
+                    // A forced handover keeps none: `close_kept` does not ask what it asks.
+                    if drafted
+                        && !forced
+                        && let Some(v) = &view
+                        && let Some((id, _)) = v.state.spawn_entry_of(&r.agent)
+                    {
+                        host.kept_panes.lock().unwrap().insert(id.into(), None);
+                        held_back = held_back.map(|why| {
+                            format!("{why}. The host closes it once that line is empty")
+                        });
                     }
                     for _ in 0..3 {
                         if still.is_some() || held_back.is_some() {
@@ -3820,6 +3838,17 @@ pub(crate) mod tests {
                             json!({"result": {"type": "pane_read", "read": {"text": READY_BOX}}});
                         // herdr names a shell for every live pane; pid 1 holds no session.
                         let shell = json!({"result": {"process_info": {"shell_pid": 1}}});
+                        // A styled read draws the box's suggestion dim, so it is no draft.
+                        let styled = req["params"]["format"] == "ansi";
+                        let blank = match styled {
+                            true => {
+                                let dim = READY_BOX
+                                    .replace("Try \"", "\x1b[2mTry \"")
+                                    .replace("?\"", "?\"\x1b[0m");
+                                json!({"result": {"type": "pane_read", "read": {"text": dim}}})
+                            }
+                            false => blank,
+                        };
                         let q = sc.entry(m.clone()).or_insert_with(|| {
                             vec![if m == "pane.read" || m == "agent.read" {
                                 blank
@@ -5612,6 +5641,18 @@ profile = "devin"
         .re(&asked.id)
         .into_event();
         [asked, answered]
+    }
+
+    /// The replaced agent, up in its pane: its program says how its prompt line is read.
+    fn up_claude(agent: &str) -> Event {
+        let up = Known::AgentUp(AgentUp {
+            agent: agent.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some("w9:p1".into()),
+        });
+        Envelope::new(host_actor(), "p", up).into_event()
     }
 
     fn task_assign(agent: &str, task: &str) -> Envelope<Known> {
@@ -8013,6 +8054,10 @@ profile = "devin"
         r.name = "s-7".into();
         r.agent = "agent:h/s/s-7".into();
         let mut state = State::default();
+        // Up in the log the close is decided by, not in the state the start is run from.
+        let up = up_claude("agent:h/s/dv-7");
+        write_replayed(&host, &up).await;
+        host.replica.lock().unwrap().append(&up).unwrap();
         for e in spawned_old("agent:h/s/dv-7") {
             write_replayed(&host, &e).await;
             state.apply(&e);
@@ -8374,7 +8419,8 @@ profile = "devin"
         r.replaces = Some(old.into());
         r.name = "dv-7-2".into();
         r.agent = "agent:h/s/dv-7-2".into();
-        let old_spawn = spawned_old(old);
+        let [spawned, spawn_ok] = spawned_old(old);
+        let old_spawn = [spawned, spawn_ok, up_claude(old)];
         let asked =
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
         let answered = replacement_answered(&asked, &r);
@@ -8443,7 +8489,7 @@ profile = "devin"
                 let up = crate::event::AgentUp {
                     agent: agent.into(),
                     host: "h".into(),
-                    kind: None,
+                    kind: Some("claude".into()),
                     state: crate::event::AgentState::Idle,
                     pane: None,
                 };
@@ -8493,10 +8539,11 @@ profile = "devin"
         }
     }
 
-    /// #3075: the pane somebody opened by hand is not closed over a draft, nor where none can be
-    /// ruled out, and no later pass closes it either. A spawned agent's closes as before.
+    /// #3075, #3085: a handoff closes no pane over a draft, nor where none can be ruled out. The
+    /// pane somebody opened by hand then stays until it is retired; a spawned agent's is closed by
+    /// a later pass, once its prompt line is empty.
     #[tokio::test]
-    async fn a_taken_in_agents_pane_stays_open_over_an_unsent_draft() {
+    async fn a_handoff_leaves_the_old_pane_open_over_an_unsent_draft() {
         let rule = "─".repeat(20);
         let screen = |typed: &str| pane_read(&format!("{rule}\n❯ {typed}\n{rule}\n"));
         let draft = || screen("half a sentence");
@@ -8516,9 +8563,25 @@ profile = "devin"
             // The log has it down while its pane lives: by a program nobody can name.
             ("down", draft(), unread),
             ("down and gone", gone(), None),
-            ("spawned", draft(), None),
+            ("spawned", draft(), unsent),
+            ("spawned", err("internal"), unread),
+            ("spawned", screen(""), None),
+            // What the program offers in an empty prompt line, drawn dim.
+            (
+                "spawned",
+                screen("\x1b[2mTry \"fix the tests\"\x1b[0m"),
+                None,
+            ),
+            // A program whose prompt line the fleet cannot read: only a person's own pane stays.
+            ("spawned grok", draft(), None),
+            ("taken in grok", draft(), unread),
         ] {
-            let adopted = case != "spawned";
+            let adopted = !case.starts_with("spawned");
+            let kind = if case.ends_with("grok") {
+                "grok"
+            } else {
+                "claude"
+            };
             let dir = tempfile::tempdir().unwrap();
             let got = match case {
                 "down and gone" => gone(),
@@ -8538,7 +8601,7 @@ profile = "devin"
                 Known::AgentUp(AgentUp {
                     agent: agent.into(),
                     host: "h".into(),
-                    kind: Some("claude".into()),
+                    kind: Some(kind.into()),
                     // It ran `handoff` itself, so it is in a turn.
                     state: AgentState::Working,
                     pane: Some(pane.into()),
@@ -8625,9 +8688,13 @@ profile = "devin"
             let closed = || called_for("pane.close");
             let to_close = why.is_none() && case != "down and gone";
             assert_eq!(closed(), to_close, "{case} {why:?}: {:?}", stub.calls());
-            assert_eq!(called_for("agent.read"), adopted, "{case}");
+            assert_eq!(called_for("agent.read"), case != "spawned grok", "{case}");
             // The workspace is the fleet's only where the fleet made it.
-            assert_eq!(called_for("workspace.close"), !adopted, "{case}");
+            assert_eq!(
+                called_for("workspace.close"),
+                to_close && !adopted,
+                "{case}"
+            );
             let logged = host.replica.lock().unwrap().all().unwrap();
             let said: Vec<&str> = (logged.iter())
                 .filter_map(|e| match &e.body {
@@ -8640,17 +8707,39 @@ profile = "devin"
                 continue;
             };
             let way = format!("agent-fleet retire {called} --pane-only");
-            let told = |t: &&str| t.contains(why) && t.contains(&way);
+            let told = |t: &&str| {
+                t.contains(why)
+                    && t.contains(&way)
+                    && t.contains("once that line is empty") != adopted
+            };
             assert!(
                 said.iter().any(told),
                 "{case}: its lead hears {why:?}: {said:?}"
             );
-            assert!(host.kept_panes.lock().unwrap().is_empty());
+            // A person's own pane is never closed by the fleet later; its own is.
+            let kept = host.kept_panes.lock().unwrap().len();
+            assert_eq!(kept, usize::from(!adopted), "{case}");
             let state = host.client.state().await.unwrap();
             close_kept(&host, &state).await;
             host.handoffs_left(&state).await;
             host.successions(&state, &mut Default::default()).await;
             assert!(!closed(), "a later pass closed it: {:?}", stub.calls());
+            if !adopted {
+                let empty = vec![screen("")];
+                stub.script
+                    .lock()
+                    .unwrap()
+                    .insert("agent.read".into(), empty);
+                // Due again, without the wait.
+                host.kept_panes
+                    .lock()
+                    .unwrap()
+                    .values_mut()
+                    .for_each(|tried| *tried = None);
+                close_kept(&host, &state).await;
+                assert!(closed(), "{case}: {:?}", stub.calls());
+                assert!(host.kept_panes.lock().unwrap().is_empty());
+            }
         }
     }
 
@@ -8863,7 +8952,8 @@ profile = "devin"
         r.replaces = Some(old.into());
         r.name = "dv-7-2".into();
         r.agent = "agent:h/s/dv-7-2".into();
-        let old_spawn = spawned_old(old);
+        let [spawned, spawn_ok] = spawned_old(old);
+        let old_spawn = [spawned, spawn_ok, up_claude(old)];
         let asked =
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
         let answered = replacement_answered(&asked, &r);
@@ -9228,7 +9318,8 @@ profile = "devin"
         let old = "agent:h/s/dv-7";
         let task = "task:r/7";
         let t0 = Utc::now();
-        let mut old_spawn = spawned_old(old);
+        let [spawned, spawn_ok] = spawned_old(old);
+        let mut old_spawn = [spawned, spawn_ok, up_claude(old)];
         old_spawn[0].ts = t0;
         old_spawn[1].ts = t0 + chrono::Duration::seconds(1);
         let mut r = req(None);
@@ -9770,7 +9861,8 @@ profile = "devin"
         .into_event();
         // The hub has the finish; the host's view still shows the task owned.
         let hub_store = Store::open(&dir.path().join("hub.db")).unwrap();
-        let old_spawn = spawned_old(old);
+        let [spawned, spawn_ok] = spawned_old(old);
+        let old_spawn = [spawned, spawn_ok, up_claude(old)];
         for e in &old_spawn {
             hub_store.append(e).unwrap();
         }

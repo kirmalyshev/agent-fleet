@@ -744,7 +744,14 @@ are of the project the goal is in now.
   as before, and the tell names what was not proved and why. A session that did not move ends with
   its pane. The replaced agent's pane and workspace are
   closed only when its start is verified and every task moved, so review tells and FIX requests
-  go to the right agent. A pane or workspace already gone counts closed — herdr removes a
+  go to the right agent. The pane stays open, too, while its prompt line holds text that was not
+  sent, or its screen cannot be read; a suggestion the program draws there is no text, and an
+  agent in a turn or with a background shell is no reason (#3075, #3085). The tell says why and
+  names `retire <old> --pane-only`. The host asks the line again on a later pass and closes the
+  pane once it is empty (a host restart forgets that, and asks once more only while the old agent
+  is up). It does not do so for the pane of an agent started by hand, which stays until it is
+  retired, nor for a forced handover's. A program whose prompt line the fleet cannot read at all
+  keeps only the pane of an agent started by hand. A pane or workspace already gone counts closed — herdr removes a
   workspace when its last pane goes, so its `*_not_found` answer is the goal met (#699). Only
   the call's own gone codes count — `pane_not_found`/`terminal_not_found` on a pane close,
   `workspace_not_found` on a workspace close; another refusal is a real failure. A workspace's

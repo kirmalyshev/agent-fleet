@@ -886,7 +886,8 @@ pub(crate) enum Cmd {
     },
     /// Hand an agent's issue, branch and existing worktree to a new agent of `--to`
     /// (default: its profile's fallback; a domain lead whose profile has none keeps its own),
-    /// then close the replaced agent's pane and workspace. `--dry-run` only says what it would do.
+    /// then close the replaced agent's pane and workspace, not while its prompt line holds unsent
+    /// text. `--dry-run` only says what it would do.
     Handoff {
         /// The agent: a name or full id with a spawn record.
         agent: String,
