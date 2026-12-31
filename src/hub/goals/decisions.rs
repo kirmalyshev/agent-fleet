@@ -105,7 +105,7 @@ struct Notes {
 }
 
 #[derive(Serialize)]
-struct Decisions {
+pub(super) struct Decisions {
     project: String,
     #[serde(rename = "chatSince", skip_serializing_if = "Option::is_none")]
     chat_since: Option<DateTime<Utc>>,
@@ -369,7 +369,7 @@ fn open(state: &State, project: &str) -> Vec<Open> {
 
 /// The decisions page of `project`; `leads`: the answers of leads to their teams instead of the
 /// person's decisions.
-fn page(state: &State, book: &Book, project: &str, leads: bool) -> Decisions {
+pub(super) fn page(state: &State, book: &Book, project: &str, leads: bool) -> Decisions {
     let read = Read::new(state, book);
     let all = read.entries(|_, _| true);
     let chat_since = (all.iter())

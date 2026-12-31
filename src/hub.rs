@@ -722,6 +722,7 @@ impl Hub {
                 duplicate: true,
             });
         }
+        self.keeps_from_now_on(&mut e);
         let raw_event = e.clone().into_event();
         if let Some(why) = self
             .state
@@ -1146,6 +1147,24 @@ impl Hub {
         }
         Ok(None)
     }
+    /// #2584: a note that corrects or changes one that holds from now on holds so too, flag or
+    /// no flag: a forgotten one takes no standing word off the open list.
+    fn keeps_from_now_on(&self, e: &mut event::Envelope<Known>) {
+        let Known::DecisionNoted(d) = &mut e.body else {
+            return;
+        };
+        let Ok(book) = self.book.read() else {
+            return;
+        };
+        let held = |id: &Option<String>| {
+            let old = id.as_ref().and_then(|id| book.entries.get(id));
+            old.is_some_and(|e| e.holds == Some(true))
+        };
+        if held(&d.corrects) || held(&d.changes) {
+            d.standing = Some(true);
+        }
+    }
+
     /// The board's human channel: the operator answers an open Inbox question, or changes an
     /// answer already given — the asker gets a fresh `msg.sent` that says it replaces the old
     /// one. Appends the doorbell to the asker and `ask.answered` naming it in one transaction,

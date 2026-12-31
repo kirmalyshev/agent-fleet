@@ -2472,7 +2472,7 @@ touched it. When the answer came
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. With
 `--from-now-on` (also on `goal decide`) it is marked as holding from now on, and only such notes,
 and those written before the mark, stand open under **What you told your leads** on the Goals
-page; the rest are under **All notes**. When
+page; the rest are under **All notes**. A note that corrects or changes a marked one is marked too. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a new
 goal, a merge, a deploy, money, deleting, sending outside, access or a login, personal or

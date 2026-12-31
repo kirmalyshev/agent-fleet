@@ -1491,6 +1491,18 @@ fn an_answer_to_one_case_is_among_all_the_notes_and_does_not_stand_open() {
     assert_eq!(board["notedAll"], 3);
     assert_eq!(open.len(), 2, "{open:?}");
     assert!(open.contains(&"from now on") && open.contains(&"old"));
+    // The mark hides it nowhere else: the decisions page and `agent-fleet decisions` have it.
+    let book = h.book.get().unwrap();
+    let page = super::super::decisions::page(&h.state, book, "project:p", false);
+    let page = serde_json::to_value(page).unwrap();
+    assert!(page["groups"].to_string().contains("this once"), "{page}");
+    let sought = crate::state::decisions::search::Sought {
+        words: "this once",
+        all: true,
+        ..Default::default()
+    };
+    let found = book.search(&h.state, &sought);
+    assert!(found.iter().any(|f| f.words == "this once"), "{found:?}");
     // Under "All notes" it is struck as any other, and stays there, struck.
     let id = (h.book.get().unwrap().entries.iter())
         .find(|(_, e)| e.words == "this once")
@@ -1502,4 +1514,42 @@ fn an_answer_to_one_case_is_among_all_the_notes_and_does_not_stand_open() {
     let all = serde_json::to_value(super::super::decisions::noted(&h.state, book)).unwrap();
     let line = (all.as_array().unwrap().iter()).find(|n| n["id"] == id.as_str());
     assert!(line.unwrap()["struck"].is_string(), "{all}");
+}
+
+/// #2584: the person's standing word stays open when its note is put right without the flag.
+#[test]
+fn a_note_that_takes_a_standing_ones_place_holds_from_now_on_too() {
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    h.take_book(state, Default::default(), None).unwrap();
+    let mut note = |words: &str, standing, corrects: Option<&str>, changes: Option<&str>| {
+        let body = Known::DecisionNoted(crate::event::DecisionNoted {
+            words: words.into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: corrects.map(Into::into),
+            changes: changes.map(Into::into),
+            standing: Some(standing),
+        });
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: LEAD.into(),
+        };
+        let e = Envelope::new(actor, "project:p", body);
+        let raw = serde_json::to_value(&e).unwrap();
+        h.submit_as(&raw, &crate::hub::Scope::Shared(Default::default()))
+            .unwrap();
+        let holds = h.book.get().unwrap().entries[&e.id].holds;
+        (e.id, holds)
+    };
+    let (first, _) = note("tabs", true, None, None);
+    let (fixed, holds) = note("tabs, four wide", false, Some(&first), None);
+    assert_eq!(holds, Some(true), "a correction");
+    let (_, holds) = note("spaces", false, None, Some(&fixed));
+    assert_eq!(holds, Some(true), "a change");
+    let (once, _) = note("today only", false, None, None);
+    let (_, holds) = note("tonight only", false, Some(&once), None);
+    assert_eq!(holds, Some(false), "one case stays one case");
 }
