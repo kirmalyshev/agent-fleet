@@ -380,7 +380,7 @@ fn rests(s: &State, agent: &str, now: DateTime<Utc>) -> Option<Rest> {
     match r.why {
         RestWhy::OwnJob => None,
         RestWhy::Held(_) => {
-            let held = crate::doctor::holds_of(s, agent)
+            let held = crate::doctor::holds_of(s, agent, now)
                 .find(|h| matches!(h, AgentHold::Wait(_) | AgentHold::Kept { .. }));
             Some(match held {
                 Some(h) => Rest {

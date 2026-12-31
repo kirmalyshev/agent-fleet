@@ -641,6 +641,8 @@ pub(crate) fn ended_keeps(
         keeps.retain(|k| match k {
             Keep::UnansweredTell => asked,
             Keep::Lead => !may,
+            // The word that it rests is of somebody above it, as the one who asks.
+            Keep::AtRest(_) => false,
             _ => true,
         });
     }
@@ -904,12 +906,12 @@ pub fn due(
         }
         let name = short(id);
         // Its lead keeps it at rest on purpose (#2576) and needs no ring about its own word.
-        if s.kept(id).is_some_and(|(_, b)| now < b.quiet_until()) {
+        if s.kept(id, now).is_some() {
             continue;
         }
         // With the moment the hold was set, never an age: the text must not change by itself,
         // or each pass would ring it again (#2446).
-        let held = holds_of(s, id).next().map(|h| match h.since() {
+        let held = holds_of(s, id, now).next().map(|h| match h.since() {
             Some(t) => format!("{} · since {}", h.text(), t.format("%-d %b %H:%MZ")),
             None => h.text(),
         });
@@ -3663,8 +3665,8 @@ mod tests {
         assert!(acts(&s, 25, Config::default()).is_empty());
         let late = acts(&s, 61, Config::default());
         assert!(
-            matches!(&late[..], [(_, Act::Ring { kind: "HELD", text, .. })]
-                if text.contains("kept for a trial")),
+            matches!(&late[..], [(_, Act::Ring { kind: "IDLE", text, .. })]
+                if !text.contains("kept for a trial")),
             "{late:?}"
         );
         kept.wake_at = None;
@@ -3673,9 +3675,66 @@ mod tests {
         assert!(acts(&s, week - 1, Config::default()).is_empty());
         let late = acts(&s, week, Config::default());
         assert!(
-            matches!(&late[..], [(_, Act::Ring { kind: "HELD", .. })]),
+            matches!(&late[..], [(_, Act::Ring { kind: "IDLE", .. })]),
             "a forgotten word hides nobody for ever: {late:?}"
         );
+    }
+
+    /// #2576: the cleanup by itself leaves an agent somebody above it keeps, up to the time it
+    /// named and no longer; what that lead asks for itself is not refused by it.
+    #[test]
+    fn an_agent_kept_at_rest_is_retired_only_after_the_named_time() {
+        let id = "agent:h/s/a";
+        let mut s = state();
+        spawned(&mut s, id);
+        let ended = crate::event::TaskState::Completed;
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test("p", "t", ended, Some(id.into()), t0()),
+        );
+        assert_eq!(acts(&s, 30, opted_in())[0].1, Act::RetireEnded);
+        s.blockers.insert(
+            "k1".into(),
+            crate::state::Blocker {
+                agent: Some(id.into()),
+                task: None,
+                what: "kept for a trial".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: Some(t0() + Duration::minutes(60)),
+                pid: None,
+                started: None,
+                by: "agent:h/s/lead".into(),
+                since: t0(),
+            },
+        );
+        assert!(acts(&s, 59, opted_in()).is_empty());
+        assert_eq!(acts(&s, 60, opted_in())[0].1, Act::RetireEnded);
+        let at = t0() + Duration::minutes(59);
+        let keeps = |by| ended_keeps(&s, id, &s.agents[id], at, by);
+        assert!(matches!(
+            keeps(None)[..],
+            [crate::recommend::Keep::AtRest(_)]
+        ));
+        assert!(keeps(Some("agent:h/s/lead")).is_empty());
+    }
+
+    /// #2576: an `IDLE` of the hub is remembered as one of a host: the host sends no second.
+    #[test]
+    fn an_idle_ring_of_the_hub_is_not_sent_again_by_the_host() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        assert_eq!(acts(&s, 25, Config::default()).len(), 1);
+        let ring: crate::event::Event = serde_json::from_value(serde_json::json!({
+            "id": "hub-ring", "v": 1, "ts": t0() + Duration::minutes(21),
+            "actor": {"kind": "hub", "id": "hub"}, "project": "p", "type": "msg.sent",
+            "data": {"to": "agent:h/s/lead", "kind": "IDLE", "ref": "agent:h/s/a", "text": "x"}
+        }))
+        .unwrap();
+        s.apply(&ring);
+        for min in [25, 120, 10_000] {
+            assert!(acts(&s, min, Config::default()).is_empty(), "at {min}");
+        }
     }
 
     /// #1069: a BLOCKED question the lead has answered (it told the agent since) is no hold:
@@ -3709,10 +3768,10 @@ mod tests {
                 since: t0(),
             },
         );
-        assert!(crate::doctor::held(&s, "agent:h/s/a").is_some());
+        assert!(crate::doctor::held(&s, "agent:h/s/a", t0()).is_some());
         s.lead_told
             .insert("agent:h/s/a".into(), t0() + Duration::minutes(5));
-        assert!(crate::doctor::held(&s, "agent:h/s/a").is_none());
+        assert!(crate::doctor::held(&s, "agent:h/s/a", t0()).is_none());
         // #1225: nor does its wake time delay the ring.
         let wake = Some(t0() + Duration::minutes(120));
         s.blockers.get_mut("b1").unwrap().wake_at = wake;

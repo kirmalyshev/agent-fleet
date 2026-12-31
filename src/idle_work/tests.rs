@@ -355,6 +355,42 @@ fn a_repository_no_lead_works_in_is_left_out() {
     assert!(repos(&s, &connected, at(8 * 24 * 60)).is_empty());
 }
 
+/// #2576: the word of its lead explains a rest after all that the agent has to answer.
+#[test]
+fn a_word_that_an_agent_rests_comes_after_what_it_has_to_answer() {
+    let mut s = fleet();
+    worker(&mut s, "w", LEAD, None);
+    let w = id("w");
+    state(&mut s, 10, &w, "idle");
+    let why = |s: &State, min: i64| rest(s, &w, at(min)).unwrap().why;
+    assert_eq!(why(&s, 20), Why::Free);
+    let word = json!({"agent": w, "what": "kept for a trial", "wake_at": at(600)});
+    put(&mut s, 12, LEAD, "blocker.raised", None, word);
+    let held = Why::Held(format!(
+        "held: kept for a trial · until {}",
+        at(600).format("%Y-%m-%dT%H:%MZ")
+    ));
+    assert_eq!(why(&s, 599), held);
+    assert_eq!(why(&s, 600), Why::Free, "offered again");
+    let until = at(600).format("%Y-%m-%dT%H:%MZ");
+    let said = page::said(&s, &w, at(599)).unwrap();
+    assert_eq!(
+        said,
+        format!("kept at rest until {until}: kept for a trial")
+    );
+
+    let Some(PrLifecycle::Open(o)) = s.prs.get_mut("o/r#1") else {
+        panic!()
+    };
+    o.verdict = VerdictState::Changes {
+        sha: "a".repeat(40),
+        by: LEAD.into(),
+        at: at(15),
+        at_head: None,
+    };
+    assert_eq!(why(&s, 20), Why::ReviewToAnswer);
+}
+
 #[test]
 fn why_an_agent_rests_is_the_first_that_fits() {
     let mut s = fleet();

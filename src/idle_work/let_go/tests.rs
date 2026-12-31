@@ -213,6 +213,14 @@ fn nothing_is_said_while_somebody_has_to_act() {
     let data = json!({ "agent": ID, "host": "h" });
     let leaves = fold(waits(), &[ev(50, LEAD, None, "retire.requested", data)]);
     assert!(silent(&leaves), "its retire runs");
+    // Its lead keeps it at rest itself (#2576): nothing to ask until that is over.
+    let word = |hours: i64| {
+        let until = Utc::now() + Duration::hours(hours);
+        let data = json!({ "agent": ID, "what": "a trial", "wake_at": until });
+        rests(fold(waits(), &[ev(50, LEAD, None, "blocker.raised", data)]))
+    };
+    assert!(silent(&word(13)));
+    assert!(!silent(&word(11)), "the word is over");
 }
 
 #[test]

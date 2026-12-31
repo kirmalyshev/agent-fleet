@@ -7,7 +7,6 @@ use chrono::DurationRound;
 use serde::Serialize;
 
 use super::*;
-use crate::doctor::AgentHold;
 use crate::fleet_config::LeadLimits;
 use crate::pr_lifecycle::Ready;
 
@@ -216,8 +215,9 @@ fn row(s: &State, id: &str, queued: bool, now: DateTime<Utc>) -> Row {
     let leads = (s.roles.get(id)).is_some_and(|r| r.level != Level::Implementer);
     // A lead has many tasks: what blocks one of them does not hold the lead.
     let own = |h: AgentHold| matches!(h, AgentHold::Wait(_) | AgentHold::Kept { .. });
-    let a_tasks = leads && matches!(why, Why::Held(_)) && !crate::doctor::holds_of(s, id).any(own);
-    if !a_tasks && let Some(words) = words(s, id, &why) {
+    let a_tasks =
+        leads && matches!(why, Why::Held(_)) && !crate::doctor::holds_of(s, id, now).any(own);
+    if !a_tasks && let Some(words) = words(s, id, &why, now) {
         return waits(Some(words));
     }
     let kind = match why {
@@ -278,8 +278,13 @@ fn next(s: &State, work: &Work, free: &BTreeSet<String>, now: DateTime<Utc>) -> 
         .collect()
 }
 
+#[cfg(test)]
+pub(super) fn said(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
+    row(s, id, false, now).why
+}
+
 /// What `id` waits for, for its row; `None` where it waits for nothing the state knows.
-fn words(s: &State, id: &str, why: &Why) -> Option<String> {
+fn words(s: &State, id: &str, why: &Why, now: DateTime<Utc>) -> Option<String> {
     let pull = |judged: bool| {
         s.prs.iter().find_map(|(name, p)| match p {
             PrLifecycle::Open(o) if o.implementer.as_deref() == Some(id) => {
@@ -306,6 +311,11 @@ fn words(s: &State, id: &str, why: &Why) -> Option<String> {
                 "waits: an answer".into()
             }
         }
+        Why::Held(_)
+            if let Some(AgentHold::Kept { b, .. }) = crate::doctor::holds_of(s, id, now).next() =>
+        {
+            format!("kept at rest until {}: {}", b.rests_until(), b.what)
+        }
         Why::Held(what) => {
             let what = what.strip_prefix("held: ").unwrap_or(what);
             // The row has room for what holds it; who and until when are in its task.
@@ -328,7 +338,7 @@ mod told {
     /// The rest holds for half an hour, so its words name no moment.
     #[test]
     fn an_agent_told_something_has_not_answered() {
-        let said = words(&State::default(), "agent:h/s/a", &Why::Told);
+        let said = words(&State::default(), "agent:h/s/a", &Why::Told, Utc::now());
         assert_eq!(
             said.as_deref(),
             Some("was told something and has not answered")
