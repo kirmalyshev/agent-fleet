@@ -400,7 +400,6 @@ mod tests {
     use crate::cli::Cli;
     use crate::client::Paths;
 
-    /// It has no name in its environment that says who it is.
     /// #2823: the approved drawing, letter for letter, at a terminal of 80 columns.
     #[test]
     fn the_merge_question_is_the_approved_one() {
@@ -435,6 +434,7 @@ checks that your repository requires have passed.
         assert_eq!(QUESTION.lines().chain(CHOICE.lines()).find(wide), None);
     }
 
+    /// It has no name in its environment that says who it is.
     #[test]
     fn a_coordinator_in_a_pane_of_setups_is_known() {
         use super::super::made::{MadePane, Proven};
