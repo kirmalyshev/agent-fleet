@@ -333,8 +333,9 @@ of it.
    Add it only once every `agent-fleet` on that machine knows the section: an older one refuses the
    whole file, so take the section out before you roll a machine back.
 2. Restart the hub.
-3. In a terminal of your own on any machine that reaches the hub: `agent-fleet pair`. Scan the
-   code with the app, or open the link on the phone. It pairs one phone, within 10 minutes.
+3. On the board, on a computer: "Connect a phone" in the side menu. Or in a terminal of your own
+   on any machine that reaches the hub: `agent-fleet pair`. Scan the code with the app, or open
+   the link on the phone. It pairs one phone, within 10 minutes.
 4. `agent-fleet devices` lists the paired phones and when each was last seen. A lost one:
    `agent-fleet devices remove <name>`, which closes its connections at once.
 
@@ -915,6 +916,8 @@ that machine in `removed-from-temp.jsonl` in the host's data dir. It keeps 90 da
 the size, and for each git clone or worktree its repository and commit, so that you can fetch it
 again. For example `grep try-17 ~/.local/share/agent-fleet/removed-from-temp.jsonl`. `gone` means
 all of it went; `partly` names what went and where the rest is. This file is not sent to the hub.
+A rest that a removal left half deleted is removed by a later pass, unless something in it is new or
+changed since; then it stays and is named.
 The answer to `agent-fleet sweep` is: it lists by path what that sweep removed and kept, and the
 hub's log keeps it.
 
@@ -1584,7 +1587,8 @@ check the job that has waited longest has a turn, if it asked before every merge
 checks back to back starve no older job, and a younger one does not go first. While a merge check
 runs, the next one has no precedence. The same order picks
 among queued spawns and offers of work. `agent-fleet priority` prints it; `agent-fleet goal before`
-and `agent-fleet task before` change it, for the coordinator or you
+and `agent-fleet task before` change it, for the coordinator or you, and so do the arrows of **In
+order** on the board's Goals tab, for you
 ([PROTOCOL](PROTOCOL.md#the-one-order)).
 
 ## A machine that gets short
@@ -2022,8 +2026,18 @@ and its lead, or for a default branch the root and the leads, once for each atte
 gate` it also starts that job again, once for each job and commit: on the default branch, and for a PR an agent of the
 fleet holds, never a person's. GitHub starts no job of a run that still goes on, so the tick ends the run first, and
 only when no other job of it works or waits. Everywhere else, and when it is lost a second time, the tell has the
-commands to do it by hand. A step without a `timeout-minutes` that the workflow file says plainly is not judged,
-so give each step one.
+commands to do it by hand. For a step without a `timeout-minutes` that the workflow file says plainly this cannot be
+known, so give each step one.
+
+In such a step a job is told as slow instead, to the same agents, once it runs twice as long as usual and at least 5
+minutes more. Usual is the middle of its last 20 green runs on the default branch; with fewer than 10 nothing is said.
+It may be a test that hangs or a machine that is gone: the fleet ends and starts nothing. A job told at three commits
+that each ended green is left alone for a week.
+
+When jobs wait for a machine 20 minutes longer than usual, the lead for CI (else the repository's lead) gets one tell
+for all of them, with how many wait and how long, and one when it is over. For a machine of your own that takes no job
+it says that it may be off.
+
 When every failed job ran on a Mac, the PRs behind it do not wait for one: once a PR with that `Fixes-main` line has
 merged and Linux is green with it, merges go on while the Mac proves it. A job that fails again with the mend in holds
 them until it passes, however many mends follow.
@@ -2188,10 +2202,18 @@ rests or never leaves, or the new one does not start after three tries), the han
 to `coordinator-handover.md` unless a fresher handover was written there meanwhile, a session-
 and attempt-tagged `rotate.failed` event records why (a
 `doctor` `rotate` finding until a new session of the coordinator comes up), and `BLOCKED` tells
-say why and how to restart by hand, with the tail of the pane's screen when the old session did
+say why, with the tail of the pane's screen when the old session did
 not leave; a dialog still up then gets `esc`, so the pane takes prompts again. While the old
 session stays, the tell goes to `coordinator`. Once the pane is at its shell, the standing leads
 are told now and the `coordinator` copy waits for the next holder of the role.
+
+A failed rotation that left no coordinator repairs itself: the host looks every minute, and as soon
+as nothing stands in the way it starts a new one with the handover, in a new workspace named
+`coordinator`. It types nothing into the old pane. Until then you have a card that says why and
+since when. The card also comes 5 minutes after a coordinator went in another way, also by your own
+`/exit`; if that was on purpose, nothing need be done. It goes away by itself. To start one
+yourself: `agent-fleet coordinator claude` in a new terminal; it is refused while the host is
+starting one.
 A failure before the attempt enters the rotation file has no attempt for `rotate.failed`; it is
 still reported as a `BLOCKED` tell rather than only in the log.
 A start try that fails (herdr can answer `timeout` while claude is still starting) counts as
@@ -2610,6 +2632,14 @@ own. What waits for you in a row (**Start it?**, **Close it?**) is a link to the
 answer. A project's **Decisions** and, where its Rules screen answers, **Rules** stand beside its
 name. By project, a goal whose lead is gone or missing has **Give to another** or **Give to a lead**,
 the window of the goal's page. The row then names the new lead, or says when the coordinator was asked for one.
+
+**In order** lists the goals as the queues take them: the projects you put in order first, then the
+order of goals. Under a goal, its tasks under way and blocked are one line that opens, and the list
+holds what nobody has begun, five rows and then **more**; the first says whose next task it is. A pin
+marks what you placed. The arrows move a goal or a task one row; on a computer they show on the row
+under the pointer or with the focus, on a phone after **Change order**. What you move stays where you
+put it: an agent's later move cannot carry anything past it. An arrow does not take a goal past a
+project's place; **Order of projects** changes that. Under a filter there are no arrows.
 
 A goal's page starts with one sentence and one action. A wait of yours is said in its own words,
 and a **Next** line says what to do: look at its pull request (**Open PR**), else tell the lead in

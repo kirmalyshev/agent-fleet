@@ -712,3 +712,45 @@ fn a_lead_handed_over_without_its_name_is_not_gone_and_its_successor_is_named() 
     assert_eq!(gone(&l).keys().collect::<Vec<_>>(), [NEW]);
     assert_eq!(gone(&l)[NEW].len(), 2);
 }
+
+/// #2576: every row has its bar and its one line, and the line over the lists counts each once.
+#[test]
+fn a_row_says_how_far_its_goal_is_and_why_it_stands() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(LEAD, "goal:b", "B", false);
+    l.goal(LEAD, "goal:c", "C", true);
+    l.task("task:p/1", Some("goal:a"));
+    let wait = Known::GoalWaitAdded(GoalWaitAdded {
+        goal: "goal:b".into(),
+        what: "Say which bank".into(),
+        on: "operator".into(),
+        pr: None,
+        since: None,
+    });
+    l.say(LEAD, wait, None);
+    let b = l.board();
+    let row = |id: &str| {
+        let rows = b["rows"].as_array().unwrap();
+        rows.iter().find(|r| r["id"] == id).unwrap().clone()
+    };
+    let a = row("goal:a");
+    assert_eq!(a["way"]["todo"], 1, "{a}");
+    assert_eq!(a["holds"]["line"], "stuck");
+    assert_eq!(a["holds"]["text"], "No agent has “task:p/1” yet");
+    let waits = row("goal:b")["holds"].clone();
+    assert_eq!(waits["line"], "operator");
+    assert_eq!(waits["text"], "Waits for you: Say which bank");
+    assert!(waits["since"].is_string());
+    // A proposed goal stands nowhere yet.
+    assert!(row("goal:c").get("holds").is_none());
+    assert_eq!(
+        b["sums"],
+        json!({"goals": 2, "moving": 0, "waiting": 1, "stuck": 1})
+    );
+    assert!(
+        b["inOrder"]["goals"][0]["holds"]["line"].is_string(),
+        "{}",
+        b["inOrder"]
+    );
+}

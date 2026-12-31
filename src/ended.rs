@@ -116,6 +116,32 @@ impl Other {
     fn name(&self) -> &str {
         self.live.job.as_deref().unwrap_or(&self.live.session)
     }
+
+    /// What it is and since when, so that the next one is known by the log (#3163). Its program
+    /// alone of its command line: a prompt may stand there.
+    fn told(&self) -> String {
+        let pid = self.live.pid;
+        let program = platform::program_path(pid);
+        let program = program.as_deref().and_then(Path::file_name);
+        let started = platform::started_exact(pid);
+        let parent = platform::processes().get(&pid).map(|p| p.ppid);
+        format!(
+            "session {} {} (process {pid}, {}, started {}, parent {}{})",
+            self.name(),
+            match (self.stranger, self.moved) {
+                (true, _) => "writes under the old coordinator's name",
+                (_, true) => "is the old coordinator, moved to the background",
+                _ => "holds the old coordinator's conversation",
+            },
+            program.map_or("program unknown".into(), |p| p.to_string_lossy()),
+            started.map_or("?".into(), |t| t.format("%H:%M:%S UTC").to_string()),
+            parent.map_or("?".into(), |p| p.to_string()),
+            match self.live.job {
+                Some(_) => ", a background job",
+                None => "",
+            },
+        )
+    }
 }
 
 /// The program that keeps the records of `held`.
@@ -202,6 +228,18 @@ fn held_under(shell: u32, procs: &HashMap<u32, platform::Proc>) -> Result<Option
         }
     }
     Ok(None)
+}
+
+/// What still holds a conversation, for a person and for the log.
+pub(crate) fn what_runs(answer: &Answer) -> String {
+    let Answer::Still { pane, elsewhere } = answer else {
+        return "nothing of the old session runs".into();
+    };
+    let mut all: Vec<String> = elsewhere.iter().map(Other::told).collect();
+    if *pane {
+        all.push("the old session is still in its pane".into());
+    }
+    all.join("; ")
 }
 
 /// Whether the conversation of `held` runs outside its pane now; `Err` when that is not known.

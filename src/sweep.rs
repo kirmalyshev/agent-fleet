@@ -28,6 +28,7 @@ pub(crate) mod images;
 mod keep;
 pub(crate) mod leftover;
 pub(crate) mod proof;
+mod rest;
 mod scratchpad;
 mod tmp;
 pub(crate) use crate::platform::in_memory;
