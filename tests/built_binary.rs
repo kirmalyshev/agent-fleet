@@ -1312,7 +1312,8 @@ fn with_the_stages_off_a_goal_in_its_interview_holds_no_spawn() {
     for args in [&["--no-goal", "--dry-run"][..], &["--dry-run"]] {
         let out = fleet.spawn("agent:h/s/lead", &[&["--title", "a thing"], args].concat());
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!err.contains("has not confirmed"), "{args:?}: {err}");
+        // It gets past the goal, as far as the checkout this test's machine does not have.
+        assert!(err.contains("no checkout of o/r"), "{args:?}: {err}");
     }
 }
 

@@ -19671,7 +19671,7 @@
           "type": "object"
         },
         "stages_off": {
-          "description": "The switch over a goal's stages ([`crate::writers::STAGES_ON`]) is off in the build that\nfolded this state, the hub's where the hub answers it: a goal's stages hold nobody and are\nread as none ([`State::course_of`]). No event carries it.",
+          "description": "The switch over a goal's stages ([`crate::writers::STAGES_ON`]) is off in the build that\nfolded this state, the hub's where the hub answers it: a goal's stages hold nobody and are\nread as none ([`State::course_of`]). The fold reads it too: with it on, a stage's\n`goal.wait_added` opens no wait. No event carries it.",
           "type": "boolean"
         },
         "stalls": {
