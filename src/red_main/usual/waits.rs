@@ -1,7 +1,8 @@
 //! #3173: jobs that wait for a machine [`LONGER`] more than usual. One word for each kind of
 //! machine and owner on GitHub, however many pull requests wait, and one at its end to whoever
-//! heard the beginning. A job that its `concurrency` group holds waits for no machine, and GitHub's
-//! `created_at` does not tell the two apart, so the look keeps when it first saw a job queued. Kept in `ci-waits.json`, so a restart of the host tells nothing twice.
+//! heard the beginning. A job that its `concurrency` group holds waits for no machine, and
+//! GitHub's `created_at` does not tell the two apart, so the look keeps when it first saw a job
+//! queued. Kept in `ci-waits.json`, so a restart of the host tells nothing twice.
 
 use super::*;
 use crate::red_main::silent::Live;
@@ -26,6 +27,7 @@ const PROMPT: chrono::Duration = chrono::Duration::minutes(10);
 /// What the looks saw of a job that has no machine yet.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Sight {
+    repo: String,
     /// It was seen held, by its group or for an approval.
     was_held: bool,
     /// When it was first seen in the queue for a machine.
@@ -35,16 +37,17 @@ struct Sight {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Book {
     told: Vec<Told>,
-    /// By the job's id; one that has its machine is forgotten.
+    /// By the job's id; one that is seen no more has its machine, and is forgotten.
     #[serde(default)]
     seen: BTreeMap<u64, Sight>,
 }
 
 impl Book {
-    /// Notes the jobs of `live` that have no machine at `now`.
-    fn see(&mut self, live: &[Live], now: DateTime<Utc>) {
+    /// Notes the jobs of `live` that have no machine at `now`. Those of an `unread` repository
+    /// stay as they were, or their waits would begin anew.
+    fn see(&mut self, live: &[Live], unread: &[String], now: DateTime<Utc>) {
         let mut seen = BTreeMap::new();
-        for j in live.iter().flat_map(|l| &l.jobs) {
+        for (l, j) in live.iter().flat_map(|l| l.jobs.iter().map(move |j| (l, j))) {
             let is_queued = j["status"] == "queued";
             let is_held = ["pending", "waiting", "requested"].contains(&text(j, "status"));
             let (Some(id), true) = (j["id"].as_u64(), is_queued || is_held) else {
@@ -52,16 +55,16 @@ impl Book {
             };
             let mut sight = self.seen.remove(&id).unwrap_or_default();
             if is_held {
-                sight = Sight {
-                    was_held: true,
-                    queued: None,
-                };
+                (sight.was_held, sight.queued) = (true, None);
             } else {
                 sight.queued.get_or_insert(now);
             }
+            sight.repo.clone_from(&l.repo);
             seen.insert(id, sight);
         }
-        self.seen = seen;
+        self.seen
+            .retain(|_, s| unread.iter().any(|r| r.eq_ignore_ascii_case(&s.repo)));
+        self.seen.append(&mut seen);
     }
 
     /// Since when `job`, which is queued, waits for a machine.
@@ -136,7 +139,7 @@ pub(super) async fn look(
     who: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Vec<MsgSent> {
     let mut out = Vec::new();
-    book.see(live, now);
+    book.see(live, unread, now);
     let queues = queues(book, live, now);
     book.told.retain(|t| {
         let key = (t.owner.clone(), t.labels.clone());
@@ -260,17 +263,22 @@ mod tests {
     }
 
     /// A look `minutes` after [`now`], with the book as read from the disk.
-    async fn at(
+    async fn at(minutes: i64, of: (&Gh, &Usual), book: &mut Book, live: &[Live]) -> Vec<MsgSent> {
+        at_unread(minutes, of, book, live, &[]).await
+    }
+
+    async fn at_unread(
         minutes: i64,
         (gh, usual): (&Gh, &Usual),
         book: &mut Book,
         live: &[Live],
+        unread: &[String],
     ) -> Vec<MsgSent> {
         *book = serde_json::from_slice(&serde_json::to_vec(book).unwrap()).unwrap();
         let bin = gh.0.path().join("gh").display().to_string();
         let who = |repo: &str| Some(format!("lead of {repo}"));
         let now = now() + chrono::Duration::minutes(minutes);
-        look(&bin, usual, book, live, &[], now, &who).await
+        look(&bin, usual, book, live, unread, now, &who).await
     }
 
     /// A look at [`now`], where each job was seen in the queue from its creation on.
@@ -282,9 +290,10 @@ mod tests {
         unread: &[String],
     ) -> Vec<MsgSent> {
         *book = serde_json::from_slice(&serde_json::to_vec(book).unwrap()).unwrap();
-        for j in live.iter().flat_map(|l| &l.jobs) {
+        for (l, j) in live.iter().flat_map(|l| l.jobs.iter().map(move |j| (l, j))) {
             let created = text(j, "created_at").parse().unwrap();
             let sight = Sight {
+                repo: l.repo.clone(),
                 was_held: false,
                 queued: Some(created),
             };
@@ -396,6 +405,29 @@ mod tests {
         assert_eq!(at(21, of, &mut book, &on("queued")).await.len(), 1);
         assert_eq!(at(26, of, &mut book, &[]).await.len(), 1, "its end");
         assert!(book.seen.is_empty());
+    }
+
+    /// Told at 30 min, one tick with nothing read, then queued as before: the wait goes on.
+    #[tokio::test]
+    async fn a_tick_that_could_not_read_begins_no_wait_anew() {
+        let gh = Gh::new("11:15:51");
+        let usual = usual("o/r", "mac-unit", MAC, 1800, 20);
+        let (of, unread) = ((&gh, &usual), ["O/r".to_string()]);
+        let on = || [live("o/r", "main", vec![job(1, MAC, "queued", 0)])];
+        gh.jobs("jobs", &on()[0].jobs);
+        let mut book = Book::default();
+        assert_eq!(at(5, of, &mut book, &on()).await, []);
+        assert_eq!(at(30, of, &mut book, &on()).await.len(), 1);
+        assert_eq!(at_unread(35, of, &mut book, &[], &unread).await, []);
+        for minute in [40, 45, 90] {
+            assert_eq!(at(minute, of, &mut book, &on()).await, [], "{minute}");
+        }
+        // Not told yet: the unread tick takes nothing from its wait either.
+        let mut book = Book::default();
+        assert_eq!(at(5, of, &mut book, &on()).await, []);
+        assert_eq!(at_unread(15, of, &mut book, &[], &unread).await, []);
+        let sent = at(21, of, &mut book, &on()).await;
+        assert!(sent[0].text.contains("the longest 21 min"), "{sent:?}");
     }
 
     #[tokio::test]

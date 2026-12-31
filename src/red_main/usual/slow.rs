@@ -1,6 +1,7 @@
 //! #3173: a running job that takes twice its usual time and 5 minutes more, told once for each
 //! attempt. Only where the step it is in has no known limit: with one, [`silent`] tells that the
-//! machine is gone, and one loss has one voice. It ends and starts nothing: a test may really hang.
+//! machine is gone. This word is a guess, so it holds back none that is certain: only a job told as
+//! lost is not told as slow. It ends and starts nothing: a test may really hang.
 //!
 //! A job whose times spread widely by nature would be told each day. So once it was told at
 //! [`GREENS`] heads and each ended green, nothing is said of it for [`QUIET`].
@@ -58,21 +59,6 @@ pub(in crate::red_main) fn mark(run: u64, job: &str, attempt: u64) -> String {
 fn is_told(s: &State, spooled: &[MsgSent], reference: &str, mark: &str) -> bool {
     let mut to = s.agents.keys();
     to.any(|to| told(s, spooled, to, reference, &[mark]))
-}
-
-/// Whether anyone was told that this job of `run` is slow, at any attempt.
-pub(in crate::red_main) fn was_told(
-    s: &State,
-    spooled: &[MsgSent],
-    reference: &str,
-    (run, job): (u64, &str),
-) -> bool {
-    let (job, slow) = (
-        format!("run {run} job `{job}` (attempt "),
-        ") is slower than usual",
-    );
-    let mut to = s.agents.keys();
-    to.any(|to| told(s, spooled, to, reference, &[&job, slow]))
 }
 
 fn minutes(secs: i64) -> i64 {

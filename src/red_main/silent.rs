@@ -14,7 +14,6 @@ use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::usual::slow;
 use super::{AT_ONCE, Cache, checks, filters, listed, recipients, text, told};
 use crate::event::MsgSent;
 use crate::forge;
@@ -412,14 +411,11 @@ pub fn rings(s: &State, found: &[(Silent, String)], spooled: &[MsgSent]) -> Vec<
     let mut out = Vec::new();
     for (f, then) in found {
         let (reference, mark, to) = (f.reference(), f.mark(), f.to(s));
-        // One loss has one voice: told as slow before, only its new start is news.
-        let slow = slow::mark(f.run, &f.job, f.attempt);
         // Told to anyone means done, also when the lead changed since.
-        let is_told = |to: &String| {
-            let mut marks = [&mark, &slow].into_iter();
-            marks.any(|m| told(s, spooled, to, &reference, &[m]))
-        };
-        if to.iter().any(is_told) {
+        if to
+            .iter()
+            .any(|to| told(s, spooled, to, &reference, &[&mark]))
+        {
             continue;
         }
         out.extend(to.iter().map(|to| checks(to, &reference, f.says(then))));
@@ -799,9 +795,16 @@ esac
         let body = crate::event::Known::MsgSent(sent[0].clone());
         kept.apply(&crate::event::Envelope::new(by, "r", body).into_event());
         assert_eq!(rings(&kept, &found, &[]), []);
-        let slow = format!("{}: 40 min", slow::mark(found.run, &found.job, 1));
+        let slow = format!(
+            "{}: 40 min",
+            super::super::usual::slow_mark(found.run, &found.job, 1)
+        );
         let slow = [checks("agent:h/s/w", "o/r#3153", slow)];
-        assert_eq!(rings(&s, &found, &slow), [], "one loss, one voice");
+        assert_eq!(
+            rings(&s, &found, &slow),
+            sent,
+            "a guess holds back no proof"
+        );
         // Lost again after a new start: a tell of its own.
         found.attempt = 2;
         assert_eq!(rings(&kept, &found, &[]).len(), 2);

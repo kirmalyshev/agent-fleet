@@ -13,8 +13,11 @@ use serde::{Deserialize, Serialize};
 use super::*;
 use crate::state::State;
 
-pub(super) mod slow;
+mod slow;
 mod waits;
+
+#[cfg(test)]
+pub(super) use slow::mark as slow_mark;
 
 /// The runs of a workflow that count, and at most how many are read of a repository in one tick.
 const RUNS: usize = 20;
@@ -405,7 +408,7 @@ pub(super) mod tests {
         let ask = || rings((&bin, &cache, &cache), &s, d, &seen, &[], &who);
         std::fs::write(d.join("ci-waits.json"), "{").unwrap();
         assert_eq!(ask().await, []);
-        let seen = json!({"told": [], "seen": {"1": {"was_held": false, "queued": at(60)}}});
+        let seen = json!({"told": [], "seen": {"1": {"repo": "o/r", "was_held": false, "queued": at(60)}}});
         std::fs::write(d.join("ci-waits.json"), seen.to_string()).unwrap();
         assert_eq!(ask().await.len(), 1);
         assert_eq!(ask().await, [], "it is written down");

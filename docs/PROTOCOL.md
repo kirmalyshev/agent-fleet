@@ -5776,7 +5776,8 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    output has the reason. They are in `ci-usual.json`, one REST request for each finished run and at most 20 for a
    repository in one tick. **Slow:** a running job at twice its usual time and 5 minutes more at least, in a step whose
    limit is not known (with a known one the word is the one above), counted from its start, not from its waiting. One
-   `CHECKS` for each run, job and attempt, to the same receivers; the two above then say only a new start.
+   `CHECKS` for each run, job and attempt, to the same receivers, and none for a job told as lost. It is a guess, so the
+   two above are sent after it all the same.
    `ci-slow.json` has what was told: a job told at three heads that each ended green is quiet for 7 days, which is said
    once. **Waiting:** the longest waiting job of one owner and one set of labels waits 20 minutes more than usual.
    A job held by its `concurrency` group (`pending`) waits for no machine, and its `created_at` stays that of the run: so
