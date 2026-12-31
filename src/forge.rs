@@ -256,7 +256,7 @@ pub struct Changes {
 }
 
 /// As many as one page of `changed` holds at most.
-pub const CHANGES_A_PAGE: usize = github::issues::PAGE;
+pub const CHANGES_A_PAGE: usize = github::changes::PAGE;
 
 /// Page `page` of the issues and pull requests of `repo` touched since `since`, or of all open
 /// ones; with the `mark` of the same question's last answer an unchanged one costs no call.
@@ -267,7 +267,7 @@ pub async fn changed(
     page: usize,
     mark: Option<&str>,
 ) -> Result<Changes> {
-    github::issues::changed(gh, repo, since, page, mark).await
+    github::changes::changed(gh, repo, since, page, mark).await
 }
 
 /// Where the forge says a record stands, and since when. A reopening has no date of the forge.
