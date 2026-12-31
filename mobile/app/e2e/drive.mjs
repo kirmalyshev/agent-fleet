@@ -67,7 +67,7 @@ const picture = async name => {
 // end of its label: the list's buttons begin with a hub's name as well.
 const button = label => `-ios predicate string:type == "XCUIElementTypeButton" AND label ${label}`;
 const STRIP = isIos ? button('ENDSWITH ", switch hub"') : 'android=new UiSelector().className("android.widget.TextView").textStartsWith("demo-")';
-const toHubs = async () => {
+const pressStrip = async () => {
   await driver.switchContext('NATIVE_APP');
   try {
     const strip = await driver.$(STRIP);
@@ -76,6 +76,32 @@ const toHubs = async () => {
     await strip.click();
   } finally {
     await inWeb();
+  }
+};
+// The strip's first press is sometimes lost on iOS: the app's handler never ran and the board stayed
+// (#3137). So a press is made once more when the board is still up some seconds after it. Never when
+// the list is there or on its way, and never over a question: the words that would be lost, asked
+// over the board by the app, are the press's answer, and a second press must not give it.
+let pressedAgain = 0;
+const QUESTION = isIos ? '-ios predicate string:type == "XCUIElementTypeStaticText" AND label CONTAINS "Unsent words on"' : 'android=new UiSelector().textContains("Unsent words on")';
+const stillBoardNoQuestion = async () => {
+  const onBoardNow = await page(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox') && !document.body.innerText.includes('Unsent words on') && document.getElementById('ask')?.hidden !== false`).catch(() => false);
+  if (!onBoardNow) return false;
+  await driver.switchContext('NATIVE_APP');
+  try {
+    return !(await (await driver.$(QUESTION)).isDisplayed().catch(() => false));
+  } finally {
+    await inWeb();
+  }
+};
+const toHubs = async () => {
+  await pressStrip();
+  // A press taken shows the list in a moment; from the board, it is pressed once more after 3 s.
+  await driver.waitUntil(() => page(`return document.getElementById('home')?.hidden === false`).catch(() => false), {timeout: 3000, interval: 300}).catch(() => {});
+  if (await stillBoardNoQuestion()) {
+    pressedAgain++;
+    console.log(`strip: the first press was not taken, pressed again (${pressedAgain} so far)`);
+    await pressStrip();
   }
   await onScreen('home');
 };
@@ -109,10 +135,14 @@ const restart = async () => {
 const results = [];
 async function step(name, run) {
   const anew = attachedAnew;
+  const again = pressedAgain;
+  // Said in the note each time a press was lost, with the count of this step, so a frequent loss shows.
+  const lost = () => (pressedAgain > again ? `strip: the first press was not taken, pressed again ${pressedAgain - again} time(s) in this step` : '');
   try {
-    results.push({name, ok: true, note: await run()});
+    const note = await run();
+    results.push({name, ok: true, note: [note, lost()].filter(Boolean).join('; ')});
   } catch (e) {
-    results.push({name, ok: false, note: String(e.message).slice(0, 800)});
+    results.push({name, ok: false, note: [String(e.message).slice(0, 800), lost()].filter(Boolean).join('; ')});
   }
   if (attachedAnew > anew) results.at(-1).attachedAnew = attachedAnew - anew;
   console.log(JSON.stringify(results.at(-1)));
