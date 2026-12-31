@@ -275,8 +275,6 @@ fn refused_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str) {
     ) {
         lock(&app.state::<App>().way).release();
         told("late refusal: went to the app's page");
-    } else {
-        told(&format!("late refusal: visit {turn} of the board is over"));
     }
 }
 
@@ -314,8 +312,6 @@ async fn away_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str, at: Str
         "a hub found away",
     ) {
         told("late away: went to the waiting screen");
-    } else {
-        told(&format!("late away: visit {turn} of the board is over"));
     }
 }
 
@@ -325,12 +321,18 @@ async fn away_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str, at: Str
 #[cfg(any(target_os = "android", target_os = "ios"))]
 async fn away_if_bare<R: Runtime>(app: AppHandle<R>, at: String) {
     let state = app.state::<App>();
-    let Some(turn) = lock(&state.way).up() else {
-        return;
+    let up = lock(&state.way).up();
+    let Some(turn) = up else {
+        return told("page: not looked at, no visit of the board is up");
     };
-    let (Some(id), Some(window)) = (lock(&state.shown).clone(), app.get_webview_window(WINDOW))
-    else {
-        return;
+    let shown = lock(&state.shown).clone();
+    let Some(id) = shown else {
+        return told(&format!(
+            "page: visit {turn}, not looked at, no hub is shown"
+        ));
+    };
+    let Some(window) = app.get_webview_window(WINDOW) else {
+        return told(&format!("page: visit {turn}, not looked at, no window"));
     };
     // The two that count as away, as for the way back.
     let words = [Failure::Unreachable, Failure::NotThisHub].map(|why| why.to_string());
@@ -338,17 +340,19 @@ async fn away_if_bare<R: Runtime>(app: AppHandle<R>, at: String) {
         "document.contentType === 'text/plain' && {words:?}.includes(document.body.textContent)"
     );
     let until = tokio::time::Instant::now() + SAYS;
-    if answered(asks(&window, &bare), until).await != Some(true) {
+    let bare = answered(asks(&window, &bare), until).await;
+    told(&format!("page: visit {turn}, is it bare text: {bare:?}"));
+    if bare != Some(true) {
         return;
     }
     if !lock(&state.way).still_up(turn) {
-        return told(&format!("bare page: visit {turn} of the board is over"));
+        return told(&format!("page: visit {turn} of the board is over"));
     }
     // It holds no words, and cannot say what the board has in storage.
     *lock(&state.unsent) = None;
     let late = Some((turn, Some(at)));
     if go_home_if(&app, &format!("wait={id}"), late, "a page that is no board") {
-        told("bare page: went to the waiting screen");
+        told("page: went to the waiting screen");
     }
 }
 
@@ -1023,7 +1027,7 @@ fn go_home<R: Runtime>(app: &AppHandle<R>, then: &str, by: &'static str) {
 }
 
 /// [`go_home`], for a late answer of the way back `late.0` only while its board is up; `false`:
-/// it is not, and nothing was done. `late.1` is where that way back went.
+/// nothing was done, and the log says why. `late.1` is where that way back went.
 fn go_home_if<R: Runtime>(
     app: &AppHandle<R>,
     then: &str,
@@ -1031,6 +1035,7 @@ fn go_home_if<R: Runtime>(
     by: &'static str,
 ) -> bool {
     let Some(window) = app.get_webview_window(WINDOW) else {
+        told(&format!("home: not gone, no window; asked by {by}"));
         return false;
     };
     let state = app.state::<App>();
@@ -1040,6 +1045,9 @@ fn go_home_if<R: Runtime>(
         let mut way = lock(&state.way);
         if let Some((turn, went)) = late {
             if !way.still_up(turn) {
+                told(&format!(
+                    "home: not gone, visit {turn} of the board is over; asked by {by}"
+                ));
                 return false;
             }
             // A board that never loaded may leave another page's address here.
