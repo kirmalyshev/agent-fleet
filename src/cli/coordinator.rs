@@ -832,6 +832,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     // #3173: the open PRs of each repository, whose running checks are looked at last.
     let mut lists: Vec<(String, Vec<crate::prs::OpenPr>)> = Vec::new();
     let mut lost_book = None;
+    let mut main_runs = None;
     // #2233: for a first baseline, every PR on no live branch, sure or not.
     let mut unheld = tick::Snapshot::default();
     if cfg.prs {
@@ -928,6 +929,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         if let Err(e) = jobs.save(&jobs_file) {
             eprintln!("agent-fleet: tick: CI jobs not kept: {e:#}");
         }
+        main_runs = Some(jobs);
         for (slug, read) in reds {
             match read {
                 Ok(Some((branch, mut ci))) => {
@@ -1184,38 +1186,48 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     }
     // #3173: last, as it may wait a minute for its second look: nothing else waits with it.
     if let Some(book) = lost_book.filter(|_| !lists.is_empty()) {
-        let silent = lost_machines(&dir, &lists).await;
         let mut book = book;
         let book = book.as_mut().map_err(|why| why.as_str());
-        let silent = red_main::silent::again::act(&gh, &state, &dir, book, silent).await;
-        let spooled = tick::spooled_tells(&ctx.paths.spool());
-        write_rings(
-            ctx,
-            &host,
-            red_main::silent::rings(&state, &silent, &spooled),
-        )
-        .await;
+        running_jobs(ctx, &host, &gh, &dir, &state, &lists, book, main_runs).await;
     }
     woke
 }
 
-/// #3173: the running jobs of the open PRs and default branches whose machine is gone.
-async fn lost_machines(
+/// #3173: the running jobs of the open PRs and default branches: whose machine is gone, which are
+/// slow, and what waits long for a machine. `main_runs` has the runs the red reads listed.
+#[allow(clippy::too_many_arguments)]
+async fn running_jobs(
+    ctx: &Ctx,
+    host: &Actor,
+    gh: &str,
     dir: &std::path::Path,
+    state: &State,
     lists: &[(String, Vec<crate::prs::OpenPr>)],
-) -> Vec<red_main::silent::Silent> {
+    book: Result<&mut red_main::silent::again::Book, &str>,
+    main_runs: Option<red_main::Cache>,
+) {
     let file = dir.join("ci-files.json");
     let cache = red_main::Cache::load(&file);
     let repos: Vec<_> = lists
         .iter()
         .map(|(r, prs)| (r.as_str(), &prs[..]))
         .collect();
-    let gh = crate::forge::program();
-    let found = red_main::silent::look(&gh, &repos, &cache, red_main::silent::APART).await;
+    let seen = red_main::silent::look(gh, &repos, &cache, red_main::silent::APART).await;
+    if let Some(mut seen) = seen {
+        let lost = std::mem::take(&mut seen.lost);
+        let lost = red_main::silent::again::act(gh, state, dir, book, lost).await;
+        let spooled = tick::spooled_tells(&ctx.paths.spool());
+        let rings = red_main::silent::rings(state, &lost, &spooled);
+        write_rings(ctx, host, rings).await;
+        let main_runs = main_runs.unwrap_or_default();
+        let asks = (gh, &cache, &main_runs);
+        let who = |repo: &str| ci_time::lead(state, repo, chrono::Utc::now());
+        let rings = red_main::usual::rings(asks, state, dir, &seen, &spooled, &who).await;
+        write_rings(ctx, host, rings).await;
+    }
     if let Err(e) = cache.save(&file) {
         eprintln!("agent-fleet: tick: workflow files not kept: {e:#}");
     }
-    found
 }
 
 async fn write_rings(ctx: &Ctx, host: &Actor, rings: Vec<MsgSent>) {

@@ -192,7 +192,9 @@ pub async fn act(
             continue;
         }
         // #3173: the ring said it while the job still ran, so only a start is news.
-        let is_said = super::silent::was_told(s, spooled, &reference, (l.run, &l.job));
+        let job = (l.run, l.job.as_str());
+        let is_said = super::silent::was_told(s, spooled, &reference, job)
+            || super::usual::slow::was_told(s, spooled, &reference, job);
         if is_said && l.then != Then::Rerun {
             continue;
         }
@@ -515,6 +517,9 @@ esac
         };
         let both = [never, hand];
         assert_eq!(act(&gh.bin(), &s, "o/r", "main", &both, &ring).await, []);
+        let slow = "run 3 job `mac` (attempt 1) is slower than usual: and so on";
+        let slow = [checks("agent:h/s/root", "o/r@main", slow.into())];
+        assert_eq!(act(&gh.bin(), &s, "o/r", "main", &both, &slow).await, []);
         assert_eq!(
             act(&gh.bin(), &s, "o/r", "main", &both[..1], &[])
                 .await

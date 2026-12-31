@@ -5771,6 +5771,18 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    and leaves it. A run not over after 20 minutes, a refusal of GitHub (but of a second cancel, as it ends the run
    already) or a file that cannot be read leaves it to a person, and says so. Of a job this told of, the tell of #2713
    above says only a start.
+   From the same answers come two more words, which end and start nothing. What is usual is the middle of the last 20
+   green push runs of the default branch, each at its first attempt; with fewer than 10 nothing is said, and the tick's
+   output has the reason. They are in `ci-usual.json`, one REST request for each finished run and at most 20 for a
+   repository in one tick. **Slow:** a running job at twice its usual time and 5 minutes more at least, in a step whose
+   limit is not known (with a known one the word is the one above), counted from its start, not from its waiting. One
+   `CHECKS` for each run, job and attempt, to the same receivers; the two above then say only a new start.
+   `ci-slow.json` has what was told: a job told at three heads that each ended green is quiet for 7 days, which is said
+   once. **Waiting:** the longest waiting job of one owner and one set of labels waits 20 minutes more than usual. One
+   `CHECKS` with the reference `<owner>@machines` for all of them, to who hears of slow checks (#2012), after the job
+   was asked for once more; and one to the same agent when the longest wait is under half of that. For labels that are
+   not GitHub's, with no job at work on such a machine, it says that the machine may be off. `ci-waits.json` has the
+   ones that go on. While either file cannot be read, nothing is said of its kind.
    The job `build-macos` only sums `mac-unit` and `mac-rest`, on Linux (#2916): it counts as a Mac job here and in
    a mend, and where a part is lost and none failed for itself it is lost with them and not counted.
    A failed job, by name, stands until the job of that

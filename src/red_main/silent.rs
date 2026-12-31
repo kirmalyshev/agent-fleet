@@ -14,6 +14,7 @@ use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::usual::slow;
 use super::{AT_ONCE, Cache, checks, filters, listed, recipients, text, told};
 use crate::event::MsgSent;
 use crate::forge;
@@ -32,7 +33,7 @@ const FEW: u64 = 500;
 /// Whose checks a run is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Of {
+pub(super) enum Of {
     Pr {
         number: u64,
         branch: String,
@@ -69,12 +70,8 @@ impl Silent {
         (self.id, self.number, self.since) == (other.id, other.number, other.since)
     }
 
-    /// What finds the tell again: it is sent once for each job and attempt.
     fn mark(&self) -> String {
-        format!(
-            "run {} job `{}` (attempt {}) has lost its machine",
-            self.run, self.job, self.attempt
-        )
+        mark(self.run, &self.job, self.attempt)
     }
 
     /// The tell, with what comes `then`.
@@ -111,12 +108,22 @@ impl Silent {
         job["status"] == "in_progress" && open.any(|s| s["number"] == self.number)
     }
 
+    fn to(&self, s: &State) -> Vec<String> {
+        self.of.to(s, &self.repo)
+    }
+
+    fn reference(&self) -> String {
+        self.of.reference(&self.repo)
+    }
+}
+
+impl Of {
     /// Who is told: for a pull request the agent on its branch and that one's lead; for the
     /// default branch, or where no agent has the branch, whoever hears of a red.
-    fn to(&self, s: &State) -> Vec<String> {
+    pub(super) fn to(&self, s: &State, repo: &str) -> Vec<String> {
         let mut to: Vec<String> = Vec::new();
-        if let Of::Pr { branch, .. } = &self.of
-            && let Some((id, _)) = crate::tick::on_branch(s, &self.repo, branch)
+        if let Of::Pr { branch, .. } = self
+            && let Some((id, _)) = crate::tick::on_branch(s, repo, branch)
         {
             to.push(id.clone());
             let lead = crate::state::lead_of_agent(s, id).filter(|l| s.agents.contains_key(l));
@@ -124,17 +131,35 @@ impl Silent {
             to.dedup();
         }
         if to.is_empty() {
-            to.extend(recipients(s, &self.repo).into_iter().map(String::from));
+            to.extend(recipients(s, repo).into_iter().map(String::from));
         }
         to
     }
 
-    fn reference(&self) -> String {
-        match &self.of {
-            Of::Pr { number, .. } => format!("{}#{number}", self.repo),
-            Of::Branch(branch) => format!("{}@{branch}", self.repo),
+    pub(super) fn reference(&self, repo: &str) -> String {
+        match self {
+            Of::Pr { number, .. } => format!("{repo}#{number}"),
+            Of::Branch(branch) => format!("{repo}@{branch}"),
         }
     }
+}
+
+/// An unfinished run of an open pull request's head or the default branch, with all its jobs.
+pub(super) struct Live {
+    pub repo: String,
+    pub of: Of,
+    pub run: Value,
+    pub jobs: Vec<Value>,
+}
+
+/// What one look saw.
+pub struct Seen {
+    pub lost: Vec<Silent>,
+    pub(super) live: Vec<Live>,
+    /// The repositories of which not every unfinished run was read.
+    pub(super) unread: Vec<String>,
+    /// By GitHub's clock.
+    pub(super) at: DateTime<Utc>,
 }
 
 /// How far GitHub's clock is ahead of this machine's; `None` for no look: few calls are left, or
@@ -255,57 +280,75 @@ async fn limited(
     found.is_past(now).then_some(found)
 }
 
-/// One repository's first look: what is past its limit, with its run.
+/// One repository's first look: what is past its limit, with its run; and all that goes on, with
+/// whether every run was read.
 async fn first(
     (gh, cache): (&str, &Cache),
     repo: &str,
     prs: &[OpenPr],
     ahead: chrono::Duration,
-) -> anyhow::Result<Vec<(Value, Silent)>> {
+) -> anyhow::Result<(Vec<(Value, Silent)>, Vec<Live>, bool)> {
     let runs = live_runs(gh, repo, prs).await?;
-    let asks: Vec<_> = runs
-        .iter()
-        .map(|(of, run)| async move {
-            let id = run["id"].as_u64()?;
-            let jobs = forge::run_jobs(gh, repo, id).await.ok()?;
-            Some(running(repo, of, run, listed(&jobs)?, Utc::now() + ahead))
+    let asks = runs.into_iter().map(|(of, run)| async move {
+        let id = run["id"].as_u64()?;
+        let jobs = forge::run_jobs(gh, repo, id).await.ok()?;
+        let jobs = listed(&jobs)?.to_vec();
+        Some(Live {
+            repo: repo.to_string(),
+            of,
+            run,
+            jobs,
         })
-        .collect();
-    let found: Vec<_> = stream::iter(asks).buffered(AT_ONCE).collect().await;
+    });
+    let asks: Vec<_> = asks.collect();
+    let read: Vec<_> = stream::iter(asks).buffered(AT_ONCE).collect().await;
+    let is_whole = read.iter().all(Option::is_some);
+    let live: Vec<Live> = read.into_iter().flatten().collect();
     let mut out = Vec::new();
-    for ((_, run), found) in runs.iter().zip(found) {
-        for f in found.into_iter().flatten() {
-            if let Some(f) = limited((gh, cache), run, f, Utc::now() + ahead).await {
-                out.push((run.clone(), f));
+    for l in &live {
+        for f in running(repo, &l.of, &l.run, &l.jobs, Utc::now() + ahead) {
+            if let Some(f) = limited((gh, cache), &l.run, f, Utc::now() + ahead).await {
+                out.push((l.run.clone(), f));
             }
         }
     }
-    Ok(out)
+    Ok((out, live, is_whole))
 }
 
-/// The jobs of `repos` whose machine is gone, after two looks `apart`.
+/// The jobs of `repos` whose machine is gone, after two looks `apart`, and all that was read;
+/// `None` for no look.
 pub async fn look(
     gh: &str,
     repos: &[(&str, &[OpenPr])],
     cache: &Cache,
     apart: Duration,
-) -> Vec<Silent> {
-    let Some((repo, _)) = repos.first() else {
-        return Vec::new();
-    };
-    let Some(ahead) = clock(gh, repo).await else {
-        return Vec::new();
-    };
+) -> Option<Seen> {
+    let (repo, _) = repos.first()?;
+    let ahead = clock(gh, repo).await?;
     let looks = repos.iter().map(|(repo, prs)| async move {
         let found = first((gh, cache), repo, prs, ahead).await;
         found.unwrap_or_else(|e| {
             eprintln!("agent-fleet: tick: running jobs of {repo} unknown: {e:#}");
-            Vec::new()
+            (Vec::new(), Vec::new(), false)
         })
     });
-    let found: Vec<_> = futures_util::future::join_all(looks).await.concat();
+    let looks = futures_util::future::join_all(looks).await;
+    let mut seen = Seen {
+        lost: Vec::new(),
+        live: Vec::new(),
+        unread: Vec::new(),
+        at: Utc::now() + ahead,
+    };
+    let mut found = Vec::new();
+    for ((repo, _), (past, live, is_whole)) in repos.iter().zip(looks) {
+        found.extend(past);
+        seen.live.extend(live);
+        if !is_whole {
+            seen.unread.push(repo.to_string());
+        }
+    }
     if found.is_empty() {
-        return Vec::new();
+        return Some(seen);
     }
     tokio::time::sleep(apart).await;
     let again = found.into_iter().map(|(run, was)| async move {
@@ -319,7 +362,13 @@ pub async fn look(
         })
     });
     let again = futures_util::future::join_all(again).await;
-    again.into_iter().flatten().collect()
+    seen.lost = again.into_iter().flatten().collect();
+    Some(seen)
+}
+
+/// What finds the tell again: it is sent once for each job and attempt.
+pub(super) fn mark(run: u64, job: &str, attempt: u64) -> String {
+    format!("run {run} job `{job}` (attempt {attempt}) has lost its machine")
 }
 
 /// Whether the ring told anyone of this job of `run` on the branch `reference` names.
@@ -343,11 +392,14 @@ pub fn rings(s: &State, found: &[(Silent, String)], spooled: &[MsgSent]) -> Vec<
     let mut out = Vec::new();
     for (f, then) in found {
         let (reference, mark, to) = (f.reference(), f.mark(), f.to(s));
+        // One loss has one voice: told as slow before, only its new start is news.
+        let slow = slow::mark(f.run, &f.job, f.attempt);
         // Told to anyone means done, also when the lead changed since.
-        if to
-            .iter()
-            .any(|to| told(s, spooled, to, &reference, &[&mark]))
-        {
+        let is_told = |to: &String| {
+            let mut marks = [&mark, &slow].into_iter();
+            marks.any(|m| told(s, spooled, to, &reference, &[m]))
+        };
+        if to.iter().any(is_told) {
             continue;
         }
         out.extend(to.iter().map(|to| checks(to, &reference, f.says(then))));
@@ -450,7 +502,8 @@ esac
                             "url": "u", "baseRefName": "main", "headRefOid": HEAD});
             let prs = [serde_json::from_value(pr).unwrap()];
             let bin = self.0.path().join("gh").display().to_string();
-            look(&bin, &[("o/r", &prs)], &Cache::default(), Duration::ZERO).await
+            let seen = look(&bin, &[("o/r", &prs)], &Cache::default(), Duration::ZERO).await;
+            seen.map_or(Vec::new(), |s| s.lost)
         }
 
         pub(in crate::red_main) fn calls(&self, of: &str) -> usize {
@@ -687,9 +740,13 @@ esac
         let body = crate::event::Known::MsgSent(sent[0].clone());
         kept.apply(&crate::event::Envelope::new(by, "r", body).into_event());
         assert_eq!(rings(&kept, &found, &[]), []);
+        let slow = format!("{}: 40 min", slow::mark(found.run, &found.job, 1));
+        let slow = [checks("agent:h/s/w", "o/r#3153", slow)];
+        assert_eq!(rings(&s, &found, &slow), [], "one loss, one voice");
         // Lost again after a new start: a tell of its own.
         found.attempt = 2;
         assert_eq!(rings(&kept, &found, &[]).len(), 2);
+        assert_eq!(rings(&s, &found, &slow).len(), 2);
         // With no agent on the branch, and for the default branch: who hears of a red.
         found.of = Of::Pr {
             number: 9,

@@ -1990,8 +1990,18 @@ and its lead, or for a default branch the root and the leads, once for each atte
 gate` it also starts that job again, once for each job and commit: on the default branch, and for a PR an agent of the
 fleet holds, never a person's. GitHub starts no job of a run that still goes on, so the tick ends the run first, and
 only when no other job of it works or waits. Everywhere else, and when it is lost a second time, the tell has the
-commands to do it by hand. A step without a `timeout-minutes` that the workflow file says plainly is not judged,
-so give each step one.
+commands to do it by hand. For a step without a `timeout-minutes` that the workflow file says plainly this cannot be
+known, so give each step one.
+
+In such a step a job is told as slow instead, to the same agents, once it runs twice as long as usual and at least 5
+minutes more. Usual is the middle of its last 20 green runs on the default branch; with fewer than 10 nothing is said.
+It may be a test that hangs or a machine that is gone: the fleet ends and starts nothing. A job told at three commits
+that each ended green is left alone for a week.
+
+When jobs wait for a machine 20 minutes longer than usual, the lead for CI (else the repository's lead) gets one tell
+for all of them, with how many wait and how long, and one when it is over. For a machine of your own that takes no job
+it says that it may be off.
+
 When every failed job ran on a Mac, the PRs behind it do not wait for one: once a PR with that `Fixes-main` line has
 merged and Linux is green with it, merges go on while the Mac proves it. A job that fails again with the mend in holds
 them until it passes, however many mends follow.
