@@ -647,11 +647,12 @@ pub fn sweep(dir: &Path, older_than: Duration) {
 /// What is compiled in from outside `src/`, a folder with its `/`. A test finds each
 /// `include_str!` and `include_bytes!` that leaves `src/` and fails on one that is not here.
 /// `programs/` holds the programs that are a file (#2018).
-const COMPILED_IN: [&str; 12] = [
+const COMPILED_IN: [&str; 13] = [
     "agents/asks-the-person.md",
     "agents/coordinator.md",
     "agents/goal-lead.md",
     "agents/implementer.md",
+    "agents/interview.md",
     "agents/project-lead.md",
     "skills/fleet/SKILL.md",
     "docs/brief.example.md",
@@ -1321,6 +1322,8 @@ trait Io {
     fn last_update(&self) -> Result<Option<chrono::DateTime<Utc>>, String>;
     /// This host restarts into an update now.
     fn updated(&self);
+    /// Seconds this process's own start was silent (`host_start::Start::fold`).
+    fn start_fold(&self) -> Option<f64>;
     fn now(&self) -> chrono::DateTime<Utc> {
         Utc::now()
     }
@@ -1352,6 +1355,8 @@ trait Io {
     /// the drain is for; the move is refused once the host already left `Serving`. False: a
     /// merge started since the last look and nothing changed; `over_merge` drains regardless.
     fn drain(&self, for_commit: String, until: tokio::time::Instant, over_merge: bool) -> bool;
+    /// To each page that types here, before the exit (#2879).
+    async fn last_word(&self);
     fn exit(&self, code: i32);
 }
 
@@ -1389,10 +1394,21 @@ async fn folded_ahead(c: tokio::process::Command, limit: Duration) -> String {
     let took = begun.elapsed().as_secs();
     match done {
         Ok(()) => format!("update: the new program read the log ahead in {took} s"),
+        // The start says itself how much was left and how long it took.
         Err(Refusal::Definite(why) | Refusal::Retry(why)) => format!(
-            "update: the new program did not read the log ahead ({took} s), so its start is slow: {why}"
+            "update: the log was not wholly read ahead ({took} s), the start reads the rest itself: {}",
+            error_first(&why)
         ),
     }
+}
+
+/// `said` from its `Error:` line on, and what came before it after that: the first line is the one
+/// a search of the log shows.
+fn error_first(said: &str) -> String {
+    let lines: Vec<&str> = said.lines().collect();
+    let at = lines.iter().position(|l| l.starts_with("Error: "));
+    let (before, error) = lines.split_at(at.unwrap_or(0));
+    [error, before].concat().join("\n")
 }
 
 impl Io for HostIo {
@@ -1527,6 +1543,10 @@ impl Io for HostIo {
         }
     }
 
+    fn start_fold(&self) -> Option<f64> {
+        self.0.start.fold()
+    }
+
     async fn gate_running(&self) -> Option<String> {
         // The guard `merge::serve` holds.
         let mut asked = self.0.unparked_work().into_iter();
@@ -1614,6 +1634,10 @@ impl Io for HostIo {
         }
         self.0.drain(for_commit, until);
         true
+    }
+
+    async fn last_word(&self) {
+        crate::pane_keeper::last_word().await;
     }
 
     fn exit(&self, code: i32) {
@@ -2192,6 +2216,7 @@ async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
         false,
     )
     .await;
+    crate::pane_keeper::last_word().await;
     restart(&host, exe)
 }
 
@@ -2379,6 +2404,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         eprintln!("agent-fleet host: binary replaced; exiting for the supervisor to restart");
         updates.apply(&p.id, StepEvent::Exit);
         io.updated();
+        io.last_word().await;
         io.exit(RESTART_STATUS);
         return;
     }
@@ -2530,7 +2556,8 @@ async fn behind(clone: &Path, running: Option<&str>, takes: &Takes) -> Result<Op
 
 /// Every `check_every`: when this host's commit is behind `origin/main`, ask this host (and no
 /// other) to update, once per target the fold still owes an answer for. A host that follows `main`
-/// asks at most once an hour, and not over its merges or tells for a while (`hold`, #3019). The
+/// asks at most once an hour, or once in 5 min after a start that was short, and not over its merges
+/// or tells for a while (`hold`, #3019, #3081). The
 /// request is run by `tick` like any other. While a merge holds the update of another host, or one
 /// past those limits, no new merge gate starts and it is asked for as soon as the running ones end
 /// (#1468).
@@ -2584,7 +2611,8 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
             } else {
                 target
             };
-            // At most one an hour (#3019). Until then none is due, so nothing is behind either.
+            // Not too soon after the last one (#3019, #3081): until then none is due, so nothing
+            // is behind either.
             if c.takes.bundled() {
                 // There is one to take now, so the line that says there is none goes.
                 if t.held_since.take().is_some() {
@@ -2596,8 +2624,9 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
                     io.note(format!("update: the last one holds nothing: {why}"));
                 }
                 t.no_time = no_time;
-                if let Some(hour) = Hold::hour(last.unwrap_or_default(), io.now()) {
-                    t.held_by(io, c, Some(hour), &target);
+                let last = last.unwrap_or_default();
+                if let Some(apart) = Hold::apart(last, io.start_fold(), io.now()) {
+                    t.held_by(io, c, Some(apart), &target);
                     t.due_since = None;
                     return io.order(OrderEvent::Clear).await;
                 }
@@ -3736,6 +3765,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
     /// updates: `publish` is the fold's record of an answer.
     #[derive(Default)]
     struct Fake {
+        said_last: std::cell::Cell<bool>,
         requests: std::cell::RefCell<Vec<Pending>>,
         answered_ids: std::cell::RefCell<std::collections::HashSet<String>>,
         failed_ids: std::cell::RefCell<std::collections::HashSet<String>>,
@@ -3769,6 +3799,8 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         last_update: std::cell::RefCell<Option<Result<chrono::DateTime<Utc>, String>>>,
         /// The clock, when the test sets it.
         clock: std::cell::Cell<Option<chrono::DateTime<Utc>>>,
+        /// How long the running process's start was silent.
+        start_fold: std::cell::Cell<Option<f64>>,
     }
 
     impl Fake {
@@ -3816,6 +3848,9 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         }
         fn now(&self) -> chrono::DateTime<Utc> {
             self.clock.get().unwrap_or_else(Utc::now)
+        }
+        fn start_fold(&self) -> Option<f64> {
+            self.start_fold.get()
         }
         async fn order(&self, event: OrderEvent) {
             self.order.borrow_mut().push(match event {
@@ -3927,7 +3962,11 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             self.log.borrow_mut().push("drain".into());
             true
         }
+        async fn last_word(&self) {
+            self.said_last.set(true);
+        }
         fn exit(&self, code: i32) {
+            assert!(self.said_last.get(), "no last word before the exit");
             self.log.borrow_mut().push(format!("exit {code}"));
         }
     }
@@ -5209,14 +5248,31 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
 
         let said = run("echo \"unexpected argument '--check'\" >&2; exit 2", long).await;
         assert!(
-            said.contains("did not read") && said.contains("unexpected argument"),
+            said.contains("not wholly read ahead") && said.contains("unexpected argument"),
             "{said}"
         );
+
+        // The reason stands on the first line, and nothing is said of a slow start.
+        let said = run(
+            "echo 'folded 250000 events and saved' >&2; echo 'Error: the state could not be saved' >&2; exit 1",
+            long,
+        )
+        .await;
+        let lines: Vec<_> = said.lines().collect();
+        assert!(
+            lines[0].ends_with("itself: Error: the state could not be saved"),
+            "{said}"
+        );
+        assert!(
+            lines[1].ends_with("folded 250000 events and saved"),
+            "{said}"
+        );
+        assert!(!said.contains("slow"), "{said}");
 
         let child = t.path().join("child");
         let hang = format!("sleep 600 & echo $! > '{}'; wait", child.display());
         let said = run(&hang, Duration::from_secs(1)).await;
-        assert!(said.contains("did not read"), "{said}");
+        assert!(said.contains("not wholly read ahead"), "{said}");
         let pid = std::fs::read_to_string(&child).unwrap();
         let pid: u32 = pid.trim().parse().unwrap();
         let ended = async {
@@ -6077,6 +6133,49 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             Some(io.now()),
             "from now on it is due"
         );
+    }
+
+    #[tokio::test]
+    async fn a_slow_start_after_a_quick_one_goes_back_to_the_hour() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        io.passes(0);
+        let c = ctx(&clone, &exe, Some(&first));
+
+        io.start_fold.set(Some(0.1));
+        io.updated();
+        let mut t = Timer::default();
+        io.passes(4);
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 0);
+        assert!(
+            io.notes.borrow()[0].contains("once in 5 min"),
+            "{:?}",
+            io.notes
+        );
+        io.passes(1);
+        t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 1);
+
+        // It restarted, and this start was long.
+        io.answer_all();
+        io.updated();
+        io.start_fold.set(Some(45.0));
+        commit_file(&origin, "src/other.rs", "\n", "three");
+        io.passes(59);
+        t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 1);
+        let said = io.notes.borrow().last().cloned().unwrap_or_default();
+        assert!(said.contains("once an hour"), "{said}");
+        io.passes(1);
+        t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 2);
     }
 
     #[tokio::test]

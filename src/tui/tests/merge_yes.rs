@@ -9,7 +9,7 @@ const OTHER: &str = "abcdef0123abcdef0123abcdef0123abcdef0123";
 const NO_MERGE: &str = "Your words approve no merge.";
 
 /// The hub itself, asked over its own routes by the client the terminal has.
-struct Real {
+pub(super) struct Real {
     client: crate::client::Client,
     http: reqwest::Client,
     base: String,
@@ -17,7 +17,7 @@ struct Real {
 }
 
 impl Real {
-    async fn new() -> [Real; 1] {
+    pub(super) async fn new() -> [Real; 1] {
         let hub = crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -80,6 +80,9 @@ impl Real {
 impl Fleet for Real {
     async fn snapshot(&self) -> Result<(State, Option<String>)> {
         Ok((self.client.state().await?, None))
+    }
+    async fn rules(&self, project: &str) -> Result<serde_json::Value> {
+        self.client.rules(project).await
     }
     async fn task(&self, _: &str, _: Known, _: Option<String>) -> Result<String> {
         unreachable!()

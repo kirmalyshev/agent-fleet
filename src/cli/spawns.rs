@@ -247,6 +247,39 @@ fn review_spawn_refused(s: &State, slug: &str, pr: u64, agent: &str, by: &str) -
         .map(|why| format!("{why}; start another agent with --name"))
 }
 
+/// Refuses a reviewer in another repository than the PR's where the host can start it in the PR's
+/// own, with the command that does (#2882): a tree of a repository it does not review is no use to
+/// it, and no hook of that repository can judge it. `said`: a retry does not say again why it goes on.
+fn review_belongs_here(
+    ctx: &Ctx,
+    s: &State,
+    at: (&str, Option<&str>),
+    asked: (&str, &str, &crate::fleet_config::Profile),
+    (slug, pr): (&str, u64),
+    said: bool,
+) -> Result<()> {
+    use crate::review::Belongs;
+    let (on, typed) = at;
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    let checkouts =
+        crate::fleet_config::served(&ctx.paths.dir, machine.as_deref()).unwrap_or_default();
+    match crate::review::belongs(s, on, asked, slug, &checkouts, machine.as_deref()) {
+        Belongs::Here => {}
+        Belongs::HereSince(why) if !said => eprintln!(
+            "agent-fleet: the reviewer of {slug}#{pr} gets a tree of {}, though {on} serves {slug}: {why}",
+            asked.0
+        ),
+        Belongs::HereSince(_) => {}
+        Belongs::ThePrs(own) => {
+            let host = typed.map(|h| format!(" --host {h}")).unwrap_or_default();
+            bail!(
+                "--reviews {slug}#{pr} refused: {on} serves {own}, and a reviewer's tree belongs to the repository it reviews; run `agent-fleet spawn {own} --reviews {own}#{pr}{host}` and add your other flags"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Why the retry of a queued `--reviews` spawn starts nobody: somebody has reviewed the PR's
 /// newest READY since, or still does (#2830). One line: the queue tells its last.
 fn review_not_needed(s: &State, slug: &str, pr: u64, now: chrono::DateTime<Utc>) -> Option<String> {
@@ -469,6 +502,14 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             if let Some(why) = review_spawn_refused(&state, slug, *pr, &agent, &me.id) {
                 bail!("--reviews {slug}#{pr} refused: {why}");
             }
+            review_belongs_here(
+                ctx,
+                &state,
+                (&d.host, host.as_deref()),
+                (&repo, &d.profile, &cfg.profiles[&d.profile]),
+                (slug, *pr),
+                queued.is_some(),
+            )?;
         } else if issue_n.is_none()
             && let Some(why) =
                 crate::fleet_config::uncounted_review(&repo, &issue.title, &d.profile)
@@ -1111,9 +1152,10 @@ fn handoff_dry_run(
         ),
         _ => req.name.clone(),
     };
-    let place = match &req.worktree {
-        Some(tree) => format!("{tree} on {}", req.branch),
-        None => format!("a new worktree on {}", req.branch),
+    let place = match req.place() {
+        StartPlace::Tree(tree) => format!("{tree} on {}", req.branch),
+        StartPlace::Checkout => format!("the main checkout of {}", req.repo),
+        StartPlace::New => format!("a new worktree on {}", req.branch),
     };
     let level = req.level.map_or(String::new(), |l| l.to_string());
     format!(

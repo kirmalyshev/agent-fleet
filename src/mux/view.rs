@@ -2,15 +2,19 @@
 //! check its occupant, read its size, stream its output, type, read its history, hold it at a
 //! size. herdr's half is `herdr/view.rs`, tmux's `tmux/view.rs`, Orca's `orca/view.rs`.
 
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use super::herdr::view as herdr;
+use super::herdr::{NotReached, WriteBroke};
 use super::orca::view as orca;
 use super::tmux::view as tmux;
+use super::{NotTaken, mux_gone};
 pub(crate) use herdr::sessions;
 pub(crate) use orca::panes as orca_panes;
 
@@ -71,6 +75,197 @@ impl Fit {
     /// A `terminal.closed` line with its reason, or `None` when the holder ended. Cancel safe.
     pub(crate) async fn next_line(&mut self) -> Option<String> {
         self.lines.next_line().await.ok().flatten()
+    }
+}
+
+/// What a failed call to a pane proves (#2879).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Proof {
+    /// It was refused: a check says no, a write did not happen, and asking again says the same.
+    Refused,
+    /// Nothing of a write was sent: it may be tried again.
+    Unsent,
+    /// A write may have happened, so it is tried again only where the multiplexer types a call
+    /// once (`View::new_call`); a check says nothing.
+    Unsure,
+    /// It was typed too long ago to be written now.
+    Late,
+}
+
+/// How a call to a pane failed, for the log (#2879): a kind and the system's own, and never a
+/// message, which could give back what was typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Broke {
+    NothingSent(ErrorKind),
+    Writing(Option<ErrorKind>),
+    NoAnswer,
+    /// The connection, or the multiplexer's own program, ended first.
+    Ended(Option<ErrorKind>),
+    Refused,
+}
+
+impl Broke {
+    pub(crate) fn of(e: &anyhow::Error) -> Broke {
+        let io = (e.chain())
+            .find_map(|c| c.downcast_ref::<std::io::Error>())
+            .map(std::io::Error::kind);
+        if let Some(NotReached(kind)) = e.downcast_ref() {
+            Broke::NothingSent(*kind)
+        } else if e.is::<NotTaken>() {
+            Broke::Refused
+        } else if e.is::<WriteBroke>() {
+            Broke::Writing(io)
+        } else if e.is::<tokio::time::error::Elapsed>() {
+            Broke::NoAnswer
+        } else {
+            Broke::Ended(io)
+        }
+    }
+}
+
+impl std::fmt::Display for Broke {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (what, io) = match self {
+            Broke::NothingSent(io) => ("nothing was sent", Some(io)),
+            Broke::Writing(io) => ("broke while it was sent", io.as_ref()),
+            Broke::NoAnswer => ("no answer in time", None),
+            Broke::Ended(io) => ("ended before its answer", io.as_ref()),
+            Broke::Refused => ("refused", None),
+        };
+        f.write_str(what)?;
+        io.map_or(Ok(()), |io| write!(f, " ({io})"))
+    }
+}
+
+/// A failed call to a pane: what is certain, and the words for the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fault {
+    pub(crate) proof: Proof,
+    pub(crate) why: String,
+    /// For the log; `None` when no call failed: a plain no.
+    pub(crate) broke: Option<Broke>,
+}
+
+impl Fault {
+    pub(crate) fn new(proof: Proof, why: impl Into<String>) -> Fault {
+        Fault {
+            proof,
+            why: why.into(),
+            broke: None,
+        }
+    }
+
+    pub(crate) fn broke(self, broke: Broke) -> Fault {
+        Fault {
+            broke: Some(broke),
+            ..self
+        }
+    }
+
+    /// Of a write that went out and had no answer in its time.
+    pub(crate) fn unanswered() -> Fault {
+        let why = "it was not confirmed in time: look before you type it again";
+        Fault::new(Proof::Unsure, why).broke(Broke::NoAnswer)
+    }
+
+    /// Of a check by `who`: `no` when it said that the pane or its agent is not there.
+    pub(super) fn of_check(e: &anyhow::Error, who: &str, no: &str) -> Fault {
+        let gone = ["pane_not_found", "agent_not_found", "session_not_found"];
+        match mux_gone(e, &gone) {
+            true => Fault::new(Proof::Refused, no),
+            false => Fault::new(Proof::Unsure, format!("{who} did not answer")).broke(Broke::of(e)),
+        }
+    }
+
+    /// Of a write through `who`.
+    pub(super) fn of_write(e: &anyhow::Error, who: &str) -> Fault {
+        let fault = if e.is::<NotReached>() {
+            Fault::new(Proof::Unsent, format!("{who} could not be reached"))
+        } else if e.is::<NotTaken>() {
+            Fault::new(Proof::Refused, format!("{who} did not take the input"))
+        } else {
+            let why = format!("{who} did not confirm it: look before you type it again");
+            Fault::new(Proof::Unsure, why)
+        };
+        fault.broke(Broke::of(e))
+    }
+}
+
+/// Words alone are a refusal.
+impl From<String> for Fault {
+    fn from(why: String) -> Fault {
+        Fault::new(Proof::Refused, why)
+    }
+}
+
+impl From<&str> for Fault {
+    fn from(why: &str) -> Fault {
+        why.to_string().into()
+    }
+}
+
+impl From<Fault> for String {
+    fn from(fault: Fault) -> String {
+        fault.why
+    }
+}
+
+/// How long the checks of an open view may fail before it ends: longer than a write is tried, so
+/// what was not typed is still named on the view it was typed into.
+const FAILING: Duration = Duration::from_millis(if cfg!(test) { 2_500 } else { 5_000 });
+
+/// How soon a failed check is made again: sooner than the next one's turn, so that short failures
+/// that keep time with the turns do not look like one long failure.
+pub(crate) const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 200 });
+
+/// The checks of an open view (#2879): one that says the pane is gone ends it at once, others only
+/// when none was good for `FAILING`.
+#[derive(Default)]
+pub(crate) struct Checks {
+    /// When the first check since the last good one was asked for.
+    failing: Option<Instant>,
+    said: bool,
+}
+
+impl Checks {
+    /// What the check asked for at `asked` said: its answer, `None` for a failure that is waited
+    /// out, or why the view ends.
+    pub(crate) fn heard<T>(
+        &mut self,
+        asked: Instant,
+        got: Result<T, Fault>,
+    ) -> Result<Option<T>, String> {
+        let fault = match got {
+            Ok(good) => {
+                self.failing = None;
+                return Ok(Some(good));
+            }
+            Err(fault) => fault,
+        };
+        let since = *self.failing.get_or_insert(asked);
+        if fault.proof == Proof::Refused || since.elapsed() >= FAILING {
+            return Err(fault.why);
+        }
+        Ok(None)
+    }
+
+    /// What to tell the page when it changed: whether the view may be old. `asked`: when the check
+    /// still under way was asked for.
+    pub(crate) fn word(&mut self, asked: Option<Instant>) -> Option<String> {
+        let old = self.failing.is_some() || asked.is_some_and(|at| at.elapsed() >= FAILING);
+        (old != std::mem::replace(&mut self.said, old))
+            .then(|| serde_json::json!({ "type": "stale", "on": old }).to_string())
+    }
+}
+
+/// The end of the check under way and when it was asked for; never, when there is none. Cancel
+/// safe: the check stays where it is.
+pub(crate) async fn answered<T>(
+    asking: &mut Option<(Instant, impl Future<Output = T> + Unpin)>,
+) -> (Instant, T) {
+    match asking {
+        Some((asked, check)) => (*asked, check.await),
+        None => std::future::pending().await,
     }
 }
 
@@ -137,6 +332,17 @@ impl View {
         orca::View::find(bin, panes, handle, name).map(View::Orca)
     }
 
+    /// Whether `other` is this very terminal, as both were last seen: what is remembered of one is
+    /// not said of another under the same name (#2879).
+    pub(crate) fn is_same(&self, other: &View) -> bool {
+        match (self, other) {
+            (View::Herdr(a), View::Herdr(b)) => a.is_same(b),
+            (View::Tmux(a), View::Tmux(b)) => a.is_same(b),
+            (View::Orca(a), View::Orca(b)) => a.is_same(b),
+            _ => false,
+        }
+    }
+
     /// Whether the multiplexer only reads this pane's screen: no history, and no held size.
     pub(crate) fn only_reads(&self) -> bool {
         matches!(self, View::Orca(_))
@@ -144,7 +350,7 @@ impl View {
 
     /// Refused unless the pane still holds the agent `name`: text must never reach a shell or a
     /// new occupant. Asked before every write.
-    pub(crate) async fn occupied(&self, name: Option<&str>) -> Result<(), String> {
+    pub(crate) async fn occupied(&self, name: Option<&str>) -> Result<(), Fault> {
         match self {
             View::Herdr(v) => v.occupied(name).await,
             View::Tmux(v) => v.occupied().await,
@@ -156,7 +362,7 @@ impl View {
     pub(crate) async fn size(
         &self,
         tty: fn(u32) -> Option<(u16, u16)>,
-    ) -> Result<(u16, u16), String> {
+    ) -> Result<(u16, u16), Fault> {
         match self {
             View::Herdr(v) => v.size(tty).await,
             View::Tmux(v) => v.size().await,
@@ -187,8 +393,25 @@ impl View {
             .then(|| serde_json::json!({ "type": "scrolled", "back": back }).to_string())
     }
 
+    /// What is typed from here on is another call, not the last one tried again. Whether the
+    /// multiplexer types a call only once, however often it is tried (#2879).
+    pub(crate) fn new_call(&self) -> bool {
+        matches!(self, View::Tmux(v) if v.new_call())
+    }
+
+    /// Whether the pane shows a question, by its screen or by what the multiplexer says of the
+    /// agent: what was typed before it came up would pick an answer (#2879).
+    pub(crate) async fn asks(&self) -> anyhow::Result<bool> {
+        let (says, screen) = match self {
+            View::Herdr(v) => (v.is_blocked().await?, v.screen().await?),
+            View::Tmux(v) => (false, v.screen().await?),
+            View::Orca(v) => (false, v.screen().await?),
+        };
+        Ok(says || crate::program::screen::dialog_open(screen.trim_end()))
+    }
+
     /// Bytes as typed. The caller has just asked `occupied`, as for `paste` and `key`.
-    pub(crate) async fn text(&self, text: &str) -> Result<(), String> {
+    pub(crate) async fn text(&self, text: &str) -> Result<(), Fault> {
         match self {
             View::Herdr(v) => v.text(text).await,
             View::Tmux(v) => v.text(text).await,
@@ -197,7 +420,7 @@ impl View {
     }
 
     /// Bracketed when the program in the pane asked for bracketed paste.
-    pub(crate) async fn paste(&self, text: &str) -> Result<(), String> {
+    pub(crate) async fn paste(&self, text: &str) -> Result<(), Fault> {
         match self {
             View::Herdr(v) => v.paste(text).await,
             View::Tmux(v) => v.paste(text).await,
@@ -206,7 +429,7 @@ impl View {
     }
 
     /// `up`, `down`, `left` or `right`, encoded for the pane's cursor-key mode.
-    pub(crate) async fn key(&self, key: &str) -> Result<(), String> {
+    pub(crate) async fn key(&self, key: &str) -> Result<(), Fault> {
         match self {
             View::Herdr(v) => v.key(key).await,
             View::Tmux(v) => v.key(key).await,

@@ -1,9 +1,10 @@
 //! The one card about the worktrees from before the fleet (#2968), and what the person said to it:
-//! `old-trees.json` in the host's data folder, one state for the whole card, a state machine
-//! (docs/STATE-MACHINES.md). It is written before the card is sent and before a tree goes.
-//! `leftovers::old` is the host's pass that raises the card, and it alone removes on it: an
-//! agent's `retire` never gets this yes. A file nobody can read is never "no file": no card is
-//! raised by it, nothing is a yes and nothing goes.
+//! `old-trees.json` in the host's data folder, and for each project connected later one of its own,
+//! a file in `old-trees/` beside the list of projects (`connected_since`). One state for the whole
+//! card, a state machine (docs/STATE-MACHINES.md). It is written before the card is sent and
+//! before a tree goes. `leftovers::old` is the host's pass that raises the card, and it alone
+//! removes on it: an agent's `retire` never gets this yes. A file nobody can read is never "no
+//! file": no card is raised by it, nothing is a yes and nothing goes.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -14,8 +15,108 @@ use serde::{Deserialize, Serialize};
 use crate::state::{Ask, AskState, State};
 
 const FILE: &str = "old-trees.json";
-/// The options of the card; an answer is one of them, or the person's own words.
-const KEEP: &str = "Keep — you are not asked again";
+/// The folder of the later projects' cards, for every instance.
+const LATER: &str = "old-trees";
+
+/// Which card it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum About {
+    /// What was here before the fleet, in the projects connected from the start.
+    Start,
+    /// What was in a project connected later.
+    Project {
+        /// Its git folder, as `connected_since` has it.
+        folder: String,
+        name: String,
+    },
+}
+
+/// The file of a later project's card.
+#[derive(Serialize, Deserialize)]
+struct Later {
+    /// Its name when the card was made.
+    project: String,
+    /// The data folder of the instance that raised it, which alone follows it.
+    by: PathBuf,
+    #[serde(flatten)]
+    card: Card,
+}
+
+impl About {
+    /// What the trees of the card are from before.
+    pub(crate) fn before(&self) -> String {
+        match self {
+            About::Start => "the fleet".into(),
+            About::Project { name, .. } => format!("{name} was connected"),
+        }
+    }
+
+    /// The cause of the card. It begins as the one of `leftovers`' own card, which every version
+    /// of the slow pass leaves alone (`Ask::no_stall`), and ends as an older hub and page know
+    /// this one (`Ask::about_old_trees`).
+    pub(crate) fn cause(&self, host: &str) -> String {
+        match self {
+            About::Start => format!("ownerless@{host}/before-fleet"),
+            About::Project { name, .. } => format!("ownerless@{host}/{name}/before-fleet"),
+        }
+    }
+
+    pub(crate) fn file(&self, data_dir: &Path) -> PathBuf {
+        match self {
+            About::Start => file(data_dir),
+            About::Project { folder, .. } => {
+                let sum = ring::digest::digest(&ring::digest::SHA256, folder.as_bytes());
+                let name: String = sum.as_ref()[..8]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let beside = crate::connected_since::file(data_dir);
+                beside.with_file_name(LATER).join(name + ".json")
+            }
+        }
+    }
+
+    /// The same under the name its card was made with: the list may name the project otherwise
+    /// since then, and the cause on the board does not change.
+    pub(crate) fn as_raised(&self, data_dir: &Path) -> Result<About, String> {
+        let About::Project { folder, .. } = self else {
+            return Ok(self.clone());
+        };
+        let later: Option<Later> = load(&self.file(data_dir))?;
+        Ok(later.map_or_else(
+            || self.clone(),
+            |l| About::Project {
+                folder: folder.clone(),
+                name: l.project,
+            },
+        ))
+    }
+
+    /// The card; `Ok(None)`: none was raised yet, or another instance did and follows it.
+    pub(crate) fn read(&self, data_dir: &Path) -> Result<Option<Card>, String> {
+        match self {
+            About::Start => load(&file(data_dir)),
+            About::Project { .. } => {
+                let later: Option<Later> = load(&self.file(data_dir))?;
+                Ok(later.filter(|l| l.by == data_dir).map(|l| l.card))
+            }
+        }
+    }
+
+    /// Written whole beside the file and renamed over it. The caller holds the pass's lock.
+    pub(crate) fn write(&self, data_dir: &Path, card: &Card) -> Result<(), String> {
+        let file = self.file(data_dir);
+        match self {
+            About::Start => save(&file, card),
+            About::Project { name, .. } => {
+                let dir = file.parent().unwrap_or(&file);
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                let (project, by, card) = (name.clone(), data_dir.into(), card.clone());
+                save(&file, &Later { project, by, card })
+            }
+        }
+    }
+}
 
 /// One tree of the card as it was when the card was made. One that differs now stays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,41 +321,35 @@ pub(crate) fn file(data_dir: &Path) -> PathBuf {
     data_dir.join(FILE)
 }
 
-/// The card of this host; `Ok(None)`: none was raised yet.
-pub(crate) fn read(data_dir: &Path) -> Result<Option<Card>, String> {
-    let file = file(data_dir);
+fn load<T: serde::de::DeserializeOwned>(file: &Path) -> Result<Option<T>, String> {
     let unread = |e: &dyn std::fmt::Display| format!("{} cannot be read: {e}", file.display());
-    match std::fs::read(&file) {
+    match std::fs::read(file) {
         Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| unread(&e)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(unread(&e)),
     }
 }
 
-/// Written whole beside the file and renamed over it. The caller holds the pass's lock.
-pub(crate) fn write(data_dir: &Path, card: &Card) -> Result<(), String> {
-    let file = file(data_dir);
+fn save(file: &Path, card: &impl Serialize) -> Result<(), String> {
     let tmp = file.with_extension("json.tmp");
     let text = serde_json::to_vec_pretty(card).expect("a card is JSON");
     std::fs::File::create(&tmp)
         .and_then(|mut f| f.write_all(&text).and_then(|()| f.sync_all()))
-        .and_then(|()| std::fs::rename(&tmp, &file))
+        .and_then(|()| std::fs::rename(&tmp, file))
         .map_err(|e| format!("{} cannot be written: {e}", file.display()))
 }
 
-/// The cause of the card. It begins as the one of `leftovers`' own card, which every version of
-/// the slow pass leaves alone (`Ask::no_stall`).
-pub(crate) fn cause(host: &str) -> String {
-    format!("ownerless@{host}/before-fleet")
-}
-
-/// The card's options: what keeps, and what deletes.
+/// The card's options: what keeps, and what deletes. An answer is one of them, or the person's
+/// own words.
 pub(crate) fn options(trees: usize) -> [String; 2] {
-    let these = match trees {
-        1 => "this 1".to_string(),
-        n => format!("these {n}"),
+    let (them, these) = match trees {
+        1 => ("it", "this 1".to_string()),
+        n => ("them", format!("these {n}")),
     };
-    [KEEP.to_string(), format!("Delete — {these} only")]
+    [
+        format!("Keep — you are not asked about {them} again"),
+        format!("Delete — {these} only"),
+    ]
 }
 
 /// What stands on the card now.
@@ -272,11 +367,11 @@ pub(crate) enum Said {
 
 /// Only the option itself, word for word, is a "Delete": one with words added may take some of it
 /// back. The hub knows no press from the same line typed.
-pub(crate) fn said(s: &State, host: &str, card: &Raised) -> Said {
+pub(crate) fn said(s: &State, about: &About, host: &str, card: &Raised) -> Said {
     let Some(a) = s.asks.get(&card.id) else {
         return Said::NoCard;
     };
-    if a.ask().cause.as_deref() != Some(cause(host).as_str()) {
+    if a.ask().cause.as_deref() != Some(about.cause(host).as_str()) {
         return Said::NoCard;
     }
     match a {
@@ -369,6 +464,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::event::{Actor, ActorKind, AnswerHeld, AskAnswered, AskWithdrawn, Envelope, Known};
 
+    fn said_start(s: &State, host: &str, card: &Raised) -> Said {
+        said(s, &About::Start, host, card)
+    }
+
     fn tree(path: &str) -> Tree {
         Tree {
             path: path.into(),
@@ -389,8 +488,8 @@ pub(crate) mod tests {
     }
 
     /// The card `id` of `host` about `trees` trees, on the board.
-    pub(crate) fn raise(s: &mut State, host: &str, id: &str, trees: &[Tree]) {
-        let ask = Known::AskRaised(crate::leftovers::old::card(host, trees));
+    pub(crate) fn raise(s: &mut State, about: &About, host: &str, id: &str, trees: &[Tree]) {
+        let ask = Known::AskRaised(crate::leftovers::old::card(about, host, trees));
         write_event(s, id, ActorKind::Host, ask, None);
     }
 
@@ -538,7 +637,7 @@ pub(crate) mod tests {
         let trees = [tree("/a"), tree("/b")];
         let on = |host: &str, words: Option<&str>| {
             let mut s = State::default();
-            raise(&mut s, host, "c", &trees);
+            raise(&mut s, &About::Start, host, "c", &trees);
             if let Some(words) = words {
                 answer(&mut s, "c", words);
             }
@@ -546,10 +645,13 @@ pub(crate) mod tests {
         };
         let delete = delete(2);
         assert_eq!(delete, "Delete — these 2 only");
-        assert_eq!(said(&on("h", None), "h", &raised()), Said::Nothing);
-        assert_eq!(said(&on("h", Some(&delete)), "h", &raised()), Said::Delete);
+        assert_eq!(said_start(&on("h", None), "h", &raised()), Said::Nothing);
+        assert_eq!(
+            said_start(&on("h", Some(&delete)), "h", &raised()),
+            Said::Delete
+        );
         for words in [
-            KEEP,
+            &options(2)[0],
             "Delete",
             "delete",
             "Delete.",
@@ -560,14 +662,14 @@ pub(crate) mod tests {
             &format!("{delete} — but not the second"),
         ] {
             assert_eq!(
-                said(&on("h", Some(words)), "h", &raised()),
+                said_start(&on("h", Some(words)), "h", &raised()),
                 Said::Keep,
                 "{words}"
             );
         }
         let s = on("h", Some(&delete));
         assert_eq!(
-            said(
+            said_start(
                 &s,
                 "h",
                 &Raised {
@@ -578,7 +680,7 @@ pub(crate) mod tests {
             Said::NoCard
         );
         // The same path may stand on another host.
-        assert_eq!(said(&s, "other", &raised()), Said::NoCard);
+        assert_eq!(said_start(&s, "other", &raised()), Said::NoCard);
 
         // The board holds a press for some seconds, and an answer in force while it is changed.
         let held = |answer: &str, replaces: Option<&str>| {
@@ -595,12 +697,12 @@ pub(crate) mod tests {
         let press = held(&delete, None);
         write_event(&mut s, "", ActorKind::Human, press, Some("c"));
         assert!(matches!(s.asks["c"], AskState::Pending(_)));
-        assert_eq!(said(&s, "h", &raised()), Said::Nothing);
+        assert_eq!(said_start(&s, "h", &raised()), Said::Nothing);
         let mut s = on("h", Some(&delete));
-        let change = held(KEEP, Some(&delete));
+        let change = held(&options(2)[0], Some(&delete));
         write_event(&mut s, "", ActorKind::Human, change, Some("c"));
         assert!(matches!(s.asks["c"], AskState::Pending(_)));
-        assert_eq!(said(&s, "h", &raised()), Said::Nothing);
+        assert_eq!(said_start(&s, "h", &raised()), Said::Nothing);
 
         // An agent's word is none.
         let mut s = on("h", Some(&delete));
@@ -608,7 +710,7 @@ pub(crate) mod tests {
             panic!()
         };
         a.by = Some("agent:h/s/lead".into());
-        assert_eq!(said(&s, "h", &raised()), Said::Nothing);
+        assert_eq!(said_start(&s, "h", &raised()), Said::Nothing);
 
         let mut s = on("h", None);
         let back = Known::AskWithdrawn(AskWithdrawn {
@@ -617,14 +719,14 @@ pub(crate) mod tests {
             standing: None,
         });
         write_event(&mut s, "", ActorKind::Host, back, Some("c"));
-        assert_eq!(said(&s, "h", &raised()), Said::Withdrawn);
+        assert_eq!(said_start(&s, "h", &raised()), Said::Withdrawn);
     }
 
     /// A computer that was off for days still finds the answer.
     #[test]
     fn the_answer_waits_for_a_host_that_was_off_for_days() {
         let mut s = State::default();
-        raise(&mut s, "h", "c", &[tree("/a"), tree("/b")]);
+        raise(&mut s, &About::Start, "h", "c", &[tree("/a"), tree("/b")]);
         answer(&mut s, "c", &delete(2));
         let mut after = |days| {
             let actor = Actor {
@@ -632,11 +734,11 @@ pub(crate) mod tests {
                 id: "host:h".into(),
             };
             let trees = [tree("/z")];
-            let other = Known::AskRaised(crate::leftovers::old::card("z", &trees));
+            let other = Known::AskRaised(crate::leftovers::old::card(&About::Start, "z", &trees));
             let mut e = Envelope::new(actor, "p", other);
             e.ts = Utc::now() + chrono::Duration::days(days);
             s.apply(&e.into_event());
-            said(&s, "h", &raised())
+            said_start(&s, "h", &raised())
         };
         assert_eq!(after(29), Said::Delete);
         assert_eq!(after(31), Said::NoCard);
@@ -645,43 +747,52 @@ pub(crate) mod tests {
     #[test]
     fn a_file_nobody_can_read_is_not_no_file_and_no_yes() {
         let d = tempfile::tempdir().unwrap();
-        assert_eq!(read(d.path()), Ok(None));
+        assert_eq!(About::Start.read(d.path()), Ok(None));
         let card = Card::Deleting {
             card: raised(),
             left: vec![tree("/a")],
             judged: Judged::default(),
         };
-        write(d.path(), &card).unwrap();
-        assert_eq!(read(d.path()), Ok(Some(card)));
+        About::Start.write(d.path(), &card).unwrap();
+        assert_eq!(About::Start.read(d.path()), Ok(Some(card)));
         let names: Vec<_> = std::fs::read_dir(d.path()).unwrap().collect();
         assert_eq!(names.len(), 1, "nothing is left beside it");
         for broken in ["", "{", r#"{"state":"of a later version"}"#] {
             std::fs::write(file(d.path()), broken).unwrap();
-            assert!(read(d.path()).unwrap_err().contains(FILE), "{broken}");
+            assert!(
+                About::Start.read(d.path()).unwrap_err().contains(FILE),
+                "{broken}"
+            );
         }
         std::fs::remove_file(file(d.path())).unwrap();
         std::fs::create_dir(file(d.path())).unwrap();
-        assert!(read(d.path()).is_err());
+        assert!(About::Start.read(d.path()).is_err());
     }
 
     /// A program that words the option otherwise still knows the "Delete" of the card it finds.
     #[test]
     fn the_answer_is_compared_with_the_option_as_the_card_was_sent() {
         let mut s = State::default();
-        raise(&mut s, "h", "c", &[tree("/a"), tree("/b")]);
+        raise(&mut s, &About::Start, "h", "c", &[tree("/a"), tree("/b")]);
         answer(&mut s, "c", "Remove both");
-        assert_eq!(said(&s, "h", &raised()), Said::Keep);
+        assert_eq!(said_start(&s, "h", &raised()), Said::Keep);
         let older = Raised {
             delete: "Remove both".into(),
             ..raised()
         };
-        assert_eq!(said(&s, "h", &older), Said::Delete);
+        assert_eq!(said_start(&s, "h", &older), Said::Delete);
     }
 
     #[test]
     fn the_coordinator_is_told_what_an_answer_did_and_what_is_left() {
         let mut s = State::default();
-        raise(&mut s, "h", "c", &[tree("/w/a"), tree("/w/b")]);
+        raise(
+            &mut s,
+            &About::Start,
+            "h",
+            "c",
+            &[tree("/w/a"), tree("/w/b")],
+        );
         let ask = s.asks["c"].ask();
         let delete = delete(2);
         assert!(
@@ -689,7 +800,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .contains("The host removes")
         );
-        let kept = order(ask, None, KEEP).unwrap();
+        let kept = order(ask, None, &options(2)[0]).unwrap();
         assert_eq!(kept, "NOTHING WAS DELETED. Nobody does anything.");
         for words in ["Delete", "delete only the first"] {
             let text = order(ask, None, words).unwrap();
@@ -705,7 +816,8 @@ pub(crate) mod tests {
             }
         }
         // Delete, Keep, own words: some may have gone, whatever the answer just before was.
-        for (prior, words) in [(&*delete, KEEP), (KEEP, "stop"), ("stop", KEEP)] {
+        let keep = &*options(2)[0];
+        for (prior, words) in [(&*delete, keep), (keep, "stop"), ("stop", keep)] {
             let text = order(ask, Some(prior), words).unwrap();
             assert!(
                 text.starts_with("This answer deletes nothing: ") && !text.contains("NOTHING"),
@@ -713,17 +825,17 @@ pub(crate) mod tests {
             );
             assert!(text.contains("what an earlier Delete removed is gone"));
         }
-        let again = order(ask, Some(KEEP), &delete).unwrap();
+        let again = order(ask, Some(&options(2)[0]), &delete).unwrap();
         assert!(again.contains("those still to be looked at"), "{again}");
         let other = Ask {
             cause: Some("ownerless@h".into()),
             ..ask.clone()
         };
-        assert_eq!(order(&other, None, KEEP), None);
+        assert_eq!(order(&other, None, &options(2)[0]), None);
         let long: Vec<Tree> = (0..400)
             .map(|n| tree(&format!("/w/{n}/{}", "x".repeat(60))))
             .collect();
-        raise(&mut s, "h", "long", &long);
+        raise(&mut s, &About::Start, "h", "long", &long);
         let text = order(s.asks["long"].ask(), None, "Delete").unwrap();
         assert!(text.len() < TOLD + 2048 && text.contains("more, on the card"));
     }

@@ -955,6 +955,7 @@ pub fn queue(
         .iter()
         .take(REPORTED_RUNNING)
         .map(|j| HeavyJob {
+            agent: None,
             pid: j.pid,
             since: DateTime::from_timestamp(j.admitted, 0).unwrap_or_default(),
             cwd: j.cwd.clone(),

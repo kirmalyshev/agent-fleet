@@ -1404,10 +1404,10 @@ async fn the_tabs_are_one_line_and_a_tab_of_three_names_them() {
     assert!(press(&mut app, KeyCode::Left).await == Tab::Findings);
     assert!(press(&mut app, KeyCode::Tab).await == Tab::Machines);
     assert!(press(&mut app, one('7')).await == Tab::Findings);
-    // Kept for a tab to come: nothing happens, and nothing speaks of it.
-    assert!(press(&mut app, one('5')).await == Tab::Findings);
+    assert!(press(&mut app, one('5')).await == Tab::Rules);
+    // No tab has this number: nothing happens, and nothing speaks of it.
+    assert!(press(&mut app, one('8')).await == Tab::Rules);
     assert_eq!(app.fresh_note(), None);
-    assert!(!tab_lines(&app, 80)[0].to_string().contains('5'));
 }
 
 #[tokio::test]

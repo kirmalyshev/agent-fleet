@@ -930,6 +930,7 @@ pub(crate) async fn run_retire<'a>(
     let plan = super::Plan {
         checkout,
         script: Some(retire),
+        unhooked: None,
         base,
         patches: &patches,
         decide_cmd: &cmd,
@@ -968,6 +969,16 @@ pub(crate) async fn retire_in(
         return Err(crate::fleet_config::no_checkout(repo));
     };
     let (cfg, _) = crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    // #2882: this repository's hook has no say over another's tree. A closed pane asked for no
+    // retire: the sweep of dead trees takes it.
+    if !by_place
+        && cfg.retire_script().is_some()
+        && let Ok(view) = host.view()
+        && super::reviewed::foreign(&view.state, Some(agent), repo, Path::new(worktree)).await
+    {
+        eprintln!("agent-fleet host: {worktree} is of a repository it reviewed: left to the sweep");
+        return Ok(());
+    }
     // `by_place`: whether a script found by its place (#1897) runs too. It does where the fleet
     // removes the tree anyway (a failed spawn), and not on a closed pane, which asked for no
     // retire.
@@ -2234,6 +2245,107 @@ mod tests {
         assert_eq!(closed, Some(RetireOutcome::Retired));
         assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
         assert!(!f.wt.exists());
+    }
+
+    /// #3065: after `repo rm` a mark, which the host also writes by guess, takes no tree that is
+    /// named like the agent. The record of its making does.
+    #[tokio::test]
+    async fn after_repo_rm_a_retire_takes_only_the_extra_tree_on_record_as_the_agents() {
+        let id = "agent:h/s/t-1";
+        for rule in [None, Some(crate::state::TASK_ENDED_RULE)] {
+            for (connected, guess_goes, own_goes) in [
+                (Some(false), false, true),
+                (None, false, false),
+                (Some(true), true, true),
+            ] {
+                let f = fx();
+                configure(&f);
+                let root = f.co.parent().unwrap();
+                let [guess, own] = ["t-1-guess", "t-1-own"].map(|name| {
+                    let tree = root.join(name);
+                    let path = tree.to_str().unwrap();
+                    sh(&f.co, &["worktree", "add", "-q", "--detach", path]);
+                    tree
+                });
+                crate::sweep::mark(guess.to_str().unwrap(), id);
+                crate::born::record(&crate::born::Birth {
+                    path: own.display().to_string(),
+                    agent: id.into(),
+                    session: None,
+                    task: None,
+                    at: chrono::Utc::now(),
+                    command: None,
+                });
+                f.mark(id);
+                let (sock, _) = herdr(root);
+                let (mut host, store) = serving_host(&f, sock);
+                host.cfg.checkouts.clear();
+                // The record names no tree: the pane's first folder does.
+                let (_, mut sp) = spawned_in(&f, id);
+                let mut answer = sp.result().cloned().unwrap();
+                answer.worktree = None;
+                sp.set_result_for_test(Some(answer));
+                wrote_spawn(&store, &sp);
+                for (body, age) in [
+                    (
+                        crate::event::Known::AgentUp(crate::event::AgentUp {
+                            agent: id.into(),
+                            host: "h".into(),
+                            kind: None,
+                            state: crate::event::AgentState::Idle,
+                            pane: Some("p1".into()),
+                        }),
+                        80,
+                    ),
+                    (
+                        crate::event::Known::AgentUsage(crate::event::AgentUsage {
+                            agent: id.into(),
+                            session: None,
+                            context_tokens: None,
+                            context_session: None,
+                            rss_kb: None,
+                            cpu_pct: None,
+                            procs: None,
+                            cwd: Some(f.wt().into()),
+                            behind: None,
+                        }),
+                        79,
+                    ),
+                    (
+                        crate::event::Known::RetireRequested(crate::event::RetireRequested {
+                            agent: id.into(),
+                            host: "h".into(),
+                            decide: None,
+                            rule: rule.map(Into::into),
+                            replace_lead: None,
+                        }),
+                        1,
+                    ),
+                ] {
+                    if age == 1 {
+                        log_ended_task(&store, id);
+                    }
+                    let by = crate::event::Actor {
+                        kind: crate::event::ActorKind::Host,
+                        id: "host:h".into(),
+                    };
+                    let mut e = Envelope::new(by, "p", body).into_event();
+                    e.ts = chrono::Utc::now() - chrono::Duration::minutes(age);
+                    store.append(&e).unwrap();
+                }
+                let _list = crate::connected::tests::pretend(match connected {
+                    Some(yes) => Ok(yes.then(|| f.co.clone()).into_iter().collect()),
+                    None => Err("torn".into()),
+                });
+                serve(&host, &mut Served::load(root)).await;
+                let view = host.view().unwrap();
+                let said: Vec<_> = view.state.retires.values().map(|r| r.closed()).collect();
+                let case = format!("{rule:?}, connected {connected:?}: {said:?}");
+                assert!(!f.wt.exists(), "the asked one goes as before: {case}");
+                assert_eq!(!guess.exists(), guess_goes, "a guessed mark, {case}");
+                assert_eq!(!own.exists(), own_goes, "on record, {case}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -837,7 +837,9 @@ export function useBoardTruth(board: Board, askedAt: number) {
   const mine = useAnswers();
   useEffect(() => {
     const all = board.inbox ?? [];
-    answers.seen(all, askedAt);
+    // A copy the page kept says nothing of what the hub has, but for a held press: a board asked for
+    // after the hub's reply that does not list its card ends it.
+    answers.seen(all.filter(item => !item.isKept || mine[item.id]?.phase === 'saved'), askedAt);
     prune(all);
     keepPictures(board.images ?? {});
   }, [board, mine, askedAt]);

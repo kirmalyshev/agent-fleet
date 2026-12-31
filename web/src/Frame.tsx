@@ -51,7 +51,7 @@ import {useTaskTruth} from './GiveTask.tsx';
 import {HasStart, StartButton, StartNew} from './StartNew.tsx';
 import {folded} from './answers.ts';
 import {isEmptyInbox} from './inbox.ts';
-import {setFilter, useAnswers, useKept} from './inboxStore.ts';
+import {setFilter, useAnswers, useKept, useUnsentKept} from './inboxStore.ts';
 import {GROUPS, More, TabBar, useCoordinator, type Coordinator} from './Phone.tsx';
 import {QuestionScreen} from './PhoneInbox.tsx';
 import {useTabScroll} from './scroll.ts';
@@ -344,7 +344,7 @@ export function Frame({
   // "Show all" tasks, kept while the page lives: it changes what every tab is sent.
   const [isAllAsked, setAllAsked] = useState(false);
   const path = isAllAsked ? '/board?all=1' : '/board';
-  const live = useBoard(token, path, onRefused);
+  const live = useUnsentKept(useBoard(token, path, onRefused));
   // The other tabs' file: asked for once the board is drawn, so that a tab pressed later is there;
   // at once on such a tab's own address.
   const isLateTab = tab !== 'inbox' && tab !== 'more';

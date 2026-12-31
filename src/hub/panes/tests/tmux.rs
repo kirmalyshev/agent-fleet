@@ -283,6 +283,55 @@ async fn fast_typing_with_pastes_and_control_keys_arrives_in_order() {
     );
 }
 
+/// #2879: a call whose answer was lost is made again and typed once, beside a second view of the
+/// same pane, and a view that closed leaves nothing on the pane.
+#[tokio::test]
+async fn a_call_made_again_is_typed_once() {
+    use crate::mux::view::View;
+    let Some(fleet) = Fleet::start().await else {
+        return;
+    };
+    let _ready = fleet.lead().await;
+    let instance = fleet.rig.hub.lock().unwrap().instance.clone().unwrap();
+    let view = async || {
+        View::tmux(&instance, "s", &fleet.lead, "pay")
+            .await
+            .unwrap()
+    };
+    let (one, other) = (view().await, view().await);
+    if !one.new_call() {
+        eprintln!("this tmux is older than 3.0: skipped");
+        return;
+    }
+    one.text("a;").await.unwrap();
+    other.new_call();
+    other.text("B").await.unwrap();
+    one.text("a;").await.unwrap();
+    one.new_call();
+    one.key("left").await.unwrap();
+    one.key("left").await.unwrap();
+    other.text("B").await.unwrap();
+    one.new_call();
+    one.paste("p").await.unwrap();
+    one.paste("p").await.unwrap();
+    // The last to be typed: whatever came twice would stand before it.
+    other.new_call();
+    other.text("C").await.unwrap();
+    arrives_in_order(&fleet, "pay.got", "a;B\u{1b}[DpC").await;
+    assert_eq!(
+        fleet.tmux.run(&["list-buffers"]),
+        "",
+        "no text stays behind"
+    );
+    let marks = || {
+        let options = fleet.tmux.run(&["show-options", "-p", "-t", &fleet.lead]);
+        options.matches("@fleet_typed_").count()
+    };
+    assert_eq!(marks(), 2);
+    drop((one, other));
+    until("the marks are gone", || marks() == 0).await;
+}
+
 /// Waits for `want` in `file`. At each look what is there is a start of it, so a byte lost or
 /// out of order fails at once and names the place; else a failure says how much had arrived.
 async fn arrives_in_order(fleet: &Fleet, file: &str, want: &str) {

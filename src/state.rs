@@ -1212,6 +1212,9 @@ pub struct Hold {
     pub cwd: Option<String>,
     pub scope: Option<String>,
     pub since: DateTime<Utc>,
+    /// Whose it is, when its host said so (#3066); `State::charges` reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 impl Hold {
@@ -1243,6 +1246,7 @@ impl From<&ResourceHold> for Hold {
             cwd: d.cwd.clone(),
             scope: d.scope.clone(),
             since: d.since,
+            agent: d.agent.clone(),
         }
     }
 }
@@ -3332,10 +3336,12 @@ impl State {
                                 let ended = self.job_sessions.remove(&skey);
                                 // The host saw the session end or its number reused: a group
                                 // record that leads it and started after it is the new session
-                                // (#477), whoever's.
+                                // (#477), whoever's. One the host has not confirmed is its
+                                // writer's word (#483): its confirmation joins it later.
                                 if let Some(new) = self
                                     .detached
                                     .get(&skey)
+                                    .filter(|g| g.owns())
                                     .filter(|g| ended.is_none_or(|j| g.started > j.started))
                                 {
                                     self.job_sessions.insert(
@@ -5316,10 +5322,27 @@ mod tests {
             ),
             (b, t0 + chrono::Duration::minutes(2))
         );
-        // The host's end (it saw pid 600 alive and newer) hands the session to the newer
-        // group record that leads it; the clear leaves the group records alone.
         let mut end = job("host:h", 600, None, Some(600));
         end.actor.id = "host:h".into();
+        let mut seen = job("host:h", 600, Some(t1), None);
+        seen.actor.id = "host:h".into();
+        if let Body::Known(Known::ProcessDetached(d)) = &mut seen.body {
+            d.confirmed = true;
+        }
+        // #3083: a newer record the host has not confirmed gets no session at the end, and gets
+        // it with its confirmation.
+        let mut t = s.clone();
+        t.apply(&end);
+        assert!(!t.job_sessions.contains_key("h:600"), "a's word alone");
+        assert!(t.detached.contains_key("h:600"));
+        t.apply(&seen);
+        let j = &t.job_sessions["h:600"];
+        assert_eq!((j.agent.as_str(), j.started), (a, t1));
+        // Confirmed before the end: the session is b's until the host's end (it saw pid 600
+        // alive and newer) hands it to the newer group record that leads it; the clear leaves
+        // the group records alone.
+        s.apply(&seen);
+        assert_eq!(s.job_sessions["h:600"].agent, b);
         s.apply(&end);
         assert_eq!(
             (
@@ -6190,10 +6213,32 @@ mod tests {
         assert!(s.agents.away_ids().next().is_none());
     }
 
+    /// #3066: a seat may name its agent; one written before that reads, and so does its state.
+    #[test]
+    fn a_seat_reads_with_its_agent_and_without() {
+        use crate::event::HeavyJob;
+        let old = r#"{"host":"h","resource":"heavy","pid":7,"since":"2026-12-30T10:00:00Z"}"#;
+        let d: ResourceHold = serde_json::from_str(old).unwrap();
+        assert_eq!(Hold::from(&d).agent, None);
+        assert!(
+            !serde_json::to_string(&d).unwrap().contains("agent"),
+            "nothing new is written"
+        );
+        let new = old.replace("\"pid\"", "\"agent\":\"agent:h/s/a\",\"pid\"");
+        let d: ResourceHold = serde_json::from_str(&new).unwrap();
+        assert_eq!(Hold::from(&d).agent.as_deref(), Some("agent:h/s/a"));
+        let kept = r#"{"pid":7,"cwd":null,"scope":null,"since":"2026-12-30T10:00:00Z"}"#;
+        assert_eq!(serde_json::from_str::<Hold>(kept).unwrap().agent, None);
+        let job = r#"{"pid":7,"since":"2026-12-30T10:00:00Z","agent":"agent:h/s/a"}"#;
+        let job: HeavyJob = serde_json::from_str(job).unwrap();
+        assert_eq!(job.agent.as_deref(), Some("agent:h/s/a"));
+    }
+
     #[test]
     fn resources_follow_their_holder_and_queue() {
         let since = Utc::now();
         let hold = |pid| ResourceHold {
+            agent: None,
             host: "h".into(),
             resource: "sim".into(),
             pid,
@@ -6246,6 +6291,7 @@ mod tests {
         let at = |s: i64| Some(DateTime::from_timestamp(s, 0).unwrap());
         let hold = |pid, started| {
             Known::ResourceTaken(ResourceHold {
+                agent: None,
                 host: "h".into(),
                 resource: "sim".into(),
                 pid,
@@ -6293,6 +6339,7 @@ mod tests {
         // release, folded late, does not clear the second.
         let seated = |at_seat: i64| {
             Known::ResourceTaken(ResourceHold {
+                agent: None,
                 host: "h".into(),
                 resource: "sim".into(),
                 pid: 5,

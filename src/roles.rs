@@ -13,6 +13,10 @@ use crate::state::State;
 /// The one list of what goes to the person, which both lead roles get after their text.
 const ASKS_THE_PERSON: &str = include_str!("../agents/asks-the-person.md");
 
+/// The interview a new goal starts with (#3035), which a goal lead gets after its text. Our own
+/// words after the method of `grilling` in mattpocock/skills (MIT).
+const INTERVIEW: &str = include_str!("../agents/interview.md");
+
 /// The operator's rules, in the settings folder.
 pub const RULES: &str = "rules.md";
 
@@ -160,6 +164,10 @@ pub fn with_role(
         brief.trim_end(),
         role.trim()
     );
+    if name == "goal lead" {
+        out.push_str("\n\n");
+        out.push_str(INTERVIEW.trim());
+    }
     if matches!(level, Level::DomainLead | Level::ImplementationLead) {
         out.push_str("\n\n");
         out.push_str(ASKS_THE_PERSON.trim());
@@ -223,7 +231,10 @@ mod tests {
         assert!(at("## Your role") < at("Never on Friday."));
         assert!(at("Never on Friday.") < at("Tests by name."));
         assert!(!all.contains("A branch's words."));
-        assert!(of(Level::ImplementationLead).contains("goal lead"));
+        let goal_lead = of(Level::ImplementationLead);
+        assert!(goal_lead.contains("goal lead"));
+        assert!(goal_lead.contains("starts with an interview"));
+        assert!(!all.contains("starts with an interview"), "a project lead");
         assert_eq!(of(Level::RootCoordinator), "task");
     }
 
