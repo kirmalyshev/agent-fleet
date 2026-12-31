@@ -11,15 +11,17 @@ const LINK = `agentfleet://pair?v=1&a=192.0.2.10:7443&k=${'3f'.repeat(32)}&c=${'
 const ROWS = Array.from({length: 21}, (_, y) => (y % 2 ? '10'.repeat(11) : '01'.repeat(11)).slice(0, 21));
 const OLD = {name: 'old tablet', paired_at: '2026-01-01T00:00:00Z'};
 
-type Phones = {devices: {name: string; paired_at: string}[]; pair: {status: number; json: unknown}; off: number; asked: string[]};
+/** `held` keeps a read of the phones waiting. */
+type Phones = {devices: {name: string; paired_at: string}[]; pair: {status: number; json: unknown}; off: number; asked: string[]; held?: Promise<void>};
 
 /** Answers the hub's three phone addresses, and counts the codes asked for. */
 async function phones(page: Page): Promise<Phones> {
   const hub: Phones = {devices: [OLD], pair: {status: 200, json: {link: LINK, minutes: 10, qr: ROWS}}, off: 0, asked: []};
-  await page.route('**/phones/**', route => {
+  await page.route('**/phones/**', async route => {
     const path = new URL(route.request().url()).pathname;
     hub.asked.push(path);
     if (path === '/phones/pair') return route.fulfill(hub.pair);
+    await hub.held;
     return route.fulfill(hub.off ? {status: hub.off, json: {error: 'no'}} : {json: {devices: hub.devices}});
   });
   return hub;
@@ -56,6 +58,35 @@ test('the phone that takes the code is named and the code goes away', () =>
     await dialog(page).getByText('“pocket phone” is paired.').waitFor();
     assert.equal(await code(page).count(), 0);
     assert.equal(await dialog(page).getByText(LINK).count(), 0);
+  }));
+
+test('a dialog closed before the phones are read makes no code', () =>
+  hub.open('#tab=inbox&token=good', DESK, async page => {
+    const made = await phones(page);
+    let release = () => {};
+    made.held = new Promise<void>(done => (release = done));
+    await press(page);
+    await dialog(page).getByRole('button', {name: /Close/}).click();
+    await dialog(page).waitFor({state: 'hidden'});
+    const read = page.waitForResponse('**/phones/devices');
+    release();
+    await read;
+    await page.waitForTimeout(300);
+    assert.equal(codes(made), 0);
+  }));
+
+test('a phone that took the code in its last seconds is still named', () =>
+  hub.open('#tab=inbox&token=good', DESK, async page => {
+    const made = await phones(page);
+    // Over at an odd second, between two of the reads made every two.
+    made.pair = {status: 200, json: {link: LINK, minutes: 0.75, qr: ROWS}};
+    await press(page);
+    await code(page).waitFor();
+    await page.clock.runFor(44_500);
+    await page.waitForTimeout(200);
+    made.devices = [OLD, {name: 'pocket phone', paired_at: '2026-02-01T00:00:00Z'}];
+    await page.clock.runFor(800);
+    await dialog(page).getByText('“pocket phone” is paired.').waitFor();
   }));
 
 test('a code whose time is over goes away, and a new one is one press', () =>

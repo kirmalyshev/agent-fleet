@@ -76,19 +76,23 @@ export function ConnectPhone({token}: {token: string}) {
   useEffect(() => {
     if (!shown) return;
     const {attempt, until, known} = shown;
-    const clock = setInterval(() => {
-      setNow(Date.now());
-      if (Date.now() >= until) move({do: 'expire', attempt});
-    }, 1000);
     // A read that fails says nothing: the next one asks again.
-    const poll = setInterval(() => {
+    const look = () =>
       void call(token, '/phones/devices')
         .then(({said}) => {
           const phone = said.devices?.find(d => !known.includes(pairing(d)));
           if (phone) move({do: 'pair', attempt, name: phone.name});
         })
         .catch(() => {});
-    }, ASKED_EVERY);
+    const clock = setInterval(() => {
+      setNow(Date.now());
+      if (Date.now() < until) return;
+      clearInterval(clock);
+      // The code goes on time; a phone that took it since the last read is still named.
+      move({do: 'expire', attempt});
+      look();
+    }, 1000);
+    const poll = setInterval(look, ASKED_EVERY);
     return () => (clearInterval(clock), clearInterval(poll));
   }, [shown, token]);
 
@@ -120,7 +124,7 @@ export function ConnectPhone({token}: {token: string}) {
                   {state.at === 'paired' && <Text display="block" role="status">{`“${state.name}” is paired.`}</Text>}
                   {state.at === 'failed' && state.why === 'off' && (
                     <>
-                      <Text display="block">This hub does not listen for phones: add these lines to the fleet.toml on its machine, with that machine’s own address, and restart it.</Text>
+                      <Text display="block">This hub does not listen for phones: add these lines to the fleet.toml on its machine, with that machine’s own address, and restart the hub.</Text>
                       <div style={{alignSelf: 'stretch'}}>
                         <CodeBlock code={LISTEN} hasCopyButton />
                       </div>

@@ -45,7 +45,7 @@ export function next(state: Connect, move: Move): Connect {
     return move.why === 'refused' ? {at: 'failed', attempt, why: 'refused', said: move.said} : {at: 'failed', attempt, why: move.why};
   }
   if (move.do === 'expire' && state.at === 'shown') return {at: 'over', attempt};
-  if (move.do === 'pair' && state.at === 'shown') return {at: 'paired', attempt, name: move.name};
+  if (move.do === 'pair' && (state.at === 'shown' || state.at === 'over')) return {at: 'paired', attempt, name: move.name};
   return state;
 }
 

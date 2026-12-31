@@ -160,8 +160,8 @@ async fn pair(AxState(hub): AxState<Shared>, Extension(scope): Extension<Scope>)
     match off(move || phones.offer(Moment::now())).await {
         Ok(Offered::Code(code)) => {
             let link = door.phones.link(&door.address, &door.name, &code);
-            // The page draws these squares (#3175). A link too long for any code has none, and the
-            // page then says so, as `agent-fleet pair` does.
+            // The page draws these squares (#3175). A link too long for any code has none: the
+            // page then says the hub is too old to show one, as for a hub that sends none.
             let qr = squares(&link);
             Json(json!({ "link": link, "minutes": 10, "qr": qr })).into_response()
         }

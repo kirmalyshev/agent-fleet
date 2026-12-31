@@ -22,7 +22,7 @@ const moves = (attempt: number): Move[] => [
 ];
 const LEGAL = [
   'closed ask asking', 'over ask asking', 'paired ask asking', 'failed ask asking',
-  'asking show shown', 'asking fail failed', 'shown expire over', 'shown pair paired',
+  'asking show shown', 'asking fail failed', 'shown expire over', 'shown pair paired', 'over pair paired',
   'closed close closed', 'asking close closed', 'shown close closed', 'over close closed', 'paired close closed', 'failed close closed',
 ];
 
