@@ -751,14 +751,16 @@ impl State {
         out
     }
 
-    /// The one message of the due pieces nobody holds.
+    /// The one message of the due pieces that do not ring who holds them: nobody does, or one
+    /// the fleet cannot ring, such as a person.
     fn unheld_text(&self, all: &[(bool, &String, &Task, &Due)]) -> String {
         const NAMED: usize = 20;
-        let mut text = format!("{} due, held by nobody:", all.len());
+        let mut text = format!("{} due, for you to look at:", all.len());
         for (_, tid, t, due) in all.iter().take(NAMED) {
-            let begun = match t.last_held() {
-                None => "nobody has begun",
-                Some(_) => "nobody has it now",
+            let begun = match (t.owner(), t.last_held()) {
+                (Some(owner), _) => format!("{owner} holds it and is not rung"),
+                (None, None) => "nobody has begun".into(),
+                (None, Some(_)) => "nobody has it now".into(),
             };
             let since = due.at.format("%Y-%m-%dT%H:%MZ");
             text += &format!("\n- {}: {begun}, due since {since}", t.title);
@@ -770,7 +772,7 @@ impl State {
         if all.len() > NAMED {
             text += &format!("\n- and {} more: agent-fleet task ls", all.len() - NAMED);
         }
-        text + "\nGive it away: agent-fleet task add <task> --to <agent>. Later: agent-fleet task \
+        text + "\nWhat nobody holds, give away: agent-fleet task add <task> --to <agent>. Later: agent-fleet task \
                 due <task> <time>. Not to be done: agent-fleet task done <task> --given-up \"<why>\""
     }
 
@@ -1524,13 +1526,17 @@ impl State {
             .filter(|r| r.kind == RecordKind::Issue)
     }
 
-    /// Whether `id` leads the work on `t` or coordinates the fleet: not who only holds it.
+    /// Whether `id` leads the work on `t` or coordinates the fleet: not who only holds it. Of
+    /// work nobody holds, or ever held, a lead that planned it is one too.
     pub(crate) fn leads_task(&self, id: &str, t: &Task) -> bool {
         let id = self.current(id);
         let by = t.last_held().or(t.created_by.as_deref());
         self.coordinator() == Some(id)
             || by.is_some_and(|by| self.above(id, by))
             || t.lead.as_deref() == Some(id) && by != Some(id)
+            || (t.phase == TaskPhase::Queued || t.last_held().is_none())
+                && t.created_by.as_deref() == Some(id)
+                && self.lead_or_root(id)
     }
 
     /// Open tasks with no live owner, leaving out a `submitted` task that has no owner: that
@@ -4808,7 +4814,11 @@ mod tests {
             assigned_at: Utc::now(),
             sub: OpenTaskState::Working,
         };
-        assert_eq!(heard(&s, Utc::now()), [LEAD]);
+        let rings = s.due_rings(Utc::now());
+        assert_eq!((rings.len(), rings[0].to.as_str()), (1, LEAD));
+        let text = &rings[0].text;
+        assert!(text.contains("human:op holds it and is not rung"), "{text}");
+        assert!(!text.contains("nobody has"), "{text}");
     }
 
     #[test]

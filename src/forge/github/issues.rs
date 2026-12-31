@@ -66,7 +66,7 @@ fn names(pr: &Value, repo: &str, n: u64) -> bool {
 /// `Closes` or `Part of` begins.
 fn refs(text: &str, repo: &str, n: u64, led: bool) -> bool {
     text.lines().any(|line| {
-        let mut in_list = false;
+        let (mut in_list, mut after_part) = (false, false);
         line.split(|c: char| c.is_whitespace() || "(),;[]".contains(c))
             .filter(|w| !w.is_empty())
             .any(|w| {
@@ -75,9 +75,13 @@ fn refs(text: &str, repo: &str, n: u64, led: bool) -> bool {
                     let word = bare.to_ascii_lowercase();
                     let leads = [
                         "ref", "refs", "close", "closes", "closed", "fix", "fixes", "fixed",
-                        "resolve", "resolves", "resolved", "part", "of",
+                        "resolve", "resolves", "resolved",
                     ];
-                    in_list = leads.contains(&word.as_str()) || in_list && word == "and";
+                    // "the half of #7" names nothing, "part of #7" does.
+                    in_list = leads.contains(&word.as_str())
+                        || after_part && word == "of"
+                        || in_list && word == "and";
+                    after_part = word == "part";
                     return false;
                 };
                 let here = at.is_empty() || at.eq_ignore_ascii_case(repo);
@@ -110,7 +114,13 @@ mod tests {
         ] {
             assert!(named("x", body), "{body}");
         }
-        for body in ["as #7 did", "see #7", "Refs #5\n#7 is another"] {
+        for body in [
+            "as #7 did",
+            "see #7",
+            "the case of #7",
+            "the second half of #7",
+            "Refs #5\n#7 is another",
+        ] {
             assert!(!named("x", body), "{body}");
         }
         let at = |name: &str| {

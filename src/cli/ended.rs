@@ -135,8 +135,16 @@ pub(crate) async fn done(ctx: &Ctx, gh: &str, now: DateTime<Utc>) -> Result<()> 
                 );
             }
             let rest = Planned::of(&state, &me, &task, t, issue.as_ref(), rest)?;
+            let unsure = match &issue {
+                Some(i) if forge::remote_of(&i.repo).is_none() => rest.issue_open(gh, i).await?,
+                _ => None,
+            };
             write_end(ctx, &task, end, ended).await?;
-            rest.write(ctx, me).await
+            rest.write(ctx, me).await?;
+            if let Some(unsure) = unsure {
+                println!("{unsure}");
+            }
+            Ok(())
         }
         Said::All { .. } | Said::GivenUp { .. } => {
             let planned = matches!(said, Said::All { .. });
@@ -299,10 +307,8 @@ impl Planned {
                 Some(_) => {}
             }
         }
-        let url = match issue {
-            Some(i) => Some(format!("https://github.com/{}/issues/{}", i.repo, i.n)),
-            None => t.url.clone(),
-        };
+        let on_github = issue.filter(|i| forge::remote_of(&i.repo).is_none());
+        let url = rest_url(on_github, t);
         let id = rest_id(state, task);
         let mut after = state.clone();
         let created = Known::TaskCreated(TaskCreated {
@@ -330,6 +336,28 @@ impl Planned {
             goal: goal.map(str::to_string),
             rest,
         })
+    }
+
+    /// Refuses a rest of a closed issue: each host's record pass ends such a task, with nobody
+    /// told. `Some`: GitHub gave no answer, and what follows from that.
+    async fn issue_open(&self, gh: &str, i: &Record) -> Result<Option<String>> {
+        let name = format!("{}#{}", i.repo, i.n);
+        let told = forge::record_states(gh, &i.repo, &[i.n]).await;
+        match told.ok().and_then(|told| told.get(&i.n).copied()) {
+            Some(told) if told.state == RecordState::Open => Ok(None),
+            Some(_) => bail!(
+                "nothing written: {name} is closed, and the fleet ends each open task of a \
+                 closed issue. Reopen it and run this again: gh issue reopen {} -R {}\nOr open \
+                 a new issue for the rest, then: {}",
+                i.n,
+                i.repo,
+                self.add("<its number>", Some("<its link>"))
+            ),
+            None => Ok(Some(format!(
+                "GitHub did not say whether {name} is open. If it is closed, the fleet ends the \
+                 rest at its next look: check it, and reopen it if so"
+            ))),
+        }
     }
 
     async fn write(self, ctx: &Ctx, me: Actor) -> Result<()> {
@@ -379,31 +407,39 @@ impl Planned {
 
     /// `task add` with all of it: what is there already it leaves as it is.
     fn again(&self) -> String {
-        let mut all = vec![
-            "agent-fleet",
-            "task",
-            "add",
-            &self.id,
-            "--queued",
-            "--title",
-        ];
-        all.push(&self.rest.what);
-        if let Some(url) = &self.url {
-            all.extend(["--url", url]);
-        }
-        let due = self.rest.due.map(|at| shown(at).to_string());
-        if let Some(due) = &due {
-            all.extend(["--due", due]);
+        self.add(
+            &sh_quote(&self.id),
+            self.url.as_deref().map(sh_quote).as_deref(),
+        )
+    }
+
+    /// `task add` of the rest under `id`, both words as the shell reads them.
+    fn add(&self, id: &str, url: Option<&str>) -> String {
+        let mut words = vec![format!("agent-fleet task add {id} --queued")];
+        let mut say = |flag: &str, value: &str| words.push(format!("{flag} {}", sh_quote(value)));
+        say("--title", &self.rest.what);
+        if let Some(due) = self.rest.due {
+            say("--due", &shown(due).to_string());
         }
         for on in &self.rest.after {
-            all.extend(["--after", on]);
+            say("--after", on);
         }
-        match &self.goal {
-            Some(goal) => all.extend(["--goal", goal]),
-            None => all.push("--no-goal"),
+        if let Some(goal) = &self.goal {
+            say("--goal", goal);
         }
-        let words: Vec<String> = all.into_iter().map(sh_quote).collect();
+        words.extend(url.map(|url| format!("--url {url}")));
+        if self.goal.is_none() {
+            words.push("--no-goal".into());
+        }
         words.join(" ")
+    }
+}
+
+/// The link of a rest: the issue on GitHub, else the task's own.
+fn rest_url(on_github: Option<&Record>, t: &Task) -> Option<String> {
+    match on_github {
+        Some(i) => Some(format!("https://github.com/{}/issues/{}", i.repo, i.n)),
+        None => t.url.clone(),
     }
 }
 
@@ -706,6 +742,87 @@ mod tests {
         assert_eq!(f.state().await.tasks, before.tasks);
     }
 
+    /// The fleet ends every open task of a closed issue, so a rest there would be lost: nothing
+    /// is written, before the task's end and after it, and both ways out are named.
+    #[tokio::test]
+    async fn a_rest_of_a_closed_issue_is_refused_with_the_ways_out() {
+        let f = Fleet::new().await;
+        let gh = f.gh(false, "[]");
+        for ended in [false, true] {
+            if ended {
+                f.done(MINE, &gh, &[]).await.unwrap();
+            }
+            let before = f.state().await.tasks;
+            let err = f.done(MINE, &gh, &REST).await.unwrap_err().to_string();
+            assert!(err.starts_with("nothing written: o/r#7 is closed"), "{err}");
+            assert!(err.contains("gh issue reopen 7 -R o/r"), "{err}");
+            let add = "agent-fleet task add <its number> --queued --title 'the page' \
+                       --due 2099-12-28T21:00Z --url <its link> --no-goal";
+            assert!(err.contains(add), "{err}");
+            assert_eq!(f.state().await.tasks, before);
+        }
+    }
+
+    /// With the issue open, or no answer of GitHub, it is written, also after the end.
+    #[tokio::test]
+    async fn a_rest_said_after_the_end_is_written() {
+        for answers in [true, false] {
+            let f = Fleet::new().await;
+            let gh = match answers {
+                true => f.gh(true, "[]"),
+                false => "/no/gh".into(),
+            };
+            f.done(MINE, &gh, &[]).await.unwrap();
+            f.done(MINE, &gh, &REST).await.unwrap();
+            let s = f.state().await;
+            is_whole(&s);
+            let reason = s.tasks[TASK].reason.as_deref();
+            assert_eq!(reason, Some("rest: the page; due 2099-12-28T21:00Z"));
+        }
+    }
+
+    #[tokio::test]
+    async fn whether_github_answered_is_said_with_a_rest() {
+        let f = Fleet::new().await;
+        let state = f.state().await;
+        let rest = Rest {
+            what: "the page".into(),
+            due: None,
+            after: Vec::new(),
+        };
+        let issue = state.issue_tracked(TASK).unwrap();
+        let t = &state.tasks[TASK];
+        let rest = Planned::of(&state, &agent(MINE), TASK, t, Some(&issue), rest).unwrap();
+        let open = f.gh(true, "[]");
+        assert_eq!(rest.issue_open(&open, &issue).await.unwrap(), None);
+        let unsure = rest.issue_open("/no/gh", &issue).await.unwrap().unwrap();
+        assert!(
+            unsure.contains("did not say whether o/r#7 is open"),
+            "{unsure}"
+        );
+    }
+
+    /// The daily message offers it: who leads and planned work nobody holds gives it up. An
+    /// implementer that planned some does not.
+    #[tokio::test]
+    async fn a_lead_gives_up_what_it_planned_itself() {
+        let f = Fleet::new().await;
+        let gh = f.gh(true, "[]");
+        for (by, id) in [(MINE, "task:r/mine"), (LEAD, "task:r/planned")] {
+            f.put(by, Some(id), created("later", None)).await;
+            let ctx = f.ctx(by, &["task", "done", id, "--given-up", "no need"]);
+            let said = super::done(&ctx, &gh, Utc::now()).await;
+            let state = f.state().await.tasks[id].state();
+            if by == LEAD {
+                said.unwrap();
+                assert_eq!(state, TaskState::Canceled);
+            } else {
+                assert!(said.unwrap_err().to_string().starts_with("ask your lead"));
+                assert_eq!(state, TaskState::Submitted);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn all_closes_the_issue_unless_something_open_names_it() {
         let f = Fleet::new().await;
@@ -767,6 +884,29 @@ mod tests {
             let t = f.state().await.tasks[TASK].clone();
             assert_eq!((t.state(), t.reason), (TaskState::Completed, None));
         }
+    }
+
+    #[test]
+    fn a_rest_links_to_github_only_for_an_issue_there() {
+        let mut s = State::default();
+        let own = "https://git.example/o/r/-/issues/7";
+        for (id, url) in [("task:r/7", Some(own)), ("task:r/8", None)] {
+            let e = Envelope::new(agent(MINE), "r", created("x", url)).task(id);
+            s.apply(&e.into_event());
+        }
+        let (linked, bare) = (&s.tasks["task:r/7"], &s.tasks["task:r/8"]);
+        assert_eq!(rest_url(None, linked).as_deref(), Some(own));
+        assert_eq!(rest_url(None, bare), None);
+        let i = Record {
+            repo: "o/r".into(),
+            kind: crate::state::RecordKind::Issue,
+            n: 8,
+        };
+        let on_github = rest_url(Some(&i), bare);
+        assert_eq!(
+            on_github.as_deref(),
+            Some("https://github.com/o/r/issues/8")
+        );
     }
 
     #[test]
