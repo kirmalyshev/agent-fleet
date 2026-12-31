@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 
 use super::{
     Ask, BATCH_LOCK, Config, HubNow, UpdateFirst, admit, checks, git, merged_line, pr_view,
-    rebuild, run_detaching, run_gate, terminal_done,
+    rebuild, refuses_one, run_detaching, run_gate, terminal_done,
 };
 use crate::agent_id::agent_place;
 use crate::batch::{Batch, MemberState, Next};
@@ -131,7 +131,7 @@ impl Covered {
 }
 
 /// The base's tip, fetched with the heads of `prs`.
-async fn fetch(co: &Path, base: &str, prs: &[u64]) -> Result<String> {
+pub(super) async fn fetch(co: &Path, base: &str, prs: &[u64]) -> Result<String> {
     let remote = format!("refs/remotes/origin/{base}");
     let mut args = vec![
         "fetch".to_string(),
@@ -769,6 +769,7 @@ struct Runner<'a, H: Hub> {
     commits: Vec<String>,
     /// `[merge] ends_older_runs` of the base, as the newest check read it.
     ends: Vec<String>,
+    old_runs: super::old_runs::OldRuns,
     report: String,
     /// The PRs of the newest red stack.
     red: Vec<u64>,
@@ -832,27 +833,31 @@ pub(crate) async fn run<H: Hub>(
         expect: None,
         commits: Vec::new(),
         ends: Vec::new(),
+        old_runs: Default::default(),
         report: String::new(),
         red: Vec::new(),
         alone: 0,
         ran: Ran::default(),
     };
-    match r.drive().await {
+    let ended = r.drive().await;
+    if let Err(e) = &ended {
+        let why = crate::cmdline::tail_bytes(&format!("{e:#}"), TEXT_MAX);
+        if let Err(w) = r.step(BatchStep::Stopped { why }).await {
+            say(format!("the batch's end was not written: {w:#}"));
+        }
+    }
+    // After the batch's end is written: it may wait for GitHub.
+    r.end_old_runs(Some(s.tick)).await;
+    match ended {
         Ok(()) => {
             r.ran.checks = r.table.round + r.alone;
             r.ran.flakes = r.table.flakes.clone();
             Ok(r.ran)
         }
-        Err(e) => {
-            let why = crate::cmdline::tail_bytes(&format!("{e:#}"), TEXT_MAX);
-            if let Err(w) = r.step(BatchStep::Stopped { why }).await {
-                say(format!("the batch's end was not written: {w:#}"));
-            }
-            Err(e.context(format!(
-                "batch stopped after {} checks, merged {:?}",
-                r.table.round, r.ran.merged
-            )))
-        }
+        Err(e) => Err(e.context(format!(
+            "batch stopped after {} checks, merged {:?}",
+            r.table.round, r.ran.merged
+        ))),
     }
 }
 
@@ -1032,7 +1037,12 @@ impl<H: Hub> Runner<'_, H> {
         let state = self.hub.state().await?;
         let covered = self.stack.get(&pr).context("merging a PR no stack holds")?;
         let a = self.s.ask(pr, &sha, &state);
-        let merged = run_detaching(&a, None, Some(covered), self.say).await?;
+        let merged = match run_detaching(&a, None, Some(covered), self.say).await {
+            // Nothing was issued. The stacks that held it prove nothing now: the table asks for a
+            // check of the others without it.
+            Err(e) if refuses_one(&e) => return self.leave_out(pr, &format!("{e:#}")).await,
+            out => out?,
+        };
         let Some(commit) = merged.commit.clone() else {
             bail!("#{pr}: the merge is only queued: a merge queue allows no batch");
         };
@@ -1054,13 +1064,7 @@ impl<H: Hub> Runner<'_, H> {
                 "#{pr}: merged, but its title was not logged: {e:#}"
             ));
         }
-        // Not the first of the lot, and never the newest.
-        if let [_, .., old, new] = &self.commits[..] {
-            let of = (old.as_str(), new.as_str());
-            let (gh, repo) = (self.s.gh, self.s.repo);
-            let mac = self.s.ci.mac_red();
-            super::old_runs::end(gh, repo, of, &self.ends, mac, self.s.tick, self.say).await;
-        }
+        self.end_old_runs(None).await;
         let tip = fetch(&self.co, &self.base, &[]).await?;
         if tree_of(&self.co, &tip).await? != after {
             bail!(
@@ -1070,6 +1074,21 @@ impl<H: Hub> Runner<'_, H> {
         }
         self.expect = Some(after);
         Ok(())
+    }
+
+    /// `last`: the batch is over, however it ended.
+    async fn end_old_runs(&mut self, last: Option<std::time::Duration>) {
+        let look = super::old_runs::Look {
+            gh: self.s.gh,
+            repo: self.s.repo,
+            base: &self.base,
+            commits: &self.commits,
+            named: &self.ends,
+            keep_mac: self.s.ci.mac_red(),
+            last,
+            say: self.say,
+        };
+        self.old_runs.end(&look).await;
     }
 
     /// A red stack that held more PRs than this one proves nothing about it by itself: the
@@ -1189,6 +1208,14 @@ pub(super) fn end_dead(host: &std::sync::Arc<crate::host::Host>, state: &State) 
     }
 }
 
+/// A batch runs from `co` now, between two of its gates too.
+pub(crate) async fn batch_running(co: &Path) -> bool {
+    match batch_lock(co).await {
+        Ok(lock) => crate::lock::is_held(&lock),
+        Err(_) => false,
+    }
+}
+
 /// A batch ran from `co` and none does now.
 async fn dead(co: &Path) -> bool {
     match batch_lock(co).await {
@@ -1219,8 +1246,16 @@ mod tests {
         e.id
     }
 
+    /// What the root writes of a PR at a head.
+    type Late = fn(u64, String) -> Known;
+
+    /// The third: the PR of which the root writes something right after the first green check.
     #[derive(Default)]
-    struct Memory(std::sync::Mutex<(State, Vec<Known>)>, bool);
+    struct Memory(
+        std::sync::Mutex<(State, Vec<Known>)>,
+        bool,
+        Option<(u64, Late)>,
+    );
 
     impl Hub for Memory {
         async fn state(&self) -> Result<State> {
@@ -1232,7 +1267,15 @@ mod tests {
             if self.1 && matches!(body, Known::PrState(_)) {
                 bail!("refused");
             }
-            Ok(apply(&mut hub.0, ME, re, body))
+            let green = matches!(body, Known::MergeBatch(BatchStep::Checked { ok: true, .. }));
+            let id = apply(&mut hub.0, ME, re, body);
+            let checked = hub.0.batches.values().any(|b| b.round == 1);
+            if let Some((pr, late)) = self.2.filter(|_| green && checked) {
+                let mut of = hub.0.batches.values().flat_map(|b| &b.members);
+                let sha = of.find(|m| m.pr == pr).unwrap().sha.clone();
+                apply(&mut hub.0, ROOT, None, late(pr, sha));
+            }
+            Ok(id)
         }
     }
 
@@ -1422,19 +1465,25 @@ case "$*" in
       tree=$( { $g ls-tree main; printf '100644 blob %s\tother\n' $blob; } | $g mktree )
       $g update-ref refs/heads/main $($g commit-tree $tree -p main -m other)
     fi ;;
-  "api repos/o/r/actions/runs?head_sha="*)
-    c=${2#*head_sha=}; c=${c%%&*}; l=
+  "api repos/o/r/actions/runs?branch=main&per_page=100")
+    # Another's merge, and a run of no push.
+    l="{\"id\":90,\"head_sha\":\"other\",\"event\":\"push\",\"workflow_id\":1,\"name\":\"Rust\",\"status\":\"queued\"}"
     for n in 1 2 3 4; do
-      [ "$(cat $d/merged$n 2>/dev/null)" = "$c" ] || continue
+      [ -f $d/merged$n ] || continue
       [ "$(cat $d/unlisted 2>/dev/null)" = "$n" ] && continue
-      l="{\"id\":${n}0,\"workflow_id\":1,\"name\":\"Rust\",\"status\":\"in_progress\"}"
+      # `late`: every run is listed from the fourth look at it on.
+      [ -f $d/late ] && { echo >> $d/looks$n; [ $(wc -l < $d/looks$n) -le 3 ] && continue; }
+      st=in_progress; [ "$(cat $d/over 2>/dev/null)" = "$n" ] && st=completed
+      c="\"head_sha\":\"$(cat $d/merged$n)\""
+      l="$l,{\"id\":${n}0,$c,\"event\":\"push\",\"workflow_id\":1,\"name\":\"Rust\",\"status\":\"$st\"}"
+      l="$l,{\"id\":${n}5,$c,\"event\":\"workflow_dispatch\",\"workflow_id\":1,\"name\":\"Rust\",\"status\":\"queued\"}"
       # A workflow with a `paths` filter, which only this commit started.
       { [ -f $d/two ] || [ "$(cat $d/filtered 2>/dev/null)" = "$n" ]; } &&
-        l="$l,{\"id\":${n}1,\"workflow_id\":2,\"name\":\"Phone app\",\"status\":\"queued\"}"
+        l="$l,{\"id\":${n}1,$c,\"event\":\"push\",\"workflow_id\":2,\"name\":\"Phone app\",\"status\":\"queued\"}"
     done
     echo "{\"workflow_runs\":[$l]}" ;;
   "api repos/o/r/actions/runs/"??/jobs*)
-    c=success; [ -f $d/job_failed ] && c=failure
+    c=success; case "$2" in */"$(cat $d/job_failed 2>/dev/null)"/jobs*) c=failure ;; esac
     echo "{\"total_count\":1,\"jobs\":[{\"name\":\"test\",\"conclusion\":\"$c\"}]}" ;;
   "api -X POST repos/o/r/actions/runs/"*/cancel)
     [ -f $d/refused ] && { echo "gh: Forbidden (HTTP 403)" >&2; exit 1; }
@@ -1532,6 +1581,120 @@ esac
         // Main's CI: once to gather, then only right before each merge.
         let calls = std::fs::read_to_string(f.dir.path().join("calls")).unwrap();
         assert_eq!(calls.matches("--event push ").count(), 4, "{calls}");
+    }
+
+    fn changes(pr: u64, sha: String) -> Known {
+        Known::ReviewVerdict(ReviewVerdict {
+            repo: "o/r".into(),
+            pr,
+            sha,
+            verdict: Verdict::Changes,
+            at_head: None,
+        })
+    }
+
+    fn told(to: &str, kind: &str, pr: u64, text: String) -> Known {
+        Known::MsgSent(MsgSent {
+            to: to.into(),
+            kind: kind.into(),
+            reference: format!("o/r#{pr}"),
+            text,
+            closes: Vec::new(),
+            group: None,
+            answer_by: None,
+        })
+    }
+
+    /// The reviewer `RV` is up, and every PR has a READY of its worker.
+    fn asked(f: &Fleet) {
+        let mut h = f.hub.0.lock().unwrap();
+        for n in 1..=3 {
+            let sha = std::fs::read_to_string(f.dir.path().join(format!("head{n}"))).unwrap();
+            let ready = told(ME, "READY", n, format!("green at {}", sha.trim()));
+            apply(&mut h.0, &format!("agent:h/s/dv-{n}"), None, ready);
+        }
+        let up = crate::event::AgentUp {
+            agent: RV.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: crate::event::AgentState::Working,
+            pane: Some("p".into()),
+        };
+        let mut e = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(up),
+        );
+        e.re = None;
+        h.0.apply(&e.into_event());
+    }
+
+    const RV: &str = "agent:h/s/rv";
+
+    /// #2830: a member refused right before its merge is left out, and the others go on. The
+    /// stacks that held it prove nothing any more: what was above it merges under a check
+    /// without it.
+    #[tokio::test]
+    async fn a_member_refused_right_before_its_merge_is_left_out_and_the_others_merge() {
+        let hold: Late = |pr, _| told(ME, "HOLD", pr, format!("not #{pr} yet"));
+        let named: Late = |pr, _| {
+            Known::ReviewerNamed(ReviewerNamed {
+                repo: "o/r".into(),
+                pr,
+                reviewer: RV.into(),
+            })
+        };
+        for (refused, late, why, merges) in [
+            (1, changes as Late, "CHANGES at", [2, 3]),
+            (2, changes, "CHANGES at", [1, 3]),
+            (3, changes, "CHANGES at", [1, 2]),
+            (2, hold, "unread HOLD", [1, 3]),
+            (2, named, "waits for the review of agent:h/s/rv", [1, 3]),
+        ] {
+            let mut f = Fleet::new(&[(1, "a"), (2, "b"), (3, "c")]);
+            asked(&f);
+            f.hub.2 = Some((refused, late));
+            let (ran, said) = f.run().await;
+            let ran = ran.unwrap_or_else(|e| panic!("#{refused}: {e:#}: {said:?}"));
+            let ended = (ran.merged, ran.broke);
+            assert_eq!(ended, (merges.to_vec(), vec![]), "{said:?}");
+            assert_eq!(f.phase(), BatchPhase::Done);
+            let left = format!("#{refused} left out: ");
+            assert!(
+                said.iter().any(|l| l.starts_with(&left) && l.contains(why)),
+                "{said:?}"
+            );
+            // Nothing stood above the last one: what is proven under it stays proven.
+            let gated = std::fs::read_to_string(f.dir.path().join("gated")).unwrap();
+            let stacks: Vec<Vec<&str>> = gated
+                .lines()
+                .map(|l| l.split(' ').map(|m| m.split_once(':').unwrap().0).collect())
+                .collect();
+            let again = match refused {
+                1 => vec![vec!["1", "2", "3"], vec!["2", "3"]],
+                2 => vec![vec!["1", "2", "3"], vec!["3"]],
+                _ => vec![vec!["1", "2", "3"]],
+            };
+            assert_eq!(stacks, again, "{said:?}");
+            assert_eq!(ran.checks as usize, again.len());
+        }
+    }
+
+    /// One that names another pull request too is about more than its own.
+    #[tokio::test]
+    async fn a_stop_of_several_members_stops_the_batch() {
+        let mut f = Fleet::new(&[(1, "a"), (2, "b"), (3, "c")]);
+        f.hub.2 = Some((2, |pr, _| told(ME, "STOP", pr, "neither #2 nor #3".into())));
+        let (ran, said) = f.run().await;
+        let e = format!("{:#}", ran.expect_err("the batch stops"));
+        assert!(
+            e.contains("unread STOP") && e.contains("merged [1]"),
+            "{e}: {said:?}"
+        );
+        assert!(!f.dir.path().join("merged3").exists());
     }
 
     /// #2725: the title of a PR no tick saw is one try. A hub that refuses it costs one line and
@@ -1905,36 +2068,78 @@ esac
     async fn only_the_named_workflows_runs_are_ended_and_none_named_asks_nothing() {
         let (cancelled, _, calls) = old_runs_of(&[], 3, "two", "").await;
         assert_eq!(cancelled, [""; 0]);
-        assert!(!calls.contains("actions/runs?head_sha"), "{calls}");
-        assert_eq!(old_runs_of(&["Rust"], 3, "two", "").await.0, ["20"]);
-        assert_eq!(old_runs(3, "two", "").await.0, ["20", "21"]);
+        assert!(!calls.contains("actions/runs?branch"), "{calls}");
+        assert_eq!(old_runs_of(&["Rust"], 3, "two", "").await.0, ["10", "20"]);
+        assert_eq!(old_runs(3, "two", "").await.0, ["10", "11", "20", "21"]);
+    }
+
+    /// The fake lists another's run and a dispatched one of each commit too: they stay.
+    #[tokio::test]
+    async fn a_lot_keeps_the_runs_of_its_newest_merge_alone() {
+        assert_eq!(old_runs(4, "none", "").await.0, ["10", "20", "30"]);
+        assert_eq!(old_runs(2, "none", "").await.0, ["10"]);
+        // A workflow no newer commit started stays: nothing else checks that change.
+        assert_eq!(old_runs(3, "filtered", "2").await.0, ["10", "20"]);
+        // One that has ended is not asked for.
+        assert_eq!(old_runs(3, "over", "1").await.0, ["20"]);
+        let (cancelled, _, calls) = old_runs_of(&["Rust"], 1, "none", "").await;
+        assert_eq!(cancelled, [""; 0]);
+        assert!(!calls.contains("actions/runs?branch"), "{calls}");
     }
 
     #[tokio::test]
-    async fn a_lot_keeps_the_runs_of_its_first_and_newest_merge() {
-        assert_eq!(old_runs(4, "none", "").await.0, ["20", "30"]);
-        assert_eq!(old_runs(2, "none", "").await.0, [""; 0]);
-        // A workflow the newer commit did not start stays: nothing else checks that change.
-        assert_eq!(old_runs(3, "filtered", "2").await.0, ["20"]);
+    async fn a_run_listed_late_is_ended_when_the_lot_is_over() {
+        let (cancelled, said) = old_runs(3, "late", "").await;
+        assert_eq!(cancelled, ["10", "20"], "{said}");
+        assert!(!said.contains("is listed"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn the_last_look_ends_nothing_without_the_newest_merges_run() {
+        let mut f = Fleet::new(&[(1, "a"), (2, "b"), (3, "c")]);
+        f.ends = &["Rust"];
+        // The two older are listed only when the lot is over, the newest never.
+        std::fs::write(f.dir.path().join("late"), "").unwrap();
+        std::fs::write(f.dir.path().join("unlisted"), "3").unwrap();
+        let (ran, said) = f.run().await;
+        assert_eq!(ran.unwrap().merged, [1, 2, 3]);
+        assert!(!f.dir.path().join("cancelled").exists(), "{said:?}");
+        let said = said.join("\n");
+        assert!(said.contains("is listed"), "{said}");
+        assert!(said.contains("still going go on"), "{said}");
     }
 
     #[tokio::test]
     async fn a_batch_that_stops_half_way_keeps_the_newest_merges_run() {
         // Another's push after the third merge stops the batch.
-        let (cancelled, said) = old_runs(4, "elsewhere", "3").await;
-        assert_eq!(cancelled, ["20"], "{said}");
+        for file in ["none", "late"] {
+            let mut f = Fleet::new(&[(1, "a"), (2, "b"), (3, "c"), (4, "d")]);
+            f.ends = &["Rust"];
+            std::fs::write(f.dir.path().join("elsewhere"), "3").unwrap();
+            std::fs::write(f.dir.path().join(file), "").unwrap();
+            let (ran, said) = f.run().await;
+            assert!(ran.is_err(), "{said:?}");
+            let cancelled = std::fs::read_to_string(f.dir.path().join("cancelled")).unwrap();
+            assert_eq!(cancelled, "10\n20\n", "{file}: {said:?}");
+        }
     }
 
     #[tokio::test]
-    async fn a_run_with_a_failed_job_a_refusal_and_an_unlisted_run_are_only_said() {
-        for (file, what, line) in [
-            ("job_failed", "", "goes on: a job failed"),
-            ("refused", "", "HTTP 403"),
-            ("unlisted", "3", "is listed"),
+    async fn a_run_with_a_failed_job_and_a_refusal_are_only_said() {
+        for (file, what, ended, line) in [
+            // The first of the lot.
+            ("job_failed", "10", &["20"][..], "goes on: a job failed"),
+            ("refused", "", &[], "HTTP 403"),
         ] {
             let (cancelled, said) = old_runs(3, file, what).await;
-            assert_eq!(cancelled, [""; 0], "{file}: {said}");
-            assert!(said.contains(line), "{file}: {said}");
+            assert_eq!(cancelled, ended, "{file}: {said}");
+            let lines = said.lines().filter(|l| l.contains(line)).count();
+            assert_eq!(
+                lines,
+                if file == "refused" { 2 } else { 1 },
+                "{file}: {said}"
+            );
+            assert!(said.contains("#3"), "{file}: the lot went on: {said}");
         }
     }
 
@@ -1988,7 +2193,9 @@ esac
         let lock = batch_lock(&f.work).await.unwrap();
         let held = crate::lock::try_lock(&lock).unwrap().unwrap();
         assert!(!dead(&f.work).await, "its runner lives");
+        assert!(batch_running(&f.work).await);
         drop(held);
+        assert!(!batch_running(&f.work).await);
         assert!(dead(&f.work).await);
     }
 

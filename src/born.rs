@@ -10,13 +10,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::Paths;
-
-/// The file beside the mark.
-const BIRTH: &str = "agent-fleet-birth";
+use crate::scan::BIRTH;
+pub(crate) use crate::scan::Birth;
 
 /// How old a tree may be when the command that made it ends: Claude Code's longest shell call
 /// is 10 minutes. An older tree the command only names is not this command's.
@@ -24,22 +22,6 @@ const FRESH: Duration = Duration::from_secs(15 * 60);
 
 /// One hub read for the issue number; the record is written without it when it takes longer.
 const HUB_BUDGET: Duration = Duration::from_secs(2);
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Birth {
-    pub path: String,
-    pub agent: String,
-    /// The harness session that made it, to find its transcript.
-    #[serde(default)]
-    pub session: Option<String>,
-    /// The task the agent was spawned for, as `owner/repo#issue`.
-    #[serde(default)]
-    pub task: Option<String>,
-    pub at: DateTime<Utc>,
-    /// The shell command that made it; `None` for the tree a spawn made.
-    #[serde(default)]
-    pub command: Option<String>,
-}
 
 /// Marks `birth.path` for `birth.agent`, unless the tree already has a mark: the first record
 /// stands. `false` when nothing was written.
@@ -65,8 +47,7 @@ pub fn record(birth: &Birth) -> bool {
 
 /// The record of the tree at `path`.
 pub fn read(path: &str) -> Option<Birth> {
-    let gd = crate::scan::worktree_gitdir(path)?;
-    serde_json::from_slice(&std::fs::read(gd.join(BIRTH)).ok()?).ok()
+    crate::scan::birth(&crate::scan::worktree_gitdir(path)?)
 }
 
 /// Whether an agent made the tree with its own command, so it is not the tree of its spawn.
@@ -247,7 +228,7 @@ fn made_by(input: &Value, home: Option<&Path>, now: SystemTime) -> Vec<String> {
         .flatten()
     {
         let path = crate::scan::real(&path.to_string_lossy());
-        let fresh = crate::sweep::made_at(&path)
+        let fresh = crate::scan::made_at(&path)
             .and_then(|made| now.duration_since(made).ok())
             .is_some_and(|age| age <= FRESH);
         if fresh && crate::scan::marked_agent(&path).is_none() && !out.contains(&path) {
@@ -382,7 +363,7 @@ pub async fn claim(
         .context("no Claude config dir")?;
     let transcript = transcript_of(&config, &session)
         .with_context(|| format!("no transcript of session {session}"))?;
-    let made = crate::sweep::made_at(&tree).context("when the tree was made cannot be read")?;
+    let made = crate::scan::made_at(&tree).context("when the tree was made cannot be read")?;
     let Some(command) = proof(&transcript, &tree, made, home.as_deref()) else {
         bail!(
             "your session's transcript has no `git worktree add` or `herdr worktree create` \
@@ -453,6 +434,7 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "maintenance.auto", "false"]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
         git(
             &repo,
@@ -561,7 +543,7 @@ mod tests {
     #[test]
     fn a_claim_holds_only_for_the_command_that_made_the_tree() {
         let (tmp, repo, tree) = fixture();
-        let made = crate::sweep::made_at(&tree).unwrap();
+        let made = crate::scan::made_at(&tree).unwrap();
         let line = |command: &str, before: i64| {
             let at = DateTime::<Utc>::from(made) - chrono::Duration::seconds(before);
             serde_json::json!({

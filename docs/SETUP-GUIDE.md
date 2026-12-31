@@ -114,11 +114,12 @@ Where does it run, and who pays?
 If the project is not on GitHub, say where it is kept instead: the last item of the drawing is for
 GitHub.
 
-Show them this too, as it stands. A worktree or a program they want to keep is kept that way before
-you run setup.
+Show them this too, as it stands. A worktree or a program that is there before you run setup stays.
 
 ```text
-The fleet cleans up your project by itself:
+The fleet cleans up your project by itself. What was here before the fleet,
+or in a project before you connect it, stays until you say yes. What comes
+later:
   - Worktrees with no commit or checkout for 3 days are deleted, ignored files
     (.env) too, once the rest is pushed. Temporary ones and those of ended
     agents go sooner; an agent's uncommitted changes are saved first.
@@ -131,6 +132,13 @@ All the rules: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.m
 
 For you, not to read out: answer their questions about it from these rules.
 
+- What was on the computer before the fleet stays until the person says yes: worktrees, by when they
+  were made, and running programs, by when they started. After 3 days one card asks, once, about the
+  old worktrees nobody used; programs are left alone. What was in a project before it was connected
+  counts the same, with a card of its own for each project connected later. The rules below are for
+  what comes later. A fleet from before there was this rule does not know what was there before it:
+  there the 3 days hold for every worktree, and `agent-fleet doctor` says "no record of when the
+  fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
   3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
   program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
@@ -139,6 +147,8 @@ For you, not to read out: answer their questions about it from these rules.
 - The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
   as a patch first; the files git ignores are not. With commits that are not pushed it stays. So do
   not keep your own work there.
+- The fleet's own copies of a git index, `agent-fleet-index-*` in the temporary folder, which a host
+  that was stopped in the middle of a look left there: when a host starts, those over an hour old.
 - Programs left running in the background, such as a preview server whose terminal was closed, in a
   worktree that no agent uses: one in herdr's worktree folder, also one you made there, or one the
   fleet made for an agent that has ended. They can be stopped after 10 minutes, in an ended agent's

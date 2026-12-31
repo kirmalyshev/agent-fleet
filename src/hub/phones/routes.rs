@@ -9,16 +9,17 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use qrcode::{Color, EcLevel, QrCode};
 use serde::Deserialize;
 use serde_json::json;
 
 use super::Peer;
 use super::store::{Moment, Offered, Phones};
 use crate::hub::{
-    MAX_IMAGE_BYTES, Scope, Shared, app::app_file, board_page, chats, error, files, fonts,
-    get_board, get_did, get_disk, get_field, get_flow, get_image, get_kept, get_stats, get_tokens,
-    goals, operator_only, panes, post_answer, post_dismiss, post_image, post_task, post_undo,
-    reject,
+    MAX_IMAGE_BYTES, Scope, Shared, app::app_file, board_page, chats, differs, error, files, fonts,
+    get_board, get_did, get_disk, get_field, get_flow, get_image, get_kept, get_names,
+    get_sent_back, get_stats, get_tokens, goals, operator_only, panes, post_answer, post_dismiss,
+    post_image, post_task, post_undo, reject,
 };
 
 /// The routes a paired phone has: the board's, and no other. The hub gives them the operator's
@@ -29,6 +30,7 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
         .route("/board/font/{file}", get(fonts::board_font))
         .route("/board/app/{build}/{name}", get(app_file))
         .route("/board", get(get_board))
+        .route("/board/differs", differs::route())
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
@@ -39,7 +41,19 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))
-        .route("/board/goals/rules", get(goals::rules::get_rules))
+        .route(
+            "/board/goals/proposals",
+            get(goals::proposals::get_proposals),
+        )
+        .route(
+            "/board/goals/rules",
+            get(goals::rules::get_rules).post(goals::rules::post_rules),
+        )
+        .route("/board/goals/rules/models", post(goals::rules::post_models))
+        .route(
+            "/board/goals/rules/save",
+            post(goals::rules::save::post_save),
+        )
         .route("/board/goals/notes", get(goals::decisions::get_notes))
         .route(
             "/board/goals/decisions",
@@ -52,6 +66,8 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
         .route("/disk", get(get_disk))
         .route("/did", get(get_did))
         .route("/did/field", get(get_field))
+        .route("/did/names", get(get_names))
+        .route("/did/sent-back", get(get_sent_back))
         .route("/kept", get(get_kept))
         .route("/tokens", get(get_tokens))
         .route(
@@ -144,7 +160,10 @@ async fn pair(AxState(hub): AxState<Shared>, Extension(scope): Extension<Scope>)
     match off(move || phones.offer(Moment::now())).await {
         Ok(Offered::Code(code)) => {
             let link = door.phones.link(&door.address, &door.name, &code);
-            Json(json!({ "link": link, "minutes": 10 })).into_response()
+            // The page draws these squares (#3175). A link too long for any code has none: the
+            // page then says the hub is too old to show one, as for a hub that sends none.
+            let qr = squares(&link);
+            Json(json!({ "link": link, "minutes": 10, "qr": qr })).into_response()
         }
         Ok(Offered::Paused) => error(
             StatusCode::CONFLICT,
@@ -152,6 +171,17 @@ async fn pair(AxState(hub): AxState<Shared>, Extension(scope): Extension<Scope>)
         ),
         Err(r) => r,
     }
+}
+
+/// The QR code of `link` without its quiet margin: a row of `0` and `1` per line of squares.
+fn squares(link: &str) -> Option<Vec<String>> {
+    let code = QrCode::with_error_correction_level(link, EcLevel::L).ok()?;
+    let row = |row: &[Color]| {
+        row.iter()
+            .map(|c| if *c == Color::Dark { '1' } else { '0' })
+            .collect()
+    };
+    Some(code.to_colors().chunks(code.width()).map(row).collect())
 }
 
 async fn devices(AxState(hub): AxState<Shared>, Extension(scope): Extension<Scope>) -> Response {

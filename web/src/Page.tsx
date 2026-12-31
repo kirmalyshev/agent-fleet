@@ -12,15 +12,21 @@ import {TitleStart} from './StartNew.tsx';
 export function Page({
   title,
   summary,
+  under,
   filter,
   onFilter,
+  aside,
   children,
 }: {
   title: string;
   summary?: string;
+  /** Right under the line, before a phone's filter. */
+  under?: ReactNode;
   /** Left out, with `onFilter`, by a page with nothing to filter. */
   filter?: string;
   onFilter?: (filter: string) => void;
+  /** A switch of the whole page, where another has its filter. */
+  aside?: ReactNode;
   children: ReactNode;
 }) {
   const {isMobile} = useAppShellMobile();
@@ -34,9 +40,11 @@ export function Page({
               <Heading level={1}>{title}</Heading>
             </div>
             {summary && <Text color="secondary">{summary}</Text>}
+            {under}
           </VStack>
         </StackItem>
         {onFilter && <Filter width={isMobile ? '100%' : 220} value={filter ?? ''} onChange={onFilter} />}
+        {aside}
         <TitleStart />
       </HStack>
       {children}

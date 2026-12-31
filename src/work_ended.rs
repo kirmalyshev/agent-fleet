@@ -28,18 +28,23 @@ pub(crate) struct Merged {
 }
 
 const NONE: &str = "it has no task that ended";
+/// How `ended` ends its reason when a lead gave more work by a tell.
+pub(crate) const MORE: &str = "after the last word of its lead";
 
 /// What ended the work of `id`; `Err`: nothing did, and why. `by_lead`: a lead above asks. The
-/// cleanup by itself asks more: a lead may give the next work by a tell, or have taken a task
-/// to give another one.
+/// cleanup by itself asks more: a lead may give the next work by a tell, and of a task given back
+/// that nobody holds only a lead knows that this agent's part of it is done (#3010).
 pub(crate) fn ended(s: &State, id: &str, by_lead: bool) -> Result<Ended, String> {
     if s.superseded(id).is_some() || s.tasks.values().any(|t| t.owner_or_finisher() == Some(id)) {
         return Ok(Ended::Task);
     }
     let (ended, at) = if let Some(back) = s.given_back.get(id) {
-        for (task, b) in back {
+        for task in back.keys() {
             let holder = s.tasks.get(task).and_then(|t| t.owner_or_finisher());
-            if holder.is_none() && !(by_lead && b.by_lead) {
+            // The one task from which another agent takes up its open pull request is nobody's
+            // on purpose (#3185).
+            let left = || crate::release_wait::shown(s, id).is_ok_and(|w| w.task == *task);
+            if holder.is_none() && !by_lead && !left() {
                 return Err(format!("{NONE}: {task}, which it held, is nobody's now"));
             }
         }
@@ -49,7 +54,7 @@ pub(crate) fn ended(s: &State, id: &str, by_lead: bool) -> Result<Ended, String>
         (Ended::Merged(merged), Some(at))
     };
     if !by_lead && s.lead_work.get(id).is_some_and(|t| Some(*t) > at) {
-        return Err(format!("{NONE} after the last word of its lead"));
+        return Err(format!("{NONE} {MORE}"));
     }
     Ok(ended)
 }

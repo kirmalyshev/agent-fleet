@@ -786,6 +786,19 @@ pub(crate) fn waits(data: &Path) -> Option<String> {
     ))
 }
 
+/// Who the return after a crash still means to bring back here. Reads only.
+pub(crate) fn still_coming(data: &Path) -> BTreeSet<String> {
+    let list = std::fs::read(data.join(LIST)).ok();
+    let list: List = list
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let coming =
+        |e: &Entry| !matches!(e.state, Return::Back | Return::Left(_) | Return::GivenUp(_));
+    (list.agents.into_iter())
+        .filter_map(|(agent, e)| coming(&e).then_some(agent))
+        .collect()
+}
+
 /// `doctor --comeback`: who of the agents up on `host` would come back if the multiplexer's
 /// server ended now. The same verdicts and order as the host's block; asked as if nothing ran,
 /// each in a new pane. Writes nothing and calls nothing.
@@ -892,6 +905,35 @@ mod tests {
         Envelope::new(actor, "p", body).task("task:r/1")
     }
 
+    #[test]
+    fn the_return_still_holds_what_it_has_not_brought_back_or_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(still_coming(dir.path()).is_empty());
+        let states = [
+            ("wanted", Return::Wanted),
+            ("starting", Return::Starting),
+            ("held", Return::Held("quota".into())),
+            ("unlisted", Return::Unlisted),
+            ("back", Return::Back),
+            ("left", Return::Left("retired".into())),
+            ("given-up", Return::GivenUp("w".into())),
+        ];
+        let entry = |(name, state): (&str, Return)| {
+            let entry = Entry {
+                state,
+                ..Default::default()
+            };
+            (name.to_string(), entry)
+        };
+        let list = List {
+            agents: states.into_iter().map(entry).collect(),
+            ..Default::default()
+        };
+        assert!(save(dir.path(), LIST, &list));
+        let held = still_coming(dir.path()).into_iter().collect::<Vec<_>>();
+        assert_eq!(held, ["held", "starting", "unlisted", "wanted"]);
+    }
+
     /// `/clear` and a crash before the new session is proved: the record's is the old one.
     #[tokio::test]
     async fn a_session_seen_after_the_proved_one_is_noticed() {
@@ -920,6 +962,7 @@ mod tests {
 
     fn blocked(what: &str) -> Envelope<Known> {
         said(Known::BlockerRaised(BlockerRaised {
+            agent: None,
             what: what.into(),
             owner: None,
             unblocks_when: None,

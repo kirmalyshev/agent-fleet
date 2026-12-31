@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 
 use crate::fleet_config::FleetConfig;
 
-/// The brief of the agent that writes or improves the scripts.
+/// The brief of the agent that sets a repository up for the fleet (#2895).
 pub const BRIEF: &str = include_str!("samples/brief.md");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,12 +452,29 @@ pub fn sample_open(state: &State, repo: &str, now: DateTime<Utc>) -> Option<Stri
         .map(|s| s.request.agent.clone())
 }
 
+/// What a person reads before the yes to such an agent, in the command and on the leftovers card.
+/// The board's question has the same words (`setupSays`, `web/src/cleanup.ts`).
+pub fn setup_says(repo: &str) -> String {
+    format!(
+        "An agent can now set up {repo} for the fleet: it finds how you prepare, test and clean \
+         the project, and has the fleet use your own commands. It uses your AI plan.\n\
+         You get one pull request to look at. Nothing in the project changes before it is merged."
+    )
+}
+
 /// Whether the board's task `text` asks for `repo`'s scripts: its first words, as
-/// `web/src/cleanup.ts` writes them.
+/// `web/src/cleanup.ts` writes them, or wrote them before #2895: such a task may still be open.
 pub fn asks_for_scripts(text: &str, repo: &str) -> bool {
-    text.strip_prefix("Set up cleanup for ")
-        .and_then(|rest| rest.strip_prefix(repo))
-        .is_some_and(|rest| rest.starts_with(" on "))
+    [
+        ("Set up ", " for the fleet on "),
+        ("Set up cleanup for ", " on "),
+    ]
+    .iter()
+    .any(|(before, after)| {
+        text.strip_prefix(before)
+            .and_then(|rest| rest.strip_prefix(repo))
+            .is_some_and(|rest| rest.starts_with(after))
+    })
 }
 
 /// Puts the samples of the scripts that are not there into `checkout`, and names them. It
@@ -509,6 +526,7 @@ mod tests {
     fn repo() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         git(d.path(), &["init", "-q", "-b", "main"]);
+        git(d.path(), &["config", "maintenance.auto", "false"]);
         commit(d.path());
         d
     }
@@ -667,19 +685,39 @@ mod tests {
     }
 
     #[test]
+    fn the_board_asks_in_the_same_words() {
+        let web =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/web/src/cleanup.ts"));
+        let web = web.unwrap().replace("${repo}", "o/demo");
+        let says = setup_says("o/demo");
+        assert_eq!(says.lines().count(), 2);
+        for line in says.lines() {
+            assert!(web.contains(line), "the board says it otherwise: {line}");
+        }
+    }
+
+    #[test]
     fn a_board_task_names_its_repository_and_no_other() {
-        let text = "Set up cleanup for o/shop on studio: start one agent";
-        assert!(asks_for_scripts(text, "o/shop"));
-        assert!(!asks_for_scripts(text, "o/sho"));
-        assert!(!asks_for_scripts(
+        for text in [
+            "Set up o/shop for the fleet on studio: start one agent",
+            // As the board wrote it before #2895.
+            "Set up cleanup for o/shop on studio: start one agent",
+        ] {
+            assert!(asks_for_scripts(text, "o/shop"), "{text}");
+            assert!(!asks_for_scripts(text, "o/sho"), "{text}");
+            assert!(!asks_for_scripts(text, "o/shop-old"), "{text}");
+        }
+        for text in [
+            "Set up o/shop-old for the fleet on h",
             "Set up cleanup for o/shop-old on h",
-            "o/shop"
-        ));
+        ] {
+            assert!(!asks_for_scripts(text, "o/shop"), "{text}");
+        }
         let web =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/web/src/cleanup.ts"));
         assert!(
             web.unwrap()
-                .contains("`Set up cleanup for ${repo} on ${host}:")
+                .contains("`Set up ${repo} for the fleet on ${host}:")
         );
     }
 

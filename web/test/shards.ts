@@ -9,17 +9,17 @@ import {fileURLToPath} from 'node:url';
 export const SHARDS = ['1', '2', '3', 'hub', 'webkit'] as const;
 export type Shard = (typeof SHARDS)[number];
 
-/** Needs the built hub, so the `host-install` job runs it. */
-export const HUB = ['panes.tmux.browser.test.ts'];
+/** Need the built hub, so the `host-install` job runs them. */
+export const HUB = ['delta.hub.test.ts', 'panes.tmux.browser.test.ts'];
 /** Needs WebKit, which only its own job installs. */
 export const WEBKIT = ['startNew.webkit.browser.test.ts'];
 /** What Safari must do too: these run in Chromium with the others, and once more in WebKit's job. */
-export const WEBKIT_TOO = ['command.browser.test.ts', 'goals.browser.test.ts', 'goalsInbox.browser.test.ts', 'goalsMoves.browser.test.ts', 'goalsPresses.browser.test.ts', 'options.browser.test.ts', 'overflow.browser.test.ts', 'phoneInbox.browser.test.ts'];
+export const WEBKIT_TOO = ['command.browser.test.ts', 'goals.browser.test.ts', 'goalsInbox.browser.test.ts', 'goalsMoves.browser.test.ts', 'goalsOrder.browser.test.ts', 'goalsPresses.browser.test.ts', 'options.browser.test.ts', 'overflow.browser.test.ts', 'phoneInbox.browser.test.ts'];
 /**
  * Seconds, roughly, that WebKit's long files take. Bun starts the slowest first with them, so none
  * runs alone at the end (#1563); it sorts by name otherwise. A file not named here takes the median.
  */
-export const WEBKIT_SECONDS: Record<string, number> = {'goals.browser.test.ts': 85, 'command.browser.test.ts': 60, 'phoneInbox.browser.test.ts': 60, 'options.browser.test.ts': 55, 'goalsInbox.browser.test.ts': 50, 'goalsPresses.browser.test.ts': 45, 'goalsMoves.browser.test.ts': 40, 'startNew.webkit.browser.test.ts': 8, 'overflow.browser.test.ts': 4};
+export const WEBKIT_SECONDS: Record<string, number> = {'goals.browser.test.ts': 85, 'command.browser.test.ts': 60, 'phoneInbox.browser.test.ts': 60, 'options.browser.test.ts': 55, 'goalsInbox.browser.test.ts': 50, 'goalsPresses.browser.test.ts': 45, 'goalsMoves.browser.test.ts': 40, 'goalsOrder.browser.test.ts': 25, 'startNew.webkit.browser.test.ts': 8, 'overflow.browser.test.ts': 4};
 /**
  * The second and third machines', balanced by time. The first takes every file named in no list,
  * so a new one runs.

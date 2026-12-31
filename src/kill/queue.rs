@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::hook::{SHELLS, base, scan_cmds_full};
+use super::hook::{SHELLS, Within, base, scan_cmds_full};
 
 /// What is heavy in every repository, besides `cargo` and `xcodebuild` (`built_in`).
 const BUILT_IN: &[&str] = &[
@@ -56,21 +56,10 @@ fn guard(stdin: &str, machine: &Path, root: Option<&Path>, token: Option<&str>) 
 
 /// The first heavy command of `line` that does not go through the queue, rewritten to do so.
 fn unwrapped(line: &str, patterns: &[String]) -> Option<String> {
-    scan_cmds_full(line, 0, false, &|assigns, w, remote| {
-        // Another machine's load is not this queue's.
-        if remote {
-            return None;
-        }
-        let mut w = w;
-        // `agent-fleet run` without `--heavy` runs its command at once.
-        if base(&w[0]) == "agent-fleet" && w.get(1).is_some_and(|a| a == "run") {
-            let flags = w[2..].iter().take_while(|a| a.starts_with('-')).count();
-            if w[2..2 + flags].iter().any(|a| a == "--heavy") {
-                return None;
-            }
-            w = &w[2 + flags..];
-        }
-        if w.is_empty() || !is_heavy(w, patterns) {
+    scan_cmds_full(line, 0, Within::default(), &|assigns, w, under| {
+        // Another machine's load is not this queue's. `agent-fleet run` without `--heavy` runs its
+        // command at once.
+        if under.remote || under.queued || !is_heavy(w, patterns) {
             return None;
         }
         let mut out = String::new();
@@ -209,6 +198,7 @@ mod tests {
             ),
             ("timeout 600 cargo t", "cargo t"),
             ("sh -c 'cargo build'", "cargo build"),
+            ("env -S 'cargo build' --release", "cargo build --release"),
             (
                 "xcodebuild -scheme 'My App' build",
                 "xcodebuild -scheme 'My App' build",
@@ -233,6 +223,15 @@ mod tests {
             ("npx maestro test flow.yaml", "npx maestro test flow.yaml"),
             ("npx expo run:ios", "npx expo run:ios"),
             ("agent-fleet run --detach -- cargo test", "cargo test"),
+            ("agent-fleet --as x run --detach cargo test", "cargo test"),
+            (
+                "agent-fleet run --as x --detach -- nohup cargo test",
+                "cargo test",
+            ),
+            (
+                "agent-fleet run --detach -- sh -c 'cargo test'",
+                "cargo test",
+            ),
         ] {
             let want = format!("agent-fleet run --heavy -- {run}");
             assert_eq!(unwrapped(line, &[]), Some(want), "{line}");
@@ -261,6 +260,9 @@ mod tests {
             "agent-fleet run --heavy -- cargo test",
             "agent-fleet run --heavy --detach -- bun run check",
             "agent-fleet run --heavy -- sh -c 'cargo build && cargo test'",
+            "agent-fleet --instance x run --as=y --heavy cargo test",
+            "agent-fleet run --detach -- agent-fleet run --heavy -- cargo test",
+            "agent-fleet run --heavy -- agent-fleet run --detach -- cargo test",
         ] {
             assert_eq!(unwrapped(line, &[]), None, "{line}");
         }

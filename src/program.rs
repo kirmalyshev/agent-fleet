@@ -97,7 +97,54 @@ impl Asking {
             _ => "unknown".into(),
         }
     }
+
+    /// Whether a start with `next` may ask a person less than one with `now` does (#3075): a
+    /// higher level, or any other argument that is not the same in both, but for [`HARMLESS`].
+    /// What cannot be told counts as less.
+    pub(crate) fn asks_less(&self, now: &[String], next: &[String]) -> bool {
+        let rank = |args| {
+            let level = self.level(args);
+            let at = |l: &&[&str]| l.join(" ") == level;
+            match level.as_str() {
+                "none" => Some(0),
+                _ => self.levels.iter().position(at).map(|i| i + 1),
+            }
+        };
+        let higher = match (rank(now), rank(next)) {
+            (Some(now), Some(next)) => next > now,
+            _ => self.level(now) == "unknown" || self.level(now) != self.level(next),
+        };
+        higher || self.others(now) != self.others(next)
+    }
+
+    /// The flags of `args`, each with its values, less the levels', the [`HARMLESS`] ones and
+    /// the opening prompt.
+    fn others(&self, args: &[String]) -> std::collections::BTreeSet<Vec<String>> {
+        let mut flags: Vec<Vec<String>> = Vec::new();
+        for arg in args.iter().take_while(|a| *a != "--") {
+            match (arg.starts_with('-'), flags.last_mut()) {
+                (true, _) => flags.push(arg.splitn(2, '=').map(str::to_string).collect()),
+                (false, Some(flag)) => flag.push(arg.clone()),
+                (false, None) => {}
+            }
+        }
+        flags.retain(|f| {
+            !HARMLESS.contains(&f[0].as_str()) && !self.levels.iter().any(|l| l[0] == f[0])
+        });
+        flags.into_iter().collect()
+    }
 }
+
+/// Flags that change nothing of what a program asks: its model, its effort, its session.
+const HARMLESS: [&str; 7] = [
+    "--model",
+    "-m",
+    "--effort",
+    "--resume",
+    "--continue",
+    "--session-id",
+    "--fork-session",
+];
 
 pub(crate) struct Program {
     /// Its name in fleet.toml, in events, and as herdr calls it.
@@ -154,6 +201,9 @@ pub(crate) struct Program {
     pub sign_in: Option<SignIn>,
     /// Where a host counts the tokens it spent (#1721).
     pub token_log: TokenLog,
+    /// The folders its conversations are in, under the folder `start.home` names; empty: not
+    /// known, and that folder says nothing of whose they are.
+    pub conversations: &'static [&'static str],
 }
 
 type FolderOf = fn(&dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf>;
@@ -382,6 +432,41 @@ mod tests {
         assert!(Program::of_process("cursor").is_none());
         assert!(Program::of("cursor-agent").is_none());
         assert!(Program::of("bash").is_none());
+    }
+
+    #[test]
+    fn a_start_asks_less_with_a_higher_level_or_an_argument_the_other_lacks() {
+        let args = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        let less = |kind: &str, now: &str, next: &str| {
+            let asking = Program::of(kind).unwrap().asking;
+            asking.asks_less(&args(now), &args(next))
+        };
+        let skip = "--dangerously-skip-permissions";
+        for (now, next, want) in [
+            ("", "--model opus", false),
+            (
+                "--model sonnet --resume s1 -- do it",
+                "--model=opus --effort high",
+                false,
+            ),
+            (skip, "--permission-mode auto", false),
+            ("--permission-mode=auto", "--permission-mode auto", false),
+            ("--permission-mode plan", "--permission-mode plan", false),
+            ("", skip, true),
+            ("--permission-mode auto", skip, true),
+            ("--permission-mode plan", "", true),
+            ("", "--allowedTools Bash", true),
+            ("--disallowedTools Bash", "", true),
+            ("--allowedTools Read", "--allowedTools Read Bash", true),
+        ] {
+            assert_eq!(less("claude", now, next), want, "{now:?} to {next:?}");
+        }
+        // Two levels at once: which one holds is not known, so neither is "as much".
+        let both = format!("--permission-mode auto {skip}");
+        assert!(less("claude", &both, &both));
+        // A program whose levels the fleet does not know: only the same arguments are as much.
+        assert!(!less("devin", "--x y", "--x y"));
+        assert!(less("devin", "", "--x y"));
     }
 
     #[test]

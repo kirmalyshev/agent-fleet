@@ -42,7 +42,7 @@ Start more, then see the fleet:
 
 ```sh
 agent-fleet ps                         # every agent: working, idle or blocked, and for how long
-agent-fleet tui                        # one screen: questions, goals, agents, tasks, work, health
+agent-fleet tui                        # one screen: questions, goals, agents, tasks, rules, work, health
 agent-fleet doctor                     # what needs a look: stuck or hung agents, duplicate work,
                                        # runaway process groups, forgotten worktrees, unpushed commits
 agent-fleet doctor --comeback          # if the multiplexer's server ended now, who would come back
@@ -55,7 +55,8 @@ One of its first lines says since when this computer has a fleet. That is writte
 `fleet-since.json` in the data folder, for every instance under your account: by `setup`, or by the
 host at its first start. A restart or an update does not change it; `setup --remove` of the last
 instance ends it. A computer whose home folder is shared with another one shares the file too: the
-first of the two to start a fleet sets the time for both. No cleanup reads it yet.
+first of the two to start a fleet sets the time for both. What was there before stays
+([what the fleet leaves alone](#what-was-there-before-the-fleet)).
 
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
 an empty quota), agent-fleet reads its screen, names the cause and sends a message to the agent's
@@ -332,8 +333,9 @@ of it.
    Add it only once every `agent-fleet` on that machine knows the section: an older one refuses the
    whole file, so take the section out before you roll a machine back.
 2. Restart the hub.
-3. In a terminal of your own on any machine that reaches the hub: `agent-fleet pair`. Scan the
-   code with the app, or open the link on the phone. It pairs one phone, within 10 minutes.
+3. On the board, on a computer: "Connect a phone" in the side menu. Or in a terminal of your own
+   on any machine that reaches the hub: `agent-fleet pair`. Scan the code with the app, or open
+   the link on the phone. It pairs one phone, within 10 minutes.
 4. `agent-fleet devices` lists the paired phones and when each was last seen. A lost one:
    `agent-fleet devices remove <name>`, which closes its connections at once.
 
@@ -612,6 +614,18 @@ names it; [the protocol](PROTOCOL.md) has the full order. A build from before th
 a fleet.toml with this table: add the lines only once the hub and every host run a version that
 knows them, and remove them before you roll a machine back.
 
+An agent whose pull request is open and only waits, for a release for example, may go too: when all
+of its work is pushed to it, its `READY` stands at that head, and an open task nobody holds links
+the pull request and says what it waits for:
+
+```sh
+agent-fleet task add 7-release --queued --url https://github.com/owner/repo/pull/7 --title "merge after the release"
+agent-fleet block 7-release "every host runs 0.1.16"
+```
+
+A `retire` that is refused names what is missing. The pull request and its branch stay as they are.
+Once nothing holds the task any more, its lead is told `UNBLOCKED` and gives it to somebody.
+
 Try a route without starting anything: `agent-fleet spawn owner/repo#123 --dry-run`. The
 keys are explained in [docs/fleet.example.toml](fleet.example.toml).
 
@@ -629,7 +643,8 @@ agent-fleet dev prune                     # free the slots of deleted worktrees 
 state does not know is kept until the marker is over 25 h old and no instance on this machine knows
 the agent; an instance that cannot be read keeps it, and is named.
 
-These cover the connected repositories, the checkouts the host reports, and the one you are in.
+`ls` covers the connected repositories, the checkouts the host reports, and the one you are in.
+`clean` covers the connected ones, and the one you are in when a person runs it, not an agent.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A tip on no remote that is behind the head of a merged PR
 of that branch (commits added on GitHub after the last push) is finished too. After a `git fetch` that
@@ -668,8 +683,81 @@ the scan lifts it once the agent is proven gone. A tree the agent added with its
 not locked: the agent removes it itself. When the tree of an up agent vanishes anyway
 (`rm -rf`), its lead is told at once.
 
-A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
-its branch: the disk sweep and `dev clean` share this one rule. The disk sweep takes one without a
+### What was there before the fleet
+
+A worktree or a running program that was on the computer before the fleet stays until you say yes:
+the fleet neither removes the one nor stops the other by itself.
+
+- **A worktree** counts by when it was made, not by when it was last used: the earliest of the birth
+  of git's folder for it, that folder's `commondir` and its first reflog entry. One the fleet or an
+  agent of it made is the fleet's, whatever its times say: a record from its making stands beside it.
+  An agent that takes over a worktree of yours does not make it the fleet's.
+- **A program** counts by its start, and one that started within 10 seconds of the line counts as
+  older. After a restart of the computer your programs are new ones, and the rules for new ones hold.
+- **Clones and folders in the temporary folders** and in Claude's scratchpads count by their birth. On a
+  Mac one that keeps an older date, as unpacked files do, counts as born then, so it may stay.
+- An age nobody can read counts as older.
+- Build output and caches go as before, also in an old worktree: they can be made again.
+
+No agent is asked about such a worktree, and none can remove it with the fleet's commands, also when
+an agent took it over. You are asked about them once: on one card for the projects connected from the
+start, 3 days after the fleet began here at the earliest, and on one card for each project you connect
+later, 3 days after that. For each card:
+
+- It names every old worktree that nobody has used for 3 days, with all its commits pushed, no
+  uncommitted work, no program in it and no lock on it. The board shows the first three by name; "and N more" opens
+  every path.
+- **Delete** is for the worktrees of that card and no other. The host looks at each again right before
+  it goes. One used or changed since the card, or that you locked with `git worktree lock`, stays, and the coordinator and `agent-fleet doctor` say which and
+  why. An edited `.env` counts; a file edited in place inside an ignored folder is not seen. The files git
+  ignores, such as `.env`, go with the folder; the branch stays.
+- **A project with a cleanup script of its own** (`retire` in `fleet.toml`, `.agent-fleet/retire.sh` or
+  `.agent-fleet/hook`): that script removes the worktree and may remove more, such as the branch. The card
+  names the project. When the script is another one by the time you answer, the worktree stays.
+- **Keep**, or no answer: nothing goes, and you are not asked about them again.
+- **An answer in your own words deletes nothing**, also "Delete" typed by hand: only the option itself
+  does. The coordinator gets your words with the paths, and tells you so. The card
+  stays in the Inbox for 30 days, where you can change the answer to the option.
+- While the host is cut off from the hub it deletes nothing, and goes on when it is back.
+- A changed answer counts: Keep stops a removal that is under way, and what still stands stays.
+- One that was not ready that day, say with a commit not pushed, is on no card, ever. It stays, and
+  `doctor` says how many there are.
+
+![The card about the old worktrees, opened: every path, Keep and Delete](images/old-worktrees-card.png)
+
+You remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
+deletes the files it ignores, such as `.env`. `agent-fleet dev clean` leaves old ones and names them.
+The card and your answer are in `old-trees.json` in the host's data folder. When that file cannot be
+read nothing goes and nobody asks again; `doctor` names it. The card of a project you connected later
+has a file of its own, in `old-trees/` beside `fleet-since.json`; one that cannot be read stops that
+project alone.
+
+**Since when a project is connected** is in `repos-since.json`, beside `fleet-since.json` and for every
+instance. What was in a project before you connected it counts as from before the fleet: its worktrees,
+and a program that started in its folder. A project you disconnect and connect again counts from the
+second time, and is not asked about twice; one on a disk that is not mounted keeps its time. While that
+file cannot be read the fleet deletes no worktree it has no record of making, asks about none and stops
+no program by itself, an agent's neither; `doctor` says so, and `agent-fleet setup` begins it anew, with
+all that is there then counted as older.
+
+**A fleet from before this rule** (its `doctor` line reads "no record of when the fleet started
+here") does not know what was there before it. There nothing is protected by its age: the 3 days hold
+for every worktree, but for those that were in a project before you connect it from now on.
+`git worktree lock` keeps one.
+
+**When the file cannot be read**, everything counts as older: no worktree is deleted and no program
+stopped, only build output, caches and the temporary files of retired agents still go. One card says
+so. `agent-fleet setup` is the way out: from then on what is there stays, and what comes later is
+cleaned up again.
+
+### Worktrees nobody owns
+
+In a connected repository a linked worktree nobody owns goes once it has been idle for 3 days,
+whoever made it and whatever its branch. Connected is what `[repos]` or a `host --repo` flag of any
+instance on this machine names. In every other repository, one you took away with `repo rm` too, the
+host removes only what the fleet or its agent made, by the record of its making, and asks nobody
+about the rest. While the list of connected repositories cannot be read, it removes no worktree at
+all. The disk sweep and `dev clean` share this one rule. The disk sweep takes one without a
 branch in a temporary folder, and any in Claude's scratch folder, after 6 hours already, under the
 same proofs of its work. All of these must hold, and one that fails or cannot be read keeps the tree:
 
@@ -745,19 +833,18 @@ It also takes the checkout you stand in, so a repository a host serves through `
 checked from its checkout.
 Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines
 with no `# agent-fleet:accepted <where>` line: such a script may repeat that tool. The scripts only wrap the repository's own tools.
-`agent-fleet repo sample [owner/repo]` has one of your agents work on them, in two steps. First it
-reads and reports: what the repository already has for a worktree, what is particular there, and
-what is missing; a command it found says "found, not tried". Then it proposes changes to the
-repository's own tools and waits: it builds only what the owner accepts, in one draft pull request
-it never merges. It is an ordinary agent: its brief asks this of it, and nothing holds it to that.
-Its new worktree is prepared like any other, so the repository's own `ready` runs first. A new file is the last resort and needs a yes for exactly that file; `repo check`
-reports a `.agent-fleet/*.sh` that the default branch lacks and that carries no
-`# agent-fleet:accepted <where>` line. The command says which program and profile it starts and asks
-once (`--yes` without a terminal); a second call names the agent that is at it.
+`agent-fleet repo sample [owner/repo]` has one of your agents set the repository up: it finds how the
+project is prepared, tested and cleaned, has the fleet use those commands, and tries them in a clone of its
+own. You get one pull request, and nothing in the project changes before it is merged. A command the agent did
+not run is not switched on: it stands there as a suggestion. It is an ordinary agent on your AI plan: its brief
+asks this of it, and nothing holds it to that. Its worktree is prepared like any other, so the
+repository's own `ready` runs before this agent. The command says which program and profile it starts and asks
+once (`--yes` without a terminal); a second call names the agent that is at it. `repo check` reports a
+`.agent-fleet/*.sh` that the default branch lacks and that carries no `# agent-fleet:accepted <where>` line.
 
 With no agent, `agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
-and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
+and it is committed. `repo sample --print brief` is the text such an agent gets.
 
 On the board, the Hosts tab lists the repositories the hosts serve, each with **Set up cleanup…**:
 it asks first, then sends the coordinator one task to start such an agent. The line names the agent
@@ -782,6 +869,18 @@ found by its place it also refuses a locked worktree and commits on no branch. B
 refuses a tree an agent or a shell stands in (a login shell, or one started with no arguments). The script has to see to
 the rest itself: judge any other process in the tree (an editor, a command somebody runs there),
 stop the processes it started, drop its databases and containers, and remove the worktree.
+
+A reviewer's worktree can stand in a clone of one repository and hold a commit of another, the one
+it reviewed. When that other repository's remote shows the commit, no script of the clone is asked
+about the worktree: it looks for the commit in its own repository and would refuse. The fleet's own
+checks decide, as with no script: nothing uncommitted, no process in it, no lock. The fleet then
+looks at docker for what the clone's `ready` may have made. A running container that has a folder of
+the worktree mounted keeps it, and the reason gives the `docker stop` to run. A stopped one, or one
+that only compose's label ties to the worktree, is named in the answer and stays as it is. Without
+docker there is nothing to look for; a docker that is there and does not answer keeps the worktree
+until the next pass. No look finds a database on a shared server or a volume: the answer says that
+one may remain. The TUI's `x`, `dev clean` for a finished branch and the card about old worktrees
+still run the clone's script.
 
 With no script, `retire` of a down agent also closes a shell left standing in its tree, as a herdr
 restart leaves one, on the proof the sweep asks below: a pane no agent runs in, in the tree's own
@@ -820,9 +919,25 @@ size. Without the key nothing is removed, the 24 hours are counted all the same,
 once a day the report says in one line how many would go, their size at most and the key; and
 what cannot be read or written is then not reported.
 
+Under disk pressure the sweep also looks directly in the temp folders. It takes an old folder there
+only when proven git clones and worktrees are all it holds. No name says whose a file is, so
+everything else stays, and small ones are one line on the board and in the coordinator's card:
+"Small files and folders left loose in a temp folder", with how many they are and their size
+together.
+
 Where a folder lies in memory (a `/tmp` that is a tmpfs, on Linux), its size is said as
 memory in the sweep's report, the floor card, `doctor` and a retire's answer, and what goes from
 it is summed apart, not as freed disk.
+
+To see what cleanup removed directly in a temp folder (`/tmp`, and on Linux `$TMPDIR`), look on
+that machine in `removed-from-temp.jsonl` in the host's data dir. It keeps 90 days: when, the path,
+the size, and for each git clone or worktree its repository and commit, so that you can fetch it
+again. For example `grep try-17 ~/.local/share/agent-fleet/removed-from-temp.jsonl`. `gone` means
+all of it went; `partly` names what went and where the rest is. This file is not sent to the hub.
+A rest that a removal left half deleted is removed by a later pass, unless something in it is new or
+changed since; then it stays and is named.
+The answer to `agent-fleet sweep` is: it lists by path what that sweep removed and kept, and the
+hub's log keeps it.
 
 A due sweep also removes what a cut-off fetch left in a connected repository: the `tmp_pack_*`,
 `tmp_idx_*` and `tmp_rev_*` files in `objects/pack` that no process has open and nothing wrote
@@ -839,9 +954,11 @@ that fails proves nothing.
 The daily run is a day apart for each repository; a host's first one waits between 5 and 65
 minutes, by host and repository, and none starts while an agent is being started on that host.
 It offers a cleanup only on proof: `clean` fails (`fails`), `left` still lists something after it
-(`leftovers`), or there is neither `clean` nor `retire` and `left` lists something or the sweep
-keeps a finished tree for files it cannot read (`missing`). Two daily runs in a row raise one card
-on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordinator starts that
+(`leftovers`), or there is a `retire` and no `clean` and `left` lists something (`leftovers`, the
+card says that things stay there that belong to no worktree), or there is neither `clean` nor
+`retire` and `left` lists something or the sweep keeps a finished tree for files it cannot read
+(`missing`). Two daily runs in a row raise one card
+on the Inbox, "Have an agent set it up" or "No"; on a yes the coordinator starts that
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
 
@@ -894,8 +1011,10 @@ inside the tree keep it as before. Nothing removes a bundle; `doctor` says their
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
-give up each. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
-`scripts/merge-gate.sh` beside a checkout are asked about by nobody.
+give up each. One from [before the fleet](#what-was-there-before-the-fleet) is not on it: it has a
+card of its own. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
+`scripts/merge-gate.sh` beside a checkout are asked about by nobody, and neither is a tree you
+locked with `git worktree lock`: the lock is the answer "keep". `doctor` says "locked" of it.
 
 A tree a killed gate left, with tracked files deleted and its build output showing as untracked,
 can be given up like a clean one ([what that takes](PROTOCOL.md)). A gate script's temporary
@@ -923,6 +1042,13 @@ roots; each reports the count and bytes freed.
 
 `setup` says this in short before it starts anything. All of it:
 
+- What was on the computer before the fleet stays until the person says yes: worktrees, by when they
+  were made, and running programs, by when they started. After 3 days one card asks, once, about the
+  old worktrees nobody used; programs are left alone. What was in a project before it was connected
+  counts the same, with a card of its own for each project connected later. The rules below are for
+  what comes later. A fleet from before there was this rule does not know what was there before it:
+  there the 3 days hold for every worktree, and `agent-fleet doctor` says "no record of when the
+  fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
   3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
   program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
@@ -931,6 +1057,8 @@ roots; each reports the count and bytes freed.
 - The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
   as a patch first; the files git ignores are not. With commits that are not pushed it stays. So do
   not keep your own work there.
+- The fleet's own copies of a git index, `agent-fleet-index-*` in the temporary folder, which a host
+  that was stopped in the middle of a look left there: when a host starts, those over an hour old.
 - Programs left running in the background, such as a preview server whose terminal was closed, in a
   worktree that no agent uses: one in herdr's worktree folder, also one you made there, or one the
   fleet made for an agent that has ended. They can be stopped after 10 minutes, in an ended agent's
@@ -938,7 +1066,8 @@ roots; each reports the count and bytes freed.
   alone. To keep one: run it in a terminal window that stays open, not in the background.
 - When the disk is nearly full: build caches, which fill again by themselves.
 
-[Clean up worktrees](#clean-up-worktrees) has every condition.
+[Clean up worktrees](#clean-up-worktrees) has every condition, and
+[what was there before the fleet](#what-was-there-before-the-fleet) how its age is told.
 
 ### Where saved changes are
 
@@ -961,16 +1090,34 @@ git apply <the file>.patch
 
 ### What the fleet did
 
-The Stats tab of the board draws the last 7 days (UTC), a square each, day by day, in one of four
-views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
+The Stats tab of the board covers the last 7 days (UTC); a switch at its top makes them 30 days or
+all. A number the log holds only for a part of them says since when. It begins with up to six boxes: the time
+saved (an estimate, see below), the questions agents settled without you, the disk space freed, the
+tasks finished, your decisions on the product, and the goals. The numbers are those of `stats
+--did`; what has not happened has no box. The sign in a box's corner says how it is counted.
+A press on a box goes to its list at the end of the page.
+Before the first task the page says since when it counts, and on the first day it has no squares.
+
+Below, each thing is a square, day by day, in one of four views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
 space cleared (a square is 1 GB, by project only). The first three split by team or by project; a
 team is named after the agent that leads it, and what the log does not say is "not recorded". A
 change is named by its title, else by the task its author held, else by its number. A question's
-text is there only while the Inbox lists it. Under the squares, three tiles open their examples: the
-changes sent back before the merge, each task's time to its first change, and the share of tokens
-from a cheaper model. The page stores none of the rows in the browser.
+text is there only while the Inbox lists it. The squares and tiles show 30 days at most, and a line
+says so under "All". The view of the tokens also names the tasks that wrote the most in the days
+chosen, under "All" of all days, with a list price where every token of a task has one. Under the squares, three tiles count the changes sent
+back before the merge, each task's time to its first change, and the share of tokens from a cheaper
+model.
 
-<img width="828" alt="The board's Stats tab in the dark theme, with invented figures: 299 changes of the last 7 days as a square each, day by day, coloured by team, and under them three tiles about attention, time and tokens" src="images/stats.png">
+Last, what was done by name: goals, your decisions with your answers, tasks finished, changes
+merged, agents' folders cleaned up, and the questions one agent settled for another. Each list
+shows its newest three; a press opens the rest. "Asked you" stands on a task that had a card for
+you. Tasks that ended with a report and no change are listed again with the report itself:
+some are missed, none is made up, and a task that names a pull request is left out. "Why it was
+sent back" opens the messages that sent a change back, whole, with their senders. A question, an
+answer or a report is cut to one line of 300 characters, without a path or web address at its
+start. The page stores none of these rows in the browser.
+
+<img width="828" alt="The board's Stats tab in the dark theme, with invented figures of 7 days: six boxes (time saved, attention saved, space freed, work done, your decisions, goals), and under them the changes as a square each, day by day, coloured by team" src="images/stats.png">
 
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
@@ -987,6 +1134,12 @@ choices, with the answers whose rule is none of the listed names beside them. "A
 tasks" leaves out what an agent did that held one of the tasks finished without a card, so that
 adding the rows counts nothing twice. A task opened again is not finished, and `setup`'s own test
 is in none of these.
+
+Last comes the time this saved you: two minutes for each task finished without a card, for each
+other question settled and for each other change sent back, and one for each other hung command,
+rounded down. It is an estimate, set low, and not measured: "other" leaves out all that an agent did
+that held one of those tasks, so for a lead that lives long it counts too little. It counts from 27 December 2026, as
+older logs do not hold all of it, and says so beside the number where the period begins earlier.
 
 ### What the tokens went to
 
@@ -1116,6 +1269,10 @@ machine's hub and host together.
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
 supervisor starts the new binary.
+Before it exits, the new program reads the host's log beside it (`agent-fleet host --check`, at most
+15 minutes) and saves what it read, so that the restart itself is short. The host works on
+meanwhile. The host's log says how long each start took; `doctor` names a last one of a minute or
+more, and why.
 A macOS host takes only a commit that CI published a build of, so no Mac runs code that no Mac
 has tested: it follows a merge later than a Linux host (CI publishes about one build in five
 merges on a busy day, typically more than an hour after the merge, so wait for that too between the
@@ -1125,6 +1282,12 @@ build to take. In a fork whose CI publishes no builds, a Mac does not update.
 A Linux host of `main` takes only a commit whose Linux checks passed. When none ahead has, it
 stays where it is; to build the head anyway, copy the running program aside first (this keeps no
 `.prev`), then run `cargo install --locked --path .` in the clone and restart the service.
+
+A host that follows `main` updates by itself at most once an hour, or once in 5 minutes where its
+last start was silent for under 5 seconds, then to the newest commit it may take. It waits for its
+merges (at most 3 hours) and for tells not rung yet (at most 15 minutes)
+([details](PROTOCOL.md#self-update)). So a merge can be on it up to an hour later, or later still
+while merges run. To have it at once: `agent-fleet self-update`.
 
 A machine can follow releases instead of `main`, with this in its own `fleet.toml`:
 
@@ -1181,8 +1344,8 @@ from Homebrew's `flock` formula), and end it to release.
 
 ### Before you go back to an older version
 
-An older program does not know what a newer one let you write. Before you go back to 0.1.10 or
-older:
+An older program does not know what a newer one let you write. `agent-fleet prepare-downgrade`
+says for every key which versions refuse it. Before you go back to 0.1.10 or older:
 
 - Run `agent-fleet rules --undo --all` if you ever ran `rules --take`
   ([your own rules](#your-own-rules-and-the-programs)).
@@ -1194,6 +1357,10 @@ older:
   mode` (also under `[merge.repos]`), `[review] also`, `readers` and `one_more_for`, `[tells]
   quiet_to_leads`, `[coordinator] force_lead_handover`, `[classes]`, `[roles]`, `[decide]`.
   0.1.10 refuses a file that has any of them.
+
+0.1.11 and 0.1.12 know all of these. They refuse `[widen]` and `[profiles.<name>.widen]`, as every
+older version does: take those out before you go back to 0.1.12 or older. Going back to 0.1.12
+only, take out just those, by hand: `prepare-downgrade --apply` also takes out what 0.1.12 reads.
 
 If one stays in the machine's file, no agent starts: `spawn` refuses, and its error names the
 setting. With `[merge] mode` no merge goes through either. With `[tells] quiet_to_leads` or
@@ -1429,15 +1596,51 @@ the fleet did not start; T3 Code, whose panes have no shell; or a container an a
 A lower class does not free memory. While a job of the heavy queue (`[heavy]`) runs, the host
 also watches the machine: when for a minute the 1-minute load stays over 3 a core while memory is
 short (the same floor the queue admits by), or over 8 a core whatever the memory, it tells the
-job's owner and the root coordinator `HIGH LOAD`, with what it measured and the job's processes,
-once per job. It stops nothing. macOS and Linux alike.
+job's owner `HIGH LOAD`, with what it measured and the job's processes, once per job; where the job
+is nobody's or the coordinator's own, the coordinator. It stops nothing. macOS and Linux alike.
 
 When several jobs wait for the heavy queue, a merge check goes first, then whatever has waited 30
 minutes, then reviewers, then the order of your goals and tasks, then age. Right after a merge
-check the job that has waited longest has a turn, so that checks back to back starve nobody. The same order picks
+check the job that has waited longest has a turn, if it asked before every merge check that waits:
+checks back to back starve no older job, and a younger one does not go first. While a merge check
+runs, the next one has no precedence. The same order picks
 among queued spawns and offers of work. `agent-fleet priority` prints it; `agent-fleet goal before`
-and `agent-fleet task before` change it, for the coordinator or you
+and `agent-fleet task before` change it, for the coordinator or you, and so do the arrows of **In
+order** on the board's Goals tab, for you
 ([PROTOCOL](PROTOCOL.md#the-one-order)).
+
+## A machine that gets short
+
+The host looks at its machine every 30 seconds, on macOS and Linux, with no setting, also while no
+agent and no heavy job runs. It tells the coordinator before the limit is reached; while no
+coordinator is up it tells the leads on that machine too.
+
+| | It rings when | It is over when, for an hour (disk: three) |
+|---|---|---|
+| Memory with swap | the system itself says so for 5 minutes (macOS: its pressure level is a warning and a second sign is there; Linux: programs waited for memory over 10% of the last minute); or swap is over 30% of the memory with under 25% free, for 10 minutes; or under 20% is free and the last half hour leads to 5% within 20 minutes | over 15% is free, the swap is under 22% or 30% is free, and the system says nothing |
+| Memory, critical | for a minute: macOS says critical, or under 10% is free | |
+| Disk | under 5 GB is free, or under 15 GB and the last half hour leads to 5 GB within 20 minutes; both only when the host's own sweep did not help within 10 minutes | over 10 GB is free |
+| Disk, critical | under 2 GB is free | |
+| Load | over 3 a core for 15 minutes | under 2 a core |
+
+Of more than 40 GB of memory these shares are taken as of 40 GB. On a small disk the four lines are
+at most 2, 5, 10 and 15% of it. The disk is the one the worktrees are on: a home or data folder on
+another disk is not watched there. One shortage is one message, one more if it becomes critical (and
+again if it becomes so after six hours of not being it), and one when it is over (`MACHINE SHORT`,
+`MACHINE CRITICAL`, `MACHINE OK`). It has the numbers and the five biggest programs by name, also
+those that are not the fleet's, and how much of them is; a process that could be read only in part
+is counted as such. For a full disk it has what fills it by kind, and what the host freed itself;
+what the host kept and why is in the sweep's own `DECIDE disk floor`. The host stops nothing for it.
+
+The message asks for no new agents and no heavy work there for an hour, not until it is over: a Mac
+gives its swap back late, so an episode can stay open for days after the machine can be used again.
+`agent-fleet top` on that machine prints the numbers. Work may start when over 25% of the memory
+(of 40 GB at most) and over 10 GB of the disk are free and the load is under 3 a core.
+
+What was told stands in `machine-watch.json` in the host's data folder, so a restart rings nothing
+twice. `machine-watch.log` beside it has one line of numbers every 5 minutes, for two weeks at most
+(250 KB): time, free memory, swap, load, free disk, macOS' level, Linux' percent. It is there to check
+these limits, goes nowhere else, and may be deleted. A scratch host does not watch.
 
 ## On battery
 
@@ -1804,7 +2007,8 @@ red-branch tell, and a line of a `TICK` that another machine told in the last tw
 told again.
 
 A tick asks GitHub, for each connected repository, 3 GraphQL requests and 3 to 9 REST requests
-(measured; more while CI runs, and the first tick of a machine reads each CI job once). So that
+(measured; more while CI runs, and the first tick of a machine reads each CI job once), and for the look at running
+jobs 2 REST requests and one for each unfinished run. So that
 it stays at a tenth of the hourly limit, the host ticks every 5 minutes up to 8 repositories,
 every 10 up to 16, every 15 up to 24, and so on.
 
@@ -1834,6 +2038,24 @@ whose body has `Fixes-main: <failed sha>` until each failed job has passed there
 A job whose machine GitHub lost, or never gave it, does not count either, on GitHub's own annotation of that job.
 The coordinator's tick starts such a job of the newest run again, once; lost a second time it is said as never
 tested. A run with another failed job stays red and is left alone.
+Such a machine is noticed while the job still counts as running, for every watched open PR and every default branch: a
+step more than 2 minutes past its own `timeout-minutes` has nobody left to end it. The tick then tells the PR's agent
+and its lead, or for a default branch the root and the leads, once for each attempt. In a repository with a `[merge]
+gate` it also starts that job again, once for each job and commit: on the default branch, and for a PR an agent of the
+fleet holds, never a person's. GitHub starts no job of a run that still goes on, so the tick ends the run first, and
+only when no other job of it works or waits. Everywhere else, and when it is lost a second time, the tell has the
+commands to do it by hand. For a step without a `timeout-minutes` that the workflow file says plainly this cannot be
+known, so give each step one.
+
+In such a step a job is told as slow instead, to the same agents, once it runs twice as long as usual and at least 5
+minutes more. Usual is the middle of its last 20 green runs on the default branch; with fewer than 10 nothing is said.
+It may be a test that hangs or a machine that is gone: the fleet ends and starts nothing. A job told at three commits
+that each ended green is left alone for a week.
+
+When jobs wait for a machine 20 minutes longer than usual, the lead for CI (else the repository's lead) gets one tell
+for all of them, with how many wait and how long, and one when it is over. For a machine of your own that takes no job
+it says that it may be off.
+
 When every failed job ran on a Mac, the PRs behind it do not wait for one: once a PR with that `Fixes-main` line has
 merged and Linux is green with it, merges go on while the Mac proves it. A job that fails again with the mend in holds
 them until it passes, however many mends follow.
@@ -1998,10 +2220,18 @@ rests or never leaves, or the new one does not start after three tries), the han
 to `coordinator-handover.md` unless a fresher handover was written there meanwhile, a session-
 and attempt-tagged `rotate.failed` event records why (a
 `doctor` `rotate` finding until a new session of the coordinator comes up), and `BLOCKED` tells
-say why and how to restart by hand, with the tail of the pane's screen when the old session did
+say why, with the tail of the pane's screen when the old session did
 not leave; a dialog still up then gets `esc`, so the pane takes prompts again. While the old
 session stays, the tell goes to `coordinator`. Once the pane is at its shell, the standing leads
 are told now and the `coordinator` copy waits for the next holder of the role.
+
+A failed rotation that left no coordinator repairs itself: the host looks every minute, and as soon
+as nothing stands in the way it starts a new one with the handover, in a new workspace named
+`coordinator`. It types nothing into the old pane. Until then you have a card that says why and
+since when. The card also comes 5 minutes after a coordinator went in another way, also by your own
+`/exit`; if that was on purpose, nothing need be done. It goes away by itself. To start one
+yourself: `agent-fleet coordinator claude` in a new terminal; it is refused while the host is
+starting one.
 A failure before the attempt enters the rotation file has no attempt for `rotate.failed`; it is
 still reported as a `BLOCKED` tell rather than only in the log.
 A start try that fails (herdr can answer `timeout` while claude is still starting) counts as
@@ -2090,10 +2320,11 @@ others.
 
 | Tab | Shows | Keys |
 |---|---|---|
-| 1 Inbox | What waits for you, in the board's words: the questions, "Blocks work" first, then the oldest; what a goal asks (reached? new words? a wait on you, a new goal to start); the answered questions, "Approved" for an approval | `Enter` open a question; then `1`–`9` pick, `w` your own words, `A` approve with your words, `n` the next one, `Esc` back. What a goal asks is answered on the board: `o` |
+| 1 Inbox | What waits for you, in the board's words: the questions, "Blocks work" first, then the oldest; what a goal asks (reached? new words? a wait on you, a new goal to start); the answered questions, "Approved" for an approval | `Enter` open a question; then `1`–`9` pick, `w` your own words, `A` approve with your words (on a card that marks the yes to a merge, `A` or that option's number: the merges and their commits are asked back, and your own words approve none), `n` the next one, `Esc` back. What a goal asks is answered on the board: `o` |
 | 2 Goals | By project, in the board's order: who leads it, tasks done, when it last moved; below, when it is reached, what waits, what is blocked, the lead's last words | `Enter` its questions, `t` its tasks, `p` its lead's pane, `L` give it to a lead (`goal give`; the leads who are up stand there and `Tab` completes them) |
 | 3 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch; below, what holds the chosen one up | `Enter` or `p` its pane, `m` send a message (`tell`), `R` set or clear its role, `H` hand it off (`handoff --to`) |
 | 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title; a goal's own list (`t` on Goals) has its failed tasks too | `Enter` or `p` its owner's pane, `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `w` / `W` add / remove a task it waits for |
+| 5 Rules | Who decides what in each project, in the board's words: who says yes to a merge, what a user sees, deploy, the test server, from 120 columns also who leads; below, what a Save waits for and the models. For reading: it is changed on the board | `Enter` all rules of the project, `p` its lead's pane, `o` its rules on the board |
 | 6 Work: Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
 | 6 Work: Resources | Locks the hosts report, who holds and who waits, limits, quotas | `L` add a limit, `U` remove the selected one |
 | 6 Work: Flow | The pull requests that wait for a reviewer, oldest first, and why; each project's time from ready to merged | |
@@ -2110,6 +2341,8 @@ CLI, with the same checks and refusals. A command that only reads (`stats`, `doc
 the command line from the selected row, for you to finish and run.
 
 ![The Goals tab: who leads each goal, how far it is and when it last moved](images/tui-goals.png)
+
+![The Rules tab: who decides what in each project, and the chosen one below](images/tui-rules.png)
 
 ![The Agents tab: what is blocked first, then who works on what](images/tui-agents.png)
 
@@ -2224,6 +2457,14 @@ it was typed; a refused or unconfirmed one stays with the reason and is never se
 (`blocked`), where Enter would pick what is highlighted, the composer does not send: it offers the
 prompt's keys (`1` `2` `3`, the arrows, Enter, Esc) and **Send text anyway**.
 
+**When the line is cut while you type,** keep typing: the page holds what has no answer and sends it
+once the line is back, each key once and in order, also over an update of the hub. What could not go
+within a minute is not typed later: the page names it under the terminal, and so it does with what
+may have arrived. What you type after that is held no more until the line is back, so that no end of
+a sentence goes without its beginning. Look at the pane before you type it again. Closing the tab or leaving the pane
+loses what is held, and it is never stored. Hub and host must both be new enough; else a key typed
+into a cut line is named at once.
+
 **Reading back:** scroll up at the top of the live screen, press **History** or Alt+U for the last
 2000 lines, with **Find** and **Jump to live**. New output is announced and the view stays; a key
 that types goes back to live and into the pane. A narrow screen wraps the lines to its width. On a
@@ -2293,7 +2534,22 @@ task, a link to its page. A mark beside the name is that agent's state, the same
 shapes as in Panes and in the Agents and Tree tables: a spinner while it works, a question while it
 waits for a person, a check when done, a ring when idle, a triangle when stuck. A name whose agent
 has a terminal in Panes is a link to it; Alt+O on the card in focus goes to the lead's when the card
-names one and else the asker's. A Kanban card has **Open pane** for its agent. While questions are open, the browser tab's title starts with their number
+names one and else the asker's. A Kanban card has **Open pane** for its agent.
+On the board's other tabs, and on the Goals tab, an agent's name opens its pane in Panes; an agent
+with no terminal there opens its row in Agents (`#agents/<agent id>`), and the name of one that is
+not up is plain text. On Tasks and Kanban, "For: <goal>" under a task opens its goal; on Tasks the
+number of a task's blockers opens their words. On Findings a finding's subject opens that agent,
+task (`#tasks/task=<id>`), worktree (`#worktrees/<key>`) or resource (`#resources/<key>`). An
+address that names something no longer there says so.
+Tasks calls a task nobody started "Not started" and shows the open ones and the last week's failures;
+**Show ended** adds the others that ended. On Kanban a lead's card names the goal it leads. Findings says of each kind what it means and
+who does what in one line; **Details** under a finding holds the rest of that kind's words and the
+program's own text of it. Agents' CPU and memory
+are on Hosts, and there too the hub's "events in the log" and "followers" are behind **Details**.
+Worktrees lists above the trees what only you can decide, each with the last agent that had the
+folder, that agent's goal and what removing it would lose ("not known" where the host's counts do not
+say), and what the fleet tried to remove and could not; what it keeps on purpose is folded under the
+trees. While questions are open, the browser tab's title starts with their number
 and its icon carries a dot.
 A finding only you can handle (`agent-fleet doctor`) stands as one line above the questions, and
 above every other tab but Findings, with **Open** to that finding (several: one line with their
@@ -2303,27 +2559,32 @@ nothing from the finding itself. You add what you may share and send it yourself
 for an agent that waits for you: stopped at a prompt in its terminal, or with a question for you
 that has no card. A question between agents has no such line.
 Under each question a small line says why you are asked (`agent-fleet ask --rule <name>
---why <sentence>`); the rule links to the project's Rules where the hub's machine has the
-repository. While words or files stand unsent in the field, **Not sent yet** says so beside
-**Send my words**. Where the question is not yours to decide, **Send it back: <name> decides**
-(an implementer's lead as it runs now, else the asker; with that one gone, the next one up)
-answers it with "Decide this yourself" (words you typed go with it), closes the card and has
-Undo. Whoever decides is told to decide by their lead's rules, that what those rules keep for you
-stays yours, and not to raise the same card again; an asker who is not that one is told to wait.
-A question the card passed on is kept as "Sent back: <name> decides". It is no yes to anything. The button
+--why <sentence>`, the name from a fixed list: another raises no card, and `ask` prints the list
+with the command to run again; `other` is for what none of them fits); the rule links to the
+project's Rules where the hub's machine has the repository. While words or files stand unsent in
+the field, **Not sent yet** says so beside **Send my words**. Where the question is not yours to
+decide, **Send it back: <name> decides** (an implementer's lead as it runs now, else the asker; with
+that one gone, the next one up) answers it with "Decide this yourself" (words you typed go with it),
+closes the card and has Undo. Whoever decides is told to decide by their lead's rules, that what
+those rules keep for you stays yours, and not to raise the same card again; an asker who is not that
+one is told to wait. A question the card passed on is kept as "Sent back: <name> decides". It is no
+yes to anything. The button
 stands only on a card an agent raised under `my lead cannot decide this` or `product choice`; a
 merge approval, money, access, any other or no rule, and a host's escalation have none. Such an
 answer is marked as a question that should not have come (`avoidable` in `agent-fleet ask log`);
 no other answer says anything about that, so nothing adds to the "needed" count since #2881.
 Before it a tick that was on until taken off marked every answer, "avoidable" also when nobody
-touched it. A card that asks for a merge
-marks the option that is your yes (`ask --merge-yes "<option>" --head <owner/repo>#<n>@<full sha>`):
-pressing it approves exactly those merges at those heads, any other answer none. When the answer came
-in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
-someone else than the asker writes it, the hub tells the asker those words in the same step. That
-does not close another agent's card that has a command, comes from a host, or is about a merge, a
-deploy, money, deleting, sending outside, access or a login, personal or customer data, the fleet's
-settings or guards, or names no rule the fleet knows: such a card waits for your press on the board.
+touched it. A card that asks for a merge marks the option that is your yes (`ask --merge-yes
+"<option>" --head <owner/repo>#<n>@<full sha>`): pressing it approves exactly those merges at those
+heads, any other answer none. When the answer came in chat, `agent-fleet ask withdraw <id> --reason
+<why> --answer <what was said>` keeps it. With `--from-now-on` (also on `goal decide`) it is marked
+as holding from now on, and only such notes, and those written before the mark, stand open under
+**What you told your leads** on the Goals page; the rest are under **All notes**. A note that
+corrects or changes a marked one is marked too. When someone else than the asker writes it, the hub
+tells the asker those words in the same step. That does not close another agent's card that has a
+command, comes from a host, or is about a new goal, a merge, a deploy, money, deleting, sending
+outside, access or a login, personal or customer data, the fleet's settings or guards, or names no
+rule the fleet knows: such a card waits for your press on the board.
 What was decided before is found with `agent-fleet decisions <words>`, and `ask` shows it to an
 agent before it raises a question: a repeated question, or a second card within an hour on an
 issue already answered, is refused unless the agent says what changed (`--new-fact`, shown on the card). When
@@ -2362,6 +2623,19 @@ after it behind it. Escape, Ctrl+C or removing the file takes that Enter back (s
 Ctrl+C does that alone: the program does not get it), and an upload that
 fails sends none.
 
+A new goal begins with questions to you. The coordinator gives it a lead of its own, and before any
+work that lead interviews you in rounds, in its own window: in its program's choice form where it
+has one, where you can also write an answer of your own, else as a numbered list you type to. Write
+that answer in the form's own field, not in the board's message field. Each question has a
+recommendation first. The goal's page and your Inbox say how many questions wait, in which window
+and on which machine. Say "I answer on <machine>" with the goal, or keep it as a line in your
+rules, and the lead starts there. When nothing is open you get one card with what the goal means,
+when it is reached, the form of the solution, what is not wanted and the open risks: **Yes, that
+is it** or **Not yet**. The yes counts only as a press on that card. For a small goal, say "start
+without questions". Goals already open go on as before. The program does not enforce any of this
+yet: the agents' texts ask them to. The method is that of `grilling` in [mattpocock/skills](https://github.com/mattpocock/skills) (MIT), in our own
+words.
+
 **Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
 asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
 `human:board`, and the coordinator decides who does it. ⌘/Ctrl+Enter sends, Enter makes a new line.
@@ -2369,7 +2643,7 @@ A press on one of the three examples puts its text in the field and sends nothin
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
 and read. Under it stand the agents started for it, each with its machine and state, linked to the
-Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. A task the coordinator found done or needless reads `Answered` with its words (`agent-fleet tell human:board DONE press:<press> "…"`), and stays a day unless cleared. One with no
+Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. When the work has ended the coordinator reports once (`agent-fleet tell human:board DONE press:<press> "…"`), also for a task it found done already or needless: the words stand under the line, two lines of them until **Whole report**, and the line reads `Done` or `Failed` as the tasks ended, `Answered` where no task was made or one is still open. It then stays a day unless cleared, also if it had left the list; a report is taken for up to 7 days after that. One with no
 work seen for it leaves a day after it was read. The × on a line clears it at once, in every
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
 prompt says so and keeps your text.
@@ -2381,9 +2655,28 @@ answer. A project's **Decisions** and, where its Rules screen answers, **Rules**
 name. By project, a goal whose lead is gone or missing has **Give to another** or **Give to a lead**,
 the window of the goal's page. The row then names the new lead, or says when the coordinator was asked for one.
 
-A goal's page shows its way (proposed, your yes, open, closed), the questions its leads answer
-among themselves (**Answer it yourself** steps in), and, for a repository connected on the hub's
-machine, **Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]
+**In order** lists the goals as the queues take them: the projects you put in order first, then the
+order of goals. Under a goal, its tasks under way and blocked are one line that opens, and the list
+holds what nobody has begun, five rows and then **more**; the first says whose next task it is. A pin
+marks what you placed. The arrows move a goal or a task one row; on a computer they show on the row
+under the pointer or with the focus, on a phone after **Change order**. What you move stays where you
+put it: an agent's later move cannot carry anything past it. An arrow does not take a goal past a
+project's place; **Order of projects** changes that. Under a filter there are no arrows.
+
+A goal's page starts with one sentence and one action. A wait of yours is said in its own words,
+and a **Next** line says what to do: look at its pull request (**Open PR**), else tell the lead in
+its pane (**Open pane**) or in its window on a named computer; with no lead, give the goal to a new
+one. A question of yours has **Choose**; a gone lead, and a goal with no lead yet, have **Give to a
+lead** (the second also says when the coordinator was asked for one); words you have not accepted
+have **Yes, start**. With nothing of that it says "Nothing waits for you." and the lead's last
+`goal said`. Under it, **Where it stands** draws each task once on the way to
+reached: done, what waits for you, is in work or is held, and not started. The arrows mean only that
+way; they are no order among the tasks. A task that waits for you is not counted as in work. With a
+wait or a question of yours and nothing in work, the middle reads "The goal is on hold". The last
+box of a reached goal says when it was reached, of a dropped one "Dropped". Then come the decisions, who answers, links and what waits
+for others. What the agents wrote to each other is folded at the foot (**Answer it yourself** steps
+in). **Add a link** is under **Change**. For a repository connected on the hub's machine there is
+**Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]
 mode` is set, who says yes to a merge and where that is set; a yellow box says when the repository
 asks for a softer rule than yours. The page only shows; it changes nothing. Once
 [`[classes]`](#a-model-by-the-size-of-the-work) is set, it also lists the model that the project
@@ -2393,9 +2686,29 @@ A new fleet's Inbox also lists **First steps**: this machine reports, a reposito
 the coordinator is up, the first agent has been started. The first open step shows the command for it.
 A step stays ticked once the log has it, and the list is gone for good when all four are.
 
-On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
-More. More lists the other tabs with their counts, then sign out and the live status; light or
-dark is the button on the page's title line, beside Start new. A phone also has its own look: neutral
+The menu at the left lists Inbox, Goals, Panes, Agents and Rules; the other tabs are folded under
+**Work** and **Health**, and the group of the tab you are on stays open. Only the Inbox has a number.
+A red dot says that there is something to look at: a goal that does not move or has no lead, a
+blocked agent or task, a finding only you can fix.
+
+**Rules** (`#rules`) is one table of every project with a goal or open work: who says yes to a merge there,
+who decides what a user sees, a deploy and the shared test server, and who leads it. A project that
+cannot be read says why in its own row. A project's name opens its own screen, `#rules/<project>`
+(`#goals/rules/<project>` opens it too). The models each role starts on stand once
+under the table, the same in every project; a repository that sets one itself is named there with
+its file.
+
+Work an agent proposes waits under **Proposed by agents** at the end of the Inbox, the newest three
+and how many more each project has, outside the Inbox's number: nothing waits for it. **Start it as
+a goal** opens its words to change, then **Start** makes the goal with your yes and tells the
+coordinator to give it a lead; **Drop the goal** drops it again while no lead has it; the proposal stays decided. **No** turns it down.
+The same cards are on the project's page of proposals. A project named on a card opens its goals.
+Both presses are off until a later release.
+
+On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Goals, Coordinator,
+Panes and More. More lists Rules, then the other tabs under Work and Health, then sign out and the
+live status; light or dark is the button on the page's title line, beside Start new. A phone also has
+its own look: neutral
 greys, the system font and larger controls.
 
 The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question, per
@@ -2430,9 +2743,12 @@ its own directory (`instances/<name>` under the data directory), so its own hub,
 spool and replica, and its own `fleet.toml` and connected repos (`instances/<name>` under the
 config directory). Two hubs on one machine need two `--listen` ports. A host serves one instance
 and one herdr session. In a herdr pane, commands default to the instance named after the session
-once it has a `hub` file. For an instance whose hub is on another machine, write that file by
-hand: one line, the hub's URL. `agent-fleet instances` lists them, and `agent-fleet tui --all`
-shows them all on one screen.
+once it has a `hub` file. For an instance whose hub is on another machine, a host given
+the address (`--hub`, `AGENT_FLEET_HUB`) writes that file once the hub has answered, unless there
+is one; without a host write it by hand: one line, the hub's URL. When the hub's address changes,
+write the new one into it: `doctor` names a file whose hub does not answer while the host's does
+(`hub-file`). `agent-fleet instances` lists them, and `agent-fleet tui --all` shows them all on one
+screen.
 
 A spawn does not cross instances: `spawn --host <h>` refuses a host this instance's hub has no
 report of (#736). To move work to a host of another instance, run the spawn from a lead of that
@@ -2749,7 +3065,10 @@ so a PR cannot change the rules that route it.
   to spawns on those repositories (each connected in `[repos]`), together with its `match`; with no
   `match` it is their own default, placed before the general one. An older build refuses a
   `fleet.toml` with `repos` in a rule, so set it only once every host that reads the file is updated. A rule's `host` says where the agent runs, for
-  work that needs a particular machine (a simulator, say). A profile can pin its own `host`
+  work that needs a particular machine (a simulator, say). With a list, `host = ["one", "two"]`, a
+  spawn that finds the first over its limits takes another of them, also when it already waits in
+  the queue. With no host named, a spawn stays on the machine you ran it on; when that one is full
+  and another has room, the refusal names it and what to type. A profile can pin its own `host`
   (useful when only one machine has the program or login); the pin is strict unless an explicit
   `--host` overrides it.
 - A profile is one agent program with its arguments, prefix and `cap` (live agents per
@@ -2807,12 +3126,14 @@ any profile, and then needs `--reason` too.
    spawns the reviewer when the worker's profile in fleet.toml carries `review = "sonnet"`
    (or another reviewer profile). A profile without `review` gets no host reviewer at `READY`
    and `merge` owes it no review: a lead or the root decides. While a reviewer named for the PR is
-   up and can review it, the host asks that one and starts none of its own; when it cannot, the
-   host sees to the review and the worker's lead hears why. A `READY` tell of a named reviewer that
+   up or starting and can review it, the host asks that one once it is up and starts none of its
+   own; when it cannot, or does not come up, the host sees to the review and the worker's lead
+   hears why. A `READY` tell of a named reviewer that
    was started as a reviewer and owns no other task makes it no author. Any other reviewer started by hand
    with `agent-fleet spawn` is an ordinary implementer, and its review and verdict do not count
    until it is named. `agent-fleet spawn <owner/repo> --reviews <owner/repo>#<pr>` starts a
-   reviewer and names it in one step. The legacy `reviewer` one, spawned in the PR's repository
+   reviewer and names it in one step. One that waited in the queue starts nobody when somebody
+   else reviews that commit by then, or has reviewed it: its lead reads who. The legacy `reviewer` one, spawned in the PR's repository
    and not named, may give the verdict and nothing more, and only at the commit its task title
    names by at least 8 characters (`--title "review #<pr> at <sha>"`). Its posted review does not
    count: where the worker's profile has `review`, `merge` still waits for that reviewer.
@@ -2826,7 +3147,17 @@ any profile, and then needs `--reason` too.
    the root, or of a reviewer spawned or named for the PR, also lifts the others written before
    it, except a hold (#1377): a `CHANGES` by a lead of the task or by the root, which only its
    writer or the root lifts. The author and the reviewer are told of a hold, and `merge` names
-   each open `CHANGES`.
+   each open `CHANGES` and what lifts it: where its writer is gone, a new reviewer (`agent-fleet
+   spawn <owner/repo> --reviews <owner/repo>#<pr>`) or a new head.
+   `merge` waits, before the gate, for everybody asked to review that commit who is up or
+   starting and has not answered, for 30 minutes at most once that agent is up, and says for whom
+   and until when (#2830). `--skip-review <reason>`, or retiring that reviewer, goes on at once. A
+   batch leaves the PR out instead.
+   A review or a `CHANGES` that comes after the merge does not undo it, but is not lost: it is
+   kept with the PR, and the author's lead and whoever merged it are told of the findings.
+   Whoever sent the last `READY` hears once how the PR ended, merged or closed, at which commit and
+   by which agent or outside the fleet, also in a repository with no CI (#3051); not of a merge it
+   asked for itself.
    A lead or the root that sent the `READY` tell on its own PR, one no worker announced, is its
    author: neither it nor the agent that replaces it can approve it (#1265). A lead that passes
    its worker's `READY` on still can. Before the worker told it, `tell` refuses the lead's `READY`
@@ -2837,11 +3168,13 @@ any profile, and then needs `--reason` too.
    named with one of the two commands above.
 5. **Check and merge.** `agent-fleet merge` runs the repository's gate, then squash-merges. A
    red gate makes `merge` refuse and print the gate's output; the lead sends the agent back to
-   step 3. Two settings you write into `fleet.toml` yourself ask for more, and version 0.1.10 and
-   older refuse a file that has either: `[review] readers = 2` wants posted reviews of that many
-   agents ([PROTOCOL](PROTOCOL.md#what-a-repository-adds-to-the-check)), and `[merge] mode` can ask
-   for your yes, or keep the fleet from merging at all
-   ([PROTOCOL](PROTOCOL.md#who-says-yes-to-a-merge)).
+   step 3. Two settings you write into `fleet.toml` yourself ask for more: `[review] readers = 2`
+   wants posted reviews of that many agents
+   ([PROTOCOL](PROTOCOL.md#what-a-repository-adds-to-the-check)), and `[merge] mode` can ask for
+   your yes, or keep the fleet from merging at all
+   ([PROTOCOL](PROTOCOL.md#who-says-yes-to-a-merge)). Version 0.1.10 and older refuse a file with
+   `[merge] mode`, but ignore `[review] readers`, so a merge run there goes on one lead's word:
+   run merges on a host with 0.1.11 or newer.
 6. **Retire.** Closing an agent's task lets the cleanup close its pane and remove its worktree.
    An agent that has stood at its program's permission prompt for 10 minutes, with no open task
    and nothing that is not pushed, goes too: nothing it was sent can reach it there. Where you
@@ -2849,6 +3182,25 @@ any profile, and then needs `--reason` too.
    By hand it is `agent-fleet retire`, a person's command; an agent runs it only with the person's
    yes. Uncommitted work is shown to the lead and kept: an agent can stash or keep it, only a
    person deletes it.
+
+**When a task ends and its issue stays open** (#3172), a part of the work may be left. While an open
+pull request or another open task names the issue, `agent-fleet task done <task>` is the whole end.
+Else it ends the task too, and prints three commands, one of which says what is left:
+
+| What is so | Command | What it does |
+|---|---|---|
+| Nothing is left | `agent-fleet task done <task> --all` | closes the issue; with `--no-code "<why>"` for work that changes no code. While an open pull request or another open task names the issue, it stays open |
+| A part is left | `agent-fleet task done <task> --rest "<what>" --due 2026-03-02T03:00Z` (or `--after <task>`) | makes a task of that part on the same issue, under the same goal, with no owner. On a closed issue it writes nothing and names two ways, as the fleet ends each open task of a closed issue |
+| It will not be done | `agent-fleet task done <task> --given-up "<why>"` | cancels the task and closes the issue as not planned; only for the task's lead or the coordinator. The reason stays in the fleet and is not put on the issue |
+
+They also work once the task has ended. `agent-fleet task show <task>` shows what was said. When a rest
+could not be written, the command ends with an error and prints the one that writes what is missing.
+
+**Later.** `agent-fleet task due <task> <time>` (or `task add --due`) says when a task is due,
+`--clear` that it no longer is. From that time its owner is rung once a day while it is open. Due
+tasks that nobody holds, or a person does, go to their lead, all in one message a day, which says of
+each whether anybody has begun or who holds it. A yes on a card makes no task yet: the lead that asked makes it in the same turn, with
+`agent-fleet task add <task> --queued --due <time>`.
 
 ## When an agent stops
 
@@ -3015,20 +3367,91 @@ Two hosts declaring the same repository: the first keeps it until it has been si
 the second starts none and says so. Add the table only once the host runs a build that knows it:
 an older one refuses the whole fleet.toml.
 
-### Work for a free lead
+### Agents at rest beside free work
 
-When a domain or implementation lead has been free for 30 minutes (nothing waits for it, and it is
-under its limit of reports, as `leads` says) and its repositories hold a task nobody has, the
-coordinator's host asks the coordinator once whether to give it, naming the task and why that one:
-one on an open goal first, the lead's own goals before others', in [the order of goals and
-tasks](PROTOCOL.md#the-one-order); of work on no goal, what matches the lead's domain or areas,
-then the newest. It
-asks again only after something has waited on that lead and it is free again. While no host has
-room it asks nothing, and the question stays for when one has. A task counts as
-nobody's when it is `submitted`, or `working` with an owner that is down for an hour or retired;
-not while it has a blocker, an unfinished dependency, an open question or a spawn under way, or its
-goal is closing or ended. `agent-fleet doctor` shows the same as `free-lead`. A task nobody has
-moved for 14 days is offered to no lead: `doctor` counts those as `old-tasks`, to give or close.
+The fleet itself notices that agents stand idle while work has nobody. No agent, session or
+setting is needed for it, and it starts nobody: it says what it sees and a lead decides.
+
+**To the lead.** When nobody has worked under a lead for 15 minutes, at least one of its
+implementers could take more, the lead has started nothing for an hour, a machine has room and
+there is work, the lead is told once: who rests since when, which of them have a full context (then
+the next piece goes to a fresh agent), up to three pieces of work, the room on the machines and what
+the quota carries. If it starts nothing in the next 30 minutes the coordinator hears it too. The
+lead is told again only after it has started something, and not within 4 hours. To start something
+is to start an agent or to give a task; a handoff is neither, and work given by a bare tell is not
+seen.
+
+**To the coordinator.** When three or more implementers, over all leads, could take more and have
+stood for an hour, the coordinator gets one line with all of them, at most every 4 hours. It covers
+what the first ring leaves alone: a lead with one agent at work and others at rest.
+
+**An agent that could go.** When an implementer has rested for 12 hours, its pull request is open and
+its READY has its yes, its lead is told once for that pull request: the agent may go, or what is
+still missing for that, or why the cleanup was refused. An agent held on purpose is named with what
+holds it; then there is nothing to do. This line comes also with no room and with the quota spent,
+since an agent that goes frees memory. It lets nobody go: the lead does, with `agent-fleet retire`.
+Nothing is said while somebody still has to act on the pull request: no verdict yet, or `CHANGES`.
+
+`IDLE`, `HELD` and `WAKE` stay as they are.
+
+**Who could take more.** An implementer that nothing keeps: no limit of its account, no open
+question, blocker, dependency or declared wait, no background job of its own in the last hour, no
+`CHANGES` to answer (as a verdict, or as a tell after its READY), no READY that waits for a verdict, nothing its lead told it in the last 30
+minutes, and no open task without a READY. Waiting for the merge keeps nobody.
+
+**Which work.** Tasks nobody holds, in [the order of goals and tasks](PROTOCOL.md#the-one-order).
+Then open issues of the connected repositories on GitHub that are no task yet, are assigned to
+nobody, that no open pull request names (`Closes`, `Fixes`, `Refs`) and that somebody touched within
+14 days: what matches the lead's areas first, then the newest, which the ring marks `by date alone`.
+Only repositories in which a lead had an agent's worktree within 7 days count.
+
+On a public repository anybody may open an issue, so a ring and `doctor` name one by its number
+and never by its title: not the title, and not which of its words fit a lead (`it fits what this
+lead works on`). A task of an issue is named by its number too, and so is one with a link.
+
+**To keep a piece from being named**, park it: `agent-fleet task add <task> --queued`, then
+`agent-fleet block <task> "<why>" --until "<when>"`. A word in a tell is not read.
+
+**Quota.** The host notes how fast each account is used. When the rest does not last until the reset
+the ring still comes and says so: no new agent now, and a free one takes the next piece only in
+place of other work. From 90% used it is silent, unless another account has room, which it then
+names. What is not known is said as not known.
+
+**On the board.** The Agents page says in each row why an agent at rest rests: what it waits for,
+that it is free, that it is finished (its context is full, or its work is over), or that no reason is
+known: it holds a task and nothing explains its rest. A lead with nothing to wait for stays `idle`.
+The line on top counts every agent once and says how many tasks nobody has, open issues among them.
+It opens to who is free, the next pieces of work and, when the quota stops a new agent, until when it
+lasts. The issues, the quota's pace and the room are files of the coordinator's host, so the board has
+them only when the hub runs on that machine and the host's pass is under 30 minutes old. Without them
+only tasks are counted and the line ends in `(issues not read)`.
+
+`agent-fleet doctor` shows the same as `idle-work`, a repository whose issues could not be read as
+`issues-unread`, and as `free-lead` a lead that has been free for 30 minutes while a task in its
+repositories has nobody. A task nobody has moved for 14 days is offered to nobody: `doctor` counts
+those as `old-tasks`, to give or close.
+
+### Work that did not reach its end
+
+A task can end while a part of its issue is not done, and nobody notices. The coordinator's host looks
+for that once a minute and tells the lead a day later, by number:
+
+- the task ended, its issue is open, and `task done` was given no word of what is left;
+- it ended with `--all`, and no merged pull request about its issue is known, or the issue is still open;
+- it ended with a rest, and no task has that rest;
+- a pull request has been READY for 12 hours and is not merged. The line says what its task waits for,
+  in the task's words, or that nothing is on record.
+
+It is silent while an open task, pull request or question to you has the work. The lead answers with
+one command: `agent-fleet task done <task>` with `--all`, `--no-code "<why>"`, `--rest "<what>" --due
+<time>` or `--given-up "<why>"`. For a pull request that waits on purpose, say so on its task:
+`agent-fleet block <task> "<what it waits for>"`.
+
+Each piece is said once to the lead and, if it still stands a day later, once to the coordinator. A
+lead gets at most one such message a day. `agent-fleet doctor` shows the list as `work-path`.
+
+The look ends at main. Work that is merged and in no release, or released and not yet on a machine,
+is not named. For now it covers agent-fleet's own repository only.
 
 ## Glossary
 
@@ -3059,7 +3482,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `panes` | Whether the board on the hub may show the panes of this machine's coordinator and leads, read only: `on <token file>` or `off`. Run it on the machine whose panes they are |
 | `host` | Run the host agent for one herdr session: presence, machine load/memory/disk, replica, doorbell delivery, and spawn requests for this host |
 | `host-install` | Linux, as root, once per host: keep the host's token where its agents cannot read it (see Sealed host token) |
-| `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run |
+| `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run, which the fleet ends once the same gate is green at that commit or a newer one, unless an agent has taken it |
 | `api` | Protocol metadata |
 | `ps` | What every agent is doing, with the memory (RSS) and CPU of its whole process tree as its host last sampled it, a PARKED column for an agent held on a blocker or queued for a resource, and a SEATS table of busy, parked and idle agents per profile and repository |
 | `found` | The agents that run already and the fleet does not know: T3 Code's chats and the programs the hosts' scan sees. It only reads, and prints no text of a chat |
@@ -3083,7 +3506,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `pr` | Open a pull request, or comment on one, on a OneDev server. On GitHub use `gh` |
 | `dep` | Dependencies between tasks: <task> is blocked by <on> |
 | `block` | Raise a blocker on a task. Prints the blocker id |
-| `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. An agent program on a tmux server of your own (socket and its working directory in your scratch, the server started by you, nobody attached, no fleet agent's conversation) is your trial and may be ended. A refusal kills nothing and is logged |
+| `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. An agent program on a tmux server of your own (socket and its working directory in your scratch, the server started by you, nobody attached, no fleet agent's conversation) is your trial and may be ended; one whose conversation cannot be told is refused. Look first which conversation runs in its pane; only when it is none of the fleet's, and only as the one who started that tmux server: `tmux -S <full path of its socket> kill-server`, never without `-S`; otherwise ask your lead. A multiplexer server (tmux, screen and their like) is spared, and so is what runs in one without your mark: only a test server of your own, its socket in your scratch and nobody attached, may be ended. A refusal kills nothing and is logged |
 | `keep` | Declare a process on this host intentional: it — and each descendant of it, whatever the descendant's working directory — gets no ORPHAN verdict or kill suggestion while the keep holds — until `--until` passes, the process exits, the owning agent retires, or, with no `--until` set, the owner stays down past a restart's length. Only the agent whose assigned worktree it runs in, or its lead, may keep it. A process no worktree owns is kept for `--for` — default: the caller — and only the named agent itself, a domain-lead or the root-coordinator may write that keep. The keeper may be an agent of another host (a job it started here over ssh), given a token here that may post as it. `proc`, `ps` and `doctor` show it kept, with `--why` |
 | `hand-over` | Hand a folder of your own scratch to the fleet: this computer's host removes it, build output you are done with. It goes only when the folder is inside the scratch of the agent whose pane you run in (its folder of the fleet's, or the scratchpad of the Claude session that runs there), is a cargo target or Xcode derived data by what is in it, holds no git repository and no file of a secret's name, and no process has it open or works in it. Otherwise it stays, and the answer says why |
 | `run` | Run a command detached, in its own process group, recorded as this agent's job: the `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the group id; its start time pins the record against pid reuse) attribute it and its whole subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers it, and your retire stops the group. For long jobs — dev stacks, release gates — that must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log. With `--heavy` and no `--detach` the command waits on the machine's heavy-job queue, then runs in the foreground with inherited stdio and its exit code |
@@ -3100,17 +3523,18 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only. `--role` and `--estimate` pick the model where `[classes]` is set |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
-| `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback; a domain lead whose profile has none keeps its own), then close the replaced agent's pane and workspace. `--dry-run` only says what it would do |
+| `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback; a domain lead whose profile has none keeps its own), then close the replaced agent's pane and workspace, not while its prompt line holds unsent text. `--dry-run` only says what it would do |
 | `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says stash (a patch first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>`. Its lead needs none for an agent that the cleanup would take as it is |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `worktree` | Say whose a worktree is, when the fleet has no record of it (`claim`) |
-| `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |
+| `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. For an agent that is up and has no spawn record: `take-in`. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |
+| `take-in` | Give an agent somebody started by hand the record a spawn would have left, so that it can hand itself over like any other: `agent-fleet take-in <name> --profile <profile>`, with `--lead` when its role names none. Its lead, a lead above it, the coordinator or a person runs it, never the agent itself, on the agent's machine, and so agrees that a later handover closes its pane. It prints how the agent was started and how the profile starts its successor; where that one may ask a person less, by its arguments or its environment, only a person takes it in. The fleet still never closes it by itself, and leaves its pane open at the handover over a draft that was not sent; a retire of its successor is refused while that pane holds one |
 | `claim-tree` | Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its answer, and removes nothing on the claim. Only an agent may claim, for itself |
 | `rename` | Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the new name, the old one still reaches it, and its task, roles, keeps and PR stay with it. Its worktree and branch keep their names. The agent itself, its lead chain, its own domain's lead or the root coordinator may; a name already up or still named by a record, one herdr refuses, or an agent on a host too old to follow renames is refused. A name only earlier sessions of the same job left is taken over with its records. So is one only this same session's own tells name, from a time its herdr pane alone was called so |
 | `verdict` | Give a PR's verdict: `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes `review.verdict` — the verdict evidence `merge` reads — and, only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail. The fold counts it from the PR's host-spawned reviewer, a lead or root when a `READY` tell names the PR's author, the reviewer `agent-fleet reviewer` named, or the legacy `reviewer` profile a lead or root spawned for that PR and sha; the author's own is refused, naming its writer (the implementer's or, when no worker announced the PR, that of the lead that did), while a CHANGES is a veto anyone may write. In a herdr pane the writer is the pane's agent; a `--as` that disagrees is refused |
 | `reviewer` | Name the reviewer of a PR: `agent-fleet reviewer <owner/repo>#<pr> <agent>` writes `review.named`. A lead or the root only, never the PR's author or yourself. It holds for every later head of the PR until it ends: that agent's `review-posted` settles the review owed and its verdict counts. A later naming replaces it. Run it only once the hub runs a build that knows the event: an older hub refuses it |
 | `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha, or the one `agent-fleet reviewer` named, counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |
-| `merge` | Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. Each `[merge]` key the base branch's `.agent-fleet/fleet.toml` leaves out, or all of them with no such file, comes from the merging host's machine fleet.toml (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084); `[merge.repos."owner/repo"]` there goes over both for one repository, #1062, except where it would loosen the merge ([per key](PROTOCOL.md#fleettoml-per-key)). `[merge] host` names the host it runs on, asked through the hub. `merge --batch <owner/repo>` stacks the approved PRs, checks the stack once and merges each the check covers; a broken one is found by halving and its implementer told ([protocol](PROTOCOL.md#batches)) |
+| `merge` | Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` and everybody else asked to review that sha has answered or had 30 minutes, which the merge waits for (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. Each `[merge]` key the base branch's `.agent-fleet/fleet.toml` leaves out, or all of them with no such file, comes from the merging host's machine fleet.toml (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084); `[merge.repos."owner/repo"]` there goes over both for one repository, #1062, except where it would loosen the merge ([per key](PROTOCOL.md#fleettoml-per-key)). `[merge] host` names the host it runs on, asked through the hub. `merge --batch <owner/repo>` stacks the approved PRs, checks the stack once and merges each the check covers; a broken one is found by halving and its implementer told ([protocol](PROTOCOL.md#batches)) |
 | `tell` | Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused. One that does not move the PR, because another agent is its implementer, is sent with a note on stderr of what is missing |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start, and never cut its output: what you cut away counts as read |

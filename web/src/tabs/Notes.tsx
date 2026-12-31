@@ -14,12 +14,12 @@ import {TextArea} from '@astryxdesign/core/TextArea';
 import {pressId} from '../answers.ts';
 import {cardOf, keepWords, useKept, wordsArrived, wordsPlace} from '../inboxStore.ts';
 import {GOAL_PATHS, MAX_CHARS, type GoalsBoard, type Note, type Notes} from '../goals.ts';
-import {postPress} from '../goalsPress.ts';
+import {postPress, type PressBody} from '../goalsPress.ts';
 import {dayTime, short} from '../goalsView.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {askError, isSettled, useAsked} from '../useAsked.ts';
 import {Failed, usePress} from './GoalActs.tsx';
-import {Dim, Words} from './goalParts.tsx';
+import {Crumb, Dim, Words} from './goalParts.tsx';
 
 const TITLE = 'What you told your leads';
 /** The most that stand open on the goals page. */
@@ -89,9 +89,9 @@ function Withdrawn({note, strike, told, token, onUndone}: {note: Note; strike: s
   const place = wordsPlace('note', note.id);
   const right = useKept().cards[place]?.draft ?? '';
   const [isSaying, setSaying] = useState(told !== undefined || !!right);
-  const say = () => {
+  const say = (body: PressBody = {do: 'tell', note: note.id, words: right.trim()}) => {
     const sent = cardOf(place);
-    void tell.send({do: 'tell', note: note.id, words: right.trim()}, () => wordsArrived(place, sent));
+    void tell.send(body, () => wordsArrived(place, sent));
   };
   const who = short(note.by);
   return (
@@ -107,10 +107,10 @@ function Withdrawn({note, strike, told, token, onUndone}: {note: Note; strike: s
           <StackItem size="fill" style={{minWidth: 200}}>
             <TextArea label={`Tell ${who} what is right (if you like)`} rows={1} value={right} maxLength={MAX_CHARS.words} onChange={draft => keepWords(place, draft ? {draft} : null)} />
           </StackItem>
-          <Button size={size} variant="secondary" label="Tell" isDisabled={tell.isOff || !right.trim()} isLoading={tell.isSending} onClick={say} />
+          <Button size={size} variant="secondary" label="Tell" isDisabled={tell.isOff || !right.trim()} isLoading={tell.isSending} onClick={() => say()} />
         </HStack>
       )}
-      <Failed press={tell} />
+      <Failed press={tell} typed={right.trim()} resend={say} />
     </VStack>
   );
 }
@@ -138,7 +138,7 @@ function NoteRow({note, token}: {note: Note; token: string}) {
       }
       description={
         <VStack gap={0.5} hAlign="stretch">
-          <Dim>{`${note.project} · said in ${note.said === 'chat' ? 'chat' : 'Start new'} · ${dayTime(note.at)}`}</Dim>
+          <Dim>{`${note.project} · said in ${note.said === 'chat' ? 'chat' : 'Start new'} · ${dayTime(note.at)}${note.standing ? ' · holds from now on' : ''}`}</Dim>
           {strike !== null && <Withdrawn note={note} strike={strike} told={here?.told} token={token} onUndone={() => setHere({strike: null})} />}
           {isMobile && wrong}
         </VStack>
@@ -185,7 +185,7 @@ export function NotesPage({token}: {token: string}) {
   useSeen(page?.notes.filter(n => !n.struck).map(n => n.id) ?? [], token);
   return (
     <VStack gap={3}>
-      <HStack><Link href="#goals">Goals</Link></HStack>
+      <Crumb />
       <Heading level={isMobile ? 2 : 1} accessibilityLevel={1}>{TITLE}</Heading>
       <Dim>Your leads work by these. Nothing to do unless one is wrong.</Dim>
       {!page ? (

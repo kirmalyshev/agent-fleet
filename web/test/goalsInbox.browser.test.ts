@@ -48,12 +48,12 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       // Nothing else in it: the line alone keeps the prompt away, as a new goal does.
       board = {...board, inbox: []};
       board.goals!.counts.proposed = 3;
-      await tab.getByRole('link', {name: '3 proposed goals wait for your yes'}).waitFor();
+      await tab.getByRole('link', {name: '3 new goals wait for your yes'}).waitFor();
       await tab.getByRole('button', {name: /Start new/}).waitFor();
       assert.equal(await tab.getByText('Nothing waits for you', {exact: false}).count(), 0);
       await fits(tab);
       board.goals!.counts.proposed = 1;
-      await tab.getByRole('link', {name: '1 proposed goal waits for your yes'}).click();
+      await tab.getByRole('link', {name: '1 new goal waits for your yes'}).click();
       await tab.getByRole('heading', {name: 'Goals'}).first().waitFor();
     }));
 }
@@ -72,7 +72,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
         for (const words of ['New goal', 'Written by orders-lead.', 'Reached when:', 'What blocks work comes first.']) await tab.getByText(words).first().waitFor();
         for (const press of ['Reword', 'Not a goal']) await tab.getByRole('button', {name: press}).first().waitFor();
       }
-      assert.equal(await tab.getByText('proposed goal waits for your yes', {exact: false}).count(), 0);
+      assert.equal(await tab.getByText('new goal waits for your yes', {exact: false}).count(), 0);
       await fits(tab);
     }));
 }
@@ -176,6 +176,7 @@ test('Cancel after Change shows the answer given in a lead’s place again', () 
     const ask = {by: agent('checkout-lead'), question: 'Keep the old address form?'};
     page = {...goalPage(), between: [{...ask, id: 'b1', to: agent('shop-lead'), since: new Date().toISOString()}]};
     board = {...board, inbox: [{id: 'b1', ask: ask as never, answer: {answer: 'Until spring'}}]};
+    await tab.getByText('What the agents wrote to each other', {exact: false}).click();
     await tab.getByText('Until spring').first().waitFor();
     await tab.getByRole('button', {name: 'Change', exact: true}).last().click();
     await tab.getByRole('button', {name: 'Cancel', exact: true}).click();
@@ -221,7 +222,6 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
     at('goals', size, async (tab, sent) => {
       await tab.getByRole('link', {name: 'Decisions 13'}).click();
       await tab.getByRole('heading', {name: 'Decisions', exact: true}).waitFor();
-      await tab.getByText('2 open, 13 made, 1 struck out. All goals of storefront.').waitFor();
       await tab.getByText('Is this goal reached?').waitFor();
       await tab.getByText('No goal: for all of storefront').waitFor();
       await tab.getByText('1 older').click();
@@ -243,7 +243,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       await tab.getByText('Answered by checkout-lead', {exact: false}).waitFor();
       await fits(tab);
       await tab.getByPlaceholder('Filter').fill('holidays');
-      await tab.getByText('0 open, 1 made, 0 struck out with “holidays”.', {exact: false}).waitFor();
+      await tab.getByText('Is this goal reached?').waitFor({state: 'detached'});
     }));
 }
 
@@ -275,6 +275,14 @@ test('new notes are one quiet line of the Inbox, with nothing to press there', (
     await tab.route('**/board/goals/notes', route => route.fulfill({json: {notes: [note('n1', 'keep it'), note('n2', 'drop it')]}}));
     await tab.getByRole('link', {name: 'Check them in Goals'}).click();
     await tab.getByRole('heading', {name: 'What you told your leads'}).waitFor();
+  }));
+
+test('a task whose address is no web address is named, without a link', () =>
+  at('goals', COMPUTER, async tab => {
+    const bad = note('n1', 'keep it');
+    board.goals = {...board.goals!, noted: [{...bad, task: {...bad.task, url: 'javascript:alert(1)'}}], notedAll: 1};
+    await tab.getByText(/^About acme\/storefront\/?#?41, Invoice payment/).first().waitFor();
+    assert.equal(await tab.getByRole('link', {name: /storefront.*41/}).count(), 0);
   }));
 
 for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
@@ -332,6 +340,17 @@ test('all the notes are a page of their own', () =>
     await tab.getByRole('button', {name: 'Say what is right'}).click();
     await tab.getByLabel(/Tell checkout-lead/).waitFor();
     await fits(tab);
+  }));
+
+test('on a phone the title of all the notes stands clear of Start new', () =>
+  at('goals', PHONE, async tab => {
+    board.goals = {...board.goals!, noted: [], notedAll: 1};
+    await tab.route('**/board/goals/notes', route => route.fulfill({json: {notes: [note('n1', 'keep it')]}}));
+    await tab.getByRole('link', {name: 'All notes (1)'}).click();
+    await tab.getByText('keep it', {exact: true}).waitFor();
+    const title = await tab.getByRole('heading', {name: 'What you told your leads'}).boundingBox();
+    const start = await tab.getByRole('button', {name: 'Start new'}).boundingBox();
+    assert.ok(title && start && title.y >= start.y + start.height, JSON.stringify({title, start}));
   }));
 
 test('a goal’s page has its newest decisions and the way to all of them', () =>

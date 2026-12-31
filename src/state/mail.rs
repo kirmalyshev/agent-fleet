@@ -625,6 +625,7 @@ impl State {
         if moved {
             self.peer_follow(id);
             self.owed_follow(id);
+            self.closing_follow(id);
         }
         moved
     }
@@ -3543,6 +3544,7 @@ mod tests {
                 addressee: to.map(Into::into),
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -3637,6 +3639,7 @@ mod tests {
             &mut s,
             me,
             Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "w".into(),
                 owner: None,
                 unblocks_when: None,

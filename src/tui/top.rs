@@ -207,6 +207,7 @@ pub(super) fn nothing(app: &App) -> &'static str {
         Tab::Agents => "No agent is up.",
         Tab::Worktrees => "No worktree.",
         Tab::Tasks => "No open task.",
+        Tab::Rules => "No project yet. Every project with a goal or open work shows here.",
         Tab::Findings => "No finding.",
         Tab::Resources => "Nothing is shared or limited.",
         Tab::Machines => "No machine reports.",
@@ -258,6 +259,12 @@ pub(super) fn footer(app: &App, host: &str, width: usize) -> Line<'static> {
                 .chain(left.then_some(("K", "kill what it left")))
                 .collect()
         }
+        Tab::Rules => (app.chosen().filter(|p| app.rules.of(p).is_some()))
+            .map(|_| ("Enter", "all its rules"))
+            .into_iter()
+            .chain(pane.map(|(p, _)| (p, "lead's pane")))
+            .chain((app.rows() > 0).then_some(("o", "on the board")))
+            .collect(),
         Tab::Tasks => match app.chosen() {
             None => vec![("n", "new")],
             Some(_) if has_failed(app) => goal.into_iter().chain([("n", "new")]).collect(),

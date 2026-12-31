@@ -84,6 +84,53 @@ fn verdict_refusal_with_config(
     why.replacen(GENERIC, &cause, 1)
 }
 
+/// What a reviewer is told that wrote `word` at `sha` once `<repo>#<pr>` had ended (#2830); `None`
+/// while the PR is open. `Err`: it counts for nothing, and why.
+fn after_the_end(
+    s: &State,
+    (repo, pr): (&str, u64),
+    me: &str,
+    sha: &str,
+    word: Option<crate::pr_lifecycle::LateWord>,
+) -> Option<std::result::Result<String, String>> {
+    use crate::pr_lifecycle::LateWord;
+    let end = s.ended_pr(repo, pr)?;
+    let at = end.at.format("%Y-%m-%d %H:%M UTC");
+    let name = s.pr_reference(repo, pr);
+    if end.closed {
+        return Some(Err(format!(
+            "{name} was closed at {at} without a merge; what is said of it counts again after it is reopened and its author tells READY"
+        )));
+    }
+    let Some(word) = word else {
+        return Some(Err(format!(
+            "{name} was merged at {at}: a READY changes nothing any more"
+        )));
+    };
+    let mine = |p: &crate::pr_lifecycle::LatePost| {
+        p.by == me && p.word == word && p.sha.eq_ignore_ascii_case(sha)
+    };
+    if !end.late.iter().any(mine) {
+        return Some(Err(format!(
+            "{name} was merged at {at}, and the hub kept no word of this; tell a lead yourself"
+        )));
+    }
+    let kept = format!("recorded; {name} was merged at {at}, before this, and the merge stands");
+    let hears = s.hears_late(end, me);
+    Some(Ok(match (word, hears.is_empty()) {
+        (LateWord::Review { findings: 0 }, _) => {
+            format!("{kept}. With no findings nobody is told")
+        }
+        (_, true) => {
+            format!("{kept}. The fleet knows nobody else to tell: tell a lead yourself")
+        }
+        (_, false) => format!(
+            "{kept}. The coordinator's next tick tells {}",
+            hears.join(" and ")
+        ),
+    }))
+}
+
 /// What `review-posted` reports once its post is written: `Ok(None)` the lifecycle counts it,
 /// `Ok(Some(note))` it keeps it pending (the reviewer's spawn result has not landed yet; the fold
 /// promotes it then, so the reviewer has nothing to fix), `Err` it does not count.
@@ -304,7 +351,7 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
     // its reason.
     let key = state::State::verdict_key(&repo, pr);
     let s = ctx.state().await.with_context(|| {
-        format!("wrote the verdict but cannot confirm the fold keeps it: {key}")
+        format!("wrote the verdict but cannot confirm the fold keeps it: {key}; run it again")
     })?;
     let refusal_cfg = || {
         let config_repo = s
@@ -320,7 +367,14 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
     let is_mine = |at: &str, by: &str, kept: event::Verdict| {
         by == me.id && kept == v && at.eq_ignore_ascii_case(sha)
     };
+    let word = (v == event::Verdict::Changes).then_some(crate::pr_lifecycle::LateWord::Changes);
+    let late = match after_the_end(&s, (&repo, pr), &me.id, sha, word) {
+        Some(Err(why)) => bail!("the verdict does not count: {why}"),
+        Some(Ok(said)) => Some(said),
+        None => None,
+    };
     match s.verdict_of(&repo, pr) {
+        _ if late.is_some() => {}
         Some(VerdictState::Ready { sha: at, by, .. }) if is_mine(at, by, event::Verdict::Ready) => {
         }
         Some(VerdictState::Changes { sha: at, by, .. })
@@ -345,9 +399,29 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
                 "the kept verdict for {key} is a refused one by {by} ({why}); this one counts for nothing"
             )
         }
-        Some(VerdictState::None) | None => bail!(
-            "the verdict is not in the hub's fold yet; the event is logged — retry to confirm it lands"
-        ),
+        Some(VerdictState::None) | None => {
+            let d = event::ReviewVerdict {
+                repo: repo.clone(),
+                pr,
+                sha: sha.clone(),
+                verdict: v,
+                at_head: None,
+            };
+            match s.verdict_refused(&me.id, &d, chrono::Utc::now()) {
+                Some(why) => {
+                    let why = verdict_refusal_with_config(
+                        s.open_pr(&repo, pr),
+                        &why,
+                        refusal_cfg().as_ref(),
+                    );
+                    bail!("the verdict is refused: {why}")
+                }
+                // Nothing speaks against it: the state that was read is older than the event.
+                None => bail!(
+                    "the verdict is logged, and the state read back does not show it yet: run it again"
+                ),
+            }
+        }
     }
     let gh = crate::forge::program();
     // The trail names only the agent's short name: the full id carries a hostname
@@ -357,6 +431,9 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
         s.open_pr(&repo, pr)
             .and_then(|o| crate::pr_lifecycle::carried_review(o, sha, &me.id)),
     );
+    if let Some(said) = late {
+        eprintln!("{said}");
+    }
     merge::post_verdict(&gh, &repo, pr, v, sha, &by).await?;
     if v == event::Verdict::Ready && crate::forge::remote_of(&repo).is_some() {
         println!(
@@ -394,6 +471,32 @@ pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
     let reviewer = ctx.role_agent(agent).await?;
     let me = ctx.pane_pinned_me().await?;
     write_naming(ctx, me, &repo, pr, reviewer).await
+}
+
+/// Names `reviewer`, whose spawn is asked for and not up, where nobody is named yet: until then
+/// the host would start its own beside it (#2830). An earlier naming stays, as this spawn may
+/// fail. The naming is written again once the agent is up, so a fault here is only said.
+pub(crate) async fn name_the_starting(ctx: &Ctx, me: Actor, repo: &str, pr: u64, reviewer: &str) {
+    let write = async {
+        let s = ctx.state().await?;
+        if (s.open_pr(repo, pr)).is_some_and(|o| o.named_reviewer.is_some()) {
+            return Ok(());
+        }
+        let naming = Known::ReviewerNamed(event::ReviewerNamed {
+            repo: repo.to_string(),
+            pr,
+            reviewer: reviewer.to_string(),
+        });
+        ctx.write_unspooled(&Envelope::new(me, &ctx.cli.project, naming))
+            .await
+            .map(|_| ())
+    };
+    let done: Result<()> = write.await;
+    if let Err(e) = done {
+        eprintln!(
+            "warning: {repo}#{pr}: {reviewer} is named only once it is up, and the host may start its own reviewer before: {e:#}"
+        );
+    }
 }
 
 /// Write `me` naming `reviewer` and confirm that the fold keeps it.
@@ -498,6 +601,17 @@ pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
     let s = ctx.state().await.with_context(|| {
         format!("wrote the review but cannot confirm the fold keeps it: {repo}#{pr}")
     })?;
+    let word = crate::pr_lifecycle::LateWord::Review {
+        findings: *findings,
+    };
+    match after_the_end(&s, (&repo, pr), &me.id, sha, Some(word)) {
+        Some(Ok(said)) => {
+            eprintln!("{said}");
+            return Ok(());
+        }
+        Some(Err(why)) => bail!("the review does not count: {why}"),
+        None => {}
+    }
     let open = s.open_pr(&repo, pr);
     match review_post_outcome(open, &me.id, sha, *findings, || {
         let config_repo = open
@@ -763,26 +877,27 @@ async fn merge_one(
     }
     let here = git_toplevel().ok().map(PathBuf::from);
     let co = || merge::checkout(&repo, machine.as_deref(), here.clone());
-    let hub = brake_state(ctx).await?;
+    let mut hub = brake_state(ctx).await?;
     let caller = ctx.me().await?.id;
     let hub_now = hub_now(ctx.client().ok());
-    let ask = merge::Ask {
-        gh: &gh,
-        repo: &repo,
-        pr,
-        sha,
-        allow_pin_rewind,
-        skip_review,
-        caller: Some(&caller),
-        hub: Some(&hub),
-        hub_now: Some(&hub_now),
-        machine: &machine_cfg,
-        checkout: &co,
-        tick: tick(),
-        gh_limit: crate::forge::LIMIT,
-        place: merge::Place::now(),
-    };
+    let place = merge::Place::now();
     let merged = loop {
+        let ask = merge::Ask {
+            gh: &gh,
+            repo: &repo,
+            pr,
+            sha,
+            allow_pin_rewind,
+            skip_review,
+            caller: Some(&caller),
+            hub: Some(&hub),
+            hub_now: Some(&hub_now),
+            machine: &machine_cfg,
+            checkout: &co,
+            tick: merge::tick(),
+            gh_limit: crate::forge::LIMIT,
+            place: place.clone(),
+        };
         let out = merge::run(&ask, &|l| eprintln!("{l}")).await;
         match out {
             Err(e) => match e.downcast::<merge::UpdateFirst>() {
@@ -790,7 +905,16 @@ async fn merge_one(
                     eprintln!("{repo}#{pr}: {first}");
                     first.wait().await;
                 }
-                Err(e) => break Err(e),
+                Err(e) => match e.downcast::<merge::StillRead>() {
+                    Ok(read) if read.waits() => {
+                        let tell = |l| eprintln!("{repo}#{pr}: {l}");
+                        if let Some(fresh) = read.wait(&ask, &tell).await {
+                            hub = fresh;
+                        }
+                    }
+                    Ok(read) => break Err(read.into()),
+                    Err(e) => break Err(e),
+                },
             },
             out => break out,
         }
@@ -846,17 +970,6 @@ async fn write_seen(ctx: &Ctx, seen: Option<event::PrState>) {
     if let Err(e) = write.await {
         eprintln!("merged, but its title was not logged: {e:#}");
     }
-}
-
-/// [`merge::Ask::tick`] of the merge command: 1 s, or the shorter one a test sets, so that it need
-/// not sit through the reads of a preview that stays wrong.
-fn tick() -> std::time::Duration {
-    let set = std::env::var("AGENT_FLEET_TEST_TICK_MS").ok();
-    let set = set.and_then(|ms| ms.parse().ok());
-    set.map_or(
-        std::time::Duration::from_secs(1),
-        std::time::Duration::from_millis,
-    )
 }
 
 #[cfg(test)]
@@ -1028,6 +1141,10 @@ mod tests {
                 recorded_reviews: Vec::new(),
                 closed: true,
                 at: chrono::Utc::now(),
+                ready_by: None,
+                lead: None,
+                merged_by: None,
+                late: Vec::new(),
             }),
         );
         let ended = why(&s, nm, lead);
@@ -1095,6 +1212,7 @@ mod tests {
         let reviewer = "agent:h/s/s-rv7-01234567";
         let open = OpenPr {
             ready: Some(Ready {
+                told: None,
                 sha: sha.clone(),
                 worker: "agent:h/s/dv-7".into(),
                 profile: Some("devin".into()),
@@ -1137,6 +1255,7 @@ mod tests {
         .unwrap();
         let open = OpenPr {
             ready: Some(Ready {
+                told: None,
                 sha: sha.clone(),
                 worker: "agent:h/s/dv-7".into(),
                 profile: Some("devin".into()),
@@ -1162,6 +1281,7 @@ mod tests {
         let sha = "01234567".repeat(5);
         let open = OpenPr {
             ready: Some(Ready {
+                told: None,
                 sha,
                 worker: "agent:h/s/dv-7".into(),
                 profile: Some("devin".into()),
@@ -1210,6 +1330,7 @@ mod tests {
         let now = chrono::Utc::now();
         let open = OpenPr {
             ready: Some(Ready {
+                told: None,
                 sha: ready_sha.clone(),
                 worker: "agent:h/s/dv-7".into(),
                 profile: Some("devin".into()),

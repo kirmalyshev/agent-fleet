@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
-use super::hook::{base, resolved, scan_cmds_full};
+use super::hook::{Within, base, resolved, scan_cmds_full};
 use crate::scratch_host::disposable_of_its_own;
 
 /// What the scanner puts among the assignments of a command run under `env -i`; `-u<NAME>`
@@ -66,7 +66,8 @@ What a script started is ended by its own stop command. To end one agent: \
 agent-fleet retire <agent>. The real server needs a person: ask your lead.";
 const HERDR_REFUSAL: &str = "agent-fleet: this stops herdr, with every agent in it. A throwaway \
 herdr of your own, started with the same HOME: env -i HOME=\"$TMPDIR/h\" PATH=\"$PATH\" herdr \
-server stop. To end one agent: agent-fleet retire <agent>. The real one needs a person: ask \
+server stop. Start one with AGENT_FLEET_JOB=<your agent id> after env -i too: what it leaves then \
+says whose it is. To end one agent: agent-fleet retire <agent>. The real one needs a person: ask \
 your lead.";
 const UNIT_REFUSAL: &str = "agent-fleet: this stops a unit or a login that agents run in, and \
 every agent in it. status and show are free. To end one agent: agent-fleet retire <agent>. \
@@ -82,8 +83,8 @@ type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// The refusal of `line`, or `None`: nothing in it ends a server that may hold agents.
 pub(super) fn refusal(line: &str, env: Env<'_>) -> Option<String> {
     let said = Cell::new(None);
-    let hit = scan_cmds_full(line, 0, false, &|assigns, w, remote| {
-        if remote {
+    let hit = scan_cmds_full(line, 0, Within::default(), &|assigns, w, under| {
+        if under.remote {
             return None;
         }
         let call = Call { assigns, env };

@@ -2,6 +2,7 @@
 //! `migrate` (#785), and `repo rm`, which disconnects a repository and cancels its open tasks
 //! unless another live host still serves it.
 
+use crate::cli::writes;
 use crate::client::Refused;
 use crate::state::decisions::search::{self, Sought};
 use crate::*;
@@ -564,6 +565,16 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         unreachable!()
     };
     match cmd {
+        TaskCmd::Link {
+            task,
+            url,
+            title,
+            source,
+            remove,
+        } => {
+            let link = writes::NewLink::of(url, title.as_deref(), *source, *remove);
+            return writes::task_link(ctx, &ctx.task_id(task), link).await;
+        }
         TaskCmd::Add {
             task,
             title,
@@ -574,7 +585,13 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             after,
             goal,
             no_goal,
+            due,
         } => {
+            // Refused before anything is written.
+            let due = due
+                .as_deref()
+                .map(|d| cli::due::due_at(d, now))
+                .transpose()?;
             let task = ctx.task_id(task);
             let project = ctx.project_of(&task);
             let me = ctx.me().await?;
@@ -596,8 +613,19 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 None => new.then(|| cli::goals::inherited(&known, &me.id)).flatten(),
             };
             let off = *no_goal && !new && cli::goals::hung(&known, &me, &task)?.is_some();
+            if due.is_some() {
+                cli::due::may_set_due(&known, &me, &task)?;
+            }
             if let Some(g) = &goal {
                 cli::goals::open_goal(&known, g)?;
+                // Refused by its stage (#3035) before the task is made, not half-way.
+                let hung = (known.tasks.get(&task))
+                    .is_some_and(|t| t.goal.as_ref().is_some_and(|x| x.goal == *g));
+                let holder = (!*queued).then_some(agent.as_str());
+                let leads = holder.is_some_and(|a| known.is_lead_role(a));
+                if !hung && let Some(why) = known.refuses_holding(g, &task, holder, leads) {
+                    bail!(why);
+                }
             }
             if new {
                 let title = title.clone().unwrap_or_else(|| task.clone());
@@ -626,13 +654,13 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
                 on_goal(ctx, &me, &task, goal.as_deref(), off).await?;
                 println!("{task} queued, no owner");
-                return Ok(());
+                return add_due(ctx, &task, due).await;
             }
             if known.owner_of(&task) == Some(agent.as_str()) {
                 println!("{task} is already assigned to {agent}");
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
                 on_goal(ctx, &me, &task, goal.as_deref(), off).await?;
-                return Ok(());
+                return add_due(ctx, &task, due).await;
             }
             let assigned = claim_of(&known, me.clone(), &project, &task, &agent, lead.clone());
             let id = assigned.id.clone();
@@ -640,6 +668,14 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             println!("task.assigned {id}: {task} → {agent}");
             add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
             on_goal(ctx, &me, &task, goal.as_deref(), off).await?;
+            add_due(ctx, &task, due).await?;
+        }
+        TaskCmd::Due { task, when, .. } => {
+            let due = when
+                .as_deref()
+                .map(|d| cli::due::due_at(d, now))
+                .transpose()?;
+            cli::due::set_due(ctx, task, due).await?;
         }
         TaskCmd::OffGoal { task } => {
             let task = ctx.task_id(task);
@@ -694,21 +730,7 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         TaskCmd::Rm { task: None, .. } => {
             unreachable!("clap requires a task without --orphaned")
         }
-        TaskCmd::Done { task, failed } => {
-            let state = if *failed {
-                TaskState::Failed
-            } else {
-                TaskState::Completed
-            };
-            ctx.task_event(
-                task,
-                Known::TaskState(TaskStateChanged {
-                    state,
-                    reason: None,
-                }),
-            )
-            .await?;
-        }
+        TaskCmd::Done { .. } => cli::ended::done(ctx, &crate::forge::program(), now).await?,
         TaskCmd::Ls { all } => print!("{}", ui::tasks(&ctx.state_to_show().await?, *all, now)),
         TaskCmd::Rename {
             task,
@@ -756,6 +778,14 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `task add --due`, once the task is there.
+async fn add_due(ctx: &Ctx, task: &str, due: Option<DateTime<Utc>>) -> Result<()> {
+    let Some(due) = due else { return Ok(()) };
+    cli::due::set_due(ctx, task, Some(due))
+        .await
+        .context("the task is added, its due time is not")
 }
 
 /// Whether a spooled event creates `id` (`task.created`, or a rename to it).
@@ -827,6 +857,7 @@ pub(crate) async fn block(ctx: &Ctx) -> Result<()> {
         None => None,
     };
     let body = BlockerRaised {
+        agent: None,
         what: what.clone(),
         owner: owner.clone(),
         unblocks_when: until.clone(),
@@ -856,7 +887,7 @@ pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
     let me = ctx.me().await?;
     let s = ctx.client()?.state().await?;
     for (id, b) in &s.blockers {
-        if b.task.is_none() && b.owner.is_none() && b.by == me.id {
+        if b.task.is_none() && b.owner.is_none() && b.agent.is_none() && b.by == me.id {
             let e = Envelope::new(
                 me.clone(),
                 &ctx.cli.project,
@@ -867,6 +898,7 @@ pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
     }
     if let Some(what) = reason {
         let body = BlockerRaised {
+            agent: None,
             what: what.clone(),
             owner: None,
             unblocks_when: until.clone(),
@@ -907,6 +939,12 @@ fn still_held(h: &crate::doctor::AgentHold<'_>) -> Option<String> {
         )),
         AgentHold::Dep { task, dep } => Some(format!(
             "still held: {task} waits for {dep}; ends when that task does"
+        )),
+        AgentHold::Kept { id, b } => Some(format!(
+            "still held: {} (set by {}, since {}); ends with: agent-fleet unblock {id}",
+            b.what,
+            b.by,
+            b.since.format("%-d %b %H:%MZ")
         )),
         AgentHold::Wait(_) => None,
     }
@@ -1004,6 +1042,7 @@ where
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 lead: None,
@@ -1016,15 +1055,25 @@ where
                 crate::state::YES
             );
         }
-        Some(AskCmd::Answer { ask, text }) => {
+        Some(AskCmd::Answer {
+            ask,
+            text,
+            rule: own_rule,
+            why: own_why,
+        }) => {
+            // Both are taken before `answer` too, where they are `ask`'s own.
+            let (rule, why) = writes::answered_by(
+                [rule.as_deref(), own_rule.as_deref()],
+                [why.as_deref(), own_why.as_deref()],
+            )?;
             let id = ctx.ask_id(ask).await?;
             let me = ctx.me().await?;
             if me.kind != ActorKind::Agent {
                 bail!("a person answers on the board");
             }
             let body = Known::AskAnswered(AskAnswered {
-                rule: None,
-                why: None,
+                rule,
+                why,
                 avoidable: None,
                 answer: text.trim().into(),
                 approve: false,
@@ -1076,17 +1125,20 @@ where
             ask,
             reason,
             answer,
+            from_now_on,
         }) => {
             let id = ctx.ask_id(ask).await?;
             let answer = answer.clone();
             let answer = answer.map(cli::chat::words_or_stdin).transpose()?;
+            // Said of an answer only: a plain withdrawal says nothing of it.
+            let standing = answer.is_some().then_some(*from_now_on);
             let e = Envelope::new(
                 ctx.me().await?,
                 &ctx.cli.project,
                 Known::AskWithdrawn(AskWithdrawn {
                     answer,
                     reason: reason.clone(),
-                    standing: None,
+                    standing,
                 }),
             );
             if let Err(err) = ctx.write(e.re(&id)).await {
@@ -1158,17 +1210,20 @@ where
                     }
                 }
             }
-            let (rule, why) = (given(rule), given(why));
-            if addressee.is_none() && (rule.is_none() || why.is_none()) {
-                bail!("{}", without_rule(std::env::args().skip(1)));
-            }
-            let leads = rule.as_deref().and_then(crate::decide::leads_row);
-            if let Some(row) = leads.filter(|_| addressee.is_none()) {
-                bail!(
-                    "nothing was raised: \"{}\" is the {}'s to decide, not the operator's. Decide it, or ask the coordinator: agent-fleet tell coordinator ASK <ref> \"<question>\"",
-                    row.decision,
-                    row.who.words().to_lowercase()
-                );
+            let (mut rule, why) = (given(rule), given(why));
+            if addressee.is_none() {
+                let on = crate::writers::WRITERS_ON;
+                let answers = answers_for(ctx, state.as_ref().ok(), on).await;
+                if let Some(row) = rule.as_deref().and_then(|r| answers.leads_row(r)) {
+                    bail!("{}", crate::decide::refusal(row));
+                }
+                let name = rule.as_deref().and_then(crate::decide::taken);
+                if name.is_none() || why.is_none() {
+                    let unknown = rule.as_deref().filter(|_| name.is_none());
+                    let args = std::env::args().skip(1);
+                    bail!("{}", without_rule(args, unknown, &answers));
+                }
+                rule = name.map(String::from);
             }
             let length = question.chars().count();
             if length > hub::MAX_ASK_QUESTION {
@@ -1273,6 +1328,7 @@ where
                 addressee: addressee.clone(),
                 passes: passes.clone(),
                 merge_yes: mark.clone(),
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule,
@@ -1399,6 +1455,25 @@ fn mark_it(id: &str, (why, flags): &(String, String)) -> String {
     )
 }
 
+/// Who decides what for the asker's repository. Nothing that is missing stops an ask: with no
+/// hub, token or name every row is as it stands or as this computer's file keeps it. `on`: as
+/// [`crate::decide::said`] has it; off, nothing is read.
+async fn answers_for(ctx: &Ctx, state: Option<&State>, on: bool) -> crate::decide::Answers {
+    let Some(client) = on.then(|| ctx.client().ok()).flatten() else {
+        return Default::default();
+    };
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    let repos = machine.as_deref().map(crate::fleet_config::registered);
+    let repos = repos.and_then(Result::ok).unwrap_or_default();
+    let me = match state {
+        Some(_) => ctx.me().await.ok().map(|m| m.id),
+        None => None,
+    };
+    let at = state.zip(me.as_deref());
+    let at = at.and_then(|(s, me)| crate::broadcast::checkout_of(s, me, &repos));
+    crate::decide::asked(&client, machine.as_deref(), at, on).await
+}
+
 /// What was asked and answered before on `task` and in like words, for the asker to see; with
 /// `card`, for a card to the operator that names no new fact, a repeat is refused (#2509). An
 /// answer about other merges or heads than `mark` is shown and stops nothing. A hub that cannot
@@ -1456,7 +1531,14 @@ async fn look_back(
     }
     let why = if let Some((id, open)) = s.repeated_card(task, &me, question, mark, now) {
         Some(match open {
-            true => format!("this question is still open on the board ({id})"),
+            true => {
+                // A marked card is a repeat of one on any task: the asker's own lacks it.
+                let now_of = |t: &str| s.renamed_to(t).map_or(t, String::as_str).to_string();
+                let other = s.asks.get(id).and_then(|a| a.ask().task.as_deref());
+                let other = other.map(now_of).filter(|t| *t != now_of(task));
+                let on = other.map(|t| format!(", on {t}")).unwrap_or_default();
+                format!("this question is still open on the board ({id}{on})")
+            }
             false => format!("{task} had an answered card within the last hour ({id})"),
         })
     } else {
@@ -1526,7 +1608,9 @@ fn answer_on_board(instance: &str) -> String {
 
 /// The arguments of an `ask` with both flags: what was given of `--rule` and `--why` stays, an
 /// empty one goes, and a missing one comes with its placeholder, so the parser takes the line.
-fn with_both(args: impl Iterator<Item = String>) -> Vec<String> {
+/// With `unknown` the rule given is no listed one: "other" stands in its place, so that the line
+/// raises the card as it is.
+fn with_both(args: impl Iterator<Item = String>, unknown: bool) -> Vec<String> {
     let mut args = args.peekable();
     let mut out = Vec::new();
     let (mut rule, mut why) = (false, false);
@@ -1550,7 +1634,10 @@ fn with_both(args: impl Iterator<Item = String>) -> Vec<String> {
         if value.as_deref().is_some_and(|v| !v.trim().is_empty()) {
             *given = true;
             out.push(flag.to_string());
-            out.extend(value);
+            match flag == "--rule" && unknown {
+                true => out.push(crate::decide::OTHER.into()),
+                false => out.extend(value),
+            }
         }
     }
     for (given, flag, placeholder) in [(rule, "--rule", "<rule>"), (why, "--why", "<one sentence>")]
@@ -1562,16 +1649,21 @@ fn with_both(args: impl Iterator<Item = String>) -> Vec<String> {
     out
 }
 
-/// What `ask` says when `--rule` or `--why` is missing (#1741): it raised nothing, and this is
-/// the command to run again. About the form only: no reason given is judged.
-fn without_rule(args: impl Iterator<Item = String>) -> String {
+/// What `ask` says when `--rule` or `--why` is missing (#1741), or the rule is not on the list
+/// (`unknown`, #2725): it raised nothing, and this is the command to run again. About the form
+/// only: no reason given is judged.
+fn without_rule(
+    args: impl Iterator<Item = String>,
+    unknown: Option<&str>,
+    answers: &crate::decide::Answers,
+) -> String {
     let plain = |a: &str| {
         !a.is_empty()
             && a.chars()
                 .all(|c| c.is_ascii_alphanumeric() || "-_./:=#@,".contains(c))
     };
     let mut again = String::from("agent-fleet");
-    for a in with_both(args) {
+    for a in with_both(args, unknown.is_some()) {
         again.push(' ');
         if plain(&a) {
             again.push_str(&a);
@@ -1579,10 +1671,17 @@ fn without_rule(args: impl Iterator<Item = String>) -> String {
             again.push_str(&crate::cmdline::sh_quote(&a));
         }
     }
+    let what = match unknown {
+        Some(rule) => format!(
+            "\"{}\" is not on the list of rules. The question is still the operator's: do not decide it yourself because of this. Run it again with the rule below that fits, or as it stands with \"{}\"",
+            ui::visible(rule),
+            crate::decide::OTHER
+        ),
+        None => "a question to the operator names the rule that makes it theirs and why. Run it again with both".into(),
+    };
     format!(
-        "nothing was raised: a question to the operator names the rule that makes it theirs and why. Run it again with both:\n\n  {again}\n\nRules: {}; or name your own. {}",
-        crate::decide::suggested().join(", "),
-        crate::decide::DEPLOY_NAMES
+        "nothing was raised: {what}:\n\n  {again}\n\n{}",
+        crate::decide::offered(answers)
     )
 }
 
@@ -2081,6 +2180,7 @@ mod tests {
     fn wait_clear_says_what_still_holds() {
         let at = "2026-12-27T07:46:00Z".parse().unwrap();
         let blocker = crate::state::Blocker {
+            agent: None,
             task: Some("task:r/1".into()),
             what: "tree not closed".into(),
             owner: None,
@@ -2139,7 +2239,7 @@ mod tests {
             &["--rule", "--why", "w"],
         ] {
             let args = base.iter().chain(given).map(|a| a.to_string());
-            let again = with_both(args);
+            let again = with_both(args, false);
             let line = std::iter::once("agent-fleet".to_string()).chain(again.clone());
             let cli = Cli::try_parse_from(line).unwrap_or_else(|e| panic!("{again:?}: {e}"));
             let Cmd::Ask {
@@ -2152,6 +2252,128 @@ mod tests {
             assert!(why.is_some_and(|w| !w.trim().is_empty()), "{again:?}");
             assert_eq!(options, ["a"]);
         }
+    }
+
+    /// #2725: a rule that is not on the list raises nothing and costs one more command; an agent's
+    /// question to its lead, and what an older program writes, are taken with any name.
+    #[tokio::test]
+    async fn a_rule_not_on_the_list_costs_one_more_command() {
+        use crate::event::{AgentRole, AgentUp, Level};
+
+        const ROOT: &str = "agent:h/s/root";
+        const LEAD: &str = "agent:h/s/lead";
+        const WORKER: &str = "agent:h/s/worker";
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let h = hub::Hub::new(Store::open(&data.join("hub.db")).unwrap()).unwrap();
+        let app = hub::router(h, "tok".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let client = Client::new(&base, "tok".into(), data.join("spool.jsonl"));
+        let by = |kind, id: &str, body: Known| {
+            let id = id.to_string();
+            Envelope::new(Actor { kind, id }, "r", body)
+        };
+        for (agent, level, lead) in [
+            (ROOT, Level::RootCoordinator, None),
+            (LEAD, Level::DomainLead, Some(ROOT)),
+            (WORKER, Level::Implementer, Some(LEAD)),
+        ] {
+            let up = Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            });
+            let role = Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(Into::into),
+                domain: None,
+            });
+            for body in [up, role] {
+                let e = by(ActorKind::Host, "host:h", body);
+                client.write_unspooled(&e).await.unwrap();
+            }
+        }
+        let args = |me: &str, question: &str, rule: &str| {
+            let mut args = vec!["--hub", &base, "--token-file", token.to_str().unwrap()];
+            args.extend(["--as", me, "--project", "r", "ask", "task:r/1", question]);
+            args.extend(["--rule", rule, "--why", "w", "--option", "a"]);
+            args.into_iter().map(String::from).collect::<Vec<_>>()
+        };
+        let run = |args: Vec<String>| {
+            let line = std::iter::once("agent-fleet".to_string()).chain(args);
+            let ctx = Ctx {
+                cli: Cli::try_parse_from(line).unwrap(),
+                paths: Paths { dir: data.clone() },
+            };
+            async move { ask_with(&ctx, Utc::now(), |_, _, _| async { Ok(None) }).await }
+        };
+        let raised = || async {
+            let events = client.all_events().await.unwrap();
+            let asks = events.into_iter().filter_map(|e| match e.body {
+                Body::Known(Known::AskRaised(a)) => Some((a.addressee, a.rule)),
+                _ => None,
+            });
+            asks.collect::<Vec<_>>()
+        };
+
+        // Refused twice, the question is still the operator's, and nothing was raised.
+        for unknown in ["weakening a guard", "what users see"] {
+            let said = run(args(LEAD, "Go on?", unknown)).await.unwrap_err();
+            let said = said.to_string();
+            assert!(said.contains(&format!("\"{unknown}\" is not on")), "{said}");
+            for part in [
+                "nothing was raised",
+                "do not decide it yourself",
+                "\n  money: ",
+                "\n  other: ",
+                "take the stricter",
+            ] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+        }
+        assert!(raised().await.is_empty());
+        // The printed command, run as it stands.
+        let first = args(LEAD, "Go on?", "weakening a guard");
+        let answers = crate::decide::Answers::default();
+        let printed = without_rule(first.clone().into_iter(), Some("x"), &answers);
+        assert!(printed.contains(" --rule other --why w "), "{printed}");
+        run(with_both(first.into_iter(), true)).await.unwrap();
+        // A listed one goes on the card as the list writes it.
+        run(args(LEAD, "This look?", " Product Choice "))
+            .await
+            .unwrap();
+        // An implementer's question is for its lead: no list.
+        run(args(WORKER, "Which file?", "scope of work"))
+            .await
+            .unwrap();
+        let rule = |r: &str| Some(r.to_string());
+        assert_eq!(
+            raised().await,
+            [
+                (None, rule("other")),
+                (None, rule("product choice")),
+                (Some(LEAD.into()), rule("scope of work")),
+            ]
+        );
+
+        // An older program elsewhere writes its own name: the card comes up, and waits for a press.
+        let old = serde_json::json!({ "question": "Old?", "rule": "weakening a guard" });
+        let old = Known::AskRaised(serde_json::from_value(old).unwrap());
+        let old = by(ActorKind::Agent, LEAD, old).task("task:r/2");
+        client.write_unspooled(&old).await.unwrap();
+        let state = State::fold(&client.all_events().await.unwrap());
+        let card = state.inbox().into_iter().find(|i| i.id == old.id).unwrap();
+        assert_eq!(card.ask.rule, rule("weakening a guard"));
+        assert!(state.needs_press(ROOT, &old.id));
+        server.abort();
     }
 
     /// #2509: the sequence of 26 Dec replayed. The repeats are refused with the earlier answers,
@@ -2372,10 +2594,10 @@ mod tests {
         client.write_unspooled(&role).await.unwrap();
 
         let (one, two, new) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
-        let ctx = |question: &str, yes: &str, heads: &[String]| {
+        let ctx_on = |task: &str, question: &str, yes: &str, heads: &[String]| {
             let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
             args.push(token.to_str().unwrap());
-            args.extend(["--as", ME, "--project", "r", "ask", "task:r/1", question]);
+            args.extend(["--as", ME, "--project", "r", "ask", task, question]);
             args.extend(["--rule", "merge approval", "--why", "Yours."]);
             args.extend(["--option", "Merge it", "--option", "No", "--merge-yes", yes]);
             args.extend(heads.iter().flat_map(|h| ["--head", h.as_str()]));
@@ -2384,6 +2606,8 @@ mod tests {
                 paths: Paths { dir: data.clone() },
             }
         };
+        let ctx =
+            |question: &str, yes: &str, heads: &[String]| ctx_on("task:r/1", question, yes, heads);
         let ask = |question: &str, yes: &str, heads: &[String], now: DateTime<Utc>| {
             let ctx = ctx(question, yes, heads);
             async move { ask_with(&ctx, now, |_, _, _| async { Ok(None) }).await }
@@ -2488,9 +2712,14 @@ mod tests {
         let twice = ask(other, "Merge it", &next, day).await.unwrap_err();
         let twice = twice.to_string();
         assert!(
-            twice.contains("still open") && twice.contains(&open),
+            twice.contains("still open") && twice.contains(&format!("({open})")),
             "{twice}"
         );
+        // Asked on another task, the refusal says where the open card is.
+        let elsewhere = ctx_on("task:r/2", other, "Merge it", &next);
+        let there = ask_with(&elsewhere, day, |_, _, _| async { Ok(None) }).await;
+        let there = there.unwrap_err().to_string();
+        assert!(there.contains(&format!("({open}, on task:r/1)")), "{there}");
 
         // An unmarked card is raised; its warning, followed word for word, raises the marked one.
         let run = |me: &str, args: &[&str]| {
@@ -3411,6 +3640,7 @@ mod tests {
                 actor("agent:h/s/dead", ActorKind::Agent),
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: "wait".into(),
                     owner: None,
                     unblocks_when: None,
@@ -4183,6 +4413,129 @@ mod tests {
             TaskState::Canceled,
             "one refused task must not keep the rest orphaned"
         );
+        server.abort();
+    }
+
+    /// #3035: before the person's yes, a command refuses before it writes anything, and a
+    /// lead's spawn request leaves nothing in the spool.
+    #[tokio::test]
+    async fn a_goal_that_waits_for_the_persons_yes_is_refused_before_a_write() {
+        use crate::event::{Actor, ActorKind, AgentRole, Envelope, Known, Level};
+        use crate::store::Store;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (root, lead, worker) = ("agent:h/s/root", "agent:h/s/lead", "agent:h/s/w");
+        let say = |id: &str, body: Known| {
+            let kind = match id.split(':').next() {
+                Some("human") => ActorKind::Human,
+                Some("host") => ActorKind::Host,
+                _ => ActorKind::Agent,
+            };
+            Envelope::new(
+                Actor {
+                    kind,
+                    id: id.into(),
+                },
+                "r",
+                body,
+            )
+        };
+        // Written to the log as a later release's hub would: this one refuses to.
+        let store = Store::open(&data.join("hub.db")).unwrap();
+        let mut seeded = Vec::new();
+        for (agent, level, above) in [
+            (root, Level::RootCoordinator, None),
+            (lead, Level::DomainLead, Some(root)),
+            (worker, Level::Implementer, Some(lead)),
+        ] {
+            let up = serde_json::from_value(serde_json::json!({
+                "type": "agent.up",
+                "data": {"agent": agent, "host": "h", "state": "idle", "pane": agent},
+            }));
+            seeded.push(say("host:h", up.unwrap()));
+            seeded.push(say(
+                root,
+                Known::AgentRole(AgentRole {
+                    agent: agent.into(),
+                    level: Some(level),
+                    lead: above.map(str::to_string),
+                    domain: None,
+                }),
+            ));
+        }
+        for (actor, kind, data) in [
+            (
+                crate::event::BOARD_ACTOR,
+                "goal.created",
+                serde_json::json!({"goal": "goal:a", "project": "r", "text": "A"}),
+            ),
+            (
+                crate::event::BOARD_ACTOR,
+                "goal.given",
+                serde_json::json!({"goal": "goal:a", "lead": lead}),
+            ),
+            (
+                crate::event::BOARD_ACTOR,
+                "goal.workflow",
+                serde_json::json!({"goal": "goal:a", "mode": "interview"}),
+            ),
+        ] {
+            let body = serde_json::json!({"type": kind, "data": data});
+            seeded.push(say(actor, serde_json::from_value(body).unwrap()));
+        }
+        for e in seeded {
+            store.append(&e.into_event()).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(hub::Hub::new(store).unwrap(), "tok".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let ctx = |hub: &str, extra: &[&str]| {
+            let mut args = vec!["agent-fleet", "--hub", hub, "--token-file"];
+            args.push(token.to_str().unwrap());
+            args.extend(["--as", root, "--project", "r"]);
+            args.extend(extra);
+            Ctx {
+                cli: Cli::try_parse_from(args).unwrap(),
+                paths: Paths { dir: data.clone() },
+            }
+        };
+        let client = ctx(&base, &["goals"]).client().unwrap();
+
+        let add = [
+            "task", "add", "task:r/9", "--to", worker, "--goal", "goal:a",
+        ];
+        let no = task(&ctx(&base, &add), Utc::now())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(no.contains("has not confirmed"), "{no}");
+        let state = client.state().await.unwrap();
+        assert!(!state.tasks.contains_key("task:r/9"), "nothing half-made");
+        // The lead's own one task goes through.
+        let own = ["task", "add", "task:r/8", "--to", lead, "--goal", "goal:a"];
+        task(&ctx(&base, &own), Utc::now()).await.unwrap();
+        let state = client.state().await.unwrap();
+        assert_eq!(state.goal_of(&state.tasks["task:r/8"]), Some("goal:a"));
+
+        let asked = || {
+            let data = serde_json::json!({
+                "name": "w-2", "agent": "agent:h/s/w-2", "host": "h", "session": "s",
+                "repo": "o/r", "branch": "b", "profile": "claude", "brief": "do it", "why": "w",
+            });
+            let body = serde_json::json!({"type": "spawn.requested", "data": data});
+            say(lead, serde_json::from_value(body).unwrap())
+        };
+        let spooled = || std::fs::read_to_string(data.join("spool.jsonl")).unwrap_or_default();
+        for hub in [base.as_str(), "http://127.0.0.1:1"] {
+            let sent =
+                crate::cli::spawns::send_request(&ctx(hub, &["goals"]), &state, asked()).await;
+            assert!(sent.is_err(), "{hub}: {sent:?}");
+            assert_eq!(spooled().trim(), "", "{hub}");
+        }
         server.abort();
     }
 }

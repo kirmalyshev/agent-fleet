@@ -750,13 +750,16 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
                 t.blocked_by.iter().cloned().collect::<Vec<_>>().join(", ")
             )
         };
+        let due = t.due.as_ref().map_or_else(String::new, |d| {
+            format!("  [due {}]", d.at.format("%Y-%m-%dT%H:%MZ"))
+        });
         let _ = writeln!(
             out,
-            "{id:<28} {:<15} {:>7}  {:<36} {}{blocked}",
+            "{id:<28} {:<15} {:>7}  {:<36} {}{blocked}{due}",
             state_name(t.state()),
             ago(now, t.since),
             t.owner_or_finisher().unwrap_or("-"),
-            t.title
+            crate::event::clean_title(&t.title)
         );
     }
     out
@@ -988,7 +991,7 @@ impl Card {
 
 pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
     let t = s.tasks.get(id)?;
-    let mut out = format!("{id}  {}\n", t.title);
+    let mut out = format!("{id}  {}\n", crate::event::clean_title(&t.title));
     let _ = writeln!(out, "  project   {}", t.project);
     let _ = writeln!(
         out,
@@ -1002,6 +1005,20 @@ pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
     }
     if let Some(u) = &t.url {
         let _ = writeln!(out, "  spec      {u}");
+    }
+    if let Some(due) = &t.due {
+        let when = match due.at > now {
+            true => format!("in {}", ago(due.at, now)),
+            false => format!("{} ago", ago(now, due.at)),
+        };
+        let _ = writeln!(
+            out,
+            "  due       {} ({when})",
+            due.at.format("%Y-%m-%dT%H:%MZ")
+        );
+    }
+    if let Some(reason) = &t.reason {
+        let _ = writeln!(out, "  said      {}", visible(reason));
     }
     for d in &t.blocked_by {
         let _ = writeln!(out, "  blocked by {d}");
@@ -1477,9 +1494,12 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn the_browser_gets_no_key_typed_here() {
-        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        // In a file, so it is there before the process starts: written to a pipe it can come
+        // after the end of a process that reads no key (#3070).
+        let typed = dir.path().join("typed");
+        std::fs::write(&typed, "y\n").unwrap();
         let (browser, got) = (dir.path().join("browser"), dir.path().join("got"));
         let script = format!(
             "#!/bin/sh\nread -r key\necho \"$1 [$key]\" > {}\n",
@@ -1487,15 +1507,13 @@ mod tests {
         );
         std::fs::write(&browser, script).unwrap();
         std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut run = std::process::Command::new(std::env::current_exe().unwrap())
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "ui::tests::opens_a_page", "--ignored"])
             .env("BROWSER", &browser)
-            .stdin(std::process::Stdio::piped())
+            .stdin(std::fs::File::open(&typed).unwrap())
             .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        run.stdin.take().unwrap().write_all(b"y\n").unwrap();
-        assert!(run.wait().unwrap().success());
+            .status();
+        assert!(run.unwrap().success());
         assert_eq!(std::fs::read_to_string(got).unwrap(), "http://page []\n");
     }
 
@@ -1634,6 +1652,7 @@ mod tests {
                 addressee: None,
                 passes: Vec::new(),
                 merge_yes: None,
+                builds: None,
             })
         };
         let mut s = State::default();
@@ -2307,6 +2326,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2352,6 +2372,7 @@ mod tests {
                     addressee: None,
                     passes: vec![],
                     merge_yes: None,
+                    builds: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,
@@ -2381,6 +2402,7 @@ mod tests {
                     addressee: None,
                     passes: vec![],
                     merge_yes: None,
+                    builds: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,

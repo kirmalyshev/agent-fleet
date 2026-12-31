@@ -20,8 +20,8 @@ mod moved_hub;
 
 use super::last_words;
 use super::made::{
-    Made, MadePane, Now, Proven, Role, Stands, close, ended_since, note_host_ended, read, reusable,
-    stands, tmux_server,
+    Made, MadePane, Now, Proven, Role, SLOW, Stands, close, ended_since, note_host_ended, read,
+    reusable, stands, tmux_server,
 };
 use super::merge_mode;
 use super::proof;
@@ -31,12 +31,12 @@ use super::still;
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
 use super::{
-    ASK_LIMIT, Found, Line, board, fix, fyi, good, local, named, note, pending, service, session,
-    skill,
+    ASK_LIMIT, Found, Line, board, fix, fyi, good, local, named, note, patience, pending, service,
+    session, skill,
 };
 use crate::cli::ctx::{Ctx, open_board, other_instances, read_token};
 use crate::cli::remote_board;
-use crate::client::{DEFAULT_INSTANCE, HubSays};
+use crate::client::{DEFAULT_INSTANCE, HubSays, in_fleet};
 use crate::cmdline::sh_quote;
 use crate::event::{Body, Known};
 use crate::fleet_config::FleetConfig;
@@ -87,7 +87,7 @@ const PROGRAM_WAIT: Duration = Duration::from_secs(20);
 fn role_wait() -> Duration {
     let set = std::env::var("AGENT_FLEET_TEST_ROLE_WAIT_S").ok();
     let set = set.and_then(|s| s.parse().ok());
-    set.map_or(ROLE_WAIT, Duration::from_secs)
+    set.map_or_else(|| patience(ROLE_WAIT), Duration::from_secs)
 }
 
 /// The wait of one that left the queue: [`role_wait`], or a test's own, so that a test can keep
@@ -102,6 +102,14 @@ fn left_queue_wait() -> Duration {
 fn report_gap() -> Duration {
     let every = crate::stats::health_every();
     every + every / 4
+}
+/// How long `setup` looks for the host's report of a repository before it says that it waits: the
+/// first report of a host that starts names none, and the full one follows 5 s later. Part of
+/// [`REPORT_WAIT`]. A test sets its own, so that it does not hang on the clock.
+fn report_look() -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_REPORT_LOOK_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    Duration::from_secs(set.unwrap_or(10)).min(patience(REPORT_WAIT))
 }
 /// How long the host gets to start the coordinator; `spawn` itself waits for as long as its
 /// request lives, a quarter of an hour.
@@ -160,7 +168,7 @@ fn hub_url(ctx: &Ctx, port: Option<u16>) -> String {
 
 async fn hub_says(ctx: &Ctx) -> HubSays {
     match ctx.client() {
-        Ok(c) => c.hub_says(ASK_LIMIT).await,
+        Ok(c) => c.hub_says(patience(ASK_LIMIT)).await,
         // No token here: this instance's hub never ran.
         Err(_) if super::listens(&ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url())) => {
             HubSays::Foreign
@@ -176,8 +184,9 @@ pub(super) async fn state(ctx: &Ctx) -> Option<State> {
     }
 }
 
-/// How long `--remove` gives the host to say the coordinator it closes down, all asking included.
-const SAID_DOWN: Duration = Duration::from_secs(5);
+/// How long `--remove` gives the host to say the coordinator it closes down, all asking included: a
+/// moment on a quiet machine.
+const SAID_DOWN: Duration = Duration::from_secs(30);
 
 /// The `agent.down` a host has yet to write of the coordinator.
 struct Down {
@@ -190,39 +199,106 @@ struct Down {
 
 /// What to wait for once `pane` is closed; `None` where no hub answers with the coordinator in it.
 async fn down_to_come(ctx: &Ctx, pane: &str) -> Option<Down> {
-    let asked = tokio::time::Instant::now();
-    let state = tokio::time::timeout(SAID_DOWN, state(ctx)).await.ok()??;
+    let (asked, wait) = (tokio::time::Instant::now(), patience(SAID_DOWN));
+    // A hub that answers with an error is asked again; one that is not there has nothing to say.
+    let state = until(wait, async || match hub_says(ctx).await {
+        HubSays::State(s) => Some(Some(s)),
+        HubSays::Error(_) => None,
+        HubSays::Down if hub_listens(ctx) => None,
+        HubSays::Down | HubSays::Foreign => Some(None),
+    });
+    let state = tokio::time::timeout(wait, state).await.ok()???;
     let agent = state.coordinator().filter(|_| state.coordinator_in(pane))?;
     Some(Down {
         agent: agent.to_string(),
         after: state.last.clone(),
-        left: SAID_DOWN.saturating_sub(asked.elapsed()),
+        left: wait.saturating_sub(asked.elapsed()),
     })
 }
 
 /// Waits until the host's `agent.down` is in the hub and in the local copy, which `ps` reads once
 /// the hub is gone. The multiplexer tells the host of a closed pane only a moment later, and a
 /// host ended before that never says it (#1901). Nothing is written here: the host takes the
-/// hub's events into the copy. Gives up without a word, at the latest after `down.left`.
-async fn until_said_down(ctx: &Ctx, down: Down) {
-    let pause = || tokio::time::sleep(Duration::from_millis(100));
+/// hub's events into the copy. A look that fails is made again, for as long as the host, which
+/// `host_lives` tells, and the hub are there to say it.
+async fn until_said_down(ctx: &Ctx, down: &Down, host_lives: impl Fn() -> bool) -> SaidDown {
+    let mut event = None;
     let said = async {
-        while state(ctx).await?.agents.contains_key(&down.agent) {
-            pause().await;
+        loop {
+            // Asked before the look: what one of them said last is still found.
+            let both = host_lives() && hub_listens(ctx);
+            if said_down(ctx, down, &mut event).await.unwrap_or(false) {
+                return SaidDown::Said;
+            }
+            if !both {
+                return SaidDown::NobodyLeft;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let client = ctx.client().ok()?;
-        let after = down.after.as_deref();
-        let downs = client.events_of(&["agent.down"], after).await.ok()?;
-        let event = downs.iter().find(
-            |e| matches!(&e.body, Body::Known(Known::AgentDown(d)) if d.agent == down.agent),
-        )?;
-        let copy = Store::open_readonly(&ctx.paths.replica()).ok()?;
-        while !copy.contains(&event.id).ok()? {
-            pause().await;
-        }
-        Some(())
     };
-    let _ = tokio::time::timeout(down.left, said).await;
+    tokio::pin!(said);
+    let quiet = down.left.min(SLOW);
+    if let Ok(end) = tokio::time::timeout(quiet, &mut said).await {
+        return end;
+    }
+    if down.left > quiet {
+        say(pending(format!(
+            "waiting up to {} s for the host to confirm that the coordinator ended",
+            patience(SAID_DOWN).as_secs()
+        )));
+    }
+    let rest = tokio::time::timeout(down.left - quiet, said).await;
+    rest.unwrap_or(SaidDown::TimeUp)
+}
+
+/// How the wait for the host's word ended.
+#[derive(Debug, PartialEq)]
+enum SaidDown {
+    Said,
+    TimeUp,
+    /// The host or the hub ended meanwhile: the word cannot come any more.
+    NobodyLeft,
+}
+
+impl SaidDown {
+    /// What the person is told of it.
+    fn line(&self, ctx: &Ctx) -> Option<String> {
+        let within = match self {
+            Self::Said => return None,
+            Self::TimeUp => format!(" within {} s", patience(SAID_DOWN).as_secs()),
+            Self::NobodyLeft => String::new(),
+        };
+        let line = format!(
+            "the coordinator is closed, but the host did not confirm it{within}: `agent-fleet ps` \
+             may still list it"
+        );
+        Some(in_fleet(&line, &ctx.cli.instance))
+    }
+}
+
+/// Whether something listens at an address of the hub: one under load is slow, never gone from it.
+fn hub_listens(ctx: &Ctx) -> bool {
+    let hubs = ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url());
+    hubs.split(',').any(|hub| super::listens(hub.trim()))
+}
+
+/// One look of [`until_said_down`]; `event` keeps the id of the `agent.down` once it is found.
+async fn said_down(ctx: &Ctx, down: &Down, event: &mut Option<String>) -> Result<bool> {
+    if event.is_none() {
+        if (state(ctx).await).is_none_or(|s| s.agents.contains_key(&down.agent)) {
+            return Ok(false);
+        }
+        let after = down.after.as_deref();
+        let downs = ctx.client()?.events_of(&["agent.down"], after).await?;
+        *event = downs
+            .into_iter()
+            .find(|e| matches!(&e.body, Body::Known(Known::AgentDown(d)) if d.agent == down.agent))
+            .map(|e| e.id);
+    }
+    match event {
+        Some(id) => Store::open_readonly(&ctx.paths.replica())?.contains(id),
+        None => Ok(false),
+    }
 }
 
 /// The panes `setup` works in, and its record of them.
@@ -539,7 +615,7 @@ impl Panes {
         let Some(mut made) = self.made.pane(role).cloned() else {
             return Ok(());
         };
-        let found = until(PROGRAM_WAIT, async || {
+        let found = until(patience(PROGRAM_WAIT), async || {
             let now = read(&self.mux, &made.pane).await.ok()??;
             match child_named(&now, name) {
                 Some(found) => Some(Some(found)),
@@ -1303,7 +1379,7 @@ impl Pause {
 
 /// Says what the fleet cleans up. Only a question from here on is a chance to stop.
 fn say_cleans() {
-    println!("{}\n", chat::CLEANS);
+    println!("{}\n", chat::cleans());
     ASKED.store(false, Relaxed);
 }
 
@@ -1547,7 +1623,7 @@ async fn hub(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
         panes.start(Role::Hub, home, &[line]).await?;
         panes.note_program(Role::Hub, &exe_name()?).await?;
     }
-    let up = until(HUB_WAIT, async || match state(ctx).await {
+    let up = until(patience(HUB_WAIT), async || match state(ctx).await {
         Some(_) => Some(None),
         None => panes.stopped(Role::Hub).await.map(Some),
     })
@@ -1691,7 +1767,9 @@ async fn record_coordinator(ctx: &Ctx, panes: &mut Panes, program: &str, id: &st
         return Ok(());
     }
     let exe = Program::of(program).map_or(program, |p| p.process);
-    panes.note_opened(ctx, id, exe, PROGRAM_WAIT).await
+    panes
+        .note_opened(ctx, id, exe, patience(PROGRAM_WAIT))
+        .await
 }
 
 /// Why the coordinator waits in this host's spawn queue, when it does. Whichever repository its
@@ -1726,7 +1804,7 @@ fn for_its_role(wait: Duration, open: &str, place: &str) -> String {
 
 /// Waits for the answer to `request`, as long as for one asked now.
 async fn answered(ctx: &Ctx, request: &str) -> Result<()> {
-    let result = until(SPAWN_WAIT, async || {
+    let result = until(patience(SPAWN_WAIT), async || {
         let state = state(ctx).await?;
         state.spawns.get(request).and_then(|s| s.result().cloned())
     })
@@ -1888,7 +1966,7 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
             report_gap().as_secs()
         )));
         let next = async || reported(ctx).await.filter(|ts| *ts > seen);
-        if until(report_gap(), next).await.is_some() {
+        if until(patience(report_gap()), next).await.is_some() {
             reports();
             return Ok(());
         }
@@ -1921,7 +1999,7 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
             }
         }
     }
-    let up = until(REPORT_WAIT, async || {
+    let up = until(patience(REPORT_WAIT), async || {
         if let Some(ts) = reported(ctx).await.filter(|ts| *ts >= since) {
             return Some(Ok(ts));
         }
@@ -1987,7 +2065,7 @@ pub(crate) async fn follow_moved(ctx: &Ctx, from: &str, kind: &str) -> Result<()
     };
     let mux = Mux::herdr(socket);
     let name = Program::of(kind).context("an unknown program")?.process;
-    let found = until(PROGRAM_WAIT, async || {
+    let found = until(patience(PROGRAM_WAIT), async || {
         let listed = herdr_call(&mux, "agent.list", serde_json::json!({}))
             .await
             .ok()?;
@@ -2067,8 +2145,8 @@ fn seat_lets_remove(data: &Path) -> Result<()> {
     }
 }
 
-/// Waits until the host reports `slug`, and says so where it has not yet: one that runs reports a
-/// repository connected just now with its next heartbeat.
+/// Waits until the host reports `slug`, and says so where that takes longer than [`report_look`]:
+/// a host that runs reports a repository connected just now with its next heartbeat.
 async fn served(ctx: &Ctx, slug: &str) {
     let name = ctx.host_name();
     let reported = async || {
@@ -2080,12 +2158,13 @@ async fn served(ctx: &Ctx, slug: &str) {
             .any(|r| r == slug)
             .then_some(())
     };
-    let mut seen = reported().await;
+    let look = report_look();
+    let mut seen = until(look, reported).await;
     if seen.is_none() {
         say(pending(format!(
             "waiting for this computer's host to report {slug}, up to a minute"
         )));
-        seen = until(REPORT_WAIT, reported).await;
+        seen = until(patience(REPORT_WAIT) - look, reported).await;
     }
     match seen {
         // Nothing for a person to do or to know.
@@ -2160,7 +2239,7 @@ async fn coordinator(
             REPORT_WAIT.as_secs()
         )));
         let off = async || (up().await.as_ref() != Some(&id)).then_some(());
-        if until(REPORT_WAIT, off).await.is_none() {
+        if until(patience(REPORT_WAIT), off).await.is_none() {
             return Err(Halt::failed(
                 "no coordinator runs, and the list still names the one from before",
                 "run `agent-fleet setup` again in a few minutes, and look with `agent-fleet ps`",
@@ -2278,7 +2357,7 @@ async fn coordinator(
                     None => {
                         sends = true;
                         run_own_within(
-                            SPAWN_WAIT,
+                            patience(SPAWN_WAIT),
                             ctx,
                             checkout,
                             socket,
@@ -2323,7 +2402,7 @@ async fn coordinator(
                     let exe = Program::of(program).map_or(program, |p| p.process);
                     // A start that failed may have left no agent to wait for.
                     let wait = if spawned.is_ok() {
-                        PROGRAM_WAIT
+                        patience(PROGRAM_WAIT)
                     } else {
                         Duration::ZERO
                     };
@@ -2654,6 +2733,7 @@ async fn steps(
             Err(e) => e,
         });
     }
+    crate::connected::mend(&ctx.cli.instance, &ctx.paths.dir)?;
     std::fs::create_dir_all(&ctx.paths.dir)
         .with_context(|| format!("create {}", ctx.paths.dir.display()))?;
     journal.begin()?;
@@ -3235,10 +3315,11 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                         )));
                     };
                     // Asked before the close: what the host says of it comes after this.
-                    let down = match pane.role == Role::Coordinator
-                        && (host.is_some_and(Proven::alive)
-                            || host_runs(&ctx.paths.dir).unwrap_or(false))
-                    {
+                    let host_lives = || {
+                        host.is_some_and(Proven::alive)
+                            || host_runs(&ctx.paths.dir).unwrap_or(false)
+                    };
+                    let down = match pane.role == Role::Coordinator && host_lives() {
                         true => down_to_come(&ctx, &pane.pane).await,
                         false => None,
                     };
@@ -3258,7 +3339,10 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                     closed = true;
                     say(good(format!("closed the {name}'s pane")));
                     if let Some(down) = down {
-                        until_said_down(&ctx, down).await;
+                        let end = until_said_down(&ctx, &down, host_lives).await;
+                        if let Some(line) = end.line(&ctx) {
+                            say(fyi(line));
+                        }
                     }
                 }
             }
@@ -3368,6 +3452,14 @@ mod tests {
             args.join(" "),
             "agent-fleet setup --agreed services --program claude"
         );
+    }
+
+    /// Longer than the 5 s from the first report of a host that starts to its full one.
+    #[test]
+    fn setup_looks_ten_seconds_for_a_report_before_it_says_that_it_waits() {
+        use super::{REPORT_WAIT, report_look};
+        assert_eq!(report_look().as_secs(), 10);
+        assert_eq!(REPORT_WAIT.as_secs(), 100, "the look included");
     }
 
     /// #2957: plain `agent-fleet setup` asks for the repository first, and still waits.
@@ -3560,6 +3652,104 @@ mod tests {
             )
         );
         assert!(last(false).ends_with("and every worktree."));
+    }
+
+    /// #1901: a hub that fails each request once, and a copy that has the coordinator's end.
+    async fn failing_once(dir: &Path) -> (Ctx, Down) {
+        use axum::response::IntoResponse;
+        let down = Known::AgentDown(crate::event::AgentDown {
+            agent: "agent:h/fleet/coordinator".into(),
+            reason: None,
+            session: None,
+        });
+        let host = crate::event::Actor {
+            kind: crate::event::ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let event = crate::event::Envelope::new(host, "p", down).into_event();
+        let ctx = asking(dir, "http://127.0.0.1:1");
+        let copy = Store::open(&ctx.paths.replica()).unwrap();
+        copy.append(&event).unwrap();
+        let failed = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+            if failed.lock().unwrap().insert(uri.path().to_string()) {
+                let no = axum::Json(json!({"error": "busy"}));
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, no).into_response();
+            }
+            match uri.path() {
+                "/state" => axum::Json(State::default()).into_response(),
+                _ if uri.query().unwrap_or_default().contains("after=") => {
+                    axum::Json(json!([])).into_response()
+                }
+                _ => axum::Json(json!([event])).into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (asking(dir, &hub), to_come())
+    }
+
+    fn asking(dir: &Path, hub: &str) -> Ctx {
+        std::fs::write(dir.join("token"), "tok").unwrap();
+        let args = ["agent-fleet", "--hub", hub, "--instance", "two", "ps"].map(String::from);
+        // Reading the arguments takes more stack in a debug build than a test's thread has.
+        let read = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| clap::Parser::try_parse_from(args).unwrap());
+        Ctx {
+            cli: read.unwrap().join().unwrap(),
+            paths: crate::client::Paths { dir: dir.into() },
+        }
+    }
+
+    /// So long that a wait which does not end by itself is seen.
+    fn to_come() -> Down {
+        Down {
+            agent: "agent:h/fleet/coordinator".into(),
+            after: None,
+            left: Duration::from_secs(3600),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_fails_does_not_end_the_wait_for_the_coordinators_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, down) = failing_once(dir.path()).await;
+        let end = until_said_down(&ctx, &down, || true).await;
+        assert_eq!(end, SaidDown::Said);
+        assert_eq!(end.line(&ctx), None);
+    }
+
+    #[tokio::test]
+    async fn the_wait_ends_at_once_when_the_host_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        // The hub listens and never answers with a state: only the host's end can end the wait.
+        let app = axum::Router::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = asking(
+            dir.path(),
+            &format!("http://{}", listener.local_addr().unwrap()),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let end = until_said_down(&ctx, &to_come(), || false).await;
+        assert_eq!(end, SaidDown::NobodyLeft);
+        assert_eq!(
+            end.line(&ctx).unwrap(),
+            "the coordinator is closed, but the host did not confirm it: \
+             `agent-fleet --instance two ps` may still list it"
+        );
+        let late = SaidDown::TimeUp.line(&ctx).unwrap();
+        assert!(late.contains("did not confirm it within 30 s: `"), "{late}");
+    }
+
+    #[tokio::test]
+    async fn the_wait_ends_at_once_when_the_hub_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing listens on port 1.
+        let ctx = asking(dir.path(), "http://127.0.0.1:1");
+        let end = until_said_down(&ctx, &to_come(), || true).await;
+        assert_eq!(end, SaidDown::NobodyLeft);
     }
 
     #[test]

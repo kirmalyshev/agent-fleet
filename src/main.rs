@@ -30,6 +30,8 @@ mod cli;
 mod client;
 mod cmdline;
 mod comeback;
+mod connected;
+mod connected_since;
 mod context_snapshot;
 mod daemon_log;
 mod decide;
@@ -46,17 +48,24 @@ mod follow;
 mod forge;
 mod freed;
 mod git;
+mod goal_stands;
 mod handoff;
 mod heavy;
 mod held;
+mod held_checkout;
 mod hidden;
 mod hog;
 mod host;
 mod host_loops;
+mod host_start;
 mod hostseal;
 mod hub;
+mod hub_file;
 mod idle;
 mod idle_state;
+mod idle_watch;
+mod idle_work;
+mod issue_list;
 mod job;
 mod kill;
 mod lead_advice;
@@ -66,16 +75,22 @@ mod leftovers;
 mod limits;
 mod load_watch;
 mod lock;
+mod lockowner;
+mod machine_watch;
 mod mask;
 mod merge;
 mod mux;
+mod old_trees;
 mod orphanpr;
 #[cfg(test)]
 mod page_source;
 mod pane;
+mod pane_failures;
 mod pane_input;
+mod pane_keeper;
 mod pane_setup;
 mod pane_shell;
+mod pane_writer;
 mod peers;
 mod per_pr;
 mod platform;
@@ -90,10 +105,12 @@ mod prs;
 mod queued;
 mod quiet;
 mod quota;
+mod quota_pace;
 mod recommend;
 mod red_main;
 mod rejects;
 mod release;
+mod release_wait;
 mod remote_pane;
 mod replay;
 mod repo_scripts;
@@ -107,6 +124,7 @@ mod roles;
 mod room;
 mod rotate;
 mod run_mode;
+mod saved;
 mod scan;
 mod scan_held;
 mod scorecard;
@@ -151,6 +169,7 @@ mod wakes;
 mod watch;
 mod whose;
 mod work_ended;
+mod work_path;
 mod worktree;
 mod writers;
 
@@ -440,9 +459,17 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     let var = |k: &str| std::env::var(k).ok();
                     // A `Stop` with a question and no card is refused: the turn goes on, so no
                     // `turn_end` is written for it.
-                    if let Some(out) =
-                        signal::card_hook(paths, hub, token, &host, &input, var).await
-                    {
+                    let machine = fleet_config::machine_dir(&cli.instance);
+                    let card = signal::card_hook(
+                        paths,
+                        hub,
+                        token,
+                        &host,
+                        machine.as_deref(),
+                        &input,
+                        var,
+                    );
+                    if let Some(out) = card.await {
                         let _ = std::io::Write::write_all(
                             &mut std::io::stdout().lock(),
                             format!("{out}\n").as_bytes(),
@@ -620,6 +647,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     {
         return cli::onboard::chat_skill(&cli.instance, *remove);
     }
+    if let Cmd::PrepareDowngrade { apply } = cli.cmd {
+        let paths = Paths::resolve(&cli.instance)?;
+        let ctx = Ctx { cli, paths };
+        return cli::onboard::prepare_downgrade(&ctx, apply).await;
+    }
     // Before the context: no data dir is made before `setup` changes something.
     if let Cmd::Setup {
         guide: _,
@@ -688,6 +720,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::PrepareDowngrade { .. }
         | Cmd::Rules { .. }
         | Cmd::Release { .. }
         | Cmd::Setup { .. }
@@ -729,6 +762,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             ..
         } => return cli::coordinator_move::claim(&ctx, word).await,
         Cmd::Hub { listen, db, check } => {
+            checkpoint::note_build();
             if *check {
                 let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
                 println!("ok: {} events", hub::check(&db, &ctx.paths.hub_tokens())?);
@@ -775,6 +809,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // Not in `serve`: tests call it in-process, and this sets the process PATH (#634).
             host::init_path().await;
             let host = ctx.host_name();
+            pane_keeper::end_with_a_last_word();
             hub::serve(
                 listen,
                 &db,
@@ -832,10 +867,27 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             stall_min,
             waiting_min,
             stuck_act,
+            check,
         } => {
+            checkpoint::note_build();
+            if *check {
+                // Whoever started it may be gone: it never runs on for good.
+                std::thread::spawn(|| {
+                    std::thread::sleep(update::FOLD_AHEAD_MAX + std::time::Duration::from_secs(60));
+                    std::process::exit(1)
+                });
+                // Read before the log: a refusal that comes later is new to the host's start.
+                let refused = client::verdicts_of(&ctx.paths.spool())?;
+                let refused = refused.into_iter().map(|v| v.id).collect();
+                let events = checkpoint::host::ahead(&ctx.paths.replica(), refused)?;
+                println!("the state of {events} events is saved");
+                return Ok(());
+            }
+            host_start::clock();
             // Before the host hides itself: after that it cannot set its own score (#2216).
             limits::leave("host", &ctx.paths.dir);
             hostseal::adopt();
+            pane_keeper::end_with_a_last_word();
             log_to_file("host", &ctx);
             let config_dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {
@@ -965,6 +1017,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             tick.extend(["coordinator".into(), "tick".into()]);
             let instance = ctx.cli.instance.clone();
             let (client, hub_db) = (ctx.client()?, ctx.paths.hub_db());
+            let (dir, given) = (ctx.paths.dir.clone(), ctx.cli.hub.clone());
+            let named = instance.clone();
+            tokio::spawn(async move {
+                hub_file::keep(&Paths { dir }, &named, given.as_deref(), tokio::time::sleep).await;
+            });
             host_loops::run(cfg, settled, client, hub_db, tick, instance).await?;
         }
         Cmd::Tui { all: false } => cli::ctx::screen(std::slice::from_ref(&ctx), 0).await?,
@@ -998,7 +1055,21 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             match cmd {
                 dev::Cmd::Ls { repo } | dev::Cmd::Clean { repo, .. } => {
                     let clean = matches!(cmd, dev::Cmd::Clean { .. });
-                    let repos = worktree::repos(registered, &s, &host, here, repo.as_deref())?;
+                    let mut repos =
+                        worktree::repos(registered, &s, &host, here.clone(), repo.as_deref())?;
+                    if clean {
+                        let list = Ok(connected::list(&ctx.cli.instance)?);
+                        let ground = connected::Ground::new(list, Default::default());
+                        // A person may clean the one they are in; an agent only stands in it.
+                        let here = here.filter(|_| cli::teardown::person().is_ok());
+                        repos.retain(|(slug, dir)| {
+                            let may = ground.serves(dir) || here.as_ref() == Some(dir);
+                            if !may {
+                                eprintln!("agent-fleet: {slug} is not connected: left as it is");
+                            }
+                            may
+                        });
+                    }
                     let mut out = worktree::run(&ctx, &repos, read.as_ref(), clean).await;
                     if !clean {
                         // In the repository's own line, as `repo ls` says it (#1891).
@@ -1111,10 +1182,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let events = client
                 .events_of(&["agent.usage"], room::cursor(&state, since))
                 .await?;
-            let peaks = scorecard::resources(&events, now, now - since)
-                .into_iter()
-                .map(|r| (r.agent, (r.rss_peak_gb * (1u64 << 30) as f64) as u64))
-                .collect();
+            let peaks = scorecard::peaks(&events, now, since);
             print!("{}", room::render(&room::room(&state, &peaks, now), &state));
         }
         Cmd::Top => print!(
@@ -1505,6 +1573,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 println!("{line}");
             }
             missing.extend(since);
+            // Before the hub as well: with an old file the hub is not found.
+            if let Some((file, host)) = hub_file::old(&ctx.paths).await {
+                let at = format!("{}:{}", ctx.host_name(), ctx.paths.hub_file().display());
+                missing.push(doctor::hub_file_finding(at, &file, &host));
+            }
             let state = match ctx.state().await {
                 Ok(s) => s,
                 Err(e) => {
@@ -1520,6 +1593,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // agent still owns was never recorded as killable (#449).
             let mut state = state;
             state.context = rotate::context_sizes(&state, &ctx.host_name(), &ctx.paths.dir, now);
+            if time.allows(retire::MERGED_HEADS) {
+                retire::count_saved_here(&mut state, &ctx.host_name(), now, &mut time);
+            }
             let heavy = crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| setup::heavy_limits(&d))
                 .transpose()?
@@ -1653,10 +1729,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             ));
             let listed = state.coordinator().is_some();
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
+            f.extend(doctor::host_start_finding(&ctx.host_name(), &ctx.paths.dir));
             f.extend(doctor::free_lead_findings(&lead_watch::offered(
                 &state,
                 crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
             )));
+            f.extend(idle_watch::findings(&state, &ctx.paths.dir));
             let waits = host::comeback_waits(&ctx.paths.dir);
             f.extend(doctor::comeback_findings(waits));
             let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
@@ -1743,6 +1821,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     Utc::now(),
                 );
                 f.extend(doctor::stale_fleet_toml_findings(&c));
+                let held = held_checkout::long_held(&ctx.paths.dir, &c, Utc::now()).await;
+                f.extend(doctor::held_checkout_findings(held));
                 f.extend(merge::rules::held_rule_findings(&c, &d));
                 let installed = std::env::var_os("BUN_INSTALL")
                     .map(std::path::PathBuf::from)
@@ -1808,7 +1888,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let seen: std::collections::HashSet<String> =
                 f.iter().map(|x| x.subject.clone()).collect();
             f.extend(extra.into_iter().filter(|x| !seen.contains(&x.subject)));
-            f.extend(doctor::ownerless_findings(&state, &ctx.host_name()));
+            let host = ctx.host_name();
+            let trees = doctor::ownerless(&state, &host).into_iter();
+            let mut trees = trees.map(|(_, w)| w.state.path.as_str());
+            let others = match worktree::asks_other_fleets(&state, &mut trees) {
+                true => tui::Fleet::other_states(&ctx).await,
+                false => Ok(Vec::new()),
+            };
+            f.extend(doctor::ownerless_findings(&state, &host, &others));
+            f.extend(connected::findings(&ctx.cli.instance, &ctx.paths.dir));
+            f.extend(leftovers::old::findings(&state, &host, &ctx.paths.dir));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
             // the finding says "fleet bug" and offers no kill (#449).
@@ -1930,7 +2019,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             events,
             concurrency,
         } => print!("{}", bench::run(*events, *concurrency).await?),
-        Cmd::Priority { json } => {
+        Cmd::Proposal { .. } => return cli::writes::proposal(&ctx).await,
+        Cmd::Priority {
+            cmd: Some(cli::PriorityCmd::Before { project, before }),
+            ..
+        } => return cli::writes::project_before(&ctx, project, before.as_deref()).await,
+        Cmd::Priority { json, cmd: None } => {
             let state = ctx.state().await?;
             if *json {
                 let v = cli::priority::listed(&state, now);
@@ -1967,6 +2061,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,
+        Cmd::TakeIn { .. } => cli::take_in::run(&ctx).await?,
         Cmd::HandOver { .. } => return cli::handover::run(&ctx).await,
         Cmd::Run {
             heavy,
@@ -2191,7 +2286,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             lead,
             domain,
             clear,
+            leads,
+            no_longer_leads,
         } => {
+            if leads.is_some() || no_longer_leads.is_some() {
+                let (named, ended) = (leads.as_deref(), no_longer_leads.as_deref());
+                return cli::writes::project_lead(&ctx, agent, named, ended, now).await;
+            }
             let id = ctx.role_agent(agent).await?;
             if let (None, false) = (level, clear) {
                 print!("{}", ui::role(&ctx.state().await?, &id, now));
@@ -2383,6 +2484,23 @@ fn ps(pid: u32, columns: &str) -> String {
         .output()
         .expect("ps runs");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Waits until a child just started is seen under `name`: on a Mac `spawn` can return before the
+/// new program's arguments are in place.
+#[cfg(test)]
+#[track_caller]
+fn wait_named(pid: u32, name: &str) {
+    let began = std::time::Instant::now();
+    loop {
+        let seen = crate::platform::glance(pid).map(|g| g.name);
+        if seen.as_deref() == Some(name) {
+            return;
+        }
+        let waited = began.elapsed();
+        assert!(waited.as_secs() < 60, "{pid} is {seen:?}, not {name}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Waits until a killed process is [`gone`]. A loaded machine can take seconds to give it the

@@ -586,10 +586,10 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> SlowConfig) -
         if let Some((reason, on_root)) = waiting(s, owner, id, t) {
             if on_root {
                 waits.push(format!(
-                    "{} ({}): {} — {reason}",
+                    "{} ({}){} — {reason}",
                     task_name(id),
                     crate::agent_id::short(owner),
-                    t.title
+                    t.own_title(id).map_or(String::new(), |x| format!(": {x}"))
                 ));
             }
             continue;
@@ -615,12 +615,12 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> SlowConfig) -
         per.entry(lead).or_default().push((
             ratio,
             format!(
-                "{} {} of {} expected ({}): {}",
+                "{} {} of {} expected ({}){}",
                 task_name(id),
                 crate::ui::ago(now, at),
                 crate::ui::ago(now, now - Duration::seconds(expect as i64)),
                 crate::agent_id::short(owner),
-                t.title
+                t.own_title(id).map_or(String::new(), |x| format!(": {x}"))
             ),
         ));
     }
@@ -1260,6 +1260,7 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                     addressee: None,
                     passes: vec![],
                     merge_yes: None,
+                    builds: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: Some("only a person can clear it".into()),
@@ -2078,6 +2079,7 @@ mod tests {
             "blk",
             mins,
             Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "device unlock".into(),
                 owner: Some("human".into()),
                 unblocks_when: None,
@@ -2172,6 +2174,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2478,6 +2481,7 @@ mod tests {
             2,
             "r",
             Known::BlockerRaised(crate::event::BlockerRaised {
+                agent: None,
                 what: "the disk nobody owns".into(),
                 owner: None,
                 unblocks_when: None,
@@ -2514,6 +2518,7 @@ mod tests {
             2,
             "r",
             Known::BlockerRaised(crate::event::BlockerRaised {
+                agent: None,
                 what: "the build finishing".into(),
                 owner: None,
                 unblocks_when: None,
@@ -2553,6 +2558,7 @@ mod tests {
             2,
             "r",
             Known::BlockerRaised(crate::event::BlockerRaised {
+                agent: None,
                 what: "the product decision".into(),
                 owner: Some(ROOT.into()),
                 unblocks_when: None,
@@ -2842,6 +2848,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2872,6 +2879,7 @@ mod tests {
         let open = OpenPr {
             implementer: Some(WORKER.into()),
             ready: Some(Ready {
+                told: None,
                 sha: "a".repeat(40),
                 worker: WORKER.into(),
                 profile: None,
@@ -3605,6 +3613,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -3822,6 +3831,33 @@ mod tests {
         let s = fold(&log);
         assert!(escalations(&s, "h", at(15), &cfg).is_empty());
         assert!(!s.ask_blocks(s.asks["c2"].ask()));
+        // So is the one for a `since` line the host cannot read (#2968), by its own cause.
+        let mut card = raised(
+            "c3",
+            0,
+            &Step::Raise {
+                to: ROOT.into(),
+                cause: String::new(),
+                question: String::new(),
+                action: String::new(),
+            },
+        );
+        card.body = Body::Known(Known::AskRaised(crate::host::unsure::card("h")));
+        log.push(card);
+        let s = fold(&log);
+        assert!(escalations(&s, "h", at(15), &cfg).is_empty());
+        assert!(!s.ask_blocks(s.asks["c3"].ask()));
+        // And the one about the worktrees from before the fleet. A host of an older version knows
+        // only how the cause begins.
+        let ask = crate::leftovers::old::card(&crate::old_trees::About::Start, "h", &[]);
+        assert!(ask.cause.as_ref().unwrap().starts_with("ownerless@"));
+        let mut card = log.last().unwrap().clone();
+        card.id = "c4".into();
+        card.body = Body::Known(Known::AskRaised(ask));
+        log.push(card);
+        let s = fold(&log);
+        assert!(escalations(&s, "h", at(15), &cfg).is_empty());
+        assert!(!s.ask_blocks(s.asks["c4"].ask()));
     }
 
     #[test]

@@ -32,13 +32,16 @@ pub(crate) static STARTED: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
 /// `git -C dir args`, on the repository at `dir` and no other. It takes no optional lock: a
-/// `status` that refreshed the index would hold the lock an agent's own git may need there.
+/// `status` that refreshed the index would hold the lock an agent's own git may need there. The
+/// maintenance it may start in the background prunes no worktree: that takes the record of one
+/// another git is adding, and the add fails (#2997).
 pub fn command(dir: &Path, args: &[&str]) -> Command {
     #[cfg(test)]
     STARTED.lock().unwrap().push(dir.to_path_buf());
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args);
-    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.arg("-C").arg(dir);
+    cmd.args(["-c", "maintenance.worktree-prune.auto=0"]);
+    cmd.args(args).env("GIT_OPTIONAL_LOCKS", "0");
     by_directory(&mut cmd);
     cmd
 }
@@ -182,6 +185,9 @@ async fn fetch_bounded(dir: &Path) {
         &[
             "-c",
             "core.hooksPath=/dev/null",
+            // Its upkeep would be in the checkout at the look: `upkeep` starts it later (#3159).
+            "-c",
+            "maintenance.auto=false",
             "fetch",
             "--quiet",
             "origin",
@@ -194,18 +200,69 @@ async fn fetch_bounded(dir: &Path) {
     let _ = crate::kill::limited(cmd, CATCH_UP_FETCH).await;
 }
 
+/// Starts the upkeep a fetch starts at its end, and neither waits for it nor ends it. It does
+/// nothing where none is due, or where another holds its lock.
+async fn upkeep(dir: &Path) {
+    // As a fetch: the checkout's own setting can turn it off.
+    let off = ["config", "--type=bool", "--get", "maintenance.auto"];
+    if answer(dir, &off).await.as_deref() == Ok("false") {
+        return;
+    }
+    let run = ["maintenance", "run", "--auto", "--quiet"];
+    let off = ["-c", "core.hooksPath=/dev/null"];
+    // No `--detach`: an older git has none. Nothing waits here either way.
+    let mut cmd = command_async(dir, &[&off[..], &run].concat());
+    scrub_git_env(&mut cmd);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        // Its own group: what ends the host's does not end it half way.
+        .process_group(0);
+    if let Ok(mut child) = cmd.spawn() {
+        tokio::spawn(async move { child.wait().await });
+    }
+}
+
+/// The kinds of what holds a checkout behind (`held_checkout`): each has its own way out.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Cause {
+    /// A process works in it.
+    Process,
+    /// It is on another branch.
+    Branch,
+    /// It has commits of its own.
+    Commits,
+    /// It has uncommitted or untracked files.
+    Changes,
+    Stash,
+    /// A git operation is stopped in it.
+    Stopped,
+    /// A merge gate runs from it.
+    Gate,
+    /// Something that decides it could not be read.
+    Unreadable,
+    /// The pull itself cannot be done as it is.
+    Pull,
+}
+
 /// What `catch_up` did with a checkout.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CaughtUp {
-    /// Not behind, or nothing to say: no script of the repository waits on it.
+    /// Not behind, or no script of the repository waits on it.
     Not,
+    /// git did not say whether it is behind.
+    Unknown,
     Moved {
         from: String,
         to: String,
     },
-    /// Behind `head`, and left there for `why`.
+    /// Behind, and left there for `why`.
     Held {
-        head: String,
+        cause: Cause,
         why: String,
     },
 }
@@ -231,7 +288,22 @@ fn of_another_branch(words: &str, main: &str) -> bool {
 pub(crate) async fn catch_up<F, Fut>(dir: &Path, busy: F) -> CaughtUp
 where
     F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Option<String>>,
+    Fut: std::future::Future<Output = Option<(Cause, String)>>,
+{
+    let mut fetched = Vec::new();
+    let got = pull(dir, busy, &mut fetched).await;
+    // After the look, whichever way it ended (#3159).
+    for at in &fetched {
+        upkeep(at).await;
+    }
+    got
+}
+
+/// `catch_up` up to its upkeep. `fetched`: the folders it fetched in.
+async fn pull<F, Fut>(dir: &Path, busy: F, fetched: &mut Vec<std::path::PathBuf>) -> CaughtUp
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Option<(Cause, String)>>,
 {
     // No hook or monitor of the checkout runs: the config is not the fleet's.
     let ask = |args: &'static [&'static str]| async move {
@@ -244,50 +316,61 @@ where
         answer(dir, &[&off[..], args].concat()).await
     };
     let Ok(branch) = ask(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).await else {
-        return CaughtUp::Not;
+        return CaughtUp::Unknown;
     };
     fetch_bounded(dir).await;
+    fetched.push(dir.to_path_buf());
     let count = |r: Result<String, String>| r.ok().and_then(|n| n.parse::<u64>().ok());
-    if count(ask(&["rev-list", "--count", "HEAD..origin/HEAD"]).await).unwrap_or(0) == 0
-        || ask(&["cat-file", "-e", "origin/HEAD:.agent-fleet"])
-            .await
-            .is_err()
-    {
-        return CaughtUp::Not;
+    match count(ask(&["rev-list", "--count", "HEAD..origin/HEAD"]).await) {
+        Some(0) => return CaughtUp::Not,
+        Some(_) => {}
+        None => return CaughtUp::Unknown,
+    }
+    let scripts = [
+        "ls-tree",
+        "--full-tree",
+        "origin/HEAD",
+        "--",
+        ".agent-fleet",
+    ];
+    match answer(dir, &scripts).await {
+        Ok(none) if none.is_empty() => return CaughtUp::Not,
+        Ok(_) => {}
+        Err(_) => return CaughtUp::Unknown,
     }
     let (Ok(from), Ok(head)) = (
         ask(&["rev-parse", "HEAD"]).await,
         ask(&["rev-parse", "origin/HEAD"]).await,
     ) else {
-        return CaughtUp::Not;
+        return CaughtUp::Unknown;
     };
-    let held = |why: String| CaughtUp::Held {
-        head: head.clone(),
-        why,
-    };
+    let held = |cause: Cause, why: String| CaughtUp::Held { cause, why };
     let on = ask(&["symbolic-ref", "--short", "HEAD"]).await.ok();
     let main = branch.strip_prefix("origin/");
     if on.as_deref() != main {
-        return held("it is not on the default branch".into());
+        return held(Cause::Branch, "it is not on the default branch".into());
     }
     if count(ask(&["rev-list", "--count", "origin/HEAD..HEAD"]).await) != Some(0) {
-        return held("it has commits of its own".into());
+        return held(Cause::Commits, "it has commits of its own".into());
     }
     if ask(&["status", "--porcelain"]).await != Ok(String::new()) {
-        return held("it has uncommitted or untracked changes".into());
+        return held(
+            Cause::Changes,
+            "it has uncommitted or untracked changes".into(),
+        );
     }
     // git has one stash list for all worktrees of a repository, and a fast-forward touches no
     // stash: only one of the default branch, or of no branch it names, holds the pull (#2714).
     // No removal asks this: there every stash is work.
     let Ok(stashes) = ask(&["stash", "list", "--format=%gs"]).await else {
-        return held("its stash list cannot be read".into());
+        return held(Cause::Unreadable, "its stash list cannot be read".into());
     };
     let other = |s: &str| main.is_some_and(|m| of_another_branch(s, m));
     if !stashes.lines().all(other) {
-        return held("it has a stash".into());
+        return held(Cause::Stash, "it has a stash".into());
     }
     let Ok(git_dir) = ask(&["rev-parse", "--absolute-git-dir"]).await else {
-        return held("its git directory cannot be read".into());
+        return held(Cause::Unreadable, "its git directory cannot be read".into());
     };
     const STOPPED: [&str; 6] = [
         "rebase-merge",
@@ -301,12 +384,18 @@ where
         .iter()
         .find(|f| Path::new(&git_dir).join(f).exists())
     {
-        return held(format!("a git operation is stopped in it ({f})"));
+        return held(
+            Cause::Stopped,
+            format!("a git operation is stopped in it ({f})"),
+        );
     }
     // A merge leaves a checked-out submodule at its old commit, which would read as a local
     // change from then on: what it moves to must be there before anything moves.
     let Ok(changes) = ask(&["diff", "--raw", "--no-abbrev", "HEAD", "origin/HEAD"]).await else {
-        return held("what the pull changes cannot be read".into());
+        return held(
+            Cause::Unreadable,
+            "what the pull changes cannot be read".into(),
+        );
     };
     let mut submodules = Vec::new();
     for line in changes.lines() {
@@ -322,36 +411,47 @@ where
             continue;
         }
         if new != "160000" {
-            return held(format!("the pull would remove the submodule {path}"));
+            return held(
+                Cause::Pull,
+                format!("the pull would remove the submodule {path}"),
+            );
         }
         let commit = format!("{sha}^{{commit}}");
         let has = ["cat-file", "-e", commit.as_str()];
         if answer(&at, &has).await.is_err() {
             fetch_bounded(&at).await;
+            fetched.push(at.clone());
             if answer(&at, &has).await.is_err() {
-                return held(format!(
-                    "the submodule {path} has no commit {sha} to move to"
-                ));
+                return held(
+                    Cause::Pull,
+                    format!("the submodule {path} has no commit {sha} to move to"),
+                );
             }
         }
         // The update is a checkout, which overwrites an ignored file without a word.
         match ignored_in_the_way(&at, sha).await {
             Ok(None) => submodules.push(path.to_string()),
             Ok(Some(file)) => {
-                return held(format!(
-                    "the pull would overwrite {path}/{file}, which git ignores"
-                ));
+                return held(
+                    Cause::Pull,
+                    format!("the pull would overwrite {path}/{file}, which git ignores"),
+                );
             }
-            Err(why) => return held(format!("the submodule {path} cannot be read: {why}")),
+            Err(why) => {
+                return held(
+                    Cause::Unreadable,
+                    format!("the submodule {path} cannot be read: {why}"),
+                );
+            }
         }
     }
     // A gate runs its scripts out of the checkout from programs that may stand elsewhere, which
     // `busy` does not see.
     if gate_running(dir).await {
-        return held("a merge gate runs from it".into());
+        return held(Cause::Gate, "a merge gate runs from it".into());
     }
-    if let Some(why) = busy().await {
-        return held(why);
+    if let Some((cause, why)) = busy().await {
+        return held(cause, why);
     }
     let merge = &[
         "merge",
@@ -361,7 +461,7 @@ where
         "origin/HEAD",
     ];
     if let Err(why) = ask(merge).await {
-        return held(format!("git merge --ff-only refused: {why}"));
+        return held(Cause::Pull, format!("git merge --ff-only refused: {why}"));
     }
     if !submodules.is_empty() {
         let off = ["-c", "core.hooksPath=/dev/null"];
@@ -453,6 +553,7 @@ mod tests {
             assert!(out.status.success(), "{args:?}: {out:?}");
         };
         git(&["init", "-q"]);
+        git(&["config", "maintenance.auto", "false"]);
         std::fs::write(dir.join("f"), "one").unwrap();
         git(&["add", "f"]);
         git(&[
@@ -493,6 +594,58 @@ mod tests {
             .output();
         assert!(plain.unwrap().status.success());
         assert_ne!(index(), before);
+    }
+
+    /// #2997: since git 2.54 a fetch or a commit starts a maintenance that prunes worktrees, and
+    /// takes the record of a tree another git is adding. The setting has to reach that child.
+    /// git as it is shows that the child ran; an older one, whose maintenance prunes nothing here,
+    /// proves nothing.
+    #[test]
+    fn the_maintenance_a_fetch_or_commit_starts_leaves_an_add_under_way() {
+        let t = tempfile::tempdir().unwrap();
+        let (origin, clone) = (t.path().join("origin"), t.path().join("clone"));
+        std::fs::create_dir(&origin).unwrap();
+        repo(&origin);
+        let run = |mut cmd: Command| {
+            let out = cmd.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{said}");
+            said
+        };
+        let to = [origin.to_str().unwrap(), clone.to_str().unwrap()];
+        run(command(t.path(), &["clone", "-q", to[0], to[1]]));
+        for (key, value) in [
+            ("maintenance.strategy", "geometric"),
+            ("maintenance.autoDetach", "false"),
+            ("user.name", "t"),
+            ("user.email", "t@example.com"),
+        ] {
+            run(command(&clone, &["config", key, value]));
+        }
+        let as_it_is = |dir: &Path, args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C").arg(dir).args(args);
+            cmd
+        };
+        let begun = crate::treelock::unfinished_add(&clone);
+        run(as_it_is(&clone, &["maintenance", "run", "--auto"]));
+        let prunes = !begun.exists();
+        let commit = ["commit", "-q", "--allow-empty", "-m", "x"];
+        let user = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        for args in [&["fetch", "-q"][..], &commit] {
+            for ours in [true, false] {
+                run(command(&origin, &[&user[..], &commit].concat()));
+                let begun = crate::treelock::unfinished_add(&clone);
+                match ours {
+                    true => run(command(&clone, args)),
+                    false => run(as_it_is(&clone, args)),
+                };
+                assert_eq!(begun.exists(), ours || !prunes, "{args:?}, ours: {ours}");
+            }
+        }
+        // A key git does not know is taken in silence.
+        let unknown = ["-c", "maintenance.no-such-task.auto=0", "rev-parse", "HEAD"];
+        assert_eq!(run(command(&clone, &unknown)), "");
     }
 
     #[test]
@@ -572,7 +725,7 @@ mod tests {
 mod catch_up_tests {
     use super::*;
 
-    fn free() -> std::future::Ready<Option<String>> {
+    fn free() -> std::future::Ready<Option<(Cause, String)>> {
         std::future::ready(None)
     }
 
@@ -597,6 +750,7 @@ mod catch_up_tests {
         let (origin, co) = (d.path().join("origin"), d.path().join("co"));
         std::fs::create_dir(&origin).unwrap();
         git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["config", "maintenance.auto", "false"]);
         let old = commit(&origin, ".agent-fleet/a");
         git(d.path(), &["clone", "-q", "origin", "co"]);
         let new = commit(&origin, ".agent-fleet/b");
@@ -618,6 +772,24 @@ mod catch_up_tests {
         assert_eq!(catch_up(&co, free).await, CaughtUp::Not);
     }
 
+    /// What git does not say is not "not behind": the record of a hold rests on it (#3062).
+    #[tokio::test]
+    async fn a_checkout_git_cannot_answer_about_is_unknown() {
+        let (_d, co, old, _new) = behind();
+        git(&co, &["remote", "set-url", "origin", "/nowhere"]);
+        git(&co, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        assert_eq!(catch_up(&co, free).await, CaughtUp::Unknown);
+        git(&co, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+        assert_eq!(catch_up(&co, free).await, CaughtUp::Unknown);
+        assert_eq!(git(&co, &["rev-parse", "HEAD"]), old);
+        // Behind, and known to have no script that waits on it.
+        let (d, co, _old, _new) = behind();
+        let origin = d.path().join("origin");
+        git(&origin, &["rm", "-rq", ".agent-fleet"]);
+        git(&origin, &["commit", "-qm", "none"]);
+        assert_eq!(catch_up(&co, free).await, CaughtUp::Not);
+    }
+
     /// A checked-out submodule moves with the pull, so the checkout stays clean for the next.
     #[tokio::test]
     async fn a_submodule_moves_with_the_pull() {
@@ -626,6 +798,7 @@ mod catch_up_tests {
         for dir in [&lib, &origin] {
             std::fs::create_dir(dir).unwrap();
             git(dir, &["init", "-q", "-b", "main"]);
+            git(dir, &["config", "maintenance.auto", "false"]);
         }
         commit(&lib, "one");
         let local = ["-c", "protocol.file.allow=always"];
@@ -709,15 +882,21 @@ mod catch_up_tests {
     #[tokio::test]
     async fn anything_local_or_running_holds_the_checkout_where_it_is() {
         type Spoil = fn(&Path);
-        let cases: [(Spoil, &str); 10] = [
+        let cases: [(Spoil, &str, Cause); 10] = [
             (
                 |co| drop(git(co, &["switch", "-qc", "side"])),
                 "default branch",
+                Cause::Branch,
             ),
-            (|co| drop(commit(co, "mine")), "commits of its own"),
+            (
+                |co| drop(commit(co, "mine")),
+                "commits of its own",
+                Cause::Commits,
+            ),
             (
                 |co| std::fs::write(co.join("new"), "x").unwrap(),
                 "untracked",
+                Cause::Changes,
             ),
             (
                 |co| {
@@ -725,22 +904,27 @@ mod catch_up_tests {
                     git(co, &["stash", "-q"]);
                 },
                 "a stash",
+                Cause::Stash,
             ),
             (
                 |co| std::fs::write(co.join(".git/BISECT_LOG"), "").unwrap(),
                 "stopped",
+                Cause::Stopped,
             ),
             (
                 |co| std::fs::write(co.join(".agent-fleet/a"), "mine").unwrap(),
                 "uncommitted",
+                Cause::Changes,
             ),
             (
                 |co| std::fs::create_dir(co.join(".git/rebase-merge")).unwrap(),
                 "(rebase-merge)",
+                Cause::Stopped,
             ),
             (
                 |co| std::fs::create_dir(co.join(".git/rebase-apply")).unwrap(),
                 "(rebase-apply)",
+                Cause::Stopped,
             ),
             (
                 |co| {
@@ -748,17 +932,19 @@ mod catch_up_tests {
                     std::fs::write(co.join(".git/MERGE_HEAD"), head + "\n").unwrap();
                 },
                 "(MERGE_HEAD)",
+                Cause::Stopped,
             ),
-            (|_| {}, "process 7"),
+            (|_| {}, "process 7", Cause::Process),
         ];
-        for (spoil, said) in cases {
-            let (_d, co, _old, new) = behind();
+        for (spoil, said, kind) in cases {
+            let (_d, co, _old, _new) = behind();
             spoil(&co);
             let before = git(&co, &["rev-parse", "HEAD"]);
-            let busy = (said == "process 7").then(|| "process 7 works in it".to_string());
+            let busy = (said == "process 7")
+                .then(|| (Cause::Process, "process 7 works in it".to_string()));
             match catch_up(&co, || std::future::ready(busy.clone())).await {
-                CaughtUp::Held { head, why } => {
-                    assert_eq!(head, new);
+                CaughtUp::Held { cause, why } => {
+                    assert_eq!(cause, kind, "{said}");
                     assert!(why.contains(said), "{said}: {why}");
                 }
                 other => panic!("{said}: {other:?}"),
@@ -787,6 +973,7 @@ mod repo_script_tests {
             git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
         };
         git(&["init", "-q", "-b", "main"]);
+        git(&["config", "maintenance.auto", "false"]);
         git(&[
             "symbolic-ref",
             "refs/remotes/origin/HEAD",

@@ -11,7 +11,8 @@ pub const NAMED: usize = 20;
 pub enum Reason {
     /// `clean` exits non-zero, times out or cannot start.
     Fails,
-    /// `clean` succeeded and `left` still lists something.
+    /// `clean` succeeded and `left` still lists something; or there is a `retire` and no `clean`,
+    /// and `left` lists something (#3183).
     Leftovers,
     /// No `clean` and no `retire`, and something shows it is needed.
     Missing,
@@ -109,6 +110,8 @@ pub fn verdict(reason: Reason, seen: &Seen) -> Option<bool> {
         (Reason::Fails, clean) => Some(matches!(clean, Clean::Failed(_))),
         (Reason::Leftovers, Clean::Ok) => listed,
         (Reason::Leftovers, Clean::Failed(_)) => None,
+        // No `clean` but a `retire`: what `left` lists stays behind for good, so it is told (#3183).
+        (Reason::Leftovers, Clean::None) if seen.has_retire => listed,
         (Reason::Leftovers, Clean::None) => Some(false),
         (Reason::Missing, Clean::None) if !seen.has_retire => {
             if !seen.unreadable.is_empty() {
@@ -134,16 +137,19 @@ pub fn about(repo: &str, host: &str) -> String {
 const RAN: &str = "The fleet ran the repository's own cleanup.";
 
 /// The host writes this into the card and the hub compares the answer with it.
-pub const WRITE: &str = "Have an agent analyse the cleanup";
-/// The label a binary from before #2027 wrote; its yes counts still.
-const WROTE: &str = "Have an agent write the cleanup";
+pub const WRITE: &str = "Have an agent set it up";
+/// The labels of older binaries: a yes to a card that is still open counts.
+const WROTE: [&str; 2] = [
+    "Have an agent analyse the cleanup",
+    "Have an agent write the cleanup",
+];
 
 /// What the coordinator is told to do when this card is answered with a yes: it reads the
 /// question and not the card's context, so the command has to be in what it is sent.
 pub fn order(cause: &str, answer: &str) -> Option<String> {
     let (_, about) = cause.strip_prefix("cleanup:")?.split_once(':')?;
     let (repo, _) = about.split_once('@')?;
-    (answer == WRITE || answer == WROTE).then(|| {
+    (answer == WRITE || WROTE.contains(&answer)).then(|| {
         format!(
             "Run `agent-fleet repo sample {repo} --yes`; if it refuses, tell the operator why. \
              Do not start another agent for this."
@@ -161,10 +167,14 @@ pub struct Card {
 
 pub fn card(reason: Reason, seen: &Seen, host: &str) -> Card {
     let repo = &seen.repo;
-    let (what, why) = match reason {
-        Reason::Fails => ("its cleanup fails", RAN),
-        Reason::Leftovers => ("its cleanup leaves things behind", RAN),
-        Reason::Missing => (
+    let (what, why) = match (reason, &seen.clean) {
+        (Reason::Fails, _) => ("its cleanup fails", RAN),
+        (Reason::Leftovers, Clean::None) => (
+            "things stay there that belong to no worktree",
+            "The fleet looked at what stays behind.",
+        ),
+        (Reason::Leftovers, _) => ("its cleanup leaves things behind", RAN),
+        (Reason::Missing, _) => (
             "the fleet uses no cleanup command there, and things stay",
             "The fleet looked at what stays behind.",
         ),
@@ -183,12 +193,11 @@ pub fn card(reason: Reason, seen: &Seen, host: &str) -> Card {
         context.push(format!("finished tree kept, files unreadable: {tree}"));
     }
     context.push(format!(
-        "On \"{WRITE}\": `agent-fleet repo sample {repo} --yes` starts one of your agents, which \
-         is asked to read and propose first, and to build only what you accept, in a draft pull \
-         request."
+        "{}\nOn \"{WRITE}\": `agent-fleet repo sample {repo} --yes`.",
+        crate::repo_scripts::setup_says(repo)
     ));
     Card {
-        question: format!("{repo} on {host}: {what}. Have an agent analyse it?"),
+        question: format!("{repo} on {host}: {what}. Have an agent set it up?"),
         why: why.into(),
         context: context.join("\n"),
     }
@@ -244,7 +253,21 @@ mod tests {
             of(&seen(Clean::None, some(), false)),
             [Some(false), Some(false), Some(true)]
         );
-        assert_eq!(of(&seen(Clean::None, some(), true))[2], Some(false));
+        assert_eq!(
+            of(&seen(Clean::None, some(), true)),
+            [Some(false), Some(true), Some(false)],
+            "a retire and no clean: what stays behind is a leftover"
+        );
+        assert_eq!(
+            of(&seen(Clean::None, Left::None, true)),
+            [Some(false); 3],
+            "a retire and no clean, nothing listed"
+        );
+        assert_eq!(
+            of(&seen(Clean::None, Left::Unknown, true)),
+            [Some(false), None, Some(false)],
+            "a retire and no clean, left unknown"
+        );
         assert_eq!(
             of(&seen(Clean::Ok, some(), false)),
             [Some(false), Some(true), Some(false)]
@@ -283,6 +306,21 @@ mod tests {
             question.starts_with("o/r on h: its cleanup leaves"),
             "{question}"
         );
+        let kept = card(
+            Reason::Leftovers,
+            &Seen {
+                clean: Clean::None,
+                ..seen.clone()
+            },
+            "h",
+        );
+        assert!(
+            kept.question
+                .starts_with("o/r on h: things stay there that belong to no worktree."),
+            "{}",
+            kept.question
+        );
+        assert_ne!(kept.why, RAN, "no cleanup ran there");
         assert!(context.contains("left: - db_0") && context.contains("and 5 more"));
         assert!(context.contains("agent-fleet repo sample o/r --yes"));
         let cause = cause(Reason::Leftovers, "o/r", "h");
@@ -291,7 +329,9 @@ mod tests {
         let said = order(&cause, WRITE).unwrap();
         assert!(said.starts_with("Run `agent-fleet repo sample o/r --yes`"));
         assert_eq!(order(&cause, "No"), None);
-        assert_eq!(order(&cause, WROTE).unwrap(), said);
+        for old in WROTE {
+            assert_eq!(order(&cause, old).unwrap(), said);
+        }
         assert_eq!(order("sweep:full", WRITE), None);
     }
 }

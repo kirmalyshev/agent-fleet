@@ -4,7 +4,9 @@
 use super::account::{Account, Gate, Quota, Sessions};
 use chrono::{DateTime, Utc};
 
-use super::screen::{Blocking, ProgramScreen, Screen, StateReader, USUAL, prompt_glyph_shows};
+use super::screen::{
+    Blocking, ProgramScreen, Screen, StateReader, USUAL, bottom, prompt_glyph_shows,
+};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 use crate::event::{AgentState, StuckCause};
@@ -21,6 +23,7 @@ pub(super) const PROGRAM: Program = Program {
     queues_input: false,
     takes_in: false,
     token_log: TokenLog::No,
+    conversations: &[],
     compaction: Compaction::Before,
     cache_dir: Some("grok"),
     ends_turn_with: Some(StuckCause::Quota),
@@ -118,7 +121,7 @@ fn limit_line(lines: &[String]) -> bool {
 /// The box an account's limit draws where the input box was: the title, then numbered choices
 /// (`3 (○) Try Again`). What stands between depends on the plan.
 fn limit_box(lines: &[String]) -> bool {
-    let tail = &lines[lines.len().saturating_sub(20)..];
+    let tail = bottom(lines, 20);
     let Some(title) = tail.iter().rposition(|l| marked(l) == Some(LIMIT)) else {
         return false;
     };

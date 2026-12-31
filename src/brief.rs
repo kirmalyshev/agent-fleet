@@ -143,7 +143,9 @@ pub(crate) async fn task_title(state: &State, sp: &Spawn) -> String {
         .as_ref()
         .and_then(|t| state.tasks.get(t))
         .map(|t| t.title.clone())
-        .filter(|t| Some(t) != task.as_ref());
+        .filter(|t| Some(t) != task.as_ref())
+        // A log written before titles were cleaned keeps them as they were.
+        .map(|t| crate::event::clean_title(&t));
     match (title, issue) {
         (Some(t), _) => t,
         (None, Some(i)) => gh_issue(&sp.request.repo, i)
@@ -184,7 +186,7 @@ pub async fn gh_issue(repo: &str, n: u64) -> Result<Issue> {
     let issue = crate::forge::issue(repo, n).await?;
     Ok(Issue {
         repo: repo.to_string(),
-        title: issue.title,
+        title: crate::event::clean_title(&issue.title),
         labels: issue.labels,
     })
 }

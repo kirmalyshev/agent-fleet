@@ -455,10 +455,10 @@ pub(crate) fn dialog_open(screen: &str) -> bool {
     // Only what prose cannot produce counts (#825): the program's footer at the start of a line
     // (maybe behind a box border), or its cursor on a numbered option (any one: it moves). The
     // cursor is the last `❯`/`›` line: a past prompt has the program's input line below it.
-    let tail: Vec<&str> = screen
-        .lines()
+    let lines: Vec<&str> = screen.lines().collect();
+    let tail: Vec<&str> = bottom(&lines, 25)
+        .iter()
         .rev()
-        .take(25)
         .map(|l| l.trim_start_matches([' ', '│', '┃']))
         .collect();
     let footer = tail
@@ -470,9 +470,21 @@ pub(crate) fn dialog_open(screen: &str) -> bool {
         .is_some_and(|rest| {
             let rest = rest.trim_start();
             let n = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-            n > 0 && rest[n..].starts_with(['.', ')'])
+            // A space or the line's end closes the number: `0.1.14` in the input box is none (#3045).
+            n > 0
+                && rest[n..]
+                    .strip_prefix(['.', ')'])
+                    .is_some_and(|after| after.is_empty() || after.starts_with(char::is_whitespace))
         });
     footer || cursor || question_footer(screen)
+}
+
+/// The last `n` rows of `lines`, blank ones at the end not counted: a program may draw its
+/// dialog from the top of a tall pane (#3035).
+pub(super) fn bottom<T: AsRef<str>>(lines: &[T], n: usize) -> &[T] {
+    let blank = |l: &&T| l.as_ref().trim_matches([' ', '│', '┃']).is_empty();
+    let end = lines.len() - lines.iter().rev().take_while(blank).count();
+    &lines[end.saturating_sub(n)..end]
 }
 
 /// How the footer under a question of Claude Code begins, as drawn at any width: a narrow pane
@@ -488,7 +500,7 @@ const QUESTION_FOOTERS: [&str; 5] = [
 
 /// Whether `screen` ends in a whole such footer, folded over up to 4 lines. Only the end: an
 /// answer that quotes one has the input box below it.
-fn question_footer(screen: &str) -> bool {
+pub(crate) fn question_footer(screen: &str) -> bool {
     let last: Vec<&str> = screen
         .lines()
         .rev()
@@ -498,7 +510,7 @@ fn question_footer(screen: &str) -> bool {
         .collect();
     (1..=last.len()).any(|n| {
         let foot: Vec<&str> = last[..n].iter().rev().copied().collect();
-        let foot = foot.join(" ");
+        let foot = foot.join(" ").to_lowercase();
         foot.ends_with(" · esc to cancel") && QUESTION_FOOTERS.iter().any(|f| foot.starts_with(f))
     })
 }
@@ -750,6 +762,21 @@ mod tests {
         }
     }
 
+    /// #3035: a form drawn at the top of a tall pane, blank rows below, its cursor on no number.
+    #[test]
+    fn dialog_open_sees_a_question_above_blank_rows() {
+        for footer in [
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+            "↑/↓ to navigate · Enter to confirm · Esc to cancel",
+        ] {
+            let form = format!(
+                "Which base?\n  1. main\n  2. dev\n❯ Submit\n\n{footer}{}",
+                "\n".repeat(40)
+            );
+            assert!(dialog_open(&form), "{footer}");
+        }
+    }
+
     #[test]
     fn dialog_open_does_not_take_a_quoted_footer() {
         let below = "\n\n────────────\n❯ \n────────────\n  ⏸ manual mode on · ? for shortcuts";
@@ -764,6 +791,36 @@ mod tests {
         // At the very end, but not a whole footer.
         assert!(!dialog_open("⏺ Press esc to cancel"));
         assert!(!dialog_open("↑/↓ to navigate · and more"));
+    }
+
+    /// #3045: a number is a choice only with a space or the line's end after its `.` or `)`.
+    #[test]
+    fn dialog_open_does_not_take_a_version_in_the_box_for_a_choice() {
+        let boxed = |said: &str| {
+            format!(
+                "⏺ Waiting for the release.\n\n────────────\n❯\u{a0}{said}\n────────────\n  ? for shortcuts"
+            )
+        };
+        for said in [
+            "0.1.14 is cut, push PR 1 of #7",
+            "2.0 is live",
+            "1.5 GB",
+            "1)2",
+        ] {
+            assert!(!dialog_open(&boxed(said)), "{said}");
+        }
+        for choice in [
+            "❯ 1. Yes",
+            "❯ 12) Yes",
+            "❯ 1.",
+            "❯ 2)",
+            "› 1.\tYes",
+            "❯ 1.\u{a0}Yes",
+        ] {
+            assert!(dialog_open(choice), "{choice}");
+        }
+        // Not told from a menu without doubt, so still held.
+        assert!(dialog_open(&boxed("1. push it")));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use super::account::{Account, Floor, Floors, Gate, Quota, QuotaProbe, Run, Sessions, ts, ts_str};
-use super::screen::{ProgramScreen, StateReader, USUAL, last_said, plain};
+use super::screen::{ProgramScreen, StateReader, USUAL, plain};
 use super::start::{At, BeforeBrief, Coordinator, SCRATCH, Setup, Start, TREE, WIDE};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
@@ -22,6 +22,7 @@ pub(super) const AGY: Program = Program {
     queues_input: false,
     takes_in: false,
     token_log: TokenLog::No,
+    conversations: &[],
     compaction: Compaction::Before,
     cache_dir: None,
     ends_turn_with: Some(StuckCause::Quota),
@@ -117,10 +118,39 @@ pub(super) const AGY: Program = Program {
     sign_in: None,
 };
 
-/// Its box is a bare `>` row that stays drawn while it works, so the `esc to cancel` footer
-/// refuses it; a `> text` line reads as its own submitted echo.
+/// What agy itself writes in its empty box, as version 1.6.6 shows it when started with
+/// `--mode accept-edits` (#3055). Matched whole: with a word more it is typed text.
+const HINT: &str = "Accept-edits mode: file edits auto-approved (shift+tab to cycle)";
+
+fn is_rule(line: &str) -> bool {
+    line.starts_with(&"─".repeat(10))
+}
+
+/// The row of agy's box in `lines`: the lowest `>` row with a rule right above and right below
+/// it. A draft of more lines has none.
+fn box_row(lines: &[&str]) -> Option<usize> {
+    (1..lines.len().saturating_sub(1)).rev().find(|&i| {
+        lines[i].trim_start().starts_with('>') && is_rule(lines[i - 1]) && is_rule(lines[i + 1])
+    })
+}
+
+/// What was typed in the box at `row`, empty where only agy's own hint stands in it. `None`: it
+/// looks empty with one more rule further down, so it may be a line of a longer draft.
+fn box_text<'a>(lines: &[&'a str], row: usize) -> Option<&'a str> {
+    let text = lines[row].trim().strip_prefix('>')?.trim();
+    if !text.is_empty() && text != HINT {
+        return Some(text);
+    }
+    let lowest = !lines[row + 2..].iter().any(|l| is_rule(l));
+    lowest.then_some("")
+}
+
+/// Its box stays drawn while it works, so the `esc to cancel` footer refuses it. Only an empty
+/// one is meant: a box with text in it takes no brief.
 fn input_box(screen: &str) -> bool {
-    !screen.contains("esc to cancel") && last_said(screen).iter().any(|l| l.trim() == ">")
+    let lines: Vec<&str> = screen.lines().collect();
+    let empty = |row| box_text(&lines, row) == Some("");
+    !screen.contains("esc to cancel") && box_row(&lines).is_some_and(empty)
 }
 
 /// What an agy screen says: its input box (`>` between two rules) with `esc to cancel` in the
@@ -131,13 +161,10 @@ pub(crate) fn agy_screen(screen: &str) -> Option<AgentState> {
         return Some(AgentState::Blocked);
     }
     let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let top = (1..lines.len().saturating_sub(1)).rev().find(|&i| {
-        lines[i].trim_start().starts_with('>') && rule(lines[i - 1]) && rule(lines[i + 1])
-    })?;
-    if lines[top + 2..].iter().any(|l| l.contains("esc to cancel")) {
+    let row = box_row(&lines)?;
+    if lines[row + 2..].iter().any(|l| l.contains("esc to cancel")) {
         Some(AgentState::Working)
-    } else if lines[top].trim() == ">" {
+    } else if box_text(&lines, row) == Some("") {
         Some(AgentState::Idle)
     } else {
         None
@@ -164,18 +191,14 @@ fn asks_permission(screen: &str) -> bool {
         && below
             .iter()
             .any(|l| l.contains("esc to cancel") || l.contains("↑/↓ Navigate"))
-        && !below.iter().any(|l| l.starts_with(&"─".repeat(10)))
+        && !below.iter().any(|l| is_rule(l))
 }
 
-/// agy's box: `>` between two rules, empty or holding what was typed.
+/// What agy's box holds typed, white space dropped.
 fn typed(ansi: &str) -> Option<String> {
     let plain = plain(ansi);
     let lines: Vec<&str> = plain.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let at = (1..lines.len().saturating_sub(1)).rev().find(|&i| {
-        lines[i].trim_start().starts_with('>') && rule(lines[i - 1]) && rule(lines[i + 1])
-    })?;
-    let text = lines[at].trim().trim_start_matches('>');
+    let text = box_text(&lines, box_row(&lines)?)?;
     Some(text.split_whitespace().collect())
 }
 
@@ -639,6 +662,67 @@ mod tests {
         assert_eq!(agy_screen(&said), Some(AgentState::Idle));
     }
 
+    /// The screen of agy 1.6.6 at rest (#3055), its account and tree taken out, its rules cut
+    /// short and its footer closed up.
+    const AT_REST: &str = include_str!("agy_at_rest.txt");
+
+    #[test]
+    fn agy_reads_its_own_hint_as_an_empty_box() {
+        assert_eq!(AT_REST.matches(HINT).count(), 1);
+        let bare = AT_REST.replace(&format!("> {HINT}"), ">");
+        for screen in [AT_REST, &bare] {
+            assert_eq!(agy_screen(screen), Some(AgentState::Idle), "{screen}");
+            assert!(input_box(screen), "{screen}");
+            assert_eq!(typed(screen).as_deref(), Some(""), "{screen}");
+        }
+        let working = AT_REST.replace("? for shortcuts", "esc to cancel");
+        assert_eq!(agy_screen(&working), Some(AgentState::Working));
+        assert!(!input_box(&working));
+    }
+
+    /// #3055: a person's draft is never an empty box, whatever of the hint is in it and on
+    /// however many lines it stands.
+    #[test]
+    fn a_draft_in_agys_box_never_counts_as_empty() {
+        let row = format!("> {HINT}");
+        let one_line = [
+            format!("> {HINT} and more"),
+            format!("> {HINT}."),
+            format!("> see {HINT}"),
+            format!("> > {HINT}"),
+            format!("> {}", HINT.strip_suffix(" (shift+tab to cycle)").unwrap()),
+            format!("> {}", HINT.to_lowercase()),
+            "> a word".into(),
+        ];
+        let rule = "─".repeat(40);
+        let more_lines = [
+            format!("> {HINT}\n  and a second line"),
+            format!("> a first line\n  {HINT}"),
+            format!("> a first line\n> {HINT}"),
+            ">\n  the first line left empty".into(),
+            // Pasted: a box inside the box.
+            format!("> look\n{rule}\n>\n{rule}\n  at this"),
+            format!("> look\n{rule}\n> {HINT}\n{rule}\n  at this"),
+        ];
+        // An older box, still on the screen above the draft.
+        let older = format!("{rule}\n{row}\n{rule}\n{AT_REST}");
+        for draft in one_line.iter().chain(&more_lines) {
+            let above = older.rsplit_once(&row).unwrap();
+            for screen in [
+                AT_REST.replace(&row, draft),
+                format!("{}{draft}{}", above.0, above.1),
+            ] {
+                assert_eq!(agy_screen(&screen), None, "{screen}");
+                assert!(!input_box(&screen), "{screen}");
+                assert_ne!(typed(&screen).as_deref(), Some(""), "{screen}");
+            }
+        }
+        for draft in &one_line {
+            let held: String = draft[1..].split_whitespace().collect();
+            assert_eq!(typed(&AT_REST.replace(&row, draft)), Some(held), "{draft}");
+        }
+    }
+
     #[test]
     fn agy_trusts_its_worktree_and_keeps_the_rest_of_its_settings() {
         let d = tempfile::tempdir().unwrap();
@@ -828,6 +912,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         let tree = d.path().join("tree");
         git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "maintenance.auto", "false"]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
         git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap()]);
         (d, tree)
@@ -1104,6 +1189,7 @@ mod tests {
     fn a_persons_own_checkout_gets_no_hook() {
         let d = tempfile::tempdir().unwrap();
         git(d.path(), &["init", "-q"]);
+        git(d.path(), &["config", "maintenance.auto", "false"]);
         guard(d.path(), &unset(&d), &seen(&d), None).unwrap();
         assert!(!d.path().join(".agents").exists());
     }

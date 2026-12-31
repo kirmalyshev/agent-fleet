@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use crate::program::start::{SCRATCH, TREE, WIDE as MARK};
 
 use super::hook::{
-    Hash, SHELLS, WRAPPERS, base, comment_starts, reading, resolved, ssh_line, stripped,
+    Hash, SHELLS, WRAPPERS, base, comment_starts, has_own, launched, reading, resolved, ssh_line,
+    stripped,
 };
 
 /// Runs git in a folder. The caller passes it in: `git` uses this module, not the other way.
@@ -520,6 +521,8 @@ impl<'a> Judge<'a> {
                 }
             } else if first == "eval" {
                 self.collect(&w[1..].join(" "), depth + 1);
+            } else if let Some(line) = launched(w) {
+                self.collect(&line, depth + 1);
             }
         }
         for inner in &r.inner {
@@ -567,12 +570,23 @@ impl<'a> Judge<'a> {
         let Some(first) = w.first().map(|s| base(s)) else {
             return Ok(());
         };
+        // A command of ours runs it as a program of its own: it moves no folder of this line.
+        let own = has_own(wrappers);
         match first {
+            "cd" | "pushd" | "popd" if own => {}
             "cd" | "pushd" => at.cwd = self.cd(&w[1..], at),
             "popd" => at.cwd = None,
             f if DELETERS.contains(&f) => self.delete(w, &here)?,
             "find" => self.find(w, depth, &here)?,
             "rsync" => self.rsync(w, &here)?,
+            // It may still run, or not have run yet, when the line goes on.
+            "git" if own => {
+                let mut branch = at.branch.clone();
+                self.git(w, &here, &mut branch)?;
+                if branch != at.branch {
+                    at.branch = Some(None);
+                }
+            }
             "git" => self.git(w, &here, &mut at.branch)?,
             "gh" => self.gh(w)?,
             "eval" => self.line(&w[1..].join(" "), depth + 1, here)?,
@@ -589,6 +603,7 @@ impl<'a> Judge<'a> {
                     self.line(s, depth + 1, here)?;
                 }
             }
+            _ if let Some(line) = launched(w) => self.line(&line, depth + 1, here)?,
             _ => {}
         }
         Ok(())
@@ -598,7 +613,7 @@ impl<'a> Judge<'a> {
     fn wrapped(&self, wrappers: &[String], words: &[String], at: &mut At) -> Judged {
         let (mut by, mut args) = ("", wrappers.iter());
         while let Some(a) = args.next() {
-            if WRAPPERS.contains(&base(a)) {
+            if WRAPPERS.contains(&base(a)) || base(a) == "agent-fleet" {
                 by = base(a);
                 continue;
             }
@@ -1515,6 +1530,44 @@ mod tests {
                 "find \"$TMPDIR\" -mtime +1 -exec rm {} +",
                 "rsync -a --delete sub/ \"$TMPDIR/copy/\"",
                 "rsync -a sub/ {other}/",
+            ],
+        );
+    }
+
+    #[test]
+    fn the_words_behind_a_command_of_ours_are_judged() {
+        use crate::kill::hook::tests::each_way;
+        let ways =
+            |runs: &[&str]| -> Vec<String> { runs.iter().flat_map(|r| each_way(r)).collect() };
+        let refused = ways(&[
+            "rm -rf {other}",
+            "find {other} -delete",
+            "rsync -a --delete sub/ {other}/",
+            "git push --force origin work",
+            "git push origin trunk",
+            "git -C {other} reset --hard",
+            "gh pr merge 1",
+        ]);
+        let passes = ways(&[
+            "cargo test",
+            "bun run dev",
+            "rm -rf x",
+            "git push origin work",
+        ]);
+        fn strs(lines: &[String]) -> Vec<&str> {
+            lines.iter().map(String::as_str).collect()
+        }
+        rig().holds(&strs(&refused), &strs(&passes));
+        // It moves neither the folder nor, for certain, the branch of what follows.
+        rig().holds(
+            &[
+                "cd {other}; agent-fleet run --detach cd $CLAUDE_PROJECT_DIR; rm -rf sub",
+                "git switch trunk; agent-fleet run --detach -- git switch work; git push",
+            ],
+            &[
+                "agent-fleet run --detach -- cd {other}; rm -rf sub",
+                "agent-fleet tell x INFO - rm -rf {other}",
+                "agent-fleet tell x INFO - 'git push --force'",
             ],
         );
     }

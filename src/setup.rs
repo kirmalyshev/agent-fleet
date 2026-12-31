@@ -426,6 +426,37 @@ pub fn missing_grok_block(dir: &Path, found: &[&str]) -> Option<String> {
     Some(block.join("\n").trim_end().to_string())
 }
 
+/// The `[classes]` of a new `fleet.toml`, `text` (#2823): Claude Code's three models, and beside
+/// the medium one whatever else the default rule gives implementer work to. None where the file
+/// lacks one of the three. Nothing until `on`: an older binary refuses the table
+/// (`writers::WRITERS_ON`).
+fn classes_toml(text: &str, on: bool) -> String {
+    let Ok(cfg) = toml::from_str::<toml::Table>(text) else {
+        return String::new();
+    };
+    let has = |p: &str| cfg.get("profiles").and_then(|t| t.get(p)).is_some();
+    let (strong, medium, cheap) = ("opus", "sonnet", "haiku");
+    if !on || ![strong, medium, cheap].iter().all(|p| has(p)) {
+        return String::new();
+    }
+    let rules = cfg.get("rules").and_then(|r| r.as_array());
+    let plain = (rules.into_iter().flatten())
+        .find(|r| r.get("match").is_none() && r.get("repos").is_none());
+    let beside = (plain.and_then(|r| r.get("profile")?.as_array()))
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str())
+        .filter(|p| ![strong, medium, cheap].contains(p));
+    let medium: Vec<String> = std::iter::once(medium)
+        .chain(beside)
+        .map(|p| format!("\"{p}\""))
+        .collect();
+    format!(
+        "\n# A model by role: see above.\n[classes]\nstrong = [\"{strong}\"]\nmedium = [{}]\ncheap = [\"{cheap}\"]\n",
+        medium.join(", ")
+    )
+}
+
 /// Writes `fleet.toml`, `brief.md`, `coordinator.md` and `rules.md` into `dir`, each only if it
 /// does not exist yet.
 /// Returns each file and whether it was written.
@@ -433,7 +464,11 @@ pub fn init(dir: &Path, found: &[&str]) -> Result<Vec<(PathBuf, bool)>> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mut out = Vec::new();
     for (name, body) in [
-        ("fleet.toml", fleet_toml(found)),
+        ("fleet.toml", {
+            let text = fleet_toml(found);
+            let classes = classes_toml(&text, crate::writers::WRITERS_ON);
+            text + &classes
+        }),
         ("brief.md", BRIEF.to_string()),
         ("coordinator.md", COORDINATOR.to_string()),
         (crate::roles::RULES, crate::roles::RULES_START.to_string()),
@@ -1072,6 +1107,9 @@ pub fn lean_args(cfg_dir: &Path) -> Result<Vec<String>> {
     crate::lean::root_args(&cfg_dir.join("lean"), &keep).context("lean start")
 }
 
+/// The program a rotation starts the fresh coordinator on.
+pub(crate) const ROTATES_TO: &str = "claude";
+
 /// Claude takes the prompt by file, including for a rotation. In a pane, herdr types the
 /// command into a shell, so `opening` must be one line.
 pub fn claude_argv(
@@ -1100,11 +1138,11 @@ pub fn claude_argv(
     args.extend(["--".into(), opening.into()]);
     let mut argv: Vec<String> = match pane {
         Some((p, name)) => [
-            "herdr", "agent", "start", name, "--kind", "claude", "--pane", p, "--",
+            "herdr", "agent", "start", name, "--kind", ROTATES_TO, "--pane", p, "--",
         ]
         .map(String::from)
         .into(),
-        None => vec!["claude".into()],
+        None => vec![ROTATES_TO.into()],
     };
     argv.extend(args);
     argv
@@ -1737,6 +1775,23 @@ digest_sec = 0
         assert!(last.0.is_empty(), "the default rule has no match");
         assert_eq!(words(&last.1), ["devin", "sonnet", "haiku"]);
         assert_eq!(rules.iter().filter(|(m, _)| m.is_empty()).count(), 1);
+    }
+
+    /// #2823: the classes of a new file name only profiles it has, and nothing while off.
+    #[test]
+    fn the_classes_of_a_new_fleet_toml_load_with_it() {
+        for found in [&[][..], &["claude"], &["claude", "devin", "codex"]] {
+            let text = fleet_toml(found);
+            assert_eq!(classes_toml(&text, false), "");
+            let cfg = parsed(&(text.clone() + &classes_toml(&text, true)));
+            assert_eq!(cfg.classes.len(), 3, "{found:?}");
+            for names in cfg.classes.values() {
+                for n in names {
+                    assert!(cfg.profiles.contains_key(n), "{found:?} {n}");
+                }
+            }
+        }
+        assert_eq!(classes_toml(&fleet_toml(&["codex"]), true), "");
     }
 
     #[test]

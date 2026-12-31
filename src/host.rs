@@ -10,13 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
+use crate::checkpoint::host::Kept;
 use crate::client::{Client, Refused, Sent};
 use crate::event::HostProgram;
 use crate::event::*;
@@ -30,12 +31,14 @@ use crate::store::{Standing, Store, UnknownCursor};
 
 mod behind_restart;
 mod comeback;
-pub(crate) use comeback::{waits as comeback_waits, would_come_back_now};
+pub(crate) use comeback::{still_coming, waits as comeback_waits, would_come_back_now};
 mod delivery;
 mod disk;
+pub(crate) use disk::Freeing;
 mod failures;
 mod files;
 mod force;
+pub(crate) mod gate_green;
 pub(crate) mod handover;
 mod late;
 pub(crate) mod orphans;
@@ -53,6 +56,8 @@ mod succession;
 pub(crate) use succession::FINISH_HOLDS;
 mod tokens;
 mod typing;
+pub(crate) mod unsure;
+mod vacancy;
 
 pub(crate) use delivery::*;
 use disk::*;
@@ -127,37 +132,25 @@ impl Config {
 #[derive(Clone, Default)]
 pub(crate) struct View {
     /// The share of the log the loops' dedupe scans read (`dedupe_worthy`'s kinds), in
-    /// arrival order, capped at `VIEW_EVENTS_MAX`. The whole log is in the replica; holding
+    /// arrival order, capped at `EVENTS_MAX`. The whole log is in the replica; holding
     /// all of it here is what grew the host without bound (#228).
     pub(crate) events: Vec<Event>,
     pub(crate) state: State,
-    /// The refusals recorded when this view was folded.
-    refused: usize,
+    /// The ids of the refusals recorded when this view was folded, in the order of their file.
+    refused: Vec<String>,
 }
-
-/// The most events `View.events` holds. Its scans dedupe over an episode, a report's life or
-/// `orphanpr::RETELL` and this fleet's mail is hundreds of events a day, so the tail still
-/// reaches weeks back — while a hard cap is what bounds the host's RSS (#228).
-const VIEW_EVENTS_MAX: usize = if cfg!(test) { 64 } else { 32_768 };
 
 /// Rows `view` reads and folds at a time (#1245).
 const VIEW_PAGE: usize = if cfg!(test) { 1_000 } else { 10_000 };
 
-/// What the dedupe scans keep from the log (`View.events`): `msg.sent` and `msg.delivered`
-/// (`unsent`, `stuck`'s escalation index), `agent.renamed` (`adopt::serve`), `agent.up` /
-/// `agent.state` sightings of `working` (`reached_working`), `agent.signal` `prompt`
-/// (`Host::took_turn`) and `turn_end` (`stuck::account_resumes`). The rest — health, usage,
-/// other signals — is the bulk of the log and none of the scans'.
-fn dedupe_worthy(e: &Event) -> bool {
-    match &e.body {
-        Body::Known(Known::MsgSent(_) | Known::MsgDelivered(_) | Known::AgentRenamed(_)) => true,
-        Body::Known(Known::AgentState(d)) => d.state == AgentState::Working,
-        Body::Known(Known::AgentUp(u)) => u.state == AgentState::Working,
-        Body::Known(Known::AgentSeen(u)) => u.state == AgentState::Working,
-        // A program's own `prompt` proves a ring started its turn (#349).
-        Body::Known(Known::AgentSignal(d)) => matches!(d.signal.as_str(), "prompt" | "turn_end"),
-        _ => false,
-    }
+/// Whether a view that knew the refusals `before` holds nothing of those `now` has beside them
+/// (#3019): none has a row in `replica`, or the hub accepted it. A row marked refused may have
+/// been folded before. Any doubt is a no: a list that does not go on from `before`, a failed read.
+fn left_out(replica: &Store, before: &[String], now: &[String]) -> bool {
+    now.strip_prefix(before).is_some_and(|new| {
+        new.iter()
+            .all(|id| matches!(replica.standing_of(id), Ok(None | Some(Standing::Accepted))))
+    })
 }
 
 /// What the instances on this machine say, for the idle-tree proof: the others' states and
@@ -230,6 +223,9 @@ pub(crate) struct RefusedAdoption {
     pub(crate) at: DateTime<Utc>,
 }
 
+/// A record of a detached job: its leader's pid and start, and the agent it names.
+type DetachedKey = (u32, DateTime<Utc>, String);
+
 pub(crate) struct Host {
     pub(crate) cfg: Config,
     pub(crate) client: Client,
@@ -253,6 +249,8 @@ pub(crate) struct Host {
     /// a report is applied whole before the next one moves a pane (#535).
     panes: PaneStore,
     refused_adoptions: Mutex<BTreeMap<String, RefusedAdoption>>,
+    /// When each `proc.detached` of this host came in live, by this host's clock (#3083).
+    detached_seen: Mutex<HashMap<DetachedKey, DateTime<Utc>>>,
     /// Agent id → the herdr session it last ran (`sessions.json` in the data dir), so a pane
     /// herdr restores unnamed on that session is the agent again (#404).
     sessions: Mutex<BTreeMap<String, Session>>,
@@ -272,6 +270,8 @@ pub(crate) struct Host {
     pub(crate) probe: crate::sweep::Prober,
     /// What a dead tree's retire asks instead of `real_probe`: set by a test only (#2875).
     pub(crate) dead_probe: std::sync::OnceLock<crate::sweep::Prober>,
+    /// The looks at docker of the cleanup's pass (#2882).
+    pub(crate) containers: crate::retire::containers::Looks,
     /// Reads the other instances on this machine, for the idle-tree proof; a test has none.
     pub(crate) others: OthersReader,
     /// The uploaded files not here yet (`files::Fetch`).
@@ -340,10 +340,16 @@ pub(crate) struct Host {
     ran: Mutex<ran::Ran>,
     /// The battery as `battery::watch_loop` last read it (#2472).
     pub(crate) power: Mutex<Option<crate::platform::Power>>,
+    /// What the sweep and the machine watch know of each other's word on a full disk (#3161).
+    pub(crate) freeing: Mutex<Freeing>,
     /// Held over each read and write of `mux-up.json` (`comeback.rs`).
     comeback_file: Mutex<()>,
     /// Set while one look of the return is at work.
     comeback_busy: std::sync::atomic::AtomicBool,
+    /// Held while a try to start a coordinator where there is none runs (#3163).
+    vacancy_try: Arc<tokio::sync::Mutex<()>>,
+    /// One look at that card at a time: a pass and the end of a try each take one.
+    vacancy_said: tokio::sync::Mutex<()>,
     /// When the list's open entries were last looked at.
     comeback_looked: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     /// The ids of the blockers the log resolved: the list of those to come back drops them.
@@ -353,9 +359,14 @@ pub(crate) struct Host {
     /// Test: how often the panes are re-read, when not `presence`'s own interval.
     #[cfg(test)]
     pub(crate) slow_reread: Mutex<Option<Duration>>,
+    /// A test keeps a new coordinator from having been up long enough: how many looks saw it.
+    #[cfg(test)]
+    pub(crate) stay_held: Mutex<Option<usize>>,
     /// Events folded into the view so far (#1245): the start's fold watchdog reads it, so a
     /// long fold that moves is never taken for a hang.
     folded: std::sync::atomic::AtomicU64,
+    /// How long this start took, by its parts (#3019).
+    pub(crate) start: crate::host_start::Start,
     versions: Versions,
     /// Failed spawn answers this process owes, keyed by request: the retry state every reject
     /// writer checks before publishing again.
@@ -508,6 +519,7 @@ async fn stop_scratch(view: Arc<View>, host: String, them: Vec<scan::Leftover>) 
 /// A hold or queue seat on the wire, pinned to its process attempt.
 fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
     ResourceHold {
+        agent: None,
         host: host.to_string(),
         resource: resource.to_string(),
         pid: h.pid(),
@@ -574,7 +586,7 @@ fn unmanaged_wire(
 }
 
 /// How often the host samples agents' processes and the worktrees.
-pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(300);
+pub(crate) const SCAN_EVERY: Duration = scan::EVERY;
 /// How often the limits are looked at, and how often they are set anew though nothing changed.
 const LIMITS_EVERY: Duration = Duration::from_secs(2);
 const LIMITS_AGAIN: Duration = Duration::from_secs(30);
@@ -743,6 +755,7 @@ impl Host {
             scanned_at: Mutex::default(),
             panes: PaneStore::default(),
             refused_adoptions: Mutex::default(),
+            detached_seen: Mutex::default(),
             sessions,
             next_epoch: AtomicU64::new(1),
             next_report: AtomicU64::new(1),
@@ -760,6 +773,7 @@ impl Host {
                 crate::sweep::real_probe
             },
             dead_probe: Default::default(),
+            containers: Default::default(),
             others: if cfg!(test) {
                 |_| Box::pin(async { (Ok(Vec::new()), Ok(Default::default()), Ok(Vec::new())) })
             } else {
@@ -768,7 +782,7 @@ impl Host {
                         let own = crate::scan::real(&dir.to_string_lossy());
                         let others = crate::cli::ctx::other_instances(Some(own)).await;
                         // The host's own instance is among the listed ones.
-                        let connected = crate::cli::ctx::connected("default");
+                        let connected = crate::connected::list("default");
                         (others, crate::cli::ctx::attributions(&dir), connected)
                     })
                 }
@@ -780,6 +794,7 @@ impl Host {
             restarts,
             force_said: Default::default(),
             power: Mutex::default(),
+            freeing: Mutex::default(),
             programs_started: Mutex::default(),
             proofs: Default::default(),
             parked: Mutex::default(),
@@ -815,12 +830,17 @@ impl Host {
             ran,
             comeback_file: Mutex::default(),
             comeback_busy: Default::default(),
+            vacancy_try: Default::default(),
+            vacancy_said: Default::default(),
             comeback_looked: Default::default(),
             resolved: Mutex::default(),
             up_since: chrono::Utc::now(),
             #[cfg(test)]
             slow_reread: Mutex::default(),
+            #[cfg(test)]
+            stay_held: Mutex::default(),
             folded: Default::default(),
+            start: crate::host_start::Start::default(),
             versions: Default::default(),
             rejects: Mutex::default(),
             noted: Mutex::default(),
@@ -995,50 +1015,55 @@ impl Host {
         self.stream.lock().unwrap().is_some()
     }
 
+    /// A test's hub, there or away.
+    #[cfg(test)]
+    pub(crate) fn pretend_hub(&self, there: bool) {
+        *self.stream.lock().unwrap() = there.then(Instant::now);
+    }
+
     /// The replica as one (events, state) snapshot. The first call folds the whole log; each
     /// later call reads only the rows that arrived since — the loops never scan the table again.
     pub(crate) fn view(&self) -> Result<Arc<View>> {
         let mut cur = self.view.lock().unwrap();
-        let refused = {
-            let replica = self.replica.lock().unwrap();
-            // A refused row may already be folded: start over without it. Counted, not taken
-            // from `apply_verdicts`: a CLI on this machine may have marked the row first, and
-            // the change is reported to one of them only (#1225).
-            // ponytail: reads every verdict each call; the file only grows on a refusal.
-            let refused = self.client.verdicts()?.len();
-            for v in self.client.apply_verdicts(&replica)? {
-                if v.status == 400 && self.versions.host_is_newer(&v.why) {
-                    continue;
-                }
-                eprintln!(
-                    "agent-fleet host: the hub refused {} ({} {}); dropped from this host's state",
-                    v.id, v.status, v.why
-                );
-            }
-            refused
+        self.start.begin(|| self.saved_view(&mut cur));
+        // Read before they are marked: one that comes in between is new at the next look.
+        let refused: Vec<String> = (self.client.verdicts()?.into_iter())
+            .map(|v| v.id)
+            .collect();
+        let anew = || View {
+            refused: refused.clone(),
+            ..View::default()
         };
-        if refused != cur.refused {
-            *cur = Arc::new(View {
-                refused,
-                ..View::default()
-            });
-        }
         // In pages (#1245): a first fold of a million rows never reads them all before it
         // folds one, so `folded` moves from the first page on, and the replica's lock is
         // free between pages for a `publish`.
         let mut next: Option<View> = None;
         loop {
-            let last = next.as_ref().unwrap_or(&cur).state.last.clone();
             let page = {
                 let replica = self.replica.lock().unwrap();
+                // Under the lock of the read, before each: no refused row is folded, also one
+                // that a `publish` puts in after its refusal was written.
+                self.mark_refused(&replica)?;
+                if next.is_none() && refused != cur.refused {
+                    next = Some(if left_out(&replica, &cur.refused, &refused) {
+                        View {
+                            refused: refused.clone(),
+                            ..(**cur).clone()
+                        }
+                    } else {
+                        // A view with nothing in it has nothing to fold again.
+                        if cur.state.last.is_some() {
+                            self.start.again("an event in the state was refused since");
+                        }
+                        anew()
+                    });
+                }
+                let last = next.as_ref().unwrap_or(&cur).state.last.clone();
                 match replica.after(last.as_deref(), VIEW_PAGE) {
                     Ok(page) => page,
                     // The replica was replaced under this connection: fold its new log from scratch.
                     Err(err) if err.downcast_ref::<UnknownCursor>().is_some() => {
-                        next = Some(View {
-                            refused,
-                            ..View::default()
-                        });
+                        next = Some(anew());
                         replica.after(None, VIEW_PAGE)?
                     }
                     Err(err) => return Err(err),
@@ -1051,18 +1076,13 @@ impl Host {
             let n = next.get_or_insert_with(|| (**cur).clone());
             for e in page {
                 n.state.apply(&e);
-                if let (Body::Known(Known::BlockerResolved(_)), Some(re)) = (&e.body, &e.re) {
-                    self.resolved.lock().unwrap().insert(re.clone());
-                }
+                crate::checkpoint::host::note(&e, &mut n.events, |id| {
+                    self.resolved.lock().unwrap().insert(id);
+                });
                 self.folded
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if dedupe_worthy(&e) {
-                    n.events.push(e);
-                }
             }
-            if n.events.len() > VIEW_EVENTS_MAX {
-                n.events.drain(..n.events.len() - VIEW_EVENTS_MAX);
-            }
+            crate::checkpoint::host::trim(&mut n.events);
             if !full {
                 break;
             }
@@ -1074,6 +1094,57 @@ impl Host {
             *cur = Arc::new(n);
         }
         Ok(cur.clone())
+    }
+
+    /// The first look of a start goes on from the state this build saved (#3019), as if this host
+    /// had folded it itself: the look then drops what was refused since. The error says why there
+    /// is none, and the whole log is folded.
+    fn saved_view(&self, cur: &mut Arc<View>) -> Result<()> {
+        let (state, kept) = crate::checkpoint::host::saved(&self.replica.lock().unwrap())?;
+        if state.unknown > 0 {
+            self.versions.hub_is_newer();
+        }
+        self.resolved.lock().unwrap().extend(kept.resolved);
+        *cur = Arc::new(View {
+            events: kept.events,
+            state,
+            refused: kept.refused,
+        });
+        Ok(())
+    }
+
+    /// Saves the state for the next start of this build.
+    fn save_view(&self) -> Result<()> {
+        let view = self.view()?;
+        let kept = Kept {
+            events: view.events.clone(),
+            resolved: self.resolved.lock().unwrap().iter().cloned().collect(),
+            refused: view.refused.clone(),
+        };
+        let (file, seq) = {
+            let replica = self.replica.lock().unwrap();
+            let last = view.state.last.as_deref().context("an empty log")?;
+            let seq = replica.seq_of(last)?.context("the log is another now")?;
+            let file = crate::checkpoint::host::file_of(&replica);
+            (file.context("a log with no file")?, seq)
+        };
+        crate::checkpoint::host::keep(&file, seq, view.state.clone(), kept)
+    }
+
+    /// Marks what the hub refused in `replica`, and says so once. A CLI on this machine may have
+    /// marked a row first, and the change is reported to one of them only (#1225).
+    // ponytail: reads every verdict each call; the file only grows on a refusal.
+    fn mark_refused(&self, replica: &Store) -> Result<()> {
+        for v in self.client.apply_verdicts(replica)? {
+            if v.status == 400 && self.versions.host_is_newer(&v.why) {
+                continue;
+            }
+            eprintln!(
+                "agent-fleet host: the hub refused {} ({} {}); dropped from this host's state",
+                v.id, v.status, v.why
+            );
+        }
+        Ok(())
     }
 
     fn stats(&self) -> HostStats {
@@ -1363,7 +1434,7 @@ impl Host {
     }
 
     /// The volume whose free space `host.health` reports: the worktrees' own, else the data dir's.
-    fn worktree_volume(&self) -> PathBuf {
+    pub(crate) fn worktree_volume(&self) -> PathBuf {
         crate::scan::herdr_worktrees()
             .and_then(|p| p.ancestors().find(|a| a.exists()).map(Path::to_path_buf))
             .unwrap_or_else(|| self.cfg.data_dir.clone())
@@ -1632,7 +1703,10 @@ impl Host {
                         eprintln!("agent-fleet host: {line}");
                     }
                     match self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps, &mut vanished).await {
-                        Ok(()) => self.recovered(Counted::Herdr, "scan"),
+                        Ok(()) => {
+                            self.start.first(&self.cfg.data_dir, crate::host_start::First::Trees);
+                            self.recovered(Counted::Herdr, "scan");
+                        }
                         Err(err) => {
                             let what = "The scan of the panes and worktrees failed. It runs again.";
                             self.failed(Counted::Herdr, "scan", what);
@@ -1653,6 +1727,43 @@ impl Host {
         }
     }
 
+    /// Which worktrees are the fleet's to act on by itself, read now (#3060).
+    pub(crate) fn ground(&self, state: &State) -> crate::connected::Ground {
+        #[cfg(not(test))]
+        let list = crate::connected_since::named("default");
+        #[cfg(test)]
+        let Some(list) = crate::connected::tests::pretended() else {
+            return crate::connected::Ground::every();
+        };
+        #[cfg(test)]
+        let list = list.map(|all| all.into_iter().map(|at| (None, at)).collect::<Vec<_>>());
+        // And this host's own, a flag with no name for its repository too.
+        let list = list.and_then(|mut all| {
+            let own = self.cfg.checkouts_now()?;
+            let named = |at: &PathBuf| own.values().any(|o| o == at);
+            let flags = self.cfg.repos.iter().map(PathBuf::from);
+            all.extend(flags.filter(|at| !named(at)).map(|at| (None, at)));
+            all.extend(crate::connected_since::with_names(own));
+            Ok(all)
+        });
+        // Before any pass uses it: none sees a project connected and not noted.
+        #[cfg(not(test))]
+        let list = list.map(|all| crate::connected::noted(all, &self.cfg.data_dir));
+        #[cfg(test)]
+        let list = list.map(|all| all.into_iter().map(|(_, at)| at).collect());
+        let here = (state.spawns.values()).filter(|s| s.request.host == self.cfg.host);
+        let spawned = here.filter_map(|s| Some(scan::real(s.fleet_made()?)));
+        crate::connected::Ground::new(list, spawned.collect())
+    }
+
+    /// Why no pass takes the tree at `path`, asked right before it would.
+    pub(crate) fn not_ours(&self, path: &str) -> Option<crate::sweep::Keep> {
+        match self.view() {
+            Ok(view) => self.ground(&view.state).keeps(path),
+            Err(e) => Some(crate::sweep::Keep::unproven(format!("no view: {e:#}"))),
+        }
+    }
+
     /// The git lock on every tree an agent here has (`treelock::keep`, #1544).
     async fn lock_trees(
         &self,
@@ -1660,9 +1771,11 @@ impl Host {
         repos: &[String],
         all: &[(String, bool)],
         owners: &HashMap<String, Vec<String>>,
+        ground: &crate::connected::Ground,
     ) {
         let host = self.cfg.host.clone();
-        let trees = locked_trees(view.state.assigned_worktrees(&host), all, owners);
+        let mut trees = locked_trees(view.state.assigned_worktrees(&host), all, owners);
+        trees.retain(|(_, tree)| ground.may_lock(tree));
         let (view, repos) = (view.clone(), repos.to_vec());
         let done = tokio::task::spawn_blocking(move || {
             crate::treelock::keep(&view.state, &host, &repos, &trees, Utc::now())
@@ -1676,8 +1789,10 @@ impl Host {
     async fn watch_trees(&self, told: &mut HashSet<String>) {
         if let Ok(view) = self.view() {
             let host = self.cfg.host.clone();
+            let ground = self.ground(&view.state);
             let done = tokio::task::spawn_blocking(move || {
-                crate::treelock::take_new(&view.state, &host, Utc::now())
+                let may = |tree: &str| ground.may_lock(tree);
+                crate::treelock::take_new(&view.state, &host, &may, Utc::now())
             });
             if let Err(e) = done.await {
                 eprintln!("agent-fleet host: worktree locks: {e}");
@@ -1788,15 +1903,20 @@ impl Host {
         if unanswered.is_empty() {
             *self.scanned_at.lock().unwrap() = Some(scan_began);
         }
-        let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| {
+        let ground = self.ground(state);
+        let ours: Vec<(String, bool)> = (all.iter())
+            .map(|(path, linked)| (path.clone(), *linked && ground.keeps(path).is_none()))
+            .collect();
+        let mut groups = scan::by_worktree(&procs, &agent_pids, &ours, |d| {
             Path::new(d).try_exists().ok()
         });
         let own = self.scan_unmanaged(&procs, state).await;
         let all = self.own_ground(all, &herdr, state, known, mine);
         let mut proved = self.host_proofs(&procs).await;
         let (assigned, up, owners, herdr_root, retired, gone, live, unheld) =
-            self.dead_trees(state, known, mine, &all, &herdr, &unanswered);
-        self.lock_trees(&view, &repo_list, &all, &owners).await;
+            self.dead_trees(state, known, mine, &all, &herdr, &unanswered, &ground);
+        self.lock_trees(&view, &repo_list, &all, &owners, &ground)
+            .await;
         let in_deleted: HashSet<u32> = groups
             .values()
             .filter(|g| g.orphaned)
@@ -1853,7 +1973,10 @@ impl Host {
                 if !linked {
                     continue;
                 }
-                if let Some(a) = scan::marked_agent(path) {
+                // A guessed mark covers a live agent's programs and proves none a gone one's.
+                if let Some(a) = scan::marked_agent(path)
+                    && (up.contains(&a) || ground.keeps(path).is_none())
+                {
                     add(path, &a);
                 }
                 if let Some(root) = &herdr_root
@@ -1903,7 +2026,7 @@ impl Host {
             &assigned,
             &all,
         );
-        self.prove_left_behind(&mut proved, state, &procs, &exclude, &all)
+        self.prove_left_behind(&mut proved, state, &procs, &exclude, &all, &ground)
             .await;
         let now = chrono::Utc::now();
         // Proof descends before the keep cover is applied: a kept process can carry proof
@@ -2446,6 +2569,7 @@ impl Host {
 
     /// `scan_once`, in order: who holds which tree, and the retired, gone, live and unheld trees
     /// the orphan proofs stand on.
+    #[allow(clippy::too_many_arguments)]
     fn dead_trees(
         &self,
         state: &State,
@@ -2454,6 +2578,7 @@ impl Host {
         all: &[(String, bool)],
         herdr: &Option<PathBuf>,
         unanswered: &HashSet<String>,
+        repos: &crate::connected::Ground,
     ) -> DeadTrees {
         // A worktree its agent retired, or that is gone from disk, can no longer stop what it
         // left: a reparented (or leader-dead) process rooted there, idle or ORPHAN_MIN old, is
@@ -2517,15 +2642,17 @@ impl Host {
                 recorded: &recorded,
                 on_disk: &on_disk,
                 unanswered,
-                marked: &crate::scan::fleet_marked,
+                // Of a tree that is gone only its repository can be asked.
+                marked: &|path, repo| {
+                    crate::scan::fleet_marked(path, repo)
+                        && (repos.keeps(path).is_none()
+                            || repo.is_some_and(|r| repos.serves(Path::new(r))))
+                },
             };
             let (retired, gone, live) = dead_worktrees(&ground);
-            (
-                retired,
-                gone,
-                live,
-                unheld_worktrees(&ground, herdr_root.as_deref()),
-            )
+            let mut unheld = unheld_worktrees(&ground, herdr_root.as_deref());
+            unheld.retain(|path| repos.keeps(path).is_none());
+            (retired, gone, live, unheld)
         };
         (
             assigned, up, owners, herdr_root, retired, gone, live, unheld,
@@ -2619,7 +2746,7 @@ impl Host {
                 .0
                 .keys()
                 .copied()
-                .filter(|&pid| attrib.owner(procs, pid).is_some_and(|a| up.contains(&a))),
+                .filter(|&pid| attrib.spared_by(procs, pid, up).is_some()),
         );
         for (pid, why) in scan::worktree_orphans(
             procs,
@@ -2681,13 +2808,15 @@ impl Host {
         procs: &scan::Procs,
         exclude: &HashSet<u32>,
         all: &[(String, bool)],
+        ground: &crate::connected::Ground,
     ) {
         let spawned: Vec<(String, String)> = all
             .iter()
-            .filter(|(_, linked)| *linked)
+            .filter(|(path, linked)| *linked && ground.keeps(path).is_none())
             .filter_map(|(path, _)| Some((path.clone(), scan::marked_agent(path)?)))
             .collect();
-        let trees = scan::remember_trees(&self.cfg.data_dir, &spawned);
+        let mut trees = scan::remember_trees(&self.cfg.data_dir, &spawned);
+        trees.retain(|(t, _)| !Path::new(t).exists() || ground.keeps(t).is_none());
         let fleet = scan::Fleet::of(state, &self.cfg.host, &self.cfg.session, &trees);
         let now = Utc::now();
         let found = scan::candidates(procs, &fleet, &scan::fleet_env, exclude, now);
@@ -2937,7 +3066,11 @@ impl Host {
             // The host's check of a new record (#483): the leader alive at its start and, where
             // its environment reads, marked for the record's agent. One not yet confirmable is
             // tried again next scan.
-            if !d.confirmed && scan::detached_confirmable(procs, d, scan::env_mark) {
+            let seen = match d.confirmed || scan::env_mark(d.pid).is_some() {
+                true => false,
+                false => self.saw_detached(procs, d).await,
+            };
+            if !d.confirmed && scan::detached_confirmable(procs, d, scan::env_mark, || seen) {
                 self.publish(self.presence(Known::ProcessDetached(ProcessDetached {
                     host: self.cfg.host.clone(),
                     pid: d.pid,
@@ -2976,6 +3109,47 @@ impl Host {
             })))
             .await;
         }
+    }
+
+    /// Whether a record whose leader hides its environment is confirmed all the same.
+    async fn saw_detached(&self, procs: &scan::Procs, d: &crate::state::Detached) -> bool {
+        // Elsewhere only a process that hides itself is unread (#483).
+        if !crate::platform::hides_environments() {
+            return true;
+        }
+        let key = (d.pid, d.started, d.agent.clone());
+        let arrived = self.detached_seen.lock().unwrap().get(&key).copied();
+        if !scan::begun_with_record(procs, d, arrived) {
+            return false;
+        }
+        let pid = d.pid;
+        let look = tokio::task::spawn_blocking(move || scan::Sight {
+            arrived,
+            terminal: crate::platform::has_terminal(pid),
+            services: crate::platform::service_pids(),
+            logins: crate::kill::login_shells().ok(),
+        });
+        match tokio::time::timeout(Duration::from_secs(20), look).await {
+            Ok(Ok(seen)) => scan::seen_detached(procs, d, &seen),
+            _ => false,
+        }
+    }
+
+    /// Notes when an agent's record of a detached job here came in on the live stream.
+    fn note_detached(&self, e: &Event, now: DateTime<Utc>) {
+        let Body::Known(Known::ProcessDetached(d)) = &e.body else {
+            return;
+        };
+        let Some(started) = d.started.filter(|_| d.host == self.cfg.host) else {
+            return;
+        };
+        if e.actor.kind != ActorKind::Agent {
+            return;
+        }
+        let mut seen = self.detached_seen.lock().unwrap();
+        // Some scans later it is confirmed or never will be.
+        seen.retain(|_, at| now - *at < chrono::Duration::hours(1));
+        seen.entry((d.pid, started, d.agent.clone())).or_insert(now);
     }
 
     /// `scan_once`, in order: hot groups judged, reported, and stopped when every member carries a
@@ -3353,6 +3527,7 @@ impl Host {
             .client
             .follow(cursor.as_deref(), |e| {
                 let id = e.id.clone();
+                self.note_detached(&e, Utc::now());
                 self.ingest(&[e], Some(&id))?;
                 self.wake.notify_one();
                 Ok(())
@@ -3667,11 +3842,34 @@ where
     );
     let scratch = crate::transcripts::scratch_root();
     eprintln!("agent-fleet host: scratch root {}", scratch.display());
+    crate::checkpoint::host::sweep(&cfg.replica);
+    // No temp folder is looked in: a test, or a throwaway host with a scratch root of its own.
+    if !crate::sweep::tmp_roots().is_empty() {
+        tokio::task::spawn_blocking(|| {
+            let base = std::env::temp_dir();
+            // SAFETY: getuid only reads the process's real user id.
+            let went = crate::hidden::remove_left(&base, unsafe { libc::getuid() });
+            if went > 0 {
+                let base = base.display();
+                eprintln!("agent-fleet host: removed {went} old index copies from {base}");
+            }
+        });
+    }
     let host = Arc::new(Host::new(cfg, client, replica));
     if let Err(why) = warm_up(&host, FOLD_STALL).await {
         // As the health watchdog: no `bail!`, which waits for the blocking fold (#1246).
         eprintln!("Error: {why}");
         crate::daemon_log::exit(1)
+    }
+    let folded = host.folded.load(Ordering::Relaxed);
+    host.start.folded(&host.cfg.data_dir, folded);
+    // A long fold is saved: the next start of this build, also after a crash, is short.
+    if folded >= VIEW_PAGE as u64 {
+        let h = host.clone();
+        tokio::task::spawn_blocking(move || match h.save_view() {
+            Ok(()) => eprintln!("agent-fleet host: folded {folded} events and saved the state"),
+            Err(e) => eprintln!("agent-fleet host: folded {folded} events; not saved: {e:#}"),
+        });
     }
     tokio::select! {
         r = tokio::spawn(host.clone().sync_loop()) => bail!("replica sync stopped: {r:?}"),
@@ -3971,6 +4169,8 @@ fn programs() -> Vec<HostProgram> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::checkpoint::host::{EVENTS_MAX, dedupe_worthy};
+
     #[test]
     fn a_tree_an_agent_made_itself_is_not_locked_by_its_mark() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4483,7 +4683,7 @@ pub(crate) mod tests {
 
     /// A herdr stand-in: one pane `w:1` with one agent `a`, speaking the same NDJSON socket API.
     #[derive(Default)]
-    pub(super) struct FakeHerdr {
+    pub(crate) struct FakeHerdr {
         status: Mutex<String>,
         pub(super) prompts: Mutex<Vec<String>>,
         /// The `(target, text)` of each `agent.prompt`.
@@ -4550,9 +4750,111 @@ pub(crate) mod tests {
         pub(super) worktrees: Mutex<Vec<Value>>,
         /// Each `pane.close` target.
         pub(super) closed: Mutex<Vec<String>>,
+        /// The workspaces made and not closed: a workspace's pane, and whether an agent is in it.
+        pub(super) rooms: Mutex<std::collections::BTreeMap<String, bool>>,
+        pub(super) made: Mutex<usize>,
+        /// What an `agent.start` does.
+        pub(super) start: Mutex<FakeStart>,
+        /// The parameters of each `agent.start`.
+        pub(super) starts: Mutex<Vec<Value>>,
+        /// Each pane something was typed into, by whatever call.
+        pub(super) typed: Mutex<Vec<String>>,
+        /// `agent.rename` with no name: the panes whose name was taken away.
+        pub(super) freed: Mutex<Vec<String>>,
+    }
+
+    #[derive(Default, Clone, Copy, PartialEq)]
+    pub(super) enum FakeStart {
+        #[default]
+        Works,
+        Fails,
+        /// It is never answered, and nothing runs.
+        Silent,
+        /// The old pane still has the name, until it is taken away.
+        Named,
+        /// It works, and the program is gone again after the first look at it.
+        Fleeting,
     }
 
     impl FakeHerdr {
+        /// The calls about a workspace the host makes, and its pane.
+        fn room(&self, req: &Value) -> Option<std::result::Result<Value, &'static str>> {
+            let p = &req["params"];
+            let method = req["method"].as_str().unwrap();
+            let pane = p["target"].as_str().or(p["pane_id"].as_str());
+            let pane = pane.unwrap_or_default().to_string();
+            let types = [
+                "pane.send_input",
+                "pane.send_keys",
+                "agent.prompt",
+                "agent.send_keys",
+            ];
+            if types.contains(&method) || method == "agent.start" {
+                self.typed.lock().unwrap().push(pane.clone());
+            }
+            let mut rooms = self.rooms.lock().unwrap();
+            Some(match method {
+                "workspace.create" => {
+                    let mut made = self.made.lock().unwrap();
+                    *made += 1;
+                    let (id, pane) = (format!("n{made}"), format!("n{made}:p1"));
+                    rooms.insert(pane.clone(), false);
+                    Ok(
+                        json!({ "workspace": { "workspace_id": id }, "root_pane": { "pane_id": pane } }),
+                    )
+                }
+                "workspace.close" => {
+                    let id = p["workspace_id"].as_str().unwrap();
+                    match rooms.remove(&format!("{id}:p1")) {
+                        Some(_) => Ok(json!({})),
+                        None => Err("workspace_not_found"),
+                    }
+                }
+                "agent.rename" if p["name"].is_null() => {
+                    self.freed.lock().unwrap().push(pane);
+                    Ok(json!({}))
+                }
+                "agent.start" => {
+                    self.starts.lock().unwrap().push(p.clone());
+                    match *self.start.lock().unwrap() {
+                        FakeStart::Named if self.freed.lock().unwrap().is_empty() => {
+                            return Some(Err("agent_name_taken"));
+                        }
+                        FakeStart::Works | FakeStart::Named | FakeStart::Fleeting => {
+                            rooms.insert(pane, true);
+                            Ok(json!({}))
+                        }
+                        FakeStart::Fails | FakeStart::Silent => Err("no_such_program"),
+                    }
+                }
+                _ => {
+                    let runs = *rooms.get(&pane)?;
+                    match method {
+                        "agent.get" => {
+                            let mut a =
+                                json!({ "pane_id": pane, "name": "a", "agent_status": "idle" });
+                            if runs {
+                                a["agent"] = "claude".into();
+                            }
+                            Ok(json!({ "agent": a }))
+                        }
+                        "pane.process_info" => {
+                            let front = if runs { 999_999_998 } else { 999_999_997 };
+                            if *self.start.lock().unwrap() == FakeStart::Fleeting {
+                                rooms.insert(pane, false);
+                            }
+                            Ok(json!({ "process_info": { "shell_pid": 999_999_997,
+                                "foreground_process_group_id": front } }))
+                        }
+                        "pane.send_input" | "pane.send_keys" | "pane.wait_for_output" => {
+                            Ok(json!({}))
+                        }
+                        _ => return None,
+                    }
+                }
+            })
+        }
+
         pub(super) async fn set(&self, status: &str) {
             *self.status.lock().unwrap() = status.into();
             let ev = json!({ "event": "pane.agent_status_changed", "data": {
@@ -4574,6 +4876,22 @@ pub(crate) mod tests {
                     let req: Value = serde_json::from_str(&line).unwrap();
                     let reply =
                         |result: Value| format!("{}\n", json!({ "id": "fleet", "result": result }));
+                    if let Some(said) = fake.room(&req) {
+                        let silent = *fake.start.lock().unwrap() == FakeStart::Silent;
+                        if silent && req["method"] == "agent.start" {
+                            std::future::pending::<()>().await;
+                        }
+                        let said = match said {
+                            Ok(result) => reply(result),
+                            Err(code) => format!(
+                                "{}\n",
+                                json!({ "id": "fleet", "error": { "code": code,
+                                    "message": "candidates: terminal_id=t pane_id=w:1 status=Idle" } })
+                            ),
+                        };
+                        wr.write_all(said.as_bytes()).await.unwrap();
+                        return;
+                    }
                     match req["method"].as_str().unwrap() {
                         "events.subscribe" => {
                             wr.write_all(
@@ -4639,6 +4957,12 @@ pub(crate) mod tests {
                                     json!({ "id": req["id"], "error": { "code": "x", "message": ERROR_WORDS } })
                                 )
                             } else {
+                                // As herdr: only a styled read has the colours.
+                                let text = if styled {
+                                    text
+                                } else {
+                                    crate::program::screen::plain(&text)
+                                };
                                 reply(json!({ "type": "pane_read", "read": { "text": text } }))
                             };
                             wr.write_all(answer.as_bytes()).await.unwrap();
@@ -4938,7 +5262,7 @@ pub(crate) mod tests {
     }
 
     /// As `fake_host`, with a hub that answers.
-    pub(super) async fn fake_host_with_hub(dir: &Path) -> (Arc<Host>, Arc<FakeHerdr>) {
+    pub(crate) async fn fake_host_with_hub(dir: &Path) -> (Arc<Host>, Arc<FakeHerdr>) {
         let hub = crate::hub::Hub::new(Store::open(&dir.join("hub.db")).unwrap()).unwrap();
         let app = crate::hub::router(hub, "t".into());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6014,6 +6338,53 @@ pub(crate) mod tests {
     }
 
     /// #801: a scan that every repository answered leaves its start time for `host.health`.
+    /// #3060: no program is stopped for the tree it runs in where nobody connected.
+    #[tokio::test]
+    async fn a_tree_of_a_repository_nobody_connected_proves_no_program_left_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("", false)).await;
+        let (co, ours) = repo_tree(&root, "ours");
+        let (_, theirs) = repo_tree(&root, "theirs");
+        let [ours, theirs] = [ours, theirs].map(|t| t.display().to_string());
+        for tree in [&ours, &theirs] {
+            crate::sweep::mark(tree, "agent:h/s/gone");
+        }
+        let all = [(ours.clone(), true), (theirs.clone(), true)];
+        let event = |id: &str, kind: &str, ts: &str, data: Value| {
+            serde_json::from_value::<Event>(json!({
+                "id": id, "v": 1, "project": "p", "type": kind, "data": data,
+                "actor": {"kind": "host", "id": "host:h"}, "ts": ts,
+            }))
+            .unwrap()
+        };
+        // Its agent was up and went days ago.
+        let up = json!({"agent": "agent:h/s/gone", "host": "h", "state": "idle"});
+        let state = State::fold(&[
+            event("e1", "agent.up", "2026-01-01T00:00:00Z", up),
+            event(
+                "e2",
+                "agent.down",
+                "2026-01-01T01:00:00Z",
+                json!({"agent": "agent:h/s/gone"}),
+            ),
+        ]);
+        let prove = |ground: &crate::connected::Ground| {
+            let mine = |_: &&crate::state::Worktree| true;
+            let (herdr, none) = (Some(root.clone()), HashSet::new());
+            let known = &state.worktrees;
+            let (.., retired, _, _, unheld) =
+                host.dead_trees(&state, known, mine, &all, &herdr, &none, ground);
+            (retired, unheld)
+        };
+        let _list = crate::connected::tests::pretend(Ok(vec![co]));
+        let one = vec![ours.clone()];
+        assert_eq!(prove(&host.ground(&state)), (one.clone(), one));
+        let both = vec![ours, theirs];
+        let every = crate::connected::Ground::every();
+        assert_eq!(prove(&every), (both.clone(), both), "as it was");
+    }
+
     #[tokio::test]
     async fn a_scan_records_when_it_began() {
         let dir = tempfile::tempdir().unwrap();
@@ -6043,7 +6414,7 @@ pub(crate) mod tests {
         let made = std::process::Command::new("sh")
             .args([
                 "-c",
-                "git init -q -b main r && cd r && git -c user.name=t -c user.email=t@t commit -q \
+                "git init -q -b main r && cd r && git config maintenance.auto false && git -c user.name=t -c user.email=t@t commit -q \
                  --allow-empty -m base && git worktree add -q ../w -b wip && cd ../w \
                  && echo broken > ../r/.git/worktrees/w/index && git init -q -b main ../empty",
             ])
@@ -6247,7 +6618,7 @@ pub(crate) mod tests {
 
     /// A repo `co` with a commit also on `origin/main`, and a linked worktree `wt` at it on
     /// branch `feat`: nothing ahead, nothing uncommitted — a retire's clean candidate.
-    pub(super) fn repo_tree(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+    pub(crate) fn repo_tree(root: &Path, name: &str) -> (PathBuf, PathBuf) {
         let co = root.join(format!("{name}-co"));
         let wt = root.join(format!("{name}-wt"));
         std::fs::create_dir(&co).unwrap();
@@ -6262,6 +6633,7 @@ pub(crate) mod tests {
             assert!(ok, "{args:?}");
         };
         git(&co, &["init", "-q", "-b", "main"]);
+        git(&co, &["config", "maintenance.auto", "false"]);
         git(&co, &["commit", "-q", "--allow-empty", "-m", "i"]);
         git(
             &co,
@@ -6294,6 +6666,198 @@ pub(crate) mod tests {
         );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         base
+    }
+
+    /// What a refusal costs a running host (#3019): the whole log is folded again only for an
+    /// event the view may hold. After each case the view is what a fold from nothing gives, and
+    /// the next look folds nothing.
+    #[tokio::test]
+    async fn only_a_refusal_of_what_the_view_may_hold_folds_the_log_again() {
+        let verdict = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let base = refusing_hub(verdict.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let replica = dir.path().join("replica.db");
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
+            replica: replica.clone(),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            heavy_root: None,
+            lower: false,
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+            scratch: None,
+        };
+        let client = Client::new(&base, "t".into(), spool.clone());
+        let host = Host::new(cfg, client, Store::open(&replica).unwrap());
+        // The CLI of an agent on this machine shares the spool and reads the replica.
+        let cli = Client::new(&base, "t".into(), spool.clone());
+        let tell = || {
+            host.presence(Known::MsgSent(MsgSent {
+                to: "agent:h/s/b".into(),
+                kind: "FYI".into(),
+                reference: "x".into(),
+                text: "hi".into(),
+                closes: Vec::new(),
+                group: None,
+                answer_by: None,
+            }))
+        };
+        let rows = || host.replica.lock().unwrap().all().unwrap().len() as u64;
+        // How many events a look folds, and which of `ids` it holds after it.
+        let look = |ids: &[&String]| {
+            let before = host.folded.load(Ordering::Relaxed);
+            let v = host.view().unwrap();
+            let folds = host.folded.load(Ordering::Relaxed) - before;
+            host.view().unwrap();
+            assert_eq!(host.folded.load(Ordering::Relaxed) - before, folds);
+            let all = host.replica.lock().unwrap().all().unwrap();
+            assert_eq!(v.state, State::fold(&all));
+            let holds: Vec<bool> = (ids.iter())
+                .map(|id| v.state.msgs().contains_key(*id))
+                .collect();
+            (folds, holds)
+        };
+        let refuse = async |lines: usize| {
+            verdict.store(true, Ordering::Relaxed);
+            assert_eq!(cli.flush_spool().await.unwrap().rejected, lines);
+            verdict.store(false, Ordering::Relaxed);
+        };
+        for _ in 0..50 {
+            let e = tell().into_event();
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        assert_eq!(look(&[]), (50, vec![]));
+
+        // Sent at once and refused: in no spool.
+        verdict.store(true, Ordering::Relaxed);
+        assert!(!host.publish(tell()).await);
+        assert_eq!(look(&[]), (0, vec![]));
+
+        // A CLI's, never in this log.
+        cli.queue(&tell()).unwrap();
+        refuse(1).await;
+        assert_eq!(look(&[]), (0, vec![]));
+
+        // One the hub sent, so it has it.
+        let e = tell();
+        cli.queue(&e).unwrap();
+        host.ingest(&[e.clone().into_event()], None).unwrap();
+        assert_eq!(look(&[&e.id]), (1, vec![true]));
+        refuse(1).await;
+        assert_eq!(look(&[&e.id]), (0, vec![true]));
+
+        // This host's own, folded while it waited; one of a CLI beside it.
+        let own = tell();
+        assert!(host.publish(own.clone()).await);
+        assert_eq!(look(&[&own.id]), (1, vec![true]));
+        cli.queue(&tell()).unwrap();
+        refuse(2).await;
+        assert_eq!(look(&[&own.id]), (rows(), vec![false]));
+
+        // The same, and a CLI marks the row before this host looks.
+        let own = tell();
+        assert!(host.publish(own.clone()).await);
+        assert_eq!(look(&[&own.id]), (1, vec![true]));
+        refuse(1).await;
+        let marked = cli.apply_verdicts(&Store::open(&replica).unwrap());
+        assert_eq!(marked.unwrap().len(), 1);
+        assert_eq!(look(&[&own.id]), (rows(), vec![false]));
+
+        // Refused and looked at before its row is in: `publish` writes the row last.
+        let late = tell();
+        cli.queue(&late).unwrap();
+        refuse(1).await;
+        assert_eq!(look(&[&late.id]), (0, vec![false]));
+        let row = late.clone().into_event();
+        host.replica.lock().unwrap().append_local(&row).unwrap();
+        assert_eq!(look(&[&late.id]), (0, vec![false]));
+
+        // A file that lost its lines says nothing sure.
+        std::fs::write(spool.with_extension("verdicts.jsonl"), "").unwrap();
+        assert_eq!(look(&[]), (rows(), vec![]));
+    }
+
+    /// #3019: the first look of a start folds only what came after the saved state, and what was
+    /// refused since is out of it.
+    #[tokio::test]
+    async fn a_start_goes_on_from_the_saved_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let replica = dir.path().join("replica.db");
+        let start = || {
+            let cfg = Config {
+                host: "h".into(),
+                session: "s".into(),
+                mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
+                replica: replica.clone(),
+                data_dir: dir.path().to_path_buf(),
+                repos: Vec::new(),
+                checkouts: Default::default(),
+                config_dir: None,
+                locks: Vec::new(),
+                heavy_root: None,
+                lower: false,
+                stall_min: 15,
+                waiting_min: 10,
+                stuck_act: false,
+                scratch: None,
+            };
+            let client = Client::new("http://127.0.0.1:1", "t".into(), spool.clone());
+            Host::new(cfg, client, Store::open(&replica).unwrap())
+        };
+        let tell = |host: &Host| {
+            let e = host.presence(Known::MsgSent(MsgSent {
+                to: "agent:h/s/b".into(),
+                kind: "FYI".into(),
+                reference: "x".into(),
+                text: "hi".into(),
+                closes: Vec::new(),
+                group: None,
+                answer_by: None,
+            }));
+            let e = e.into_event();
+            host.replica.lock().unwrap().append_local(&e).unwrap();
+            e.id
+        };
+        let look = |host: &Host| {
+            let v = host.view().unwrap();
+            let all = host.replica.lock().unwrap().all().unwrap();
+            assert_eq!(v.state, State::fold(&all));
+            let mut kept = Kept::default();
+            all.iter().for_each(|e| kept.apply(e));
+            let from = kept.events.len().saturating_sub(EVENTS_MAX);
+            assert_eq!(v.events, kept.events[from..]);
+            host.folded.load(Ordering::Relaxed)
+        };
+        let old = start();
+        let ids: Vec<String> = (0..100).map(|_| tell(&old)).collect();
+        assert_eq!(look(&old), 100);
+        old.resolved.lock().unwrap().insert("b1".into());
+        old.save_view().unwrap();
+        tell(&old);
+
+        let new = start();
+        assert_eq!(look(&new), 1, "the one after the saved state");
+        assert!(new.resolved.lock().unwrap().contains("b1"));
+
+        // Refused while no host ran: in the saved state, so it is folded anew without it.
+        let verdict = json!({ "id": ids[99], "status": 409, "why": "no" });
+        let file = spool.with_extension("verdicts.jsonl");
+        std::fs::write(file, format!("{verdict}\n")).unwrap();
+        let new = start();
+        assert_eq!(look(&new), 100);
+        assert!(!new.view().unwrap().state.msgs().contains_key(&ids[99]));
+        // A file that cannot be read never stops a start.
+        std::fs::write(replica.with_extension("state.json"), "{").unwrap();
+        assert_eq!(look(&start()), 100);
     }
 
     /// A spooled write the hub later refuses leaves the host's State, whoever drained the spool,
@@ -6435,7 +6999,7 @@ pub(crate) mod tests {
     }
 
     /// `View.events` keeps only the kinds the dedupe scans read, and never more than
-    /// `VIEW_EVENTS_MAX` of them: the replica grows, this does not (#228).
+    /// `EVENTS_MAX` of them: the replica grows, this does not (#228).
     #[tokio::test]
     async fn the_view_keeps_a_bounded_dedupe_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -6470,7 +7034,7 @@ pub(crate) mod tests {
             id: "agent:h/s/a".into(),
         };
         let mut tell_ids = Vec::new();
-        for n in 0..VIEW_EVENTS_MAX + 16 {
+        for n in 0..EVENTS_MAX + 16 {
             let health = Envelope::new(
                 Actor {
                     kind: ActorKind::Host,
@@ -6522,11 +7086,7 @@ pub(crate) mod tests {
             host.replica.lock().unwrap().append(&tell).unwrap();
         }
         let v = host.view().unwrap();
-        assert_eq!(
-            v.events.len(),
-            VIEW_EVENTS_MAX,
-            "capped, however the log grows"
-        );
+        assert_eq!(v.events.len(), EVENTS_MAX, "capped, however the log grows");
         assert!(v.events.iter().all(dedupe_worthy));
         assert_eq!(
             v.events.first().map(|e| &e.id),
@@ -6560,6 +7120,7 @@ pub(crate) mod tests {
                 },
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: format!("b{n}"),
                     owner: None,
                     unblocks_when: None,
@@ -6664,6 +7225,7 @@ pub(crate) mod tests {
                 },
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: format!("b{n}"),
                     owner: None,
                     unblocks_when: None,
@@ -6805,6 +7367,7 @@ pub(crate) mod tests {
             s.blockers.insert(
                 id.into(),
                 crate::state::Blocker {
+                    agent: None,
                     task: None,
                     what: "sim lock".into(),
                     owner: None,
@@ -6994,6 +7557,58 @@ pub(crate) mod tests {
             zombie,
             service: None,
         }
+    }
+
+    /// #3083: when a record came in is this host's own word: a time set back on the event changes
+    /// nothing, a repeat neither, and only an agent's record of a job here is noted.
+    #[tokio::test]
+    async fn a_detached_record_is_noted_when_it_comes_in_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let now = chrono::Utc::now();
+        let started = now - chrono::Duration::minutes(1);
+        let record = |on: &str, kind: ActorKind, id: &str| {
+            let actor = Actor {
+                kind,
+                id: id.into(),
+            };
+            let mut e = Envelope::new(
+                actor,
+                "s",
+                Known::ProcessDetached(ProcessDetached {
+                    host: on.into(),
+                    pid: 4242,
+                    agent: "agent:h/s/a".into(),
+                    cmd: None,
+                    started: Some(started),
+                    sid: Some(4242),
+                    confirmed: false,
+                }),
+            );
+            // Set back to look as if it was written at once.
+            e.ts = started;
+            e.into_event()
+        };
+        let noted = || {
+            host.detached_seen
+                .lock()
+                .unwrap()
+                .values()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        host.note_detached(&record("h2", ActorKind::Agent, "agent:h/s/a"), now);
+        host.note_detached(&record("h", ActorKind::Host, "host:h"), now);
+        assert!(noted().is_empty());
+        let e = record("h", ActorKind::Agent, "agent:h/s/a");
+        host.ingest(std::slice::from_ref(&e), None).unwrap();
+        assert!(
+            noted().is_empty(),
+            "a page read after a reconnect is not live"
+        );
+        host.note_detached(&e, now);
+        host.note_detached(&e, now + chrono::Duration::seconds(5));
+        assert_eq!(noted(), [now]);
     }
 
     /// The host side of `proc.unkept`: a keep whose process is gone or a zombie is ended; a

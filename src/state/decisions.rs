@@ -129,6 +129,10 @@ pub struct Entry {
     /// The earlier decision that no longer holds while this one stands.
     pub changes: Option<String>,
     pub standing: Standing,
+    /// Whether what was said holds from now on (#2584), as its writer said; `None`: not said,
+    /// as of a press on a card and of all written before. (`standing` above is stands or struck.)
+    #[serde(default)]
+    pub holds: Option<bool>,
     pub mark: Mark,
     /// Who last marked it a decision or a comment.
     #[serde(default)]
@@ -313,7 +317,7 @@ impl Book {
                     && a.at == e.ts
                     && a.msg == d.msg
                 {
-                    self.answered(e, Kind::Answer, ask, &a.ask, &d.answer);
+                    self.answered(e, Kind::Answer, ask, &a.ask, &d.answer, None);
                 }
             }
             Known::AskWithdrawn(d) => {
@@ -323,7 +327,7 @@ impl Book {
                 if let Some(AskState::Withdrawn(w)) = s.asks.get(ask)
                     && w.at == e.ts
                 {
-                    self.answered(e, Kind::ChatAnswer, ask, &w.ask, answer);
+                    self.answered(e, Kind::ChatAnswer, ask, &w.ask, answer, d.standing);
                 }
             }
             Known::DecisionNoted(d) => self.noted(s, e, d),
@@ -402,7 +406,15 @@ impl Book {
         Ok(next)
     }
 
-    fn answered(&mut self, e: &Event, kind: Kind, ask_id: &str, ask: &Ask, answer: &str) {
+    fn answered(
+        &mut self,
+        e: &Event,
+        kind: Kind,
+        ask_id: &str,
+        ask: &Ask,
+        answer: &str,
+        holds: Option<bool>,
+    ) {
         // A changed answer takes the place of the one before it, and its line.
         let old = (self.entries.iter())
             .find(|(_, x)| x.ask.as_deref() == Some(ask_id) && x.standing == Standing::Stands)
@@ -439,6 +451,7 @@ impl Book {
                 said: None,
                 changes,
                 standing: Standing::Stands,
+                holds,
                 mark: Mark::Decision,
                 marked_by: None,
                 line,
@@ -594,6 +607,7 @@ impl Book {
                 said: Some(d.said.clone()),
                 changes,
                 standing: Standing::Stands,
+                holds: d.standing,
                 mark: Mark::Decision,
                 marked_by: None,
                 line: line.unwrap_or_else(|| e.id.clone()),

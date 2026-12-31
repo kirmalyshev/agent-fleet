@@ -252,7 +252,7 @@ fn other_of_the_name(
     ))
 }
 
-/// `tell human:board DONE press:<press>`: the answer to a board task that needs no work (#1902).
+/// `tell human:board DONE press:<press>`: the report on a board task (#1902, #2884).
 /// The hub says who may, and for which task.
 async fn answer_board(ctx: &Ctx, kind: &str, reference: &str, text: &str) -> Result<()> {
     let e = Envelope::new(
@@ -268,9 +268,18 @@ async fn answer_board(ctx: &Ctx, kind: &str, reference: &str, text: &str) -> Res
             answer_by: None,
         }),
     );
-    ctx.write(e).await?;
-    println!("answered {reference} on the board");
+    let (_, queued) = ctx.write_queued(e).await?;
+    println!("{}", board_said(reference, queued));
     Ok(())
+}
+
+fn board_said(reference: &str, queued: bool) -> String {
+    match queued {
+        false => format!("answered {reference} on the board"),
+        true => format!(
+            "queued: {reference} is not answered on the board yet. It is sent with your next write; a hub that refuses it then does not show it"
+        ),
+    }
 }
 
 pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
@@ -810,6 +819,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                         addressee: Some(to.clone()),
                         passes: vec![],
                         merge_yes: None,
+                        builds: None,
                         note_options: vec![],
                         not_urgent: false,
                         rule: None,
@@ -824,6 +834,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                     })
                 } else {
                     Known::BlockerRaised(BlockerRaised {
+                        agent: None,
                         what: said.clone(),
                         owner: Some(to.clone()),
                         unblocks_when: None,
@@ -1536,5 +1547,15 @@ mod another_hub {
         assert!(said.contains(HERE) && said.contains(THERE), "{said}");
         assert_eq!(other_of_the_name(&s, HERE, "coordinator", &to, now), None);
         assert_eq!(other_of_the_name(&s, ME, "lead", ME, now), None);
+    }
+
+    /// #2884: a spooled answer is not on the board, and the line says so.
+    #[test]
+    fn a_queued_board_answer_is_not_said_to_be_on_the_board() {
+        assert_eq!(
+            board_said("press:p", false),
+            "answered press:p on the board"
+        );
+        assert!(board_said("press:p", true).starts_with("queued: press:p is not answered"));
     }
 }

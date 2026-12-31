@@ -4,7 +4,7 @@ import {test} from 'node:test';
 import type {Page} from 'playwright';
 import type {Board} from '../src/board.ts';
 import {BOARD, TABLES} from './fixture.ts';
-import {fakeHub} from './harness.ts';
+import {fakeHub, unfold} from './harness.ts';
 
 const ago = (hours: number) => new Date(Date.now() - hours * 36e5).toISOString();
 const amy = 'agent:studio/acme/amy';
@@ -76,7 +76,7 @@ test('the title is the second column, and each header sorts, again the other way
 
 test('filters by state, owner and project, with a count and one press to clear, kept over a reload', async () => {
   await open('#tab=tasks&token=good', wide, async tab => {
-    await tab.getByText('3 shown', {exact: true}).waitFor();
+    await reads(tab, 'gamma alpha beta');
     const pick = async (filter: string, option: string) => {
       await tab.getByRole('combobox', {name: filter}).click();
       await tab.getByRole('option', {name: option}).click();
@@ -121,6 +121,7 @@ test('a link opens filtered and ordered, and a text filter typed elsewhere joins
     await tab.getByRole('link', {name: /^Agents\b/}).click();
     await tab.getByRole('heading', {level: 1, name: 'Agents'}).waitFor();
     await tab.getByRole('textbox', {name: 'Filter'}).fill('bet');
+    await unfold(tab);
     await tab.getByRole('link', {name: /^Tasks\b/}).click();
     await reads(tab, 'beta');
     // The menu leads back to the view, with the filter typed meanwhile.

@@ -8,6 +8,7 @@ import {Card} from '@astryxdesign/core/Card';
 import {Dialog} from '@astryxdesign/core/Dialog';
 import {DropdownMenu} from '@astryxdesign/core/DropdownMenu';
 import {Icon} from '@astryxdesign/core/Icon';
+import {Link} from '@astryxdesign/core/Link';
 import {HStack, Layout, LayoutContent, LayoutFooter, LayoutHeader, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Selector} from '@astryxdesign/core/Selector';
@@ -17,13 +18,17 @@ import {useToast} from '@astryxdesign/core/Toast';
 import {Ellipsis} from 'lucide-react';
 import {pressId} from '../answers.ts';
 import {ExtLink} from '../ExtLink.tsx';
+import {TextInput} from '@astryxdesign/core/TextInput';
+import {RadioList, RadioListItem} from '@astryxdesign/core/RadioList';
 import {cardOf, keepWords, useKept, wordsArrived, wordsPlace} from '../inboxStore.ts';
 import {MAX_CHARS, type Compare, type GoalPage, type GoalPress, type Run} from '../goals.ts';
 import {answered, postPress, pressed, type Answered, type PressBody, type Pressing} from '../goalsPress.ts';
 import {ago, dayTime, plural, short} from '../goalsView.ts';
 import {Dim, Shape, TALL, Words} from './goalParts.tsx';
 
-export function usePress(token: string) {
+/** `told`: what the page holds of the thing pressed on, where a taken press may be followed by
+ *  another: once the page is told anew, the buttons take a press again. */
+export function usePress(token: string, told?: string) {
   const toast = useToast();
   const [state, setState] = useState<Pressing>({at: 'idle'});
   // Read by a second click before the page is drawn again.
@@ -34,10 +39,13 @@ export function usePress(token: string) {
   };
   // Kept for `retry`: what follows a press follows its repeat too.
   const then = useRef<(reply: Extract<Answered, {ok: true}>) => void>(undefined);
+  const sentOn = useRef(told);
   const send = async (body: PressBody, onDone?: (reply: Extract<Answered, {ok: true}>) => void) => {
-    const sending = pressed(held.current, body, pressId);
+    const isTold = held.current.at === 'done' && sentOn.current !== told;
+    const sending = pressed(isTold ? {at: 'idle'} : held.current, body, pressId);
     if (!sending) return;
     then.current = onDone;
+    sentOn.current = told;
     put(sending);
     const reply = await postPress(token, {...body, press: sending.press} as GoalPress);
     const after = answered(held.current, sending.press, reply);
@@ -54,14 +62,14 @@ export function usePress(token: string) {
     send,
     retry: () => void (held.current.at === 'failed' && send(held.current.body, then.current)),
     /** Nothing more to press: on its way, or taken and the page not yet told. */
-    isOff: state.at === 'sending' || state.at === 'done',
+    isOff: state.at === 'sending' || (state.at === 'done' && sentOn.current === told),
     isSending: state.at === 'sending',
   };
 }
 export type Press = ReturnType<typeof usePress>;
 
 /** A press the hub did not take. `again`: a button to repeat it, where the first one is gone or moved. */
-export function Failed({press, again = true, onClose}: {press: Press; again?: boolean; onClose?: () => void}) {
+export function Failed({press, again = true, lead, onClose, typed, resend}: {press: Press; again?: boolean; lead?: string; onClose?: () => void; /** The words in the field now, and how a press with them is sent: “Try again” never sends older ones. */ typed?: string; resend?: (body: PressBody) => void}) {
   const {isMobile} = useAppShellMobile();
   if (press.state.at !== 'failed') return null;
   const {error, newest} = press.state;
@@ -70,12 +78,38 @@ export function Failed({press, again = true, onClose}: {press: Press; again?: bo
   if (has && onClose) {
     return <Banner status="error" title={`Not given: ${short(has[1]!)} leads this goal already.`} endContent={<Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Close" onClick={onClose} />} />;
   }
+  const {body} = press.state;
+  const words = 'words' in body && body.words && resend ? typed : undefined;
+  // With the field emptied there is nothing to send again: the buttons beside it say the rest.
+  const retry = !again || words === '' ? undefined : words === undefined ? press.retry : () => resend!({...body, words} as PressBody);
+  return <NotSaved lead={lead} error={error} words={newest && `The words now, version ${newest.version}: “${newest.text}”`} onRetry={retry} />;
+}
+
+/** The hub's reasons that a person cannot act on as they are worded. Any other stays as it says it.
+ *  `isFinal`: the same press cannot succeed, so it is not offered again. */
+function plain(error: string): {title: string; at?: string; isFinal?: true; isHosts?: true} | undefined {
+  if (error === 'this release does not write that yet') return {title: 'Not sent: this version of agent-fleet cannot do it yet.', isFinal: true};
+  const older = /^update agent-fleet on (.+) first: it runs another build than the hub$/.exec(error)?.[1]?.split(', ');
+  if (older) {
+    const names = older.map(n => `“${n}”`).join(', ');
+    return {title: `Not saved: the ${older.length > 1 ? `computers ${names} run` : `computer ${names} runs`} another version of agent-fleet. Update ${older.length > 1 ? 'them' : 'it'} first.`, isHosts: true};
+  }
+  // Of a mistake only its place is shown: other words of it may be the file's, which may hold a secret.
+  if (error.startsWith('fleet.toml cannot be read') || error === 'your settings file has a mistake') {
+    const [, line, column] = / at line (\d+), column (\d+)$/.exec(error) ?? [];
+    return {title: 'Not saved: your settings file has a mistake.', at: line && `Line ${line}, column ${column}.`};
+  }
+}
+
+export function NotSaved({error, words, onRetry, lead = 'Not saved:'}: {error: string; words?: string; onRetry?: () => void; /** What did not happen. */ lead?: string}) {
+  const {isMobile} = useAppShellMobile();
+  const said = plain(error);
   return (
     <Banner
       status="error"
-      title={`Not saved: ${error}`}
-      description={newest && `The words now, version ${newest.version}: “${newest.text}”`}
-      endContent={again ? <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Try again" onClick={press.retry} /> : undefined}
+      title={said?.title ?? `${lead} ${error}`}
+      description={said?.isHosts ? <Link href="#hosts" type="supporting" hasUnderline>Hosts</Link> : said?.at ?? words}
+      endContent={onRetry && !said?.isFinal ? <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Try again" onClick={onRetry} /> : undefined}
     />
   );
 }
@@ -110,6 +144,25 @@ export const hasLead = (goal: Pick<GoalPage, 'lead'>) => !!goal.lead && !goal.le
 type WindowProps = {goal: GoalPage; token: string; onClose: () => void};
 /** What rewording and accepting read of a goal: a goal's page has it, and so can a line of the Inbox. */
 export type Wording = Pick<GoalPage, 'id' | 'phase' | 'lead'> & {words: {version: number; text: string; known?: string}};
+
+/** "Add a link" on a goal's page. */
+export function AddLink({goal, token, onClose}: {goal: string; token: string; onClose: () => void}) {
+  const [url, setUrl] = useState('');
+  const [title, setTitle] = useState('');
+  const [role, setRole] = useState('related');
+  const press = usePress(token);
+  const add = () => void press.send({do: 'link', goal, url: url.trim(), title: title.trim() || undefined, source: role === 'source' || undefined}, onClose);
+  return (
+    <Window title="Add a link" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Add" isOff={!url.trim()} onPress={add} /></>}>
+      <TextInput label="Link" value={url} onChange={setUrl} />
+      <TextInput label="Name" placeholder="Shown instead of the address" value={title} onChange={setTitle} />
+      <RadioList label="What it is" value={role} onChange={setRole}>
+        <RadioListItem value="source" label="Source" description="Where the goal comes from" />
+        <RadioListItem value="related" label="Related" description="Worth reading beside it" />
+      </RadioList>
+    </Window>
+  );
+}
 
 /** It stands on the words it was opened with: what somebody else writes meanwhile is shown here,
  *  and only a refusal that showed the newest words moves it on to them. */
@@ -184,7 +237,7 @@ export function Give({goal, leads, token, onClose}: {goal: Pick<GoalPage, 'id' |
     <Window title="Who answers for this goal?" onClose={onClose} foot={<><Failed press={press} again={false} onClose={onClose} /><Foot onClose={onClose} press={press} label="Give" onPress={() => void press.send({do: 'give', goal: goal.id, lead: lead === ANY ? undefined : lead}, onClose)} /></>}>
       <Words>{goal.words.text}</Words>
       <Selector label="Lead" value={lead} onChange={setLead} options={[{value: ANY, label: 'The coordinator chooses'}, ...others.map(agent => ({value: agent, label: short(agent)}))]} />
-      <Note>{lead === ANY ? 'The coordinator picks a lead, or starts a new one.' : `${short(lead)} gets the goal, its tasks and its decisions.`}</Note>
+      <Note>{lead === ANY ? 'The coordinator picks a lead, or starts a new one.' : `${short(lead)} is told at once.`}</Note>
     </Window>
   );
 }
@@ -202,13 +255,46 @@ function Move({goal, projects, token, onClose}: WindowProps & {projects: string[
   );
 }
 
+const STAGE_ACTS = {
+  interview: {title: 'Ask me first', words: 'The lead asks you its questions. Nothing new starts before your yes to its summary. What runs goes on.'},
+  skip: {title: 'Start without questions', words: 'Work on this goal may start at once, without the lead’s questions and without your yes to a summary.'},
+  pause: {title: 'Pause', words: 'New work stops. What runs goes on.'},
+} as const;
+type StageAct = keyof typeof STAGE_ACTS;
+
+/** The moves of a goal's stages (#3035) that the person may make from where it stands. */
+function stageActs({stages, course, phase}: GoalPage): StageAct[] {
+  // The hub moves no stage of a goal that is asked to be closed.
+  if (!stages || phase !== 'open' || course?.state === 'paused') return [];
+  const stage = course?.at.stage;
+  if (!stage) return ['interview'];
+  return stage === 'placed' || stage === 'interview' || stage === 'summary' ? ['skip', 'pause'] : ['interview', 'pause'];
+}
+
+function Stages({goal, act, token, onClose}: {goal: GoalPage; act: StageAct; token: string; onClose: () => void}) {
+  const press = usePress(token);
+  const [why, setWhy] = useState('');
+  const [ends, setEnds] = useState('');
+  const {title, words} = STAGE_ACTS[act];
+  const isPause = act === 'pause';
+  const send = () => void press.send({do: 'stages', goal: goal.id, act, ...(isPause && {why: why.trim(), ends: ends.trim()})}, onClose);
+  return (
+    <Window title={title} onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label={title} isOff={isPause && (!why.trim() || !ends.trim())} onPress={send} /></>}>
+      <Text>{words}</Text>
+      {isPause && <TextArea label="Why" value={why} onChange={setWhy} rows={2} />}
+      {isPause && <TextArea label="What ends the pause" value={ends} onChange={setEnds} rows={2} />}
+    </Window>
+  );
+}
+
 /** "Change" on a goal's page. An ended goal has none. `projects`: the ones the board has. */
 export function ChangeGoal({goal, projects, token}: {goal: GoalPage; projects: string[]; token: string}) {
   const {isMobile} = useAppShellMobile();
-  const [open, setOpen] = useState<'reached' | 'dropped' | 'move' | null>(null);
+  const [open, setOpen] = useState<'reached' | 'dropped' | 'move' | 'link' | StageAct | null>(null);
   const others = projects.filter(name => name !== goal.project);
-  // A proposed goal has its own buttons, in the version line's place.
-  if (goal.phase !== 'open' && goal.phase !== 'closing') return null;
+  // A proposed goal has its own buttons, in the version line's place; a link it can still get.
+  const isRunning = goal.phase === 'open' || goal.phase === 'closing';
+  if (!isRunning && !goal.writes) return null;
   const props = {goal, token, onClose: () => setOpen(null)};
   return (
     <>
@@ -216,11 +302,14 @@ export function ChangeGoal({goal, projects, token}: {goal: GoalPage; projects: s
         button={{label: 'Change', variant: 'secondary', size: isMobile ? 'md' : 'sm'}}
         alignment="end"
         items={[
-          ...(others.length ? [{label: 'Move to another project', onClick: () => setOpen('move')}] : []),
-          {label: 'Close it myself', onClick: () => setOpen('reached')},
-          {label: 'Give it up', onClick: () => setOpen('dropped')},
+          ...(goal.writes ? [{label: 'Add a link', onClick: () => setOpen('link')}] : []),
+          ...(isRunning ? stageActs(goal).map(act => ({label: STAGE_ACTS[act].title, onClick: () => setOpen(act)})) : []),
+          ...(isRunning && others.length ? [{label: 'Move to another project', onClick: () => setOpen('move')}] : []),
+          ...(isRunning ? [{label: 'Close it myself', onClick: () => setOpen('reached')}, {label: 'Give it up', onClick: () => setOpen('dropped')}] : []),
         ]}
       />
+      {open === 'link' && <AddLink goal={goal.id} token={token} onClose={() => setOpen(null)} />}
+      {(open === 'interview' || open === 'skip' || open === 'pause') && <Stages goal={goal} act={open} token={token} onClose={() => setOpen(null)} />}
       {open === 'move' && <Move {...props} projects={others} />}
       {(open === 'reached' || open === 'dropped') && <End {...props} outcome={open} />}
     </>
@@ -328,11 +417,11 @@ const Side = ({label, runs}: {label: string; runs: Run[]}) => (
   </VStack>
 );
 
-export function CompareWords({diff, labels}: {diff: Compare; labels: [string, string]}) {
+export function CompareWords({diff, labels, isChangedOnly}: {diff: Compare; labels: [string, string]; /** A field that did not change has no line. */ isChangedOnly?: boolean}) {
   const {isMobile} = useAppShellMobile();
   return (
     <VStack gap={3}>
-      {([['The goal', diff.text], ['Reached when', diff.known]] as const).map(([name, field]) => (
+      {([['The goal', diff.text], ['Reached when', diff.known]] as const).filter(([, field]) => field || !isChangedOnly).map(([name, field]) => (
         <VStack key={name} gap={1}>
           <Text weight="semibold">{field ? name : `${name}: not changed`}</Text>
           {field && (
@@ -368,7 +457,7 @@ export function ChangeAsked({goal, change, token, now}: {goal: GoalPage; change:
         </VStack>
         <Text display="block" wordBreak="break-word" style={{maxWidth: '75ch'}}><b>Why: </b>{change.why}</Text>
         <CompareWords diff={change.diff} labels={[`Now, version ${change.on}`, `After your yes, version ${change.on + 1}`]} />
-        <Failed press={press} />
+        <Failed press={press} typed={words.trim()} resend={send} />
         {isNo ? (
           <VStack gap={2}>
             <TextArea label="Why not?" value={words} onChange={draft => keepWords(place, draft ? {draft} : null)} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays as it is.' : 'The goal stays as it is.'} />
@@ -429,7 +518,7 @@ export function CloseAsked({goal, closing, token, now}: {goal: GoalPage; closing
           </VStack>
         )}
         {closing.why && <Dim>{`The lead: “${closing.why}”`}</Dim>}
-        <Failed press={press} />
+        <Failed press={press} typed={words.trim()} resend={send} />
         {isNo ? (
           <VStack gap={2}>
             <TextArea label="What is missing?" value={words} onChange={draft => keepWords(place, draft ? {draft} : null)} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays open.' : 'The goal stays open.'} />

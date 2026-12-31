@@ -4,7 +4,7 @@ import {test} from 'node:test';
 import type {Locator, Page, WebSocketRoute} from 'playwright';
 import {BOARD} from './fixture.ts';
 import {goalsBoard} from './goalsFixture.ts';
-import {fakeHub} from './harness.ts';
+import {fakeHub, unfold} from './harness.ts';
 import {arrived} from './fakeHub.ts';
 import {isWebKit} from './engine.ts';
 
@@ -726,6 +726,7 @@ for (const [where, view] of [['1440', DESK], ['390', PHONE]] as const) {
       await live(page);
       await shows(page, count => count === 30);
       if (where === '390') return void (await page.getByRole('link', {name: /^Panes/}).waitFor({state: 'detached'}));
+      await unfold(page);
       const menu = () => page.getByRole('link', {name: /^Kanban/}).boundingBox().then(box => box!.width);
       const open = await menu();
       assert.ok(open > 150, `opening Panes folded nothing: ${open} px`);

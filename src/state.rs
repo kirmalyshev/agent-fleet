@@ -23,11 +23,12 @@ use crate::event::{
 };
 use crate::presence::{Agents, Move, Went};
 pub use crate::retire_state::Retire;
-pub use gates::GateRun;
+pub use gates::{GateRun, Green, RedAgain};
+pub(crate) use gates::{red_task, red_title};
 #[cfg(test)]
-pub use given::MAX_ANSWER;
+pub use given::MAX_REPORT;
+pub(crate) use given::{ANSWER_SHOWN, PASSES, SETUP_TEST_CHAT};
 pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
-pub(crate) use given::{PASSES, SETUP_TEST_CHAT};
 pub use given::{chat_task_head, chat_task_text};
 pub use giveups::{CardYes, Giveup};
 pub(crate) use goals::*;
@@ -50,8 +51,10 @@ mod batches;
 mod cards;
 mod chase;
 mod ci;
+mod closing;
 pub(crate) mod decisions;
 pub use ci::CI_TELL;
+mod agreed;
 mod episodes;
 mod first_steps;
 mod gates;
@@ -79,6 +82,8 @@ mod retire_hand;
 mod spawns;
 mod succession;
 mod sweeps;
+pub(crate) use sweeps::HadTrees;
+pub use sweeps::KeptItem;
 mod tasks;
 mod tokens;
 mod windows;
@@ -197,6 +202,13 @@ pub struct State {
     /// `FIX`, `ASK` or `REVIEW`, read or not (#2797). Gone when its life ends.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lead_work: BTreeMap<String, DateTime<Utc>>,
+    /// The closing words each up agent's lead told it last (#3004). Gone when its life ends.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub closing: BTreeMap<String, closing::ClosingWords>,
+    /// The issues the operator said yes to on a card with `builds`, by `owner/repo#n` (#3172).
+    /// Kept while the work goes on, so it outlives the card.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agreed: BTreeMap<String, agreed::Agreed>,
     /// The tasks each up agent held and does not any more, by agent and task: `task.unassigned`
     /// (#2797). One goes when the agent is given the task again, all when its life ends.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -479,6 +491,9 @@ pub struct State {
     /// Goals by `goal:<slug>` (#2130), ended ones too: a name is used once in the fleet.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub goals: BTreeMap<String, Goal>,
+    /// The Start new texts whose goal takes no interview (#3035), the newest 200.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub no_questions: BTreeSet<String>,
     /// The placed goals, the first first: one order for the whole hub (#2576).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub goal_order: Vec<Place>,
@@ -1205,6 +1220,9 @@ pub struct Hold {
     pub cwd: Option<String>,
     pub scope: Option<String>,
     pub since: DateTime<Utc>,
+    /// Whose it is, when its host said so (#3066); `State::charges` reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 impl Hold {
@@ -1236,6 +1254,7 @@ impl From<&ResourceHold> for Hold {
             cwd: d.cwd.clone(),
             scope: d.scope.clone(),
             since: d.since,
+            agent: d.agent.clone(),
         }
     }
 }
@@ -1759,6 +1778,7 @@ impl State {
         self.lead_told.remove(agent);
         self.asked.remove(agent);
         self.lead_work.remove(agent);
+        self.closing.remove(agent);
         self.given_back.remove(agent);
         self.delivered.remove(agent);
         self.compactions.remove(agent);
@@ -2716,7 +2736,8 @@ impl State {
             | Known::AskAnswered(_)
             | Known::AskWithdrawn(_)
             | Known::AnswerHeld(_)
-            | Known::AnswerUndone(_) => self.fold_asks(e, k),
+            | Known::AnswerUndone(_)
+            | Known::DecisionClaimed(_) => self.fold_asks(e, k),
             Known::MsgSent(d) => {
                 if e.actor.kind == ActorKind::Hub
                     && d.kind == STILL_WAITING
@@ -2728,6 +2749,12 @@ impl State {
                 if e.actor.kind == ActorKind::Host {
                     self.note_cards(d);
                     self.note_asks_told(&d.reference);
+                }
+                if e.actor.kind == ActorKind::Human
+                    && d.kind == "DECIDE"
+                    && let Some(re) = &e.re
+                {
+                    self.note_claim_told(re, &d.to);
                 }
                 if d.kind == "HANDOFF?"
                     && let Some((target, _)) = self.spawn_entry_of(&d.reference)
@@ -2744,6 +2771,9 @@ impl State {
                     self.move_reminder(ask, &ReminderMove::Carried { tell: &e.id });
                 }
                 let to = self.recipient(&d.to).unwrap_or(&d.to).to_string();
+                if e.actor.id != to {
+                    self.note_changes_told(&to, &d.kind, ts);
+                }
                 if matches!(e.actor.kind, ActorKind::Agent | ActorKind::Human)
                     && e.actor.id != to
                     && self.agents.contains_key(&to)
@@ -2769,6 +2799,7 @@ impl State {
                     if crate::event::TellKind::parse(&d.kind).asks() {
                         self.asked.insert(to.clone(), ts);
                     }
+                    self.note_closing(&e.id, &e.actor.id, &to, &d.kind, ts);
                     self.told.insert(to, ts);
                 }
                 // A queue's `SPAWN-FAILED` tell (`re` = the entry, from its host) is what marks
@@ -3212,7 +3243,16 @@ impl State {
                 }
             }
             Known::TreeClaim(_) => self.fold_retire(e, k),
-            Known::GoalCreated(_)
+            Known::GoalWorkflow(_)
+            | Known::GoalRoundAsked(_)
+            | Known::GoalRoundAnswered(_)
+            | Known::GoalSummedUp(_)
+            | Known::GoalUnderstood(_)
+            | Known::GoalStage(_)
+            | Known::GoalPaused(_)
+            | Known::GoalResumed(_)
+            | Known::GoalNoQuestions(_)
+            | Known::GoalCreated(_)
             | Known::GoalChanged(_)
             | Known::GoalChangeProposed(_)
             | Known::GoalChangeAccepted(_)
@@ -3246,8 +3286,7 @@ impl State {
             | Known::AnswerMarked(_)
             | Known::DecisionNoted(_)
             | Known::DecisionStruck(_)
-            | Known::DecisionRestored(_)
-            | Known::DecisionClaimed(_) => {}
+            | Known::DecisionRestored(_) => {}
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
             // holds is never stolen. Only its host clears it (the leader is gone or its
@@ -3317,10 +3356,12 @@ impl State {
                                 let ended = self.job_sessions.remove(&skey);
                                 // The host saw the session end or its number reused: a group
                                 // record that leads it and started after it is the new session
-                                // (#477), whoever's.
+                                // (#477), whoever's. One the host has not confirmed is its
+                                // writer's word (#483): its confirmation joins it later.
                                 if let Some(new) = self
                                     .detached
                                     .get(&skey)
+                                    .filter(|g| g.owns())
                                     .filter(|g| ended.is_none_or(|j| g.started > j.started))
                                 {
                                     self.job_sessions.insert(
@@ -3577,7 +3618,7 @@ impl State {
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.prune_mail(e.ts);
         self.prune_peer_tells(e.ts);
-        self.prune_given();
+        self.prune_given(e.ts);
         let mail = &self.mail;
         self.escalated
             .retain(|id| mail.get(id).is_some_and(Mail::queued));
@@ -5301,10 +5342,27 @@ mod tests {
             ),
             (b, t0 + chrono::Duration::minutes(2))
         );
-        // The host's end (it saw pid 600 alive and newer) hands the session to the newer
-        // group record that leads it; the clear leaves the group records alone.
         let mut end = job("host:h", 600, None, Some(600));
         end.actor.id = "host:h".into();
+        let mut seen = job("host:h", 600, Some(t1), None);
+        seen.actor.id = "host:h".into();
+        if let Body::Known(Known::ProcessDetached(d)) = &mut seen.body {
+            d.confirmed = true;
+        }
+        // #3083: a newer record the host has not confirmed gets no session at the end, and gets
+        // it with its confirmation.
+        let mut t = s.clone();
+        t.apply(&end);
+        assert!(!t.job_sessions.contains_key("h:600"), "a's word alone");
+        assert!(t.detached.contains_key("h:600"));
+        t.apply(&seen);
+        let j = &t.job_sessions["h:600"];
+        assert_eq!((j.agent.as_str(), j.started), (a, t1));
+        // Confirmed before the end: the session is b's until the host's end (it saw pid 600
+        // alive and newer) hands it to the newer group record that leads it; the clear leaves
+        // the group records alone.
+        s.apply(&seen);
+        assert_eq!(s.job_sessions["h:600"].agent, b);
         s.apply(&end);
         assert_eq!(
             (
@@ -6175,10 +6233,32 @@ mod tests {
         assert!(s.agents.away_ids().next().is_none());
     }
 
+    /// #3066: a seat may name its agent; one written before that reads, and so does its state.
+    #[test]
+    fn a_seat_reads_with_its_agent_and_without() {
+        use crate::event::HeavyJob;
+        let old = r#"{"host":"h","resource":"heavy","pid":7,"since":"2026-12-30T10:00:00Z"}"#;
+        let d: ResourceHold = serde_json::from_str(old).unwrap();
+        assert_eq!(Hold::from(&d).agent, None);
+        assert!(
+            !serde_json::to_string(&d).unwrap().contains("agent"),
+            "nothing new is written"
+        );
+        let new = old.replace("\"pid\"", "\"agent\":\"agent:h/s/a\",\"pid\"");
+        let d: ResourceHold = serde_json::from_str(&new).unwrap();
+        assert_eq!(Hold::from(&d).agent.as_deref(), Some("agent:h/s/a"));
+        let kept = r#"{"pid":7,"cwd":null,"scope":null,"since":"2026-12-30T10:00:00Z"}"#;
+        assert_eq!(serde_json::from_str::<Hold>(kept).unwrap().agent, None);
+        let job = r#"{"pid":7,"since":"2026-12-30T10:00:00Z","agent":"agent:h/s/a"}"#;
+        let job: HeavyJob = serde_json::from_str(job).unwrap();
+        assert_eq!(job.agent.as_deref(), Some("agent:h/s/a"));
+    }
+
     #[test]
     fn resources_follow_their_holder_and_queue() {
         let since = Utc::now();
         let hold = |pid| ResourceHold {
+            agent: None,
             host: "h".into(),
             resource: "sim".into(),
             pid,
@@ -6231,6 +6311,7 @@ mod tests {
         let at = |s: i64| Some(DateTime::from_timestamp(s, 0).unwrap());
         let hold = |pid, started| {
             Known::ResourceTaken(ResourceHold {
+                agent: None,
                 host: "h".into(),
                 resource: "sim".into(),
                 pid,
@@ -6278,6 +6359,7 @@ mod tests {
         // release, folded late, does not clear the second.
         let seated = |at_seat: i64| {
             Known::ResourceTaken(ResourceHold {
+                agent: None,
                 host: "h".into(),
                 resource: "sim".into(),
                 pid: 5,

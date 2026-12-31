@@ -103,6 +103,10 @@ fn booted() -> Option<i64> {
     parse_btime(&text("/proc/stat")?)
 }
 
+pub fn booted_at() -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(booted()?, 0)
+}
+
 fn boot_id() -> Option<String> {
     let id = text("/proc/sys/kernel/random/boot_id")?.trim().to_string();
     (!id.is_empty()).then_some(id)
@@ -174,17 +178,54 @@ pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
 
 pub fn started_beside_files(pid: u32) -> Option<DateTime<Utc>> {
     // The age since boot, both sides in the kernel's own units, taken from the clock of now.
-    let up: f64 = text("/proc/uptime")?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()?;
-    let age = up - start_ticks(pid)? as f64 / clock_tick() as f64;
-    Some(Utc::now() - chrono::Duration::milliseconds((age.max(0.0) * 1000.0) as i64))
+    let start = start_ticks(pid)? as f64 / clock_tick() as f64;
+    let (up, now) = one_moment(uptime, Utc::now)?;
+    let age = up - start;
+    Some(now - chrono::Duration::milliseconds((age.max(0.0) * 1000.0) as i64))
+}
+
+fn uptime() -> Option<f64> {
+    let up = text("/proc/uptime")?;
+    up.split_whitespace().next()?.parse().ok()
+}
+
+/// The time since boot and the wall clock of one moment. A thread put aside between the two
+/// would make every start later by the pause, so the wall clock is read on both sides, and
+/// all again when they are apart or it went back. `None` when no try is close enough: no
+/// answer is doubt, a wrong one frees a lock.
+fn one_moment(
+    up: impl Fn() -> Option<f64>,
+    wall: impl Fn() -> DateTime<Utc>,
+) -> Option<(f64, DateTime<Utc>)> {
+    const TRIES: usize = 5;
+    const APART: chrono::TimeDelta = chrono::TimeDelta::milliseconds(20);
+    for _ in 0..TRIES {
+        let before = wall();
+        let up = up()?;
+        let after = wall();
+        if (chrono::TimeDelta::zero()..=APART).contains(&(after - before)) {
+            return Some((up, after));
+        }
+    }
+    None
 }
 
 pub fn memory_pressed() -> bool {
     false
+}
+
+pub fn memory_word() -> super::MemoryWord {
+    text("/proc/pressure/memory")
+        .and_then(|s| super::procfs::parse_waiting(&s))
+        .map_or(super::MemoryWord::Silent, super::MemoryWord::Waiting)
+}
+
+pub fn memory_held(pid: u32) -> Option<u64> {
+    Some(super::procfs::parse_held(&of(pid, "status")?))
+}
+
+pub fn program_name(_: u32) -> Option<String> {
+    None
 }
 
 pub fn full_swap_is_a_shortage() -> bool {
@@ -208,6 +249,29 @@ pub fn argv(pid: u32) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect()
+}
+
+/// Only a process that hides its own, or another user's.
+pub fn hides_environments() -> bool {
+    false
+}
+
+/// Asked only where environments are hidden.
+pub fn has_terminal(_: u32) -> Option<bool> {
+    None
+}
+
+/// Whether `pid` has a controlling terminal, as `stat` says.
+pub fn on_terminal(pid: u32) -> Option<bool> {
+    // The name, in brackets, may hold anything: the fields count from its end.
+    let stat = of(pid, "stat")?;
+    let tty = stat.rsplit_once(')')?.1.split_whitespace().nth(4)?;
+    Some(tty != "0")
+}
+
+/// Asked only where environments are hidden.
+pub fn service_pids() -> Option<std::collections::HashSet<u32>> {
+    None
 }
 
 pub fn argvs(pids: &[u32]) -> Vec<(u32, Vec<String>)> {
@@ -909,5 +973,38 @@ mod tests {
         use std::os::fd::AsFd as _;
         let id = |at: &str| super::mount_id(std::fs::File::open(at).unwrap().as_fd()).unwrap();
         assert_ne!(id("/"), id("/proc"));
+    }
+
+    /// What `one_moment` tells, in milliseconds, of a clock that stands but for these steps:
+    /// one after each reading of the wall clock or the time since boot, in turn. The wall
+    /// clock is 1000 s ahead of the time since boot.
+    fn moment(steps: &[i64]) -> Option<(i64, i64)> {
+        let (at, turn) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let read = || {
+            let now = at.get();
+            at.set(now + steps.get(turn.get()).unwrap_or(&0));
+            turn.set(turn.get() + 1);
+            now
+        };
+        let up = || Some(read() as f64 / 1000.0);
+        let wall = || chrono::DateTime::from_timestamp_millis(1_000_000 + read()).unwrap();
+        super::one_moment(up, wall)
+            .map(|(up, wall)| ((up * 1000.0).round() as i64, wall.timestamp_millis()))
+    }
+
+    #[test]
+    fn a_pause_between_the_two_clocks_is_seen_and_they_are_read_again() {
+        assert_eq!(moment(&[]), Some((0, 1_000_000)));
+        assert_eq!(moment(&[0, 20]), Some((0, 1_000_020)), "close enough");
+        // The pause of #3096, after the time since boot, and one before it.
+        assert_eq!(moment(&[0, 150]), Some((150, 1_000_150)));
+        assert_eq!(moment(&[3000]), Some((3000, 1_003_000)));
+        // A wall clock set back in between.
+        assert_eq!(moment(&[0, -50]), Some((-50, 999_950)));
+        // Four pauses, and the fifth try is good.
+        let four = [0, 2400, 0].repeat(4);
+        assert_eq!(moment(&four), Some((9600, 1_009_600)));
+        // A pause at every try: no answer, not a late one.
+        assert_eq!(moment(&[0, 2400, 0].repeat(5)), None);
     }
 }

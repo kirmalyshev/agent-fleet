@@ -75,8 +75,14 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
         assert!(said.contains(line), "no {line:?} in:\n{said}");
     }
     assert!(rules.is_file());
-    let talk = "says how to reach it.\nTalk to the coordinator there, in the tab Panes.\n";
+    let talk = "signed in.\nTalk to the coordinator there, in the tab Panes.\n";
     assert!(said.contains(talk), "{said}");
+    let board = format!("http://127.0.0.1:{}/#", home.port);
+    let opened = home.opened();
+    assert!(
+        opened.len() == 1 && opened[0].starts_with(&board),
+        "{opened:?}"
+    );
     let unproven = "  ! o/r requires no checks on GitHub and has no gate of its own";
     assert!(said.contains(unproven), "{said}");
     let written = std::fs::read_to_string(&file).unwrap();
@@ -89,6 +95,7 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     let (ok, said) = home.agent_fleet(&["setup", "--program", "claude", "--test"]);
     assert!(ok && said.contains("not tested:"), "{said}");
     assert!(said.contains(talk), "not on a second run:\n{said}");
+    assert_eq!(home.opened(), opened, "the board opens once");
     assert!(said.contains(unproven), "{said}");
     for line in &once {
         assert!(!said.contains(line), "said again: {line:?} in:\n{said}");
@@ -130,6 +137,34 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     soon("the server's end", || {
         home.sessions().is_none().then_some(())
     });
+}
+
+/// #1901: a host that is slow to say the coordinator's end is waited for, and the person hears so.
+#[test]
+fn remove_waits_for_a_slow_host_to_say_that_the_coordinator_ended() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    home.stop_the_host();
+    let said = std::thread::scope(|scope| {
+        let removed = scope.spawn(|| home.remove_in_a_terminal());
+        // It goes on only once the wait is said, or is over: no sooner on a slow machine.
+        soon("the wait", || {
+            let screen = home.tmux_of_a_person(&["capture-pane", "-p", "-J", "-t", "person"]);
+            let waits = "waiting up to 300 s for the host to confirm that the coordinator ended";
+            let over = "closed the host's pane";
+            (screen.contains(waits) || screen.contains(over)).then_some(())
+        });
+        // It is gone where `--remove` did not wait for it.
+        if home.at("data/setup.json").exists() {
+            home.let_the_host_go_on();
+        }
+        removed.join().unwrap()
+    });
+    let (ok, ps) = home.agent_fleet(&["ps"]);
+    assert!(ok && !ps.contains("/fleet/coordinator"), "{said}\n{ps}");
+    assert!(said.contains("waiting up to 300 s for the host"), "{said}");
+    assert!(!said.contains("did not confirm"), "{said}");
 }
 
 /// #2151: with no terminal `--remove` says which coordinator it would close, and closes
@@ -267,11 +302,9 @@ fn a_coordinator_somebody_else_asked_for_is_not_taken() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     tmux(&["kill-window", "-t", "fleet:coordinator"]);
-    let gone = (0..60).any(|_| {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        !home.agent_fleet(&["ps"]).1.contains(&id)
+    soon("it is gone", || {
+        (!home.agent_fleet(&["ps"]).1.contains(&id)).then_some(())
     });
-    assert!(gone, "{}", home.agent_fleet(&["ps"]).1);
     // The host is held still: `setup` runs between the other's request and the coordinator's first
     // report, when it must neither ask for a second one nor take that one for its own.
     tmux(&["send-keys", "-t", "fleet:host", "C-z"]);
@@ -386,7 +419,12 @@ fn a_coordinator_queued_for_the_hosts_limit_is_said_with_its_reason() {
 /// #2151: the lines after the yes that depend on what the person chose or has.
 #[test]
 fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
-    let Some(home) = tmux_machine() else { return };
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    // `setup` looks for the host's report for as long as it waits at all, however slow the machine.
+    let look = "AGENT_FLEET_TEST_REPORT_LOOK_S";
+    home.env.push((look, "300"));
     // A model the person chose is said.
     let file = home.at("cfg/fleet.toml");
     let machine = std::fs::read_to_string(&file).unwrap();
@@ -403,7 +441,7 @@ fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
         "{said}"
     );
     assert!(said.contains("✓ connected o/r ("), "{said}");
-    // The host started with it, and so has reported it.
+    // The host started with it, and so reports it within the look.
     let waits = "host to report";
     assert!(!said.contains(waits), "{said}");
 
@@ -418,10 +456,13 @@ fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
     let two = two.to_string_lossy().into_owned();
     let connect = ["setup", "--repo", "o/two", "--checkout", &two];
     // A host that runs reports a new repository only with its next heartbeat, and the run says that
-    // it waits. The wait is up to a minute: this run is ended at the line.
+    // it waits. The host is held still, so that no heartbeat comes before the line, where this run
+    // is ended.
+    home.stop_the_host();
     let mut run = home
         .command(env!("CARGO_BIN_EXE_agent-fleet"))
         .args(connect)
+        .env(look, "0")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -439,7 +480,7 @@ fn setup_says_a_chosen_model_each_repository_and_where_to_talk() {
     assert!(said.ends_with(line), "{said}");
     assert!(said.contains("✓ connected o/two ("), "{said}");
 
-    // One that starts reports what it has at once: nothing to wait for.
+    // One that starts reports what it has within the look: nothing to say.
     home.kill_the_host();
     let (ok, said) = home.agent_fleet(&connect);
     assert!(ok && !said.contains(waits), "{said}");

@@ -12,6 +12,7 @@ set -eu
 
 # The repository's own command:
 #   ./dev clean
-# Containers and volumes of a worktree that is gone, with a project name per worktree:
-#   docker compose -p <project of a deleted worktree> down --volumes
+# Containers and volumes of a worktree that is gone. The name alone does not say so: a folder in
+# another clone can have the same one. The label com.docker.compose.project.working_dir does:
+#   docker compose -p <project whose containers all name a folder that is gone> down --volumes
 # Dependency folders of finished worktrees (node_modules, venv) rebuild on demand.

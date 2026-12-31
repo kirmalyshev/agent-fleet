@@ -2,11 +2,11 @@
 //! lead could be given, and why that one. Pure; it gives nothing and orders nothing.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, Utc};
 
-use super::{Lead, Status, for_work, leads, load, name};
+use super::{FITS, Lead, Status, for_work, leads, load, name};
 use crate::event::{Level, TaskState};
 use crate::fleet_config::LeadLimits;
 use crate::presence::Life;
@@ -25,7 +25,8 @@ pub struct Offer {
     pub lead: String,
     pub free_for: Duration,
     pub task: String,
-    pub title: String,
+    /// The title the offer may quote (`Task::own_title`).
+    pub said: Option<String>,
     /// Why this task, in words: its goal, what of the lead's it matches.
     pub why: String,
     /// The number of its goal in the order of goals (#2576), when it is next there.
@@ -39,10 +40,11 @@ impl Offer {
             name(&self.lead),
             super::span(self.free_for)
         );
-        let (task, title, why) = (&self.task, &self.title, &self.why);
+        let (task, why) = (&self.task, &self.why);
+        let title = (self.said.as_ref()).map_or(String::new(), |t| format!(" \"{t}\""));
         let what = match self.goal_no {
-            Some(n) => format!(". Next in the order: {task} \"{title}\", goal {n} ({why})"),
-            None => format!(", and nobody holds {task} \"{title}\" ({why})"),
+            Some(n) => format!(". Next in the order: {task}{title}, goal {n} ({why})"),
+            None => format!(", and nobody holds {task}{title} ({why})"),
         };
         format!(
             "{free}{what}. Will you give it? `agent-fleet task add {task} --to {}`",
@@ -148,15 +150,29 @@ fn takes(s: &State, l: &Lead, now: DateTime<Utc>) -> bool {
         })
 }
 
-/// The work of `l`'s repositories among `tasks`, the one to give first: on an open goal, its own
+/// The tasks nobody holds that are not too old to give.
+pub(crate) fn unheld_now(s: &State, now: DateTime<Utc>) -> Vec<(&str, &Task)> {
+    let mut tasks = unheld(s, now);
+    tasks.retain(|(_, t)| now - moved(t) < OLD);
+    tasks
+}
+
+/// One task a lead could be given.
+pub(crate) struct Ranked {
+    pub task: String,
+    pub title: String,
+    /// The title a message may quote.
+    pub said: Option<String>,
+    /// `None`: only its date speaks for it.
+    pub why: Option<String>,
+    goal_no: Option<usize>,
+}
+
+/// The work of `l`'s repositories among `tasks`, the one to give first ahead: on an open goal, its own
 /// goals before others', each in the order of goals and tasks (#2576); then work on no goal, what
 /// matches the lead's domain or areas first, then the newest.
-fn best(
-    s: &State,
-    l: &Lead,
-    tasks: &[(&str, &Task)],
-    places: &BTreeMap<&str, (usize, usize)>,
-) -> Option<(String, String, String, Option<usize>)> {
+pub(crate) fn ranked(s: &State, l: &Lead, tasks: &[(&str, &Task)]) -> Vec<Ranked> {
+    let places = priority::places(s);
     let in_repos = |id: &str, t: &Task| {
         let linked = t.url.as_deref().unwrap_or_default().to_lowercase();
         l.repos.iter().any(|r| {
@@ -166,7 +182,7 @@ fn best(
                 || linked.starts_with(&format!("https://github.com/{}/", r.to_lowercase()))
         })
     };
-    tasks
+    let mut all: Vec<_> = tasks
         .iter()
         .filter(|(id, t)| in_repos(id, t))
         .map(|(id, t)| {
@@ -189,19 +205,29 @@ fn best(
                 fit.as_ref().map(|f| (f.0, f.1)),
                 moved(t),
             );
-            let mut why: Vec<String> = goal
-                .map(|g| format!("on goal \"{}\"", g.words.text))
-                .into_iter()
-                .collect();
-            why.extend(fit.map(|f| f.2));
-            if why.is_empty() {
-                why.push("the newest in its repositories".into());
-            }
-            let what = (id.to_string(), t.title.clone(), why.join("; "));
-            (key, what, place.map(|p| p.1))
+            let on_goal = goal.map(|g| format!("on goal \"{}\"", g.words.text));
+            let said = t.own_title(id).map(str::to_string);
+            // What matched a stranger's title is that title's words, so it is not told.
+            let why = match (&said, fit) {
+                (Some(_), fit) => {
+                    let mut why: Vec<String> = on_goal.into_iter().collect();
+                    why.extend(fit.map(|f| f.2));
+                    (!why.is_empty()).then(|| why.join("; "))
+                }
+                (None, fit) => on_goal.or_else(|| fit.map(|_| FITS.to_string())),
+            };
+            let one = Ranked {
+                task: id.to_string(),
+                title: t.title.clone(),
+                said,
+                why,
+                goal_no: place.map(|p| p.1),
+            };
+            (key, one)
         })
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.0.cmp(&a.1.0)))
-        .map(|(_, (id, title, why), goal_no)| (id, title, why, goal_no))
+        .collect();
+    all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.task.cmp(&b.1.task)));
+    all.into_iter().map(|(_, one)| one).collect()
 }
 
 /// What to offer now. A lead in `told` was offered something in this free stretch, and a task in
@@ -222,18 +248,19 @@ pub fn offers(
         .filter(|l| !told.contains(&l.id) && takes(s, l, now))
         .collect();
     free.sort_by_key(|l| free_since(s, &l.id, now));
-    let places = priority::places(s);
     let mut offers = Vec::new();
     for l in free {
-        let Some((task, title, why, goal_no)) = best(s, &l, &tasks, &places) else {
+        let Some(first) = ranked(s, &l, &tasks).into_iter().next() else {
             continue;
         };
+        let (task, said, goal_no) = (first.task, first.said, first.goal_no);
+        let why = (first.why).unwrap_or_else(|| "the newest in its repositories".into());
         tasks.retain(|(id, _)| *id != task);
         offers.push(Offer {
             free_for: now - free_since(s, &l.id, now),
             lead: l.id,
             task,
-            title,
+            said,
             why,
             goal_no,
         });

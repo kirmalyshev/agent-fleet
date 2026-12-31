@@ -10,10 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::Level;
 use crate::fleet_config::LeadLimits;
-use crate::state::{CARD, State, Wait};
+use crate::state::{CARD, LeadPhase, NoLead, State, Wait};
 
 mod offers;
-pub use offers::{OLD, Offer, Offers, offers};
+pub use offers::{OLD, Offers, offers};
+
+/// Why work of a stranger's title is named before other work: not which of its words fit.
+pub(crate) const FITS: &str = "it fits what this lead works on";
+pub(crate) use offers::{ranked, unheld_now};
 
 /// The window the waited hours are summed over.
 const WINDOW: Duration = Duration::hours(4);
@@ -149,6 +153,67 @@ fn areas(s: &State, lead: &str, repo: Option<&str>) -> Vec<(String, usize)> {
     }
     let mut out: Vec<(String, usize)> = per.into_iter().map(|(a, n)| (a.into(), n)).collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// What a lead that is gone is still named for (#2823).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lost {
+    Project(String),
+    Goal(String),
+}
+
+impl Lost {
+    pub fn what(&self) -> String {
+        match self {
+            Lost::Project(p) => format!("project {p}"),
+            Lost::Goal(g) => format!("goal {g}"),
+        }
+    }
+
+    /// The command that names another.
+    fn mend(&self) -> String {
+        let quoted = crate::cmdline::sh_quote;
+        match self {
+            Lost::Project(p) => format!("agent-fleet role <agent> --leads {}", quoted(p)),
+            Lost::Goal(g) => format!("agent-fleet goal give {} <agent>", quoted(g)),
+        }
+    }
+}
+
+/// `lost` of one gone lead, as its tell and `doctor` say it.
+pub fn left_by(lead: &str, lost: &[Lost]) -> String {
+    let each: Vec<String> = (lost.iter())
+        .map(|l| format!("{} (`{}`)", l.what(), l.mend()))
+        .collect();
+    let lead = crate::agent_id::short(lead);
+    format!("{lead} is gone and still leads {}", each.join(", "))
+}
+
+/// Each gone lead still named for a project or an open goal, by who ran its work last, that the
+/// fleet does not bring back by itself: the host of a `[leads]` slot that is not stopped does.
+pub fn gone_leads(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Vec<Lost>> {
+    let projects = s
+        .project_leads
+        .iter()
+        .filter(|(_, lead)| s.agent_gone(lead, now).is_some())
+        .map(|(project, lead)| (lead.as_str(), Lost::Project(project.clone())));
+    let goals = s
+        .goals
+        .iter()
+        .filter(|(id, _)| s.goal_marks(id, now).no_lead == Some(NoLead::Gone))
+        .filter_map(|(id, g)| Some((g.answers().lead()?, Lost::Goal(id.clone()))));
+    let mut out = BTreeMap::<String, Vec<Lost>>::new();
+    for (lead, lost) in projects.chain(goals) {
+        let lead = s.running_now(lead);
+        let restarted = s.standing_leads.values().any(|slot| {
+            s.running_now(&slot.holder) == lead
+                && !matches!(slot.phase(), LeadPhase::Stopped { .. })
+        });
+        if !restarted {
+            out.entry(lead).or_default().push(lost);
+        }
+    }
     out
 }
 
@@ -361,19 +426,20 @@ fn hours_of(s: &State, lead: &str, who: &str, now: DateTime<Utc>) -> f64 {
     waited.num_seconds() as f64 / 3600.0
 }
 
-/// The open tasks of `lead` and of its reports as `(waited hours, title)`, the most waited first.
-fn open_tasks(s: &State, lead: &str, now: DateTime<Utc>) -> Vec<(f64, String)> {
+/// The open tasks of `lead` and of its reports as `(waited hours, title, name in a message)`,
+/// the most waited first.
+fn open_tasks(s: &State, lead: &str, now: DateTime<Utc>) -> Vec<(f64, String, String)> {
     let team = reports(s, lead);
-    let mut out: Vec<(f64, String)> = s
+    let mut out: Vec<(f64, String, String)> = s
         .tasks
-        .values()
-        .filter(|t| {
+        .iter()
+        .filter(|(_, t)| {
             !t.state().is_terminal()
                 && (t.lead.as_deref() == Some(lead) || t.owner().is_some_and(|o| team.contains(&o)))
         })
-        .map(|t| {
+        .map(|(id, t)| {
             let hours = t.owner().map_or(0.0, |o| hours_of(s, lead, o, now));
-            (hours, t.title.clone())
+            (hours, t.title.clone(), t.said(id).to_string())
         })
         .collect();
     out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -476,11 +542,19 @@ pub fn advice(
                 if !tasks.is_empty() {
                     lines.push("Open tasks, by agent-hours waited in 4h:".into());
                 }
-                for (hours, title) in tasks.iter().take(TASKS_LISTED) {
+                for (hours, _, title) in tasks.iter().take(TASKS_LISTED) {
                     lines.push(format!("  {hours:.1}h {title}"));
                 }
                 if tasks.len() > TASKS_LISTED {
                     lines.push(format!("  and {} more", tasks.len() - TASKS_LISTED));
+                }
+                // A task named by its id alone says nothing of what it is about.
+                if tasks
+                    .iter()
+                    .take(TASKS_LISTED)
+                    .any(|(_, t, said)| t != said)
+                {
+                    lines.push(crate::state::WHERE_TO_LOOK.into());
                 }
             }
             Advice {

@@ -24,7 +24,9 @@ import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fle
 import {useGrowing} from '../useGrowing.ts';
 import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth, SendBack, WhyYou} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
-import {named} from '../team.ts';
+import {named, seatOf} from '../team.ts';
+import {AgentLink} from '../agentLink.tsx';
+import {ForGoal, LedGoals} from '../ForGoal.tsx';
 import {Members} from './marks.tsx';
 import {TitleStart} from '../StartNew.tsx';
 
@@ -47,11 +49,13 @@ function Reason({text}: {text?: string}) {
   );
 }
 
-function Head({name, url, at}: {name: string; url?: string | null; at: string}) {
+function Head({name, url, at, agent}: {name: string; url?: string | null; at: string; /** The card is this agent's, not a task's. */ agent?: string}) {
   return (
     <HStack gap={2} hAlign="between" vAlign="start">
       <StackItem size="fill">
-        {url && webUrl(url) ? (
+        {agent ? (
+          <AgentLink agent={agent} name={name} />
+        ) : url && webUrl(url) ? (
           <ExtLink type="code" href={url} tooltip={url}>{name}</ExtLink>
         ) : (
           <Text type="code" wordBreak="break-all">{name}</Text>
@@ -66,6 +70,7 @@ function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet:
   const isPhone = useAppShellMobile().isMobile;
   const {task, spawn} = card;
   const {head: who, member} = card.who ? named(board as never, card.who, task?.lead) : {head: null, member: undefined};
+  const seat = card.who ? seatOf(board as never, card.who, task?.lead) : '';
   const agent = card.who ? fleet.agents[card.who] : undefined;
   if (spawn) {
     const tries = spawn.phase?.tries || spawn.phase?.attempt || 0;
@@ -73,23 +78,29 @@ function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet:
       <Card padding={3} data-row="">
         <VStack gap={1}>
           <Head name={spawn.request.target} at={card.since} />
-          <Small>{[spawn.request.host, `asked by ${who}`, tries > 1 && `try ${tries}`].filter(Boolean).join(' · ')}</Small>
+          <Small>
+            {`${spawn.request.host} · asked by `}
+            <AgentLink agent={seat} type="supporting" />
+            {tries > 1 && ` · try ${tries}`}
+          </Small>
           <Reason text={card.reason} />
         </VStack>
       </Card>
     );
   }
   const name = task ? card.id!.replace(/^task:/, '') : member ? `${who}’s team` : who!;
-  const title = !task ? 'no task' : task.title !== card.id ? task.title : undefined;
+  const title = task && task.title !== card.id ? task.title : undefined;
   const where = task ? (who ? (agent?.host ?? 'gone') : null) : agent?.host;
   const outcome = card.col === 'done' && task ? taskState(task) : undefined;
   return (
     <Card padding={3} data-row="">
       <VStack gap={1}>
-        <Head name={name} url={task?.url} at={card.since} />
+        <Head name={name} url={task?.url} at={card.since} agent={task ? undefined : seat} />
         {title && <Text color={task ? 'primary' : 'secondary'} wordBreak="break-word">{title}</Text>}
+        <ForGoal task={task} board={board} />
+        {!task && <LedGoals agent={seat} board={board} />}
         <HStack gap={1} vAlign="center">
-          {task && (who ? <Name>{who}</Name> : <Small>no owner</Small>)}
+          {task && (who ? <AgentLink agent={seat} color="secondary" /> : <Small>no owner</Small>)}
           {where && (
             <StackItem style={{flexShrink: 0}}>
               <Small>{task ? `· ${where}` : where}</Small>
@@ -99,7 +110,7 @@ function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet:
             <OpenPane to={pane} isFinger={isPhone} />
           </StackItem>
         </HStack>
-        {member && <Members id={card.id ?? card.agent!} names={[member]} />}
+        {member && <Members id={card.id ?? card.agent!} agents={[card.who!]} />}
         {outcome && outcome !== 'completed' && (
           <HStack>
             <Token size="sm" color={outcome === 'failed' ? 'red' : 'default'} label={outcome} />
@@ -145,8 +156,8 @@ function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: K
           {isOpen && (
             <VStack gap={3} paddingBlockStart={3}>
               {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
-              {asker && <Small>{`Asked by ${asker}`}</Small>}
-              <Context text={ask.context} question={ask.question} />
+              {asker && <Small>{'Asked by '}<AgentLink agent={item?.lead?.agent ?? ask.by} name={asker} type="supporting" /></Small>}
+              <Context text={ask.context} question={ask.question} cause={ask.cause} />
               {pictures > 0 && (
                 <Text display="block">
                   {plural(pictures, 'picture')}
@@ -262,7 +273,7 @@ export function KanbanTab({board, token, skew, askedAt}: {board: Board; token: s
         filter.trim() ? (
           <EmptyState headingLevel={2} title="Nothing matches the filter" />
         ) : (
-          <EmptyState headingLevel={2} title="No tasks and no agents" description="Tasks appear when agents run agent-fleet task add; agents as soon as a host agent sees them." />
+          <EmptyState headingLevel={2} title="No tasks yet" actions={<Button label="Start with a goal" variant="secondary" href="#goals" />} />
         )
       ) : (
         <>
@@ -278,7 +289,7 @@ export function KanbanTab({board, token, skew, askedAt}: {board: Board; token: s
               <Small>Idle, no task:</Small>
               {idle.filter(c => !inTeams.includes(c)).map(c => (
                 <Tooltip key={c.agent} content={`${fleet.agents[c.agent!].host} · ${fleet.agents[c.agent!].state} for ${since(c.since)}`}>
-                  <Name>{short(c.agent!)}</Name>
+                  <span><AgentLink agent={c.agent!} color="secondary" /></span>
                 </Tooltip>
               ))}
               {inTeams.length > 0 && (

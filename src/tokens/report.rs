@@ -103,6 +103,14 @@ pub struct LeadRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RoleRow {
+    /// The role its spawn named, else the one its level says.
+    pub role: String,
+    #[serde(flatten)]
+    pub sum: Sum,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DayRow {
     pub day: NaiveDate,
     pub model: String,
@@ -123,6 +131,9 @@ pub struct Report {
     /// Largest team output first. A lead's row holds the rows of the leads under it.
     pub leads: Vec<LeadRow>,
     pub days: Vec<DayRow>,
+    /// Largest output first; empty while no spawn has named a role (#2823).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<RoleRow>,
     /// The day the price table was read; absent while nothing counted can be priced.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priced_on: Option<String>,
@@ -454,6 +465,42 @@ fn leads(state: &State, agents: &BTreeMap<&str, Sum>) -> Vec<LeadRow> {
     rows
 }
 
+/// What each role spent since `start`. Empty while no spawn has named one: the rows of the
+/// leads say the levels already.
+fn roles(state: &State, start: NaiveDate, prices: Option<&Table>) -> Vec<RoleRow> {
+    let entries = || state.tokens.days.range(start..).flat_map(|(_, e)| e);
+    if entries().all(|e| e.role.is_none()) {
+        return Vec::new();
+    }
+    let mut rows: BTreeMap<&str, Sum> = BTreeMap::new();
+    for e in entries() {
+        let by_level = || {
+            if state.project_leads.values().any(|a| *a == e.agent) {
+                return "project-lead";
+            }
+            match state.roles.get(&e.agent).map(|r| r.level) {
+                Some(Level::RootCoordinator) => "coordinator",
+                Some(Level::DomainLead | Level::ImplementationLead) => "goal-lead",
+                Some(Level::Implementer) => "implementer",
+                None => "no role",
+            }
+        };
+        let sum = rows
+            .entry(e.role.as_deref().unwrap_or_else(by_level))
+            .or_default();
+        sum.gaps(&e.gaps);
+        e.models.iter().for_each(|c| sum.count(c, prices));
+    }
+    let mut rows: Vec<RoleRow> = (rows.into_iter())
+        .map(|(role, sum)| RoleRow {
+            role: role.to_string(),
+            sum,
+        })
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.sum.output));
+    rows
+}
+
 /// Whether a writer has said of any count since `start` what a price needs.
 fn can_price(state: &State, start: NaiveDate) -> bool {
     state.tokens.days.range(start..).any(|(_, entries)| {
@@ -505,6 +552,7 @@ pub fn report(state: &State, today: NaiveDate, days: u64, prices: Option<&Table>
     r.tasks.sort_by_key(|t| std::cmp::Reverse(t.sum.output));
 
     r.leads = leads(state, &agents);
+    r.roles = roles(state, start, prices);
 
     r.days = models
         .into_iter()
@@ -585,6 +633,13 @@ pub fn render(r: &Report, parts: bool) -> String {
         );
     }
 
+    if !r.roles.is_empty() {
+        out += &format!("\n{:<34}{head}\n", "per role");
+        for row in &r.roles {
+            out += &format!("{:<34}{}\n", row.role, nums(&row.sum));
+        }
+    }
+
     out += &format!("\n{:<34}{head}\n", "per day and model");
     for d in &r.days {
         let name = format!("{} {}", d.day, d.model);
@@ -629,6 +684,7 @@ mod tests {
 
     fn entry(agent: &str, task: Option<&str>, output: u64) -> TokenEntry {
         TokenEntry {
+            role: None,
             agent: agent.into(),
             task: task.map(Into::into),
             host: "h".into(),
@@ -643,6 +699,34 @@ mod tests {
             }],
             gaps: Default::default(),
         }
+    }
+
+    /// #2823: a role of its own is a row of its own; with none named there are no rows.
+    #[test]
+    fn a_named_role_is_a_row_of_its_own() {
+        let mut s = State::default();
+        let day = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let entry = |agent: &str, role: Option<&str>, output| TokenEntry {
+            agent: agent.into(),
+            host: "h".into(),
+            role: role.map(Into::into),
+            models: vec![TokenCount {
+                model: "m".into(),
+                output: Some(output),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        s.tokens.days.insert(day, vec![entry("a", None, 1)]);
+        assert!(report(&s, day, 1, None).roles.is_empty());
+        let both = vec![entry("a", None, 1), entry("b", Some("reader"), 5)];
+        s.tokens.days.insert(day, both);
+        let got = report(&s, day, 1, None);
+        let rows: Vec<(&str, u64)> = (got.roles.iter())
+            .map(|r| (r.role.as_str(), r.sum.output))
+            .collect();
+        assert_eq!(rows, [("reader", 5), ("no role", 1)]);
+        assert!(render(&got, false).contains("per role"));
     }
 
     #[test]

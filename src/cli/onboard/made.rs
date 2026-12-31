@@ -248,7 +248,7 @@ pub(crate) async fn close(mux: &Mux, made: &MadePane, slow: impl FnOnce()) -> Re
     herdr_call(mux, "pane.close", json!({ "pane_id": made.pane })).await?;
     if !ends(made.program, SLOW).await {
         slow();
-        if !ends(made.program, END_WAIT - SLOW).await {
+        if !ends(made.program, super::patience(END_WAIT) - SLOW).await {
             anyhow::bail!("the {} still runs after its pane closed", made.role.name())
         }
     }
@@ -256,7 +256,7 @@ pub(crate) async fn close(mux: &Mux, made: &MadePane, slow: impl FnOnce()) -> Re
 }
 
 /// After this a wait is said.
-const SLOW: Duration = Duration::from_secs(5);
+pub(super) const SLOW: Duration = Duration::from_secs(5);
 
 /// How long a program gets to end after its pane closed: a hub or a host of a busy machine
 /// takes some seconds.

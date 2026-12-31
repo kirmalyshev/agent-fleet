@@ -39,6 +39,10 @@ impl tui::Fleet for Ctx {
         Ok(serde_json::from_value(self.client()?.flow().await?)?)
     }
 
+    async fn rules(&self, project: &str) -> Result<serde_json::Value> {
+        self.client()?.rules(project).await
+    }
+
     async fn task(&self, task: &str, body: Known, attempt: Option<String>) -> Result<String> {
         self.ownership_write(task, body, attempt).await
     }
@@ -122,7 +126,7 @@ impl tui::Fleet for Ctx {
     }
 
     fn checkouts(&self) -> Result<Vec<std::path::PathBuf>> {
-        connected(&self.cli.instance)
+        crate::connected::list(&self.cli.instance)
     }
 
     fn never_had_fleet(&self) -> bool {
@@ -591,6 +595,11 @@ impl Ctx {
     }
 
     pub(crate) async fn write(&self, e: Envelope<Known>) -> Result<String> {
+        Ok(self.write_queued(e).await?.0)
+    }
+
+    /// [`Ctx::write`], and whether the event only waits in the spool.
+    pub(crate) async fn write_queued(&self, e: Envelope<Known>) -> Result<(String, bool)> {
         let (ty, id) = (e.body.type_name(), e.id.clone());
         // A handoff request is a state-machine move: it is decided against the hub's present
         // and never spooled into a future the table may already have moved on (#640).
@@ -604,16 +613,18 @@ impl Ctx {
                     ""
                 }
             ));
-            return Ok(id);
+            return Ok((id, false));
         }
+        let mut queued = false;
         self.wrote(&match self.client()?.write(&e).await? {
             Sent::Accepted { duplicate: false } => format!("{ty} {id}"),
             Sent::Accepted { duplicate: true } => format!("{ty} {id} (already in the log)"),
             Sent::Spooled(why) => {
+                queued = true;
                 format!("{ty} {id} spooled ({why}); replays on the next write")
             }
         });
-        Ok(id)
+        Ok((id, queued))
     }
 
     pub(crate) async fn task_event(&self, task: &str, body: Known) -> Result<String> {
@@ -747,19 +758,6 @@ pub(crate) fn attributions(own: &std::path::Path) -> Result<crate::sweep::Attrib
     for dir in dirs.chain([own.to_path_buf()]) {
         for (agent, trees) in crate::sweep::read(&dir)? {
             all.entry(agent).or_default().extend(trees);
-        }
-    }
-    Ok(all)
-}
-
-/// The checkout of every repository connected on this machine: the `[repos]` of `own`'s
-/// fleet.toml and of every other instance's.
-pub(crate) fn connected(own: &str) -> Result<Vec<std::path::PathBuf>> {
-    let dirs = Paths::instance_dirs().context("the instances cannot be listed")?;
-    let mut all = Vec::new();
-    for name in dirs.iter().map(|(name, _)| name.as_str()).chain([own]) {
-        if let Some(dir) = crate::fleet_config::machine_dir(name) {
-            all.extend(crate::fleet_config::registered(&dir)?.into_values());
         }
     }
     Ok(all)

@@ -105,9 +105,19 @@ pub(crate) async fn lock_within(
 /// Whether somebody holds the lock on `path`. A shared probe, dropped at once: two that ask do not
 /// see each other. A lock that cannot be opened is held by nobody.
 pub(crate) fn is_held(path: &Path) -> bool {
-    File::open(path).is_ok_and(|f| {
-        flock(&f, FlockOperation::NonBlockingLockShared) == Err(rustix::io::Errno::WOULDBLOCK)
-    })
+    File::open(path).is_ok_and(|f| probe(&f))
+}
+
+/// The probe of [`is_held`]. It lets go outright, as [`Held`] does: a child forked meanwhile
+/// would keep the lock shared until it execs, and whoever takes the lock next would be refused.
+fn probe(f: &File) -> bool {
+    match flock(f, FlockOperation::NonBlockingLockShared) {
+        Ok(()) => {
+            let _ = flock(f, FlockOperation::Unlock);
+            false
+        }
+        Err(e) => e == rustix::io::Errno::WOULDBLOCK,
+    }
 }
 
 /// How often a lock is asked for whose holder may keep it for long.
@@ -171,6 +181,20 @@ mod tests {
         let held = try_lock(&path).unwrap().unwrap();
         let childs = held.0.try_clone().unwrap();
         drop(held);
+        assert!(try_lock(&path).unwrap().is_some());
+        drop(childs);
+    }
+
+    /// The same for a look: it met `merge::line`, where a look comes right before the try.
+    #[test]
+    fn a_look_leaves_the_lock_free_though_a_forked_child_still_has_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        drop(try_lock(&path).unwrap().unwrap());
+        let look = File::open(&path).unwrap();
+        let childs = look.try_clone().unwrap();
+        assert!(!probe(&look));
+        drop(look);
         assert!(try_lock(&path).unwrap().is_some());
         drop(childs);
     }

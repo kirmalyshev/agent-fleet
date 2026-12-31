@@ -16,6 +16,8 @@ export type GoalsBoard = {
   rows: GoalRow[];
   /** In the order of the page's sections. */
   projects: GoalProject[];
+  /** Their names as the order of projects stands. Absent from an older hub. */
+  order?: string[];
   /** "By lead", in order: goals with nobody (no `lead`, or a gone one), then the leads. Every
    *  id of `rows` stands in exactly one group: that view draws the groups and nothing else. */
   byLead: {lead?: Lead; goals: string[]; noGoalSince?: string}[];
@@ -33,8 +35,15 @@ export type GoalsBoard = {
   fresh: {id: string; project: string; text: string; known?: string; version: number; by: string; at: string; /** The project lead's check of these words. */ checked?: {by: string; words?: string}}[];
   /** Questions the coordinator was reminded of and has not answered, the oldest first. */
   unanswered?: {id: string; by: string; to: string; question: string; since: string}[];
+  /** The work agents propose that waits, outside the Inbox's number: the newest three and how
+   *  many more each project has. Absent from an older hub. */
+  suggested?: {newest: {name: string; project: string; text: string; gain?: string; cost?: string; by: string; at: string}[]; more?: {project: string; n: number}[]};
   /** The proposed goals, newest first: a card each. Absent from an older hub. */
   proposed?: GoalsBoard['fresh'];
+  /** "In order"; absent from an older hub. */
+  inOrder?: GoalsOrder;
+  /** The hub shows and writes what is new of #2823: "Map" shows. */
+  writes?: boolean;
   /** "What you told your leads": the ones the person has not seen, newest first. */
   noted: Note[];
   /** How many "All notes" lists. */
@@ -55,6 +64,8 @@ export type Note = {
   task?: {id: string; title?: string; url?: string};
   /** The strike that stands, which "Undo" names. */
   struck?: string;
+  /** Holds from now on; `false`: said of one case; absent: not said. */
+  standing?: boolean;
   canUndo: boolean;
 };
 /** `GET /board/goals/notes`. */
@@ -82,7 +93,7 @@ export type GoalRow = {
   behind?: {works: number; current: number};
   /** "4 tasks not looked at since version 2". The line shows only where `behind` is not. */
   notLooked?: {tasks: number; since: number};
-  /** `ask`: the cell says "Close it?" or "Change it?" in place of the number, "Accept it?" beside
+  /** `ask`: the cell says "Close it?" or "Change it?" in place of the number, "Start it?" beside
    *  it. A proposed goal adds nothing itself, but an operator's question of one of its tasks
    *  counts as anywhere: `{n: 1, ask: 'accept'}`; with none, `n` is 0.
    *  `accept` is a proposed goal and only that: it draws with a mark and a tag of its own, and
@@ -96,8 +107,31 @@ export type GoalRow = {
   stillDays?: number;
 };
 
+/** The goals as the queues take them; the page sorts nothing. */
+export type GoalsOrder = {goals: OrderedGoal[]};
+
+export type OrderedGoal = {
+  id: string;
+  project: string;
+  text: string;
+  lead?: Lead;
+  /** The person placed it. */
+  person?: true;
+  /** An arrow can take it past the goal beside it. */
+  up?: true;
+  down?: true;
+  /** Under way (`working`) and blocked. */
+  begun: GoalTask[];
+  /** What nobody has begun, in its order. */
+  free: (GoalTask & {person?: true})[];
+  /** The lead whose next task is the first of `free`. */
+  next?: string;
+};
+
 export type GoalProject = {
   name: string;
+  /** Who is named to lead it, above the leads of its goals. */
+  lead?: Lead;
   /** Its Rules screen answers. */
   rules?: true;
   /** `made` is absent while the hub still reads its decision book: draw no number. */
@@ -106,6 +140,8 @@ export type GoalProject = {
   reached: number;
   /** Absent from an older hub. */
   dropped?: number;
+  /** The proposals of work nobody has decided on; absent where there is none. */
+  proposals?: number;
 };
 
 /** Whether the fleet ever had a goal that still shows: open, proposed or ended. */
@@ -132,6 +168,7 @@ export const GOAL_PATHS = {
   rules: (project: string) => `/board/goals/rules?project=${encodeURIComponent(project)}`,
   noGoal: (project: string) => `/board/goals/none?project=${encodeURIComponent(project)}`,
   reached: (project: string) => `/board/goals/reached?project=${encodeURIComponent(project)}`,
+  proposals: (project: string) => `/board/goals/proposals?project=${encodeURIComponent(project)}`,
 } as const;
 
 /** A run of words; `gone` is crossed out, `new` is bold and underlined. The page puts a space
@@ -140,6 +177,17 @@ export type Run = {text: string; mark?: 'gone' | 'new'};
 /** A field before and after; absent where it says "not changed". */
 export type Compare = {text?: {was: Run[]; now: Run[]}; known?: {was: Run[]; now: Run[]}};
 export type Words = {version: number; text: string; known?: string};
+
+export type Question = {q: number; title: string; text: string; options?: string[]; recommended: string[]; several?: boolean; /** What the lead looked up. */ facts?: string};
+/** One of: the recommendation, or what was picked and written. */
+export type RoundAnswer = {q: number; picked?: string[]; words?: string; as_recommended?: boolean};
+export type Round = {id: string; number: number; questions: Question[]; answers?: {answer: RoundAnswer; via: string; by: string; at: string}[]};
+export type Summary = {id: string; means: string; reached_when: string; form: string; not_wanted: string; risks: string};
+export type Stage =
+  | {stage: 'placed' | 'understood' | 'design' | 'architecture' | 'breakdown' | 'work'}
+  | {stage: 'interview'; round?: Round}
+  | ({stage: 'summary'} & Summary);
+export type Course = {state: 'active'; at: Stage} | {state: 'paused'; at: Stage; by: string; why: string; ends: string; until?: string};
 
 export type GoalPage = {
   decisionsFailed?: string;
@@ -152,8 +200,12 @@ export type GoalPage = {
   /** Whether "History" shows. From the log, as the history is. */
   versions: number;
   waits: number;
+  /** The goal's stages (#3035); absent: it has none, and from an older hub. */
+  course?: Course;
+  /** The page offers to move them; absent: the release does not write stages. */
+  stages?: boolean;
   /** Open questions, by the id of their Inbox card, and what each holds up. */
-  asks: {id: string; holds?: {title: string; url?: string; ref?: string; pr?: Pull}}[];
+  asks: {id: string; holds?: {title: string; url?: string; ref?: string; pr?: Pull; /** Absent from an older hub. */ task?: string}}[];
   /** `left` is the goal's open tasks as the hub counts them; `why`, the text the lead wrote in
    *  the proposal's `left`. */
   closing?: {proposal: string; by: string; version: number; at: string; reached: string[]; left: {title: string; url?: string; ref?: string}[]; why?: string};
@@ -165,7 +217,7 @@ export type GoalPage = {
    *  version the lead has confirmed, the current one too; absent only when it has confirmed none.
    *  `toldAt` is the time of the tell to it, from the log; absent when none is found. */
   behind?: {works?: number; newIn?: {was: string; now: string}[]; toldAt?: string; notLooked: number};
-  said?: {text: string; at: string};
+  said?: {text: string; at: string; /** Who said it; absent from an older hub. */ by?: string};
   counts: {done: number; all: number; working: number; blocked: number; todo: number; moved: string; stillDays?: number};
   /** `followed` is false when the goal has no lead or a gone one. */
   others: {id: string; what: string; on: string; since: string; followed?: boolean}[];
@@ -181,7 +233,7 @@ export type GoalPage = {
   /** Open questions of the goal's tasks that an agent answers. */
   between?: {id: string; question: string; by: string; to: string; since: string; /** The coordinator has it now. */ escalated?: true; /** And `to` is up: it did not answer in time. */ silent?: true; /** Of the reminder to `to`: read when, or delivered only. */ reminder?: {read?: string}}[];
   /** The ones an agent answered, the newest first. */
-  decided?: {id: string; words: string; by: string; at: string; why?: string}[];
+  decided?: {id: string; words: string; by: string; at: string; why?: string; /** The lead's row it was decided by. */ rule?: string; /** "This was mine to decide" would take. */ claimable?: boolean; /** When the person said it was theirs to decide. */ claimedAt?: string; /** What they said it should be. */ claimedWords?: string; /** Who was told. */ told?: string[]}[];
   /** The hub writes something new of #2823: "Add a link" and "This was mine to decide" show. */
   writes?: boolean;
   /** The newest three, and how many there are. From the log, as every `Decision`. Both absent
@@ -281,6 +333,11 @@ export const MAX_CHARS = {text: 500, known: 500, why: 500, what: 500, left: 500,
 export type GoalDone = {now: string; duplicate?: boolean; said?: 'coordinator'; held?: string;
   /** Of a strike: the id "Undo" names. */
   strike?: string; until?: string;
+  /** Of a start or its undo: the goal; of a start, its words. */
+  goal?: string;
+  text?: string;
+  /** The proposal was started before this press: nothing was written. */
+  already?: boolean;
   /** Of a press on a decision, or of `tell`: whom the hub told. */
   told?: string[]};
 
@@ -294,6 +351,23 @@ export type GoalPress = {press: string} & (
   /** No `lead`: the coordinator chooses. */
   | {do: 'give'; goal: string; lead?: string}
   | {do: 'move'; goal: string; project: string}
+  /** Answers to the open round (#3035). */
+  | {do: 'round'; goal: string; round: string; answers: RoundAnswer[]; via: 'board' | 'phone'}
+  | {do: 'understood'; goal: string; summary: string}
+  | {do: 'not-understood'; goal: string; summary: string; words: string; via: 'board' | 'phone'}
+  | {do: 'stages'; goal: string; act: 'interview' | 'skip' | 'pause' | 'resume'; why?: string; ends?: string; until?: string}
+  /** "Who leads": no `lead` is "Nobody". */
+  | {do: 'lead'; project: string; lead?: string}
+  /** An arrow of "In order": the goal or the task goes past `past`, drawn beside it. */
+  | {do: 'place'; goal?: string; task?: string; up?: true; past: string}
+  /** "Order of projects", every name of `order`, as the window left them. */
+  | {do: 'order'; projects: string[]}
+  /** "Add a link"; `source`: where the goal comes from. */
+  | {do: 'link'; goal: string; url: string; title?: string; source?: true}
+  /** "Start it as a goal" (`accept`, with the words as the person left them) and "No". */
+  | {do: 'proposal'; proposal: string; accept: boolean; text?: string; known?: string}
+  /** "Undo" of a start, while no lead has the goal. */
+  | {do: 'unstart'; proposal: string}
   /** `hold` with `dropped`: "Not a goal", on a proposed one. The hub keeps it for Undo, as an
    *  answer (#1269), and the goal stays proposed until then. */
   | {do: 'close'; goal: string; outcome: 'reached' | 'dropped'; proposal?: string; hold?: boolean}
@@ -307,6 +381,8 @@ export type GoalPress = {press: string} & (
   /** What is right in place of a struck note. */
   | {do: 'tell'; note: string; words: string}
   | {do: 'is-decision'; answer: string}
+  /** "This was mine to decide", on a question a lead answered. */
+  | {do: 'claim'; ask: string; /** None: leave it, but ask next time. */ words?: string}
   /** "Put under a goal"; no `goal`: take it off. */
   | {do: 'task'; task: string; goal?: string}
   /** "Move" under a sent text. */
@@ -316,6 +392,29 @@ export type GoalPress = {press: string} & (
 /** 409: `error` says why (a moved "New goal" with tasks or changed words names what is under it); `newest` are the words as they are now, where the press stood on older ones. */
 export type GoalRefusal = {error: string; now: string; newest?: Words};
 
+/** `GET /board/goals/proposals`: those that wait first, then the decided ones, newest first. */
+export type Proposals = {
+  project: string;
+  /** `says`: why it was declined, or what came of it. */
+  /** `goal`: the one it was started as. */
+  proposals: {name: string; text: string; gain?: string; cost?: string; by: string; at: string; state: 'made' | 'accepted' | 'declined' | 'ended'; says?: string; goal?: string}[];
+  writes?: boolean;
+};
+
+/** A pull request a Save opened, while the hub has something to say of it. */
+export type Waits = {
+  number: number;
+  url: string;
+  /** What the Save asked for: a mode's word, or `you` or `lead`. */
+  value: string;
+  /** `moved`: its head is no longer the one of the yes. */
+  is: 'open' | 'moved' | 'closed' | 'merged';
+  /** The person merges it: the fleet does not. */
+  mine?: boolean;
+  /** A stricter mode, which holds on the fleet's computer already. */
+  holds?: boolean;
+};
+
 /** `GET /board/goals/rules`. */
 export type Rules = {
   project: string;
@@ -323,8 +422,45 @@ export type Rules = {
   mode?: {word: 'ask' | 'visible' | 'leads' | 'never'; from: 'repository' | 'yours'};
   /** The repository's own mode, looser than yours, so not taken. */
   asked?: 'ask' | 'visible' | 'leads' | 'never';
-  rows: {decision: string; who: string; source: 'Built in' | 'Default'}[];
+  /** What the merge mode's Save opened. */
+  waits?: Waits;
+  /** `key`: what its Save writes; absent where nobody can change the row. */
+  rows: {decision: string; key?: string; who: string; source: 'Built in' | 'Default' | 'Your settings' | 'Repository' | 'Repository, waits for your yes'; elsewhere?: string; noPull?: boolean; waits?: Waits}[];
   /** Absent without `[classes]` on the hub's machine. */
-  models?: {role: string; model: string}[];
+  /** `key`: as `[roles]` writes the role; absent where it has no class to set. */
+  models?: {role: string; model: string; key?: string; repo?: {file: string; link?: string}}[];
+  /** What a role can be set to. */
+  choices?: {class: string; model: string}[];
   writes: boolean;
+  /** Who is named to lead the project. */
+  projectLead?: Lead;
 };
+
+/** "Allow it" and "Keep mine": `mode` is written for this repository. `null`: done. */
+export function postRule(token: string, project: string, mode: string, save?: true): Promise<string | null> {
+  // Save pushes a branch and opens a pull request: the hub gives that five minutes.
+  return postSetting(token, save ? '/board/goals/rules/save' : '/board/goals/rules', {project, mode}, save ? 310_000 : 30_000);
+}
+
+/** A row's window's "Save": a pull request, as the merge mode's Save. `null`: done. */
+export const postWho = (token: string, project: string, key: string, who: 'you' | 'lead', unkeep = false) => postSetting(token, '/board/goals/rules/save', {project, key, who, ...(unkeep && {unkeep})}, 310_000);
+
+/** The models window's "Save": the class of each role that changed. `null`: done. */
+export const postModels = (token: string, project: string, roles: Record<string, string>) => postSetting(token, '/board/goals/rules/models', {project, roles}, 30_000);
+
+async function postSetting(token: string, path: string, body: object, within: number): Promise<string | null> {
+  let reply: Response;
+  try {
+    reply = await fetch(path, {
+      method: 'POST',
+      headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(within),
+    });
+  } catch {
+    return 'The hub did not answer.';
+  }
+  if (reply.ok) return null;
+  const said = (await reply.json().catch(() => null)) as {error?: string} | null;
+  return said?.error ?? `The hub did not save it (${reply.status}).`;
+}

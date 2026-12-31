@@ -18,6 +18,7 @@ import {loadTerm, loaded, type TermCode} from './loadTerm.ts';
 import {PHONE_KEYS, fontFor, onlyReports, paneUrl, pasted, protocols, sizeFor, shortName, typed, type Input, type Link} from './panes.ts';
 import {TERM_FONT} from './fonts.ts';
 import {followFont} from './termFont.ts';
+import {HOLDS_MS, paneMemory} from './paneMemory.ts';
 import {answerMs, described, paneSocket, type Outcome, type Typed} from './paneSocket.ts';
 import {KeptMessage, PaneComposer} from './PaneComposer.tsx';
 import {PaneField, emptied} from './PaneField.tsx';
@@ -118,8 +119,13 @@ function answerNothing({parser}: Terminal) {
   parser.registerCsiHandler({prefix: '?', final: 'h'}, onlyReports);
 }
 
+/** What a pane could not send as its agent was replaced, by agent: the pane of the next one says it. */
+const handed = new Map<string, Typed[]>();
+
 type Props = {
   agent: string;
+  /** Its incarnation: what is typed here is for this one, and never for a later one. */
+  life: string;
   token: string;
   /** The other computer it runs on (#2500): nothing here types until that computer says it takes typing. */
   remote?: string;
@@ -140,11 +146,13 @@ type Props = {
   composerSlot?: HTMLElement | null;
 };
 
-export function PaneTerm({agent, token, remote, split, about, below, isPhone = false, hasField, isBlocked = false, stateAt = 0, composerSlot}: Props) {
+export function PaneTerm({agent, life, token, remote, split, about, below, isPhone = false, hasField, isBlocked = false, stateAt = 0, composerSlot}: Props) {
   const host = useRef<HTMLDivElement>(null);
   const send = useRef<(input: Input, name?: string, settle?: (outcome: Outcome) => void) => boolean>(() => false);
   // Typed here and not confirmed by the hub: it may not have reached the pane.
   const [unsent, setUnsent] = useState<Typed[]>([]);
+  const unsentNow = useRef<Typed[]>([]);
+  const addUnsent = (more: Typed[]) => setUnsent((unsentNow.current = [...unsentNow.current, ...more]));
   const [link, setLink] = useState<Link>({state: 'connecting'});
   const [refused, setRefused] = useState<string | null>(null);
   const [history, setHistory] = useState<string | null>(null);
@@ -219,6 +227,11 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
   const held = useRef<Held>(null);
   const [isHeld, setHeld] = useState(false);
   const linkNow = useRef<Link['state']>('connecting');
+  // Of the pane, not of its socket: the terminal is made anew when the theme changes.
+  const [memory] = useState(paneMemory);
+  /** Since when there is no live socket, and what then ends the wait of a held Enter. */
+  const cutAt = useRef<number | null>(null);
+  const cutEnds = useRef<ReturnType<typeof setTimeout>>(undefined);
   const toast = useToast();
   const keep = (next: Held) => {
     held.current = next;
@@ -228,8 +241,8 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
   /** What is typed into the terminal. `false`: nothing was sent. */
   const typeIn = (input: Input) => {
     const next = typedInto(held.current, input, uploading());
-    // Over a socket that is not there, nothing waits: it is said as unsent, as ever.
-    if (next.held && linkNow.current !== 'live') return send.current(input);
+    // Over a socket that is not there and with no memory, nothing waits: it is said as unsent.
+    if (next.held && linkNow.current !== 'live' && !memory.isTaking()) return send.current(input);
     keep(next.held);
     return next.send.map(one => send.current(one)).every(Boolean);
   };
@@ -247,7 +260,9 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
     const lost = held.current?.queue;
     if (!lost) return;
     keep(null);
-    setUnsent(before => [...before, ...lost.map(input => ({input}))]);
+    // What is typed next would go without it.
+    if (linkNow.current !== 'live') memory.shut();
+    addUnsent(lost.map(input => ({input})));
   };
   const discard = (file: Attached) => {
     if (held.current?.waits.includes(file.key)) release();
@@ -264,7 +279,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
       if (!isDrawn.current) return;
       if (outcome.how === 'refused') return notEntered(`${label} was not typed: ${outcome.why}`);
       if (outcome.how === 'unconfirmed') {
-        setUnsent(before => [...before, {input, name: label}]);
+        addUnsent([{input, name: label}]);
         return lose();
       }
       const next = arrived(held.current, key, uploading());
@@ -307,7 +322,12 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
     };
   }, []);
 
-  useEffect(() => setUnsent([]), [agent]);
+  useEffect(() => {
+    const typed = handed.get(agent);
+    if (!typed) return;
+    handed.delete(agent);
+    addUnsent(typed);
+  }, []);
 
   // The terminal is made anew under the one who types, as when the system turns dark: the new one
   // takes the keys, else the letters typed on work the page's shortcuts (#2719).
@@ -340,7 +360,9 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
     };
     const moved = () => term.buffer.active.cursorY !== row && follow();
     const fit = () => {
-      const {clientWidth: width, clientHeight: height} = box.current!;
+      // Gone, as in `follow`.
+      if (!box.current) return;
+      const {clientWidth: width, clientHeight: height} = box.current;
       const fontSize = fontFor({width, height}, term.cols, term.rows);
       term.options.fontSize = fontSize;
       setSize({cols: term.cols, rows: term.rows, fontSize});
@@ -389,15 +411,21 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
       term.focus();
     };
     const socket = paneSocket({
-      open: () => new WebSocket(paneUrl(location, agent), protocols(token)),
+      open: () => new WebSocket(paneUrl(location, agent, life), protocols(token)),
       answerMs: answerMs(location.hostname),
       isFar: isRemote,
       isHidden: () => document.visibilityState === 'hidden',
       onLink: next => {
         setLink(next);
         linkNow.current = next.state;
+        clearTimeout(cutEnds.current);
+        const cut = cutAt.current ?? Date.now();
+        const isLate = Date.now() - cut >= HOLDS_MS;
+        cutAt.current = next.state === 'live' ? null : cut;
+        // A held Enter waits over a cut as long as what is typed does.
+        if (isLate || (next.state !== 'live' && !memory.isTaking())) lose();
         if (next.state === 'live') return;
-        lose();
+        cutEnds.current = setTimeout(lose, Math.max(0, cut + HOLDS_MS - Date.now()));
         // The next hub says for itself.
         if (next.state === 'connecting') newline.current = null;
         if (next.state === 'connecting') setScrolledBack(false);
@@ -463,13 +491,18 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
         }
         else if (message.type === 'refused') setRefused(message.why);
       },
-      onUnsent: more => setUnsent(before => [...before, ...more]),
+      onUnsent: more => {
+        addUnsent(more);
+        // Given up while the line is away: the Enter held behind it goes no more.
+        if (linkNow.current !== 'live') lose();
+      },
+      memory,
     });
     send.current = (input, name, settle) => {
       if (shut.current) return false;
       // Another computer's pane takes nothing from the moment its line is cut until a new socket has
-      // said that it takes typing, and drawn: nothing typed in between is kept or sent.
-      if (isRemote && linkNow.current !== 'live') return false;
+      // said that it takes typing, and drawn, unless that computer remembers what a page typed.
+      if (isRemote && linkNow.current !== 'live' && !memory.isKeeping()) return false;
       const isSent = socket.send(input, name, settle);
       if (isSent) setRefused(null);
       return isSent;
@@ -551,12 +584,19 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
       element.removeEventListener('touchstart', touch, true);
       element.removeEventListener('touchmove', drag, true);
       clearTimeout(turn);
-      socket.close();
+      clearTimeout(cutEnds.current);
+      socket.close(isDrawn.current);
+      if (!isDrawn.current && unsentNow.current.length) {
+        // For one drawn in the same step alone: a pane opened later is not told.
+        const typed = unsentNow.current;
+        handed.set(agent, typed);
+        setTimeout(() => handed.get(agent) === typed && handed.delete(agent));
+      }
       unfollow();
       hadKeys.current = !!host.current?.contains(document.activeElement);
       term.dispose();
     };
-  }, [code, agent, token, mode, isAndroid, isRemote, tries]);
+  }, [code, agent, life, token, mode, isAndroid, isRemote, tries]);
 
   // A phone's Read comes up with the output; leaving it leaves none of it behind.
   useEffect(() => {
@@ -658,7 +698,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
             {/* It may have arrived: a lost confirmation looks the same as lost input. */}
             <Text type="supporting" style={{overflowWrap: 'anywhere'}}>{`Not confirmed as sent: ${described(unsent)}. Check the pane before you type it again.`}</Text>
           </StackItem>
-          <Button size="sm" variant="ghost" label="Dismiss" style={{flexShrink: 0}} onClick={() => setUnsent([])} />
+          <Button size="sm" variant="ghost" label="Dismiss" style={{flexShrink: 0}} onClick={() => setUnsent((unsentNow.current = []))} />
         </HStack>
       )}
       {!hasField && !isShut && <KeptMessage agent={agent} hasNoFiles={isRemote} isLive={link.state === 'live'} send={(input, settle) => send.current(input, undefined, settle)} />}

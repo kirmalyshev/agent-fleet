@@ -71,6 +71,18 @@ const noOverflow = async (page: Page) => assert.equal(await page.evaluate(() => 
 
 // Side by side: each test has its own hub and browser context.
 suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
+  test('#3114: the question screen keeps a change being typed when the hub lists the card no longer', () =>
+    open(async (page, hub) => {
+      hub.change(items => void (items[0].answer = {answer: 'Monthly first — keep it as it is today', acked: null}));
+      await polled(page);
+      await page.goto(`${hub.url}#inbox/first`);
+      await button(page, 'Change').click();
+      await screen(page).getByRole('textbox').fill('yearly, but say the monthly price too');
+      hub.change(items => items.filter(item => item.id !== 'first'));
+      await polled(page);
+      assert.equal(await screen(page).getByRole('textbox').inputValue(), 'yearly, but say the monthly price too');
+    }));
+
   test('the list: Start new and no field, what needs you, three at work and the rest behind a link, then the stuck', () =>
     open(async page => {
       for (const name of ['Needs you 3', 'Working 5', 'Stuck 1']) await page.getByRole('heading', {name}).waitFor();
@@ -115,6 +127,23 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await row(page, 'first').waitFor();
       assert.equal(new URL(page.url()).hash, '#inbox');
     }));
+
+  test('the worktrees from before the fleet: three by name, and "and N more" opens every path (#2968)', () =>
+    open(async (page, hub) => {
+      const names = ['login', 'cart', 'search', 'invoices', 'emails'];
+      hub.change(items => {
+        items[0].ask.cause = 'ownerless@studio/before-fleet';
+        items[0].ask.context = `Their commits are pushed.\n\n${names.map(n => `- ${n}: /code/worktrees/${n}`).join('\n')}`;
+      });
+      const shown = screen(page);
+      const more = shown.getByRole('button', {name: 'and 2 more'});
+      await soon(page, more.waitFor());
+      assert.equal(await shown.getByText('search', {exact: true}).count(), 1);
+      assert.equal(await shown.getByText('/code/worktrees/', {exact: false}).filter({visible: true}).count(), 0);
+      await more.click();
+      await soon(page, shown.getByRole('button', {name: 'all 5'}).waitFor());
+      for (const n of names) await soon(page, shown.getByText(`/code/worktrees/${n}`, {exact: true}).waitFor());
+    }, {hash: '#inbox/first'}));
 
   test('after an answer the list is back, saying what was chosen, with Undo', () =>
     open(async (page, hub) => {

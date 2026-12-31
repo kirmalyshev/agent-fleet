@@ -9,7 +9,7 @@ import {chromium, type Browser, type BrowserContextOptions, type Page} from 'pla
 import {polled, soon} from './clock.ts';
 import {BOARD, EVERY_TASK, LONG, REDS, TABLES} from './fixture.ts';
 import {fontAt} from './fontFiles.ts';
-import {widen} from './harness.ts';
+import {widen, unfold} from './harness.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const page = boardPage();
@@ -222,6 +222,7 @@ test('a refresh and a tab change keep the filter, the caret, closed groups and t
       assert.equal(await filter.inputValue(), 'agent');
       assert.equal(await filter.evaluate((input: HTMLInputElement) => input.selectionStart), 4);
       assert.equal(await stale.getAttribute('aria-expanded'), 'false');
+      await unfold(tab);
       await tab.getByRole('link', {name: /^Kanban\b/}).click();
       await saw(tab, 'Kanban');
       await tab.goBack();
@@ -278,13 +279,15 @@ test('Agents and Tasks are tables with the old columns; a phone drops Branch and
     await open('#tab=agents&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
       await tab.getByRole('table').waitFor();
       const head = () => tab.getByRole('columnheader').allInnerTexts();
-      assert.deepEqual(await head(), ['Agent', 'State', 'For', 'CPU', 'Memory', 'Task', 'Role', 'Branch', 'Host', 'Findings']);
+      assert.deepEqual(await head(), ['Agent', 'State', 'Findings', 'For', 'Task', 'Role', 'Branch', 'Host']);
+      await unfold(tab);
       await tab.getByRole('link', {name: /^Tasks\b/}).click();
       await tab.getByRole('heading', {level: 2, name: 'Release gates'}).waitFor();
       await tab.getByRole('heading', {level: 2, name: 'Tasks'}).waitFor();
       assert.equal(await tab.getByRole('link', {name: /Cart totals/}).getAttribute('href'), 'https://github.com/acme/shop/issues/7');
       assert.equal(await tab.getByRole('link', {name: /not a web address/}).count(), 0);
       assert.equal(await tab.getByText('Ended long ago').count(), 0);
+      await tab.getByRole('button', {name: 'Show ended'}).click();
       await tab.getByRole('button', {name: 'show all 3'}).click();
       await tab.getByText('Ended long ago').waitFor();
       await tab.getByRole('button', {name: 'show the last 7 days'}).click();
@@ -332,6 +335,7 @@ test('each address of the board sends back only its own ETag', async () => {
         while (!asked.slice(from).some(a => a.sent && a.url.includes('all=1') === isAll)) await polled(tab);
       };
       await revalidated(false, 0);
+      await tab.getByRole('button', {name: 'Show ended'}).click();
       await tab.getByRole('button', {name: 'show all 3'}).click();
       await tab.getByText('Ended long ago').waitFor();
       await revalidated(true, 0);
@@ -354,6 +358,7 @@ test('Agents and Tasks show red only for what a person must act on', async () =>
       await tab.getByRole('table').waitFor();
       await tab.getByRole('table').getByText('stale', {exact: true}).waitFor();
       assert.deepEqual(await red(), ['bug']);
+      await unfold(tab);
       await tab.getByRole('link', {name: /^Tasks\b/}).click();
       await tab.getByText('Failed import').waitFor();
       // The newest run of the gate and its red lane; the older run and the failed task are not red.
@@ -408,7 +413,7 @@ test('on a phone a task title and its state are in view without scrolling, the c
       const [above, below] = [(await title.boundingBox())!, (await code.boundingBox())!];
       assert.ok(above.x >= 0 && above.x + above.width <= 390, `title at ${above.x}, ${above.width} wide`);
       assert.ok(below.y > above.y, 'the code is under the title');
-      for (const word of ['working', 'submitted']) {
+      for (const word of ['working', 'Not started']) {
         const state = (await tab.getByRole('table').last().getByText(word, {exact: true}).boundingBox())!;
         assert.ok(state.x + state.width <= 390, `${word} ends at ${state.x + state.width}`);
       }
@@ -461,6 +466,7 @@ test('the bars show above the other tabs, not above the Inbox', async () => {
 test('every tab is a link with its address, and Back returns', () =>
   open('#token=good', {}, async tab => {
     await saw(tab, 'Inbox');
+    await unfold(tab);
     for (const label of LABELS) {
       const link = tab.getByRole('link', {name: new RegExp(`^${label}\\b`)});
       assert.equal(await link.getAttribute('href'), `#${label.toLowerCase()}`);

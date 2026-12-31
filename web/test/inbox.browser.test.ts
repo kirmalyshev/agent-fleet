@@ -6,6 +6,7 @@ import {chromium, type Browser, type BrowserContext, type Page} from 'playwright
 import {TABS} from '../src/address.ts';
 import {freeze, pass, polled, soon} from './clock.ts';
 import {arrived, fakeHub} from './fakeHub.ts';
+import {unfold} from './harness.ts';
 
 let browser: Browser;
 before(async () => {
@@ -17,8 +18,8 @@ type Hub = Awaited<ReturnType<typeof fakeHub>>;
 type Run = (page: Page, hub: Hub, context: BrowserContext) => Promise<void>;
 
 /** A signed-in Inbox on its own hub; fails on a script error or a policy violation. */
-async function open(run: Run, {hash = '', width = 1440, height = 900, holdMs = 10_000, isRealClock = false} = {}) {
-  const hub = await fakeHub(holdMs);
+async function open(run: Run, {hash = '', width = 1440, height = 900, holdMs = 10_000, isRealClock = false, state = {} as Parameters<typeof fakeHub>[1]} = {}) {
+  const hub = await fakeHub(holdMs, state);
   const context = await browser.newContext({viewport: {width, height}});
   const problems: string[] = [];
   context.on('weberror', error => problems.push(error.error().message));
@@ -82,6 +83,23 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       },
       {isRealClock: true},
     ));
+
+  test('the worktrees from before the fleet: three by name, and "and N more" opens every path (#2968)', () =>
+    open(async (page, hub) => {
+      const names = ['login', 'cart', 'search', 'invoices', 'emails'];
+      hub.change(items => {
+        items[0].ask.cause = 'ownerless@studio/before-fleet';
+        items[0].ask.context = `Their commits are pushed.\n\n${names.map(n => `- ${n}: /code/worktrees/${n}`).join('\n')}`;
+      });
+      const shown = card(page, 'first');
+      const more = shown.getByRole('button', {name: 'and 2 more'});
+      await soon(page, more.waitFor());
+      assert.equal(await shown.getByText('search', {exact: true}).count(), 1);
+      assert.equal(await shown.getByText('/code/worktrees/', {exact: false}).filter({visible: true}).count(), 0);
+      await more.click();
+      await soon(page, shown.getByRole('button', {name: 'all 5'}).waitFor());
+      for (const n of names) await soon(page, shown.getByText(`/code/worktrees/${n}`, {exact: true}).waitFor());
+    }));
 
   test('line 1: only decisions, each once, with no finding and no warning', () =>
     open(async page => {
@@ -420,6 +438,133 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       assert.equal(hub.item('first').pending, null);
     }));
 
+  /** `first` answered and being changed with typed words; then the hub lists it no longer. */
+  const typeThenDrop = async (page: Page, hub: Hub) => {
+    hub.change(items => void (items[0].answer = {answer: 'Monthly first — keep it as it is today', acked: null}));
+    await soon(page, card(page, 'first').getByRole('button', {name: 'Change', exact: true}).click());
+    await card(page, 'first').getByRole('textbox').fill('yearly, but say the monthly price too');
+    hub.change(items => items.filter(item => item.id !== 'first'));
+    await polled(page);
+  };
+  const words = (page: Page) => card(page, 'first').getByRole('textbox').inputValue();
+
+  test('#3114: a card that leaves the board while its change is typed stays with the words, and is not counted', () =>
+    open(async (page, hub) => {
+      await typeThenDrop(page, hub);
+      assert.equal(await words(page), 'yearly, but say the monthly price too');
+      // The two open ones.
+      await page.waitForFunction(() => document.title.startsWith('(2) '));
+      await card(page, 'first').getByRole('button', {name: 'Keep it', exact: true}).click();
+      await card(page, 'first').waitFor({state: 'detached'});
+    }));
+
+  test('#3114: the words and their card are still there after a reload, and go once emptied', () =>
+    open(async (page, hub) => {
+      await typeThenDrop(page, hub);
+      await page.reload();
+      await card(page, 'first').waitFor();
+      await polled(page);
+      assert.equal(await words(page), 'yearly, but say the monthly price too');
+      await card(page, 'first').getByRole('textbox').fill('');
+      await card(page, 'first').waitFor({state: 'detached'});
+    }));
+
+  test('#3114: a change the hub refuses on a card it no longer lists shows its words and keeps the typed text', () =>
+    open(async (page, hub) => {
+      await typeThenDrop(page, hub);
+      await page.route('**/board/answer', route => route.fulfill({status: 400, json: {error: 'no open ask first'}}));
+      await settle(page);
+      await card(page, 'first').getByRole('button', {name: 'Send my words'}).click();
+      await card(page, 'first').getByText('Not saved: no open ask first').waitFor();
+      await polled(page);
+      assert.equal(await words(page), 'yearly, but say the monthly price too');
+    }));
+
+  test('#3114: a change sent on a card the hub no longer lists takes the card with it', () =>
+    open(async (page, hub) => {
+      // The hub of the test forgets the card altogether, so it takes the press here.
+      await page.route('**/board/answer', route => route.fulfill({status: 200, json: {}}));
+      await typeThenDrop(page, hub);
+      await settle(page);
+      await card(page, 'first').getByRole('button', {name: 'Send my words'}).click();
+      await card(page, 'first').waitFor({state: 'detached'});
+    }));
+
+  /** `first` answered and being changed with typed words; then the hub's board leaves it out. */
+  const typeThenHide = async (page: Page, hub: Hub) => {
+    hub.change(items => void (items[0].answer = {answer: 'Monthly first — keep it as it is today', acked: null}));
+    await soon(page, card(page, 'first').getByRole('button', {name: 'Change', exact: true}).click());
+    await card(page, 'first').getByRole('textbox').fill('yearly, but say the monthly price too');
+    hub.hideOver('first');
+    await polled(page);
+  };
+  const send = async (page: Page) => {
+    await settle(page);
+    await card(page, 'first').getByRole('button', {name: 'Send my words'}).click();
+  };
+
+  test('#3114: another tab does not drop the card of a press it cannot know of', () =>
+    open(async (page, hub, context) => {
+      const other = await context.newPage();
+      await other.clock.install();
+      await other.goto(`${hub.url}#tab=inbox&token=good`);
+      await card(other, 'second').waitFor();
+      await page.route('**/board/answer', route => route.fulfill({status: 400, json: {error: 'no open ask first'}}));
+      await typeThenHide(page, hub);
+      await send(page);
+      await card(page, 'first').getByText('Not saved: no open ask first').waitFor();
+      for (const text of ['Changed meanwhile.', 'And again.']) {
+        hub.change(items => void (items[1].ask.context = text));
+        await soon(other, card(other, 'second').getByText(text).waitFor());
+      }
+      await polled(page);
+      await card(page, 'first').getByText('Not saved: no open ask first').waitFor();
+      await page.reload();
+      await card(page, 'first').getByText('Not saved: no open ask first').waitFor();
+      assert.equal(await words(page), 'yearly, but say the monthly price too');
+    }));
+
+  test('#3114: a copy has no pending answer: words stay in their field when the page missed the sending', () =>
+    open(async (page, hub) => {
+      hub.change(items => void (items[0].answer = {answer: 'Monthly first — keep it as it is today', acked: null}));
+      await soon(page, card(page, 'first').getByRole('button', {name: 'Change', exact: true}).click());
+      await card(page, 'first').getByRole('textbox').fill('yearly, but say the monthly price too');
+      // Another device's answer is pending; the page sees that, and not what came of it.
+      hub.change(items => void (items[0].pending = {answer: 'Yearly first', approve: false, held: 'h9', until: new Date(Date.now() + 5000).toISOString()}));
+      await card(page, 'second').waitFor();
+      await polled(page);
+      hub.change(items => items.filter(item => item.id !== 'first'));
+      await polled(page);
+      assert.equal(await words(page), 'yearly, but say the monthly price too');
+      assert.equal(await card(page, 'first').getByRole('button', {name: 'Undo'}).count(), 0);
+    }));
+
+  test('#3114: a held change keeps its card and Undo until a board says what came of it', () =>
+    open(async (page, hub) => {
+      await typeThenHide(page, hub);
+      const release = hub.holdBoard();
+      await send(page);
+      await arrived(hub.posts, 1);
+      const undo = card(page, 'first').getByRole('button', {name: 'Undo'});
+      await undo.waitFor();
+      // No board was read since the press: the card is there all the same.
+      await page.clock.runFor(1000);
+      assert.equal(await undo.count(), 1);
+      release();
+      await polled(page);
+      assert.equal(await undo.count(), 1);
+      hub.send('first');
+      await soon(page, card(page, 'first').waitFor({state: 'detached'}));
+    }));
+
+  test('#3114: a held change the board never lists goes with the first board asked for after the reply', () =>
+    open(async (page, hub) => {
+      await page.route('**/board/answer', route => route.fulfill({status: 200, json: {held: 'h9', until: new Date(Date.now() + 60_000).toISOString()}}));
+      await typeThenHide(page, hub);
+      await send(page);
+      await soon(page, card(page, 'first').waitFor({state: 'detached'}));
+    }));
+
   test('line 8: a half-typed note keeps its text and caret across a refresh, and its text across a reload', () =>
     open(async (page, hub) => {
       await option(page, 'first', 'Something else').click();
@@ -487,6 +632,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
         await card(page, 'second').evaluate(c => c.scrollIntoView());
         await page.waitForTimeout(100);
         const was = await at();
+        await unfold(page);
         await page.getByRole('link', {name: /^Kanban/}).click();
         await page.getByRole('heading', {level: 1, name: 'Kanban'}).waitFor();
         await page.goBack();
@@ -816,12 +962,12 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           hub.given(g => void Object.assign(g.sent[0], {outcome: 'answered', answer: 'Already `there`.'}));
           await soon(page, page.locator('[data-given]').getByText('Already `there`.').waitFor());
           assert.equal(await page.locator('[data-given]').getByText(/^answered ·/).count(), 1);
-          assert.equal(await rows.nth(1).getByRole('link').count(), 0, 'one that is not up is not on the Tree');
+          assert.equal(await rows.nth(1).getByRole('link').count(), 0, 'one that is not up leads nowhere');
           await rows.nth(0).getByRole('link', {name: 'cart-lead'}).click();
-          await page.getByRole('heading', {level: 1, name: 'Tree'}).waitFor();
-          assert.equal(await page.getByRole('textbox', {name: 'Filter'}).inputValue(), 'cart-lead');
+          await page.getByRole('heading', {level: 1, name: 'Agents'}).waitFor();
+          await page.locator('[data-marked]').getByText('cart-lead').waitFor();
         },
-        {width},
+        {width, state: {agents: Object.fromEntries(['export', 'cart-lead'].map(name => [`agent:studio/acme/${name}`, {host: 'studio', state: 'idle', since: new Date().toISOString()}]))}},
       ));
   }
 
@@ -929,7 +1075,7 @@ for (const width of [1200, 390]) {
         const scope = width < 600 ? page.locator('body') : card(page, 'first');
         await scope.getByRole('link', {name: 'A customer can pay on one page'}).waitFor({timeout: 10_000});
         assert.equal(await scope.getByRole('link', {name: 'A customer can pay on one page'}).getAttribute('href'), '#goals/goal:pay');
-        assert.equal(await scope.getByRole('link', {name: 'product choice'}).getAttribute('href'), '#goals/rules/storefront');
+        assert.equal(await scope.getByRole('link', {name: 'product choice'}).getAttribute('href'), '#rules/storefront');
         assert.equal(await page.getByRole('link', {name: 'Open pane'}).count(), 0);
       },
       {width},

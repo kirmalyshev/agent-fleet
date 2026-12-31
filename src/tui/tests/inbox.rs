@@ -99,6 +99,7 @@ pub(super) fn ask(question: &str, options: &[&str]) -> AskRaised {
         addressee: None,
         passes: vec![],
         merge_yes: None,
+        builds: None,
         note_options: vec![],
         not_urgent: false,
         rule: None,
@@ -263,8 +264,8 @@ pub(super) async fn keys(app: &mut App, hub: &[Hub; 1], keys: &str) {
 
 /// Sends what is under way, as the main loop does between keys.
 pub(super) async fn send(app: &mut App, hub: &[Hub; 1]) {
-    let (ask, a) = question::sending(app).expect("an answer under way");
-    let got = hub[0].answer(&ask, &a.text, a.approves()).await;
+    let (ask, text, approves) = question::sending(app).expect("an answer under way");
+    let got = hub[0].answer(&ask, &text, approves).await;
     question::answered(app, got);
 }
 
@@ -782,8 +783,8 @@ async fn options_with_one_label_are_asked_back_whole_and_line_ends_are_spaces() 
     }
     // What goes out is the option as the asker wrote it.
     keys(&mut app, &hub, "2y").await;
-    let (_, sent) = question::sending(&app).unwrap();
-    assert_eq!(sent.text, "Yes — merge\nB");
+    let (_, sent, _) = question::sending(&app).unwrap();
+    assert_eq!(sent, "Yes — merge\nB");
 }
 
 /// At every size either all of what is asked back is on the screen, or `y` sends nothing.
@@ -1404,10 +1405,10 @@ async fn the_tabs_are_one_line_and_a_tab_of_three_names_them() {
     assert!(press(&mut app, KeyCode::Left).await == Tab::Findings);
     assert!(press(&mut app, KeyCode::Tab).await == Tab::Machines);
     assert!(press(&mut app, one('7')).await == Tab::Findings);
-    // Kept for a tab to come: nothing happens, and nothing speaks of it.
-    assert!(press(&mut app, one('5')).await == Tab::Findings);
+    assert!(press(&mut app, one('5')).await == Tab::Rules);
+    // No tab has this number: nothing happens, and nothing speaks of it.
+    assert!(press(&mut app, one('8')).await == Tab::Rules);
     assert_eq!(app.fresh_note(), None);
-    assert!(!tab_lines(&app, 80)[0].to_string().contains('5'));
 }
 
 #[tokio::test]

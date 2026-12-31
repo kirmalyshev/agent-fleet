@@ -193,7 +193,7 @@ for line in "started the herdr server" "started the hub" "started the host" "con
   said "$line"
 done
 # What the fleet cleans up by itself is said before anything starts (#2957).
-cleans="The fleet cleans up your project by itself:"
+cleans="The fleet cleans up your project by itself"
 said "$cleans"
 awk -v c="$cleans" 'index($0, c) { said = 1 } /✓ started/ { exit !said }' "$t/out" ||
   { echo "setup-e2e: started before it said what is cleaned up" >&2; exit 1; }

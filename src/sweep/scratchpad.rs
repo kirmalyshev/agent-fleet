@@ -36,7 +36,7 @@ pub(super) struct Found {
     changed: (i64, i64),
     entries: usize,
     /// Where the walk started.
-    top: PathBuf,
+    pub(super) top: PathBuf,
     /// The user whose files these should be.
     uid: u32,
     /// A socket, pipe or device, or another user's file, is inside (#1477).
@@ -45,7 +45,7 @@ pub(super) struct Found {
 
 impl Found {
     /// Whether nothing the walk reads differs: what is there, its newest write and change.
-    fn same_as(&self, other: &Found) -> bool {
+    pub(super) fn same_as(&self, other: &Found) -> bool {
         (self.newest, self.changed) == (other.newest, other.changed)
             && (self.entries, self.foreign) == (other.entries, other.foreign)
             && self.clones == other.clones
@@ -191,6 +191,17 @@ async fn judge_scratch_tree(tree: &Path, pr_head: PrHead) -> Result<String, Keep
     super::vet(tree, pr_head).await
 }
 
+/// The first worktree `remove_trees` would refuse for a reason known before one goes, and why:
+/// asked of all of them, so that no folder goes partly for it and no removal is said to have
+/// failed (#3151).
+pub(super) fn refused(found: &Found) -> Option<(PathBuf, Keep)> {
+    let why = |t: &PathBuf| {
+        let why = super::locked(t).or_else(|| super::before_fleet(&t.to_string_lossy()));
+        Some((t.clone(), why?))
+    };
+    found.trees.iter().find_map(why)
+}
+
 /// Remove each proven worktree of `trees` through git; the first that fails stops the rest.
 pub(super) async fn remove_trees(
     trees: &[PathBuf],
@@ -200,18 +211,26 @@ pub(super) async fn remove_trees(
     for t in trees {
         let sizes = super::measured_sizes(t).await;
         let (size, repo) = (sizes.disk, crate::retire::repo_name(t));
-        let gone = match judge_scratch_tree(t, pr_head).await {
-            Ok(head) => super::remove_tree(t, &head).await,
+        let judged = match super::locked(t) {
+            None => judge_scratch_tree(t, pr_head).await,
+            Some(why) => Err(why),
+        };
+        let gone = match judged {
+            Ok(head) => match super::before_fleet(&t.to_string_lossy()) {
+                None => super::remove_tree(t, &head).await,
+                Some(why) => Err(why),
+            },
             Err(e) => Err(e),
         };
         if let Err(e) = gone {
-            return Err((t.clone(), e.remove_failed()));
+            return Err((t.clone(), super::not_removed(t, e)));
         }
         if rep.took(t, size) {
             rep.measured += sizes.measured();
             rep.cleared.tree_freed(repo.as_deref(), &sizes);
         }
         let at = t.display().to_string();
+        eprintln!("agent-fleet host: removed {at} ({size} bytes)");
         rep.removed
             .push(format!("{at} ({})", super::size_said(&at, size)));
     }
@@ -278,6 +297,10 @@ pub async fn sweep_scratchpads(
             keep(rep, &pad, Keep::quiet(Phrase::KeptByName.text()));
             continue;
         }
+        if let Some(why) = super::folder_before_fleet(&pad) {
+            keep(rep, &pad, why);
+            continue;
+        }
         match &live {
             Err(e) => {
                 keep(rep, &pad, Keep::unproven(e));
@@ -309,6 +332,10 @@ pub async fn sweep_scratchpads(
             continue;
         }
         if let Err((at, why)) = prove(&pad, &found, &mut first, pr_head).await {
+            keep(rep, &at, why);
+            continue;
+        }
+        if let Some((at, why)) = refused(&found) {
             keep(rep, &at, why);
             continue;
         }
@@ -416,6 +443,7 @@ pub(super) mod tests {
     fn clone_at(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         sh(dir, &["init", "-q", "-b", "main"]);
+        sh(dir, &["config", "maintenance.auto", "false"]);
         sh(dir, &["commit", "-q", "--allow-empty", "-m", "c"]);
         sh(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     }
@@ -542,6 +570,7 @@ pub(super) mod tests {
         std::fs::create_dir_all(repo.join("src")).unwrap();
         let put = |f: &str, s: &str| std::fs::write(repo.join(f), s).unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["config", "maintenance.auto", "false"]);
         put("README.md", "readme");
         put("src/lib.rs", "one");
         put("run.sh", "#!/bin/sh\n");
@@ -737,6 +766,12 @@ pub(super) mod tests {
         let r = rig();
         clone_at(&r.pad.join("a"));
         clone_at(&r.pad.join("b"));
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            run(&r, idle()).await;
+            assert!(r.pad.join("a").exists() && r.pad.join("b").exists());
+        }
+        let _line = crate::since::tests::fleet_was_first();
         let rep = run(&r, idle()).await;
         assert!(!r.pad.join("a").exists() && !r.pad.join("b").exists());
         assert!(rep.kept.is_empty(), "{rep:?}");
@@ -834,9 +869,65 @@ pub(super) mod tests {
             &main,
             &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
         );
+        sh(&tree, &["worktree", "lock", "--reason", "mine", "."]);
+        let rep = run(&r, idle()).await;
+        assert!(tree.exists(), "{rep:?}");
+        assert_eq!(&*rep.kept[0].2, "locked: mine", "{rep:?}");
+        sh(&tree, &["worktree", "unlock", "."]);
         let rep = run(&r, idle()).await;
         assert!(!tree.exists(), "{rep:?}");
         assert!(!main.join(".git/worktrees/wt").exists(), "{rep:?}");
+    }
+
+    /// #2965, #2968: each keeps it alone.
+    #[tokio::test]
+    async fn a_locked_worktree_from_before_the_fleet_stays_by_either_reason() {
+        let r = rig();
+        let main = r.root.parent().unwrap().join("main");
+        clone_at(&main);
+        let tree = r.pad.join("wt");
+        let path = tree.to_str().unwrap();
+        sh(&main, &["worktree", "add", "-q", "--detach", path]);
+        sh(&tree, &["worktree", "lock", "--reason", "mine", "."]);
+        let remove = async || {
+            let mut rep = Report::default();
+            let trees = [tree.clone()];
+            remove_trees(&trees, no_pr, &mut rep).await.map_err(|e| e.1)
+        };
+        {
+            let _line = crate::since::tests::fleet_comes_later();
+            assert_eq!(&*remove().await.unwrap_err(), "locked: mine");
+            sh(&tree, &["worktree", "unlock", "."]);
+            let why = remove().await.unwrap_err();
+            assert!(why.contains(Phrase::BeforeFleet.text()), "{why:?}");
+        }
+        assert!(tree.exists());
+        let _line = crate::since::tests::fleet_was_first();
+        remove().await.unwrap();
+        assert!(!tree.exists());
+    }
+
+    /// #3151: asked before the first worktree goes, so neither goes and nothing "failed".
+    #[tokio::test]
+    async fn one_worktree_from_before_the_fleet_keeps_the_others_of_its_scratchpad() {
+        for old in ["one", "two"] {
+            let r = rig();
+            let main = r.root.parent().unwrap().join("main");
+            clone_at(&main);
+            let trees = ["one", "two"].map(|n| r.pad.join(n));
+            for t in &trees {
+                let path = t.to_str().unwrap();
+                sh(&main, &["worktree", "add", "-q", "--detach", path]);
+            }
+            crate::sweep::made_long_ago(&r.pad.join(old));
+            let _line = crate::since::tests::fleet_of_ten_days();
+            let rep = run(&r, idle()).await;
+            assert!(trees.iter().all(|t| t.exists()), "{rep:?}");
+            assert!(rep.removed.is_empty(), "{rep:?}");
+            assert_eq!(rep.kept[0].0, r.pad.join(old).display().to_string());
+            assert_eq!(&*rep.kept[0].2, Phrase::BeforeFleet.text(), "{rep:?}");
+            assert_eq!(rep.kept[0].2.class(), crate::sweep::Class::Quiet);
+        }
     }
 
     #[tokio::test]

@@ -132,6 +132,13 @@ fn of_row(app: &App, tab: Tab, id: &str) -> Option<Belongs> {
                 board: format!("tasks/q={}", encoded(id)),
             }
         }
+        Tab::Rules => Belongs {
+            what: "project",
+            goal: None,
+            agents: app.rules.lead_of(id).into_iter().collect(),
+            task: None,
+            board: format!("rules/{}", encoded(id)),
+        },
         Tab::Worktrees => {
             let agents = match s.worktrees.get(id) {
                 Some(w) => agents_in(s, &w.state.host, &w.state.path),
@@ -141,8 +148,10 @@ fn of_row(app: &App, tab: Tab, id: &str) -> Option<Belongs> {
         }
         Tab::Resources => {
             let holder = s.resources.get(id).and_then(|r| {
-                let cwd = r.holder.as_ref()?.cwd.as_deref()?;
-                Some(agents_in(s, &r.host, cwd))
+                let h = r.holder.as_ref()?;
+                let there = s.agents.iter().filter(|(_, a)| a.host == r.host);
+                let its = there.filter(|(id, a)| s.charges(id, a, h));
+                Some(its.map(|(id, _)| id.clone()).collect())
             });
             let agents = holder.unwrap_or_default();
             with_agents(app, "resource", agents, "resources".into())
@@ -261,6 +270,8 @@ pub(super) async fn going(app: &mut App, c: char, fleet: &impl Fleet) {
         // The four lead to other things, never to the row itself.
         'g' if app.tab == Tab::Goals => app.say("This is the goal."),
         't' if app.tab == Tab::Tasks => app.say("This is the task."),
+        'g' if what == "project" => app.say("The goals of a project are in 2 Goals."),
+        't' if what == "project" => app.say("The tasks of a project are in 4 Tasks."),
         'o' => open_on_board(
             app,
             &format!("{}/#{}", fleet.hub().await.trim_end_matches('/'), b.board),

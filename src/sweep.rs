@@ -22,17 +22,19 @@ pub(crate) use keep::{Class, Keep};
 mod copies;
 pub(crate) mod deletions;
 pub(crate) mod fetch_left;
+pub(crate) mod gone;
 pub(crate) mod handover;
 pub(crate) mod images;
 mod keep;
 pub(crate) mod leftover;
 pub(crate) mod proof;
+mod rest;
 mod scratchpad;
 mod tmp;
 pub(crate) use crate::platform::in_memory;
 pub(crate) use scratchpad::kept_by_name;
 pub use scratchpad::sweep_scratchpads;
-pub use tmp::{memory_full, sweep_tmp, tmp_roots};
+pub use tmp::{Around, memory_full, sweep_tmp, tmp_roots};
 
 const FILE: &str = "agent-trees.json";
 /// The shortest gap between two sweeps that disk pressure triggers.
@@ -152,39 +154,35 @@ pub fn record(a: &mut Attribution, agent: &str, own: Option<&str>, toplevels: &[
     new
 }
 
-/// When `tree`'s git admin dir says it was made: its birth time, else the mtime of
-/// `commondir` — a file git writes once at creation and never touches again; the dir's own
-/// mtime shifts as files land beside it and proves nothing. `None` when neither reads.
-pub fn made_at(tree: &str) -> Option<SystemTime> {
-    let gd = crate::scan::worktree_gitdir(tree)?;
-    #[cfg(test)]
-    if let Ok(m) = std::fs::metadata(gd.join(MADE_LONG_AGO)) {
-        return m.modified().ok();
-    }
-    std::fs::metadata(&gd).ok()?.created().ok().or_else(|| {
-        std::fs::metadata(gd.join("commondir"))
-            .ok()?
-            .modified()
-            .ok()
-    })
+pub(crate) use crate::scan::made_at;
+#[cfg(test)]
+pub(crate) use crate::scan::{made_long_ago, made_then};
+
+/// Why the fleet by itself leaves the worktree at `tree` alone (#2968): it was here before the
+/// fleet or before its project was connected, or nobody can tell. One the fleet or its agent made
+/// is known by its birth record, whatever its times say; a bare mark proves nothing, as an agent
+/// may claim a person's tree.
+pub(crate) fn before_fleet(tree: &str) -> Option<Keep> {
+    let made = crate::scan::first_made(tree).map(Into::into);
+    let at = || crate::connected_since::folder(Path::new(tree));
+    let why = if crate::since::here().older(made) {
+        Phrase::BeforeFleet
+    } else if (crate::connected_since::here().age(at().as_deref())).older(made) {
+        Phrase::BeforeProject
+    } else {
+        return None;
+    };
+    (crate::born::read(tree).is_none()).then(|| Keep::quiet(why.text()))
 }
 
-#[cfg(test)]
-const MADE_LONG_AGO: &str = "made-long-ago";
-
-/// For a fixture that writes its history in the past: a directory's birth cannot be set.
-#[cfg(test)]
-pub(crate) fn made_long_ago(tree: &std::path::Path) {
-    let days = Duration::from_secs(30 * 24 * 3600);
-    made_then(tree, SystemTime::now() - days);
-}
-
-/// The same for a tree made at `at`: the time of the mark's file.
-#[cfg(test)]
-pub(crate) fn made_then(tree: &std::path::Path, at: SystemTime) {
-    let gd = crate::scan::worktree_gitdir(&tree.to_string_lossy()).unwrap();
-    let mark = std::fs::File::create(gd.join(MADE_LONG_AGO)).unwrap();
-    mark.set_modified(at).unwrap();
+/// The same for a folder or file that is no linked worktree, by its birth: a program may give
+/// what it unpacks an older time of change. On a Mac a folder that got an old date (unpacked,
+/// copied with its dates) counts as the person's and stays; never the other way round.
+pub(crate) fn folder_before_fleet(path: &Path) -> Option<Keep> {
+    let born = std::fs::symlink_metadata(path).and_then(|m| m.created());
+    crate::since::here()
+        .older(born.ok().map(Into::into))
+        .then(|| Keep::quiet(Phrase::BeforeFleet.text()))
 }
 
 /// The stretch `agent` was last up: from its latest answered spawn's landing to `now` while it
@@ -853,12 +851,21 @@ impl Report {
     }
 
     pub fn text(&self, why: &str) -> String {
+        self.written(why, |w| w.to_string())
+    }
+
+    /// `text` for the hub, whose log keeps it: without what `Keep::seen_here` names.
+    pub fn text_sent(&self, why: &str) -> String {
+        self.written(why, |w| w.sent().to_string())
+    }
+
+    fn written(&self, why: &str, said: impl Fn(&Keep) -> String) -> String {
         let mut t = self.headline(why);
         for r in &self.removed {
             t.push_str(&format!("\nremoved {r}"));
         }
         for (p, b, w) in &self.kept {
-            t.push_str(&format!("\nkept {p} ({}): {w}", size_said(p, *b)));
+            t.push_str(&format!("\nkept {p} ({}): {}", size_said(p, *b), said(w)));
         }
         for r in &self.ran {
             t.push_str(&format!("\nclean {r}"));
@@ -908,6 +915,9 @@ pub(crate) enum Phrase {
     SessionLive,
     FreshLeftovers,
     KeptByName,
+    BeforeFleet,
+    BeforeProject,
+    NotConnected,
 }
 
 impl Phrase {
@@ -935,6 +945,9 @@ impl Phrase {
             Self::SessionLive => "its session is live",
             Self::FreshLeftovers => "files git cannot judge, written under 24 h ago",
             Self::KeptByName => "a person keeps it: it holds a `keep`",
+            Self::BeforeFleet => "from before the fleet, or of unknown age",
+            Self::BeforeProject => "from before its project was connected, or of unknown age",
+            Self::NotConnected => "its repository is not connected",
         }
     }
 }
@@ -1114,6 +1127,19 @@ pub(crate) fn newest_touch(tree: &Path) -> Option<SystemTime> {
         .max()
 }
 
+/// Why a locked tree stays (#2965). Not for the fleet's own lock: a removal lifts it.
+fn locked(tree: &Path) -> Option<Keep> {
+    use crate::lockowner::{Owner, owner_of};
+    owner_of(tree, |_| false)
+        .filter(|o| !matches!(o, Owner::Fleet { .. }))
+        .map(|o| Keep::plain(o.said()))
+}
+
+/// Why `tree` stays after a removal of it that failed with `why`. A lock is no failure.
+fn not_removed(tree: &Path, why: Keep) -> Keep {
+    locked(tree).unwrap_or_else(|| why.remove_failed())
+}
+
 /// `judge`'s word for a tree not yet old enough.
 const TOO_NEW: &str = "too new";
 
@@ -1130,6 +1156,9 @@ pub async fn judge(
         if touched.elapsed().unwrap_or_default() < idle {
             return Err(Keep::quiet(TOO_NEW));
         }
+    }
+    if let Some(why) = locked(tree) {
+        return Err(why);
     }
     let p = probe(tree).await.map_err(Keep::unproven)?;
     if !p.holders.is_empty() {
@@ -1322,6 +1351,10 @@ pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), Keep> {
     } else {
         &["worktree", "remove", &t]
     };
+    // Git's own refusal tells the reader how to override the lock.
+    if let Some(why) = locked(tree) {
+        return Err(why);
+    }
     let _lock = crate::treelock::lift(tree);
     ask(&main, args).await.map(|_| ())
 }
@@ -1426,7 +1459,12 @@ async fn reap_tree(
     let repo = crate::retire::repo_name(tree);
     let path = tree.display().to_string();
     let verdict = match judge(tree, probe, idle, pr_head).await {
-        Ok(tip) => remove_tree(tree, &tip).await.map_err(Keep::remove_failed),
+        Ok(tip) => match before_fleet(&path) {
+            None => remove_tree(tree, &tip)
+                .await
+                .map_err(|why| not_removed(tree, why)),
+            Some(why) => Err(why),
+        },
         Err(e) => Err(e),
     };
     match verdict {
@@ -1831,9 +1869,18 @@ pub async fn docker_prune(rep: &mut Report, floor: u64) {
 
 /// `docker` with `args`, 5 min at most; `None` when it is not installed.
 async fn docker_run(docker: &str, args: &[&str]) -> Option<Result<std::process::Output, String>> {
+    docker_within(docker, args, DOCKER_LIMIT).await
+}
+
+/// `docker_run`, `limit` at most.
+pub(crate) async fn docker_within(
+    docker: &str,
+    args: &[&str],
+    limit: Duration,
+) -> Option<Result<std::process::Output, String>> {
     let mut c = tokio::process::Command::new(docker);
     c.args(args);
-    match crate::kill::limited(c, DOCKER_LIMIT).await {
+    match crate::kill::limited(c, limit).await {
         Ok(o) => Some(Ok(o)),
         Err(e)
             if e.downcast_ref::<std::io::Error>()
@@ -2685,7 +2732,7 @@ pub async fn sweep_scratch_clones(
             rep.keep(path, measured_size(&c).await, Keep::unproven("no mtime"));
             continue;
         };
-        if touched.elapsed().unwrap_or_default() < TREE_IDLE {
+        if touched.elapsed().unwrap_or_default() < TREE_IDLE || folder_before_fleet(&c).is_some() {
             continue;
         }
         let verdict = match probe(&c).await {
@@ -3750,6 +3797,43 @@ pub async fn relieve<F: Future<Output = ()>>(
     }
 }
 
+/// Loose entries under this size are said as one line a temp folder (#2882): alone, none has weight.
+const LOOSE_SMALL: u64 = 10_000_000;
+
+/// `kept` as the hub and a card are told it, what has weight first: unique work, then by size.
+/// Small entries lying loose in a temp folder become one line, the folder's, with how many they are
+/// and their size together; the full report still names each.
+pub fn gathered(kept: &[(String, u64, Keep)]) -> Vec<(String, u64, Keep)> {
+    let folder = |(p, b, w): &(String, u64, Keep)| {
+        let dir = Path::new(p)
+            .parent()
+            .filter(|_| w.is_loose() && *b < LOOSE_SMALL);
+        dir.map(|d| d.display().to_string())
+    };
+    let mut loose: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    for k in kept {
+        if let Some(dir) = folder(k) {
+            let (count, bytes) = loose.entry(dir).or_default();
+            *count += 1;
+            *bytes += k.1;
+        }
+    }
+    // One alone keeps its name.
+    loose.retain(|_, (count, _)| *count > 1);
+    let mut out: Vec<_> = kept
+        .iter()
+        .filter(|k| folder(k).is_none_or(|dir| !loose.contains_key(&dir)))
+        .cloned()
+        .collect();
+    out.extend(loose.into_iter().map(|(dir, (count, bytes))| {
+        let said = format!("{count} small files and folders left loose");
+        (dir, bytes, Keep::plain(said))
+    }));
+    let is_other = |w: &Keep| w.class() != Class::Work;
+    out.sort_by(|a, b| (is_other(&a.2), b.1, &a.0).cmp(&(is_other(&b.2), a.1, &b.0)));
+    out
+}
+
 /// The one decision card (#577) a host sends when it is still under the floor once every
 /// regenerable thing is gone: what is left, with sizes, for one ask: unique work, which only a
 /// person may decide on, before the rest (#2473), each largest first. `None` when nothing is
@@ -3767,8 +3851,6 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
         ));
     }
     let other = |w: &Keep| w.class() != Class::Work;
-    let mut k: Vec<_> = kept.iter().collect();
-    k.sort_by(|a, b| (other(&a.2), b.1, &a.0).cmp(&(other(&b.2), a.1, &b.0)));
     let mut t = format!(
         "DECIDE disk floor: still short after every regenerable thing was removed ({}). \
          Raise ONE ask with these sizes where measured; only the unique work is a person's \
@@ -3776,7 +3858,8 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
         short.join("; ")
     );
     let mut section = None;
-    for (p, b, w) in k {
+    for (p, b, w) in &gathered(kept) {
+        let said = w.sent();
         if section != Some(other(w)) {
             section = Some(other(w));
             t.push_str(if other(w) {
@@ -3786,9 +3869,9 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
             });
         }
         if *b == 0 {
-            t.push_str(&format!("\n{p} (size not measured): {w}"));
+            t.push_str(&format!("\n{p} (size not measured): {said}"));
         } else {
-            t.push_str(&format!("\n{p} ({}): {w}", size_said(p, *b)));
+            t.push_str(&format!("\n{p} ({}): {said}", size_said(p, *b)));
         }
     }
     Some(t)
@@ -4028,6 +4111,7 @@ mod tests {
         if !repo.exists() {
             std::fs::create_dir_all(&repo).unwrap();
             sh(&repo, &["init", "-q", "-b", "main"]);
+            sh(&repo, &["config", "maintenance.auto", "false"]);
             sh(&repo, &["commit", "-q", "--allow-empty", "-m", "c"]);
             sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         }
@@ -4078,6 +4162,7 @@ mod tests {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["config", "maintenance.auto", "false"]);
         for n in names {
             let up = root.join(format!("up-{n}"));
             std::fs::create_dir_all(&up).unwrap();
@@ -5205,6 +5290,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_orphan_from_before_the_fleet_stays_and_a_later_one_goes() {
+        let root = tmp("orphan-before");
+        let (_, tree) = repo_with_tree(&root, "t", true);
+        old(&tree);
+        let sweep = async || {
+            let none = (Attribution::new(), set(&[]));
+            let trees = [tree.clone()];
+            sweep_orphans(&trees, &none.0, &none.1, &none.1, None, idle_probe(), no_pr).await
+        };
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            let rep = sweep().await;
+            assert!(tree.exists(), "{rep:?}");
+            assert_eq!(rep.kept[0].2, Phrase::BeforeFleet.text());
+        }
+        let _line = crate::since::tests::pretend(crate::since::Line::Since {
+            time: chrono::DateTime::UNIX_EPOCH,
+        });
+        let rep = sweep().await;
+        assert!(!tree.exists(), "{rep:?}");
+    }
+
+    /// #2965, #2968: each keeps it alone, so neither goes with the other.
+    #[tokio::test]
+    async fn a_locked_tree_from_before_the_fleet_stays_by_either_reason() {
+        use crate::since::tests::{fleet_comes_later, fleet_was_first};
+        let root = tmp("locked-before");
+        let (_, tree) = repo_with_tree(&root, "t", true);
+        let sweep = async || {
+            old(&tree);
+            let mut rep = Report::default();
+            reap_tree(&tree, idle_probe(), Some(TREE_IDLE), no_pr, &mut rep).await;
+            rep
+        };
+        let kept = |rep: &Report, why: &str| {
+            assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
+            assert_eq!(&*rep.kept[0].2, why, "{rep:?}");
+        };
+        sh(&tree, &["worktree", "lock", "--reason", "mine", "."]);
+        {
+            let _line = fleet_comes_later();
+            kept(&sweep().await, "locked: mine");
+            sh(&tree, &["worktree", "unlock", "."]);
+            kept(&sweep().await, Phrase::BeforeFleet.text());
+        }
+        let _line = fleet_was_first();
+        sh(&tree, &["worktree", "lock", "--reason", "mine", "."]);
+        kept(&sweep().await, "locked: mine");
+        sh(&tree, &["worktree", "unlock", "."]);
+        let rep = sweep().await;
+        assert!(!tree.exists(), "{rep:?}");
+    }
+
+    #[tokio::test]
     async fn the_orphan_sweep_honours_age_use_live_agents_and_the_shared_target() {
         let root = tmp("orphan");
         let scratch = root.join("claude-1");
@@ -5273,8 +5412,8 @@ mod tests {
         assert!(rep.removed.is_empty(), "{rep:?}");
     }
 
-    /// #2957: `setup` tells a person that `git worktree lock` keeps a worktree. This sweep reads
-    /// no lock: git refuses the removal, and the fleet lifts only its own locks.
+    /// #2957: `setup` tells a person that `git worktree lock` keeps a worktree. #2965: that is no
+    /// failed removal, and git's advice to override the lock is not passed on.
     #[tokio::test]
     async fn a_worktree_a_person_locked_outlives_the_orphan_sweep() {
         let root = tmp("person-lock");
@@ -5301,10 +5440,43 @@ mod tests {
         git(&["worktree", "lock", "."]);
         let rep = sweep().await;
         assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
-        assert!(rep.kept[0].2.contains("locked"), "{rep:?}");
+        assert_eq!(&*rep.kept[0].2, "locked", "{rep:?}");
+        git(&["worktree", "unlock", "."]);
+        git(&["worktree", "lock", "--reason", "my notes", "."]);
+        let rep = sweep().await;
+        assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
+        assert_eq!(&*rep.kept[0].2, "locked: my notes", "{rep:?}");
         git(&["worktree", "unlock", "."]);
         let rep = sweep().await;
         assert!(!tree.exists(), "only the lock kept it: {rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lock_made_between_the_proof_and_the_removal_keeps_the_tree() {
+        fn locks<'a>(tree: &'a Path, _: &'a str) -> Answer<'a> {
+            sh(tree, &["worktree", "lock", "."]);
+            Box::pin(async { Ok(true) })
+        }
+        let root = tmp("late-lock");
+        let (_, tree) = repo_with_tree(&root, "wt", false);
+        old(&tree);
+        let mut rep = Report::default();
+        reap_tree(&tree, idle_probe(), Some(TREE_IDLE), locks, &mut rep).await;
+        assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
+        assert_eq!(&*rep.kept[0].2, "locked", "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn the_fleets_own_lock_of_a_gone_agent_still_yields_to_the_sweep() {
+        let root = tmp("fleet-lock");
+        let (repo, tree) = repo_with_tree(&root, "wt", true);
+        let reason = crate::treelock::reason("agent:h/s/gone");
+        let path = tree.to_string_lossy();
+        sh(&repo, &["worktree", "lock", "--reason", &reason, &path]);
+        old(&tree);
+        let mut rep = Report::default();
+        reap_tree(&tree, idle_probe(), Some(TREE_IDLE), no_pr, &mut rep).await;
+        assert!(!tree.exists(), "{rep:?}");
     }
 
     type Answer<'a> = Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
@@ -6602,6 +6774,29 @@ mod tests {
         assert!(!why.reason().contains("a.jpg"), "{}", why.reason());
     }
 
+    /// #2968: an old time of change, as an unpacked file has, makes nothing older than the fleet.
+    /// Where the file system moves the birth back with it (macOS), the file must count as older
+    /// and stay.
+    #[test]
+    fn a_folder_counts_by_its_birth_and_not_by_its_time_of_change() {
+        let _line = crate::since::tests::fleet_was_first();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        assert!(folder_before_fleet(&file).is_none());
+        ancient(&file);
+        let born = std::fs::metadata(&file).and_then(|m| m.created()).unwrap();
+        let moved = born.elapsed().unwrap() > Duration::from_secs(3600);
+        let stays = folder_before_fleet(&file).is_some();
+        match moved {
+            true => assert!(stays, "born {born:?}: older than the fleet"),
+            false => assert!(!stays, "born {born:?}: later than the fleet"),
+        }
+        // The fleet of a later day finds it older, whatever its dates.
+        let _line = crate::since::tests::fleet_comes_later();
+        assert!(folder_before_fleet(&file).is_some());
+    }
+
     /// #511: a full clone in a scratchpad goes only when idle and every commit, change and ref
     /// in it is safe elsewhere.
     #[tokio::test]
@@ -6687,6 +6882,13 @@ mod tests {
         let mut rep = Report::default();
         sweep_scratch_clones(&root, &[], busy_probe(), no_pr, &mut rep).await;
         assert!(good.exists() && busy.exists(), "in use: {rep:?}");
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            let mut rep = Report::default();
+            sweep_scratch_clones(&root, &[], idle_probe(), no_pr, &mut rep).await;
+            assert!(good.exists(), "from before the fleet: {rep:?}");
+        }
+        let _line = crate::since::tests::fleet_of_ten_days();
         sweep_scratch_clones(&root, &[], idle_probe(), no_pr, &mut rep).await;
         assert!(!good.exists() && !busy.exists(), "{rep:?}");
         for d in [
@@ -6942,6 +7144,7 @@ mod tests {
         )
         .unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["config", "maintenance.auto", "false"]);
         sh(&repo, &["add", "-A"]);
         sh(&repo, &["commit", "-q", "-m", "c"]);
         sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -7718,6 +7921,47 @@ mod tests {
         crate::tmpdir::remove(&scratch).unwrap();
     }
 
+    /// #2882: hundreds of small files in a temp folder are one line; what has weight has its own.
+    #[test]
+    fn many_small_loose_files_are_one_line_a_folder() {
+        let loose = |path: &str, bytes| (path.to_string(), bytes, Keep::plain("fresh").loose());
+        let mut kept: Vec<_> = (0..12_345)
+            .map(|i| loose(&format!("/tmp/f{i}"), 1_000))
+            .collect();
+        kept.push(loose("/tmp/large", LOOSE_SMALL));
+        kept.push(loose("/scratch/alone", 5));
+        kept.push(("/tmp/held".into(), 7, Keep::plain("in use")));
+        kept.push(("/w/unpushed".into(), 0, Keep::work("unpushed")));
+        let lines: Vec<_> = gathered(&kept)
+            .into_iter()
+            .map(|(p, b, w)| (p, b, kept_code(&w)))
+            .collect();
+        let line = |p: &str, b, w: &str| (p.to_string(), b, w.to_string());
+        assert_eq!(
+            lines,
+            [
+                line("/w/unpushed", 0, "unpushed"),
+                line(
+                    "/tmp",
+                    12_345_000,
+                    "12345_small_files_and_folders_left_loose"
+                ),
+                line("/tmp/large", LOOSE_SMALL, "fresh"),
+                line("/tmp/held", 7, "in_use"),
+                line("/scratch/alone", 5, "fresh"),
+            ]
+        );
+        let card = floor_card(&["/tmp: 1.0 GB free".into()], &kept).unwrap();
+        assert!(card.contains("\n/tmp (0.0 GB): 12345 small files and folders left loose"));
+        assert!(!card.contains("/tmp/f1"), "{card}");
+        // The full report names each.
+        let rep = Report {
+            kept,
+            ..Report::default()
+        };
+        assert!(rep.text("asked").contains("\nkept /tmp/f12344 ("));
+    }
+
     #[test]
     fn the_floor_card_is_one_message_largest_first_and_none_with_room() {
         let kept = vec![
@@ -8100,6 +8344,26 @@ mod tests {
         };
         let free = |_: &crate::scan::Procs, _: u32| false;
         let grace = Duration::from_secs(1);
+        // It ran before the fleet: every stop of the fleet's asks, whatever proof it brings.
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            stop_leaked(vec![pid], since, &free).await;
+            let it = crate::scan::Leftover {
+                pid,
+                started: table.0[&pid].started,
+                command: "sh".into(),
+            };
+            let cwd = std::env::current_dir().unwrap();
+            let cwd = cwd.to_str().unwrap();
+            let them = [it];
+            for said in [
+                crate::scan::stop_identified_guarded(&them, grace, &free).await,
+                crate::scan::stop_guarded(&them, cwd, grace, &free).await,
+            ] {
+                assert!(said.unwrap_err().contains("before the fleet"));
+            }
+            assert!(crate::scan::alive(pid) && crate::scan::alive(child));
+        }
         assert!(
             crate::scan::stop_identified_guarded(&[other], grace, &free)
                 .await

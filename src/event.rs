@@ -413,6 +413,24 @@ pub enum Known {
     JobStarted(JobStarted),
     #[serde(rename = "job.ended")]
     JobEnded(JobEnded),
+    #[serde(rename = "goal.workflow")]
+    GoalWorkflow(GoalWorkflow),
+    #[serde(rename = "goal.round_asked")]
+    GoalRoundAsked(GoalRoundAsked),
+    #[serde(rename = "goal.round_answered")]
+    GoalRoundAnswered(GoalRoundAnswered),
+    #[serde(rename = "goal.summed_up")]
+    GoalSummedUp(GoalSummedUp),
+    #[serde(rename = "goal.understood")]
+    GoalUnderstood(GoalUnderstood),
+    #[serde(rename = "goal.stage")]
+    GoalStage(GoalStage),
+    #[serde(rename = "goal.paused")]
+    GoalPaused(GoalPaused),
+    #[serde(rename = "goal.resumed")]
+    GoalResumed(GoalResumed),
+    #[serde(rename = "goal.no_questions")]
+    GoalNoQuestions(GoalNoQuestions),
     #[serde(rename = "goal.created")]
     GoalCreated(GoalCreated),
     #[serde(rename = "goal.changed")]
@@ -506,6 +524,36 @@ pub const MAX_GOAL_NAME: usize = 100;
 /// What a proposal to close says was reached: this many lines, each this long.
 pub const MAX_REACHED: usize = 10;
 pub const MAX_REACHED_LINE: usize = 200;
+/// A round of questions (#3035): this many, each with at most so many options.
+pub const MAX_QUESTIONS: usize = 12;
+pub const MAX_OPTIONS: usize = 6;
+pub const MAX_QUESTION_TEXT: usize = 1000;
+/// Each of the five parts of a summary.
+pub const MAX_SUMMARY_PART: usize = 1000;
+/// A whole `goal.round_asked`, in bytes.
+pub const MAX_ROUND_BYTES: usize = 64 * 1024;
+
+fn over_round_limit(d: &GoalRoundAsked) -> Option<(&'static str, usize)> {
+    let long = |field, text: &str, max| (text.chars().count() > max).then_some((field, max));
+    if d.questions.len() > MAX_QUESTIONS {
+        return Some(("questions", MAX_QUESTIONS));
+    }
+    let question = |q: &Question| {
+        long("title", &q.title, MAX_GOAL_NAME)
+            .or_else(|| long("text", &q.text, MAX_QUESTION_TEXT))
+            .or_else(|| (q.options.len() > MAX_OPTIONS).then_some(("options", MAX_OPTIONS)))
+            .or_else(|| {
+                (q.options.iter().chain(&q.recommended))
+                    .find_map(|o| long("options", o, MAX_GOAL_WORDS))
+            })
+            .or_else(|| (q.recommended.len() > MAX_OPTIONS).then_some(("recommended", MAX_OPTIONS)))
+            .or_else(|| long("facts", q.facts.as_deref()?, MAX_GOAL_WORDS))
+    };
+    (d.questions.iter().find_map(question)).or_else(|| {
+        let bytes = serde_json::to_vec(d).map_or(0, |v| v.len());
+        (bytes > MAX_ROUND_BYTES).then_some(("bytes", MAX_ROUND_BYTES))
+    })
+}
 
 /// The first field of a goal event that is over its limit, and the limit. The hub refuses it,
 /// and the fold changes nothing for it.
@@ -517,6 +565,27 @@ pub fn over_goal_limit(k: &Known) -> Option<(&'static str, usize)> {
         long(field, text.as_deref()?, MAX_GOAL_WORDS)
     }
     match k {
+        Known::GoalWorkflow(d) => words("words", &d.words),
+        Known::GoalNoQuestions(d) => long("start", &d.start, MAX_GOAL_NAME),
+        Known::GoalRoundAsked(d) => over_round_limit(d),
+        Known::GoalRoundAnswered(d) => (d.answers.len() > MAX_QUESTIONS)
+            .then_some(("answers", MAX_QUESTIONS))
+            .or_else(|| {
+                (d.answers.iter()).find_map(|a| {
+                    words("words", &a.words).or_else(|| {
+                        (a.picked.len() > MAX_OPTIONS).then_some(("picked", MAX_OPTIONS))
+                    })
+                })
+            })
+            .or_else(|| words("not_yet", &d.not_yet))
+            .or_else(|| long("via", &d.via, MAX_GOAL_NAME)),
+        Known::GoalSummedUp(d) => {
+            (d.parts().into_iter()).find_map(|(field, text)| long(field, text, MAX_SUMMARY_PART))
+        }
+        Known::GoalStage(d) => words("why", &d.why),
+        Known::GoalPaused(d) => {
+            long("why", &d.why, MAX_GOAL_WORDS).or_else(|| long("ends", &d.ends, MAX_GOAL_WORDS))
+        }
         Known::GoalCreated(d) => long("text", &d.text, MAX_GOAL_WORDS)
             .or_else(|| words("known", &d.known))
             .or_else(|| long("project", &d.project, MAX_GOAL_NAME)),
@@ -871,6 +940,165 @@ pub struct GoalClosed {
 #[serde(deny_unknown_fields)]
 pub struct GoalReopened {
     pub goal: String,
+}
+
+/// `goal.workflow`: whether the goal begins with an interview (#3035). `none` skips it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalWorkflow {
+    pub goal: String,
+    pub mode: WorkflowMode,
+    /// The person's words, quoted, where the coordinator skips for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowMode {
+    Interview,
+    None,
+}
+
+/// `goal.round_asked`: the questions a goal's lead asks the person at once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalRoundAsked {
+    pub goal: String,
+    /// The number shown. What an answer names is the event.
+    pub round: u32,
+    pub questions: Vec<Question>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Question {
+    /// 1, 2, ... in the order they stand.
+    pub q: u32,
+    pub title: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// One, or more where `several` may be picked. With options, each is one of them.
+    pub recommended: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub several: bool,
+    /// What the lead looked up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<String>,
+}
+
+/// `goal.round_answered`: its `re` is the `goal.round_asked`, or, with `not_yet`, the
+/// `goal.summed_up` the person does not confirm.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalRoundAnswered {
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<RoundAnswer>,
+    /// Every question with no answer yet takes the recommendation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rest_as_recommended: bool,
+    /// What is not right yet in the summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_yet: Option<String>,
+    /// `board`, `phone`, `terminal` or `pane`.
+    pub via: String,
+}
+
+/// One answer: exactly one of the recommendation, or what was picked and written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoundAnswer {
+    pub q: u32,
+    /// The options picked, as they stood.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picked: Vec<String>,
+    /// An own answer, as given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_recommended: bool,
+}
+
+/// `goal.summed_up`: what the lead understood, for the person's yes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalSummedUp {
+    pub goal: String,
+    pub means: String,
+    pub reached_when: String,
+    pub form: String,
+    pub not_wanted: String,
+    pub risks: String,
+}
+
+impl GoalSummedUp {
+    pub fn parts(&self) -> [(&'static str, &str); 5] {
+        [
+            ("means", &self.means),
+            ("reached_when", &self.reached_when),
+            ("form", &self.form),
+            ("not_wanted", &self.not_wanted),
+            ("risks", &self.risks),
+        ]
+    }
+}
+
+/// `goal.understood`: the person's yes to the summary its `re` names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalUnderstood {
+    pub goal: String,
+}
+
+/// `goal.stage`: the lead moves on, or back with `why`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalStage {
+    pub goal: String,
+    pub stage: Stage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// The stages after "understood", in their order.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Design,
+    Architecture,
+    Breakdown,
+    Work,
+}
+
+/// `goal.paused`: nothing new starts until it is resumed. What runs goes on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalPaused {
+    pub goal: String,
+    pub why: String,
+    /// What ends the pause.
+    pub ends: String,
+    /// When to remind of it. It ends nothing by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+}
+
+/// `goal.resumed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalResumed {
+    pub goal: String,
+}
+
+/// `goal.no_questions`: the person's "Start without questions" at a Start new text. A goal
+/// written from that text takes no interview.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalNoQuestions {
+    /// The Start new text's event.
+    pub start: String,
 }
 
 /// `goal.ordered`: put `goal` before `before`, or last of the placed goals.
@@ -1443,17 +1671,28 @@ impl ForgeTitle {
     pub fn for_page(&self) -> &str {
         &self.0
     }
+
+    /// The words, only to rank work by: no word of them may come out again.
+    /// `tests/forge_title.rs` holds its callers.
+    pub fn for_ranking(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A title as it is kept and listed: no hidden character, no more than `TITLE_MOST`.
+pub(crate) fn clean_title(words: &str) -> String {
+    let kept = words
+        .chars()
+        .filter_map(|c| match crate::state::is_hidden_char(c) {
+            false => Some(c),
+            true => c.is_whitespace().then_some(' '),
+        });
+    kept.take(TITLE_MOST).collect()
 }
 
 impl From<String> for ForgeTitle {
     fn from(said: String) -> Self {
-        let kept = said
-            .chars()
-            .filter_map(|c| match crate::state::is_hidden_char(c) {
-                false => Some(c),
-                true => c.is_whitespace().then_some(' '),
-            });
-        Self(kept.take(TITLE_MOST).collect())
+        Self(clean_title(&said))
     }
 }
 
@@ -1828,6 +2067,11 @@ pub struct HeavyJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub scope: Option<ShortCmd>,
+    /// The agent it is of, by the marks of its process: nobody else is charged for it (#3066).
+    /// Absent: not told, and it is whoever's tree `cwd` is in. Read only until every host and the
+    /// hub read it; no writer sets it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// The host agent's own vitals. Counters run from the host's start, so a drop in `uptime_s`
@@ -2044,6 +2288,11 @@ pub struct ResourceHold {
     pub scope: Option<String>,
     /// When it took the resource or joined the queue.
     pub since: DateTime<Utc>,
+    /// The agent it is of, by the marks of its process: nobody else is charged for it (#3066).
+    /// Absent: not told, and it is whoever's tree `cwd` is in. Read only until every host and the
+    /// hub read it; no writer sets it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// `pid` let go of the resource or left its queue. Without `pid`: nobody holds or waits for it.
@@ -2256,9 +2505,29 @@ pub struct TaskUnassigned {
 #[serde(deny_unknown_fields)]
 pub struct TaskStateChanged {
     pub state: TaskState,
-    /// Why, when the writer is not the one whose work it is (#2576).
+    /// Why, when the writer is not the one whose work it is (#2576), or what an end leaves
+    /// (#3172: `task done --all`, `--rest`, `--given-up`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// How the `reason` begins of a `task.state` that ends nothing: it repeats the outcome of an end
+/// that is in the log and says more of it (#3172). A hub from before refuses it.
+const SAID_LATER: &str = "said after the end: ";
+
+impl TaskStateChanged {
+    /// `words` about the end `state` of a task that has ended.
+    pub fn later(state: TaskState, words: &str) -> Self {
+        Self {
+            state,
+            reason: Some(format!("{SAID_LATER}{words}")),
+        }
+    }
+
+    /// What was said, where this is no end but words about one: whoever counts ends skips it.
+    pub fn said_later(&self) -> Option<&str> {
+        self.reason.as_deref()?.strip_prefix(SAID_LATER)
+    }
 }
 
 /// `task.record`: what the forge says of the issue or pull request that is the task's record
@@ -2303,6 +2572,10 @@ pub struct Dep {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BlockerRaised {
+    /// The agent a lead keeps at rest on purpose (#2576), on an event with no task. Readers only
+    /// for now: no writer sets it until the hub and every host read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub what: String,
     /// Who or what has to act: an agent, a resource, an ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2380,6 +2653,22 @@ pub struct AskRaised {
     /// says which mark the hub takes. `ask --merge-yes` writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_yes: Option<MergeYes>,
+    /// The one option that is a yes to work, and to which issues (#3172).
+    /// `State::refuses_builds` says which the hub takes. Read now, written once every host
+    /// reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builds: Option<Builds>,
+}
+
+/// Work the operator is asked for: `option`, alone or with a note behind it, agrees to each of
+/// `issues`. It approves nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Builds {
+    /// The text of one of the card's options.
+    pub option: String,
+    /// Each `owner/repo#n`.
+    pub issues: Vec<String>,
 }
 
 /// What a merge card's yes is: `option`, pressed as it is written, approves each of `merges` at
@@ -2726,14 +3015,14 @@ pub struct ProcessDetached {
     /// The leader's start time; absent clears the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
-    /// The session the job started in (Linux `/proc/<pid>/stat`): its processes stay its
+    /// The session the job started in (Linux `/proc/<pid>/stat`, macOS `getsid`): its processes stay its
     /// agent's once the leader exits or they leave the group, even when their environment is
     /// unreadable (#470).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<u32>,
     /// Written by the host alone, with `started`: its scan found the leader alive at that start
-    /// and, where its environment reads, carrying the job mark of `agent` (#483). Readers only
-    /// until every host runs this; no writer sets it yet.
+    /// and, where its environment reads, carrying the job mark of `agent` (#483). Until
+    /// then the record gives its agent neither the group nor the session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub confirmed: bool,
 }
@@ -2945,6 +3234,27 @@ pub struct SpawnRequested {
     /// analysis (#2823). Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+}
+
+/// Where a requested agent starts, see [`SpawnRequested::place`].
+pub enum StartPlace<'a> {
+    /// In this existing tree.
+    Tree(&'a str),
+    /// In the host's own checkout of the repository.
+    Checkout,
+    /// In a worktree the host makes for it.
+    New,
+}
+
+impl SpawnRequested {
+    /// Asked by the host that starts it and by `handoff --dry-run`, so both say the same (#3075).
+    pub fn place(&self) -> StartPlace<'_> {
+        match &self.worktree {
+            Some(tree) => StartPlace::Tree(tree),
+            None if self.in_place => StartPlace::Checkout,
+            None => StartPlace::New,
+        }
+    }
 }
 
 /// Where an expected task duration came from.
@@ -3792,6 +4102,15 @@ pub struct Handoff {
 impl Known {
     pub fn type_name(&self) -> &'static str {
         match self {
+            Self::GoalWorkflow(_) => "goal.workflow",
+            Self::GoalRoundAsked(_) => "goal.round_asked",
+            Self::GoalRoundAnswered(_) => "goal.round_answered",
+            Self::GoalSummedUp(_) => "goal.summed_up",
+            Self::GoalUnderstood(_) => "goal.understood",
+            Self::GoalStage(_) => "goal.stage",
+            Self::GoalPaused(_) => "goal.paused",
+            Self::GoalResumed(_) => "goal.resumed",
+            Self::GoalNoQuestions(_) => "goal.no_questions",
             Self::GoalCreated(_) => "goal.created",
             Self::ProjectLead(_) => "lead.project",
             Self::GoalChecked(_) => "goal.checked",
@@ -4008,6 +4327,13 @@ impl Known {
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
             Self::AgentAdopted(_) => &[Agent, Host],
             Self::TaskRenamed(_) => &[Agent],
+            // A goal's stages (#3035).
+            Self::GoalWorkflow(_) => &[Agent, Human, Hub],
+            Self::GoalRoundAsked(_) | Self::GoalSummedUp(_) | Self::GoalStage(_) => &[Agent],
+            Self::GoalRoundAnswered(_) | Self::GoalPaused(_) | Self::GoalResumed(_) => {
+                &[Agent, Human]
+            }
+            Self::GoalUnderstood(_) | Self::GoalNoQuestions(_) => &[Human],
             // Goals (#2130). The fold says which agent and which person: these are the kinds.
             Self::GoalCreated(_)
             | Self::GoalChanged(_)
@@ -4053,6 +4379,14 @@ impl Known {
     /// The goal the event's data names.
     pub(crate) fn goal(&self) -> Option<&str> {
         Some(match self {
+            Self::GoalWorkflow(d) => &d.goal,
+            Self::GoalRoundAsked(d) => &d.goal,
+            Self::GoalRoundAnswered(d) => &d.goal,
+            Self::GoalSummedUp(d) => &d.goal,
+            Self::GoalUnderstood(d) => &d.goal,
+            Self::GoalStage(d) => &d.goal,
+            Self::GoalPaused(d) => &d.goal,
+            Self::GoalResumed(d) => &d.goal,
             Self::GoalCreated(d) => &d.goal,
             Self::GoalChanged(d) => &d.goal,
             Self::GoalChangeProposed(d) => &d.goal,
@@ -4105,7 +4439,9 @@ impl Known {
     fn needs_re(&self) -> bool {
         matches!(
             self,
-            Self::BlockerResolved(_)
+            Self::GoalRoundAnswered(_)
+                | Self::GoalUnderstood(_)
+                | Self::BlockerResolved(_)
                 | Self::AskAnswered(_)
                 | Self::AskWithdrawn(_)
                 | Self::AnswerHeld(_)

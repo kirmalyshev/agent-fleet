@@ -5,16 +5,18 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
-use crate::mux::view::{DETACHED, Fit, Held, KILLED, Output};
-use crate::mux::{Mux, herdr_call, running_agent};
+use super::NotReached;
+use crate::mux::view::{Broke, DETACHED, Fault, Fit, Held, KILLED, Output, Proof};
+use crate::mux::{Mux, NotTaken, herdr_call, running_agent};
 
 /// The running herdr sessions on this machine, name to socket.
 pub(crate) async fn sessions(herdr: &str) -> Result<BTreeMap<String, PathBuf>, String> {
@@ -63,6 +65,9 @@ pub(crate) struct View {
     /// Scrolled back in herdr when last asked, with each size. Its clones share it: one view's
     /// check, another task's writes.
     back: Arc<AtomicBool>,
+    /// herdr's id of the pane's terminal as first seen, shared the same way: a herdr that
+    /// restarted may give the pane's name to another program (#2879).
+    terminal: Arc<OnceLock<String>>,
 }
 
 /// One `observe`: the pipe whose closing ends it, and its lines.
@@ -93,31 +98,50 @@ impl View {
             session: session.into(),
             pane: pane.into(),
             back: Arc::default(),
+            terminal: Arc::default(),
         }
     }
 
-    pub(crate) async fn occupied(&self, name: Option<&str>) -> Result<(), String> {
+    pub(crate) async fn occupied(&self, name: Option<&str>) -> Result<(), Fault> {
         let got = herdr_call(&self.mux, "agent.get", json!({ "target": self.pane }))
             .await
-            .map_err(|_| "herdr sees no agent in the pane".to_string())?;
+            .map_err(|e| Fault::of_check(&e, "herdr", "herdr sees no agent in the pane"))?;
         let agent = running_agent(&got).ok_or("the agent left the pane")?;
         if agent["name"].as_str().is_some_and(|n| Some(n) != name) {
             return Err("another agent is in the pane".into());
         }
+        if !self.is_same_terminal(agent) {
+            return Err("the pane was replaced".into());
+        }
         Ok(())
+    }
+
+    /// While herdr is away the terminal of a new view is not known: each write asks for its own.
+    pub(crate) fn is_same(&self, other: &View) -> bool {
+        let terminals = self.terminal.get().zip(other.terminal.get());
+        self.session == other.session
+            && self.pane == other.pane
+            && terminals.is_none_or(|(a, b)| a == b)
+    }
+
+    /// Whether `of`, an agent's or a pane's answer, names the terminal this view began with. A
+    /// herdr that names none leaves it at the other checks.
+    fn is_same_terminal(&self, of: &Value) -> bool {
+        (of["terminal_id"].as_str())
+            .is_none_or(|id| self.terminal.get_or_init(|| id.into()).as_str() == id)
     }
 
     pub(crate) async fn size(
         &self,
         tty: fn(u32) -> Option<(u16, u16)>,
-    ) -> Result<(u16, u16), String> {
+    ) -> Result<(u16, u16), Fault> {
         let got = herdr_call(
             &self.mux,
             "pane.process_info",
             json!({ "pane_id": self.pane }),
         )
         .await
-        .map_err(|_| "the pane is closed".to_string())?;
+        .map_err(|e| Fault::of_check(&e, "herdr", "the pane is closed"))?;
         let pid = got["process_info"]["shell_pid"].as_u64();
         // `tty` runs `ps`: not on a worker the other sockets share.
         let read = match pid.and_then(|p| u32::try_from(p).ok()) {
@@ -126,17 +150,17 @@ impl View {
         };
         self.ask_scroll().await;
         read.flatten()
-            .ok_or_else(|| "the pane's size cannot be read".into())
+            .ok_or_else(|| Fault::new(Proof::Unsure, "the pane's size cannot be read"))
     }
 
     /// A pane scrolled back in herdr streams its old screen, and what is typed goes to a program
     /// nobody sees (#2500). A herdr that does not say leaves it as it was.
     async fn ask_scroll(&self) {
         let got = herdr_call(&self.mux, "pane.get", json!({ "pane_id": self.pane })).await;
-        if let Some(n) = got
-            .ok()
-            .and_then(|v| v["pane"]["scroll"]["offset_from_bottom"].as_u64())
-        {
+        let Ok(got) = got else { return };
+        // Asked as the view opens, so the terminal is known before the first key.
+        self.is_same_terminal(&got["pane"]);
+        if let Some(n) = got["pane"]["scroll"]["offset_from_bottom"].as_u64() {
             self.back.store(n > 0, Ordering::Relaxed);
         }
     }
@@ -146,15 +170,24 @@ impl View {
     }
 
     /// Before anything is written: back to the newest lines. No call where the pane was last seen
-    /// there.
-    async fn bring_down(&self) -> Result<(), String> {
+    /// there. A scroll types nothing, so after any failure but a refusal it may be asked again.
+    async fn bring_down(&self) -> Result<(), Fault> {
         if !self.scrolled_back() {
             return Ok(());
         }
         let params = json!({ "pane_id": self.pane, "offset_from_bottom": 0 });
         herdr_call(&self.mux, "pane.scroll", params)
             .await
-            .map_err(|_| "the pane is scrolled back in Herdr, which did not scroll it down")?;
+            .map_err(|e| {
+                let refused = e.is::<NotTaken>() && !e.is::<NotReached>();
+                let proof = if refused {
+                    Proof::Refused
+                } else {
+                    Proof::Unsent
+                };
+                let why = "the pane is scrolled back in Herdr, which did not scroll it down";
+                Fault::new(proof, why).broke(Broke::of(&e))
+            })?;
         self.back.store(false, Ordering::Relaxed);
         Ok(())
     }
@@ -194,27 +227,40 @@ impl View {
     }
 
     /// One write into the pane.
-    async fn call(&self, method: &str, params: Value) -> Result<(), String> {
+    async fn call(&self, method: &str, params: Value) -> Result<(), Fault> {
         self.bring_down().await?;
         herdr_call(&self.mux, method, params)
             .await
             .map(|_| ())
-            .map_err(|_| "herdr did not take the input".to_string())
+            .map_err(|e| Fault::of_write(&e, "herdr"))
     }
 
-    pub(crate) async fn text(&self, text: &str) -> Result<(), String> {
+    pub(crate) async fn text(&self, text: &str) -> Result<(), Fault> {
         let params = json!({ "pane_id": self.pane, "text": text });
         self.call("pane.send_text", params).await
     }
 
-    pub(crate) async fn paste(&self, text: &str) -> Result<(), String> {
+    pub(crate) async fn paste(&self, text: &str) -> Result<(), Fault> {
         let params = json!({ "pane_id": self.pane, "text": text, "keys": [] });
         self.call("pane.send_input", params).await
     }
 
-    pub(crate) async fn key(&self, key: &str) -> Result<(), String> {
+    pub(crate) async fn key(&self, key: &str) -> Result<(), Fault> {
         let params = json!({ "pane_id": self.pane, "keys": [key] });
         self.call("pane.send_keys", params).await
+    }
+
+    pub(crate) async fn is_blocked(&self) -> anyhow::Result<bool> {
+        let got = herdr_call(&self.mux, "agent.get", json!({ "target": self.pane })).await?;
+        Ok(got["agent"]["agent_status"] == "blocked")
+    }
+
+    /// What the pane shows now, as plain text.
+    pub(crate) async fn screen(&self) -> anyhow::Result<String> {
+        let params = json!({ "pane_id": self.pane, "source": "visible", "strip_ansi": true });
+        let got = herdr_call(&self.mux, "pane.read", params).await?;
+        let text = got["read"]["text"].as_str();
+        Ok(text.context("herdr gave no screen")?.into())
     }
 
     pub(crate) async fn history(&self, lines: u32) -> Result<String, String> {

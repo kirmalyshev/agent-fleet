@@ -2,6 +2,7 @@
 //! outside herdr, herdr writes into another agent's pane and — in an agent pane whose cwd is a
 //! repository's own checkout — commands that move that checkout's HEAD.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::agents;
@@ -53,21 +54,57 @@ pub(super) enum Hash {
 
 /// The words of each simple command in `line`. Where a comment starts is the shell's to say, so
 /// a line with a `#` is read each way and every command of any reading is judged: what a wrong
-/// guess skips, another reading holds.
-fn commands(line: &str) -> Vec<Vec<String>> {
-    let mut cmds = reading(line, Hash::Known);
+/// guess skips, another reading holds. The commands only the second or third reading has come
+/// after all of the first, once each.
+fn commands(line: &str) -> Vec<Found> {
+    let mut cmds = placed(line, Hash::Known);
     if line.contains('#') {
-        let mut seen: std::collections::HashSet<_> = cmds.iter().cloned().collect();
+        // Where each command was seen; more than what is in `cmds` if a repeat was left out.
+        let mut seen: HashMap<Vec<String>, HashSet<usize>> = HashMap::new();
+        for c in &cmds {
+            seen.entry(c.words.clone()).or_default().insert(c.at);
+        }
+        let mut left_out = HashSet::new();
         for how in [Hash::Comment, Hash::Word] {
-            let more = reading(line, how);
-            cmds.extend(more.into_iter().filter(|c| seen.insert(c.clone())));
+            for c in placed(line, how) {
+                let places = seen.entry(c.words.clone()).or_default();
+                let new = places.is_empty();
+                if places.insert(c.at) {
+                    if new {
+                        cmds.push(c);
+                    } else {
+                        left_out.insert(c.words);
+                    }
+                }
+            }
+        }
+        for c in &mut cmds {
+            c.elsewhere = left_out.contains(&c.words);
         }
     }
     cmds
 }
 
+/// A simple command of a line.
+struct Found {
+    words: Vec<String>,
+    /// Where its first word ends, in characters.
+    at: usize,
+    /// Another reading has the same words at another place too.
+    elsewhere: bool,
+}
+
 /// One reading of `line`.
 pub(super) fn reading(line: &str, hash: Hash) -> Vec<Vec<String>> {
+    placed(line, hash).into_iter().map(|c| c.words).collect()
+}
+
+fn placed(line: &str, hash: Hash) -> Vec<Found> {
+    let found = |at, words| Found {
+        words,
+        at,
+        elsewhere: false,
+    };
     let (mut cmds, mut cmd, mut word) = (Vec::new(), Vec::new(), String::new());
     let mut quoted = false;
     // Set after an unquoted redirect operator: the next word is its target, not an argument.
@@ -76,7 +113,10 @@ pub(super) fn reading(line: &str, hash: Hash) -> Vec<Vec<String>> {
     let mut heredoc: std::collections::VecDeque<String> = Default::default();
     // The word holds a `<<` outside quotes; the next word names a delimiter.
     let (mut marked, mut names) = (false, false);
-    let mut chars = line.chars().peekable();
+    let all: Vec<char> = line.chars().collect();
+    let mut chars = all.iter().copied().peekable();
+    // Where the first word of `cmd` ended.
+    let mut start = None;
     // Where the bodies being skipped began.
     let mut body = None;
     // A body that was never closed: from there on everything is read as commands.
@@ -112,6 +152,9 @@ pub(super) fn reading(line: &str, hash: Hash) -> Vec<Vec<String>> {
         *quoted = false;
     };
     loop {
+        if start.is_none() && !cmd.is_empty() {
+            start = Some(all.len() - chars.len());
+        }
         if let Some(back) = &body
             && let Some(d) = heredoc.front()
         {
@@ -242,7 +285,8 @@ pub(super) fn reading(line: &str, hash: Hash) -> Vec<Vec<String>> {
                     arith = arith.saturating_sub(1);
                 }
                 if !cmd.is_empty() {
-                    cmds.push(std::mem::take(&mut cmd));
+                    let at = start.take().unwrap_or(all.len() - chars.len());
+                    cmds.push(found(at, std::mem::take(&mut cmd)));
                 }
                 if c == '\n' && !heredoc.is_empty() {
                     body = Some(chars.clone());
@@ -275,7 +319,7 @@ pub(super) fn reading(line: &str, hash: Hash) -> Vec<Vec<String>> {
         &mut heredoc,
     );
     if !cmd.is_empty() {
-        cmds.push(cmd);
+        cmds.push(found(start.unwrap_or(all.len()), cmd));
     }
     cmds
 }
@@ -325,7 +369,91 @@ pub(super) fn is_assignment(w: &str) -> bool {
     })
 }
 
-/// A simple command without the assignments and wrappers before it, and those assignments.
+/// The options of `agent-fleet` that take a value and stand anywhere before a trailing command; a
+/// test holds them against the command line itself.
+const OWN_VALUED: &[&str] = &[
+    "--instance",
+    "--hub",
+    "--token-file",
+    "--as",
+    "--project",
+    "--host-name",
+];
+
+/// The foreign command line behind one of our own commands.
+pub(super) struct Behind<'a> {
+    pub words: &'a [String],
+    /// It waits in the machine's queue.
+    pub queued: bool,
+}
+
+/// The one reader of the words behind `agent-fleet run` and `agent-fleet hook statusline`, with or
+/// without `--`. `host-launch` keeps the program apart from its words: [`launched`]. Our other
+/// commands run no words of their caller: they are text, names, or arguments of a program that a
+/// file names.
+pub(super) fn behind_own(words: &[String]) -> Option<Behind<'_>> {
+    if base(words.first()?) != "agent-fleet" {
+        return None;
+    }
+    let mut i = 1;
+    let mut queued = false;
+    let mut options = |i: &mut usize| {
+        while let Some(a) = words.get(*i).filter(|a| a.starts_with('-') && *a != "--") {
+            queued |= a == "--heavy";
+            *i += if OWN_VALUED.contains(&a.as_str()) {
+                2
+            } else {
+                1
+            };
+        }
+    };
+    options(&mut i);
+    if words.get(i)? == "hook" {
+        i += 1;
+        options(&mut i);
+        words.get(i).filter(|a| *a == "statusline")?;
+    } else {
+        words.get(i).filter(|a| *a == "run")?;
+    }
+    i += 1;
+    options(&mut i);
+    if words.get(i).is_some_and(|a| a == "--") {
+        i += 1;
+    }
+    let words = words.get(i..).filter(|w| !w.is_empty())?;
+    Some(Behind { words, queued })
+}
+
+/// Whether `wrappers`, what stood before a command, has one of ours: the command is a program of
+/// its own then, so a `cd` there moves nothing that follows.
+pub(super) fn has_own(wrappers: &[String]) -> bool {
+    wrappers.iter().any(|w| base(w) == "agent-fleet")
+}
+
+/// The line `agent-fleet host-launch … --exe <program> … -- <args>` runs.
+pub(super) fn launched(w: &[String]) -> Option<String> {
+    if base(w.first()?) != "agent-fleet" || !w.iter().any(|a| a == "host-launch") {
+        return None;
+    }
+    let end = w.iter().position(|a| a == "--").unwrap_or(w.len());
+    let exe = w[..end]
+        .iter()
+        .enumerate()
+        .find_map(|(i, a)| match a.as_str() {
+            "--exe" => w.get(i + 1).map(String::as_str),
+            a => a.strip_prefix("--exe="),
+        })?;
+    let args = w.get(end + 1..).unwrap_or_default().iter();
+    let line = std::iter::once(exe).chain(args.map(String::as_str));
+    Some(line.map(in_quotes).collect::<Vec<_>>().join(" "))
+}
+
+fn in_quotes(w: &str) -> String {
+    format!("'{}'", w.replace('\'', r"'\''"))
+}
+
+/// A simple command without the assignments and wrappers before it, and those assignments. Our own
+/// commands that run a foreign one are wrappers too ([`behind_own`]).
 pub(super) fn stripped(words: &[String]) -> (Vec<String>, &[String]) {
     let mut w: &[String] = words;
     let mut assigns: Vec<String> = Vec::new();
@@ -373,10 +501,77 @@ pub(super) fn stripped(words: &[String]) -> (Vec<String>, &[String]) {
                     }
                 }
             }
-            _ => break,
+            _ => match behind_own(w) {
+                Some(behind) => w = behind.words,
+                None => break,
+            },
         }
     }
     (assigns, w)
+}
+
+/// Whether a command behind `wrappers` waits in the machine's queue.
+fn is_queued(words: &[String], wrappers: usize) -> bool {
+    (0..wrappers).any(|i| behind_own(&words[i..]).is_some_and(|b| b.queued))
+}
+
+/// The command `env -S <value> …` runs, as a line: what was set and cleared before it, the value,
+/// which `env` splits into words itself, and the words after it. `None` without that option.
+fn env_split(words: &[String]) -> Option<String> {
+    let (_, w) = stripped(words);
+    let wrappers = &words[..words.len() - w.len()];
+    // Only the first: a later one is in the line this returns.
+    (0..wrappers.len())
+        .filter(|&i| base(&words[i]) == "env")
+        .find_map(|i| env_split_at(stripped(&words[..i]).0, &words[i + 1..]))
+}
+
+/// `env_split` for the `env` whose arguments are `args`.
+fn env_split_at(mut assigns: Vec<String>, args: &[String]) -> Option<String> {
+    let mut i = 0;
+    let (value, rest) = loop {
+        let a = args.get(i)?;
+        let next = args.get(i + 1);
+        if is_assignment(a) {
+            assigns.push(a.clone());
+            i += 1;
+        } else if let Some(long) = a.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            // GNU env takes any clear beginning of the name.
+            if !name.is_empty() && "split-string".starts_with(name) {
+                break match value {
+                    Some(v) => (v, i + 1),
+                    None => (next?.as_str(), i + 2),
+                };
+            }
+            let takes = value.is_none() && matches!(name, "unset" | "chdir" | "argv0");
+            super::mux_stop::env_cleared(a, next, &mut assigns);
+            i += if takes { 2 } else { 1 };
+        } else {
+            let flags = a.strip_prefix('-')?;
+            super::mux_stop::env_cleared(a, next, &mut assigns);
+            // A letter that takes a value takes the rest of the word, else the next one.
+            let Some(at) = flags.find(['u', 'C', 'S', 'a', 'P']) else {
+                i += 1;
+                continue;
+            };
+            let joined = &flags[at + 1..];
+            match (flags[at..].starts_with('S'), joined.is_empty()) {
+                (true, true) => break (next?.as_str(), i + 2),
+                (true, false) => break (joined, i + 1),
+                (false, alone) => i += if alone { 2 } else { 1 },
+            }
+        }
+    };
+    let quoted = |w: &String| in_quotes(w);
+    let mut line = vec!["env".to_string()];
+    line.extend(assigns.iter().map(quoted));
+    // `\_` is its way to write a space.
+    line.push(value.replace(r"\_", " "));
+    line.extend(args.get(rest..).unwrap_or_default().iter().map(quoted));
+    Some(line.join(" "))
 }
 
 /// The line `ssh <options> <host> …` runs on that host.
@@ -391,15 +586,28 @@ pub(super) fn ssh_line(w: &[String]) -> String {
 
 /// Each simple command in `line` gets `hit` on its argv stripped of assignments and wrappers, and
 /// whether it runs on another machine (inside `ssh <host>`);
-/// `hit` also sees what `sh -c`, `eval`, `ssh <host>` and `find -exec` hide inside, recursed 4
-/// deep. Best effort, not a sandbox: it guards against a slip.
+/// `hit` also sees what `sh -c`, `eval`, `ssh <host>`, `env -S` and `find -exec` hide inside,
+/// recursed 4 deep. Best effort, not a sandbox: it guards against a slip.
 fn scan_cmds<T>(
     line: &str,
     depth: u32,
     remote: bool,
     hit: &impl Fn(&[String], bool) -> Option<T>,
 ) -> Option<T> {
-    scan_cmds_full(line, depth, remote, &|_, w, remote| hit(w, remote))
+    let within = Within {
+        remote,
+        queued: false,
+    };
+    scan_cmds_full(line, depth, within, &|_, w, within| hit(w, within.remote))
+}
+
+/// What a command runs under.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Within {
+    /// On another machine.
+    pub remote: bool,
+    /// In a job of the machine's queue.
+    pub queued: bool,
 }
 
 /// `scan_cmds`, with the environment assignments (`FOO=bar`, before the command or behind a
@@ -407,20 +615,69 @@ fn scan_cmds<T>(
 pub(super) fn scan_cmds_full<T>(
     line: &str,
     depth: u32,
-    remote: bool,
-    hit: &impl Fn(&[String], &[String], bool) -> Option<T>,
+    under: Within,
+    hit: &impl Fn(&[String], &[String], Within) -> Option<T>,
+) -> Option<T> {
+    walk(
+        line,
+        depth,
+        under,
+        None,
+        &Place::default(),
+        &mut |_, a, w, r| hit(a, w, r),
+    )
+}
+
+/// Where a command stands: its place in the line, then in the line hidden there, and so on.
+#[derive(Clone, Default)]
+struct Place {
+    at: Vec<usize>,
+    /// The `env -S`, or the command of ours that runs it, it is inside of: a `cd` in there moves
+    /// nothing outside.
+    env: Vec<usize>,
+    /// `at` does not say whether it comes before another command.
+    unclear: bool,
+}
+
+/// Runs `hit` on each command of `line` and of the lines hidden in it, of one reading all the way
+/// down, or with no `how` of all readings joined (`commands`).
+fn walk<T>(
+    line: &str,
+    depth: u32,
+    under: Within,
+    how: Option<Hash>,
+    within: &Place,
+    hit: &mut impl FnMut(&Place, &[String], &[String], Within) -> Option<T>,
 ) -> Option<T> {
     if depth > 4 {
         return None;
     }
-    for words in commands(line) {
+    let cmds = match how {
+        None => commands(line),
+        Some(how) => placed(line, how),
+    };
+    for Found {
+        words,
+        at,
+        elsewhere,
+    } in cmds
+    {
+        let mut place = within.clone();
+        place.at.push(at);
+        place.unclear |= elsewhere;
         let (assigns, w) = stripped(&words);
-        let Some(first) = w.first().map(|s| base(s)) else {
-            continue;
-        };
-        if let Some(found) = hit(assigns.as_slice(), w, remote) {
+        let wrappers = words.len() - w.len();
+        let mut under = under;
+        under.queued |= is_queued(&words, wrappers);
+        if has_own(&words[..wrappers]) {
+            place.env = place.at.clone();
+        }
+        if !w.is_empty()
+            && let Some(found) = hit(&place, assigns.as_slice(), w, under)
+        {
             return Some(found);
         }
+        let first = w.first().map_or("", |s| base(s));
         let inner: Vec<String> = if SHELLS.contains(&first) {
             w.iter()
                 .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
@@ -432,6 +689,9 @@ pub(super) fn scan_cmds_full<T>(
             vec![w[1..].join(" ")]
         } else if first == "ssh" {
             vec![ssh_line(w)]
+        } else if let Some(line) = launched(w) {
+            place.env = place.at.clone();
+            vec![line]
         } else {
             w.iter()
                 .enumerate()
@@ -439,10 +699,20 @@ pub(super) fn scan_cmds_full<T>(
                 .map(|(i, _)| w[i + 1..].join(" "))
                 .collect()
         };
-        let remote = remote || first == "ssh";
+        let split = env_split(&words);
+        // Two lines hidden in one command: their places do not compare.
+        place.unclear |= inner.len() + usize::from(split.is_some()) > 1;
+        if let Some(split) = split {
+            let mut inside = place.clone();
+            inside.env = place.at.clone();
+            if let Some(found) = walk(&split, depth + 1, under, how, &inside, hit) {
+                return Some(found);
+            }
+        }
+        under.remote |= first == "ssh";
         if let Some(found) = inner
             .iter()
-            .find_map(|s| scan_cmds_full(s, depth + 1, remote, hit))
+            .find_map(|s| walk(s, depth + 1, under, how, &place, hit))
         {
             return Some(found);
         }
@@ -763,37 +1033,200 @@ fn literal(d: &str) -> bool {
 /// repository is redirected (`GIT_DIR` on the command) or whose target is not
 /// knowable (`cd`, `cd -`, a `~` or `$` form, `popd`) passes.
 pub(super) fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
-    let found = std::cell::RefCell::new(Vec::new());
-    let led = std::cell::RefCell::new(Vec::<String>::new());
-    let lost = std::cell::RefCell::new(false);
-    scan_cmds_full(
+    moves_of(&steps(line, None), false)
+}
+
+/// The moves of `line` once more, for a line `checkout_moves` has one in: of each reading by
+/// itself, and of all joined but without a `cd` that comes after the move in the text. A line none
+/// of these refuses was refused only for a folder it went to later (#2959). `None`: the text does
+/// not say what comes later.
+fn checkout_moves_in_order(line: &str) -> Option<Vec<CheckoutMove>> {
+    // With no comment there is one reading, in the order of the text.
+    if !line.contains('#') || runs_again(line) || quotes_inside(line) {
+        return None;
+    }
+    let joined = steps(line, None);
+    if joined.iter().any(|(at, _)| at.unclear) {
+        return None;
+    }
+    // `sh -c 'cd …'` moves only what is in there with it.
+    let left_behind = |cd: &Place| {
+        let (_, within) = cd.at.split_last().expect("a place in the line");
+        let goes_on = |at: &Place| at.at.starts_with(within);
+        !joined
+            .iter()
+            .all(|(at, step)| !matches!(step, Step::Move(_)) || goes_on(at))
+    };
+    let doubtful = may_not_move(line)
+        || joined
+            .iter()
+            .any(|(at, step)| matches!(step, Step::Cd(_)) && left_behind(at));
+    if doubtful && joined.len() > 100 {
+        return None;
+    }
+    let mut found = moves_of(&joined, true);
+    if doubtful {
+        found.extend(moves_on_the_way(&joined));
+    }
+    for how in [Hash::Known, Hash::Comment, Hash::Word] {
+        let steps = steps(line, Some(how));
+        found.extend(moves_of(&steps, false));
+        if doubtful {
+            found.extend(moves_on_the_way(&steps));
+        }
+    }
+    Some(found)
+}
+
+/// Whether `line` may have quotes inside a quote, as `"$(echo "a")"` has: the readings end the
+/// outer one there, so none of them may have a command that follows. Broad, as `runs_again`.
+fn quotes_inside(line: &str) -> bool {
+    line.contains('"') && (line.contains("$(") || line.contains('`'))
+}
+
+/// Whether a `cd` in `line` may not run, or not in the shell that goes on: in a subshell, a pipe,
+/// the background, or on a condition. Broad, as `runs_again`.
+fn may_not_move(line: &str) -> bool {
+    let conditional = |w: &str| matches!(w, "if" | "then" | "else" | "elif" | "case");
+    let mut after = line.split("&&").skip(1).map(str::trim_start);
+    line.contains(['(', '`', '|'])
+        || line.replace("&&", "").contains('&')
+        || after.any(|a| !a.starts_with("git ") && !a.starts_with("gh "))
+        || line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(conditional)
+}
+
+/// The moves among `steps`, each in every folder the line was in before it: for a `cd` that may
+/// not have moved it.
+fn moves_on_the_way(steps: &[(Place, Step)]) -> Vec<CheckoutMove> {
+    let mut found = Vec::new();
+    for (i, (at, step)) in steps.iter().enumerate() {
+        let Step::Move(mv) = step else { continue };
+        let mut dir = Vec::new();
+        let mut add = |dir: &[String]| {
+            found.push(CheckoutMove {
+                dir: dir.iter().chain(&mv.dir).cloned().collect(),
+                word: mv.word.clone(),
+                cmd: mv.cmd.clone(),
+            });
+        };
+        add(&dir);
+        for (from, step) in &steps[..i] {
+            if let Step::Cd(d) = step
+                && from.at < at.at
+            {
+                dir.push(d.clone());
+                add(&dir);
+            }
+        }
+    }
+    found
+}
+
+/// Whether `line` may run a part of its text twice, or later than what follows it. Broad: the word
+/// counts wherever it stands, in a comment too.
+fn runs_again(line: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "for",
+        "foreach",
+        "while",
+        "until",
+        "select",
+        "repeat",
+        "function",
+        "trap",
+        "alias",
+        "eval",
+        "source",
+        ".",
+        "coproc",
+        "sched",
+        "mapfile",
+        "readarray",
+        "PROMPT_COMMAND",
+    ];
+    let text = line.replace("\\\n", "");
+    let apart = |c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'));
+    // `f() {`, `f ( ) {`.
+    let function = || {
+        text.split('(')
+            .skip(1)
+            .any(|after| after.trim_start().starts_with(')'))
+    };
+    text.split(apart).any(|w| WORDS.contains(&w))
+        || function()
+        // `e\val`, `"eval"`.
+        || walk(&text, 0, Within::default(), None, &Place::default(), &mut |_, _, w, _| {
+            WORDS.contains(&w[0].as_str()).then_some(())
+        })
+        .is_some()
+}
+
+/// What a command of a line means for the checkout it stands in.
+enum Step {
+    Cd(String),
+    /// Off to a folder the hook cannot tell.
+    Lost,
+    Move(CheckoutMove),
+}
+
+fn steps(line: &str, how: Option<Hash>) -> Vec<(Place, Step)> {
+    let mut steps = Vec::new();
+    walk(
         line,
         0,
-        false,
-        &|assigns: &[String], w: &[String], remote| {
-            if remote {
+        Within::default(),
+        how,
+        &Place::default(),
+        &mut |place, assigns, w, under| {
+            if under.remote {
                 return None;
             }
-            match base(&w[0]) {
+            let step = match base(&w[0]) {
                 "cd" | "pushd" if w.len() == 2 && !w[1].starts_with('-') && literal(&w[1]) => {
-                    led.borrow_mut().push(w[1].clone());
+                    Some(Step::Cd(w[1].clone()))
                 }
-                "cd" | "pushd" | "popd" => *lost.borrow_mut() = true,
-                _ => {
-                    let redirected = assigns.iter().any(|a| a.starts_with("GIT_DIR="));
-                    if let Some(mut mv) = head_move(w)
-                        && !*lost.borrow()
-                        && !redirected
-                    {
-                        mv.dir = led.borrow().iter().cloned().chain(mv.dir).collect();
-                        found.borrow_mut().push(mv);
-                    }
-                }
-            }
+                "cd" | "pushd" | "popd" => Some(Step::Lost),
+                _ => head_move(w)
+                    .filter(|_| !assigns.iter().any(|a| a.starts_with("GIT_DIR=")))
+                    .map(Step::Move),
+            };
+            steps.extend(step.map(|s| (place.clone(), s)));
             None::<()>
         },
     );
-    found.into_inner()
+    steps
+}
+
+/// The moves among `steps`, each in the folder the steps before it lead to; `in_order`: only those
+/// that come before it in the line too.
+fn moves_of(steps: &[(Place, Step)], in_order: bool) -> Vec<CheckoutMove> {
+    let mut found = Vec::new();
+    for (i, (at, step)) in steps.iter().enumerate() {
+        let Step::Move(mv) = step else { continue };
+        let mut dir = Vec::new();
+        let mut lost = false;
+        for (from, step) in &steps[..i] {
+            if !at.at.starts_with(&from.env) || (in_order && from.at >= at.at) {
+                continue;
+            }
+            match step {
+                Step::Cd(d) => dir.push(d.clone()),
+                Step::Lost => lost = true,
+                Step::Move(_) => {}
+            }
+        }
+        if !lost {
+            dir.extend(mv.dir.iter().cloned());
+            found.push(CheckoutMove {
+                dir,
+                word: mv.word.clone(),
+                cmd: mv.cmd.clone(),
+            });
+        }
+    }
+    found
 }
 
 /// The HEAD move one stripped argv runs, or `None` for a command that leaves HEAD alone —
@@ -974,28 +1407,31 @@ fn main_checkout_move(stdin: &str) -> Option<CheckoutMove> {
         .as_str()
         .map(Into::into)
         .or_else(|| std::env::current_dir().ok())?;
-    checkout_moves(v["tool_input"]["command"].as_str()?)
-        .into_iter()
-        .find(|mv| {
-            let mut d = cwd.clone();
-            for c in &mv.dir {
-                if !literal(c) {
-                    return false;
-                }
-                d = d.join(c);
-            }
-            if !d.exists() {
+    let line = v["tool_input"]["command"].as_str()?;
+    let in_main = |mv: &CheckoutMove| {
+        let mut d = cwd.clone();
+        for c in &mv.dir {
+            if !literal(c) {
                 return false;
             }
-            if mv
-                .word
-                .as_deref()
-                .is_some_and(|w| matches!(w, "." | "..") || d.join(w).is_file())
-            {
-                return false;
-            }
-            main_checkout(&d)
-        })
+            d = d.join(c);
+        }
+        if !d.exists() {
+            return false;
+        }
+        if mv
+            .word
+            .as_deref()
+            .is_some_and(|w| matches!(w, "." | "..") || d.join(w).is_file())
+        {
+            return false;
+        }
+        main_checkout(&d)
+    };
+    let hit = checkout_moves(line).into_iter().find(in_main)?;
+    checkout_moves_in_order(line)
+        .is_none_or(|moves| moves.iter().any(in_main))
+        .then_some(hit)
 }
 
 /// The `hook bash` shared-checkout guard: a `command` that moves the HEAD of the repository's
@@ -1226,9 +1662,177 @@ pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The ways a command line stands behind one of ours; each runs the words after it.
+    pub(in crate::kill) fn behind_ours() -> Vec<String> {
+        let mut ways: Vec<String> = [
+            "agent-fleet run --heavy",
+            "agent-fleet run --heavy --",
+            "agent-fleet run --detach",
+            "agent-fleet run --heavy --detach --",
+            "/usr/local/bin/agent-fleet run --detach --",
+            "sudo -u me agent-fleet run --detach",
+            "FOO=1 agent-fleet run --detach -- env BAR=1 nohup",
+            "agent-fleet run --heavy -- agent-fleet run --detach",
+            "agent-fleet run --detach -- agent-fleet --as x run --heavy -- timeout 5",
+            "agent-fleet hook statusline --",
+            "agent-fleet hook --as x statusline --line",
+            "agent-fleet host-launch --user me --exe /usr/bin/env --",
+            "agent-fleet host-launch --exe=/bin/agent-fleet -- run --detach --",
+        ]
+        .map(String::from)
+        .into();
+        for option in OWN_VALUED {
+            ways.push(format!("agent-fleet {option} x run --detach"));
+            ways.push(format!("agent-fleet {option}=x run --heavy --"));
+            ways.push(format!("agent-fleet run {option} x --detach --"));
+        }
+        ways
+    }
+
+    /// `run` as `line` for a shell behind a command of ours, and that command in a shell.
+    pub(in crate::kill) fn each_way(run: &str) -> Vec<String> {
+        let ways = behind_ours().into_iter();
+        ways.flat_map(|way| {
+            [
+                format!("{way} {run}"),
+                format!("{way} sh -c '{run}'"),
+                format!("bash -lc '{way} {run}'"),
+                format!("cd sub && {way} {run} && ls"),
+            ]
+        })
+        .collect()
+    }
+
+    #[test]
+    fn every_guard_reads_the_words_behind_a_command_of_ours() {
+        let refused = |line: &str| {
+            let call = json!({ "tool_name": "Bash", "tool_input": { "command": line } });
+            hook(&call.to_string())
+        };
+        for run in ["kill 1", "pkill -f x", "/usr/bin/killall x"] {
+            for line in each_way(run) {
+                let why = refused(&line).unwrap_or_else(|| panic!("{line}"));
+                assert!(why.contains(HOOK_REFUSAL), "{line}: {why}");
+            }
+        }
+        for line in each_way("claude --resume") {
+            assert!(agent_start(&line, true).is_some(), "{line}");
+        }
+        for line in each_way("herdr pane send-text p1 x") {
+            assert_eq!(herdr_writes(&line).len(), 1, "{line}");
+        }
+        for line in each_way("herdr server stop") {
+            assert!(refused(&line).is_some(), "{line}");
+        }
+        for line in each_way("git switch x") {
+            assert_eq!(checkout_moves(&line).len(), 1, "{line}");
+        }
+        for run in ["cargo test", "bun run dev", "kill -0 1", "claude --version"] {
+            for line in each_way(run) {
+                assert_eq!(refused(&line), None, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn words_that_a_command_of_ours_does_not_run_are_text() {
+        for line in [
+            "agent-fleet tell x INFO - pkill it",
+            "agent-fleet tell x INFO - \"run pkill x\"",
+            "agent-fleet tell x INFO run kill 1",
+            "agent-fleet --as run tell x INFO - kill 1",
+            "agent-fleet broadcast INFO - kill 1",
+            "agent-fleet ask t \"which?\" --run 'kill 1'",
+            "agent-fleet hook signal kill 1",
+            "agent-fleet dev test unit kill",
+            "agent-fleet dev up kill",
+            "agent-fleet host-install --user me -- --repo kill",
+            "agent-fleet kill 1",
+            "agent-fleet run --heavy --list",
+            "agent-fleet run",
+            "agent-fleet",
+            "echo agent-fleet run kill 1",
+        ] {
+            assert_eq!(raw_kill(line), None, "{line}");
+        }
+    }
+
+    /// What runs behind a command of ours is a process of its own: its `cd` moves nothing after it.
+    #[test]
+    fn a_cd_behind_a_command_of_ours_moves_nothing_that_follows() {
+        for way in behind_ours() {
+            for cd in ["cd /x", "cd -", "sh -c 'cd /x'", "sh -c 'cd -'"] {
+                let line = format!("{way} {cd}; git switch x");
+                let moves = checkout_moves(&line);
+                assert_eq!(moves.len(), 1, "{line}");
+                assert!(moves[0].dir.is_empty(), "{line}: {moves:?}");
+            }
+            let inside = checkout_moves(&format!("{way} sh -c 'cd /x && git switch x'"));
+            assert_eq!(inside[0].dir, ["/x"], "{way}");
+        }
+    }
+
+    /// The reader knows our command line by heart: a new option with a value, or a new command
+    /// that takes the rest of the line, has to be told to [`behind_own`], or be listed here as one
+    /// that runs none of its words.
+    #[test]
+    fn the_reader_knows_every_command_of_ours_that_takes_a_command_line() {
+        fn trailing(c: &clap::Command, path: &str, out: &mut Vec<String>) {
+            for sub in c.get_subcommands() {
+                let path = format!("{path} {}", sub.get_name());
+                let takes = |a: &clap::Arg| a.is_trailing_var_arg_set() || a.is_last_set();
+                if sub.get_arguments().any(takes) {
+                    out.push(path.trim_start().to_string());
+                }
+                trailing(sub, &path, out);
+            }
+        }
+        let cli = crate::cli::Cli::command();
+        // Short ones too: the reader knows none that takes a value.
+        let valued = |c: &clap::Command| -> Vec<String> {
+            let takes = |a: &&clap::Arg| a.get_action().takes_values() && !a.is_positional();
+            let name = |a: &clap::Arg| match (a.get_short(), a.get_long()) {
+                (None, Some(long)) => format!("--{long}"),
+                (short, long) => format!("-{short:?} --{long:?}"),
+            };
+            c.get_arguments().filter(takes).map(name).collect()
+        };
+        assert_eq!(valued(&cli), OWN_VALUED);
+        // An option of these themselves with a value: its value would be read as the program.
+        for path in [&["run"][..], &["hook"], &["hook", "statusline"]] {
+            let own = path
+                .iter()
+                .fold(&cli, |c, name| c.find_subcommand(name).unwrap());
+            assert_eq!(valued(own), [""; 0], "{path:?}: tell `behind_own`");
+        }
+        let mut found = Vec::new();
+        trailing(&cli, "", &mut found);
+        let (read, text): (Vec<String>, Vec<String>) = found.into_iter().partition(|path| {
+            let line = format!("agent-fleet {path} --exe kill -- kill 1");
+            raw_kill(&line).is_some()
+        });
+        assert_eq!(read, ["host-launch", "run", "hook statusline"]);
+        assert_eq!(
+            text,
+            [
+                "host-install",
+                "dev up",
+                "dev restart",
+                "dev test",
+                "hook signal",
+                "hook answered",
+                "hook look",
+                "hook mail",
+                "hook unread",
+                "tell",
+                "broadcast",
+            ]
+        );
+    }
 
     #[test]
     fn raw_kills_are_found_where_they_hide() {
@@ -1865,6 +2469,151 @@ mod tests {
         ] {
             assert!(call(&cmd, &wt).is_some(), "{cmd}");
         }
+    }
+
+    /// Whether the call is refused in a main checkout, and in a linked worktree. `{MAIN}` and
+    /// `{WT}` in the line are their folders.
+    fn refused_in(line: &str) -> (bool, bool) {
+        let root = tempfile::tempdir().unwrap();
+        let (main, wt) = (root.path().join("main"), root.path().join("wt"));
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /somewhere/worktrees/wt").unwrap();
+        let line = line
+            .replace("{MAIN}", main.to_str().unwrap())
+            .replace("{WT}", wt.to_str().unwrap());
+        let refused = |cwd: &Path| {
+            let call =
+                json!({ "tool_name": "Bash", "tool_input": { "command": line }, "cwd": cwd });
+            main_checkout_move(&call.to_string()).is_some()
+        };
+        (refused(&main), refused(&wt))
+    }
+
+    /// #2959: a reading that sees no comment has the switch once more, after all of the first one.
+    #[test]
+    fn a_later_cd_does_not_move_a_switch_with_a_comment() {
+        for line in [
+            "cd {WT}; git switch b # note\ncd {MAIN}",
+            "cd {WT}; git switch b # note\ncd {MAIN} # back",
+            "cd {WT} && git switch b # it's\ncd {MAIN}\n# it's",
+            "sh -c 'cd {WT}; git switch b # note\ncd {MAIN}'",
+            "cd {WT}; env -S 'git switch b' # note\ncd {MAIN}",
+        ] {
+            assert_eq!(refused_in(line), (false, false), "{line:?}");
+        }
+        // From the worktree itself; in the main checkout the switch is refused as ever.
+        let line = "git switch b # note\ncd {MAIN}";
+        assert_eq!(refused_in(line), (true, false));
+    }
+
+    #[test]
+    fn a_switch_some_mix_of_readings_puts_in_the_main_checkout_is_refused() {
+        for line in [
+            "cd {MAIN}; git switch b # note",
+            "cd {MAIN} # note\ngit switch b # note",
+            "cd {WT} # note\ncd {MAIN}\ngit switch b # note\ncd {WT}",
+            "sh -c 'cd {MAIN} # it is\ngit switch b # note'",
+            // No one reading has both the `cd` and the switch.
+            "x=${y%% #*}; cd {MAIN}\n{ ls; }# don't\ngit switch b # it's",
+            "# don't\ncd {MAIN}\nls # it's\nx=\"$(echo \"a # b\")\"; git switch b",
+            // Text that runs again, or later than it stands.
+            "while read x; do\ngit switch b # note\ncd {MAIN}\ndone",
+            "for x in 1 2; do git switch b # note\ncd {MAIN}; done",
+            "f() {\ngit switch b # note\n}\ncd {MAIN}\nf",
+            "f ( ) {\ngit switch b # note\n}\ncd {MAIN}\nf",
+            "function f {\ngit switch b # note\n}\ncd {MAIN}\nf",
+            "trap 'git switch b # note' EXIT\ncd {MAIN}\neval 'git switch b # x'",
+            "x='git switch b'; git switch b # note\ncd {MAIN}; ev\\al \"$x\"",
+            // The same words twice, and each reading sees another one of them.
+            "git switch b # don't\ncd {MAIN}\nls # it's\nx=\"$(echo \"a # b\")\"; git switch b # don't",
+        ] {
+            assert!(refused_in(line).1, "{line:?}");
+        }
+        // No reading has the last switch: it stands in what they take for a quote.
+        let line = "git switch b # note\ncd {MAIN}\nx=\"$(cat <<'E'\nsay \"a # b\" don't\nE\n)\" # don't\n\
+                    git switch b # say \"x";
+        assert!(refused_in(line).1);
+        // A `cd` before the switch that may not have moved its shell.
+        for line in [
+            "sh -c 'cd {WT}'; git switch b # note\ncd {MAIN}",
+            "(cd {WT}); git switch b # note\ncd {MAIN}",
+            "cd {WT} | cat; git switch b # note\ncd {MAIN}",
+            "cd {WT} & git switch b # note\ncd {MAIN}",
+            "false && cd {WT}; git switch b # note\ncd {MAIN}",
+            "true || cd {WT}; git switch b # note\ncd {MAIN}",
+            "if false; then cd {WT}; fi; git switch b # note\ncd {MAIN}",
+        ] {
+            assert!(refused_in(line).0, "{line:?}");
+        }
+        // The first of these readings has it right, and passes; the last one misses the `cd`.
+        let line = "# don't\ncd {WT}\n# it's\ngit switch b";
+        assert_eq!(refused_in(line), (false, false));
+    }
+
+    #[test]
+    fn what_env_splits_is_judged_as_a_line() {
+        for line in [
+            "env -S 'kill 1'",
+            "env -S 'kill' 1",
+            "env -S kill 1",
+            "env '-Skill 1'",
+            "env -iS 'kill 1'",
+            "env -i -u A B=1 -S 'C=2 kill 1'",
+            "env -uS -S 'kill 1'",
+            "env -C /x -S 'kill 1'",
+            "env --split-string 'kill 1'",
+            "env '--split-string=kill 1'",
+            "env '--split=kill 1'",
+            "/usr/bin/env -S 'sudo kill 1'",
+            "X=1 sudo -u a env -S 'kill 1'",
+            "sh -c \"env -S 'kill 1'\"",
+            "env -S \"sh -c 'kill 1'\"",
+            "env -S 'sh -c' 'ls; kill 1'",
+            "env -S 'env -S \"kill 1\"'",
+            "env -S 'kill\\_1'",
+            "find . -exec env -S 'kill 1' \\;",
+            // As before: what follows the value.
+            "env -S 'X=1' kill 1",
+        ] {
+            assert!(raw_kill(line).is_some(), "{line:?}");
+        }
+        for line in [
+            "env -S 'ls -l' /x",
+            "env -S 'git commit' -m 'a; kill 1'",
+            "env -S 'echo' \"it's; kill 1\"",
+            "env -u S 'kill 1'",
+            "env ls -S 'kill 1'",
+            "env -S",
+            "env -S 'kill -0 1'",
+        ] {
+            assert_eq!(raw_kill(line), None, "{line:?}");
+        }
+        assert!(agent_start("env -S 'claude'", true).is_some());
+        assert!(agent_start("env -S 'claude -p' hi", true).is_none());
+        assert_eq!(
+            herdr_writes("env -S 'herdr pane run' w1:p2 ls"),
+            herdr_writes("herdr pane run w1:p2 ls")
+        );
+        assert_eq!(refused_in("env -S 'git switch b'"), (true, false));
+        assert_eq!(
+            refused_in("GIT_DIR=/r/.git env -S 'git switch b'"),
+            (false, false)
+        );
+        // A `cd` in there is another process's.
+        assert_eq!(refused_in("env -S 'cd {WT}'; git switch b"), (true, false));
+        assert_eq!(
+            refused_in("env -S 'cd {MAIN}'; git switch b"),
+            (true, false)
+        );
+        assert_eq!(
+            refused_in("env -S 'sh -c \"cd {WT}; git switch b\"'"),
+            (false, false)
+        );
+        within(20, || {
+            raw_kill(&"env -S a ".repeat(10_000));
+            raw_kill(&"env -S 'X=1' ".repeat(10_000));
+        });
     }
 
     /// A fake `agent.get` endpoint: answers held=true with a running agent, held=false with

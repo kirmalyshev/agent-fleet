@@ -216,6 +216,13 @@ impl State {
     /// nobody is up or coming up under it, of an earlier incarnation of its own job; written by
     /// its host or whoever may rename it.
     pub fn refuses_succession(&self, e: &Event) -> Option<String> {
+        let is_one = matches!(&e.body, Body::Known(Known::AgentRenamed(r)) if r.rule == SUCCEED);
+        self.against_succession(e)
+            .or_else(|| is_one.then(|| self.unreadable()).flatten())
+    }
+
+    /// `refuses_succession` but for a state that does not read back, which `rename` tells.
+    fn against_succession(&self, e: &Event) -> Option<String> {
         let Body::Known(Known::AgentRenamed(r)) = &e.body else {
             return None;
         };
@@ -282,13 +289,12 @@ impl State {
         (by != format!("host:{}", a.host))
             .then(|| self.refuses_renamer(by, from))
             .flatten()
-            .or_else(|| self.unreadable())
     }
 
     /// The fold of a succession; one the hub would refuse changes nothing.
     pub(super) fn fold_succession(&mut self, e: &Event, d: &AgentRenamed) {
         let (None, Some(from), Some(prev)) = (
-            self.refuses_succession(e),
+            self.against_succession(e),
             d.from.as_deref(),
             d.prev.as_deref(),
         ) else {
@@ -675,6 +681,55 @@ pub(crate) mod tests {
         })
     }
 
+    /// #3075: the successor of a lead taken in has its name, role, tasks and reports, and a
+    /// spawn's own record: nothing of "started by hand" goes over to it.
+    #[test]
+    fn the_successor_of_a_taken_in_lead_is_not_taken_in() {
+        let mut f = Fleet::new();
+        let boss = "agent:h/s/boss";
+        f.up(boss, "wb");
+        let top = Known::AgentRole(AgentRole {
+            agent: boss.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        f.fold(HOST, top, None);
+        f.up(NAME, "w0");
+        f.role(NAME, Level::DomainLead, boss);
+        f.up("agent:h/s/worker", "ww");
+        f.role("agent:h/s/worker", Level::Implementer, NAME);
+        let adopted = Known::AgentAdopted(crate::event::AgentAdopted {
+            agent: NAME.into(),
+            repo: "o/r".into(),
+            profile: "p".into(),
+            worktree: None,
+            branch: None,
+            lead: Some(boss.into()),
+        });
+        f.fold(HOST, adopted, None);
+        let assigned = Known::TaskAssigned(crate::event::TaskAssigned {
+            expect: None,
+            agent: NAME.into(),
+            lead: None,
+        });
+        let mut e = f.event(boss, assigned, None);
+        e.task = Some("task:r/7".into());
+        f.s.apply(&e);
+        assert!(f.s.adopted(NAME));
+        f.due("w1");
+        let prev = f.s.prev_id(NAME).unwrap();
+        let e = f.take("w1");
+        f.s.apply(&e);
+
+        assert!(!f.s.adopted(NAME) && f.s.adopted(&prev));
+        assert_eq!(f.s.agents.get(NAME).unwrap().pane.as_deref(), Some("w1"));
+        assert_eq!(f.s.roles[NAME].level, Level::DomainLead);
+        assert_eq!(f.s.roles[NAME].lead.as_deref(), Some(boss));
+        assert_eq!(f.s.tasks["task:r/7"].owner(), Some(NAME));
+        assert_eq!(f.s.roles["agent:h/s/worker"].lead.as_deref(), Some(NAME));
+    }
+
     /// #2923: an agent past a prompt held every rename of the fleet back, and after a restart
     /// the done one ran again. Folded anew from the log, it happens once and nothing is due.
     #[test]
@@ -745,6 +800,35 @@ pub(crate) mod tests {
         let why = f.s.rename(NEXT, "agent:h/s/other").unwrap_err();
         assert!(why.contains("does not read back"), "{why}");
         assert!(f.s.agents.contains_key(NEXT));
+    }
+
+    /// The fold learns from the rename itself whether the state reads back (#3019), and takes
+    /// what the hub takes: else nothing moves, though a succession has begun by then.
+    #[test]
+    fn a_state_that_does_not_read_back_is_left_whole_by_every_rename() {
+        let (mut f, _) = Fleet::lead();
+        f.due("w1");
+        f.s.follows_successions("h", true);
+        let mut by_hand = succeed("agent:h/s/other", NEXT, "", "w1");
+        if let Known::AgentRenamed(r) = &mut by_hand {
+            (r.rule, r.prev) = (crate::state::RENAME.into(), None);
+        }
+        for e in [f.take("w1"), f.event(NEXT, by_hand, None)] {
+            let refuses = |s: &State| s.refuses_succession(&e).or_else(|| s.refuses_rename(&e));
+            assert_eq!(refuses(&f.s), None);
+            let mut s = f.s.clone();
+            s.apply(&e);
+            assert!(!s.agents.contains_key(NEXT), "it is taken");
+
+            let mut s = f.s.clone();
+            s.make_unreadable();
+            assert!(refuses(&s).unwrap().contains("does not read back"));
+            let mut before = s.clone();
+            before.last = Some(e.id.clone());
+            s.apply(&e);
+            // Compared as text: a number that is none equals nothing.
+            assert_eq!(format!("{s:?}"), format!("{before:?}"));
+        }
     }
 
     /// "Done when" of #1356: five handoffs, and a tell sent in each phase of each is read once.

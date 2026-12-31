@@ -37,6 +37,7 @@ async fn loops(
         r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
         r = tokio::spawn(requests_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
         r = tokio::spawn(crate::load_watch::watch_loop(host.clone())) => bail!("the load watch stopped: {r:?}"),
+        r = tokio::spawn(crate::machine_watch::watch_loop(host.clone())) => bail!("the machine watch stopped: {r:?}"),
         r = tokio::spawn(crate::battery::watch_loop(host.clone())) => bail!("the battery watch stopped: {r:?}"),
         r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),
         r = tokio::spawn(crate::tick::pr_end_loop(host.clone())) => bail!("PR watching stopped: {r:?}"),
@@ -65,10 +66,14 @@ async fn requests_loop(host: Arc<Host>) {
     let mut leads_seen = crate::standing::Seen::default();
     let mut queued_seen = crate::queued::Seen::default();
     let mut leftovers_seen = crate::leftovers::Seen::default();
+    let mut old_seen = crate::leftovers::old::Seen::default();
     let mut giveups_taken = crate::leftovers::Taken::new();
     let mut advice_seen = crate::lead_watch::Seen::default();
+    let mut rest_seen = crate::idle_watch::Seen::default();
     let mut orphans_seen = crate::host::orphans::Seen::default();
-    let mut unblocked_told = HashSet::new();
+    let mut gates_seen = crate::host::gate_green::Seen::default();
+    let mut unsure_seen = crate::host::unsure::Seen::default();
+    let mut unblocked_told = crate::idle::UnblockedTold::default();
     let mut whose_told = HashSet::new();
     let mut profiles_told = HashSet::new();
     let mut windows_told = HashSet::new();
@@ -124,7 +129,12 @@ async fn requests_loop(host: Arc<Host>) {
         crate::chores::serve(&host, state, &mut chores_seen).await;
         crate::queued::serve(&host, state, &mut queued_seen).await;
         crate::leftovers::serve(&host, state, &mut leftovers_seen).await;
+        crate::leftovers::old::serve(&host, &mut old_seen);
+        // Ahead of the rings about work nobody has, which leave out what it ended.
+        crate::host::gate_green::serve(&host, state, &mut gates_seen).await;
         crate::lead_watch::serve(&host, state, &mut advice_seen).await;
+        crate::idle_watch::serve(&host, &mut rest_seen, &gates_seen.found);
         crate::host::orphans::serve(&host, state, &mut orphans_seen).await;
+        crate::host::unsure::serve(&host, state, &mut unsure_seen).await;
     }
 }

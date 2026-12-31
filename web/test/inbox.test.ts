@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, linksIn, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, isSentBack, shortText, shortUrl, webUrl, whyYou, revealed, splitCommands, type Item} from '../src/inbox.ts';
+import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, linksIn, namesManyRepos, needsNote, oldTrees, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, isSentBack, shortText, shortUrl, webUrl, whyYou, revealed, splitCommands, type Item} from '../src/inbox.ts';
 
 test('an option that asks for a note needs one', () => {
   for (const option of [
@@ -247,4 +247,27 @@ test('a card sent back and a question it passed on are both read as sent back (#
   assert.ok(isSentBack({answer: 'Sent back: lead decides', avoidable: true}));
   assert.ok(!isSentBack({answer: 'Sent back: by courier', avoidable: null}));
   assert.ok(!isSentBack({answer: 'Yearly first', avoidable: true}), 'an old page’s tick is no send back');
+});
+
+test('own words on the card about the old worktrees leave it there to change, an option does not', () => {
+  const ask = {by: 'host:studio', question: 'q', options: ['Keep', 'Delete — these 2 only'], cause: 'ownerless@studio/before-fleet', context: 'w\n\n- a: /a\n- b: /b', since: '2026-01-01T00:00:00Z'};
+  const shown = (answer: string) => inboxItems([{id: 'c', ask, answer: {answer, acked: '2026-01-01T00:01:00Z', at: '2026-01-01T00:01:00Z'}}], '', Date.parse('2026-01-01T09:00:00Z')).sent.length;
+  assert.deepEqual(['Delete', 'Delete — these 2 only — not a', 'Keep', 'Delete — these 2 only'].map(shown), [1, 1, 0, 0]);
+});
+
+test('the card about the worktrees from before the fleet reads as its names and paths, any other text as it is', () => {
+  const cause = 'ownerless@studio/before-fleet';
+  const context = 'Their commits are pushed.\n\n- login (shop): /w/shop: old/login\n- cart: /w/cart';
+  assert.deepEqual(oldTrees({cause, context}), {
+    words: 'Their commits are pushed.',
+    trees: [{name: 'login (shop)', path: '/w/shop: old/login'}, {name: 'cart', path: '/w/cart'}],
+  });
+  // The words of a project's own cleanup script stand on the first line (#2968).
+  const words = "Their commits are pushed. Files git ignores, such as .env, go too. shop's own cleanup script runs too and may remove more, such as the branch.";
+  assert.deepEqual(oldTrees({cause, context: `${words}\n\n- cart: /w/cart`}), {words, trees: [{name: 'cart', path: '/w/cart'}]});
+  // The card of a project connected later names it in between.
+  assert.equal(oldTrees({cause: 'ownerless@studio/acme/shop/before-fleet', context})?.trees.length, 2);
+  assert.equal(oldTrees({cause: 'ownerless@studio', context}), null);
+  assert.equal(oldTrees({context}), null);
+  for (const other of [null, 'Words alone.', `${context}\nand one line more`]) assert.equal(oldTrees({cause, context: other}), null);
 });

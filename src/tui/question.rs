@@ -2,6 +2,8 @@
 //! `y` only, and at most once.
 
 use super::*;
+use crate::event::MergeYes;
+use crate::pr_lifecycle::short_sha;
 use crate::state::{Ask, InboxItem};
 
 /// What words are typed for. They belong to it: a field never opens with the words of another.
@@ -27,9 +29,39 @@ pub(super) struct Answer {
 }
 
 impl Answer {
-    /// Only what was typed after `A` is an approval, never a pick or the words of an answer.
-    pub(super) fn approves(&self) -> bool {
-        self.typed == Some(For::Approval)
+    fn picked(option: String) -> Self {
+        Self {
+            text: option,
+            typed: None,
+        }
+    }
+
+    /// Whether the hub records it as the approval of `ask`. Where the asker marked the yes
+    /// (#2898) that is the marked option alone, however it was given. Else it is what was typed
+    /// after `A`, never a pick or the words of an answer.
+    fn approves(&self, ask: &Ask) -> bool {
+        match &ask.merge_yes {
+            // Trimmed, as the hub takes it.
+            Some(mark) => mark.is_yes(self.text.trim()),
+            None => self.typed == Some(For::Approval),
+        }
+    }
+}
+
+/// The merges a yes to the card approves: "the merge of owner/repo#7 at 1f2e3d4c".
+fn merges(s: &State, mark: &MergeYes) -> String {
+    let named: Vec<String> = (mark.merges.iter())
+        .map(|m| {
+            format!(
+                "{} at {}",
+                s.pr_reference(&m.repo, m.pr),
+                short_sha(&m.head)
+            )
+        })
+        .collect();
+    match &named[..] {
+        [one] => format!("the merge of {one}"),
+        all => format!("the merges of {}", all.join(" and ")),
     }
 }
 
@@ -302,7 +334,10 @@ fn read(app: &mut App, code: KeyCode) {
         }
         KeyCode::Char('A') if can => {
             o.refused = None;
-            o.go(Move::Write(For::Approval));
+            o.go(match &o.item.ask.merge_yes {
+                Some(mark) => Move::Pick(Answer::picked(mark.option.clone())),
+                None => Move::Write(For::Approval),
+            });
         }
         KeyCode::Char(c @ '1'..='9') if can => {
             let at = c as usize - '1' as usize;
@@ -312,10 +347,7 @@ fn read(app: &mut App, code: KeyCode) {
             o.refused = None;
             o.go(match needs_words(&o.item.ask, &option) {
                 true => Move::Write(For::Option(option)),
-                false => Move::Pick(Answer {
-                    text: option,
-                    typed: None,
-                }),
+                false => Move::Pick(Answer::picked(option)),
             });
         }
         _ => {}
@@ -336,11 +368,11 @@ pub(super) fn paste(app: &mut App, text: &str) {
     }
 }
 
-/// The answer on its way: the question's id and what is sent.
-pub(super) fn sending(app: &App) -> Option<(String, Answer)> {
+/// The answer on its way: the question's id, what is sent, and whether it approves.
+pub(super) fn sending(app: &App) -> Option<(String, String, bool)> {
     let o = app.open.as_ref()?;
     match &o.step {
-        Step::Sending(a) => Some((o.item.id.clone(), a.clone())),
+        Step::Sending(a) => Some((o.item.id.clone(), a.text.clone(), a.approves(&o.item.ask))),
         _ => None,
     }
 }
@@ -453,13 +485,20 @@ fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
                 None => named(&o.item.ask, &a.text),
                 Some(_) => &a.text,
             };
-            let ask = match a.approves() {
-                true => format!("{on}Approve, and tell {to} “{said}”?   "),
-                false => format!("{on}Send “{said}” to {to}?   "),
+            let approves = a.approves(&o.item.ask);
+            let ask = match &o.item.ask.merge_yes {
+                Some(mark) if approves => {
+                    format!("{on}Approve {}?   ", merges(&app.state, mark))
+                }
+                Some(_) if a.typed.is_some() => {
+                    format!("{on}Send “{said}” to {to}? Your words approve no merge.   ")
+                }
+                _ if approves => format!("{on}Approve, and tell {to} “{said}”?   "),
+                _ => format!("{on}Send “{said}” to {to}?   "),
             };
             let ask = Span::styled(flat(&ask), waits());
             let line = |no| {
-                let yes = if a.approves() { "approve" } else { "send" };
+                let yes = if approves { "approve" } else { "send" };
                 let keys = keys_line(&[("y", yes), no]);
                 Line::from([vec![ask.clone()], keys.spans].concat())
             };

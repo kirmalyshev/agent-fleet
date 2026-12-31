@@ -155,9 +155,9 @@ fn agent_proc(t: &crate::kill::Table, pid: u32) -> Option<(u32, &'static str)> {
     None
 }
 
-/// Whether `agent` is still an agent program under `pane`, read from `/proc` alone: what
-/// `agent_in` would find again, for the price of a few small files (#1748). `false` also where
-/// that cannot be told (no `/proc`, a Cursor under another name): the caller then looks again.
+/// Whether `agent` is still an agent program under `pane`, read of the few processes between them
+/// alone: what `agent_in` would find again, with no program started (#1748). `false` also where
+/// that cannot be told (a Cursor under another name): the caller then looks again.
 fn still_under(pane: u32, agent: u32) -> bool {
     let stat = |pid: u32| crate::platform::glance(pid).map(|g| (g.name, g.zombie, g.ppid));
     let Some((comm, dead, mut parent)) = stat(agent) else {
@@ -1310,9 +1310,9 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
 
-    /// `/proc` answers only for an agent under the pane: not for another program there, not for
-    /// an agent under another pane, not for one that is gone.
-    #[cfg(target_os = "linux")]
+    /// Yes only for an agent under the pane: not for another program there, not for an agent
+    /// under another pane, not for one that is gone.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_remembered_agent_counts_only_while_it_runs_under_the_pane() {
         let dir = tempfile::tempdir().unwrap();
@@ -1329,6 +1329,8 @@ mod tests {
         };
         let mut agent = start(&claude);
         let mut plain = start(std::path::Path::new("/bin/bash"));
+        crate::wait_named(agent.id(), "claude");
+        crate::wait_named(plain.id(), "bash");
         let me = std::process::id();
         assert!(still_under(me, agent.id()));
         assert!(
@@ -2160,6 +2162,7 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
         git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "maintenance.auto", "false"]);
         git(
             &repo,
             &[

@@ -251,18 +251,18 @@ impl Host {
                 ring.held_for_digest.get_or_insert(looked);
             }
             let longest = Duration::from_secs(digest_sec).saturating_add(DIGEST_GRACE);
-            let over = |at: Instant| at.elapsed() >= longest;
+            let over = |at: Instant| window_over(at, looked, longest);
             if digest_woke.is_none_or(over)
-                && let Some((_, _, id)) = digest_plan
-                    .held
-                    .iter()
-                    .filter_map(|id| {
+                && let Some(id) = oldest_over(
+                    digest_plan.held.iter().filter_map(|id| {
                         let ring = rings.get(id)?;
-                        let held = ring.held_for_digest.filter(|at| over(*at))?;
                         let handed = matches!(ring.state, Delivery::Handed { .. });
-                        (!handed).then(|| (held, view.state.mail[id].msg.since, id.clone()))
-                    })
-                    .min()
+                        let held = ring.held_for_digest.filter(|_| !handed)?;
+                        Some((held, view.state.mail[id].msg.since, id.clone()))
+                    }),
+                    looked,
+                    longest,
+                )
                 && let Some(ring) = rings.get_mut(&id)
             {
                 eprintln!(
@@ -757,12 +757,8 @@ impl Host {
                 {
                     ring.apply(id, Move::Block);
                     ring.skip(id, to, "blocked on a dialog (or screen unreadable)");
-                    let why = if shown.is_some() {
-                        "dialog open"
-                    } else {
-                        "screen unreadable"
-                    };
-                    self.held_alert(&mut ring.held, &mut ring.alerted, &view.state, to, msg, why)
+                    let (held, alerted) = (&mut ring.held, &mut ring.alerted);
+                    self.held_by_screen(held, alerted, &view.state, to, msg, shown.as_deref())
                         .await;
                     continue;
                 }
@@ -876,12 +872,8 @@ impl Host {
                     drop(typing);
                     ring.apply(id, Move::Block);
                     ring.skip(id, to, "blocked on a dialog (or screen unreadable)");
-                    let why = if shown.is_some() {
-                        "dialog open"
-                    } else {
-                        "screen unreadable"
-                    };
-                    self.held_alert(&mut ring.held, &mut ring.alerted, &view.state, to, msg, why)
+                    let (held, alerted) = (&mut ring.held, &mut ring.alerted);
+                    self.held_by_screen(held, alerted, &view.state, to, msg, shown.as_deref())
                         .await;
                     continue;
                 }
@@ -1367,6 +1359,24 @@ struct Ring {
     alone: bool,
     /// Since when this host has held it for the coordinator's digest, on its own clock.
     held_for_digest: Option<Instant>,
+}
+
+/// By the one time of the pass, `looked`: with the clock read anew for each tell, a window that
+/// ended in between was over for a younger one alone, and that one rang (#3068).
+fn window_over(at: Instant, looked: Instant, longest: Duration) -> bool {
+    looked.saturating_duration_since(at) >= longest
+}
+
+/// Of the tells `held` for a digest since longer than `longest`, the one that rings as itself: of
+/// those first held together the oldest by date.
+fn oldest_over(
+    held: impl Iterator<Item = (Instant, DateTime<Utc>, String)>,
+    looked: Instant,
+    longest: Duration,
+) -> Option<String> {
+    held.filter(|(at, ..)| window_over(*at, looked, longest))
+        .min()
+        .map(|(.., id)| id)
 }
 
 /// The digest's window as the log names it.
@@ -3157,11 +3167,34 @@ mod tests {
         let ours = |id: &str| format!("[fleet lead→a] OK r#1: go (ack {id})");
         let again =
             |id: &str| format!("[fleet lead→a] OK r#1: go (ack {id}; run agent-fleet read)");
-        for inside in [&suggestion as &dyn Fn(&str) -> String, &ours, &again] {
+        // #3045: it begins with a version number, which is no choice of a menu.
+        let version = |_: &str| "\x1b[2m0.1.14 is cut, push PR 1\x1b[0m".to_string();
+        for inside in [
+            &suggestion as &dyn Fn(&str) -> String,
+            &version,
+            &ours,
+            &again,
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let (_host, fake) = told_with_a_box(dir.path(), false, inside).await;
             assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
         }
+    }
+
+    /// #3045: the same words as a person's draft are held as a draft, not as a dialog.
+    #[tokio::test]
+    async fn a_draft_that_begins_with_a_version_is_held_as_a_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let typed = |_: &str| "0.1.14 is cut, push PR 1".to_string();
+        let (host, fake) = told_with_a_box(dir.path(), false, typed).await;
+        for _ in 0..4 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| !stalled(&host).is_empty()).await, "no alert");
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed over it");
+        let told = stalled(&host);
+        assert!(told[0].contains("holds unsent text since "), "{}", told[0]);
     }
 
     /// A person's words after our own unsent doorbell are still theirs.
@@ -3257,6 +3290,7 @@ mod tests {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -3416,6 +3450,161 @@ mod tests {
         // The pass that counted the second hold sends its alert, if any, right after.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!alerted(), "held only since the second dialog");
+    }
+
+    /// `a`, idle with `screen` up and a tell for it, under its implementer's lead; `wait`: it
+    /// declared one; `tool`: what its program said it asks for.
+    async fn told_at_a_form(
+        dir: &std::path::Path,
+        screen: &str,
+        wait: bool,
+        tool: &str,
+    ) -> (Arc<Host>, Arc<FakeHerdr>) {
+        let (host, fake, _) = fake_host(dir, "idle", "claude", ("> ", true)).await;
+        caught_up(&host, &fake, ("idle", AgentState::Idle)).await;
+        *fake.screen.lock().unwrap() = screen.into();
+        let role = |agent: &str, level, lead: Option<&str>| {
+            let role = Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(Into::into),
+                domain: None,
+            });
+            let by = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            };
+            Envelope::new(by, "p", role)
+        };
+        let by_a = |body| {
+            let by = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            };
+            Envelope::new(by, "p", body)
+        };
+        let mut events = vec![
+            coordinator_role("agent:h/s/lead"),
+            role("agent:h/s/a", Level::Implementer, Some("agent:h/s/lead")),
+        ];
+        if wait {
+            events.push(by_a(Known::BlockerRaised(crate::event::BlockerRaised {
+                agent: None,
+                what: "the person's answers".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+            })));
+        }
+        events.push(by_a(Known::AgentSignal(crate::event::AgentSignal {
+            agent: "agent:h/s/a".into(),
+            program: "claude".into(),
+            signal: "asked".into(),
+            detail: Some(tool.into()),
+        })));
+        events.push(tell("OK"));
+        for e in events {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        // Past `HELD_ALERT`, over several tries.
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        (host, fake)
+    }
+
+    const FORM: &str = "Which base?\n  1. main\n  2. dev\n❯ Submit\n\n\
+                        Enter to select · ↑/↓ to navigate · Esc to cancel";
+
+    /// #3035: nobody is alarmed, and the tell goes once the form closes.
+    #[tokio::test]
+    async fn a_question_form_under_a_declared_wait_holds_the_tell_with_no_alarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = told_at_a_form(dir.path(), FORM, true, "AskUserQuestion").await;
+        assert!(stalled(&host).is_empty(), "{:?}", stalled(&host));
+        assert!(!types(&host).contains(&"ask.raised".to_string()));
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed into it");
+        assert!(fake.keys.lock().unwrap().is_empty(), "keys sent to it");
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+        *fake.screen.lock().unwrap() = "> ".into();
+        tokio::time::sleep(RETRY_AFTER).await;
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+    }
+
+    /// #3035: the form's age is no part of what follows it: one bad read alarms nobody, and a
+    /// permission prompt is told of after its own time.
+    #[tokio::test]
+    async fn what_follows_a_long_question_form_is_timed_from_its_own_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = told_at_a_form(dir.path(), FORM, true, "AskUserQuestion").await;
+        let errors = || host.stats().herdr_errors;
+        let reads = || fake.reads.lock().unwrap().len();
+        // A try is due, so the wake makes one.
+        tokio::time::sleep(RETRY_AFTER).await;
+        let before = errors();
+        *fake.unreadable.lock().unwrap() = true;
+        host.wake.notify_one();
+        assert!(until(|| errors() > before).await, "not read");
+        *fake.unreadable.lock().unwrap() = false;
+        // The next try is due a wait later; the read it makes sees the form again.
+        tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        let seen = reads();
+        host.wake.notify_one();
+        assert!(until(|| reads() > seen).await, "not read again");
+        assert!(stalled(&host).is_empty(), "one read: {:?}", stalled(&host));
+        // The form again, read by a pass of its own; only then the prompt goes up.
+        tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        let seen = reads();
+        host.wake.notify_one();
+        assert!(until(|| reads() > seen).await, "form not read");
+        *fake.screen.lock().unwrap() =
+            "Allow this command?\n❯ 1. Yes\n  2. No\n\nEsc to cancel · Tab to amend".into();
+        // A try is due: a pass reads the prompt, and only then is nothing rung at once.
+        tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        let seen = reads();
+        host.wake.notify_one();
+        assert!(until(|| reads() > seen).await, "prompt not read");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(stalled(&host).is_empty(), "at once: {:?}", stalled(&host));
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| !stalled(&host).is_empty()).await, "no alert");
+        let told = stalled(&host);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("held 0m: dialog open"), "{}", told[0]);
+    }
+
+    /// #3035: without the wait, or at a permission prompt, the lead hears as ever.
+    #[tokio::test]
+    async fn a_form_with_no_wait_and_a_permission_prompt_alarm_as_ever() {
+        const PERMISSION: &str =
+            "Allow this command?\n❯ 1. Yes\n  2. No\n\nEsc to cancel · Tab to amend";
+        for (screen, wait, tool) in [
+            (FORM, false, "AskUserQuestion"),
+            (PERMISSION, true, "Bash"),
+            (PERMISSION, true, "AskUserQuestion"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake) = told_at_a_form(dir.path(), screen, wait, tool).await;
+            let told = stalled(&host);
+            assert_eq!(told.len(), 1, "{wait} {tool}: {told:?}");
+            assert!(told[0].contains("dialog open"), "{}", told[0]);
+            assert!(fake.prompts.lock().unwrap().is_empty(), "typed into it");
+        }
     }
 
     async fn not_rung_over_a_dialog_until_it_closes(status: &str) {
@@ -4350,6 +4539,28 @@ mod tests {
         };
         assert!(!until(rang).await, "{:?}", fake.prompts.lock().unwrap());
         assert!(digests(&host).is_empty());
+    }
+
+    /// #3068: the window ends while a pass looks at one tell after the other. Those held together
+    /// are over together, so no younger one rings for the oldest.
+    #[test]
+    fn a_window_that_ends_between_two_looks_ends_for_all_at_the_next_pass() {
+        let longest = Duration::from_secs(1);
+        let looked = Instant::now();
+        let first_held = looked.checked_sub(longest).unwrap() + Duration::from_millis(100);
+        let day = |secs| DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
+        let held = || {
+            let tells = [("oldest", day(1)), ("younger", day(2))];
+            tells.into_iter().enumerate().map(move |(n, (id, since))| {
+                // The first is looked at within the window, the second after it.
+                std::thread::sleep(Duration::from_millis(200) * n as u32);
+                (first_held, since, id.to_string())
+            })
+        };
+        assert_eq!(oldest_over(held(), looked, longest), None);
+        let next = looked + Duration::from_millis(100);
+        let rings = oldest_over(held(), next, longest);
+        assert_eq!(rings.as_deref(), Some("oldest"));
     }
 
     #[test]

@@ -6,8 +6,6 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Context as _;
-
 use super::*;
 use crate::fleet_config::FleetConfig;
 use crate::host::starts::{InPane, Silent};

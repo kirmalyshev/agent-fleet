@@ -77,3 +77,54 @@ fn a_hub_page_is_refused_every_command() {
     let said = ask(own, "read_link").expect_err("x is no link");
     assert!(said.contains("pairing link"), "{said}");
 }
+
+/// A refusal ends the visit in which its request began, and no later one; that board is not kept.
+#[tokio::test]
+async fn a_refused_request_leaves_only_the_visit_it_began_in() {
+    let app = mock_builder()
+        .manage(App::default())
+        .build(tauri::generate_context!())
+        .unwrap();
+    let _window = WebviewWindowBuilder::new(&app, WINDOW, WebviewUrl::default())
+        .build()
+        .unwrap();
+    let state = app.state::<App>();
+    let boards = tokio::sync::Mutex::new(None);
+    let shows = async || {
+        let made = async { Ok(((), "http://127.0.0.1:1".to_owned())) };
+        let shown = switch(
+            &state.way,
+            &boards,
+            async { Ok(()) },
+            made,
+            |_| Ok(()),
+            "stale",
+        );
+        shown.await.unwrap();
+    };
+    let watch = watch_refusals(app.handle(), "a");
+
+    shows().await;
+    let earlier = watch();
+    lock(&state.way).leave(None, "a test");
+    // Begun with no board up.
+    let between = watch();
+    shows().await;
+    let now = watch();
+    earlier();
+    between();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(lock(&state.way).board().is_some());
+
+    now();
+    for _ in 0..100 {
+        if lock(&state.way).board().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The board is left first, and let go of right after.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let way = lock(&state.way);
+    assert!(way.board().is_none() && !way.kept());
+}

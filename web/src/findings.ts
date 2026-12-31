@@ -54,7 +54,10 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   // Worktrees and disk
   forgotten: ["the repository's lead", "A worktree no agent holds. A clean one goes with `dev clean` or the host's sweep; one with unsaved work waits for its lead."],
   ownerless: ["the repository's lead", "A worktree nothing says who made, with its size and what holds it; reported only."],
-  "free-lead": ["the coordinator", "A lead free for 30 min and a task in its repositories that nobody holds; the coordinator is asked once whether to give it."],
+  "free-lead": ["the coordinator", "A lead free for 30 min and a task in its repositories that nobody holds; it can be given to that lead."],
+  "idle-work": ["the agents' leads", "Agents that could take more stand while work has nobody. Their lead is told once, then the coordinator; nobody is started by itself."],
+  "work-path": ["the task's lead", "Work that did not reach its end: a task ended while its issue is open and nobody said what is left, or a pull request has been READY for 12 hours. Its lead is told once, a day later the coordinator."],
+  "issues-unread": ["the coordinator", "The open issues of a repository could not be read, so work in it may be missing from what is offered. It is asked again every 5 minutes."],
   "old-tasks": ["the coordinator", "Tasks nobody holds that nobody moved for 14 days; they are offered to no lead until someone gives or closes them."],
   unpushed: ["the branch's agent or lead", "Commits on no remote; reported until they are pushed."],
   tmp: ["the host's sweep", "An agent's temp folder, with its size; the host's sweep removes it once its agent is down."],
@@ -75,6 +78,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   "coordinator-unread": ["you", "What the coordinator's program recorded cannot be read, so whether an earlier coordinator runs is not known. A coordinator is still started; the detail says what could not be read."],
   "rotate-refused": ["the coordinator or a lead", "A lead is due to hand itself over and is not asked, as the fleet would refuse the command. The detail says why: often its profile in fleet.toml."],
   "coordinator-move": ["you", "A move of the coordinator between herdr and T3 Code stands still; `agent-fleet coordinator move --to herdr` takes it back.", true],
+  "host-start": ["nobody", "The last start of this machine's host took a minute or more; the detail says in which part, and why. Reported only."],
   "coordinator-seat": ["you", "The file that says where the coordinator sits cannot be read, so the fleet starts and ends nothing for it; the detail says why.", true],
   comeback: ["the host", "After the multiplexer's server ended, the next agent is not started yet; the detail says what the host waits for.", false],
   scan: ["the coordinator", "A worktree scan has not been complete for half an hour, so a remote handoff onto that host cannot tell. `agent-fleet doctor` on the host names the worktree or repository, if one holds it."],
@@ -85,10 +89,12 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   path: ["the host's owner", "The `agent-fleet` on this host's PATH is not the one it runs; the detail says which."],
   "fleet-rules": ["the repository's lead, or you for this machine's file", "Something in fleet.toml does not hold as it is written; the detail says what and why. Nothing is stopped."],
   "merge-mode": ["the repository's lead, or you for this machine's file", "A repository does not say who merges, or says it with a word this program does not know; the detail names it. An unknown word is read as \"ask\"."],
+  "checkout-held": ["whoever the detail names", "A repository's checkout on this machine is behind its default branch for more than a day and is not pulled, so scripts merged since do not run there. The detail says what holds it and who can clear it."],
   "fleet-toml": ["the repository's lead", "This checkout's fleet.toml lags the default branch, and the host reads the checkout: pull it."],
   hooks: ["the machine's owner", "A hook agent-fleet needs is missing; the detail names the file and the line to add."],
   rotate: ["the coordinator, then you", "The coordinator's swap to a fresh session failed; the host asks again after its next compaction. If its pane was left at the shell, it needs a start by hand: the BLOCKED tell has the command.", true],
   shipped: ['you', 'A brief or coordinator text on this machine is behind the shipped one; the detail has the command.'],
+  "hub-file": ["you", "The file that tells the commands on this machine where the hub is has an old address, so they fail; the detail has the file and the address to write into it.", true],
   missing: ["you", "This machine lacks a program the fleet needs, or `gh` is not signed in or could not be checked; the detail has what fixes it.", true],
   program: ["nobody", "An agent program this machine adds by a file; the detail names the file."],
   "program-refused": ["you", "A file in this machine's programs folder was refused, so the fleet does not know its program; the detail says why.", true],
@@ -108,6 +114,14 @@ export function findingPlain(kind: string): Plain {
   const words = Object.hasOwn(FINDING_PLAIN, kind) ? FINDING_PLAIN[kind] : undefined;
   if (!words) return {who: null, next: 'No rule for this kind yet; see the detail.', you: false};
   return {who: words[0], next: words[1], you: !!words[2]};
+}
+
+/** A kind's words in two: `line`, the first sentence and who does what, and `rest`, every
+ * sentence after it. */
+export function findingParts(kind: string): {line: string; rest: string} {
+  const {who, next} = findingPlain(kind);
+  const first = /^.*?\.(?=\s|$)/.exec(next)?.[0] ?? next;
+  return {line: who ? `${first} Handled by ${who}.` : first, rest: next.slice(first.length).trim()};
 }
 
 /** The plain words cut at their backticks: every odd part is code. */
