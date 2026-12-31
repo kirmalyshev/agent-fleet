@@ -962,6 +962,7 @@ mod tests {
 
     fn blocked(what: &str) -> Envelope<Known> {
         said(Known::BlockerRaised(BlockerRaised {
+            agent: None,
             what: what.into(),
             owner: None,
             unblocks_when: None,

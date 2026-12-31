@@ -819,6 +819,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                         addressee: Some(to.clone()),
                         passes: vec![],
                         merge_yes: None,
+                        builds: None,
                         note_options: vec![],
                         not_urgent: false,
                         rule: None,
@@ -833,6 +834,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                     })
                 } else {
                     Known::BlockerRaised(BlockerRaised {
+                        agent: None,
                         what: said.clone(),
                         owner: Some(to.clone()),
                         unblocks_when: None,

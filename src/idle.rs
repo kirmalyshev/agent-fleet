@@ -872,6 +872,10 @@ pub fn due(
             continue;
         }
         let name = short(id);
+        // Its lead keeps it at rest on purpose (#2576) and needs no ring about its own word.
+        if s.kept(id).is_some_and(|(_, b)| now < b.quiet_until()) {
+            continue;
+        }
         // With the moment the hold was set, never an age: the text must not change by itself,
         // or each pass would ring it again (#2446).
         let held = holds_of(s, id).next().map(|h| match h.since() {
@@ -2960,6 +2964,7 @@ mod tests {
                 s.roles.insert(A.into(), state().roles[A].clone());
                 if held {
                     let blocker = crate::state::Blocker {
+                        agent: None,
                         task: None,
                         what: "waits the operator".into(),
                         owner: None,
@@ -3303,6 +3308,7 @@ mod tests {
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("t1".into()),
                 what: "login for the operator".into(),
                 owner: None,
@@ -3347,6 +3353,7 @@ mod tests {
             ),
         );
         let blocker = |what: &str| crate::state::Blocker {
+            agent: None,
             task: Some("t1".into()),
             what: what.into(),
             owner: None,
@@ -3390,6 +3397,7 @@ mod tests {
         s.blockers.insert(
             "w1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: None,
                 what: "the tag".into(),
                 owner: None,
@@ -3418,6 +3426,46 @@ mod tests {
         assert!(acts(&s, 80, Config::default()).is_empty());
     }
 
+    /// #2576: a lead hears nothing of an agent it keeps at rest itself, until the time it named.
+    #[test]
+    fn an_agent_its_lead_keeps_at_rest_is_not_rung_before_the_named_time() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        assert!(
+            !acts(&s, 25, Config::default()).is_empty(),
+            "IDLE without it"
+        );
+        let mut kept = crate::state::Blocker {
+            agent: Some("agent:h/s/a".into()),
+            task: None,
+            what: "kept for a trial".into(),
+            owner: None,
+            unblocks_when: None,
+            wake_at: Some(t0() + Duration::minutes(60)),
+            pid: None,
+            started: None,
+            by: "agent:h/s/lead".into(),
+            since: t0(),
+        };
+        s.blockers.insert("k1".into(), kept.clone());
+        assert!(acts(&s, 25, Config::default()).is_empty());
+        let late = acts(&s, 61, Config::default());
+        assert!(
+            matches!(&late[..], [(_, Act::Ring { kind: "HELD", text, .. })]
+                if text.contains("kept for a trial")),
+            "{late:?}"
+        );
+        kept.wake_at = None;
+        s.blockers.insert("k1".into(), kept);
+        let week = 7 * 24 * 60;
+        assert!(acts(&s, week - 1, Config::default()).is_empty());
+        let late = acts(&s, week, Config::default());
+        assert!(
+            matches!(&late[..], [(_, Act::Ring { kind: "HELD", .. })]),
+            "a forgotten word hides nobody for ever: {late:?}"
+        );
+    }
+
     /// #1069: a BLOCKED question the lead has answered (it told the agent since) is no hold:
     /// no HELD with the same question text.
     #[test]
@@ -3437,6 +3485,7 @@ mod tests {
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("t1".into()),
                 what: "scope question".into(),
                 owner: Some("agent:h/s/lead".into()),
@@ -3482,6 +3531,7 @@ mod tests {
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("t1".into()),
                 what: "verify the posts".into(),
                 owner: None,
@@ -3924,6 +3974,7 @@ mod tests {
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("t1".into()),
                 what: "book review".into(),
                 owner: None,

@@ -35,7 +35,7 @@ export function WorkWithNoGoal({project, token, now}: {project: string; token: s
           <div ref={top} tabIndex={-1} style={{outline: 'none'}}>
             <Heading level={isMobile ? 2 : 1} accessibilityLevel={1}>Work with no goal</Heading>
           </div>
-          {none && <Text color="secondary" display="block">{`${plural(none.tasks.length, 'open task')}. Nothing is wrong with them: small fixes often need no goal.`}</Text>}
+          {none && <Text color="secondary" display="block">{`${plural(none.tasks.length, 'open task')}.`}</Text>}
         </VStack>
       </VStack>
       {!none ? (

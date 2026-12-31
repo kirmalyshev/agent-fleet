@@ -1260,6 +1260,7 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                     addressee: None,
                     passes: vec![],
                     merge_yes: None,
+                    builds: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: Some("only a person can clear it".into()),
@@ -2078,6 +2079,7 @@ mod tests {
             "blk",
             mins,
             Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "device unlock".into(),
                 owner: Some("human".into()),
                 unblocks_when: None,
@@ -2172,6 +2174,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2478,6 +2481,7 @@ mod tests {
             2,
             "r",
             Known::BlockerRaised(crate::event::BlockerRaised {
+                agent: None,
                 what: "the disk nobody owns".into(),
                 owner: None,
                 unblocks_when: None,
@@ -2514,6 +2518,7 @@ mod tests {
             2,
             "r",
             Known::BlockerRaised(crate::event::BlockerRaised {
+                agent: None,
                 what: "the build finishing".into(),
                 owner: None,
                 unblocks_when: None,
@@ -2553,6 +2558,7 @@ mod tests {
             2,
             "r",
             Known::BlockerRaised(crate::event::BlockerRaised {
+                agent: None,
                 what: "the product decision".into(),
                 owner: Some(ROOT.into()),
                 unblocks_when: None,
@@ -2842,6 +2848,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -3605,6 +3612,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

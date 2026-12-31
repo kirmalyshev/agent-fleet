@@ -1100,7 +1100,10 @@ impl Host {
                 done.reap_reports.push(rep.text(&why_retired));
             }
         }
+        // The due sweep's report, as an asker gets it.
+        let mut due = None;
         if let Some(why) = job.why {
+            crate::sweep::gone::prune(&self.cfg.data_dir, Utc::now());
             // Ended sessions' scratchpads go first (#1402): the largest thing under the floor,
             // and what they free may spare the caches below.
             let mut pads = crate::sweep::Report::default();
@@ -1120,9 +1123,12 @@ impl Host {
                 let uid = unsafe { libc::getuid() };
                 crate::sweep::sweep_tmp(
                     &crate::sweep::tmp_roots(),
-                    uid,
-                    &protected,
-                    &repos,
+                    &crate::sweep::Around {
+                        uid,
+                        protected: &protected,
+                        others: &repos,
+                        data_dir: &self.cfg.data_dir,
+                    },
                     probe,
                     crate::sweep::real_pr_head,
                     &mut pads,
@@ -1481,6 +1487,7 @@ impl Host {
                 }
             }
             done.report = Some(full.text(why));
+            due = Some(full.text_sent(why));
             done.kept = full.kept.clone();
             done.unreadable = Some(
                 full.kept
@@ -1507,7 +1514,7 @@ impl Host {
         if !job.asked.is_empty() {
             let after = crate::sweep::free_by_fs(&job.roots, self.fs);
             let mut answer = done.reap_report.clone().unwrap_or_default();
-            if let Some(due) = &done.report {
+            if let Some(due) = &due {
                 if !answer.is_empty() {
                     answer.push('\n');
                 }
@@ -1819,6 +1826,7 @@ impl Host {
                                 addressee: None,
                                 passes: vec![],
                                 merge_yes: None,
+                                builds: None,
                                 note_options: vec![],
                                 not_urgent: true,
                                 rule: Some("only a person decides to add a cleanup".into()),
@@ -2528,6 +2536,109 @@ mod tests {
                 .await;
         }
         assert_eq!(schedule.offer("cleanup:fails:o/r@h"), Some(Offer::Suspect));
+    }
+
+    #[tokio::test]
+    async fn a_retire_and_left_without_clean_is_told_on_the_second_bad_day() {
+        use crate::cleanup_watch::{Clean, Left, Offer};
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        crate::write_script(
+            &repo.join(".agent-fleet").join("retire.sh"),
+            "#!/bin/sh\nexit 0\n",
+        );
+        crate::write_script(
+            &repo.join(".agent-fleet").join("left.sh"),
+            "#!/bin/sh\necho '- db_of_a_gone_tree'\n",
+        );
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "maintenance.auto", "false"],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "c"],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        }
+        let cause = "cleanup:leftovers:o/r@h";
+        let mut schedule = crate::sweep::Schedule::default();
+        let state = State::default();
+        async fn day(
+            host: &crate::host::Host,
+            repo: &Path,
+            state: &State,
+            schedule: &mut crate::sweep::Schedule,
+        ) {
+            let done = host
+                .run_repo_cleans(
+                    vec![("o/r".to_string(), repo.to_path_buf())],
+                    "daily",
+                    HashSet::new(),
+                    BTreeSet::from(["o/r".to_string()]),
+                    BTreeSet::new(),
+                )
+                .await;
+            assert!(done.ran, "a finished run keeps its claim");
+            let seen = done.seen.clone();
+            assert_eq!(seen[0].clean, Clean::None, "{:?}", done.report);
+            assert!(seen[0].has_retire, "a retire script is there");
+            assert_eq!(
+                seen[0].left,
+                Left::Listed(vec!["- db_of_a_gone_tree".into()])
+            );
+            host.offer_cleanups(state, schedule, seen).await;
+        }
+        day(&host, &repo, &state, &mut schedule).await;
+        assert_eq!(schedule.offer(cause), Some(Offer::Suspect));
+        let cards = |host: &crate::host::Host| -> Vec<(String, String, String)> {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    crate::event::Body::Known(Known::AskRaised(a)) => Some((
+                        a.cause.clone()?,
+                        a.question.clone(),
+                        a.context.clone().unwrap_or_default(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(cards(&host).is_empty(), "one bad day is not news");
+        day(&host, &repo, &state, &mut schedule).await;
+        assert_eq!(schedule.offer(cause), Some(Offer::Asked { good: 0 }));
+        let raised = cards(&host);
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert_eq!(raised[0].0, cause);
+        assert!(
+            raised[0]
+                .1
+                .starts_with("o/r on h: things stay there that belong to no worktree."),
+            "{}",
+            raised[0].1
+        );
+        assert!(
+            raised[0].2.contains("left: - db_of_a_gone_tree"),
+            "the card names what stays: {}",
+            raised[0].2
+        );
     }
 
     #[tokio::test]

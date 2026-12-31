@@ -4615,6 +4615,7 @@ profile = "work"
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:p/1".into()),
                 what: "ships with the next release".into(),
                 owner: None,

@@ -141,10 +141,13 @@ export function taskChoices(board: Board, view: TaskView): Record<Facet, string[
  * `showAll`: the open ones and those ended in the last 7 days. `matched` counts what the filters
  * leave before that cut, `unfiltered` what the cut leaves with no filter.
  */
-export function taskRows(board: Board, filter: string, showAll: boolean, now: number, view: TaskView = NO_VIEW): {rows: TaskRow[]; matched: number; unfiltered: number} {
-  const isShown = (r: TaskRow) => showAll || !TERMINAL.includes(r.state) || now - Date.parse(r.since) < WEEK_MS;
+export function taskRows(board: Board, filter: string, showAll: boolean, now: number, view: TaskView = NO_VIEW, hasEnded = true): {rows: TaskRow[]; matched: number; unfiltered: number} {
+  // What failed is never folded away: a week's failures stand with the open ones.
+  const isShown = (r: TaskRow) => r.id === view.task || !TERMINAL.includes(r.state)
+    || ((hasEnded || r.state === 'failed') && (showAll || now - Date.parse(r.since) < WEEK_MS));
   const every = everyTask(board);
   const all = every
+    .filter(r => !view.task || r.id === view.task)
     .filter(r => matches(filter, r.id, r.title, r.owner, r.head, r.state))
     // A link kept from before #1718 names the agent itself in `owner`: it still finds that agent's tasks.
     .filter(r => (Object.keys(FACET_OF) as Facet[]).every(f => !view[f].length || view[f].includes(FACET_OF[f](r)) || (f === 'owner' && view[f].includes(r.owner))))

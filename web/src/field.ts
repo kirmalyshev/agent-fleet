@@ -1,7 +1,6 @@
 // What the Stats page draws (#2573): the rows of `GET /did/field` and `GET /disk`, made into the
 // squares of one view. What the hub does not say stays unsaid: no team, title or text is guessed.
 import type {Told} from './freed.ts';
-import {webUrl} from './inbox.ts';
 import {shortName} from './panes.ts';
 import {count} from './tokens.ts';
 
@@ -152,8 +151,7 @@ export const shapeOf = (view: View, day: string, groups: Group[]): string =>
 export const duration = (min: number): string =>
   min < 100 ? `${min} min` : min < 2880 ? `${(min / 60).toFixed(1).replace(/\.0$/, '')} hours` : `${Math.round(min / 1440)} days`;
 
-export type Example = {name: string; note: string; url?: string};
-export type Tile = {title: string; big: string; said: string; better?: string; examples: Example[]};
+export type Tile = {title: string; big: string; said: string; better?: string};
 
 /** The share of `teams`' output on models that list below the dearest one used; null without two. */
 function cheaperOf(splits: Split[], rates: Record<string, number>): {share: (s: Split) => number; all: number} | null {
@@ -169,20 +167,18 @@ const percent = (share: number) => (share >= 0.995 && share < 1 ? 'over 99%' : `
 /** Above nine in ten it is a percentage: "10 in 10" would say that nothing is left. */
 const inTen = (share: number): [big: string, of: string] => (share > 0.9 ? [percent(share), 'of the tokens'] : [`${Math.round(10 * share)} in 10`, 'tokens']);
 
-/** What the three tiles say. One whose examples cannot be shown is left out. */
+/** What the three tiles say. One with nothing to count is left out. */
 export function tilesOf(field: Field): Tile[] {
-  const work = itemsOf(field, null).work;
-  const back = field.changes.flatMap((c, i) => (c.sent_back ? [{change: c, item: work[i]}] : []));
+  const back = field.changes.filter(c => c.sent_back);
   const tiles: Tile[] = [];
   if (back.length) {
     const teams = new Map<string, number>();
-    for (const b of back) if (b.change.team) teams.set(b.change.team, (teams.get(b.change.team) ?? 0) + 1);
+    for (const c of back) if (c.team) teams.set(c.team, (teams.get(c.team) ?? 0) + 1);
     const [most] = [...teams].sort((a, b) => b[1] - a[1]);
     tiles.push({
       title: 'Sent back', big: back.length.toLocaleString('en'),
       said: `${back.length === 1 ? 'change was' : 'changes were'} sent back by a second agent and corrected before ${back.length === 1 ? 'it was' : 'they were'} merged.`,
       better: most && `${most[0]} had the most sent back: ${most[1]} of its ${field.changes.filter(c => c.team === most[0]).length} changes.`,
-      examples: back.map(b => ({name: b.item.title, note: b.change.team ?? 'team not recorded', url: b.item.url})),
     });
   }
   const firsts = field.firsts;
@@ -193,7 +189,6 @@ export function tilesOf(field: Field): Tile[] {
       title: 'Time', big: duration(sorted[Math.floor(sorted.length / 2)].minutes),
       said: 'Half of the tasks had their first change merged within this time of being written down.',
       better: slow ? `${slow} ${slow === 1 ? 'task' : 'tasks'} took a day or more; the longest, ${duration(sorted[0].minutes)}.` : undefined,
-      examples: sorted.map(f => ({name: f.title, note: duration(f.minutes), url: webUrl(f.url) ? f.url : undefined})),
     });
   }
   const {teams, rates} = field.tokens;
@@ -205,7 +200,6 @@ export function tilesOf(field: Field): Tile[] {
       title: 'Tokens', big,
       said: `${of} were written by a cheaper model than the dearest one used.`,
       better: least && `${least.name} wrote the most with the dearest model: ${count(Math.round(least.output * (1 - cheaper.share(least))))} tokens.`,
-      examples: teams.map(t => ({name: t.name ?? 'team not recorded', note: `${percent(cheaper.share(t))} from a cheaper model, of ${count(t.output)}`})),
     });
   }
   return tiles;

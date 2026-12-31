@@ -495,6 +495,7 @@ impl Host {
                     continue;
                 }
                 let body = Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: b.what.clone(),
                     owner: b.owner.clone(),
                     unblocks_when: b.until.clone(),
@@ -696,6 +697,7 @@ impl Host {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
             note_options: vec![],
             not_urgent: false,
             rule: Some("only a person can clear it".into()),
