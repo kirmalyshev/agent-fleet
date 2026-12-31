@@ -231,6 +231,22 @@ pub(super) async fn push_runs(bin: &str, repo: &str, commit: &str) -> Result<Vec
     Ok(runs.context("no list of runs")?.clone())
 }
 
+pub(super) async fn clock_and_calls(bin: &str) -> Result<(chrono::DateTime<chrono::Utc>, u64)> {
+    let out = text(bin, &["api", "-i", "rate_limit"]).await?;
+    let date = out.lines().find_map(|l| {
+        let (key, value) = l.split_once(':')?;
+        key.eq_ignore_ascii_case("date").then(|| value.trim())
+    });
+    let date = chrono::DateTime::parse_from_rfc2822(date.context("GitHub gave no date")?)?;
+    let body = out.find('{').context("no body")?;
+    let v: Value = serde_json::from_str(&out[body..]).context("gh api: bad JSON")?;
+    let left = v["resources"]["core"]["remaining"].as_u64();
+    Ok((
+        date.with_timezone(&chrono::Utc),
+        left.context("no count of calls")?,
+    ))
+}
+
 pub(super) async fn runs_that_are(bin: &str, repo: &str, status: &str) -> Result<Vec<Value>> {
     let path = format!("repos/{repo}/actions/runs?status={status}&per_page=100");
     let said: Value = serde_json::from_str(&text(bin, &["api", &path]).await?)?;

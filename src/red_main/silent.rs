@@ -96,25 +96,18 @@ impl Silent {
 }
 
 /// How far GitHub's clock is ahead of this machine's; `None` for no look: few calls are left, or
-/// GitHub did not say. Asking this counts as no call.
+/// GitHub did not say.
 async fn clock(gh: &str) -> Option<chrono::Duration> {
-    let out = forge::github::text(gh, &["api", "-i", "rate_limit"]).await;
-    let out = out
+    let (there, left) = forge::clock_and_calls(gh)
+        .await
         .inspect_err(|e| eprintln!("agent-fleet: tick: no look for lost machines: {e:#}"))
         .ok()?;
     let here = Utc::now();
-    let head = out.lines().find_map(|l| {
-        let (key, value) = l.split_once(':')?;
-        key.eq_ignore_ascii_case("date").then(|| value.trim())
-    })?;
-    let there = DateTime::parse_from_rfc2822(head).ok()?;
-    let body: Value = serde_json::from_str(&out[out.find('{')?..]).ok()?;
-    let left = body["resources"]["core"]["remaining"].as_u64()?;
     if left < FEW {
         eprintln!("agent-fleet: tick: no look for lost machines: {left} calls left at GitHub");
         return None;
     }
-    Some(there.with_timezone(&Utc) - here)
+    Some(there - here)
 }
 
 /// The unfinished runs of `repo` that check a listed pull request's head or the default branch.
