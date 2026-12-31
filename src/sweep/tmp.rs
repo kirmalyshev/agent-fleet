@@ -960,7 +960,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_rest_with_anything_new_in_it_stays_whole() {
-        let changes: [(&str, fn(&Path, &Path)); 6] = [
+        type Change = fn(&Path, &Path);
+        let changes: [(&str, Change); 6] = [
             ("added", |rest, _| {
                 std::fs::write(rest.join("new"), "x").unwrap()
             }),
