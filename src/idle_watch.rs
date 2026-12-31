@@ -56,7 +56,16 @@ struct Kept {
     ledger: Ledger,
     #[serde(default)]
     pace: Pace,
+    /// When the pass last read all this; the Agents page trusts it no longer than `TICK_STALE`.
+    #[serde(default)]
+    at: Option<DateTime<Utc>>,
+    /// The room on the machines as `agent-fleet room` says it, and when it was read.
+    #[serde(default)]
+    room: Option<(DateTime<Utc>, u64)>,
 }
+
+/// The agents' largest memory is read from a day of the log, so not at each pass.
+const ROOM_EVERY: Duration = Duration::minutes(10);
 
 /// `gates`: what the pass before this one found.
 pub(crate) fn serve(host: &Arc<Host>, seen: &mut Seen, gates: &Found) {
@@ -103,10 +112,15 @@ async fn pass(host: &Arc<Host>, gates: &Gates, gh: &str, held: &Held) -> anyhow:
     list.refresh(gh, &repos, false).await;
     save(&issues, &list)?;
     kept.pace.note(&view.state, now);
+    kept.at = Some(now);
     let room = |peaks: &BTreeMap<String, u64>, s: &State, now| {
         let rooms = crate::room::room(s, peaks, now);
         (!rooms.is_empty()).then(|| rooms.iter().map(|r| r.heavy + r.light).sum())
     };
+    if kept.room.is_none_or(|(at, _)| now - at >= ROOM_EVERY) {
+        let peaks = peaks(host, &view.state, now).await;
+        kept.room = room(&peaks, &view.state, now).map(|n| (now, n));
+    }
     let config = host.cfg.config_dir.as_deref();
     let look = |s: &State, list: &List, kept: &Kept, room: Option<u64>, now| {
         let work = Work::read(s, list, gates, now);
@@ -186,6 +200,23 @@ async fn peaks(host: &Host, s: &State, now: DateTime<Utc>) -> BTreeMap<String, u
         .await
         .unwrap_or_default();
     crate::scorecard::peaks(&events, now, since)
+}
+
+/// What the pass on this machine keeps, for the Agents page; `None` when none ran of late.
+pub(crate) fn for_page(
+    data_dir: &Path,
+    now: DateTime<Utc>,
+) -> Option<crate::idle_work::page::Read> {
+    let (kept, _) = read::<Kept>(&data_dir.join("idle_work.json")).ok()?;
+    kept.at.filter(|at| now - *at < crate::doctor::TICK_STALE)?;
+    let (list, _) = read::<List>(&crate::issue_list::file(data_dir)).ok()?;
+    Some(crate::idle_work::page::Read {
+        list,
+        pace: kept.pace,
+        room: (kept.room)
+            .filter(|(at, _)| now - *at < crate::doctor::TICK_STALE)
+            .map(|(_, n)| n),
+    })
 }
 
 /// What `doctor` says, from what this machine's host has read.
@@ -345,5 +376,27 @@ mod tests {
             pass(&host, &Gates::default(), &gh, &held).await.unwrap();
             assert_eq!(told(&host).await.len(), 1, "{sign}: it was never said");
         }
+    }
+
+    /// The page has what the last pass read, for as long as `doctor` trusts a pass.
+    #[test]
+    fn the_page_trusts_a_pass_of_late_and_no_older_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        assert!(for_page(dir.path(), now).is_none(), "no pass ran here");
+        let mut kept = Kept {
+            at: Some(now - Duration::minutes(5)),
+            room: Some((now - Duration::minutes(5), 4)),
+            ..Default::default()
+        };
+        let file = dir.path().join("idle_work.json");
+        save(&file, &kept).unwrap();
+        assert_eq!(for_page(dir.path(), now).unwrap().room, Some(4));
+        kept.room = Some((now - Duration::minutes(31), 4));
+        save(&file, &kept).unwrap();
+        assert_eq!(for_page(dir.path(), now).unwrap().room, None);
+        kept.at = Some(now - Duration::minutes(31));
+        save(&file, &kept).unwrap();
+        assert!(for_page(dir.path(), now).is_none());
     }
 }

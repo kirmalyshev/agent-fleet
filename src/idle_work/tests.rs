@@ -467,3 +467,134 @@ fn doctor_counts_who_stands_and_says_what_it_could_not_read() {
         )
     );
 }
+
+/// One fleet with every kind: each agent is in one number, and together they are all that are up.
+#[test]
+fn the_page_counts_each_agent_once_and_says_why_it_rests() {
+    let mut s = fleet();
+    worker(&mut s, "free", LEAD, Some(60));
+    worker(&mut s, "full", LEAD, Some(60));
+    tokens(&mut s, "full", FULL);
+    worker(&mut s, "works", LEAD, None);
+    for (name, to) in [
+        ("asks", "idle"),
+        ("asks-lead", "idle"),
+        ("holds", "idle"),
+        ("over", "idle"),
+        ("stopped", "blocked"),
+    ] {
+        up(&mut s, &id(name), "implementer", Some(LEAD));
+        state(&mut s, 60, &id(name), to);
+    }
+    up(&mut s, ROOT, "root-coordinator", None);
+    state(&mut s, 60, ROOT, "idle");
+    state(&mut s, 60, LEAD, "idle");
+    let q = json!({"question": "which one?"});
+    put(&mut s, 61, &id("asks"), "ask.raised", None, q);
+    let q = json!({"question": "which one?", "addressee": LEAD});
+    put(&mut s, 61, &id("asks-lead"), "ask.raised", None, q);
+    put(
+        &mut s,
+        61,
+        LEAD,
+        "task.created",
+        Some("task:r/90"),
+        json!({"title": "t"}),
+    );
+    let to = json!({"agent": id("holds")});
+    put(&mut s, 61, LEAD, "task.assigned", Some("task:r/90"), to);
+
+    // What blocks one task of a lead does not hold the lead.
+    put(
+        &mut s,
+        61,
+        LEAD,
+        "task.created",
+        Some("task:r/91"),
+        json!({"title": "t"}),
+    );
+    let to = json!({"agent": LEAD});
+    put(&mut s, 61, LEAD, "task.assigned", Some("task:r/91"), to);
+    let block = json!({"what": "the bank"});
+    put(&mut s, 62, LEAD, "blocker.raised", Some("task:r/91"), block);
+
+    let page =
+        serde_json::to_value(page::page(&s, None, &mut Default::default(), at(200))).unwrap();
+    let kind = |name: &str| page["agents"][id(name)]["kind"].as_str().unwrap_or("-");
+    let kinds = [
+        "free", "full", "works", "asks", "holds", "over", "stopped", "root", "lead",
+    ];
+    let want = [
+        "free",
+        "full",
+        "-",
+        "waits",
+        "unexplained",
+        "over",
+        "-",
+        "lead",
+        "lead",
+    ];
+    assert_eq!(kinds.map(kind), want, "{page:#}");
+    let why = |name: &str| page["agents"][id(name)]["why"].as_str().unwrap();
+    assert_eq!(why("asks"), "waits: your answer");
+    assert_eq!(why("asks-lead"), "waits: an answer of lead");
+    let counts = page["counts"].as_object().unwrap();
+    let n = |k: &str| counts[k].as_u64().unwrap();
+    let sum: u64 = counts.keys().filter(|k| *k != "up").map(|k| n(k)).sum();
+    assert_eq!(sum, n("up"));
+    assert_eq!(n("up"), s.agents.len() as u64);
+}
+
+/// With the host's files the issues are counted and the next piece is one of them; without them
+/// the page is told that they were not read.
+#[test]
+fn the_page_names_the_next_piece_and_says_when_issues_were_not_read() {
+    let mut s = fleet();
+    worker(&mut s, "free", LEAD, Some(60));
+    let read = page::Read {
+        list: issues(&[(7, 10)]),
+        room: Some(4),
+        ..Default::default()
+    };
+    let mut ranked = page::Ranked::default();
+    let mut look =
+        |s: &State| serde_json::to_value(page::page(s, Some(&read), &mut ranked, at(200))).unwrap();
+    let with = look(&s);
+    assert_eq!(with["nobody"]["n"], 1);
+    assert_eq!(with["nobody"]["issues"], true);
+    let next = &with["nobody"]["next"][0];
+    assert!(next["name"].as_str().unwrap().ends_with("#7"), "{next}");
+    let url = next["url"].as_str().unwrap();
+    assert!(
+        url.starts_with("https://github.com/") && url.ends_with("/issues/7"),
+        "{url}"
+    );
+    assert!(
+        with.get("no_new").is_none(),
+        "nothing known stops a new agent"
+    );
+    // Somebody takes it: it is out at once, not with the next ranking.
+    let repo = url.trim_start_matches("https://github.com/");
+    let task = crate::state::task_id(repo.trim_end_matches("/issues/7"), 7);
+    let mut taken = s.clone();
+    put(
+        &mut taken,
+        199,
+        LEAD,
+        "task.created",
+        Some(&task),
+        json!({"title": "t"}),
+    );
+    let to = json!({"agent": id("free")});
+    put(&mut taken, 199, LEAD, "task.assigned", Some(&task), to);
+    let now = look(&taken);
+    assert_eq!(
+        (&now["nobody"]["n"], &now["nobody"]["next"]),
+        (&json!(0), &json!([]))
+    );
+    let without =
+        serde_json::to_value(page::page(&s, None, &mut Default::default(), at(200))).unwrap();
+    assert_eq!(without["nobody"]["n"], 0);
+    assert_eq!(without["nobody"]["issues"], false);
+}

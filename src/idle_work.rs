@@ -202,6 +202,12 @@ impl<'a> Work<'a> {
         self.tasks.len() + self.issues.len()
     }
 
+    /// Whether `task`, or the issue it would be of, still has nobody.
+    fn has(&self, task: &str) -> bool {
+        let issue = |(repo, n): &(&str, u64)| crate::state::task_id(repo, *n) == task;
+        self.tasks.iter().any(|(id, _)| *id == task) || self.issues.iter().any(issue)
+    }
+
     /// The pieces in `l`'s repositories, the one to give first: tasks as they are offered to a
     /// free lead, then issues, what matches the lead first, then the newest.
     pub fn of(&self, l: &Lead) -> Vec<Piece> {
@@ -583,5 +589,6 @@ pub fn repos(s: &State, connected: &BTreeSet<String>, now: DateTime<Utc>) -> BTr
         .collect()
 }
 
+pub mod page;
 #[cfg(test)]
 mod tests;

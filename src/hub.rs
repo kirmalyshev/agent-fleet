@@ -93,6 +93,11 @@ pub struct Hub {
     board_start: String,
     /// What `look_at_own_host` last found: served beside the state, never stored.
     runs: Option<crate::state::HubRuns>,
+    /// What the host on this machine read of the work and the quota, and in which minute the hub
+    /// took it from the host's files (#2576).
+    rest_read: (u64, Option<crate::idle_work::page::Read>),
+    /// Behind a lock of its own: a board is built from a hub nobody changes.
+    rest_next: Mutex<crate::idle_work::page::Ranked>,
     /// The newest `/board` body of each mode: without all tasks, and with.
     board_cache: [Option<Built>; 2],
     /// What changed on the board of each mode, for those who ask with `since`.
@@ -421,6 +426,8 @@ impl Hub {
             events,
             board_start: ulid::Ulid::new().to_string(),
             runs: None,
+            rest_read: (0, None),
+            rest_next: Default::default(),
             board_cache: [None, None],
             board_deltas: Default::default(),
             differs: Default::default(),
@@ -3437,6 +3444,13 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
             });
         }
     }
+    if hub.rest_read.0 != minute {
+        let data = hub.local.data.clone();
+        hub.rest_read = (
+            minute,
+            data.and_then(|d| crate::idle_watch::for_page(&d, now)),
+        );
+    }
     let mut body = board_json(&hub, all, now)?;
     let mut spliced = serde_json::to_vec(&images).map_err(|e| Reject::Internal(e.to_string()))?;
     spliced.extend_from_slice(b"}");
@@ -3714,6 +3728,13 @@ fn board_json(
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"heavy\":", &crate::broadcast::queues(s))?;
+    let rest = crate::idle_work::page::page(
+        s,
+        hub.rest_read.1.as_ref(),
+        &mut hub.rest_next.lock().unwrap(),
+        now,
+    );
+    put(&mut body, b",\"rest\":", &rest)?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
     put(&mut body, b",\"goals\":", &hub.goals_board(now))?;

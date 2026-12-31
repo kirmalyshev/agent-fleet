@@ -182,6 +182,22 @@ impl Pace {
             && self.others(keys, now).all(|(_, a)| a.used >= SPENT)
     }
 
+    /// Which quota keeps a new agent from starting, and when it ends at this pace: `None` unless
+    /// `none_more`. Of several accounts, the one that lasts longest.
+    pub fn ends(
+        &self,
+        keys: &BTreeSet<String>,
+        now: DateTime<Utc>,
+    ) -> Option<(String, DateTime<Utc>)> {
+        if !self.none_more(keys, now) {
+            return None;
+        }
+        let own = keys.iter().filter_map(|k| self.accounts.get(k));
+        let own = own.filter(|a| a.known(now));
+        own.filter_map(|a| Some((a.window.clone(), a.carries(now)?.ends)))
+            .max_by_key(|(_, ends)| *ends)
+    }
+
     fn others<'a>(
         &'a self,
         keys: &'a BTreeSet<String>,
@@ -255,6 +271,8 @@ mod tests {
         );
         assert!(p.none_more(&own(), now));
         assert!(!p.spent(&own(), now));
+        let (window, ends) = p.ends(&own(), now).unwrap();
+        assert_eq!((window.as_str(), hours(ends - now).round()), ("week", 50.0));
     }
 
     #[test]
@@ -264,6 +282,7 @@ mod tests {
         let text = p.text(&own(), now);
         assert!(text.contains("carries 5 more (22% used"), "{text}");
         assert!(!p.none_more(&own(), now));
+        assert_eq!(p.ends(&own(), now), None);
     }
 
     #[test]
