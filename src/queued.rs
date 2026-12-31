@@ -277,7 +277,12 @@ pub fn due(s: &State, host: &str, now: DateTime<Utc>) -> Vec<Step> {
         match &q.phase {
             Phase::Left { told: false, .. } => out.push(Step::Tell(id.clone())),
             Phase::Left { .. } => {}
-            _ if now - q.since > MAX_WAIT => out.push(Step::Expire(id.clone())),
+            // A paused goal's entry does not expire: its retry is refused, and it waits (#3035).
+            _ if (s.queue_clock(&q.by, &q.request.args, q.since))
+                .is_some_and(|from| now - from > MAX_WAIT) =>
+            {
+                out.push(Step::Expire(id.clone()))
+            }
             Phase::Waiting { tries } => out.push(Step::Try {
                 id: id.clone(),
                 attempt: tries + 1,

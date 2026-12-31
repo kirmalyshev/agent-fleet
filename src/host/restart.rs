@@ -135,7 +135,7 @@ fn refuse<T>(why: impl Into<String>) -> Result<T, Stop> {
 /// Whether herdr refused a start because `pane` itself still holds the name, as it does for a
 /// moment after the session in it exits (#1243). herdr 0.9.5 lists every holder in the message
 /// (`candidates: terminal_id=… pane_id=… …`); another pane, or none named, is not this.
-fn name_held_by(e: &anyhow::Error, pane: &str) -> bool {
+pub(super) fn name_held_by(e: &anyhow::Error, pane: &str) -> bool {
     let text = format!("{e:#}");
     let mut holders = text
         .split(" pane_id=")

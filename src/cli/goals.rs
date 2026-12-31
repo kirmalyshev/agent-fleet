@@ -7,8 +7,11 @@
 use std::collections::BTreeSet;
 
 use crate::cli::writes;
-use crate::event::{MAX_REACHED, over_goal_limit};
-use crate::state::{Answers, Asked, Goal, GoalPhase};
+use crate::event::{
+    GoalPaused, GoalResumed, GoalRoundAnswered, GoalRoundAsked, GoalStage, GoalSummedUp,
+    GoalWorkflow, MAX_REACHED, Question, RoundAnswer, WorkflowMode, over_goal_limit,
+};
+use crate::state::{Answers, Asked, Course, Goal, GoalPhase, Step};
 use crate::*;
 
 /// The goal, question and answer of `goal decide`.
@@ -32,7 +35,7 @@ async fn decide(
     (goal, question, answer): (Option<String>, Option<String>, String),
     said: &str,
     (changes, corrects): (Option<String>, Option<String>),
-    new_project: bool,
+    (new_project, from_now_on): (bool, bool),
 ) -> Result<()> {
     let me = ctx.me().await?;
     let client = ctx.client()?;
@@ -61,7 +64,7 @@ async fn decide(
         said: said.into(),
         corrects,
         changes,
-        standing: None,
+        standing: Some(from_now_on),
     };
     let e = Envelope::new(me, &project, Known::DecisionNoted(body));
     let written = client.write_exclusive_id(&e).await;
@@ -71,6 +74,8 @@ async fn decide(
     };
     match written? {
         (true, id) => println!("written down already: {id}"),
+        // Also a note said again to add the flag: the hub wrote it as a correction.
+        (false, id) if from_now_on => println!("decision.noted {id}: it now holds from now on"),
         (false, id) => println!("decision.noted {id}"),
     }
     Ok(())
@@ -386,6 +391,140 @@ fn taken(state: &State, e: &Envelope<Known>, goal: &str) -> Result<()> {
     }
 }
 
+/// The goal, the event and its `re` that a command of a goal's stages (#3035) writes; `None`:
+/// another command.
+fn stage_command(state: &State, cmd: &GoalCmd) -> Result<Option<(String, Known, Option<String>)>> {
+    let open = |goal: &str| {
+        let goal = goal_id(goal);
+        let course = open_goal(state, &goal)?.course().clone();
+        Ok::<_, anyhow::Error>((goal, course))
+    };
+    Ok(Some(match cmd {
+        GoalCmd::Ask { goal, file } => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Asked {
+                round: u32,
+                questions: Vec<Question>,
+            }
+            let text = std::fs::read_to_string(file)
+                .with_context(|| format!("cannot read {}", file.display()))?;
+            let asked: Asked = serde_json::from_str(&text)
+                .with_context(|| format!("{} is no round of questions", file.display()))?;
+            let goal = goal_id(goal);
+            let body = Known::GoalRoundAsked(GoalRoundAsked {
+                goal: goal.clone(),
+                round: asked.round,
+                questions: asked.questions,
+            });
+            (goal, body, None)
+        }
+        GoalCmd::Answered {
+            goal,
+            q,
+            words,
+            picked,
+            recommended,
+        } => {
+            let (goal, course) = open(goal)?;
+            let round = match course {
+                Course::Active {
+                    at: Step::Interview { round: Some(r) },
+                } => r.id,
+                _ => bail!("{goal} has no round that waits for an answer"),
+            };
+            let body = Known::GoalRoundAnswered(GoalRoundAnswered {
+                goal: goal.clone(),
+                answers: vec![RoundAnswer {
+                    q: *q,
+                    picked: picked.clone(),
+                    words: words.clone(),
+                    as_recommended: *recommended,
+                }],
+                rest_as_recommended: false,
+                not_yet: None,
+                via: "pane".into(),
+            });
+            (goal, body, Some(round))
+        }
+        GoalCmd::Summary {
+            goal,
+            means,
+            reached_when,
+            form,
+            not_wanted,
+            risks,
+        } => {
+            let goal = goal_id(goal);
+            let body = Known::GoalSummedUp(GoalSummedUp {
+                goal: goal.clone(),
+                means: means.clone(),
+                reached_when: reached_when.clone(),
+                form: form.clone(),
+                not_wanted: not_wanted.clone(),
+                risks: risks.clone(),
+            });
+            (goal, body, None)
+        }
+        GoalCmd::Stage { goal, stage, why } => {
+            let goal = goal_id(goal);
+            let stage =
+                serde_json::from_value(serde_json::Value::String(stage.clone())).map_err(|_| {
+                    anyhow::anyhow!("a stage is design, architecture, breakdown or work")
+                })?;
+            let body = Known::GoalStage(GoalStage {
+                goal: goal.clone(),
+                stage,
+                why: why.clone(),
+            });
+            (goal, body, None)
+        }
+        GoalCmd::Pause {
+            goal,
+            why,
+            ends,
+            until,
+        } => {
+            let goal = goal_id(goal);
+            let body = Known::GoalPaused(GoalPaused {
+                goal: goal.clone(),
+                why: why.clone(),
+                ends: ends.clone(),
+                until: *until,
+            });
+            (goal, body, None)
+        }
+        GoalCmd::Resume { goal } => {
+            let goal = goal_id(goal);
+            (goal.clone(), Known::GoalResumed(GoalResumed { goal }), None)
+        }
+        GoalCmd::Skip { goal, said } => {
+            let goal = goal_id(goal);
+            let body = Known::GoalWorkflow(GoalWorkflow {
+                goal: goal.clone(),
+                mode: WorkflowMode::None,
+                words: Some(said.clone()),
+            });
+            (goal, body, None)
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// Sends one event of a goal's stages, or says why the table or a limit refuses it.
+async fn send_stage(client: &Client, state: &State, e: Envelope<Known>, goal: &str) -> Result<()> {
+    if let Some(why) = too_long(&e.body) {
+        bail!("{why}");
+    }
+    if let Some(Err(why)) = state.refuses_course(&e.clone().into_event()) {
+        bail!(why);
+    }
+    let ty = e.body.type_name();
+    client.write_exclusive(&e).await?;
+    println!("{ty} {goal}");
+    Ok(())
+}
+
 /// The goal `task` can be taken off by `me`; `None`: it hangs on none. The hub takes a
 /// `task.goal` of anyone and the fold drops it unsaid, so who may is asked here.
 pub(crate) fn hung(state: &State, me: &Actor, task: &str) -> Result<Option<String>> {
@@ -464,12 +603,13 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         changes,
         corrects,
         re,
+        from_now_on,
     } = cmd
     {
         let note = note(words, *whole_project)?;
         let said = re.as_deref().unwrap_or("chat");
         let of = (changes.clone(), corrects.clone());
-        return decide(ctx, note, said, of, *new_project).await;
+        return decide(ctx, note, said, of, (*new_project, *from_now_on)).await;
     }
     if let GoalCmd::Link {
         goal,
@@ -503,12 +643,28 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     let state = client.state().await.map_err(|err| {
         anyhow::anyhow!("hub unreachable ({err}); a goal is refused, not spooled")
     })?;
+    if let Some(body) = stage_command(&state, cmd)? {
+        crate::writers::require_if(crate::writers::STAGES_ON, "a goal's stages")?;
+        let (goal, body, re) = body;
+        let project = open_goal(&state, &goal)?.project.clone();
+        let mut e = Envelope::new(me, project, body);
+        e.re = re;
+        send_stage(&client, &state, e, &goal).await?;
+        return Ok(());
+    }
     // Where two events say it, the first the fold takes is written.
     let mut or = None;
     // The project of a goal being added.
     let mut added = None;
     let (goal, body) = match cmd {
         GoalCmd::Decide { .. } => unreachable!("answered above"),
+        GoalCmd::Ask { .. }
+        | GoalCmd::Answered { .. }
+        | GoalCmd::Summary { .. }
+        | GoalCmd::Stage { .. }
+        | GoalCmd::Pause { .. }
+        | GoalCmd::Resume { .. }
+        | GoalCmd::Skip { .. } => unreachable!("answered above"),
         GoalCmd::Add {
             name,
             text,
@@ -1120,5 +1276,39 @@ mod tests {
             "{why}"
         );
         assert_eq!(goal_id("a"), goal_id("goal:a"));
+    }
+
+    /// #3035: what the commands of a goal's stages write, and against what.
+    #[test]
+    fn a_stage_command_names_the_open_round_and_says_it_was_said_in_the_pane() {
+        let mut s = State::default();
+        leads(&mut s, "agent:h/s/lead");
+        goal(&mut s, "agent:h/s/lead", "goal:a");
+        let parsed = |args: &[&str]| {
+            let args = ["agent-fleet", "goal"].iter().chain(args);
+            match Cli::try_parse_from(args).unwrap().cmd {
+                Cmd::Goal { cmd } => cmd,
+                _ => unreachable!(),
+            }
+        };
+        let answered = parsed(&["answered", "a", "--q", "1", "yes"]);
+        let no = stage_command(&s, &answered).unwrap_err().to_string();
+        assert!(no.contains("no round"), "{no}");
+        let pause = parsed(&["pause", "a", "--why", "w", "--ends", "e"]);
+        let (id, body, re) = stage_command(&s, &pause).unwrap().unwrap();
+        assert_eq!(
+            (id.as_str(), body.type_name(), re),
+            ("goal:a", "goal.paused", None)
+        );
+        let skip = parsed(&["skip", "goal:a", "--said", "just do it"]);
+        let (_, body, _) = stage_command(&s, &skip).unwrap().unwrap();
+        assert_eq!(body.type_name(), "goal.workflow");
+        let no = stage_command(&s, &parsed(&["stage", "a", "done"])).unwrap_err();
+        assert!(no.to_string().contains("a stage is design"), "{no}");
+        assert!(
+            stage_command(&s, &parsed(&["said", "a", "x"]))
+                .unwrap()
+                .is_none()
+        );
     }
 }

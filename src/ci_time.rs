@@ -128,7 +128,7 @@ pub async fn attach(
 
 /// Who hears of slow checks: an up domain lead of the repository whose domain is CI, else the
 /// repository's lead. Nobody else: then it is a `doctor` finding only.
-fn lead(s: &State, repo: &str, now: DateTime<Utc>) -> Option<String> {
+pub(crate) fn lead(s: &State, repo: &str, now: DateTime<Utc>) -> Option<String> {
     let of_ci = s.roles.iter().find(|(id, r)| {
         r.level == Level::DomainLead
             && r.domain
