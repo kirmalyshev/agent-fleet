@@ -2,15 +2,17 @@
 //! to play an agent program (#1801). By name it is an agent, so `kill` and `retire` ask here
 //! whether it is proven to be one agent's own leftover. Everything is read from the processes
 //! themselves, never taken from a name, and what cannot be read proves nothing. Linux only: the
-//! program file is not reported elsewhere, so everything stays refused there.
+//! program file is not reported elsewhere, so everything stays refused there. Nor is a server
+//! ended that somebody is attached to.
 //!
 //! A trial (#2571) is the same with a real agent program, whose file is not in the scratch. Only
 //! `kill` asks for it (`Owner::trial`), and it takes more: the program works in the scratch,
-//! the caller started the server, nobody is attached to it, and no agent of the fleet has that
+//! the caller started the server, which says itself that nobody is attached, and no agent of the fleet has that
 //! conversation.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -116,6 +118,10 @@ pub struct Tree {
     pub members: Vec<Member>,
     /// Holds a real agent program, proven as a trial.
     pub trial: bool,
+    /// The sockets it listened on when it was proven, resolved.
+    sockets: Vec<String>,
+    /// It did not answer who is attached: it is not asked again, each time would wait.
+    silent: AtomicBool,
 }
 
 fn is_tmux(pid: u32) -> bool {
@@ -133,6 +139,44 @@ fn attached(socket: &str) -> Option<bool> {
     ask.args(["-S", socket, "list-clients"]).env_remove("TMUX");
     let out = crate::kill::limited_sync(ask, ASK_WAIT).ok()?;
     out.status.success().then_some(!out.stdout.is_empty())
+}
+
+/// Why somebody may be attached to a server that does not answer; `Ok` when nobody is. A person
+/// is attached by a tmux of their own that has a terminal, and says on which socket. One
+/// without a terminal, as a hung test leaves it waiting for the answer, holds nothing back.
+fn unattached(procs: &Procs, server: u32, sockets: &[String]) -> Result<(), String> {
+    // SAFETY: getuid has no precondition and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let under: HashSet<u32> = procs.tree(server).into_iter().collect();
+    for (&pid, p) in &procs.0 {
+        if under.contains(&pid)
+            || p.zombie
+            || crate::scan::mux_of(&p.name) != Some("tmux")
+            || crate::platform::owner(pid).is_some_and(|o| o != uid)
+            || crate::platform::on_terminal(pid) == Some(false)
+        {
+            continue;
+        }
+        let argv = crate::platform::argv(pid);
+        let theirs = crate::platform::environ(pid)
+            .and_then(|env| crate::scan::tmux_socket(&argv, &env, uid));
+        match theirs {
+            Some(s) if !sockets.contains(&real(&s)) => {}
+            _ if !crate::scan::alive(pid) => {}
+            Some(_) => {
+                return Err(format!(
+                    "the server does not answer, and tmux pid {pid} on a terminal is on its socket"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "the server does not answer, and which socket tmux pid {pid} is on cannot \
+                     be told"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Why `pid`, a real agent program on `server`, is no trial of `owner`'s; `Ok` when it is.
@@ -196,12 +240,17 @@ fn trial_of(
 /// only inside the owner's scratch; every process has its cwd in the scratch or an assigned
 /// worktree, a readable environment with no other agent's mark, and a program file that is not
 /// deleted; and each one `named` like an agent program runs under that server by its own `TMUX`,
-/// from a file in the scratch or as a proven trial. One process that fails refuses all, with why.
+/// from a file in the scratch or as a proven trial; and nobody is attached. One process that
+/// fails refuses all, with why.
+///
+/// `before` is the tree as it was first proven, when signals to it have begun: a server told to
+/// end closes its socket while it still runs, and one that was silent is not asked again.
 fn prove(
     procs: &Procs,
     server: u32,
     owner: &Owner<'_>,
     named: &dyn Fn(u32) -> bool,
+    before: Option<&Tree>,
 ) -> Result<Tree, String> {
     let own = |path: &str| owner.scratch.iter().any(|d| inside(path, d));
     if owner.scratch.is_empty() {
@@ -210,11 +259,14 @@ fn prove(
     if !is_tmux(server) {
         return Err("its multiplexer is not tmux".into());
     }
-    let sockets: Vec<String> = crate::platform::listening(server)
+    let mut sockets: Vec<String> = crate::platform::listening(server)
         .ok_or("the server's sockets cannot be read")?
         .iter()
         .map(|s| real(&s.path))
         .collect();
+    if let Some(before) = before.filter(|_| sockets.is_empty()) {
+        sockets.clone_from(&before.sockets);
+    }
     if sockets.is_empty() || !sockets.iter().all(|s| own(s)) {
         return Err("the server listens on a socket outside your scratch folder".into());
     }
@@ -273,10 +325,28 @@ fn prove(
             Err(why) => return Err(why),
         }
     }
+    let mut silent = before.is_some_and(|b| b.silent.load(Ordering::Relaxed));
+    // A trial's own rule has asked already, and takes no silence.
+    if !trial {
+        let said = (!silent).then(|| attached(&sockets[0])).flatten();
+        match said {
+            Some(true) => return Err("somebody is attached to its server".into()),
+            Some(false) => {}
+            None => {
+                silent = true;
+                unattached(procs, server, &sockets)?;
+            }
+        }
+    }
+    if let Some(before) = before {
+        before.silent.store(silent, Ordering::Relaxed);
+    }
     Ok(Tree {
         server,
         members,
         trial,
+        sockets,
+        silent: AtomicBool::new(silent),
     })
 }
 
@@ -303,7 +373,7 @@ pub fn holding(
     named: &dyn Fn(u32) -> bool,
 ) -> Option<Tree> {
     let mut servers = servers_of(procs, pid).into_iter();
-    servers.find_map(|s| prove(procs, s, owner, named).ok())
+    servers.find_map(|s| prove(procs, s, owner, named, None).ok())
 }
 
 /// Why no tree holding `pid` is proven, for a `pid` on a multiplexer of its own.
@@ -314,7 +384,7 @@ pub fn why_not(
     named: &dyn Fn(u32) -> bool,
 ) -> Option<String> {
     let server = *servers_of(procs, pid).first()?;
-    prove(procs, server, owner, named).err()
+    prove(procs, server, owner, named, None).err()
 }
 
 /// Every proven tree of `owner`'s.
@@ -326,14 +396,27 @@ pub fn all(procs: &Procs, owner: &Owner<'_>, named: &dyn Fn(u32) -> bool) -> Vec
     servers.sort_unstable();
     servers
         .into_iter()
-        .filter_map(|s| prove(procs, s, owner, named).ok())
+        .filter_map(|s| prove(procs, s, owner, named, None).ok())
         .collect()
 }
 
-/// Read again right before a signal: `member` is still the same process of a tree of `server`
-/// that is still proven.
-pub fn still(server: u32, member: Member, owner: &Owner<'_>, named: &dyn Fn(u32) -> bool) -> bool {
-    prove(&Procs::read(), server, owner, named).is_ok_and(|t| t.members.contains(&member))
+/// Read again right before a signal: `member` is still the same process, of `tree` that is
+/// still proven. Once the server is gone nobody can be attached to it any more, and what it
+/// left behind is the process that was proven under it; a real agent program is then spared.
+pub fn still(tree: &Tree, member: Member, owner: &Owner<'_>, named: &dyn Fn(u32) -> bool) -> bool {
+    let procs = Procs::read();
+    let same = |m: &Member| {
+        let p = procs.0.get(&m.pid);
+        p.is_some_and(|p| !p.zombie && p.started == Some(m.started))
+    };
+    if !tree.members.contains(&member) || !same(&member) {
+        return false;
+    }
+    if tree.members.iter().any(|m| m.pid == tree.server && same(m)) {
+        return prove(&procs, tree.server, owner, named, Some(tree))
+            .is_ok_and(|t| t.members.contains(&member));
+    }
+    !tree.trial && owner.marks_allow(member.pid) == Some(true)
 }
 
 /// Ends `tree`: TERM, then KILL what is left after `grace`, each signal only while `still`
@@ -345,7 +428,7 @@ pub async fn end(
     grace: Duration,
 ) -> Vec<String> {
     let signal = |m: Member, sig: i32| {
-        if still(tree.server, m, owner, named) {
+        if still(tree, m, owner, named) {
             // lint-allow(proof): this module proves its own stand-ins, read again just above.
             // SAFETY: a plain signal to a pid just proven to be this process.
             unsafe { libc::kill(m.pid as i32, sig) };
@@ -632,6 +715,132 @@ mod tests {
             window(&s, &["-e", mark]);
             assert!(proven(&s, &state).is_none(), "{mark}");
         }
+    }
+
+    fn why(s: &Stage, state: &State) -> String {
+        judged(s, &Procs::read(), &owner(s, state))
+    }
+
+    /// A tmux of the test's own on the server of `s`, away from the terminal of whoever tests.
+    fn client(s: &Stage, before: &[&str], args: &[&str]) -> std::process::Child {
+        std::process::Command::new("setsid")
+            .args(before)
+            .arg("tmux")
+            .arg("-S")
+            .arg(&s.socket)
+            .args(args)
+            .env_remove("TMUX")
+            .env("TERM", "xterm")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// A server that is stopped, until this is dropped: its cleanup would wait on it for ever.
+    struct Stopped(u32);
+
+    impl Stopped {
+        fn new(pid: u32) -> Self {
+            // SAFETY: a plain signal to the server this test started.
+            unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+            Self(pid)
+        }
+    }
+
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            // SAFETY: as above.
+            unsafe { libc::kill(self.0 as i32, libc::SIGCONT) };
+        }
+    }
+
+    #[test]
+    fn a_stand_in_somebody_is_attached_to_is_spared() {
+        if !has_tmux() {
+            return;
+        }
+        let (s, state) = (stage(None, false, false), State::default());
+        assert_eq!(why(&s, &state), "");
+        let mut c = client(&s, &[], &["-C", "attach", "-t", "s"]);
+        let clients = || tmux(&s.socket, &s.tree, &["list-clients"]);
+        until(|| (!clients().is_empty()).then_some(()));
+        let no = why(&s, &state);
+        drop(c.stdin.take());
+        c.wait().unwrap();
+        assert!(no.contains("somebody is attached"), "{no}");
+        until(|| clients().is_empty().then_some(()));
+        assert_eq!(why(&s, &state), "", "nobody any more");
+    }
+
+    /// What a hung test leaves: a server that does not answer, and its own call still waiting
+    /// for the answer. Its maker can end it, the server included.
+    #[tokio::test]
+    async fn a_silent_server_is_ended_unless_somebody_has_it_on_a_terminal() {
+        if !has_tmux() {
+            return;
+        }
+        let (s, state) = (stage(None, false, false), State::default());
+        let stopped = Stopped::new(s.server);
+        let mut waiting = client(&s, &[], &["list-sessions"]);
+        let names = crate::kill::names().unwrap();
+        let named = |p: u32| crate::kill::is_agent_program(&names, p);
+        let owner = owner(&s, &state);
+        let tree = holding(&Procs::read(), s.stand_in, &owner, &named).expect("proven");
+        assert!(tree.silent.load(Ordering::Relaxed));
+        let asked = Instant::now();
+        let note = end(&tree, &owner, &named, Duration::from_secs(1)).await;
+        assert!(note[0].starts_with("ended"), "{note:?}");
+        assert!(
+            asked.elapsed() < ASK_WAIT,
+            "asked again: {:?}",
+            asked.elapsed()
+        );
+        waiting.wait().unwrap();
+        // Its pid may be another's by now.
+        std::mem::forget(stopped);
+
+        let s = stage(None, false, false);
+        let attach = format!("tmux -S '{}' attach -t s", s.socket.display());
+        // `script` gives it a terminal of its own.
+        let mut person = std::process::Command::new("script")
+            .args(["-qc", &attach, "/dev/null"])
+            .env_remove("TMUX")
+            .env("TERM", "xterm")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        until(|| (!tmux(&s.socket, &s.tree, &["list-clients"]).is_empty()).then_some(()));
+        let stopped = Stopped::new(s.server);
+        let no = why(&s, &state);
+        drop(stopped);
+        tmux(&s.socket, &s.tree, &["kill-server"]);
+        drop(person.stdin.take());
+        person.wait().unwrap();
+        assert!(no.contains("on a terminal is on its socket"), "{no}");
+    }
+
+    /// The server goes first or closes its socket, and what is left was proven under it.
+    #[tokio::test]
+    async fn what_outlives_its_server_is_ended_too() {
+        if !has_tmux() {
+            return;
+        }
+        let (s, state) = (stage(None, false, false), State::default());
+        let deaf = "trap '' HUP TERM; echo > deaf; while :; do sleep 1; done";
+        let run = ["new-window", "-d", "-P", "-F", "#{pane_pid}", deaf];
+        let pid: u32 = tmux(&s.socket, &s.tree, &run).parse().unwrap();
+        until(|| s.tree.join("deaf").exists().then_some(()));
+        let names = crate::kill::names().unwrap();
+        let named = |p: u32| crate::kill::is_agent_program(&names, p);
+        let owner = owner(&s, &state);
+        let tree = holding(&Procs::read(), s.stand_in, &owner, &named).expect("proven");
+        let deaf = *tree.members.iter().find(|m| m.pid == pid).unwrap();
+        let note = end(&tree, &owner, &named, Duration::from_secs(1)).await;
+        assert!(note[0].starts_with("ended"), "{note:?}");
+        assert!(!still(&tree, deaf, &owner, &named), "gone");
     }
 
     #[test]

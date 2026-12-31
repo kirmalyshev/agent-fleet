@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 mod attribution;
 mod leftbehind;
 mod locks;
+mod mux;
 mod open_files;
 mod stop;
 mod worktrees;
@@ -24,6 +25,7 @@ pub(crate) use crate::platform::{
 pub(crate) use attribution::*;
 pub(crate) use leftbehind::*;
 pub(crate) use locks::*;
+pub(crate) use mux::*;
 
 /// How often a host scans.
 pub(crate) const EVERY: std::time::Duration = std::time::Duration::from_secs(300);
@@ -879,25 +881,6 @@ pub fn clear_safe(procs: &Procs) -> bool {
 /// Longest a blocking machine read (`lsof`, `du`) may take before the caller moves on without it.
 const BLOCK_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Session multiplexers a user owns wherever they run. One launched inside the tree
-/// daemonizes — reparented, its own session — and keeps the tree as its cwd, which reads
-/// exactly like a leftover root; what `stop` would then signal is every pane the server
-/// holds, wherever those panes run. A mux is never a leftover and nothing under it is ours.
-const MUXES: &[&str] = &["tmux", "screen", "zellij", "abduco", "dtach"];
-
-/// A multiplexer by any of the names it takes: `comm` can carry a suffix (`tmux: server`)
-/// or a case (a daemonized `SCREEN`), and argv0's basename is a fallback for both.
-fn mux_named(p: &Proc) -> bool {
-    fn base(s: &str) -> &str {
-        let s = s.rsplit('/').next().unwrap_or(s).trim_start_matches('-');
-        s.split(':').next().unwrap_or(s)
-    }
-    let argv0 = p.args.as_deref().and_then(|a| a.split_whitespace().next());
-    std::iter::once(p.name.as_str())
-        .chain(argv0)
-        .any(|n| MUXES.iter().any(|m| base(n).eq_ignore_ascii_case(m)))
-}
-
 /// A login shell: argv0 carries the `-` mark (`-zsh`) sshd and terminals start a person's
 /// session with — `comm` drops the dash, so argv is what `kill`'s `login_shells` reads too.
 /// What one holds is a person's session: never signalled, and nothing under it is the
@@ -911,7 +894,7 @@ fn login_shell(p: &Proc) -> bool {
 
 /// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
 /// process (the host, a running retire or kill — another agent's CLI included), every agent
-/// program (`kill::agents`), a session multiplexer's server (`MUXES`), and what detaches to
+/// program (`kill::agents`), a session multiplexer's server (`mux`), and what detaches to
 /// init by design (`detached_by_design`: an ssh ControlMaster, a live Chrome's crashpad
 /// handler). Anything under one of them is somebody else's too.
 pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {

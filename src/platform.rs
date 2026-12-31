@@ -259,6 +259,8 @@ pub(crate) use os::hides_environments;
 
 /// Whether `pid` has a controlling terminal; `None` where that cannot be told.
 pub(crate) use os::has_terminal;
+/// The same, told on Linux too, where `has_terminal` is not asked.
+pub(crate) use os::on_terminal;
 
 /// Every process the service manager started, whatever it is called; `None` when any of them
 /// may be missing.
