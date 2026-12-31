@@ -425,7 +425,7 @@ profile = ["devin", "sonnet", "haiku"]
 # [merge]
 # gate = "scripts/merge-gate.sh"  # run in a detached worktree of origin/<base> with the head sha as $1; absent = the required CI checks
 # host = "laptop"                # the fleet host that runs the merge and its gate; absent = where the CLI runs
-# ends_older_runs = ["Rust"]     # `merge --batch` cancels these workflows' push runs of a merge it has merged over (never the first or newest); absent = none. Set it on a host only once that host runs a version that knows it: an older one refuses the table.
+# ends_older_runs = ["Rust"]     # `merge --batch` cancels these workflows' push runs of a merge it has merged over (never the newest); absent = none. Set it on a host only once that host runs a version that knows it: an older one refuses the table.
 # The machine file can name [merge] per repository: its keys go over the ones above, and what it
 # leaves out comes from the repository's file, then from above. Set it on a host only once that host runs a
 # binary that knows it: an older one refuses the table.

@@ -919,6 +919,12 @@ size. Without the key nothing is removed, the 24 hours are counted all the same,
 once a day the report says in one line how many would go, their size at most and the key; and
 what cannot be read or written is then not reported.
 
+Under disk pressure the sweep also looks directly in the temp folders. It takes an old folder there
+only when proven git clones and worktrees are all it holds. No name says whose a file is, so
+everything else stays, and small ones are one line on the board and in the coordinator's card:
+"Small files and folders left loose in a temp folder", with how many they are and their size
+together.
+
 Where a folder lies in memory (a `/tmp` that is a tmpfs, on Linux), its size is said as
 memory in the sweep's report, the floor card, `doctor` and a retire's answer, and what goes from
 it is summed apart, not as freed disk.
