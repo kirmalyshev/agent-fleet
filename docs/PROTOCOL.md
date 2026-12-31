@@ -2339,6 +2339,18 @@ withdrawn card, or an answer the state no longer holds, ends it. When something 
 coordinator gets an `OWNERLESS` tell, `ref` the card. A file that cannot be read is no yes and raises no
 card. An older host does not read the file: it puts these trees on its own card again and removes none.
 
+**Since when a project is connected** (#2968) is in `repos-since.json` beside `fleet-since.json`, one for all
+instances (states and table: `When` in `src/connected_since.rs`): each project's git folder, name,
+checkouts, since when, and whether it was asked about. A worktree made in a project before that time is
+treated as one from before the fleet. A project is away once no instance's `[repos]` or noted flags have it;
+a checkout that does not resolve is still there. One that is connected and does not stand in the list
+counts as connected this moment, and one a host cannot note (the file cannot be written, or the clock is
+behind the time in `fleet-since.json`) is not its to act on yet; without the file, and
+for a project nobody connected, all goes by `fleet-since.json`. A program that started in the folder of a
+project before it was connected is not stopped; in a tree with a birth record it goes by
+`fleet-since.json` alone, and where its folder is deleted and git has no record of it, the latest
+connection counts. An older host does not know the file.
+
 A person's yes to one scratch folder of a gone agent is carried out the same way (#2797):
 `retire --worktree <folder> --give-up --host <host> --card <id>`, always through the hub. The
 host checks all of it, and again right before the delete:

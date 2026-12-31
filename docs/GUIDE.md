@@ -716,9 +716,17 @@ deletes the files it ignores, such as `.env`. `agent-fleet dev clean` leaves old
 The card and your answer are in `old-trees.json` in the host's data folder. When that file cannot be
 read nothing goes and nobody asks again; `doctor` names it.
 
+**Since when a project is connected** is in `repos-since.json`, beside `fleet-since.json` and for every
+instance. What was in a project before you connected it counts as from before the fleet: its worktrees,
+and a program that started in its folder. A project you disconnect and connect again counts from the
+second time; one on a disk that is not mounted keeps its time. While that file cannot be read the fleet
+deletes no worktree it has no record of making and stops no program by itself, an agent's neither;
+`doctor` says so, and `agent-fleet setup` begins it anew, with all that is there then counted as older.
+
 **A fleet from before this rule** (its `doctor` line reads "no record of when the fleet started
 here") does not know what was there before it. There nothing is protected by its age: the 3 days hold
-for every worktree. `git worktree lock` keeps one.
+for every worktree, but for those that were in a project before you connect it from now on.
+`git worktree lock` keeps one.
 
 **When the file cannot be read**, everything counts as older: no worktree is deleted and no program
 stopped, only build output, caches and the temporary files of retired agents still go. One card says

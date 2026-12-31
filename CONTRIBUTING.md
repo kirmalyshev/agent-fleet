@@ -317,6 +317,7 @@ installers goes there.
 | `src/provider.rs` | The model providers whose keys the fleet can ask about: `PROVIDERS`, which one a profile is pointed at, one read of a key's balance. `src/provider/<name>.rs`: one provider each. |
 | `src/leftovers.rs` | Worktrees nobody owns (#1830): the host asks the likely maker, then their lead, and keeps one card a host for the rest. |
 | `src/leftovers/card.rs` | #2797: a person's yes on a card to one scratch folder of a gone agent, checked and carried out by the host. |
+| `src/connected_since.rs` | Since when each project is connected (#2968): the file `repos-since.json`, its states and table, and what of a project is older. `connected::noted` writes it for a host. |
 | `src/old_trees.rs` | The one card about the worktrees from before the fleet (#2968): its file, states and table, and what counts as the person's Delete. `src/leftovers/old.rs`: the host's pass that raises it, removes on the yes and says in `doctor` what stayed. |
 | `src/priority.rs` | The one order of what waits (#2823): the rank, pure, and the last known ranks on disk for the heavy queue. `src/cli/priority.rs`: `agent-fleet priority`. |
 | `src/per_pr.rs` | `stats --per-pr`: tells and tokens per merged PR, per UTC day; pure. |

@@ -688,11 +688,59 @@ fn covering_keeps_for_automation<'a>(
     )
 }
 
-/// Whether `pid` ran before the fleet, or may have: nothing the fleet does by itself signals it
-/// (#2968). One no longer in the table has nothing to spare.
+/// Whether `pid` ran before the fleet or before its project was connected, or may have: nothing
+/// the fleet does by itself signals it (#2968). One no longer in the table has nothing to spare.
 pub(crate) fn before_fleet(procs: &Procs, pid: u32) -> bool {
-    let p = procs.0.get(&pid);
-    p.is_some_and(|p| crate::since::here().older_program(p.started))
+    procs.0.get(&pid).is_some_and(|p| {
+        crate::since::here().older_program(p.started)
+            || before_its_project(p, &crate::connected_since::here())
+    })
+}
+
+/// Whether `p` started before the project in whose folder it runs, main checkout or worktree, was
+/// connected: the rule for trees (`List::age`). In a tree the fleet or its agent made the
+/// computer's time alone holds, as for the tree itself. No git runs here.
+fn before_its_project(p: &Proc, list: &crate::connected_since::List) -> bool {
+    use crate::connected_since::{List, folder};
+    if matches!(list, List::NoFile | List::Unknown(_)) {
+        return *list != List::NoFile;
+    }
+    let older = |at: Option<&Path>| list.age(at).older_program(p.started);
+    let Some(cwd) = p.cwd.as_deref() else {
+        return older(None);
+    };
+    let gone = p.deleted || !Path::new(cwd).exists();
+    if gone {
+        // git keeps its folder for a worktree that was only deleted, and in it the birth record.
+        // One made after `p` started is of another tree at that path.
+        for (at, _) in list.all() {
+            let trees = std::fs::read_dir(Path::new(at).join("worktrees"));
+            for admin in trees.into_iter().flatten().flatten().map(|e| e.path()) {
+                let dot = std::fs::read_to_string(admin.join("gitdir")).unwrap_or_default();
+                let Some(tree) = dot.trim().strip_suffix("/.git") else {
+                    continue;
+                };
+                if inside(cwd, tree) {
+                    let ours = birth(&admin).is_some_and(|b| p.started >= Some(b.at));
+                    return !ours && older(Some(Path::new(at)));
+                }
+            }
+        }
+    }
+    // Each repository around it: a submodule is in the project that has it.
+    for top in (Path::new(cwd).ancestors()).filter(|d| d.join(".git").exists()) {
+        if worktree_gitdir(&top.to_string_lossy()).is_some_and(|gd| birth(&gd).is_some()) {
+            return false;
+        }
+        let at = folder(top);
+        if older(at.as_deref()) {
+            return true;
+        }
+        if at.is_some_and(|at| list.of(&at).is_some()) {
+            return false;
+        }
+    }
+    gone && older(None)
 }
 
 /// `keep_covers` with the automation rule: an `until`-less keep lapsed only because its
@@ -1519,6 +1567,190 @@ pub(crate) mod tests {
             [70].into_iter().collect(),
             "only the unrelated stray keeps its proof: {proved:?}"
         );
+    }
+
+    /// A main checkout `co` with the linked trees `theirs`, which a person made, and `ours`, on
+    /// record as an agent's, and a folder that is in no project.
+    fn project() -> (tempfile::TempDir, std::path::PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            c.arg("-C").arg(root.join("co"));
+            c.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+            assert!(c.args(args).status().unwrap().success(), "{args:?}");
+        };
+        for dir in ["co/src", "elsewhere"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "a"]);
+        for name in ["theirs", "ours"] {
+            let tree = root.join(name).display().to_string();
+            git(&["worktree", "add", "-q", "-b", name, &tree]);
+        }
+        assert!(crate::born::record(&crate::born::Birth {
+            path: root.join("ours").display().to_string(),
+            agent: "agent:h/s/dv-1".into(),
+            session: None,
+            task: None,
+            at: Utc::now() - chrono::Duration::minutes(10),
+            command: None,
+        }));
+        (d, root)
+    }
+
+    /// Whether what started five minutes ago in `at`, which is `deleted`, counts as older.
+    fn older_in(at: &Path, deleted: bool) -> bool {
+        let mut p = proc(1, 0, &at.display().to_string(), deleted);
+        p.started = Some(Utc::now() - chrono::Duration::minutes(5));
+        before_fleet(&Procs(HashMap::from([(60, p)])), 60)
+    }
+
+    /// (h) of #2968: it started after the fleet came, and before the person connected the project.
+    #[test]
+    fn a_program_from_before_its_project_was_connected_is_the_persons() {
+        use crate::connected_since::tests as projects;
+        let (_d, root) = project();
+        let _line = crate::since::tests::fleet_was_first();
+        let theirs = ["co", "co/src", "theirs"];
+        {
+            // Connected an hour ago: it started later.
+            let _list = projects::connected(&root.join("co"), -1);
+            assert!(!theirs.iter().any(|at| older_in(&root.join(at), false)));
+        }
+        let _list = projects::connected(&root.join("co"), 1);
+        for at in theirs {
+            assert!(older_in(&root.join(at), false), "{at}");
+        }
+        assert!(!older_in(&root.join("elsewhere"), false), "in no project");
+        let mut p = proc(1, 0, "/", false);
+        p.cwd = None;
+        p.started = Some(Utc::now());
+        let table = Procs(HashMap::from([(60, p)]));
+        assert!(before_fleet(&table, 60), "nobody can say where it runs");
+    }
+
+    /// The disk is full, say, and no host could write since when. Whoever asks for the stop, with
+    /// the ground of the host or without, hears that it stays.
+    #[test]
+    fn a_program_in_a_project_connected_and_not_noted_yet_stays() {
+        use crate::connected_since::tests::not_noted;
+        let (_d, root) = project();
+        let _line = crate::since::tests::fleet_was_first();
+        for connected in [true, false] {
+            let co = root.join("co");
+            let all = [&*co];
+            let _list = not_noted(Some(&all[..usize::from(connected)]));
+            for at in ["co", "co/src", "theirs"] {
+                assert_eq!(older_in(&root.join(at), false), connected, "{at}");
+            }
+            assert_eq!(older_in(&root.join("never-seen"), true), connected);
+            for at in ["ours", "elsewhere"] {
+                assert!(!older_in(&root.join(at), false), "{at}");
+            }
+        }
+    }
+
+    /// Else the dev server of an agent that worked there before would run for ever.
+    #[test]
+    fn what_an_agent_left_in_its_own_tree_still_goes_after_the_project_is_connected() {
+        use crate::connected_since::tests as projects;
+        let (_d, root) = project();
+        let _line = crate::since::tests::fleet_was_first();
+        let _list = projects::connected(&root.join("co"), 1);
+        assert!(!older_in(&root.join("ours"), false));
+        // Its folder was deleted by hand: git still has the record, by the old path.
+        std::fs::remove_dir_all(root.join("ours")).unwrap();
+        assert!(!older_in(&root.join("ours/web"), true));
+        // Another tree was made at that path since: its record says nothing of this program.
+        let gd = root.join("co/.git/worktrees/ours");
+        let mut later = birth(&gd).unwrap();
+        later.at = Utc::now();
+        std::fs::write(gd.join(BIRTH), serde_json::to_vec(&later).unwrap()).unwrap();
+        assert!(older_in(&root.join("ours/web"), true));
+    }
+
+    #[test]
+    fn in_a_deleted_folder_a_program_goes_by_the_record_and_else_by_the_latest_connection() {
+        use crate::connected_since::{List, When, tests as projects};
+        let (_d, root) = project();
+        let _line = crate::since::tests::fleet_was_first();
+        std::fs::remove_dir_all(root.join("theirs")).unwrap();
+        let at = |hours| When::Later {
+            time: Utc::now() + chrono::Duration::hours(hours),
+        };
+        let other = root.join("other");
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        for (when, known) in [(at(1), true), (at(-1), false), (When::FromStart, false)] {
+            let all = [
+                projects::project(&root.join("co"), "acme/a", when),
+                projects::project(&other, "acme/b", at(1)),
+            ];
+            let _list = projects::pretend(List::Known(all.into()));
+            assert_eq!(older_in(&root.join("theirs"), true), known, "{when:?}");
+            assert!(older_in(&root.join("never-seen"), true), "no record of it");
+        }
+    }
+
+    #[test]
+    fn with_no_project_connected_later_every_program_goes_by_the_computers_time() {
+        use crate::connected_since::{List, When, tests as projects};
+        let (_d, root) = project();
+        let start = projects::project(&root.join("co"), "acme/a", When::FromStart);
+        let away = projects::project(&root.join("co"), "acme/a", When::Away);
+        for list in [
+            List::NoFile,
+            List::Known(Default::default()),
+            List::Known([start].into()),
+            List::Known([away].into()),
+        ] {
+            let _list = projects::pretend(list);
+            for old in [false, true] {
+                let _line = match old {
+                    true => crate::since::tests::fleet_comes_later(),
+                    false => crate::since::tests::fleet_was_first(),
+                };
+                for at in ["co", "theirs", "ours", "elsewhere"] {
+                    assert_eq!(older_in(&root.join(at), false), old, "{at}");
+                }
+                assert_eq!(older_in(&root.join("gone"), true), old);
+            }
+        }
+    }
+
+    /// Who wants it stopped hears so in words, at once, and it runs on.
+    #[tokio::test]
+    async fn a_stop_refuses_a_program_from_before_its_project_and_does_not_wait() {
+        let (_d, root) = project();
+        let _line = crate::since::tests::fleet_was_first();
+        let _list = crate::connected_since::tests::connected(&root.join("co"), 1);
+        let tree = root.join("theirs");
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(&tree)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let s = crate::state::State::default();
+        let kept = |t: &Procs, pid: u32| keep_covers_for_automation(&s, t, "h", pid, Utc::now());
+        let them = [Leftover {
+            pid,
+            started: Procs::read().0[&pid].started,
+            command: "sleep".into(),
+        }];
+        let begun = std::time::Instant::now();
+        let grace = std::time::Duration::from_secs(30);
+        let by_id = stop_identified_guarded(&them, grace, &kept).await;
+        let in_tree = stop_guarded(&them, &tree.display().to_string(), grace, &kept).await;
+        let runs = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(runs && begun.elapsed() < grace);
+        for said in [by_id, in_tree] {
+            let said = said.unwrap_err();
+            assert!(said.contains(&format!("pid {pid}")), "{said}");
+        }
     }
 
     #[test]
