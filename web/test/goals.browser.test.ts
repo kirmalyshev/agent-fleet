@@ -51,7 +51,7 @@ for (const options of WIDTHS) {
   test(`by project and by lead at ${width} px: every goal, its lead and what is wrong`, () =>
     open('#tab=goals&token=good', options, async tab => {
       await widen(tab);
-      await tab.getByText('5 things wait for you, 1 goal does not move, 2 have no lead, 2 new goals.').waitFor();
+      await tab.getByText('12 goals: 6 move, 4 wait for you, 2 stuck.').waitFor();
       for (const words of [WORDS, 'has not confirmed your last change yet', 'Nobody yet', 'Gone for 6h', 'Start it?']) await tab.getByText(words).first().waitFor();
       assert.equal(await tab.getByText('not checked against your change', {exact: false}).count(), 0);
       await fits(tab);
@@ -512,13 +512,13 @@ test('Back gives the row the focus; coming to Goals from another tab takes none'
     await tab.getByRole('link', {name: /^Tree\b/}).click();
     await tab.getByRole('heading', {level: 1, name: 'Tree'}).waitFor();
     await tab.getByRole('link', {name: /^Goals\b/}).click();
-    await tab.getByText('5 things wait for you').waitFor();
+    await tab.getByText('12 goals: 6 move, 4 wait for you, 2 stuck.').waitFor();
     assert.notEqual(await tab.evaluate(() => document.activeElement?.getAttribute('href')), `#goals/${CHECKOUT}`);
   }));
 
 test('a goal the hub does not have says so', () =>
   open('#tab=goals&token=good', COMPUTER, async tab => {
-    await tab.getByText('5 things wait for you').waitFor();
+    await tab.getByText('12 goals: 6 move, 4 wait for you, 2 stuck.').waitFor();
     await tab.evaluate(() => void (location.hash = 'goals/goal:not-there'));
     await tab.getByRole('heading', {name: 'There is no such goal'}).waitFor();
   }, /404/));
@@ -576,7 +576,7 @@ test('the Goals file is asked for when a goal can be shown, and a failure says s
     await tab.getByText('Goals did not load. Trying again.').waitFor();
     isDown = false;
     await tab.clock.runFor(4000);
-    await tab.getByText('5 things wait for you').waitFor();
+    await tab.getByText('12 goals: 6 move, 4 wait for you, 2 stuck.').waitFor();
   }, /500/);
 });
 
