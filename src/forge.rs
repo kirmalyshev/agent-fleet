@@ -201,11 +201,6 @@ pub async fn runs_started_by(
     github::runs_started_by(gh, repo, branch, event, fields, limit).await
 }
 
-/// The CI runs a push of `commit` started.
-pub async fn push_runs(gh: &str, repo: &str, commit: &str) -> Result<Vec<serde_json::Value>> {
-    github::push_runs(gh, repo, commit).await
-}
-
 /// GitHub's time now, and how many REST calls are left this hour, from the headers of a real answer
 /// about `repo`. It costs one call: `rate_limit` costs none and gives another count, which said
 /// 4,999 left in the second a call was refused with none left.
