@@ -43,7 +43,7 @@ test('arrows go by name, everything else as typed, and a paste as a paste', () =
 
 test('the token goes in the subprotocol and never in the address', () => {
   assert.deepEqual(protocols('a1'), ['agent-fleet.pane', 'token.6131']);
-  assert.equal(paneUrl({protocol: 'https:', host: 'board'}, 'agent:h/s/a'), 'wss://board/board/pane?agent=agent%3Ah%2Fs%2Fa');
+  assert.equal(paneUrl({protocol: 'https:', host: 'board'}, 'agent:h/s/a', 'e+1'), 'wss://board/board/pane?agent=agent%3Ah%2Fs%2Fa&life=e%2B1');
 });
 
 test('a frame is read, and a gone pane stays said after its socket closes', () => {
