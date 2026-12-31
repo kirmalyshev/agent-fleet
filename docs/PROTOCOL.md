@@ -3248,7 +3248,9 @@ the host re-reads it each minute.
 - `[sweep] left` (the same committed file; else `.agent-fleet/left.sh`; #1891): run after the
   daily `clean`, proven and bounded the same way. It only lists, one thing a stdout line.
   The host judges each daily run for three reasons (`fails`, `leftovers`, `missing`), each with
-  its own state in `sweep-last.json`: absent, `suspect` (one bad day), `asked{good}`. The second
+  its own state in `sweep-last.json`: absent, `suspect` (one bad day), `asked{good}`. A repository
+  with a `retire` and no `clean` is judged `leftovers` by what `left` lists (#3183; its card says
+  things stay there that belong to no worktree), and `missing` is then never raised for it. The second
   bad day in a row raises `ask.raised` with `cause` `cleanup:<reason>:<owner/repo>@<host>`,
   `not_urgent`, at most one open a repository; the seventh good day withdraws it. A run that was
   skipped, or a failed `left`, moves nothing.

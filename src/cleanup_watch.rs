@@ -11,7 +11,8 @@ pub const NAMED: usize = 20;
 pub enum Reason {
     /// `clean` exits non-zero, times out or cannot start.
     Fails,
-    /// `clean` succeeded and `left` still lists something.
+    /// `clean` succeeded and `left` still lists something; or there is a `retire` and no `clean`,
+    /// and `left` lists something (#3183).
     Leftovers,
     /// No `clean` and no `retire`, and something shows it is needed.
     Missing,
@@ -109,6 +110,8 @@ pub fn verdict(reason: Reason, seen: &Seen) -> Option<bool> {
         (Reason::Fails, clean) => Some(matches!(clean, Clean::Failed(_))),
         (Reason::Leftovers, Clean::Ok) => listed,
         (Reason::Leftovers, Clean::Failed(_)) => None,
+        // No `clean` but a `retire`: what `left` lists stays behind for good, so it is told (#3183).
+        (Reason::Leftovers, Clean::None) if seen.has_retire => listed,
         (Reason::Leftovers, Clean::None) => Some(false),
         (Reason::Missing, Clean::None) if !seen.has_retire => {
             if !seen.unreadable.is_empty() {
@@ -161,10 +164,14 @@ pub struct Card {
 
 pub fn card(reason: Reason, seen: &Seen, host: &str) -> Card {
     let repo = &seen.repo;
-    let (what, why) = match reason {
-        Reason::Fails => ("its cleanup fails", RAN),
-        Reason::Leftovers => ("its cleanup leaves things behind", RAN),
-        Reason::Missing => (
+    let (what, why) = match (reason, &seen.clean) {
+        (Reason::Fails, _) => ("its cleanup fails", RAN),
+        (Reason::Leftovers, Clean::None) => (
+            "things stay there that belong to no worktree",
+            "The fleet looked at what stays behind.",
+        ),
+        (Reason::Leftovers, _) => ("its cleanup leaves things behind", RAN),
+        (Reason::Missing, _) => (
             "the fleet uses no cleanup command there, and things stay",
             "The fleet looked at what stays behind.",
         ),
@@ -244,7 +251,21 @@ mod tests {
             of(&seen(Clean::None, some(), false)),
             [Some(false), Some(false), Some(true)]
         );
-        assert_eq!(of(&seen(Clean::None, some(), true))[2], Some(false));
+        assert_eq!(
+            of(&seen(Clean::None, some(), true)),
+            [Some(false), Some(true), Some(false)],
+            "a retire and no clean: what stays behind is a leftover"
+        );
+        assert_eq!(
+            of(&seen(Clean::None, Left::None, true)),
+            [Some(false); 3],
+            "a retire and no clean, nothing listed"
+        );
+        assert_eq!(
+            of(&seen(Clean::None, Left::Unknown, true)),
+            [Some(false), None, Some(false)],
+            "a retire and no clean, left unknown"
+        );
         assert_eq!(
             of(&seen(Clean::Ok, some(), false)),
             [Some(false), Some(true), Some(false)]
@@ -283,6 +304,21 @@ mod tests {
             question.starts_with("o/r on h: its cleanup leaves"),
             "{question}"
         );
+        let kept = card(
+            Reason::Leftovers,
+            &Seen {
+                clean: Clean::None,
+                ..seen.clone()
+            },
+            "h",
+        );
+        assert!(
+            kept.question
+                .starts_with("o/r on h: things stay there that belong to no worktree."),
+            "{}",
+            kept.question
+        );
+        assert_ne!(kept.why, RAN, "no cleanup ran there");
         assert!(context.contains("left: - db_0") && context.contains("and 5 more"));
         assert!(context.contains("agent-fleet repo sample o/r --yes"));
         let cause = cause(Reason::Leftovers, "o/r", "h");
