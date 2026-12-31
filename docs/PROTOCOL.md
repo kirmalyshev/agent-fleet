@@ -3795,9 +3795,13 @@ have been written), the old pane holds no program, the records say that the old 
 (`ended::ask`), no earlier one is noted as not proved ended, the seat is in a pane, and nothing runs
 in what an earlier try made. What cannot be told is a no. A yes begins a try: `Rotating` as the next attempt, owned by
 the host's own process, 8 minutes at most. It types nothing into the old pane, where a person's
-words may stand: it makes a workspace of its own in `[coordinator] cwd`, else where the old pane's shell stands,
+words may stand: it makes a workspace of its own in `[coordinator] cwd`, else in the folder of the
+start record, else where the old pane's shell stands,
 asks everything once more, and starts the session there with the rotation's prompt and the
-handover, whose age is said. A try that fails, panics or outlives its host goes back to `Vacant`
+handover, whose age is said. It is done only when the record has a new session of the coordinator;
+the time does not run while the hub is away, and a program that is gone before it is a failed try. A start by hand
+is seen by its start record, written before the program starts: it holds the host's own for 5
+minutes, and the command gives way to a try that has begun. A try that fails, panics or outlives its host goes back to `Vacant`
 and closes the workspace it made once nothing runs in it; the next one comes after 1, 2, 5 and then
 every 10 minutes. Out of `Vacant` leads only a coordinator that is up, anywhere, or the old session brought
 back in its pane before its end was written. While the hub does not answer nothing is started and

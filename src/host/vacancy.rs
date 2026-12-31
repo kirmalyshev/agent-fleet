@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 
 use super::Host;
@@ -25,6 +25,10 @@ pub(super) use card::is_ours;
 
 /// The longest one try takes. A start that never answers ends here, back in the vacancy.
 const TRY_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 8 * 60 });
+/// How long the note of a start by hand counts: the hub hears of it only in its first turn.
+const BY_HAND: TimeDelta = TimeDelta::minutes(5);
+/// Between two looks at whether the new one is on the record.
+const RECORD_POLL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
 /// The longest one look takes.
 const LOOK_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 45 });
 /// What herdr is given to see the new program.
@@ -47,6 +51,14 @@ enum Found {
     Go,
 }
 
+/// A program that herdr shows, started in a try.
+struct Up {
+    pane: String,
+    kind: String,
+    args: Vec<String>,
+    folder: PathBuf,
+}
+
 /// What a pane holds, as herdr says.
 enum Holds {
     Agent(Option<String>),
@@ -54,6 +66,10 @@ enum Holds {
     /// There is no such pane.
     Gone,
     Unknown(String),
+}
+
+fn letters(reason: &str) -> String {
+    reason.chars().filter(|c| !c.is_ascii_digit()).collect()
 }
 
 /// The coordinators up by the hub's state, but for `lost`, `(agent, session)`: its end may never
@@ -159,7 +175,8 @@ impl Host {
                 };
                 self.vacancy_move(dir, back).await;
             }
-            Found::Stands(words, reason) if reason != vacancy.reason => {
+            // Not for a number alone: an error may carry another one each minute.
+            Found::Stands(words, reason) if letters(&reason) != letters(&vacancy.reason) => {
                 eprintln!("agent-fleet host: no coordinator is started: {reason}");
                 let held = Move::Held {
                     attempt,
@@ -314,7 +331,7 @@ impl Host {
             .spawns
             .values()
             .any(|sp| sp.request.level == Some(Level::RootCoordinator) && s.spawn_pending(sp, now));
-        if asked || self.comeback_starting(&v.agent) {
+        if asked || self.comeback_starting(&v.agent) || self.started_by_hand(v, now) {
             return Found::Stands(
                 "another start of one is under way",
                 "another start of a coordinator is under way".into(),
@@ -462,16 +479,32 @@ impl Host {
     }
 
     async fn vacancy_try(&self, dir: &Path, attempt: u32, session: &str, v: &Vacancy) {
+        let begun = tokio::time::Instant::now();
         let start = self.vacancy_start(dir, attempt, session, v);
-        let done = tokio::time::timeout(TRY_LIMIT, start).await;
+        let done = match tokio::time::timeout(TRY_LIMIT, start).await {
+            Ok(Ok(up)) => {
+                let left = TRY_LIMIT.saturating_sub(begun.elapsed());
+                self.vacancy_recorded(session, v, &up.pane, left)
+                    .await
+                    .map(|()| up)
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(anyhow::anyhow!("the start got no answer in time")),
+        };
         let e = match done {
-            Ok(Ok(pane)) => {
-                eprintln!("agent-fleet host: a new coordinator started in {pane}");
-                self.vacancy_tell(v, &pane).await;
+            Ok(up) => {
+                let data = &self.cfg.data_dir;
+                crate::starts::coordinator(data, &v.agent, &up.kind, &up.args, &up.folder);
+                // Else the look at the dead try finds it up and ends the vacancy.
+                if let Err(e) = rotate::finish_rotation(dir, attempt, session).await {
+                    eprintln!("agent-fleet host: write down the new coordinator: {e:#}");
+                }
+                rotate::mark_handover_read(dir);
+                eprintln!("agent-fleet host: a new coordinator runs in {}", up.pane);
+                self.vacancy_tell(v, &up.pane).await;
                 return;
             }
-            Ok(Err(e)) => e,
-            Err(_) => anyhow::anyhow!("the start got no answer in time"),
+            Err(e) => e,
         };
         let reason = format!("{e:#}");
         eprintln!("agent-fleet host: the start of a new coordinator failed: {reason}");
@@ -493,14 +526,55 @@ impl Host {
         self.vacancy_card(dir).await;
     }
 
-    /// The start itself; the pane it runs in.
+    /// Waits until the record has a new session of the coordinator: a program that is seen may
+    /// still end at once, not signed in or refusing an option. While the hub is away the time does not run:
+    /// that alone is no failure. A program that is gone is one at any time.
+    async fn vacancy_recorded(
+        &self,
+        session: &str,
+        v: &Vacancy,
+        pane: &str,
+        mut left: Duration,
+    ) -> Result<()> {
+        loop {
+            let view = self.view()?;
+            if !roots(&view.state, Some((&v.agent, session))).is_empty() {
+                return Ok(());
+            }
+            let gone = matches!(self.pane_holds(pane).await, Holds::Gone);
+            if gone || program_missing(&self.cfg.mux, pane).await {
+                bail!("the new session ended before it was on the fleet's record");
+            }
+            if left.is_zero() {
+                bail!("the new session did not come on the fleet's record in time");
+            }
+            tokio::time::sleep(RECORD_POLL).await;
+            if self.following_hub() {
+                left = left.saturating_sub(RECORD_POLL);
+            }
+        }
+    }
+
+    /// Whether a person started one a moment ago: the command notes it before it starts it. The
+    /// host notes its own only once it is on the record.
+    fn started_by_hand(&self, v: &Vacancy, now: DateTime<Utc>) -> bool {
+        let by_command = format!("agent:{}/{}/{COORDINATOR}", self.cfg.host, self.cfg.session);
+        [v.agent.as_str(), &by_command].iter().any(|id| {
+            let crate::starts::Read::Found(r) = crate::starts::read(&self.cfg.data_dir, id) else {
+                return false;
+            };
+            r.at.is_some_and(|at| at > v.since && now - at < BY_HAND)
+        })
+    }
+
+    /// The start itself.
     async fn vacancy_start(
         &self,
         dir: &Path,
         attempt: u32,
         session: &str,
         v: &Vacancy,
-    ) -> Result<String> {
+    ) -> Result<Up> {
         let mux = &self.cfg.mux;
         // One written since is the newer word.
         let written = std::fs::read_to_string(rotate::handover_path(dir)).unwrap_or_default();
@@ -571,23 +645,28 @@ impl Host {
             bail!(crate::pane_shell::not_started(mux, &pane).await);
         }
         rotate::named(mux, &pane, &ready.name).await?;
-        crate::starts::coordinator(&self.cfg.data_dir, &v.agent, &ready.kind, args, &folder);
-        rotate::finish_rotation(dir, attempt, session).await?;
-        rotate::mark_handover_read(dir);
-        Ok(pane)
+        Ok(Up {
+            pane,
+            args: args.to_vec(),
+            kind: ready.kind,
+            folder,
+        })
     }
 
-    /// Where the old one stood: its pane's shell, else its start record.
+    /// Where the old one was started, else where its pane's shell stands: a person may have gone
+    /// elsewhere in it since.
     async fn vacancy_folder(&self, v: &Vacancy) -> Result<PathBuf> {
+        if let crate::starts::Read::Found(r) = crate::starts::read(&self.cfg.data_dir, &v.agent)
+            && !r.folder.is_empty()
+        {
+            return Ok(r.folder.into());
+        }
         if let Ok(Some(shell)) = ended::shell_of(&self.cfg.mux, &v.pane).await
             && let Some(at) = crate::platform::cwd(shell)
         {
             return Ok(at.into());
         }
-        match crate::starts::read(&self.cfg.data_dir, &v.agent) {
-            crate::starts::Read::Found(r) => Ok(r.folder.into()),
-            _ => bail!("where the old coordinator stood is not known: set [coordinator] cwd"),
-        }
+        bail!("where the old coordinator stood is not known: set [coordinator] cwd")
     }
 
     async fn vacancy_tell(&self, v: &Vacancy, pane: &str) {
@@ -613,7 +692,6 @@ pub(super) mod tests {
     use crate::event::{Actor, ActorKind, Body, Envelope};
     use crate::host::tests::{FakeHerdr, FakeStart, coordinator_role, fake_host_cfg};
     use crate::rotate::{read_rotation, rotation_path, update_rotation};
-    use chrono::TimeDelta;
 
     const DEAD_PID: u32 = 999_999_999;
     pub const ROOT: &str = "agent:h/s/a";
@@ -624,6 +702,8 @@ pub(super) mod tests {
         pub fake: Arc<FakeHerdr>,
         pub cfg: PathBuf,
         pub session: String,
+        /// The new program never comes on the record.
+        unrecorded: std::sync::Mutex<bool>,
         dir: tempfile::TempDir,
     }
 
@@ -677,6 +757,7 @@ pub(super) mod tests {
                 fake,
                 cfg,
                 session,
+                unrecorded: Default::default(),
                 dir,
             }
         }
@@ -744,7 +825,24 @@ pub(super) mod tests {
         /// One pass of the minute, and the end of the try it began.
         pub async fn pass(&self) {
             self.host.rotate_once(&mut false).await;
-            drop(self.host.vacancy_try.lock().await);
+            self.tried().await;
+        }
+
+        /// Waits for the end of a try. A program that stays comes on the record.
+        async fn tried(&self) {
+            let mut noted = false;
+            while self.host.vacancy_try.try_lock().is_err() {
+                let started = *self.fake.start.lock().unwrap() != FakeStart::Fleeting;
+                let rooms = self.fake.rooms.lock().unwrap().clone();
+                if let Some((pane, _)) = rooms.iter().find(|(_, runs)| **runs && started)
+                    && !noted
+                    && !*self.unrecorded.lock().unwrap()
+                {
+                    self.root_up(ROOT, "h", pane);
+                    noted = true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
 
         pub async fn now(&self) -> Rotation {
@@ -756,6 +854,15 @@ pub(super) mod tests {
                 Rotation::Vacant { vacancy, .. } => *vacancy,
                 other => panic!("not vacant: {other:?}"),
             }
+        }
+
+        /// The vacancy began then.
+        fn since(&self, at: DateTime<Utc>) {
+            let path = rotation_path(&self.cfg);
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut file: serde_json::Value = serde_json::from_str(&text).unwrap();
+            file["vacant"]["vacancy"]["since"] = json!(at);
+            std::fs::write(&path, file.to_string()).unwrap();
         }
 
         /// The next try is due now.
@@ -815,6 +922,87 @@ pub(super) mod tests {
         assert_eq!(rig.starts(), 1);
     }
 
+    /// The program is seen and gone again: not signed in, a refused option.
+    #[tokio::test]
+    async fn one_that_ends_before_it_is_on_the_record_does_not_end_the_vacancy() {
+        let rig = Rig::vacant(false).await;
+        *rig.fake.start.lock().unwrap() = FakeStart::Fleeting;
+        rig.pass().await;
+        let v = rig.vacancy().await;
+        assert!(v.reason.contains("ended before it was on"), "{}", v.reason);
+        assert_eq!((v.tries, rig.starts(), rig.rooms()), (1, 1, 0));
+        *rig.fake.start.lock().unwrap() = FakeStart::Works;
+        rig.hurry();
+        rig.pass().await;
+        assert!(matches!(rig.now().await, Rotation::Done { attempt: 3, .. }));
+    }
+
+    /// It runs and says nothing, at a question perhaps: no second one beside it.
+    #[tokio::test]
+    async fn one_that_never_comes_on_the_record_stays_and_gets_no_second_beside_it() {
+        let rig = Rig::vacant(false).await;
+        *rig.unrecorded.lock().unwrap() = true;
+        // The hub away: no failure by that alone.
+        rig.host.rotate_once(&mut false).await;
+        while rig.starts() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        rig.host.pretend_hub(false);
+        tokio::time::sleep(TRY_LIMIT + Duration::from_secs(1)).await;
+        assert!(matches!(rig.now().await, Rotation::Rotating { .. }));
+        rig.host.pretend_hub(true);
+        rig.tried().await;
+        let v = rig.vacancy().await;
+        assert!(v.reason.contains("in time") && v.made.is_some(), "{v:?}");
+        rig.hurry();
+        rig.pass().await;
+        assert_eq!((rig.starts(), rig.rooms()), (1, 1));
+        // It comes up after all.
+        rig.root_up(ROOT, "h", "n1:p1");
+        rig.pass().await;
+        assert!(matches!(rig.now().await, Rotation::Idle { .. }));
+    }
+
+    /// The hub hears of a start by hand only in its first turn; its note is there before it.
+    #[tokio::test]
+    async fn a_start_by_hand_a_moment_ago_holds_the_hosts_own() {
+        let rig = Rig::vacant(false).await;
+        let id = "agent:h/s/coordinator";
+        let folder = rig.dir.path();
+        crate::starts::coordinator(rig.dir.path(), id, "claude", &[], folder);
+        rig.pass().await;
+        assert_eq!(rig.starts(), 0);
+        assert!(rig.vacancy().await.reason.contains("another start"));
+        let crate::starts::Read::Found(mut note) = crate::starts::read(rig.dir.path(), id) else {
+            panic!("no note");
+        };
+        // The vacancy is older than the note in both.
+        rig.since(Utc::now() - TimeDelta::minutes(10));
+        note.at = Some(Utc::now() - TimeDelta::minutes(6));
+        crate::starts::save(rig.dir.path(), &note);
+        rig.pass().await;
+        assert_eq!(rig.starts(), 1, "nobody came up");
+    }
+
+    #[tokio::test]
+    async fn the_folder_is_where_it_was_started_not_where_its_shell_went() {
+        let rig = Rig::vacant(false).await;
+        std::fs::write(rig.cfg.join("fleet.toml"), "").unwrap();
+        let own: u64 = std::process::id().into();
+        rig.fake
+            .shell_pids
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), own);
+        let v = rig.vacancy().await;
+        let shell = crate::platform::cwd(std::process::id()).map(PathBuf::from);
+        let found = rig.host.vacancy_folder(&v).await;
+        assert_eq!(found.ok(), shell, "no record: the shell's");
+        crate::starts::coordinator(rig.dir.path(), ROOT, "claude", &[], rig.dir.path());
+        let found = rig.host.vacancy_folder(&v).await.unwrap();
+        assert_eq!(found, rig.dir.path());
+    }
+
     /// The words of the tell: what was sent while there was none is the new one's to read.
     #[tokio::test]
     async fn what_was_sent_while_there_was_none_reaches_the_new_one() {
@@ -824,7 +1012,6 @@ pub(super) mod tests {
             rig.add(Known::MsgSent(serde_json::from_value(sent).unwrap()));
         }
         rig.pass().await;
-        rig.root_up(ROOT, "h", "n1:p1");
         let view = rig.host.view().unwrap();
         let unread = view.state.unread_for(ROOT, Utc::now());
         let asked = unread.iter().filter(|(_, m)| m.text == "may I?");

@@ -4763,6 +4763,8 @@ pub(crate) mod tests {
         Silent,
         /// The old pane still has the name, until it is taken away.
         Named,
+        /// It works, and the program is gone again after the first look at it.
+        Fleeting,
     }
 
     impl FakeHerdr {
@@ -4809,7 +4811,7 @@ pub(crate) mod tests {
                         FakeStart::Named if self.freed.lock().unwrap().is_empty() => {
                             return Some(Err("agent_name_taken"));
                         }
-                        FakeStart::Works | FakeStart::Named => {
+                        FakeStart::Works | FakeStart::Named | FakeStart::Fleeting => {
                             rooms.insert(pane, true);
                             Ok(json!({}))
                         }
@@ -4829,6 +4831,9 @@ pub(crate) mod tests {
                         }
                         "pane.process_info" => {
                             let front = if runs { 999_999_998 } else { 999_999_997 };
+                            if *self.start.lock().unwrap() == FakeStart::Fleeting {
+                                rooms.insert(pane, false);
+                            }
                             Ok(json!({ "process_info": { "shell_pid": 999_999_997,
                                 "foreground_process_group_id": front } }))
                         }

@@ -303,13 +303,17 @@ mod tests {
             assert_eq!((open.len(), all), (1, 1));
             rig.hurry();
         }
-        let (open, _) = rig.cards();
+        // One that starts and ends at once is no end of it.
+        *rig.fake.start.lock().unwrap() = FakeStart::Fleeting;
+        rig.pass().await;
+        rig.hurry();
+        let (open, all) = rig.cards();
+        assert_eq!((open.len(), all), (1, 1));
         let why = open[0].context.clone().unwrap();
         assert_eq!(why, "Why it did not start: its start failed.");
         *rig.fake.start.lock().unwrap() = FakeStart::Works;
         rig.pass().await;
-        assert_eq!(rig.cards().0.len(), 1, "until it is on the record");
-        rig.root_up(ROOT, "h", "n5:p1");
+        assert_eq!(rig.cards().0.len(), 1, "until the pass that sees it");
         rig.pass().await;
         assert_eq!(rig.cards().0.len(), 0);
     }
