@@ -553,7 +553,26 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
       early();
       // A page that did not say is asked about.
       const go = await driver.$(isIos ? button('== "Go"') : 'android=new UiSelector().textMatches("(?i)go")');
-      if (await go.waitForDisplayed({timeout: 2000}).catch(() => false)) await go.click();
+      // Once the list is there, no question is waited for: the look ends then, not after 2 s.
+      const listShown = async () => {
+        await inWeb();
+        try {
+          return await page(`return document.getElementById('home')?.hidden === false`).catch(() => false);
+        } finally {
+          await driver.switchContext('NATIVE_APP');
+        }
+      };
+      const deadline = Date.now() + 2000;
+      let asked = false;
+      for (;;) {
+        if (await go.isDisplayed().catch(() => false)) {
+          asked = true;
+          break;
+        }
+        if (Date.now() >= deadline || (await listShown())) break;
+        await sleep(200);
+      }
+      if (asked) await go.click();
     } finally {
       await inWeb();
     }
