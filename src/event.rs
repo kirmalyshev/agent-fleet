@@ -1671,6 +1671,12 @@ impl ForgeTitle {
     pub fn for_page(&self) -> &str {
         &self.0
     }
+
+    /// The words, only to rank work by: no word of them may come out again.
+    /// `tests/forge_title.rs` holds its callers.
+    pub fn for_ranking(&self) -> &str {
+        &self.0
+    }
 }
 
 impl From<String> for ForgeTitle {

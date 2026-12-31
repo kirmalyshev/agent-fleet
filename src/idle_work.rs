@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_id::short;
-use crate::event::{AgentState, Level};
+use crate::event::{AgentState, ForgeTitle, Level};
 use crate::issue_list::List;
 use crate::lead_advice::{Lead, OLD};
 use crate::pr_lifecycle::{PrLifecycle, VerdictState};
@@ -36,6 +36,8 @@ const MANY: usize = 3;
 const LONG: Duration = Duration::minutes(60);
 /// A ring names this many pieces of work.
 const NAMED: usize = 3;
+/// Why an issue is named before others: not which of its words fit, they are a stranger's.
+const FITS: &str = "it fits what this lead works on";
 
 /// Why an agent that does not work rests: the first that fits, in this order. Worked out from
 /// the state, never stored.
@@ -147,9 +149,19 @@ pub struct Piece {
     pub task: String,
     /// What a person calls it: `owner/name#n`, or the task.
     pub name: String,
-    pub title: String,
-    /// Why this one; `None` where only its date speaks for it.
+    /// For the board alone: of an issue it is a stranger's words.
+    pub title: ForgeTitle,
+    /// The title a ring may quote: that of a task somebody in the fleet named.
+    pub said: Option<String>,
+    /// Why this one, with no word of an issue's title; `None` where only its date speaks for it.
     pub why: Option<String>,
+}
+
+/// Whether the title of task `id` may be a forge's words: then it is named by its number too. Any
+/// link counts: `state::record_of` knows those of GitHub alone, and none with a word behind the
+/// number.
+fn from_issue(id: &str, t: &crate::state::Task) -> bool {
+    t.url.is_some() || crate::state::issue_of(id).is_some()
 }
 
 /// What the pass over the red gates found a moment ago, which the state may not say yet.
@@ -207,14 +219,23 @@ impl<'a> Work<'a> {
     pub fn of(&self, l: &Lead) -> Vec<Piece> {
         let mut out: Vec<Piece> = crate::lead_advice::ranked(self.s, l, &self.tasks)
             .into_iter()
-            .map(|o| Piece {
-                name: o.task.clone(),
-                why: match self.gates.green.get(&o.task) {
-                    Some(sha) => Some(format!("the gate is already green again at {sha}")),
-                    None => o.why,
-                },
-                task: o.task,
-                title: o.title,
+            .map(|o| {
+                let task = self.s.tasks.get(&o.task);
+                let strange = task.is_none_or(|t| from_issue(&o.task, t));
+                let why = match strange {
+                    false => o.why,
+                    true => o.on_goal.or(o.why.map(|_| FITS.to_string())),
+                };
+                Piece {
+                    name: o.task.clone(),
+                    why: match self.gates.green.get(&o.task) {
+                        Some(sha) => Some(format!("the gate is already green again at {sha}")),
+                        None => why,
+                    },
+                    task: o.task,
+                    said: (!strange).then(|| o.title.clone()),
+                    title: o.title.into(),
+                }
             })
             .collect();
         let mut issues: Vec<_> = (self.issues.iter())
@@ -222,7 +243,9 @@ impl<'a> Work<'a> {
             .filter_map(|(repo, n)| Some((*repo, *n, self.list.repos[*repo].open.get(n)?)))
             .map(|(repo, n, i)| {
                 let one = std::slice::from_ref(l);
-                let fit = crate::lead_advice::for_work(self.s, one, Some(repo), &i.title).pop();
+                let mut fit =
+                    crate::lead_advice::for_work(self.s, one, Some(repo), i.title.for_ranking());
+                let fit = fit.pop();
                 (fit, i.created, repo, n, &i.title)
             })
             .collect();
@@ -234,7 +257,8 @@ impl<'a> Work<'a> {
             task: crate::state::task_id(repo, n),
             name: format!("{repo}#{n}"),
             title: title.clone(),
-            why: fit.map(|f| f.why.join("; ")),
+            said: None,
+            why: fit.map(|_| FITS.to_string()),
         }));
         out
     }
@@ -525,7 +549,8 @@ fn piece_text(p: &Piece) -> String {
         true => String::new(),
         false => format!(", as {}", p.task),
     };
-    format!("{}{task} \"{}\" ({why})", p.name, p.title)
+    let said = (p.said.as_ref()).map_or(String::new(), |t| format!(" \"{t}\""));
+    format!("{}{task}{said} ({why})", p.name)
 }
 
 /// The accounts the agents run on, as `State.quotas` keys them.

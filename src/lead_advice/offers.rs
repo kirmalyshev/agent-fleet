@@ -161,6 +161,8 @@ pub(crate) struct Ranked {
     pub title: String,
     /// `None`: only its date speaks for it.
     pub why: Option<String>,
+    /// The part of `why` that has nothing of the title: its goal.
+    pub on_goal: Option<String>,
     goal_no: Option<usize>,
 }
 
@@ -201,15 +203,14 @@ pub(crate) fn ranked(s: &State, l: &Lead, tasks: &[(&str, &Task)]) -> Vec<Ranked
                 fit.as_ref().map(|f| (f.0, f.1)),
                 moved(t),
             );
-            let mut why: Vec<String> = goal
-                .map(|g| format!("on goal \"{}\"", g.words.text))
-                .into_iter()
-                .collect();
+            let on_goal = goal.map(|g| format!("on goal \"{}\"", g.words.text));
+            let mut why: Vec<String> = on_goal.clone().into_iter().collect();
             why.extend(fit.map(|f| f.2));
             let one = Ranked {
                 task: id.to_string(),
                 title: t.title.clone(),
                 why: (!why.is_empty()).then(|| why.join("; ")),
+                on_goal,
                 goal_no: place.map(|p| p.1),
             };
             (key, one)

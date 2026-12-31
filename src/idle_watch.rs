@@ -313,7 +313,9 @@ mod tests {
         assert_eq!(told.len(), 1, "{told:?}");
         assert_eq!(told[0].0, LEAD);
         assert!(
-            told[0].1.contains("o/r#7, as task:r/7 \"the piece\""),
+            told[0]
+                .1
+                .contains("Nobody has: o/r#7, as task:r/7 (by date alone)."),
             "{told:?}"
         );
     }

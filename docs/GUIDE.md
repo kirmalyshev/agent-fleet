@@ -3346,6 +3346,10 @@ nobody, that no open pull request names (`Closes`, `Fixes`, `Refs`) and that som
 14 days: what matches the lead's areas first, then the newest, which the ring marks `by date alone`.
 Only repositories in which a lead had an agent's worktree within 7 days count.
 
+On a public repository anybody may open an issue, so a ring and `doctor` name one by its number
+and never by its title: not the title, and not which of its words fit a lead (`it fits what this
+lead works on`). A task of an issue is named by its number too, and so is one with a link.
+
 **To keep a piece from being named**, park it: `agent-fleet task add <task> --queued`, then
 `agent-fleet block <task> "<why>" --until "<when>"`. A word in a tell is not read.
 
