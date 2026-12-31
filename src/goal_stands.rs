@@ -416,14 +416,20 @@ fn preparing(s: &State, g: &Goal, now: DateTime<Utc>) -> (Preparing, Option<Date
     let Some(r) = rests(s, &agent, now) else {
         return (Preparing::Works, s.agents.get(&agent).map(|a| a.since));
     };
-    // Owing a task, holding none or able to take more says nothing of why no question is there.
-    let silent = r.why.unexplained() || matches!(r.why, RestWhy::Ended | RestWhy::OwesTask);
+    // Owing a task, holding none, able to take more or just told says nothing of why no question
+    // is there: a new goal's lead has just been told of it.
+    let silent =
+        r.why.unexplained() || matches!(r.why, RestWhy::Ended | RestWhy::OwesTask | RestWhy::Told);
+    let since = match r.why {
+        RestWhy::Told => s.agents.get(&agent).map(|a| a.since),
+        _ => r.since,
+    };
     let lead = match r.why {
-        _ if silent && r.since.is_some_and(|at| now - at < LONG) => Preparing::Between,
+        _ if silent && since.is_some_and(|at| now - at < LONG) => Preparing::Between,
         _ if silent => Preparing::Silent { agent },
         rest => Preparing::Rests { agent, rest },
     };
-    (lead, r.since)
+    (lead, since)
 }
 
 /// The coordinator, an agent in a lead's role, or the lead of a goal.
