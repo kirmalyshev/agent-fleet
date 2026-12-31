@@ -788,6 +788,48 @@ fn a_row_whose_lead_was_at_work_a_while_ago_says_who_and_when() {
     }
 }
 
+/// #3254: one that is no lead has ten minutes, and what it was told is said with its own time.
+#[test]
+fn a_row_whose_agent_was_told_something_says_so_until_it_has_not_answered() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.owned("task:p/1", "goal:a", WORKER);
+    for state in [AgentState::Working, AgentState::Done] {
+        let turn = Known::AgentState(AgentStateChanged {
+            agent: WORKER.into(),
+            state,
+            session: None,
+            bg_job: None,
+        });
+        l.say("host:h", turn, None);
+    }
+    let says = |l: &Log, line: &str, text: &str| {
+        let row = l.board()["rows"][0].clone();
+        assert_eq!(row["holds"]["text"], text, "{row}");
+        assert_eq!(row["holds"]["line"], line, "{row}");
+        let mark = if line == "moves" { "working" } else { "idle" };
+        assert_eq!(row["mark"], mark, "{row}");
+        row["holds"]["since"].is_string()
+    };
+    l.at += Duration::minutes(7);
+    assert!(!says(&l, "moves", "worker was at work 7 min ago"));
+    let tell = Known::MsgSent(crate::event::MsgSent {
+        to: WORKER.into(),
+        kind: "FYI".into(),
+        reference: "task:p/1".into(),
+        text: "look at it".into(),
+        closes: vec![],
+        group: None,
+        answer_by: None,
+    });
+    l.say(LEAD, tell, None);
+    l.at += Duration::minutes(3);
+    assert!(!says(&l, "moves", "worker was told something 3 min ago"));
+    l.at += Duration::minutes(7);
+    let after = "worker was told something and has not answered";
+    assert!(says(&l, "stuck", after), "with its time");
+}
+
 /// #3035: a paused goal is counted apart, and "In order" offers nothing of it, nor of one before
 /// the person's yes, as anybody's next.
 #[test]
