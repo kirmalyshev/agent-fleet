@@ -17,13 +17,19 @@ enum Manner {
     Refuse,
     /// Closes the first connection after message 3, and admits every later one as `Echo`.
     DropFirst,
+    /// Admits as `Echo`, but only after `SLOW`.
+    Slow,
     /// Admits, then sends a frame that does not decrypt.
     Garble,
 }
 
+const SLOW: Duration = Duration::from_millis(500);
+
 struct Stand {
     paired: Paired,
     dialled: Arc<AtomicUsize>,
+    /// The connections on which something came once it was admitted.
+    asked: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -40,11 +46,14 @@ async fn stand(manner: Manner) -> Stand {
     let address = listener.local_addr().unwrap().to_string();
     let dialled = Arc::new(AtomicUsize::new(0));
     let count = dialled.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let asking = asked.clone();
     let task = tokio::spawn(async move {
         loop {
             let (mut wire, _) = listener.accept().await.unwrap();
             let before = count.fetch_add(1, Ordering::SeqCst);
             let hub_private = hub_private.clone();
+            let asking = asking.clone();
             tokio::spawn(async move {
                 let mut noise = Builder::new(PATTERN.parse().unwrap())
                     .prologue(PROLOGUE)
@@ -64,6 +73,9 @@ async fn stand(manner: Manner) -> Stand {
                 if manner == Manner::Refuse || (manner == Manner::DropFirst && before == 0) {
                     return;
                 }
+                if manner == Manner::Slow {
+                    tokio::time::sleep(SLOW).await;
+                }
                 let noise = noise.into_stateless_transport_mode().unwrap();
                 let n = noise.write_message(0, &[], &mut out).unwrap();
                 send(&mut wire, &out[..n]).await.unwrap();
@@ -76,6 +88,9 @@ async fn stand(manner: Manner) -> Stand {
                 while let Ok(sealed) = receive(&mut wire, 65535).await {
                     let n = noise.read_message(got, &sealed, &mut clear).unwrap();
                     got += 1;
+                    if got == 1 {
+                        asking.fetch_add(1, Ordering::SeqCst);
+                    }
                     let m = noise.write_message(got, &clear[..n], &mut out).unwrap();
                     send(&mut wire, &out[..m]).await.unwrap();
                 }
@@ -90,6 +105,7 @@ async fn stand(manner: Manner) -> Stand {
             name: None,
         },
         dialled,
+        asked,
         task,
     }
 }
@@ -260,6 +276,32 @@ async fn one_handshake_cut_short_is_no_refusal() {
     let said = exactly(&mut wire, head.len()).await;
     assert_eq!(String::from_utf8_lossy(&said), head);
     assert_eq!(stand.dialled.load(Ordering::SeqCst), 2);
+    assert_eq!(stand.asked.load(Ordering::SeqCst), 1);
+}
+
+/// The page gives a press up while the hub is dialled, and the person presses again: were the
+/// first one carried after all, it would be sent twice.
+#[tokio::test]
+async fn a_request_given_up_while_the_hub_is_dialled_never_reaches_it() {
+    // Given up before the second dial, and while the hub is about to admit the first.
+    for manner in [Manner::DropFirst, Manner::Slow] {
+        let stand = stand(manner).await;
+        let f = forwarder(&stand).await;
+        // More than is read with the head: the end comes behind bytes that nobody has read.
+        let body = "x".repeat(8 * 1024);
+        let press = request(&f, "/board/answer", &cookie(&f)) + &body;
+        let mut wire = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
+        wire.write_all(press.as_bytes()).await.unwrap();
+        while stand.dialled.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(SLOW / 5).await;
+        drop(wire);
+        // Long enough for every dial there could be.
+        tokio::time::sleep(REFUSAL_PAUSE * 3 + SLOW).await;
+        assert_eq!(stand.dialled.load(Ordering::SeqCst), 1);
+        assert_eq!(stand.asked.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]
