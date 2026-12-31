@@ -138,6 +138,17 @@ pub struct Task {
     /// (#3172); gone once somebody claims it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The end of its newest blocker (#3185): `None` too in a state from before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freed: Option<Freed>,
+}
+
+/// A `blocker.resolved` of a task, and what had held it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Freed {
+    pub event: String,
+    pub at: DateTime<Utc>,
+    pub what: String,
 }
 
 /// A due time, the `task.due` that set it, and whom it has rung.
@@ -234,6 +245,9 @@ impl Serialize for Task {
         }
         if let Some(reason) = &self.reason {
             out.serialize_entry("reason", reason)?;
+        }
+        if let Some(freed) = &self.freed {
+            out.serialize_entry("freed", freed)?;
         }
         out.serialize_entry("state", &self.state())?;
         out.end()
@@ -349,6 +363,8 @@ struct TaskJson {
     let_go: Option<String>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    freed: Option<Freed>,
 }
 
 impl<'de> Deserialize<'de> for Task {
@@ -380,6 +396,7 @@ impl<'de> Deserialize<'de> for Task {
             due: t.due,
             let_go: t.let_go,
             reason: t.reason,
+            freed: t.freed,
         })
     }
 }
@@ -582,6 +599,7 @@ pub(crate) fn task_for_test(
         due: None,
         let_go: None,
         reason: None,
+        freed: None,
     }
 }
 
@@ -634,16 +652,15 @@ const WAIT_GRACE: chrono::Duration = chrono::Duration::minutes(2);
 /// and gives it away seconds later, and in between it is nobody's news.
 const UNOWNED_GRACE: chrono::Duration = chrono::Duration::minutes(2);
 
+/// Under a text that names a task by its id alone.
+pub const WHERE_TO_LOOK: &str = "What one is about: agent-fleet task show <task>";
+
 /// The start of the `WAKE` that tells an idle coordinator which tasks it can act on (#1779).
 pub const IDLE_WITH: &str = "idle with ";
 
 /// The 3 oldest of `tasks` by title, then how many more: one line, to type into a pane.
 pub fn named_tasks(tasks: &[(&str, &Task)]) -> String {
-    let shown: Vec<_> = tasks
-        .iter()
-        .take(3)
-        .map(|(_, t)| t.title.as_str())
-        .collect();
+    let shown: Vec<_> = tasks.iter().take(3).map(|(id, t)| t.said(id)).collect();
     match tasks.len().saturating_sub(3) {
         0 => shown.join("; "),
         more => format!("{} and {more} more", shown.join("; ")),
@@ -735,7 +752,7 @@ impl State {
             let mut text = format!(
                 "due since {}: {}",
                 due.at.format("%Y-%m-%dT%H:%MZ"),
-                t.title
+                t.said(tid)
             );
             if let Some((_, b)) = self.holding(tid).next() {
                 text += &format!(" (blocked: {})", b.what);
@@ -777,14 +794,20 @@ impl State {
                 (None, Some(_)) => "nobody has it now".into(),
             };
             let since = due.at.format("%Y-%m-%dT%H:%MZ");
-            text += &format!("\n- {}: {begun}, due since {since}", t.title);
+            text += &format!("\n- {}: {begun}, due since {since}", t.said(tid));
             if let Some((_, b)) = self.holding(tid).next() {
                 text += &format!(" (blocked: {})", b.what);
             }
-            text += &format!(" ({tid})");
+            // Named by its id, it has that already.
+            if t.said(tid) != *tid {
+                text += &format!(" ({tid})");
+            }
         }
         if all.len() > NAMED {
             text += &format!("\n- and {} more: agent-fleet task ls", all.len() - NAMED);
+        }
+        if (all.iter().take(NAMED)).any(|(_, tid, t, _)| t.own_title(tid).is_none()) {
+            text += &format!("\n{WHERE_TO_LOOK}");
         }
         text + "\nWhat nobody holds, give away: agent-fleet task add <task> --to <agent>. Later: agent-fleet task \
                 due <task> <time>. Not to be done: agent-fleet task done <task> --given-up \"<why>\""
@@ -900,9 +923,38 @@ impl State {
         })
     }
 
+    /// The open tasks `id` gave back that nobody holds now: a lead that ends it is told them.
+    pub(crate) fn nobodys<'a>(&'a self, id: &str) -> Vec<&'a str> {
+        let back = self.given_back.get(id).into_iter().flat_map(|b| b.keys());
+        back.filter(|task| {
+            (self.tasks.get(*task))
+                .is_some_and(|t| t.owner_or_finisher().is_none() && !t.state().is_terminal())
+        })
+        .map(String::as_str)
+        .collect()
+    }
+
     /// What holds a blocked task up: its open blocker's words, the task it waits for, or that it
     /// failed.
+    ///
+    /// For a page only: it has the title, and the count of reads of a title sees no call of this.
+    /// A message of the fleet asks `why_blocked_said`.
     pub(crate) fn why_blocked(&self, id: &str, task: &Task) -> Option<String> {
+        self.blocked_on(id, task, |_, t| crate::event::clean_title(&t.title))
+    }
+
+    /// `why_blocked` for a message of the fleet, not a page: a task before it is named as such a
+    /// message names one.
+    pub(crate) fn why_blocked_said(&self, id: &str, task: &Task) -> Option<String> {
+        self.blocked_on(id, task, |on, t| t.said(on).to_string())
+    }
+
+    fn blocked_on(
+        &self,
+        id: &str,
+        task: &Task,
+        name: impl Fn(&str, &Task) -> String,
+    ) -> Option<String> {
         if task.state() == TaskState::Failed {
             return Some("failed".into());
         }
@@ -911,7 +963,7 @@ impl State {
         }
         task.blocked_by.iter().find_map(|on| {
             let t = self.tasks.get(on)?;
-            (!t.state().is_terminal()).then(|| format!("waits for: {}", t.title))
+            (!t.state().is_terminal()).then(|| format!("waits for: {}", name(on, t)))
         })
     }
 
@@ -1506,7 +1558,7 @@ impl State {
     }
 
     /// The repositories every host reports, keyed for `record_of`.
-    pub(super) fn connected_repos(&self) -> BTreeMap<String, std::path::PathBuf> {
+    pub(crate) fn connected_repos(&self) -> BTreeMap<String, std::path::PathBuf> {
         self.hosts
             .values()
             .flat_map(|h| {
@@ -1676,6 +1728,7 @@ impl State {
             due: None,
             let_go: None,
             reason: None,
+            freed: None,
         })
     }
 }
@@ -1880,8 +1933,14 @@ impl State {
                 );
             }
             Known::BlockerResolved(_) => {
-                if let Some(re) = &e.re {
-                    self.blockers.remove(re);
+                if let Some(b) = e.re.as_ref().and_then(|re| self.blockers.remove(re))
+                    && let Some(t) = b.task.as_ref().and_then(|id| self.tasks.get_mut(id))
+                {
+                    t.freed = Some(Freed {
+                        event: e.id.clone(),
+                        at: ts,
+                        what: b.what,
+                    });
                 }
             }
             Known::Handoff(_) => {
@@ -1968,6 +2027,20 @@ pub fn task_project(repo: &str) -> &str {
 /// runs `AGENT_FLEET_PROJECT=<repo name> agent-fleet task add <issue>`.
 pub fn task_id(repo: &str, issue: u64) -> String {
     format!("task:{}/{issue}", task_project(repo))
+}
+
+impl Task {
+    /// The title a message of the fleet may quote. None for a task of an issue or with a link:
+    /// its title may be a forge's words (#2573). Any link counts: `record_of` knows those of
+    /// GitHub alone, and none with a word behind the number.
+    pub(crate) fn own_title(&self, id: &str) -> Option<&str> {
+        (self.url.is_none() && issue_of(id).is_none()).then_some(self.title.as_str())
+    }
+
+    /// How such a message names the task: by that title, else by its id.
+    pub(crate) fn said<'a>(&'a self, id: &'a str) -> &'a str {
+        self.own_title(id).unwrap_or(id)
+    }
 }
 
 /// `task:<project>/<n>` with `n` all digits is the task of issue `n` of the repository the

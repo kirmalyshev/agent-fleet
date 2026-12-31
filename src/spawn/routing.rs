@@ -2229,6 +2229,7 @@ profile = ["devin", "codex", "agy"]
                 format!("{repo}#{n}"),
                 PrLifecycle::Open(Box::new(OpenPr {
                     ready: Some(Ready {
+                        told: None,
                         sha: sha.clone(),
                         worker: "w".into(),
                         profile: None,

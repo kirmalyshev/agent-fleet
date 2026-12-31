@@ -4,6 +4,7 @@ import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {pixel, proportional, Table, useTableTreeData, useTableTreeState, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
+import {restSummary} from '../atRest.ts';
 import {age} from '../board.ts';
 import {AgentLink} from '../agentLink.tsx';
 import {Cell, Tag} from '../Cells.tsx';
@@ -14,6 +15,7 @@ import {agentRows, outsideRows, type OutsideRow} from '../tables.ts';
 import {load, save, TEAMS} from '../storage.ts';
 import {teams, type TeamRow} from '../team.ts';
 import {useGrowing} from '../useGrowing.ts';
+import {WhatIsNext} from '../WhatIsNext.tsx';
 import {Gone, Marked, TaskList} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 import {count as tokenCount, partialWords, priceNote, type OnBoard} from '../tokens.ts';
@@ -177,13 +179,13 @@ export function Agents({title, board, filter, onFilter, card}: TabProps) {
   const drawn = useMemo(() => visibleData.slice(0, shown), [visibleData, shown]);
   const agents = Object.values(board.state.agents) as {state?: string}[];
   const count = (...states: string[]) => agents.filter(a => states.includes(a.state ?? '')).length;
-  const summary = `${agents.length} up: ${count('working')} working, ${count('idle', 'done')} idle, ${count('blocked')} blocked.`;
+  const summary = board.rest ? restSummary(board.rest) : `${agents.length} up: ${count('working')} working, ${count('idle', 'done')} idle, ${count('blocked')} blocked.`;
   const outside = outsideRows(board, filter) as Outside[];
   // Under the rows of the teams shown that have one.
   const why = partialWords(drawn.filter(r => (r as Row).team).map(r => board.tokens?.teams[(r as Row).id]));
   const hasPrice = drawn.some(r => (r as Row).team && board.tokens?.teams[(r as Row).id]?.price);
   return (
-    <Page title={title} summary={summary} filter={filter} onFilter={onFilter}>
+    <Page title={title} summary={summary} under={board.rest && <WhatIsNext rest={board.rest} state={board.state} />} filter={filter} onFilter={onFilter}>
       {card && !board.state.agents[card] && <Gone says={`${shortId(card)} is not up any more.`} />}
       {!agents.length ? (
         <EmptyState headingLevel={2} title="No agents up" description="Agents appear here as soon as a host agent sees them in herdr." />

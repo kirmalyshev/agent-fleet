@@ -759,7 +759,7 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
             state_name(t.state()),
             ago(now, t.since),
             t.owner_or_finisher().unwrap_or("-"),
-            t.title
+            crate::event::clean_title(&t.title)
         );
     }
     out
@@ -991,7 +991,7 @@ impl Card {
 
 pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
     let t = s.tasks.get(id)?;
-    let mut out = format!("{id}  {}\n", t.title);
+    let mut out = format!("{id}  {}\n", crate::event::clean_title(&t.title));
     let _ = writeln!(out, "  project   {}", t.project);
     let _ = writeln!(
         out,

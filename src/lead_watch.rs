@@ -3,11 +3,7 @@
 //! the lead has been inside its limits for `SAME_CASE`. Only the host of the root coordinator
 //! says it. What was said stands in `lead_advice.json` in the data dir.
 //!
-//! The same pass rings the coordinator about work for a free lead (`lead_advice::offers`, #2576),
-//! once per free stretch of a lead: `lead_offers.json` holds what it was told. While no host has
-//! room nothing is said, and the stretch is not used up.
-//!
-//! And it rings the coordinator about a lead that is gone and still named (`gone_leads`, #2823):
+//! The same pass rings the coordinator about a lead that is gone and still named (`gone_leads`, #2823):
 //! at once, again after `WAITING_MIN`, then once a day. `lead_gone.json` holds what it rang.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,8 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::{Known, MsgSent};
 use crate::fleet_config::LeadLimits;
 use crate::host::Host;
-use crate::host::gate_green::Found;
-use crate::lead_advice::{Advice, Lost, Offer, Offers, Verdict, gone_leads, left_by};
+use crate::lead_advice::{Advice, Lost, Offers, Verdict, gone_leads, left_by};
 use crate::state::{State, WAITING_MIN};
 
 /// The kind of the tell.
@@ -69,7 +64,9 @@ fn plan(due: Vec<Advice>, mut ledger: Ledger, now: DateTime<Utc>) -> (Vec<Advice
 /// The ledger in `file`, and whether it has to be written whatever it holds: one that does not
 /// parse is said once and started anew, at the price of one repeated tell. One that cannot be
 /// read is an error.
-fn read<T: Default + serde::de::DeserializeOwned>(file: &Path) -> std::io::Result<(T, bool)> {
+pub(crate) fn read<T: Default + serde::de::DeserializeOwned>(
+    file: &Path,
+) -> std::io::Result<(T, bool)> {
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
@@ -84,56 +81,6 @@ fn read<T: Default + serde::de::DeserializeOwned>(file: &Path) -> std::io::Resul
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Told {
-    task: String,
-    at: DateTime<Utc>,
-}
-
-/// By lead id: what the coordinator was rung about in the lead's free stretch.
-type Rung = BTreeMap<String, Told>;
-
-/// `rung` without the stretches that are over: something waited on the lead since, or the lead
-/// is not remembered at all.
-fn still_free(mut rung: Rung, s: &State, now: DateTime<Utc>) -> Rung {
-    rung.retain(|lead, told| {
-        s.agents.may_be_remembered(lead, now)
-            && !s
-                .lead_load
-                .waits
-                .iter()
-                .any(|w| w.lead == *lead && w.since > told.at)
-    });
-    rung
-}
-
-/// The offers to ring about now, and what stands as told after it.
-fn ring(
-    s: &State,
-    limits: &dyn Fn(Option<&str>) -> LeadLimits,
-    rung: Rung,
-    room: bool,
-    gates: &Found,
-    now: DateTime<Utc>,
-) -> (Vec<Offer>, Rung) {
-    let mut rung = still_free(rung, s, now);
-    // Work nobody can start: nothing is said and nothing new counts as said.
-    if !room {
-        return (Vec::new(), rung);
-    }
-    let told: BTreeSet<String> = rung.keys().cloned().collect();
-    let mut taken: BTreeSet<String> = rung.values().map(|t| t.task.clone()).collect();
-    // Ended a moment ago by the pass before this one, and `s` does not say so yet.
-    taken.extend(gates.ended.iter().cloned());
-    let mut say = crate::lead_advice::offers(s, limits, &told, &taken, now).offers;
-    for o in &mut say {
-        o.gate_green = gates.green.get(&o.task).cloned();
-        let task = o.task.clone();
-        rung.insert(o.lead.clone(), Told { task, at: now });
-    }
-    (say, rung)
-}
-
 /// Whether any host has room for another agent, by what `room` reads.
 pub(crate) fn has_room(s: &State, now: DateTime<Utc>) -> bool {
     let rooms = crate::room::room(s, &Default::default(), now);
@@ -142,7 +89,7 @@ pub(crate) fn has_room(s: &State, now: DateTime<Utc>) -> bool {
 
 /// This machine's `[lead_limits]` by repository; a config that does not read is said and the
 /// defaults stand.
-fn limits(config_dir: Option<&Path>) -> impl Fn(Option<&str>) -> LeadLimits {
+pub(crate) fn limits(config_dir: Option<&Path>) -> impl Fn(Option<&str>) -> LeadLimits {
     let limits = match config_dir.map(crate::fleet_config::lead_limits) {
         Some(Ok(l)) => l,
         Some(Err(err)) => {
@@ -172,14 +119,14 @@ pub(crate) fn offered(s: &State, config_dir: Option<&Path>) -> Offers {
 }
 
 /// Replaces `file` with `value`, whole or not at all.
-fn save(file: &Path, value: &impl Serialize) -> std::io::Result<()> {
+pub(crate) fn save(file: &Path, value: &impl Serialize) -> std::io::Result<()> {
     let tmp = file.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, file)
 }
 
-pub(crate) async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen, gates: &Found) {
+pub(crate) async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     if seen.at.is_some_and(|at| at.elapsed() < PASS_EVERY) {
         return;
     }
@@ -191,7 +138,6 @@ pub(crate) async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen, gates: &
         return;
     };
     advise(host, s, root).await;
-    offer(host, s, root, gates).await;
     mend(host, s, root).await;
 }
 
@@ -302,27 +248,7 @@ async fn advise(host: &Arc<Host>, s: &State, root: &str) {
     }
 }
 
-async fn offer(host: &Arc<Host>, s: &State, root: &str, gates: &Found) {
-    let file = host.cfg.data_dir.join("lead_offers.json");
-    let (before, anew) = match read::<Rung>(&file) {
-        Ok(read) => read,
-        Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
-    };
-    let limits = limits(host.cfg.config_dir.as_deref());
-    let now = Utc::now();
-    let (say, after) = ring(s, &limits, before.clone(), has_room(s, now), gates, now);
-    if (anew || after != before)
-        && let Err(err) = save(&file, &after)
-    {
-        return eprintln!("agent-fleet host: {}: {err}", file.display());
-    }
-    for o in say {
-        let reference = format!("free:{}", crate::agent_id::short(&o.lead));
-        tell(host, root.to_string(), reference, o.text()).await;
-    }
-}
-
-async fn tell(host: &Arc<Host>, to: String, reference: String, text: String) {
+pub(crate) async fn tell(host: &Arc<Host>, to: String, reference: String, text: String) {
     host.publish(host.presence(Known::MsgSent(MsgSent {
         to,
         kind: ADVICE.into(),
@@ -368,96 +294,6 @@ mod tests {
         assert_eq!(said, 0, "so was this one");
         let (said, _) = step(Some(Verdict::NoRoom), l, 19);
         assert_eq!(said, 1, "a new case");
-    }
-
-    #[test]
-    fn work_is_rung_once_until_something_waited_on_the_lead_again() {
-        let at =
-            |m: i64| DateTime::<Utc>::UNIX_EPOCH + Duration::days(20_000) + Duration::minutes(m);
-        let mut s = State::default();
-        let lead = "agent:h/s/lead";
-        let mut told = Rung::new();
-        told.insert(
-            lead.into(),
-            Told {
-                task: "task:r/1".into(),
-                at: at(0),
-            },
-        );
-        assert!(
-            still_free(told.clone(), &s, at(1)).is_empty(),
-            "a lead nothing remembers is no stretch"
-        );
-        let up = serde_json::json!({"id": crate::event::new_id(), "v": 1, "ts": at(0),
-            "actor": {"kind": "host", "id": "host:h"}, "project": "p", "type": "agent.up",
-            "data": {"agent": lead, "host": "h", "state": "idle"}});
-        s.apply(&serde_json::from_value(up).unwrap());
-        assert_eq!(still_free(told.clone(), &s, at(1)), told, "it stands");
-        let wait = serde_json::json!({"lead": lead, "who": "a", "kind": "READY", "since": at(2)});
-        s.lead_load
-            .waits
-            .push(serde_json::from_value(wait).unwrap());
-        assert!(still_free(told, &s, at(3)).is_empty(), "a new stretch");
-    }
-
-    #[test]
-    fn with_no_room_nothing_is_said_and_the_offer_is_kept() {
-        let start = DateTime::<Utc>::UNIX_EPOCH + Duration::days(20_000);
-        let lead = "agent:h/s/lead";
-        let mut s = State::default();
-        let mut put = |by: &str, kind: &str, task: Option<&str>, data: serde_json::Value| {
-            let actor = by.split(':').next().unwrap();
-            let mut e = serde_json::json!({"id": crate::event::new_id(), "v": 1, "ts": start,
-                "actor": {"kind": actor, "id": by}, "project": "r", "type": kind, "data": data});
-            if let Some(task) = task {
-                e["task"] = serde_json::json!(task);
-            }
-            s.apply(&serde_json::from_value(e).unwrap());
-        };
-        let up = serde_json::json!({"agent": lead, "host": "h", "state": "idle"});
-        put("host:h", "agent.up", None, up);
-        let role = serde_json::json!({"agent": lead, "level": "domain-lead"});
-        put("host:h", "agent.role", None, role);
-        let spawn = serde_json::json!({"name": "a", "agent": "agent:h/s/a", "host": "h",
-            "session": "s", "repo": "o/r", "branch": "a", "profile": "claude", "brief": "b",
-            "lead": lead, "why": "w"});
-        put(lead, "spawn.requested", None, spawn);
-        let report = serde_json::json!({"agent": "agent:h/s/a", "host": "h", "state": "idle"});
-        put("host:h", "agent.up", None, report);
-        let role =
-            serde_json::json!({"agent": "agent:h/s/a", "level": "implementer", "lead": lead});
-        put("host:h", "agent.role", None, role);
-        let title = serde_json::json!({"title": "t"});
-        put(lead, "task.created", Some("task:r/1"), title);
-
-        let limits = |_: Option<&str>| LeadLimits::default();
-        let now = start + Duration::hours(1);
-        let (say, rung) = ring(&s, &limits, Rung::new(), false, &Found::default(), now);
-        assert_eq!((say.len(), rung.len()), (0, 0));
-        let (say, rung) = ring(&s, &limits, rung, true, &Found::default(), now);
-        assert_eq!(say.len(), 1, "room again");
-        let (say, _) = ring(&s, &limits, rung, true, &Found::default(), now);
-        assert!(say.is_empty(), "said once");
-    }
-
-    #[test]
-    fn with_no_room_a_stretch_that_is_over_still_ends() {
-        let now = DateTime::<Utc>::UNIX_EPOCH + Duration::days(20_000);
-        let told = Told {
-            task: "task:r/1".into(),
-            at: now,
-        };
-        let rung = Rung::from([("agent:h/s/gone".to_string(), told)]);
-        let limits = |_: Option<&str>| LeadLimits::default();
-        let (say, rung) = ring(
-            &State::default(),
-            &limits,
-            rung,
-            false,
-            &Found::default(),
-            now,
-        );
-        assert_eq!((say.len(), rung.len()), (0, 0));
     }
 
     #[test]

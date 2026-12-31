@@ -108,6 +108,26 @@ impl State {
         })
     }
 
+    /// A CHANGES, FIX or REVIEW told to `to`, by anybody: leads ask for changes under each. It
+    /// stands against each open pull request `to` said READY on, until it says READY again
+    /// (#3185). Which one was meant is not read, nor whether a REVIEW only said yes.
+    pub(super) fn note_changes_told(&mut self, to: &str, kind: &str, at: DateTime<Utc>) {
+        use crate::event::TellKind;
+        if !matches!(
+            TellKind::parse(kind),
+            TellKind::Changes | TellKind::Fix | TellKind::Review
+        ) {
+            return;
+        }
+        for pr in self.prs.values_mut() {
+            if let crate::pr_lifecycle::PrLifecycle::Open(open) = pr
+                && let Some(ready) = open.ready.as_mut().filter(|r| r.worker == to)
+            {
+                ready.told = Some(crate::pr_lifecycle::ToldSince::Changes(at));
+            }
+        }
+    }
+
     /// The open lifecycle of `<repo>#<pr>`, absent before its first lifecycle event and after
     /// `merge.done` ends it.
     pub fn open_pr(&self, repo: &str, pr: u64) -> Option<&crate::pr_lifecycle::OpenPr> {

@@ -957,7 +957,10 @@ pub fn seat_idle(
         .tasks
         .iter()
         .filter(|(_, t)| t.project == project && t.state() == crate::event::TaskState::Submitted)
-        .map(|(id, t)| format!("{id} ({})", t.title))
+        .map(|(id, t)| match t.own_title(id) {
+            Some(title) => format!("{id} ({title})"),
+            None => id.clone(),
+        })
         .collect();
     queued.extend(
         s.queued

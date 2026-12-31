@@ -8,6 +8,7 @@ use std::process::Output;
 use std::time::Duration;
 
 mod answer;
+pub(super) mod changes;
 pub(super) mod issues;
 pub(super) mod orphans;
 pub(super) mod reads;
@@ -592,7 +593,8 @@ pub(super) fn open_heads_now(
     let max = max.to_string();
     let args = ["pr", "list", "-R", repo, "--state", "open", "--limit", &max];
     let mut c = command(bin, &args)?;
-    c.args(["--json", "number,headRefName,isCrossRepository"]);
+    let fields = "number,headRefName,isCrossRepository,headRefOid,reviewDecision";
+    c.args(["--json", fields]);
     let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
     if !out.status.success() {
         bail!(

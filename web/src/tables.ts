@@ -1,6 +1,7 @@
 // What the Tasks and Agents tabs list, ported from the board at `/` (`tasksTab`, `gatesPanel`,
 // `agentsTab`, `findingBadges`).
 import {seatOf} from './team.ts';
+import {restWord} from './atRest.ts';
 import {taskState, TERMINAL, type Board, type Finding} from './board.ts';
 import {findingPlain, matches, shortId} from './findings.ts';
 import {taskRef, type TaskRef, heavyWait} from './fleet.ts';
@@ -31,7 +32,7 @@ export function findingTags(findings: Finding[], subject: string): FindingTag[] 
 export type AgentRow = {
   id: string;
   state: string;
-  /** Said in place of the state: its job waits in the heavy queue. */
+  /** Said in place of the state: its job waits in the heavy queue, or why it rests. */
   waits?: string;
   stuck?: {cause: string; detail?: string};
   since: string;
@@ -47,7 +48,7 @@ export type AgentRow = {
 /** Why the agent stopped, as the host classified it. */
 const stuckOf = (stop?: {cause?: string; detail?: string}) => (stop?.cause ? {cause: stop.cause, detail: stop.detail} : undefined);
 
-export function agentRows({state: s, findings, worktree_of = {}, heavy}: Board, filter: string): AgentRow[] {
+export function agentRows({state: s, findings, worktree_of = {}, heavy, rest}: Board, filter: string): AgentRow[] {
   const agents = s.agents as Record<string, Agent & {usage?: Usage | null}>;
   const owned: Record<string, TaskRef[]> = {};
   for (const [id, task] of Object.entries(s.tasks as Record<string, KTask>).sort(([, a], [, b]) => Date.parse(b.since) - Date.parse(a.since))) {
@@ -66,7 +67,7 @@ export function agentRows({state: s, findings, worktree_of = {}, heavy}: Board, 
       return {
         id,
         state: a.state ?? 'unknown',
-        waits: heavyWait({heavy}, id, a.state),
+        waits: heavyWait({heavy}, id, a.state) ?? restWord(rest, id),
         stuck: stuckOf(s.episodes?.[id]),
         since: a.since,
         usage: a.usage,

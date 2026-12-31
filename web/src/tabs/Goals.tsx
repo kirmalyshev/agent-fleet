@@ -32,6 +32,7 @@ import {ProjectFoot} from './ProjectFoot.tsx';
 import {WorkWithNoGoal} from './NoGoal.tsx';
 import {OneHistory} from './History.tsx';
 import {GoalsMap} from './GoalsMap.tsx';
+import {GoalsOrder, orderSummary} from './GoalsOrder.tsx';
 import {OrderOfProjects} from './ProjectOrder.tsx';
 import {ProposalsPage} from './Proposals.tsx';
 import {BetweenLeads, DecidedByLeads} from './GoalLeads.tsx';
@@ -373,7 +374,7 @@ function summary({counts: c}: GoalsBoard): string {
   return said && `${said}.`;
 }
 
-function Lists({board, goals, token, filter, onFilter, view, now, skew}: {board: Board; goals: GoalsBoard; token: string; filter: string; onFilter: (f: string) => void; view: 'projects' | 'leads' | 'map'; now: number; skew: number}) {
+function Lists({board, goals, token, filter, onFilter, view, now, skew}: {board: Board; goals: GoalsBoard; token: string; filter: string; onFilter: (f: string) => void; view: 'projects' | 'leads' | 'order' | 'map'; now: number; skew: number}) {
   const {isMobile} = useAppShellMobile();
   const paneOf = usePanes(token, goals.rows.length > 0);
   // Back from a goal: to the row it was opened from.
@@ -396,20 +397,22 @@ function Lists({board, goals, token, filter, onFilter, view, now, skew}: {board:
     );
   }
   // A hub that offers nothing new has no map: its address shows the projects.
-  const shown = view === 'map' && !goals.writes ? 'projects' : view;
+  // An older hub sends no order.
+  const shown = (view === 'map' && !goals.writes) || (view === 'order' && !goals.inOrder) ? 'projects' : view;
   const List_ = shown === 'leads' ? ByLead : ByProject;
   return (
-    <Page title="Goals" summary={summary(goals)} filter={filter} onFilter={onFilter}>
+    <Page title="Goals" summary={shown === 'order' ? orderSummary(goals.inOrder!) : summary(goals)} filter={filter} onFilter={onFilter}>
       <NewNotes goals={goals} token={token} />
       <HStack gap={2} hAlign="between" wrap="wrap">
         <SegmentedControl label="Show the goals" size={isMobile ? 'lg' : 'md'} style={isMobile ? {minHeight: 44} : undefined} value={shown} onChange={v => void (location.hash = v === 'projects' ? 'goals' : `goals/${v}`)}>
           <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="projects" label="By project" />
           <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="leads" label="By lead" />
+          {goals.inOrder && <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="order" label="In order" />}
           {goals.writes && <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="map" label="Map" />}
         </SegmentedControl>
         {goals.writes && (goals.order?.length ?? 0) > 1 && <OrderOfProjects order={goals.order!} token={token} />}
       </HStack>
-      {shown === 'map' ? <GoalsMap goals={goals} filter={filter} onFilter={onFilter} /> : <List_ board={board} token={token} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />}
+      {shown === 'order' ? <GoalsOrder order={goals.inOrder!} filter={filter} token={token} /> : shown === 'map' ? <GoalsMap goals={goals} filter={filter} onFilter={onFilter} /> : <List_ board={board} token={token} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />}
     </Page>
   );
 }
@@ -816,5 +819,5 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
   if (to.page === 'none') return <WorkWithNoGoal key={to.project} project={to.project} token={token} now={now} />;
   if (to.page === 'history') return <OneHistory key={to.id} id={to.id} token={token} />;
   if (to.page === 'goal') return <OneGoal key={to.id} id={to.id} board={board} token={token} now={now} skew={skew} askedAt={askedAt ?? 0} />;
-  return <Lists board={board} goals={goals} token={token} filter={filter} onFilter={onFilter} view={to.page === 'leads' || to.page === 'map' ? to.page : 'projects'} now={now} skew={skew} />;
+  return <Lists board={board} goals={goals} token={token} filter={filter} onFilter={onFilter} view={to.page === 'leads' || to.page === 'map' || to.page === 'order' ? to.page : 'projects'} now={now} skew={skew} />;
 }
