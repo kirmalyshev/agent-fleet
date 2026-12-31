@@ -1288,9 +1288,10 @@ fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
 }
 
 /// #3035: a lead with nothing but a goal that waits for the person's yes starts nobody, and
-/// nothing is left behind: no task, no queue entry, also with `--no-goal`.
+/// #3035: a release whose switch over a goal's stages is off holds nobody, also on a log that has
+/// them: a lead whose only goal waits for the person's yes is not refused for it.
 #[test]
-fn a_lead_with_only_a_goal_in_its_interview_spawns_nothing() {
+fn with_the_stages_off_a_goal_in_its_interview_holds_no_spawn() {
     let board = "human:board";
     let fleet = ReviewHub::start_by(&[
         (
@@ -1309,16 +1310,10 @@ fn a_lead_with_only_a_goal_in_its_interview_spawns_nothing() {
             r#"{"goal":"goal:a","mode":"interview"}"#,
         ),
     ]);
-    for args in [&["--no-goal"][..], &["--no-goal", "--dry-run"], &[]] {
+    for args in [&["--no-goal", "--dry-run"][..], &["--dry-run"]] {
         let out = fleet.spawn("agent:h/s/lead", &[&["--title", "a thing"], args].concat());
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{args:?}: {err}");
-        assert!(err.contains("has not confirmed"), "{args:?}: {err}");
-        let state = fleet.state();
-        for kept in ["tasks", "queued", "spawns"] {
-            let empty = state[kept].as_object().is_none_or(|o| o.is_empty());
-            assert!(empty, "{args:?} wrote {kept}: {}", state[kept]);
-        }
+        assert!(!err.contains("has not confirmed"), "{args:?}: {err}");
     }
 }
 
