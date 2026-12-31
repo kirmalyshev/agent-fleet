@@ -107,6 +107,12 @@ impl Way {
         turn.0 == self.turn && matches!(self.place, Place::Board { .. })
     }
 
+    /// The visit of the board that is up.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn up(&self) -> Option<Turn> {
+        matches!(self.place, Place::Board { .. }).then_some(Turn(self.turn))
+    }
+
     pub fn kept(&self) -> bool {
         matches!(self.place, Place::Kept { .. })
     }

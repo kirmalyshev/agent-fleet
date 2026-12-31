@@ -319,6 +319,39 @@ async fn away_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str, at: Str
     }
 }
 
+/// A page came where the board should be. The forwarder's bare word that the hub is away is no
+/// board: to the waiting screen, whichever load brought it and whatever became of the look at the
+/// hub. The page is only asked; it can send the app nowhere.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+async fn away_if_bare<R: Runtime>(app: AppHandle<R>, at: String) {
+    let state = app.state::<App>();
+    let Some(turn) = lock(&state.way).up() else {
+        return;
+    };
+    let (Some(id), Some(window)) = (lock(&state.shown).clone(), app.get_webview_window(WINDOW))
+    else {
+        return;
+    };
+    // The two that count as away, as for the way back.
+    let words = [Failure::Unreachable, Failure::NotThisHub].map(|why| why.to_string());
+    let bare = format!(
+        "document.contentType === 'text/plain' && {words:?}.includes(document.body.textContent)"
+    );
+    let until = tokio::time::Instant::now() + SAYS;
+    if answered(asks(&window, &bare), until).await != Some(true) {
+        return;
+    }
+    if !lock(&state.way).still_up(turn) {
+        return told(&format!("bare page: visit {turn} of the board is over"));
+    }
+    // It holds no words, and cannot say what the board has in storage.
+    *lock(&state.unsent) = None;
+    let late = Some((turn, Some(at)));
+    if go_home_if(&app, &format!("wait={id}"), late, "a page that is no board") {
+        told("bare page: went to the waiting screen");
+    }
+}
+
 /// Before another hub takes the kept board's place: `no`, `yes`, or `maybe`.
 #[tauri::command]
 fn unsent(app: State<'_, App>) -> &'static str {
@@ -1110,6 +1143,13 @@ pub fn run() {
                                 *lock(&state.unsent) = None;
                             }
                             show_hub(&window, None);
+                        }
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        if load.event() == PageLoadEvent::Finished && !nav::is_app_page(load.url())
+                        {
+                            let app = window.app_handle().clone();
+                            let at = load.url().to_string();
+                            tauri::async_runtime::spawn(away_if_bare(app, at));
                         }
                     })
                     .build()?;

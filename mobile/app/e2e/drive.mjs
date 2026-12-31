@@ -398,6 +398,19 @@ await step('06b-the-open-hub-away-waits-and-goes-back-to-the-kept-board', async 
   assert.equal(await page('return location.origin'), origin);
   assert.equal(await page(`return document.querySelector('textarea').value`), words);
 });
+// No way back here, so no look at the hub either: the page itself is what tells.
+await step('06b2-a-board-that-loads-as-bare-text-goes-to-the-waiting-screen', async () => {
+  const origin = await page('return location.origin');
+  hubs('stop', 'a');
+  try {
+    await page('setTimeout(() => location.reload(), 250)');
+    await until(`return document.getElementById('wait-title')?.textContent === 'demo-a is not answering' && !!document.querySelector('#others li')`, 'no waiting screen');
+  } finally {
+    hubs('start', 'a');
+  }
+  await onBoard('it did not go back', 90000);
+  assert.equal(await page('return location.origin'), origin);
+});
 await step('06c-a-lost-port-reopens-from-the-list', async () => {
   const origin = await page('return location.origin');
   await page(`location.assign('/__app/debug/lose-port')`);
