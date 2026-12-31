@@ -936,6 +936,9 @@ impl State {
 
     /// What holds a blocked task up: its open blocker's words, the task it waits for, or that it
     /// failed.
+    ///
+    /// For a page only: it has the title, and the count of reads of a title sees no call of this.
+    /// A message of the fleet asks `why_blocked_said`.
     pub(crate) fn why_blocked(&self, id: &str, task: &Task) -> Option<String> {
         self.blocked_on(id, task, |_, t| crate::event::clean_title(&t.title))
     }
