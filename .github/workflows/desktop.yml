@@ -149,9 +149,10 @@ jobs:
     if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || contains(github.event.pull_request.labels.*.name, 'mac')) }}
     runs-on: macos-26-intel
     # Built cold, on Intel: the carried agent-fleet 9 to 29 min (27 Dec, four runs in a row: 20, 25,
-    # 28 and 29; 1528 s for 0.1.6, 1794 s on a slow runner), the bundle 4 to 9. The step's 40 min is
-    # about 1.4x the slowest, the job's 65 holds it and the rest. No cache: main builds none to read.
-    timeout-minutes: 65
+    # 28 and 29; 1528 s for 0.1.6, 1794 s on a slow runner), the bundle 4 to 9. By 0.1.17 it had
+    # grown to 28 and 39 min (2342 s of the 2400 it then had). The step's 50 min is about 1.3x the
+    # slowest, the job's 75 holds it and the rest. No cache: main builds none to read.
+    timeout-minutes: 75
     env:
       TARGET: aarch64-apple-darwin
       AGENT_FLEET_PAGE: built
@@ -171,7 +172,7 @@ jobs:
       working-directory: web
       run: bun install --frozen-lockfile && bun run build
     - name: Build the agent-fleet it carries
-      timeout-minutes: 40
+      timeout-minutes: 50
       working-directory: .
       run: |
         rustup target add "$TARGET"

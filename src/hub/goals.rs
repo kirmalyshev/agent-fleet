@@ -706,6 +706,12 @@ pub(super) struct GoalPage {
     words: Words,
     versions: u32,
     waits: usize,
+    /// The goal's stages (#3035) as the state holds them: the open round, the summary, a pause.
+    #[serde(skip_serializing_if = "crate::state::Course::is_none")]
+    course: crate::state::Course,
+    /// Whether the page offers to move them: [`crate::writers::STAGES_ON`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stages: bool,
     asks: Vec<PageAsk>,
     #[serde(skip_serializing_if = "Option::is_none")]
     closing: Option<PageClosing>,
@@ -1305,6 +1311,8 @@ pub(super) fn page(
     let not_looked = state.goal_not_looked(id).len();
     let worked = matches!(g.phase(), GoalPhase::Open | GoalPhase::Closing(_));
     let unsaid = worked && g.answers().lead().is_some() && works != Some(g.words.version);
+    // Before the person's yes the interview is the confirming: no line asks for it yet.
+    let unsaid = unsaid && !g.course().before_yes();
     let behind = (unsaid || not_looked > 0).then(|| PageBehind {
         works,
         told_at: told_at(state, id, g),
@@ -1345,6 +1353,8 @@ pub(super) fn page(
         project_lead,
         between,
         decided: decided_by_leads,
+        course: g.course().clone(),
+        stages: false,
         writes: crate::writers::WRITERS_ON,
         rules: false,
         decisions_all: decided.as_ref().map(|d| d.1),
@@ -1453,6 +1463,13 @@ impl Hub {
     pub(super) fn goal_page(&self, id: &str, now: DateTime<Utc>) -> Option<GoalPage> {
         let mut page = page(&self.state, id, self.book.get(), now)?;
         page.decisions_failed = self.book.failure();
+        page.stages = self.stages_on;
+        // A reader knows the coordinator by that name, not by its agent's.
+        if let crate::state::Course::Paused { by, .. } = &mut page.course
+            && self.state.is_root(by)
+        {
+            *by = "coordinator".into();
+        }
         let dir = self.machine_dir.as_deref();
         page.rules = dir.is_some_and(|d| rules::connected(d, &page.project).is_some());
         Some(page)

@@ -36,7 +36,7 @@ export type Board = {
   /** The goals (#2130), empty or not; a hub older than goals sends none. */
   goals?: GoalsBoard;
   /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
-  given?: {coordinator: string | null; sent: Given[]; older?: Given[]; repos?: Served[]; chats?: Chats};
+  given?: {/** Goals are asked about here (#3035): Start new offers to skip it. */ stages?: boolean; coordinator: string | null; sent: Given[]; older?: Given[]; repos?: Served[]; chats?: Chats};
   /** `[hub] pane_message_field`: a computer has a message field under a pane's terminal (#2093). */
   pane_message_field?: boolean;
   images?: Record<string, string[]>;

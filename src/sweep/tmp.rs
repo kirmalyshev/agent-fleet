@@ -247,11 +247,13 @@ async fn judge(
     if let Some(why) = super::folder_before_fleet(path) {
         return Some(why);
     }
+    let has_repo = !found.clones.is_empty() || !found.trees.is_empty();
     if !old(found) {
-        return Some(Keep::plain("written in the last 4 days"));
+        let fresh = Keep::plain("written in the last 4 days");
+        return Some(if has_repo { fresh } else { fresh.loose() });
     }
-    if found.clones.is_empty() && found.trees.is_empty() {
-        return Some(Keep::plain("nothing marks it as an agent's work"));
+    if !has_repo {
+        return Some(Keep::plain("nothing marks it as an agent's work").loose());
     }
     match probe(path).await {
         Err(e) => return Some(Keep::unproven(e)),

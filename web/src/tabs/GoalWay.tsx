@@ -131,6 +131,12 @@ const head = (text: string, hue?: string) => (
 
 /** `under`: the goal the tasks can be moved from, where it has not ended. */
 export function GoalWay({goal, board, now, under, token}: {goal: GoalPage; board: Board; now: number; under?: string; token: string}) {
+  // Why there is no task, where the goal's stages are why (#3035): a pause, else no yes yet.
+  const at = goal.course?.at.stage;
+  const held =
+    goal.course?.state === 'paused' ? 'Paused: no new tasks.'
+    : at === 'placed' || at === 'interview' || at === 'summary' ? 'Tasks come after your yes.'
+    : undefined;
   const {isMobile} = useAppShellMobile();
   const [isDone, setDone] = useState(false);
   const {counts, tasks, words, lead} = goal;
@@ -215,7 +221,7 @@ export function GoalWay({goal, board, now, under, token}: {goal: GoalPage; board
           </VStack>
         ) : (
           <Card padding={0}>
-            <EmptyState headingLevel={3} isCompact title={under ? 'No task yet' : 'No task'} description={under && (lead ? `${short(lead.agent)} makes the tasks.` : 'The coordinator is choosing a lead. The lead makes the tasks.')} />
+            <EmptyState headingLevel={3} isCompact title={under ? 'No task yet' : 'No task'} description={under && (held ?? (lead ? `${short(lead.agent)} makes the tasks.` : 'The coordinator is choosing a lead. The lead makes the tasks.'))} />
           </Card>
         )}
       </div>

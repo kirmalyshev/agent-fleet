@@ -20,6 +20,10 @@ fn followed(e: &Event) -> Option<(&Known, &String)> {
         Known::GoalRoundAsked(d) => &d.goal,
         Known::GoalRoundAnswered(d) => &d.goal,
         Known::GoalWorkflow(d) => &d.goal,
+        Known::GoalSummedUp(d) => &d.goal,
+        Known::GoalUnderstood(d) => &d.goal,
+        Known::GoalPaused(d) => &d.goal,
+        Known::GoalResumed(d) => &d.goal,
         _ => return None,
     };
     Some((k, goal))
@@ -32,6 +36,8 @@ pub fn stage_followed(e: &Event) -> bool {
 
 /// The words of the wait a round stands for, before its number.
 const ROUND_WAIT: &str = "Questions on the board: round ";
+/// The words of the wait a summary stands for.
+const SUMMARY_WAIT: &str = "The summary on the board waits for your yes";
 
 /// How many "Start without questions" presses are kept.
 const MAX_NO_QUESTIONS: usize = 200;
@@ -415,7 +421,7 @@ fn step(at: Option<&Step>, e: CourseEvent, m: Move) -> Result<Step, &'static str
 }
 
 impl Course {
-    pub(super) fn is_none(&self) -> bool {
+    pub(crate) fn is_none(&self) -> bool {
         *self == Self::None
     }
 
@@ -425,6 +431,14 @@ impl Course {
             Self::None => false,
             Self::Active { at } => at.passed().is_none(),
             Self::Paused { .. } => true,
+        }
+    }
+
+    /// Whether the person has still to say yes to what the goal means, paused or not.
+    pub(crate) fn before_yes(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Active { at } | Self::Paused { at, .. } => at.passed().is_none(),
         }
     }
 
@@ -743,33 +757,44 @@ impl State {
             });
             out.push(write(&hub, body).into_event());
         }
-        let open = matches!(
-            &g.course,
+        // A wait on the person stands exactly while there is something to answer: not while the
+        // goal is paused, as the hub would refuse the answer.
+        let wanted = match &g.course {
             Course::Active {
-                at: Step::Interview { round: Some(_) }
+                at: Step::Interview { round: Some(r) },
+            } => Some(format!("{ROUND_WAIT}{}", r.number)),
+            Course::Active {
+                at: Step::Summary { .. },
+            } => Some(SUMMARY_WAIT.to_string()),
+            _ => None,
+        };
+        let ours = |what: &str| what.starts_with(ROUND_WAIT) || what == SUMMARY_WAIT;
+        let mut stands = false;
+        for (wait, w) in &g.waits {
+            if !ours(&w.what) {
+                continue;
             }
-        );
-        match k {
-            // As its lead: an older fold takes a wait from nobody else.
-            Known::GoalRoundAsked(d) if open => {
-                let body = Known::GoalWaitAdded(crate::event::GoalWaitAdded {
-                    goal: goal.clone(),
-                    what: format!("{ROUND_WAIT}{}", d.round),
-                    on: "operator".into(),
-                    pr: None,
-                    since: None,
-                });
-                out.push(write(&e.actor, body).into_event());
+            if wanted.as_deref() == Some(w.what.as_str()) {
+                stands = true;
+            } else {
+                let body = Known::GoalWaitEnded(crate::event::GoalWaitEnded {});
+                out.push(write(&hub, body).re(wait.clone()).into_event());
             }
-            Known::GoalRoundAnswered(_) | Known::GoalWorkflow(_) if !open => {
-                for (wait, w) in &g.waits {
-                    if w.what.starts_with(ROUND_WAIT) {
-                        let body = Known::GoalWaitEnded(crate::event::GoalWaitEnded {});
-                        out.push(write(&hub, body).re(wait.clone()).into_event());
-                    }
-                }
-            }
-            _ => {}
+        }
+        // In its lead's name: an older fold takes a wait from nobody else.
+        if let (Some(what), Some(lead), false) = (wanted, g.answers.lead(), stands) {
+            let lead = Actor {
+                kind: ActorKind::Agent,
+                id: lead.to_string(),
+            };
+            let body = Known::GoalWaitAdded(crate::event::GoalWaitAdded {
+                goal: goal.clone(),
+                what,
+                on: "operator".into(),
+                pr: None,
+                since: None,
+            });
+            out.push(write(&lead, body).into_event());
         }
         out
     }

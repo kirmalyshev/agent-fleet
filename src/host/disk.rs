@@ -565,7 +565,8 @@ struct SweepDone {
     /// The asks it answers and their answer: the report and the free space per filesystem.
     asked: Vec<String>,
     answer: String,
-    /// What the due sweep kept (`(path, bytes, why)`): one `sweep.kept` event each (#619).
+    /// What the due sweep kept (`(path, bytes, why)`): one `sweep.kept` event each (#619), of what
+    /// `sweep::gathered` makes of it.
     kept: Vec<(String, u64, crate::sweep::Keep)>,
     /// The trees a due sweep kept for files it could not read; `None` when none ran.
     unreadable: Option<BTreeSet<String>>,
@@ -689,7 +690,7 @@ impl Host {
                     // again (the told keys expire after a day). A lost one is not resent; the
                     // report in sweep-last.json still names it.
                     let mut wrote = Vec::new();
-                    for (path, bytes, why) in std::mem::take(&mut done.kept) {
+                    for (path, bytes, why) in crate::sweep::gathered(&done.kept) {
                         if wrote.len() >= crate::sweep::KEPT_EVENTS_MAX {
                             break;
                         }
@@ -2493,20 +2494,28 @@ mod tests {
     #[tokio::test]
     async fn the_machine_watch_looks_at_once_and_with_no_setting() {
         let dir = tempfile::tempdir().unwrap();
+        // A look saves its states last, on a thread that `abort` does not stop, and only when one
+        // changed. Out of this one every look goes, whatever it reads, so the save shows that the
+        // look is over and nothing writes any more once the folder is gone.
+        let saved = dir.path().join("machine-watch.json");
+        let since = Utc::now() - chrono::Duration::days(1);
+        let easing = json!({"disk": {"easing": {"since": since, "told": "nothing"}}}).to_string();
+        std::fs::write(&saved, &easing).unwrap();
         let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
         assert!(host.cfg.heavy_root.is_none());
         let watch = tokio::spawn(crate::machine_watch::watch_loop(host.clone()));
-        let notes = dir.path().join("machine-watch.log");
-        let mut line = String::new();
+        let mut over = false;
         for _ in 0..300 {
-            line = std::fs::read_to_string(&notes).unwrap_or_default();
-            if !line.is_empty() {
+            over = std::fs::read_to_string(&saved).unwrap() != easing;
+            if over {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        assert!(over, "no look came to its end");
         assert!(!watch.is_finished());
         watch.abort();
+        let line = std::fs::read_to_string(dir.path().join("machine-watch.log")).unwrap();
         let numbers: Vec<f64> = line
             .split_whitespace()
             .map(|n| n.parse().unwrap())
@@ -3299,8 +3308,8 @@ mod tests {
         sw.job.start(async {
             SweepDone {
                 kept: vec![
-                    ("/t/a".into(), 7, Keep::in_use_by(42, "")),
-                    ("/t/b".into(), 9, Keep::quiet("agent:h/s/a is up in it")),
+                    ("/t/a".into(), 9, Keep::in_use_by(42, "")),
+                    ("/t/b".into(), 7, Keep::quiet("agent:h/s/a is up in it")),
                 ],
                 ..SweepDone::default()
             }
@@ -3317,13 +3326,54 @@ mod tests {
         let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
         let kept: Vec<&str> = spool.lines().filter(|l| l.contains("sweep.kept")).collect();
         assert_eq!(kept.len(), 2, "{spool}");
-        assert!(kept[0].contains("\"path\":\"/t/a\"") && kept[0].contains("\"bytes\":7"));
+        assert!(kept[0].contains("\"path\":\"/t/a\"") && kept[0].contains("\"bytes\":9"));
         assert!(
             kept[0].contains("\"reason\":\"in_use_by_pid\""),
             "{}",
             kept[0]
         );
         assert!(!kept[0].contains("regenerable"));
+    }
+
+    /// #2882: loose files come first in a sweep's report, and once took all the events it may write.
+    #[tokio::test]
+    async fn loose_files_push_no_unique_work_out_of_what_a_sweep_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        std::fs::write(
+            dir.path().join("sweep-last.json"),
+            json!({ "daily": Utc::now().timestamp() }).to_string(),
+        )
+        .unwrap();
+        let mut sw = Sweeps::load(dir.path());
+        sw.job.start(async {
+            let most = crate::sweep::KEPT_EVENTS_MAX;
+            let small = (0..most).map(|i| (format!("/tmp/f{i}"), 5, Keep::plain("old").loose()));
+            // Not small, so each is a line of its own.
+            let large = (0..most).map(|i| {
+                let bytes = 20_000_000;
+                (format!("/tmp/l{i}"), bytes, Keep::plain("old").loose())
+            });
+            let work = ("/t/unpushed".into(), 1, Keep::work("unpushed"));
+            SweepDone {
+                kept: small.chain(large).chain([work]).collect(),
+                ..SweepDone::default()
+            }
+        });
+        for _ in 0..6000 {
+            if sw.job.finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let state = crate::state::State::default();
+        host.sweep_once(&mut sw, &BTreeMap::new(), &[], &BTreeMap::new(), &state)
+            .await;
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        let kept: Vec<&str> = spool.lines().filter(|l| l.contains("sweep.kept")).collect();
+        assert_eq!(kept.len(), crate::sweep::KEPT_EVENTS_MAX);
+        assert!(kept[0].contains("\"path\":\"/t/unpushed\""), "{}", kept[0]);
+        assert!(!spool.contains("/tmp/f"), "no small one by its name");
     }
 
     #[tokio::test]
