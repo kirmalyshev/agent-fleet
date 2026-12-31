@@ -1322,6 +1322,8 @@ trait Io {
     fn last_update(&self) -> Result<Option<chrono::DateTime<Utc>>, String>;
     /// This host restarts into an update now.
     fn updated(&self);
+    /// Seconds this process's own start was silent (`host_start::Start::fold`).
+    fn start_fold(&self) -> Option<f64>;
     fn now(&self) -> chrono::DateTime<Utc> {
         Utc::now()
     }
@@ -1526,6 +1528,10 @@ impl Io for HostIo {
         if let Err(e) = hold::write(&self.0.cfg.data_dir, Utc::now()) {
             eprintln!("agent-fleet host: update: its time is not kept: {e}");
         }
+    }
+
+    fn start_fold(&self) -> Option<f64> {
+        self.0.start.fold()
     }
 
     async fn gate_running(&self) -> Option<String> {
@@ -2531,7 +2537,8 @@ async fn behind(clone: &Path, running: Option<&str>, takes: &Takes) -> Result<Op
 
 /// Every `check_every`: when this host's commit is behind `origin/main`, ask this host (and no
 /// other) to update, once per target the fold still owes an answer for. A host that follows `main`
-/// asks at most once an hour, and not over its merges or tells for a while (`hold`, #3019). The
+/// asks at most once an hour, or once in 5 min after a start that was short, and not over its merges
+/// or tells for a while (`hold`, #3019, #3081). The
 /// request is run by `tick` like any other. While a merge holds the update of another host, or one
 /// past those limits, no new merge gate starts and it is asked for as soon as the running ones end
 /// (#1468).
@@ -2585,7 +2592,8 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
             } else {
                 target
             };
-            // At most one an hour (#3019). Until then none is due, so nothing is behind either.
+            // Not too soon after the last one (#3019, #3081): until then none is due, so nothing
+            // is behind either.
             if c.takes.bundled() {
                 // There is one to take now, so the line that says there is none goes.
                 if t.held_since.take().is_some() {
@@ -2597,8 +2605,9 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
                     io.note(format!("update: the last one holds nothing: {why}"));
                 }
                 t.no_time = no_time;
-                if let Some(hour) = Hold::hour(last.unwrap_or_default(), io.now()) {
-                    t.held_by(io, c, Some(hour), &target);
+                let last = last.unwrap_or_default();
+                if let Some(apart) = Hold::apart(last, io.start_fold(), io.now()) {
+                    t.held_by(io, c, Some(apart), &target);
                     t.due_since = None;
                     return io.order(OrderEvent::Clear).await;
                 }
@@ -3770,6 +3779,8 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         last_update: std::cell::RefCell<Option<Result<chrono::DateTime<Utc>, String>>>,
         /// The clock, when the test sets it.
         clock: std::cell::Cell<Option<chrono::DateTime<Utc>>>,
+        /// How long the running process's start was silent.
+        start_fold: std::cell::Cell<Option<f64>>,
     }
 
     impl Fake {
@@ -3817,6 +3828,9 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         }
         fn now(&self) -> chrono::DateTime<Utc> {
             self.clock.get().unwrap_or_else(Utc::now)
+        }
+        fn start_fold(&self) -> Option<f64> {
+            self.start_fold.get()
         }
         async fn order(&self, event: OrderEvent) {
             self.order.borrow_mut().push(match event {
@@ -6078,6 +6092,49 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             Some(io.now()),
             "from now on it is due"
         );
+    }
+
+    #[tokio::test]
+    async fn a_slow_start_after_a_quick_one_goes_back_to_the_hour() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        io.passes(0);
+        let c = ctx(&clone, &exe, Some(&first));
+
+        io.start_fold.set(Some(0.1));
+        io.updated();
+        let mut t = Timer::default();
+        io.passes(4);
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 0);
+        assert!(
+            io.notes.borrow()[0].contains("once in 5 min"),
+            "{:?}",
+            io.notes
+        );
+        io.passes(1);
+        t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 1);
+
+        // It restarted, and this start was long.
+        io.answer_all();
+        io.updated();
+        io.start_fold.set(Some(45.0));
+        commit_file(&origin, "src/other.rs", "\n", "three");
+        io.passes(59);
+        t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 1);
+        let said = io.notes.borrow().last().cloned().unwrap_or_default();
+        assert!(said.contains("once an hour"), "{said}");
+        io.passes(1);
+        t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        assert_eq!(io.asked.get(), 2);
     }
 
     #[tokio::test]
