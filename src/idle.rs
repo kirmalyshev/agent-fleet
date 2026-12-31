@@ -436,17 +436,23 @@ fn what_keeps(
         };
         return format!("{done}{kept}; the cleanup takes it {then}");
     }
-    if let Some((_, _, why)) = s.rule_refused().into_iter().find(|(who, ..)| *who == id) {
-        let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
-        let cut = why.char_indices().nth(200).map_or(why.len(), |(i, _)| i);
-        let dots = if cut < why.len() { "…" } else { "" };
-        return format!("{done}; the cleanup was refused: {}{dots}", &why[..cut]);
+    if let Some(why) = cleanup_refused(s, id) {
+        return format!("{done}; the cleanup was refused: {why}");
     }
     // What is left only its host sees: text in the input box, a screen that changes.
     format!(
         "{done}; nothing on record keeps it: the cleanup takes it once its screen stood still \
          for 5 minutes with an empty input box"
     )
+}
+
+/// Why the host refused the cleanup of `id` in this rest, in one line and cut.
+pub(crate) fn cleanup_refused(s: &State, id: &str) -> Option<String> {
+    let (_, _, why) = s.rule_refused().into_iter().find(|(who, ..)| *who == id)?;
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut = why.char_indices().nth(200).map_or(why.len(), |(i, _)| i);
+    let dots = if cut < why.len() { "…" } else { "" };
+    Some(format!("{}{dots}", &why[..cut]))
 }
 
 /// Whether the time at its prompt is all that `id` lacks.

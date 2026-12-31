@@ -284,7 +284,7 @@ pub(crate) mod tests {
     }
 
     /// `ID`, its lead and the coordinator up, `ID` with a spawn record of `o/r`.
-    fn up() -> State {
+    pub(crate) fn up() -> State {
         let mut s = State::default();
         for id in [ID, LEAD, ROOT] {
             let since = Utc::now() - Duration::minutes(30);

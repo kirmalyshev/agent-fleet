@@ -16,6 +16,9 @@ use crate::pr_lifecycle::{PrLifecycle, ToldSince, VerdictState};
 use crate::quota_pace::Pace;
 use crate::state::State;
 
+mod let_go;
+pub use let_go::let_go;
+
 /// A context this big is summarized soon, so the next piece goes to a fresh agent. No program
 /// states a limit for a worker: this is the size at which the fleet hands its coordinator over.
 const FULL: u64 = crate::fleet_config::DEFAULT_ROTATE_AT_TOKENS;
@@ -80,6 +83,55 @@ impl Why {
     }
 }
 
+/// What the open pull requests of an agent wait for.
+#[derive(Default)]
+struct OnPrs<'a> {
+    /// Since when it has CHANGES to answer.
+    changes: Option<DateTime<Utc>>,
+    /// Those it said READY for.
+    ready: Vec<&'a str>,
+    /// When it said a READY that has no verdict.
+    unjudged: Option<DateTime<Utc>>,
+    refused: bool,
+}
+
+impl<'a> OnPrs<'a> {
+    fn read(s: &'a State, id: &str) -> Self {
+        let mut out = Self::default();
+        let mine = s.prs.iter().filter_map(|(key, p)| match p {
+            PrLifecycle::Open(o) if o.implementer.as_deref() == Some(id) => Some((key, o)),
+            _ => None,
+        });
+        for (key, pr) in mine {
+            if let VerdictState::Changes { at, .. } = &pr.verdict {
+                out.changes = out.changes.or(Some(*at));
+            }
+            out.refused |= matches!(pr.verdict, VerdictState::Refused { .. });
+            let Some(r) = &pr.ready else {
+                continue;
+            };
+            out.ready.push(key);
+            // A tell writes no verdict (#3185). A report or a READY verdict since answers it.
+            if let Some(ToldSince::Changes(at)) = r.told
+                && s.reports.get(id).is_none_or(|said| said.since < at)
+                && !matches!(&pr.verdict, VerdictState::Ready { at: judged, .. } if *judged >= at)
+            {
+                out.changes = out.changes.or(Some(at));
+            }
+            if pr.verdict == VerdictState::None {
+                out.unjudged = Some(r.at);
+            }
+        }
+        out
+    }
+
+    /// The pull request it said READY for, when every one of its own has its yes.
+    fn judged_ready(&self) -> Option<&'a str> {
+        let waits = self.changes.is_some() || self.unjudged.is_some() || self.refused;
+        self.ready.first().copied().filter(|_| !waits)
+    }
+}
+
 /// Why `id` rests; `None` when it works or is not up.
 pub fn rest(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rest> {
     let a = s.agents.get(id)?;
@@ -109,29 +161,11 @@ pub fn rest(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rest> {
     if a.bg_job && now - a.since < OWN_JOB {
         return say(Why::OwnJob, idle);
     }
-    let mine = s.prs.values().filter_map(|p| match p {
-        PrLifecycle::Open(o) if o.implementer.as_deref() == Some(id) => Some(o),
-        _ => None,
-    });
-    let (mut ready, mut unjudged) = (false, None);
-    for pr in mine {
-        if let VerdictState::Changes { at, .. } = &pr.verdict {
-            return say(Why::ReviewToAnswer, Some(*at));
-        }
-        if let Some(r) = &pr.ready {
-            ready = true;
-            // A tell writes no verdict (#3185). A report or a READY verdict since answers it.
-            if let Some(ToldSince::Changes(at)) = r.told
-                && s.reports.get(id).is_none_or(|said| said.since < at)
-                && !matches!(&pr.verdict, VerdictState::Ready { at: judged, .. } if *judged >= at)
-            {
-                return say(Why::ReviewToAnswer, Some(at));
-            }
-            if pr.verdict == VerdictState::None {
-                unjudged = Some(r.at);
-            }
-        }
+    let prs = OnPrs::read(s, id);
+    if let Some(at) = prs.changes {
+        return say(Why::ReviewToAnswer, Some(at));
     }
+    let (ready, unjudged) = (!prs.ready.is_empty(), prs.unjudged);
     if crate::idle::told_unanswered(s, id, a) && now - a.since < TOLD {
         return say(Why::Told, s.told.get(id).copied());
     }
@@ -304,16 +338,18 @@ struct Team {
     stopped: Option<DateTime<Utc>>,
 }
 
+/// Each implementer that is up, with its lead of now.
+fn implementers(s: &State) -> impl Iterator<Item = (&String, &crate::state::Agent, String)> {
+    s.agents.iter().filter_map(|(id, a)| {
+        let role = s.roles.get(id).filter(|r| r.level == Level::Implementer)?;
+        let lead = s.recipient(role.lead.as_deref()?)?;
+        Some((id, a, s.current(lead).to_string()))
+    })
+}
+
 fn teams(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Team> {
     let mut out: BTreeMap<String, Team> = BTreeMap::new();
-    for (id, a) in s.agents.iter() {
-        let Some(role) = s.roles.get(id).filter(|r| r.level == Level::Implementer) else {
-            continue;
-        };
-        let Some(lead) = role.lead.as_deref().and_then(|l| s.recipient(l)) else {
-            continue;
-        };
-        let lead = s.current(lead).to_string();
+    for (id, a, lead) in implementers(s) {
         let team = out.entry(lead.clone()).or_default();
         let Some(r) = rest(s, id, now) else {
             team.works += 1;
@@ -372,6 +408,9 @@ pub struct Ledger {
     started: BTreeMap<String, DateTime<Utc>>,
     #[serde(default)]
     all: Option<DateTime<Utc>>,
+    /// By agent: the open pull request beside which its lead heard that it rests (`let_go`).
+    #[serde(default)]
+    let_go: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

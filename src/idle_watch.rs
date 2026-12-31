@@ -96,6 +96,16 @@ async fn pass(host: &Arc<Host>, gates: &Gates, gh: &str, held: &Held) -> anyhow:
     let dir = &host.cfg.data_dir;
     let (file, issues) = (dir.join("idle_work.json"), crate::issue_list::file(dir));
     let (mut kept, _) = read::<Kept>(&file)?;
+    let now = Utc::now();
+    let root = view.state.coordinator();
+    let mine = |lead: &str| tells_lead(&view.state, root, &host.cfg.host, lead);
+    let (say, ledger) = crate::idle_work::let_go(&view.state, &mine, kept.ledger, now);
+    kept.ledger = ledger;
+    if !say.is_empty() {
+        // Before the forge is asked: these lines need no word of it.
+        save(&file, &kept)?;
+        tell_all(host, say).await;
+    }
     let (mut list, _) = read::<List>(&issues)?;
     let connected = connected(dir, host.cfg.config_dir.as_deref())?;
     let now = Utc::now();
@@ -112,10 +122,7 @@ async fn pass(host: &Arc<Host>, gates: &Gates, gh: &str, held: &Held) -> anyhow:
         let work = Work::read(s, list, gates, now);
         let leads = crate::lead_advice::leads(s, None, &crate::lead_watch::limits(config), now);
         let root = s.coordinator();
-        let mine = |lead: &str| match root {
-            Some(_) => true,
-            None => s.agents.get(lead).is_some_and(|a| a.host == host.cfg.host),
-        };
+        let mine = |lead: &str| tells_lead(s, root, &host.cfg.host, lead);
         let facts = Facts {
             work: &work,
             leads: &leads,
@@ -150,6 +157,11 @@ async fn pass(host: &Arc<Host>, gates: &Gates, gh: &str, held: &Held) -> anyhow:
     kept.ledger = ledger;
     // Saved first: a pass that cannot remember what it said says nothing.
     save(&file, &kept)?;
+    tell_all(host, say).await;
+    Ok(())
+}
+
+async fn tell_all(host: &Arc<Host>, say: Vec<Ring>) {
     for Ring {
         to,
         reference,
@@ -158,7 +170,11 @@ async fn pass(host: &Arc<Host>, gates: &Gates, gh: &str, held: &Held) -> anyhow:
     {
         tell(host, to, reference, text).await;
     }
-    Ok(())
+}
+
+/// Whether the host `name` tells `lead`: with a coordinator up the one that does the pass tells all.
+fn tells_lead(s: &State, root: Option<&str>, name: &str, lead: &str) -> bool {
+    root.is_some() || s.agents.get(lead).is_some_and(|a| a.host == name)
 }
 
 /// Whether the host `name` does the pass.
@@ -226,13 +242,17 @@ mod tests {
     /// A coordinator, a lead with a tree in `o/r`, and its agent, which handed its work in and
     /// has rested for two hours.
     async fn fleet(dir: &Path) -> Arc<Host> {
+        fleet_at_rest(dir, 2).await
+    }
+
+    async fn fleet_at_rest(dir: &Path, hours: i64) -> Arc<Host> {
         std::fs::write(
             dir.join("served-repos.json"),
             json!({"o/r": dir}).to_string(),
         )
         .unwrap();
         let (host, _fake) = fake_host_with_hub(dir).await;
-        let at = Utc::now() - Duration::hours(2);
+        let at = Utc::now() - Duration::hours(hours);
         let mut log = Vec::new();
         let mut put = |by: &str, kind: &str, task: Option<&str>, data: serde_json::Value| {
             let actor = by.split(':').next().unwrap();
@@ -316,6 +336,39 @@ mod tests {
             told[0]
                 .1
                 .contains("Nobody has: o/r#7, as task:r/7 (by date alone)."),
+            "{told:?}"
+        );
+    }
+
+    /// The line about an agent at rest beside its pull request (#3185) asks neither for room nor
+    /// for the forge: it is what frees the memory. Said once, also after a restart.
+    #[tokio::test]
+    async fn an_agent_at_rest_for_long_is_said_with_no_room_and_a_silent_forge() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = fleet_at_rest(dir.path(), 13).await;
+        let full = json!({"host": "h", "disk_free": 0, "disk_total": 1, "agents": 0,
+            "machine": {"cores": 8, "load1": 0.0, "load5": 0.0, "load15": 0.0,
+                "memory_used": 0, "memory_total": 1u64 << 40}});
+        let e = json!({"id": crate::event::new_id(), "v": 1, "ts": Utc::now(),
+            "actor": {"kind": "host", "id": "host:h"}, "project": "r",
+            "type": "host.health", "data": full});
+        let e: crate::event::Event = serde_json::from_value(e).unwrap();
+        host.replica.lock().unwrap().append(&e).unwrap();
+        let room = crate::room::room(&host.view().unwrap().state, &BTreeMap::new(), Utc::now());
+        assert_eq!(room.iter().map(|r| r.heavy + r.light).sum::<u64>(), 0);
+        assert_eq!(room.len(), 1);
+        let gh = gh(dir.path());
+        std::fs::write(dir.path().join("shut"), "").unwrap();
+        for _ in 0..2 {
+            let held = Held::default();
+            pass(&host, &Gates::default(), &gh, &held).await.unwrap();
+        }
+        let told = told(&host).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, LEAD);
+        assert!(told[0].1.starts_with("w has rested since"), "{told:?}");
+        assert!(
+            told[0].1.contains("its READY for o/r#1 has its yes"),
             "{told:?}"
         );
     }
