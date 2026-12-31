@@ -208,9 +208,10 @@ pub(crate) fn for_page(
     now: DateTime<Utc>,
 ) -> Option<crate::idle_work::page::Read> {
     let (kept, _) = read::<Kept>(&data_dir.join("idle_work.json")).ok()?;
-    kept.at.filter(|at| now - *at < crate::doctor::TICK_STALE)?;
+    let at = kept.at.filter(|at| now - *at < crate::doctor::TICK_STALE)?;
     let (list, _) = read::<List>(&crate::issue_list::file(data_dir)).ok()?;
     Some(crate::idle_work::page::Read {
+        at,
         list,
         pace: kept.pace,
         room: (kept.room)

@@ -3748,7 +3748,8 @@ to the coordinator, over all leads. No event or `State` field is added.
 `GET /board` has `rest` (`AtRest` of `web/src/atRest.ts`): `agents`, by agent that is idle or done,
 its `kind` (`waits`, `free`, `unexplained`, `full`, `over`, `lead`) and `why` in words; `counts`, in
 which each agent up is once beside `up`; `nobody` (`n`, `issues`, `unread`, `next`); and `no_new`
-(`window`, `ends`, `room`) while the quota stops a new agent. The hub reads both files once a minute
+(`window`, `ends`, `lasts`, `room`) while the quota stops a new agent: `ends` is when the quota ends at
+the pace of the last day, counted from the pass and to 10 minutes, or with `lasts` its reset. The hub reads both files once a minute
 when they are on its machine and the pass is under 30 minutes old; else `issues` is false and `no_new`
 is absent.
 

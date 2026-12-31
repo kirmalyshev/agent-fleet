@@ -598,3 +598,56 @@ fn the_page_names_the_next_piece_and_says_when_issues_were_not_read() {
     assert_eq!(without["nobody"]["n"], 0);
     assert_eq!(without["nobody"]["issues"], false);
 }
+
+/// While the quota stops new agents the page is told the same again 20 seconds later: another
+/// answer would be another board for every page that waits.
+#[test]
+fn nothing_of_the_page_changes_with_the_clock_alone() {
+    let mut s = fleet();
+    worker(&mut s, "free", LEAD, Some(60));
+    let (pace, now) = crate::quota_pace::tests::watched(10, 3, 40.0, 1.0);
+    let read = page::Read {
+        at: now,
+        pace,
+        ..Default::default()
+    };
+    let mut ranked = page::Ranked::default();
+    let mut look = |now| serde_json::to_string(&page::page(&s, Some(&read), &mut ranked, now));
+    let first = look(now).unwrap();
+    assert!(first.contains("\"no_new\""), "{first}");
+    assert_eq!(first, look(now + Duration::seconds(20)).unwrap());
+}
+
+/// A ranking that finds nothing is not done again at each build.
+#[test]
+fn work_in_no_leads_repository_is_ranked_once_a_minute() {
+    let mut s = fleet();
+    let away = |s: &mut State, n: i64| {
+        let id = format!("task:elsewhere/{n}");
+        let actor = json!({"kind": "agent", "id": ROOT});
+        let e = json!({"id": crate::event::new_id(), "v": 1, "ts": at(n), "actor": actor,
+            "project": "elsewhere", "type": "task.created", "task": id, "data": {"title": "t"}});
+        s.apply(&serde_json::from_value(e).unwrap());
+    };
+    away(&mut s, 5);
+    let mut ranked = page::Ranked::default();
+    let mut look = |s: &State, now| {
+        let p = serde_json::to_value(page::page(s, None, &mut ranked, now)).unwrap();
+        (
+            p["nobody"]["n"].clone(),
+            p["nobody"]["next"].clone(),
+            ranked.times,
+        )
+    };
+    let sec = |n| at(200) + Duration::seconds(n);
+    assert_eq!(look(&s, sec(0)), (json!(1), json!([]), 1));
+    assert_eq!(look(&s, sec(20)).2, 1);
+    away(&mut s, 6);
+    assert_eq!(
+        look(&s, sec(30)),
+        (json!(2), json!([]), 2),
+        "there is more work"
+    );
+    assert_eq!(look(&s, sec(40)).2, 2);
+    assert_eq!(look(&s, sec(61)).2, 3, "a new minute");
+}

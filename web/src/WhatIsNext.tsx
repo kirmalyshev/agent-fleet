@@ -1,4 +1,5 @@
 import {useState} from 'react';
+import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {Text} from '@astryxdesign/core/Text';
@@ -23,9 +24,8 @@ export function WhatIsNext({rest, state}: {rest: AtRest; state: Board['state']})
     setOpen(open);
   };
   return (
-    <details open={isOpen} onToggle={e => change(e.currentTarget.open)} style={{marginBlockStart: 8, maxWidth: 900}}>
-      <summary style={{cursor: 'pointer'}}><Text>{free.length ? 'Who is free, and what is next' : 'What is next'}</Text></summary>
-      <VStack gap={1} style={{paddingBlockStart: 6, paddingInlineStart: 18}}>
+    <Collapsible chevronPosition="start" isOpen={isOpen} onOpenChange={change} trigger={<Text>{free.length ? 'Who is free, and what is next' : 'What is next'}</Text>} style={{marginBlockStart: 6, maxWidth: 900}}>
+      <VStack gap={1} style={{paddingBlockStart: 4, paddingInlineStart: 26}}>
         {free.map(a => (
           <Text key={a.id} display="block">
             <Text weight="semibold">{a.name}</Text>
@@ -45,6 +45,6 @@ export function WhatIsNext({rest, state}: {rest: AtRest; state: Board['state']})
         </Text>
         {quota && <Text display="block" color="secondary">{quota}</Text>}
       </VStack>
-    </details>
+    </Collapsible>
   );
 }

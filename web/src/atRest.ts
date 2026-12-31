@@ -9,8 +9,9 @@ export type AtRest = {
   counts: Record<'up' | 'working' | 'blocked' | 'waits' | 'free' | 'unexplained' | 'full' | 'over' | 'leads' | 'unknown', number>;
   /** `issues`: open issues are counted too. `unread`: repositories whose issues were not read. */
   nobody: {n: number; issues: boolean; unread?: string[]; next: {name: string; title: string; url?: string}[]};
-  /** Which quota keeps a new agent from starting, and when it ends at the pace of the last day. */
-  no_new?: {window: string; ends: string; room?: number};
+  /** Which quota keeps a new agent from starting, and when it ends at the pace of the last day; with
+   * `lasts` it is just enough for those at work and `ends` is its reset. */
+  no_new?: {window: string; ends: string; lasts?: boolean; room?: number};
 };
 type Agents = Record<string, {since?: string}>;
 type Roles = Record<string, {lead?: string | null}>;
@@ -74,6 +75,8 @@ export function noNewAgent({no_new: q}: AtRest, hasFree: boolean, timeZone?: str
   const day = at.toLocaleDateString('en-GB', {day: 'numeric', month: 'long', timeZone});
   const time = at.toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit', timeZone});
   const quota = q.window === 'week' || q.window === 'day' ? `the ${q.window}\u2019s quota` : 'the quota';
+  const instead = hasFree ? ' A free one takes the next task only in place of other work.' : '';
+  if (q.lasts) return `No new agent now: ${quota} is just enough for those at work until it resets ${day}, ${time}.${instead}`;
   const room = q.room === undefined ? '' : ` (the machine has room for ${q.room})`;
-  return `No new agent now: at the pace of the last day ${quota} ends ${day}, ${time}${room}.${hasFree ? ' A free one takes the next task only in place of other work.' : ''}`;
+  return `No new agent now: at the pace of the last day ${quota} ends ${day}, ${time}${room}.${instead}`;
 }

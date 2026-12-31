@@ -36,5 +36,6 @@ test('the quota is named only when it stops a new agent, the room only when it i
   assert.equal(noNewAgent(rest({}), true), undefined);
   const at = {...rest({}), no_new: {window: 'week', ends: '2026-01-02T22:00:00Z', room: 4}};
   assert.equal(noNewAgent(at, false, 'UTC'), 'No new agent now: at the pace of the last day the week\u2019s quota ends 2 January, 22:00 (the machine has room for 4).');
+  assert.equal(noNewAgent({...at, no_new: {...at.no_new, lasts: true}}, false, 'UTC'), 'No new agent now: the week\u2019s quota is just enough for those at work until it resets 2 January, 22:00.');
   assert.match(noNewAgent({...at, no_new: {...at.no_new, room: undefined}}, true, 'UTC')!, /22:00\. A free one takes/);
 });

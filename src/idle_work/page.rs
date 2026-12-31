@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::DurationRound;
 use serde::Serialize;
 
 use super::*;
@@ -12,6 +13,8 @@ use crate::fleet_config::LeadLimits;
 /// What the coordinator's host keeps beside its log. The hub has it when it runs on that machine.
 #[derive(Debug, Default)]
 pub struct Read {
+    /// When its pass read all this.
+    pub at: DateTime<Utc>,
     pub list: List,
     pub pace: Pace,
     pub room: Option<u64>,
@@ -82,7 +85,11 @@ struct Nobody {
 #[derive(Debug, Default)]
 pub struct Ranked {
     minute: i64,
+    /// How much had nobody then.
+    of: usize,
     next: Vec<Next>,
+    #[cfg(test)]
+    pub(super) times: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,7 +105,11 @@ struct Next {
 #[derive(Debug, Serialize)]
 struct NoNew {
     window: String,
+    /// When it ends at the pace of the last day; with `lasts`, when it resets.
     ends: DateTime<Utc>,
+    /// It is just enough for those at work until it resets.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    lasts: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     room: Option<u64>,
 }
@@ -141,12 +152,18 @@ pub fn page(s: &State, read: Option<&Read>, ranked: &mut Ranked, now: DateTime<U
         }
     }
     // What somebody took since is out at once, also between two rankings.
+    let had = !ranked.next.is_empty();
     ranked.next.retain(|p| work.has(&p.task));
     let minute = now.timestamp() / 60;
-    if ranked.minute != minute || (ranked.next.is_empty() && work.len() > 0) {
+    // With no piece left or none found: only when something changed, not at each build.
+    let anew = ranked.next.is_empty() && (had || ranked.of != work.len());
+    if ranked.minute != minute || anew {
         *ranked = Ranked {
             minute,
+            of: work.len(),
             next: next(s, &work, &free, now),
+            #[cfg(test)]
+            times: ranked.times + 1,
         };
     }
     let unread = work.list.unread().map(|(repo, _)| repo.to_string());
@@ -161,9 +178,19 @@ pub fn page(s: &State, read: Option<&Read>, ranked: &mut Ranked, now: DateTime<U
             .filter(|(id, _)| (s.roles.get(*id)).is_some_and(|r| r.level == Level::Implementer))
             .filter_map(|(_, a)| Some(format!("{}:{}", a.host, a.kind.as_deref()?)))
             .collect();
-        let (window, ends) = r.pace.ends(&keys, now)?;
-        let room = r.room;
-        Some(NoNew { window, ends, room })
+        // Counted from the pass and to 10 minutes: from the clock of each build the board would be
+        // another one each time, and every page that waits for a change would be answered.
+        let until = r.pace.until(&keys, r.at)?;
+        let ends = match until.lasts {
+            true => until.at,
+            false => until.at.duration_trunc(Duration::minutes(10)).ok()?,
+        };
+        Some(NoNew {
+            window: until.window,
+            ends,
+            lasts: until.lasts,
+            room: r.room,
+        })
     });
     Page {
         agents,
