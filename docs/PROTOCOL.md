@@ -3971,7 +3971,8 @@ for the old id of one moved to another workspace; so the host asks `pane.get` th
 `pane_not_found` is a closed pane. With the old pane closed the old session's own process must have ended
 too, beside what the records say; without its marks nothing is started. With the last try's pane closed
 no agent program may run that was started in it, by its `HERDR_PANE_ID`, nor one younger than the vacancy
-whose environment cannot be read. A yes begins a try: `Rotating` as the next attempt, owned by
+whose environment cannot be read or shows no variable, as a hidden one does; programs of another user
+do not count. A yes begins a try: `Rotating` as the next attempt, owned by
 the host's own process, 8 minutes at most. It types nothing into the old pane, where a person's
 words may stand: it makes a workspace of its own in `[coordinator] cwd`, else in the folder of the
 start record, else where the old pane's shell stands,

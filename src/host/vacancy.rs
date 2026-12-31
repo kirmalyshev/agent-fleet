@@ -115,15 +115,18 @@ fn aged(handover: &str, since: DateTime<Utc>, now: DateTime<Utc>) -> String {
 }
 
 /// Why what was started in the closed pane `pane` may still run, if it may: one of `programs` was
-/// started in it, or began after `since` and cannot be asked.
+/// started in it, or began after `since` and cannot be asked. A hidden environment reads as one
+/// with no variable in it. One of another user (`theirs`) is none of the host's.
 fn outlived(
     (pane, session): (&str, &str),
     since: DateTime<Utc>,
     programs: impl IntoIterator<Item = u32>,
+    theirs: impl Fn(u32) -> bool,
     environ: impl Fn(u32) -> Option<Vec<u8>>,
     started: impl Fn(u32) -> Option<DateTime<Utc>>,
 ) -> Option<String> {
-    programs.into_iter().find_map(|pid| match environ(pid) {
+    let mut ours = programs.into_iter().filter(|pid| !theirs(*pid));
+    ours.find_map(|pid| match environ(pid).filter(|env| env.contains(&b'=')) {
         Some(env) => ended::of_herdr_pane(&env, pane, session)
             .then(|| format!("process {pid} was started there and still runs")),
         None => started(pid)
@@ -486,8 +489,11 @@ impl Host {
                 let programs = table.keys().copied();
                 let programs = programs.filter(|&pid| crate::kill::is_agent_program(&table, pid));
                 let at = (made.pane.as_str(), self.cfg.session.as_str());
+                // SAFETY: getuid has no precondition and cannot fail.
+                let uid = unsafe { libc::getuid() };
+                let theirs = |pid| crate::platform::owner(pid).is_some_and(|o| o != uid);
                 let (environ, started) = (crate::platform::environ, crate::platform::started_exact);
-                if let Some(why) = outlived(at, since, programs, environ, started) {
+                if let Some(why) = outlived(at, since, programs, theirs, environ, started) {
                     return Err(format!(
                         "the workspace \"{label}\" ({}) of the last try is closed, and {why}",
                         made.workspace
@@ -1335,7 +1341,12 @@ pub(super) mod tests {
         };
         let ask = |env: Option<Vec<u8>>, started: Option<DateTime<Utc>>| {
             let since = now - TimeDelta::minutes(10);
-            outlived(("n9:p1", "s"), since, [7], |_| env.clone(), |_| started).is_some()
+            let of = |theirs: bool| {
+                let env = |_| env.clone();
+                outlived(("n9:p1", "s"), since, [7], |_| theirs, env, |_| started).is_some()
+            };
+            assert!(!of(true), "another user's");
+            of(false)
         };
         assert!(ask(env("n9:p1", "s"), Some(now)));
         assert!(!ask(env("n9:p2", "s"), Some(now)), "another pane");
@@ -1343,6 +1354,11 @@ pub(super) mod tests {
         assert!(ask(None, Some(now)), "it may be the one");
         assert!(!ask(None, Some(before)), "older than the vacancy");
         assert!(!ask(None, None), "it is gone");
+        for hidden in ["", "\0\0\0"] {
+            let hidden = || Some(hidden.as_bytes().to_vec());
+            assert!(ask(hidden(), Some(now)), "it may be the one");
+            assert!(!ask(hidden(), Some(before)), "older than the vacancy");
+        }
     }
 
     /// The old coordinator's pane is closed: its marks say whether it ended.
