@@ -233,6 +233,21 @@ pub fn argv(pid: u32) -> Vec<String> {
         .collect()
 }
 
+/// Only a process that hides its own, or another user's.
+pub fn hides_environments() -> bool {
+    false
+}
+
+/// Asked only where environments are hidden.
+pub fn has_terminal(_: u32) -> Option<bool> {
+    None
+}
+
+/// Asked only where environments are hidden.
+pub fn service_pids() -> Option<std::collections::HashSet<u32>> {
+    None
+}
+
 pub fn argvs(pids: &[u32]) -> Vec<(u32, Vec<String>)> {
     pids.iter().map(|&p| (p, argv(p))).collect()
 }

@@ -85,7 +85,8 @@ pub(crate) enum Proof {
     Refused,
     /// Nothing of a write was sent: it may be tried again.
     Unsent,
-    /// A write may have happened, so it is never tried again; a check says nothing.
+    /// A write may have happened, so it is tried again only where the multiplexer types a call
+    /// once (`View::new_call`); a check says nothing.
     Unsure,
     /// It was typed too long ago to be written now.
     Late,
@@ -159,6 +160,12 @@ impl Fault {
             broke: Some(broke),
             ..self
         }
+    }
+
+    /// Of a write that went out and had no answer in its time.
+    pub(crate) fn unanswered() -> Fault {
+        let why = "it was not confirmed in time: look before you type it again";
+        Fault::new(Proof::Unsure, why).broke(Broke::NoAnswer)
     }
 
     /// Of a check by `who`: `no` when it said that the pane or its agent is not there.
@@ -325,6 +332,17 @@ impl View {
         orca::View::find(bin, panes, handle, name).map(View::Orca)
     }
 
+    /// Whether `other` is this very terminal, as both were last seen: what is remembered of one is
+    /// not said of another under the same name (#2879).
+    pub(crate) fn is_same(&self, other: &View) -> bool {
+        match (self, other) {
+            (View::Herdr(a), View::Herdr(b)) => a.is_same(b),
+            (View::Tmux(a), View::Tmux(b)) => a.is_same(b),
+            (View::Orca(a), View::Orca(b)) => a.is_same(b),
+            _ => false,
+        }
+    }
+
     /// Whether the multiplexer only reads this pane's screen: no history, and no held size.
     pub(crate) fn only_reads(&self) -> bool {
         matches!(self, View::Orca(_))
@@ -373,6 +391,23 @@ impl View {
         let back = self.scrolled_back();
         (back != std::mem::replace(said, back))
             .then(|| serde_json::json!({ "type": "scrolled", "back": back }).to_string())
+    }
+
+    /// What is typed from here on is another call, not the last one tried again. Whether the
+    /// multiplexer types a call only once, however often it is tried (#2879).
+    pub(crate) fn new_call(&self) -> bool {
+        matches!(self, View::Tmux(v) if v.new_call())
+    }
+
+    /// Whether the pane shows a question, by its screen or by what the multiplexer says of the
+    /// agent: what was typed before it came up would pick an answer (#2879).
+    pub(crate) async fn asks(&self) -> anyhow::Result<bool> {
+        let (says, screen) = match self {
+            View::Herdr(v) => (v.is_blocked().await?, v.screen().await?),
+            View::Tmux(v) => (false, v.screen().await?),
+            View::Orca(v) => (false, v.screen().await?),
+        };
+        Ok(says || crate::program::screen::dialog_open(screen.trim_end()))
     }
 
     /// Bytes as typed. The caller has just asked `occupied`, as for `paste` and `key`.

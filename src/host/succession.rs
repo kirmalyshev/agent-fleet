@@ -376,6 +376,40 @@ mod tests {
         assert_eq!(hub.current(NEXT), NAME);
     }
 
+    /// #3075: the workspace of a lead that was taken in is a person's and keeps its label when
+    /// the successor takes the name; one its spawn made takes the `-prev` name.
+    #[tokio::test]
+    async fn a_succession_leaves_the_label_of_a_taken_in_agents_workspace() {
+        for (taken_in, want) in [(true, "a"), (false, "a-prev")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, mut state) = due(dir.path(), true, true).await;
+            let spawn = state.spawns.values_mut().find(|s| s.request.agent == NAME);
+            spawn.unwrap().adopted = taken_in;
+            let workspaces = [("w".to_string(), "a".to_string())];
+            fake.workspaces.lock().unwrap().extend(workspaces);
+            let due = state.name_due(NAME).unwrap();
+            let prev = state.prev_id(NAME).unwrap();
+            state.apply(
+                &host
+                    .presence(Known::AgentRenamed(AgentRenamed {
+                        agent: NAME.into(),
+                        pane: "w:2".into(),
+                        from: Some(due.successor),
+                        rule: SUCCEED.into(),
+                        prev: Some(prev.clone()),
+                    }))
+                    .into_event(),
+            );
+            assert_eq!(state.adopted(&prev), taken_in);
+            host.renamed(&state, &mut HashMap::new()).await;
+            assert!(
+                renames(&fake).contains(&pair("w:1", "a-prev")),
+                "{taken_in}"
+            );
+            assert_eq!(fake.workspaces.lock().unwrap()["w"], want, "{taken_in}");
+        }
+    }
+
     /// The hub takes no event after the pane rename: the old session, in a pane named `-prev`
     /// with its records still under the name, closes all the same, and the tick finishes.
     #[tokio::test]

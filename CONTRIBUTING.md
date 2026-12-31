@@ -175,6 +175,8 @@ installers goes there.
 | `src/shipped/take.rs`, `src/cli/rules.rs` | `agent-fleet rules --take` and `--undo` (#2823): what of an edited copy is the person's, the move to `rules.md` and the way back; and the command's words. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/hub/commit.rs` | One commit for all that waits (#2649): the writes are held in `store`'s list and a thread commits them outside the hub's lock; what a write request waits for, and what a failed commit takes back. |
+| `src/hub/delta.rs` | `/board?since=` (#3117): which entries of the board changed since the one the asker holds, and when only the whole board will do. |
+| `src/hub/differs.rs` | `POST /board/differs` (#3117): a page says which entries of the board it merged are not the hub's (`web/src/delta.ts`); the log line, and the hub's one tell to the coordinator. |
 | `src/hub/wait.rs` | The `/board` requests kept until there is news (#1534): what wakes them, how many, how often the board is built for them. |
 | `src/hub/chats.rs` | The board's part of work handed in from a chat (#2192): `given.chats` (the tasks, the answers chats gave) and `/board/retake`, "This was not me". |
 | `src/hub/goals.rs` | What the board shows of goals (#2130): `board.goals` and one goal's page, in the types of `web/src/goals.ts`. It orders and words what `src/state/goals/marks.rs` counts. |
@@ -223,6 +225,8 @@ installers goes there.
 | `src/peers.rs` | What two hubs share (#2570): the peer files, the kinds that cross and the frames of the link. |
 | `src/pane_input.rs` | What a browser types into a pane and how it is written, for the hub's own panes and a host's: the messages, the one typing task, the composer's paste and Enter. The caller's `Gate` is asked before each write. |
 | `src/pane_failures.rs` | The typing calls that failed, for the log of the hub and the host (#2879): how each failed and how often, never what was typed. |
+| `src/pane_keeper.rs` | Types for one page's name into one pane (#2879): runs the tables of `pane_writer.rs`, lives on between two sockets of the page, and says the last word when the program ends in order. |
+| `src/pane_writer.rs` | What a machine remembers of a page that types into one of its panes (#2879): the tables of its writer and of its socket, so that a page can send again what has no answer and nothing is typed twice. |
 | `src/cli/panes.rs` | `panes on\|off` and `panes typing on\|off`: turning on is a person's. |
 | `src/remote_pane.rs` | What the hub and a host share for a pane on another machine: `panes.toml`, the pane token, finding a pane by its id. |
 | `src/mux/t3code.rs` | The T3 Code side of the port: herdr's vocabulary answered through T3 Code's MCP endpoint (a pane is a thread), and the ledger of the threads the fleet launched, the only proof one is its own. Research: [docs/mux-t3code.md](docs/mux-t3code.md). |

@@ -138,6 +138,11 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             {
                 let sp = scan::Procs::read();
                 let attrib = scan::Attrib::of(s, &host, &sp, Vec::new(), scan::env_mark);
+                // Whose each is by its marks, by the name that agent has now (#3083).
+                h.claims = pids
+                    .iter()
+                    .map(|&p| (p, kill::Claim::of(s, &a.id, attrib.whose(&sp, p))))
+                    .collect();
                 h.marked = scan::attributed(&sp, &attrib, &a.id, &std::collections::HashSet::new())
                     .into_iter()
                     .map(|l| l.pid)

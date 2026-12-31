@@ -9,6 +9,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -354,7 +355,16 @@ impl Fleet {
         let mut hub = fleet.command("hub");
         hub.args(["hub", "--listen", &socket.addr]);
         hub.stdout(Stdio::null()).stderr(fleet.log("hub"));
+        // As one started with `&` from a script: it ignores Ctrl+C.
+        // SAFETY: `signal` is async-signal-safe, and it runs in the child alone.
+        unsafe {
+            hub.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+                Ok(())
+            });
+        }
         let hub = socket.spawn(&mut hub, &fleet.watch);
+        std::fs::write(fleet.path("hub.pid"), hub.id().to_string()).unwrap();
         fleet.watch.keep(hub);
         let line = Line::to(&fleet.addr);
         // SAFETY: getuid only reads.
@@ -381,16 +391,29 @@ impl Fleet {
                     "sleep 900",
                 ],
             );
-            let token = fleet.path("hub/data/token");
-            let mut host = fleet.command(who);
-            host.args(["host", "--session", "s", "--host-name", who])
-                .args(["--hub", &format!("http://{hub}"), "--token-file"])
-                .arg(token)
-                .stdout(Stdio::null())
-                .stderr(fleet.log(who));
-            fleet.watch.keep(host.spawn().unwrap());
+            fleet.host(who, hub);
         }
         (fleet, line)
+    }
+
+    /// Starts the host `who`, which dials `hub`. Its pid.
+    fn host(&self, who: &str, hub: &str) -> u32 {
+        let log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.path(&format!("{who}.log")))
+            .unwrap();
+        let mut host = self.command(who);
+        host.args(["host", "--session", "s", "--host-name", who])
+            .args(["--hub", &format!("http://{hub}"), "--token-file"])
+            .arg(self.path("hub/data/token"))
+            .stdout(Stdio::null())
+            .stderr(log);
+        let child = host.spawn().unwrap();
+        let pid = child.id();
+        std::fs::write(self.path(&format!("{who}.pid")), pid.to_string()).unwrap();
+        self.watch.keep(child);
+        pid
     }
 }
 
@@ -985,6 +1008,60 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     assert!(ended(&mut page).await["final"].is_null());
     line.mend();
     fleet.offered("the far host is back", before);
+
+    // A page that gave its name: the line goes with its answer on the way, and what it sends
+    // again on the next one is typed once, in order.
+    let named = async |page: &mut Socket, sent: u64, ended: u64| {
+        let name = json!({"type": "name", "name": "tab", "sent": sent, "ended": ended, "after": 0});
+        say(page, name).await;
+        let said = message(page, "named").await;
+        assert_eq!(said["on"], true);
+        said["known"] == true
+    };
+    let mut page = typed_view().await;
+    assert!(!named(&mut page, 0, 0).await);
+    let first = json!({"type": "text", "text": "named-one\r", "n": 1, "after": 0});
+    say(&mut page, first.clone()).await;
+    fleet.until("typed", || got().contains("named-one").then_some(()));
+    let before = fleet.offers();
+    line.cut();
+    ended(&mut page).await;
+    line.mend();
+    fleet.offered("the far host is back again", before);
+    let mut page = typed_view().await;
+    assert!(named(&mut page, 1, 0).await, "the host still knows it");
+    let second = json!({"type": "text", "text": "named-two\r", "n": 2, "after": 0});
+    for mut input in [first, second] {
+        input["kept"] = true.into();
+        say(&mut page, input).await;
+    }
+    while message(&mut page, "typed").await["n"] != 2 {}
+    let typed = got();
+    assert_eq!(typed.matches("named-one").count(), 1, "{typed}");
+    assert!(typed.find("named-one") < typed.find("named-two"), "{typed}");
+
+    // The host's service is stopped: its last word reaches the page through the hub, and the
+    // page goes on with the next host.
+    let before = fleet.offers();
+    let pid = std::fs::read_to_string(fleet.path("far.pid")).unwrap();
+    // SAFETY: a signal to the host this test started and still holds as its child.
+    assert_eq!(
+        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGTERM) },
+        0
+    );
+    let stopped = Instant::now();
+    assert_eq!(message(&mut page, "last").await["n"], 2);
+    ended(&mut page).await;
+    eprintln!("the view ended {:?} after the stop", stopped.elapsed());
+    fleet.host("far", &line.addr);
+    fleet.offered("the next far host connects", before);
+    let mut page = typed_view().await;
+    assert!(!named(&mut page, 2, 2).await, "it begins with no names");
+    let third = json!({"type": "text", "text": "named-three\r", "n": 3, "after": 0});
+    say(&mut page, third).await;
+    assert_eq!(message(&mut page, "typed").await["n"], 3);
+    assert_eq!(got().matches("named-").count(), 3);
+
     let mut page = typed_view().await;
 
     // The word goes while the view is open: nothing more is written, and the view ends for the
@@ -1168,6 +1245,35 @@ async fn a_host_of_the_hubs_folder_under_another_name_opens_here() {
     let mut running = host();
     fleet.until("it is back", here);
     typed("second").await;
+
+    // The hub's service is stopped: a page that gave its name hears up to where all is settled.
+    let mut page = view_of(&fleet, BOSS).await;
+    let beat = message(&mut page, "beat").await["at"].clone();
+    let name = json!({"type": "name", "name": "tab", "sent": 0, "ended": 0});
+    let third = json!({"type": "text", "text": "third", "n": 1, "beat": beat, "after": 0});
+    page.send(Message::Text(name.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut page, "named").await["on"], true);
+    page.send(Message::Text(third.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut page, "typed").await["n"], 1);
+    let pid = std::fs::read_to_string(fleet.path("hub.pid")).unwrap();
+    // SAFETY: a signal to the hub this test started and still holds as its child.
+    let signal = |s| assert_eq!(unsafe { libc::kill(pid.parse().unwrap(), s) }, 0);
+    // It ignored that one as it started, and does still.
+    signal(libc::SIGINT);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let probe = json!({"type": "probe", "n": 9}).to_string();
+    page.send(Message::Text(probe.into())).await.unwrap();
+    assert_eq!(message(&mut page, "probed").await["n"], 9);
+    signal(libc::SIGTERM);
+    assert_eq!(message(&mut page, "last").await["n"], 1);
+    while next(&mut page).await.is_some() {}
+    fleet.until("the hub is gone", || {
+        TcpStream::connect(&fleet.addr).is_err().then_some(())
+    });
     running.kill().unwrap();
     running.wait().unwrap();
 }

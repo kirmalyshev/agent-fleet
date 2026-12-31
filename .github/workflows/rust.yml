@@ -456,7 +456,7 @@ jobs:
       timeout-minutes: 5
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
     # Also after a failed install, so that each failure is named.
-    - name: "Web test: the Panes tab on tmux, against this hub"
+    - name: "Web tests against this hub: the Panes tab on tmux, and the changes of the board"
       if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       timeout-minutes: 5
       working-directory: web

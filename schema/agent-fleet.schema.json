@@ -3265,7 +3265,7 @@
               ]
             },
             "confirmed": {
-              "description": "Written by the host alone, with `started`: its scan found the leader alive at that start\nand, where its environment reads, carrying the job mark of `agent` (#483). Readers only\nuntil every host runs this; no writer sets it yet.",
+              "description": "Written by the host alone, with `started`: its scan found the leader alive at that start\nand, where its environment reads, carrying the job mark of `agent` (#483). Until\nthen the record gives its agent neither the group nor the session.",
               "type": "boolean"
             },
             "host": {
@@ -3278,7 +3278,7 @@
               "type": "integer"
             },
             "sid": {
-              "description": "The session the job started in (Linux `/proc/<pid>/stat`): its processes stay its\nagent's once the leader exits or they leave the group, even when their environment is\nunreadable (#470).",
+              "description": "The session the job started in (Linux `/proc/<pid>/stat`, macOS `getsid`): its processes stay its\nagent's once the leader exits or they leave the group, even when their environment is\nunreadable (#470).",
               "format": "uint32",
               "minimum": 0,
               "type": [
