@@ -1,6 +1,6 @@
 use super::*;
 use crate::event::Event;
-use crate::pr_lifecycle::{OpenPr, Ready};
+use crate::pr_lifecycle::{OpenPr, Ready, ToldSince};
 use chrono::TimeZone;
 use serde_json::{Value, json};
 
@@ -59,6 +59,7 @@ fn worker(s: &mut State, name: &str, lead: &str, rests: Option<i64>) {
             repo: None,
             lead: None,
             at: at(0),
+            told: Some(ToldSince::Nothing),
         }),
         verdict: VerdictState::Ready {
             sha: "a".repeat(40),
