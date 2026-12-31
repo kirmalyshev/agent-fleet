@@ -2732,8 +2732,8 @@ pub struct ProcessDetached {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<u32>,
     /// Written by the host alone, with `started`: its scan found the leader alive at that start
-    /// and, where its environment reads, carrying the job mark of `agent` (#483). Readers only
-    /// until every host runs this; no writer sets it yet.
+    /// and, where its environment reads, carrying the job mark of `agent` (#483). Until
+    /// then the record gives its agent neither the group nor the session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub confirmed: bool,
 }

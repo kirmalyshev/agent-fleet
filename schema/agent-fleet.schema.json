@@ -3265,7 +3265,7 @@
               ]
             },
             "confirmed": {
-              "description": "Written by the host alone, with `started`: its scan found the leader alive at that start\nand, where its environment reads, carrying the job mark of `agent` (#483). Readers only\nuntil every host runs this; no writer sets it yet.",
+              "description": "Written by the host alone, with `started`: its scan found the leader alive at that start\nand, where its environment reads, carrying the job mark of `agent` (#483). Until\nthen the record gives its agent neither the group nor the session.",
               "type": "boolean"
             },
             "host": {

@@ -3330,10 +3330,12 @@ impl State {
                                 let ended = self.job_sessions.remove(&skey);
                                 // The host saw the session end or its number reused: a group
                                 // record that leads it and started after it is the new session
-                                // (#477), whoever's.
+                                // (#477), whoever's. One the host has not confirmed is its
+                                // writer's word (#483): its confirmation joins it later.
                                 if let Some(new) = self
                                     .detached
                                     .get(&skey)
+                                    .filter(|g| g.owns())
                                     .filter(|g| ended.is_none_or(|j| g.started > j.started))
                                 {
                                     self.job_sessions.insert(
@@ -5314,10 +5316,27 @@ mod tests {
             ),
             (b, t0 + chrono::Duration::minutes(2))
         );
-        // The host's end (it saw pid 600 alive and newer) hands the session to the newer
-        // group record that leads it; the clear leaves the group records alone.
         let mut end = job("host:h", 600, None, Some(600));
         end.actor.id = "host:h".into();
+        let mut seen = job("host:h", 600, Some(t1), None);
+        seen.actor.id = "host:h".into();
+        if let Body::Known(Known::ProcessDetached(d)) = &mut seen.body {
+            d.confirmed = true;
+        }
+        // #3083: a newer record the host has not confirmed gets no session at the end, and gets
+        // it with its confirmation.
+        let mut t = s.clone();
+        t.apply(&end);
+        assert!(!t.job_sessions.contains_key("h:600"), "a's word alone");
+        assert!(t.detached.contains_key("h:600"));
+        t.apply(&seen);
+        let j = &t.job_sessions["h:600"];
+        assert_eq!((j.agent.as_str(), j.started), (a, t1));
+        // Confirmed before the end: the session is b's until the host's end (it saw pid 600
+        // alive and newer) hands it to the newer group record that leads it; the clear leaves
+        // the group records alone.
+        s.apply(&seen);
+        assert_eq!(s.job_sessions["h:600"].agent, b);
         s.apply(&end);
         assert_eq!(
             (
