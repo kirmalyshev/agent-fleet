@@ -997,7 +997,7 @@ pub fn seat_idle(
                 .unwrap_or_default();
             let on = if let Some(h) = &held_on {
                 h.clone()
-            } else if let Some((r, _, _)) = resource_wait(s, a) {
+            } else if let Some((r, _, _)) = resource_wait(s, id, a) {
                 r
             } else if open_task {
                 "its open task".to_string()
@@ -2460,19 +2460,18 @@ fn eta_str(d: Duration) -> String {
     }
 }
 
-/// The resource the agent's worktree holds or queues for, as `(detail, since, eta)`: `since`
+/// The resource the agent holds or queues for (`State::charges`), as `(detail, since, eta)`: `since`
 /// starts the wait's clock, `eta` the holder's stated one ("~21m" in its scope). A legitimate
 /// wait, never `hung` or `stalled`.
-pub fn resource_wait(s: &State, a: &Agent) -> Option<(String, DateTime<Utc>, Option<Duration>)> {
-    let (_, w) = worktree_of(s, a)?;
-    let inside = |h: &Hold| {
-        h.cwd
-            .as_deref()
-            .is_some_and(|c| c == w.state.path || c.starts_with(&format!("{}/", w.state.path)))
-    };
+pub fn resource_wait(
+    s: &State,
+    id: &str,
+    a: &Agent,
+) -> Option<(String, DateTime<Utc>, Option<Duration>)> {
+    let its = |h: &Hold| s.charges(id, a, h);
     for r in s.resources.values().filter(|r| r.host == a.host) {
         if let Some(h) = &r.holder
-            && inside(h)
+            && its(h)
         {
             let scope = h
                 .scope
@@ -2481,7 +2480,7 @@ pub fn resource_wait(s: &State, a: &Agent) -> Option<(String, DateTime<Utc>, Opt
                 .unwrap_or_default();
             return Some((format!("holds {}{scope}", r.resource), h.since, None));
         }
-        if let Some(wt) = r.waiting.iter().find(|w| inside(w)) {
+        if let Some(wt) = r.waiting.iter().find(|w| its(w)) {
             let holder = r.holder.as_ref();
             let eta = holder.and_then(|h| h.scope.as_deref()).and_then(eta_of);
             let behind = holder
@@ -2515,7 +2514,7 @@ pub fn parked(s: &State, id: &str, a: &Agent) -> Option<String> {
     if held(s, id).is_some() {
         return Some("held".into());
     }
-    let (what, _, _) = resource_wait(s, a)?;
+    let (what, _, _) = resource_wait(s, id, a)?;
     let r = what.strip_prefix("waiting for ")?;
     Some(
         r.split(" behind")
@@ -2611,7 +2610,7 @@ pub fn hung(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<String
         HUNG_UNPROVEN
     };
     // a worktree waiting on a resource is a legitimate wait, not a hang
-    if resource_wait(s, a).is_some() {
+    if resource_wait(s, id, a).is_some() {
         return None;
     }
     let u = a.usage.as_ref()?;
@@ -3086,7 +3085,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         }
         if let Some(h) = held(s, id) {
             out.push(finding("held", id, format!("{h}{}", told(s, id))));
-        } else if resource_wait(s, a).is_none()
+        } else if resource_wait(s, id, a).is_none()
             && let Some(detail) = stalled(a, now, STALLED)
         {
             out.push(finding(
@@ -7419,6 +7418,7 @@ mod tests {
         s.worktrees
             .insert(worktree_key("h", "/w/a"), tree("/w/a", &[], 0, 0, now));
         let at = |pid, cwd: &str, mins| Hold {
+            agent: None,
             pid,
             started: None,
             cwd: Some(cwd.into()),
@@ -7470,6 +7470,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let seat = |scope: &str, mins| Hold {
+            agent: None,
             pid: 3,
             started: None,
             cwd: Some("/w/b".into()),
@@ -8000,6 +8001,7 @@ mod tests {
                 host: "h".into(),
                 resource: "sim".into(),
                 holder: Some(Hold {
+                    agent: None,
                     pid: 1,
                     started: None,
                     cwd: Some("/w/other".into()),
@@ -8007,6 +8009,7 @@ mod tests {
                     since: h(1),
                 }),
                 waiting: vec![Hold {
+                    agent: None,
                     pid: 2,
                     started: None,
                     cwd: Some("/w/a/x".into()),
@@ -8016,7 +8019,7 @@ mod tests {
             },
         );
         let q = s.agents.get("agent:h/s/q").unwrap();
-        let (detail, _, eta) = resource_wait(&s, q).unwrap();
+        let (detail, _, eta) = resource_wait(&s, "agent:h/s/q", q).unwrap();
         assert!(
             detail.contains("waiting for sim behind e2e, ~21m") || detail.contains("~21m"),
             "{detail}"
@@ -8038,6 +8041,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let w = |pid, scope: &str, mins| Hold {
+            agent: None,
             pid,
             started: None,
             cwd: Some("/w/b".into()),

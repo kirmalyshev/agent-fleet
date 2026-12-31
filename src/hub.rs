@@ -39,6 +39,8 @@ mod app;
 mod book;
 mod chats;
 mod commit;
+mod delta;
+mod differs;
 mod files;
 mod fonts;
 mod goals;
@@ -93,6 +95,10 @@ pub struct Hub {
     runs: Option<crate::state::HubRuns>,
     /// The newest `/board` body of each mode: without all tasks, and with.
     board_cache: [Option<Built>; 2],
+    /// What changed on the board of each mode, for those who ask with `since`.
+    board_deltas: [Arc<Mutex<delta::Deltas>>; 2],
+    /// What was said of a page whose merged board was not the hub's.
+    differs: differs::Said,
     /// The `/board` requests kept until the board is another one.
     waiters: wait::Waiters,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
@@ -116,6 +122,8 @@ pub struct Hub {
     local: panes::Local,
     /// The other machines that offer their panes (#2500).
     remote: panes::Remote,
+    /// The pages that type into this machine's panes and gave their name (#2879).
+    pane_names: panes::PageNames,
     /// The hub's `pane-tokens` file, read at each connection.
     pane_tokens: Option<PathBuf>,
     /// The fleet instance this hub serves: its tmux server holds the panes it may show.
@@ -414,6 +422,8 @@ impl Hub {
             board_start: ulid::Ulid::new().to_string(),
             runs: None,
             board_cache: [None, None],
+            board_deltas: Default::default(),
+            differs: Default::default(),
             committer: None,
             progress: Default::default(),
             waiters: wait::Waiters::default(),
@@ -429,6 +439,7 @@ impl Hub {
             tally_reads: 0,
             local: panes::Local::default(),
             remote: Default::default(),
+            pane_names: Default::default(),
             pane_tokens: None,
             instance: None,
             quiet_tells: false,
@@ -2973,6 +2984,12 @@ pub async fn serve(
         let operator = Scope::Shared(tokens.own.clone());
         phones::start(&shared, config, dir, operator);
     }
+    (shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pane_names
+        .ends)
+        .are_mine();
     let app = router_shared(shared.clone(), tokens);
     match exe {
         Ok(exe) => {
@@ -2994,7 +3011,13 @@ pub async fn serve(
                         .unwrap_or_else(|e| e.into_inner())
                         .waiters
                         .release();
-                    tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(200)));
+                    // Before the lock below, which each write into a pane asks for.
+                    let last_words = async {
+                        let wait = tokio::time::sleep(Duration::from_millis(200));
+                        tokio::join!(wait, crate::pane_keeper::last_word());
+                    };
+                    let runtime = tokio::runtime::Handle::current();
+                    tokio::task::block_in_place(|| runtime.block_on(last_words));
                     // Between requests: one that writes twice (an answer) is not cut in half.
                     let mut held = shared.lock().unwrap_or_else(|e| e.into_inner());
                     held.drain();
@@ -3157,6 +3180,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/kept", get(get_kept))
         .route("/tokens", get(get_tokens))
         .route("/board", get(get_board))
+        .route("/board/differs", differs::route())
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
@@ -3340,6 +3364,8 @@ struct Built {
 struct Board {
     etag: String,
     body: Bytes,
+    /// When it was built.
+    at: Instant,
     /// `None`: it is the board of now. Otherwise it was built before the last change, and the
     /// next build is due then.
     due: Option<Instant>,
@@ -3388,6 +3414,7 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
             return Ok(Board {
                 etag: built.etag.clone(),
                 body: built.body.clone(),
+                at: built.at,
                 due: due.filter(|_| !is_current),
             });
         }
@@ -3400,22 +3427,25 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
     body.extend_from_slice(&spliced);
     let etag = content_etag(&body);
     let body = Bytes::from(body);
+    let at = Instant::now();
     hub.board_cache[usize::from(all)] = Some(Built {
         key,
         etag: etag.clone(),
         body: body.clone(),
-        at: Instant::now(),
+        at,
     });
     Ok(Board {
         etag,
         body,
+        at,
         due: None,
     })
 }
 
 /// What the board shows: the state its views render, `doctor`'s findings, and which worktree
 /// each agent is in. `?wait=<seconds>` with the board's `ETag` is answered when there is another
-/// board, or with `304` when the time is over.
+/// board, or with `304` when the time is over. `?since=<ETag>` is answered with what changed since
+/// that board, where the hub can tell and it is less.
 async fn get_board(
     AxState(hub): AxState<Shared>,
     Query(q): Query<BoardQuery>,
@@ -3434,7 +3464,20 @@ async fn get_board(
             Err(r) => return reject(r),
         };
         if !if_none_match(&headers, &board.etag) {
-            break (board.etag, board.body);
+            break match &q.since {
+                Some(since) => {
+                    let deltas = hub.lock().unwrap().board_deltas[usize::from(all)].clone();
+                    let newest = delta::Newest {
+                        at: board.at,
+                        etag: board.etag,
+                        body: board.body,
+                    };
+                    let is_whole = q.whole.as_deref() == Some("1");
+                    // Off the hub's lock: nobody but those who ask so waits for it.
+                    deltas.lock().unwrap().answer(newest, since, is_whole)
+                }
+                None => (board.etag, board.body),
+            };
         }
         let Some((_, changes)) = kept.as_mut() else {
             return not_modified(&board.etag, holds);
@@ -3517,6 +3560,10 @@ fn content_etag(body: &[u8]) -> String {
 struct BoardQuery {
     all: Option<String>,
     wait: Option<u64>,
+    /// The `ETag` of the board the asker holds; empty: none yet, and it will ask for changes.
+    since: Option<String>,
+    /// `1`, with `since`: the changes and the whole board, both of one build, to compare.
+    whole: Option<String>,
 }
 
 pub(crate) const FNV_START: u64 = 0xcbf29ce484222325;
@@ -7404,7 +7451,7 @@ mod tests {
         }
     }
 
-    fn write_task(h: &mut Hub, task: &str, terminal_age: Option<chrono::Duration>) {
+    pub(super) fn write_task(h: &mut Hub, task: &str, terminal_age: Option<chrono::Duration>) {
         let now = chrono::Utc::now();
         let mut created = Envelope::new(
             agent("agent:h/s/a"),
@@ -7670,7 +7717,7 @@ mod tests {
     }
 
     /// A board server whose hub the test can still write to.
-    async fn kept_board_server() -> (Shared, String) {
+    pub(super) async fn kept_board_server() -> (Shared, String) {
         let shared: Shared = Arc::new(Mutex::new(hub()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -8156,6 +8203,7 @@ console.log("ok");
                 host: "h".into(),
                 resource: "sim".into(),
                 holder: Some(crate::state::Hold {
+                    agent: None,
                     pid: 4,
                     started: Some(now),
                     cwd: Some("/wt".into()),
@@ -11576,6 +11624,85 @@ console.log("ok");
         ));
     }
 
+    /// #3126: a [`serve`] of a test, with a folder and a runtime of its own. `abort` on its task
+    /// reaches neither what it spawned nor its threads, and one that opened the log while the
+    /// folder went left a file in it. So the end is that of the runtime, and then of all that has
+    /// the log open.
+    struct OwnHub {
+        task: Option<tokio::task::JoinHandle<Result<()>>>,
+        runtime: Option<tokio::runtime::Runtime>,
+        dir: tempfile::TempDir,
+    }
+
+    impl OwnHub {
+        /// `hub_file`: whether it writes `hub` in its folder.
+        fn start(
+            dir: tempfile::TempDir,
+            listen: Vec<SocketAddr>,
+            hub_file: bool,
+            token: String,
+            phones: Option<crate::fleet_config::PhonesConfig>,
+        ) -> OwnHub {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let (db, file) = (dir.path().join("h.db"), dir.path().join("hub"));
+            let task = runtime.spawn(async move {
+                serve(
+                    &listen,
+                    &db,
+                    hub_file.then_some(file.as_path()),
+                    Tokens::new(token),
+                    Default::default(),
+                    "h".into(),
+                    "i".into(),
+                    phones,
+                )
+                .await
+            });
+            OwnHub {
+                task: Some(task),
+                runtime: Some(runtime),
+                dir,
+            }
+        }
+
+        /// What it returned, when it has ended.
+        async fn ended(&mut self) -> Option<String> {
+            let task = self.task.take_if(|t| t.is_finished())?;
+            Some(format!("{:?}", task.await))
+        }
+    }
+
+    impl Drop for OwnHub {
+        fn drop(&mut self) {
+            if let Some(runtime) = self.runtime.take() {
+                runtime.shutdown_background();
+            }
+            // SQLite takes a log out of WAL only when no other connection has it open.
+            let log = rusqlite::Connection::open(self.dir.path().join("h.db")).unwrap();
+            let alone = || {
+                log.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0))
+                    .is_ok_and(|mode| mode == "delete")
+            };
+            log.busy_timeout(Duration::ZERO).unwrap();
+            let since = std::time::Instant::now();
+            while !alone() {
+                if since.elapsed() > Duration::from_secs(20) {
+                    // A panic in a panic would hide the first.
+                    assert!(
+                        std::thread::panicking(),
+                        "the hub ended and keeps its log open"
+                    );
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_unbindable_address_beside_loopback_does_not_stop_the_hub() {
         let dir = tempfile::tempdir().unwrap();
@@ -11585,20 +11712,7 @@ console.log("ok");
             .iter()
             .map(|a| a.parse().unwrap())
             .collect();
-        let (db, hf) = (dir.path().join("h.db"), hub_file.clone());
-        let task = tokio::spawn(async move {
-            serve(
-                &addrs,
-                &db,
-                Some(&hf),
-                Tokens::new("t".into()),
-                Default::default(),
-                "h".into(),
-                "i".into(),
-                None,
-            )
-            .await
-        });
+        let mut hub = OwnHub::start(dir, addrs, true, "t".into(), None);
         for _ in 0..100 {
             if std::fs::read_to_string(&hub_file).is_ok_and(|s| s.ends_with('\n')) {
                 break;
@@ -11607,8 +11721,7 @@ console.log("ok");
         }
         let url = std::fs::read_to_string(&hub_file).unwrap();
         assert!(url.starts_with("http://127.0.0.1:"), "{url}");
-        assert!(!task.is_finished(), "hub exited: {:?}", task.await);
-        task.abort();
+        assert_eq!(hub.ended().await, None, "hub exited");
     }
 
     /// #2780: who has the file open while a hub starts reads the old address whole: the new one
@@ -11618,7 +11731,7 @@ console.log("ok");
         use std::io::Read;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let (db, file) = (dir.path().join("h.db"), dir.path().join("hub"));
+        let file = dir.path().join("hub");
         let old = "http://127.0.0.1:1\n";
         std::fs::write(&file, old).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -11626,20 +11739,8 @@ console.log("ok");
         std::fs::write(dir.path().join("hub.tmp"), "http://127.0.0.1:2 and more\n").unwrap();
         let mut reader = std::fs::File::open(&file).unwrap();
 
-        let at = file.clone();
-        let task = tokio::spawn(async move {
-            serve(
-                &["127.0.0.1:0".parse().unwrap()],
-                &db,
-                Some(&at),
-                Tokens::new("t".into()),
-                Default::default(),
-                "h".into(),
-                "i".into(),
-                None,
-            )
-            .await
-        });
+        let listen = vec!["127.0.0.1:0".parse().unwrap()];
+        let mut hub = OwnHub::start(dir, listen, true, "t".into(), None);
         let now = || std::fs::read_to_string(&file).unwrap();
         for _ in 0..500 {
             if now() != old && now().ends_with('\n') {
@@ -11648,8 +11749,7 @@ console.log("ok");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let new = now();
-        assert!(!task.is_finished(), "hub exited: {:?}", task.await);
-        task.abort();
+        assert_eq!(hub.ended().await, None, "hub exited");
         assert!(new != old && new.starts_with("http://127.0.0.1:"), "{new}");
         assert_eq!(new.lines().count(), 1, "{new}");
         let mut read = String::new();
@@ -11657,7 +11757,7 @@ console.log("ok");
         assert_eq!(read, old, "the open file was written over");
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
-        assert!(!dir.path().join("hub.tmp").exists());
+        assert!(!hub.dir.path().join("hub.tmp").exists());
     }
 
     #[test]
@@ -11786,35 +11886,19 @@ console.log("ok");
             address: None,
             name: None,
         });
-        let (db, hub_file) = (dir.path().join("h.db"), dir.path().join("hub"));
         // This hub's own, so that no other test's hub on the port is taken for it.
         let token = dir.path().display().to_string();
-        let tokens = Tokens::new(token.clone());
-        let task = tokio::spawn(async move {
-            serve(
-                &[board],
-                &db,
-                own_db.then_some(hub_file.as_path()),
-                tokens,
-                Default::default(),
-                "h".into(),
-                "i".into(),
-                phones,
-            )
-            .await
-        });
+        let mut hub = OwnHub::start(dir, vec![board], own_db, token.clone(), phones);
         let state = reqwest::Client::new()
             .get(format!("http://{board}/state"))
             .bearer_auth(token);
         for _ in 0..500 {
-            if task.is_finished() {
-                return Err(format!("{:?}", task.await));
+            if let Some(why) = hub.ended().await {
+                return Err(why);
             }
             let ours = state.try_clone().unwrap().send().await;
             if ours.is_ok_and(|r| r.status().is_success()) {
-                let opened = dir.path().join("phone-key").exists();
-                task.abort();
-                return Ok(opened);
+                return Ok(hub.dir.path().join("phone-key").exists());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

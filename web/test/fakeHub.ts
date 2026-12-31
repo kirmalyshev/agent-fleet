@@ -6,6 +6,8 @@ import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import type {Board} from '../src/board.ts';
 import type {Item} from '../src/inbox.ts';
+import type {Change} from '../src/delta.ts';
+import {changes} from './changes.ts';
 import {BOARD} from './fixture.ts';
 import {fontAt} from './fontFiles.ts';
 
@@ -76,8 +78,17 @@ export async function arrived(got: unknown[], count: number) {
 
 /** `keeps`: the hub keeps a `?wait=` request until its board is another one, as `Board-Wait` says. */
 export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = {}, {keeps = false} = {}) {
-  /** The `/board` requests as they came: their query. */
+  /** The `/board` requests as they came: their query, without its `since`. */
   const asked: string[] = [];
+  /** The `since` of each; null for one that had none. */
+  const sinces: (string | null)[] = [];
+  /** The boards a `since` can name, by ETag, as they were sent. */
+  const sent = new Map<string, string>();
+  /** How many answers were changes and not a whole board. */
+  let deltas = 0;
+  let knowsSince = true;
+  let spoils: ((delta: Change[]) => void) | null = null;
+  const differs: {page: string; names: string[]}[] = [];
   let isDown = false;
   /** Set by `holdBoard`: what every `/board` request waits for before it is answered. */
   let gate: Promise<void> | null = null;
@@ -132,7 +143,9 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     if (path === '/board') {
       if (isDown) return request.socket.destroy();
       const {search, searchParams} = new URL(request.url!, 'http://hub');
-      asked.push(search);
+      const since = searchParams.get('since');
+      asked.push(search.replace(/([?&])since=[^&]*(&|$)/, (_, before, after) => (after ? before : '')));
+      sinces.push(since);
       const waits: Record<string, string> = {...(keeps && {'board-wait': '20'}), ...(serves && {'board-page': serves})};
       const held = request.headers['if-none-match'];
       const until = Date.now() + (keeps ? Number(searchParams.get('wait')) * 1000 : 0);
@@ -143,7 +156,14 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       const etag = `"${version}"`;
       if (held === etag) return reply.writeHead(304, waits).end();
       const board: Board & {worktree_of: object} = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items.filter(i => !hidden.has(i.id) || !i.answer || i.pending), findings: found, given, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
-      return json(200, board, {etag, ...waits});
+      const text = JSON.stringify(board);
+      const before = since && sent.get(since);
+      if (knowsSince && since !== null) sent.set(etag, text);
+      if (!knowsSince || !before) return json(200, board, {etag, ...waits});
+      deltas += 1;
+      const delta = changes(JSON.parse(before), JSON.parse(text));
+      spoils?.(delta);
+      return json(200, {since, delta, ...(searchParams.get('whole') === '1' && {whole: board})}, {etag, ...waits});
     }
     if (request.method !== 'POST') return reply.writeHead(404).end();
     // An upload that never ends: its body is read, and nothing answers.
@@ -152,6 +172,10 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     for await (const chunk of request) text += chunk;
     const body = JSON.parse(text);
     if (isUnreachable) return request.socket.destroy();
+    if (path === '/board/differs') {
+      differs.push(body);
+      return json(200, {});
+    }
     if (path === '/board/task') {
       tasks.push(body);
       if (!given.sent.some(g => g.press === body.press)) {
@@ -262,6 +286,25 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       version += 1;
     },
     asked,
+    sinces,
+    differs,
+    get deltas() {
+      return deltas;
+    },
+    /** The hub started again, or the page slept past what it remembers: it knows no board of before. */
+    forget() {
+      sent.clear();
+      version += 1000;
+    },
+    /** The hub is one from before `since`: it answers whole boards only. */
+    rollBack() {
+      knowsSince = false;
+      version += 1000;
+    },
+    /** Every delta goes through `edit` first: a fault of the hub's or of the page's merge. */
+    spoil(edit: ((delta: Change[]) => void) | null) {
+      spoils = edit;
+    },
     /** The hub is gone: every `/board` request, a kept one too, loses its connection. */
     set down(value: boolean) {
       isDown = value;

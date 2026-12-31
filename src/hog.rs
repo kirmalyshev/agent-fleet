@@ -120,10 +120,13 @@ pub fn live_owner<'a>(
             return None;
         }
         let cwd = procs.0.get(pid)?.cwd.as_deref()?;
-        let (agent, _) = homes
+        let of = homes
             .iter()
-            .filter(|(_, path)| crate::scan::inside(cwd, path))
-            .max_by_key(|(_, path)| path.len())?;
+            .filter(|(_, path)| crate::scan::inside(cwd, path));
+        let (agent, home) = of.clone().max_by_key(|(_, path)| path.len())?;
+        if of.clone().any(|(a, p)| p.len() == home.len() && a != agent) {
+            return None;
+        }
         if *owner.get_or_insert(agent.as_str()) != agent.as_str() {
             return None;
         }
@@ -350,6 +353,12 @@ mod tests {
             live_owner(&hog, &procs, &live(&[100, 101]), &two),
             Some("agent:b")
         );
+        // two agents in one home: nobody's to tell, in either order (#3083)
+        let mut shared = homes.clone();
+        shared.push(("agent:b".into(), "/w/a".into()));
+        assert_eq!(live_owner(&hog, &procs, &live(&[100, 101]), &shared), None);
+        shared.reverse();
+        assert_eq!(live_owner(&hog, &procs, &live(&[100, 101]), &shared), None);
         assert_eq!(live_owner(&hog, &procs, &live(&[100, 101]), &[]), None);
 
         let mut w = Watch::default();

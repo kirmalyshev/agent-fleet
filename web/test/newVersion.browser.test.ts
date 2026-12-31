@@ -102,6 +102,32 @@ suite('a new version of the page', {concurrency: availableParallelism()}, () => 
       assert.ok(await refresh(page).isDisabled());
     }));
 
+  test('Refresh waits while a pane keeps what is typed for its next socket (#2879)', () =>
+    opened(1440, async (page, hub) => {
+      const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
+      await page.route('**/board/panes', route => route.fulfill({json: {panes: [seat]}}));
+      let sockets = 0;
+      let cut = () => {};
+      await page.routeWebSocket(/\/board\/pane\?/, socket => {
+        // The first is live and is cut; the ones after it say nothing.
+        if (++sockets > 1) return;
+        cut = () => void socket.close();
+        socket.onMessage(said => JSON.parse(String(said)).type === 'name' && socket.send(JSON.stringify({type: 'named', on: true, known: false})));
+        const frame = {type: 'terminal.frame', width: 80, height: 24, bytes: Buffer.from('ready').toString('base64')};
+        for (const said of [{type: 'answers'}, {type: 'remembers'}, {type: 'beat', at: 1}, frame]) socket.send(JSON.stringify(said));
+      });
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      await page.locator('[data-pane]').getByText('ready').waitFor();
+      await page.locator('[data-pane]').click();
+      hub.page('two');
+      await refresh(page).waitFor({timeout: 15_000});
+      assert.ok(await refresh(page).isEnabled());
+      cut();
+      await page.keyboard.type('a');
+      await line(page).getByText('Refresh waits: a message is still on its way.').waitFor();
+      assert.ok(await refresh(page).isDisabled());
+    }));
+
   test('the filter and the tab are there after a Refresh', () =>
     opened(1440, async (page, hub) => {
       await page.goto(`${hub.url}#tab=agents&token=good`);

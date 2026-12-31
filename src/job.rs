@@ -185,18 +185,24 @@ impl Seen {
     }
 }
 
-/// The lock on the jobs of `data_dir`. No caller goes on without it.
-async fn lock(data_dir: &Path) -> Result<Held> {
+/// The lock on the jobs of `data_dir`; `None` when another holds it for [`LOCK_MAX`].
+async fn lock_or_none(data_dir: &Path) -> Result<Option<Held>> {
     std::fs::create_dir_all(data_dir)?;
-    let path = data_dir.join(LOCK);
-    let held = crate::lock::lock_within(&path, LOCK_MAX, Duration::from_millis(20)).await?;
-    held.with_context(|| {
-        format!(
-            "{} is held by another process for more than {} s: ask again",
-            path.display(),
-            LOCK_MAX.as_secs()
-        )
-    })
+    crate::lock::lock_within(&data_dir.join(LOCK), LOCK_MAX, Duration::from_millis(20)).await
+}
+
+/// So, for a caller that does not go on without it.
+async fn lock(data_dir: &Path) -> Result<Held> {
+    let held = lock_or_none(data_dir).await?;
+    held.with_context(|| is_held(data_dir))
+}
+
+fn is_held(data_dir: &Path) -> String {
+    format!(
+        "{} is held by another process for more than {} s: ask again",
+        data_dir.join(LOCK).display(),
+        LOCK_MAX.as_secs()
+    )
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -394,9 +400,16 @@ fn claim(
         ),
         (Next::Join | Next::Start, there) => {
             clear(held, dir)?;
-            // Who waits for a start that never came waits for this one.
+            // Who waits for a start that never came waits for this one. So does who has not
+            // looked yet at the green result that goes: this one answers it, also after a
+            // restart of its host. Nobody looks up a request that has its answer.
+            let waits = match &seen {
+                Seen::Unstarted => true,
+                Seen::Done(done) => done.error.is_none(),
+                _ => false,
+            };
             let mut joined = Vec::new();
-            if let (Seen::Unstarted, true, Some(there)) = (&seen, same, there) {
+            if let (true, true, Some(there)) = (waits, same, there) {
                 let (request, asked) = (there.request, there.asked);
                 joined.push(Joined { request, asked });
                 joined.extend(there.joined);
@@ -457,9 +470,25 @@ pub(crate) async fn run(
             }
             drop(held);
         }
-        match look(&dir) {
+        let mut seen = look(&dir);
+        let (mut ran, mut log) = (None, String::new());
+        let mut busy = false;
+        if matches!(seen, Seen::Done(_)) {
+            // Another request may clear the directory at any moment: the result, what it
+            // is of and its log are read together, and one that went meanwhile is not judged.
+            match lock_or_none(data_dir).await? {
+                Some(_held) => {
+                    seen = look(&dir);
+                    ran = read::<Spec>(&dir.join(SPEC));
+                    log = tail(&dir);
+                }
+                None => busy = true,
+            }
+        }
+        match seen {
+            // Its gate has ended: a lock that is not free is no answer. Asked again.
+            Seen::Done(_) if busy => {}
             Seen::Done(done) => {
-                let log = tail(&dir);
                 if !log.is_empty() {
                     say(crate::cmdline::tail_bytes(&log, SAID));
                 }
@@ -475,7 +504,7 @@ pub(crate) async fn run(
                     bail!(e);
                 }
                 // The gate can be set anew while a job of this request runs.
-                if !read::<Spec>(&dir.join(SPEC)).is_some_and(|s| s.runs_as(spec)) {
+                if !ran.is_some_and(|s| s.runs_as(spec)) {
                     bail!(
                         "#{}: the merge gate that passed is not the one asked for now: ask again",
                         spec.pr
@@ -506,6 +535,9 @@ pub(crate) async fn run(
             }
         }
         if tokio::time::Instant::now() >= deadline {
+            if busy {
+                bail!("#{}: {}", spec.pr, is_held(data_dir));
+            }
             bail!(
                 "#{}: the merge gate still runs after {} min; ask again to follow it",
                 spec.pr,
@@ -804,7 +836,7 @@ mod tests {
             assert_eq!(kept_green(data.path(), &spec("r3")), None);
             let ok = |d: &Path| sh(d, r#"echo '{}' > "$0/result.json""#);
             follow(data.path(), "r3", &ok).await.unwrap();
-            assert!(!has(data.path(), "r1"));
+            assert_eq!(has(data.path(), "r1"), red.is_none(), "a green one goes on");
         }
     }
 
@@ -1094,6 +1126,111 @@ mod tests {
         }
     }
 
+    /// #3019: a green result goes before all it answers have looked. The gate that takes its
+    /// place answers them, also when their host comes back only then.
+    #[tokio::test]
+    async fn a_start_over_a_green_result_keeps_who_asked_for_the_same_gate() {
+        for (gate, result, kept) in [
+            ("gate.sh", "{}", true),
+            ("other.sh", "{}", false),
+            ("gate.sh", r#"{"error":"RED"}"#, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path();
+            let dir = begun(data, ago(60));
+            let old = Spec {
+                asked: ago(90),
+                joined: vec![Joined {
+                    request: "r2".into(),
+                    asked: ago(50),
+                }],
+                gate: gate.into(),
+                ..spec("r1")
+            };
+            write(&dir.join(SPEC), &old).unwrap();
+            std::fs::write(dir.join(RESULT), result).unwrap();
+            let new = Spec {
+                asked: ago(5),
+                ..spec("r3")
+            };
+            ask_and_go(data, &new, &slow("{}")).await;
+            for (request, at) in [("r1", old.asked), ("r2", old.joined[0].asked)] {
+                assert_eq!(has(data, request), kept, "{gate} {result} {request}");
+                assert_eq!(asked(data, request), at.filter(|_| kept));
+            }
+            assert_eq!(asked(data, "r3"), new.asked, "its own place");
+            if kept {
+                ended(data).await;
+                follow(data, "r1", &never).await.unwrap();
+                follow(data, "r2", &never).await.unwrap();
+            }
+        }
+    }
+
+    /// #3019: another request clears the directory while the first is told of its green gate.
+    #[tokio::test]
+    async fn a_green_gate_counts_though_its_directory_goes_at_that_moment() {
+        for writes_its_own in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path();
+            let dir = begun(data, ago(0));
+            std::fs::write(dir.join(LOG), "passed").unwrap();
+            std::fs::write(dir.join(RESULT), "{}").unwrap();
+            let other = Spec {
+                gate: "other.sh".into(),
+                ..spec("r2")
+            };
+            let clears = |_| {
+                let held = crate::lock::try_lock(&data.join(LOCK)).unwrap().unwrap();
+                clear(&held, &dir).unwrap();
+                if writes_its_own {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    write(&dir.join(SPEC), &other).unwrap();
+                }
+            };
+            let got = run(data, &spec("r1"), &never, &clears, &|_| {}, POLL).await;
+            assert_eq!(got.map_err(|e| e.to_string()), Ok(()), "{writes_its_own}");
+        }
+    }
+
+    /// #3019: the result is judged only under the lock. While another holds it, however long,
+    /// nothing is said and nothing fails; and a green one that is gone by then is not taken.
+    #[tokio::test(start_paused = true)]
+    async fn a_result_is_judged_as_it_stands_under_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let dir = begun(data, ago(0));
+        let me = Owner::of(std::process::id()).unwrap();
+        write(&dir.join(OWNER), &me).unwrap();
+        let said = std::sync::Mutex::new(Vec::new());
+        let say = |l| said.lock().unwrap().push(l);
+        let mine = spec("r1");
+        let follows = run(data, &mine, &never, &say, &|_| {}, POLL);
+        let mut follows = std::pin::pin!(follows);
+        let wait = LOCK_MAX * 3;
+        let early = tokio::time::timeout(wait, &mut follows).await;
+        assert!(early.is_err(), "the gate runs: {early:?}");
+        let held = lock(data).await.unwrap();
+        std::fs::write(dir.join(LOG), "first").unwrap();
+        std::fs::write(dir.join(RESULT), "{}").unwrap();
+        let early = tokio::time::timeout(wait, &mut follows).await;
+        assert!(early.is_err(), "another holds the lock: {early:?}");
+        assert!(said.lock().unwrap().is_empty());
+        let runs = |d: &Path| {
+            write(&d.join(OWNER), &me)?;
+            Ok(Command::new("true").spawn()?)
+        };
+        let started = claim(&held, &dir, &spec("r2"), &runs).unwrap();
+        assert!(started.is_some());
+        drop(held);
+        let early = tokio::time::timeout(wait, &mut follows).await;
+        assert!(early.is_err(), "it follows the new one: {early:?}");
+        std::fs::write(dir.join(LOG), "second").unwrap();
+        std::fs::write(dir.join(RESULT), "{}").unwrap();
+        follows.await.unwrap();
+        assert_eq!(*said.lock().unwrap(), ["second"]);
+    }
+
     /// A directory that stays would be read again, so nothing starts beside what it says.
     #[tokio::test]
     async fn a_result_that_cannot_be_removed_refuses_and_is_not_taken() {
@@ -1138,8 +1275,13 @@ mod tests {
 
     /// As `job-run`: the process says who it is only once it is up.
     fn late(d: &Path) -> Result<Child> {
-        let script = r#"sleep 1; echo '{}' > "$0/result.json""#;
-        let child = Command::new("sh").args(["-c", script]).arg(d).spawn()?;
+        late_after(d, "sleep 1")
+    }
+
+    /// So, and green once `gate` has ended.
+    fn late_after(d: &Path, gate: &str) -> Result<Child> {
+        let script = format!(r#"{gate}; echo '{{}}' > "$0/result.json""#);
+        let child = Command::new("sh").args(["-c", &script]).arg(d).spawn()?;
         let (at, owner) = (d.join(OWNER), Owner::of(child.id().context("pid")?)?);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1168,11 +1310,13 @@ mod tests {
     }
 
     /// Three processes ask at the same moment, each for twenty requests: one gate, and every
-    /// request is noted on it.
+    /// request is noted on it. The gate ends when all have asked, however slow the machine is; a
+    /// fault ends it by its bound, and the test red.
     #[tokio::test]
     async fn processes_that_ask_at_once_start_one_job_and_all_join_it() {
         const ME: &str = "job::tests::processes_that_ask_at_once_start_one_job_and_all_join_it";
         const EACH: usize = 20;
+        const BOUND: Duration = Duration::from_secs(60);
         let started = |data: &Path| data.join("started");
         if let Ok(who) = std::env::var("AGENT_FLEET_TEST_ASKER") {
             let data = PathBuf::from(std::env::var("AGENT_FLEET_TEST_JOB_DATA").unwrap());
@@ -1181,7 +1325,14 @@ mod tests {
                 let mut all = std::fs::OpenOptions::new();
                 let mut all = all.append(true).create(true).open(started(&data))?;
                 all.write_all(b"start\n")?;
-                late(d)
+                // Its directory is `<data>/jobs/<name>`.
+                let tenths = BOUND.as_secs() * 10;
+                late_after(
+                    d,
+                    &format!(
+                        r#"n=0; while [ ! -e "$0/../../end" ] && [ $n -lt {tenths} ]; do sleep 0.1; n=$((n+1)); done"#
+                    ),
+                )
             };
             std::fs::write(data.join(format!("ready-{who}")), "").unwrap();
             while !data.join("go").exists() {
@@ -1212,6 +1363,13 @@ mod tests {
             tokio::time::sleep(POLL).await;
         }
         std::fs::write(data.join("go"), "").unwrap();
+        let known = |w: &&str| (0..EACH).filter(|n| has(data, &format!("{w}-{n}"))).count();
+        let known = || who.iter().map(known).sum::<usize>();
+        let since = std::time::Instant::now();
+        while known() < 3 * EACH && since.elapsed() < BOUND {
+            tokio::time::sleep(POLL).await;
+        }
+        std::fs::write(data.join("end"), "").unwrap();
         for asker in askers {
             let out = asker.wait_with_output().unwrap();
             let said = String::from_utf8_lossy(&out.stdout);
@@ -1219,9 +1377,7 @@ mod tests {
             println!("{} {said}{err}", out.status);
         }
         let starts = std::fs::read_to_string(started(data)).unwrap();
-        let known = |w: &&str| (0..EACH).filter(|n| has(data, &format!("{w}-{n}"))).count();
-        let known: usize = who.iter().map(known).sum();
-        assert_eq!((starts.lines().count(), known), (1, 3 * EACH));
+        assert_eq!((starts.lines().count(), known()), (1, 3 * EACH));
     }
 
     #[tokio::test]

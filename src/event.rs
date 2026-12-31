@@ -1828,6 +1828,11 @@ pub struct HeavyJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub scope: Option<ShortCmd>,
+    /// The agent it is of, by the marks of its process: nobody else is charged for it (#3066).
+    /// Absent: not told, and it is whoever's tree `cwd` is in. Read only until every host and the
+    /// hub read it; no writer sets it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// The host agent's own vitals. Counters run from the host's start, so a drop in `uptime_s`
@@ -2044,6 +2049,11 @@ pub struct ResourceHold {
     pub scope: Option<String>,
     /// When it took the resource or joined the queue.
     pub since: DateTime<Utc>,
+    /// The agent it is of, by the marks of its process: nobody else is charged for it (#3066).
+    /// Absent: not told, and it is whoever's tree `cwd` is in. Read only until every host and the
+    /// hub read it; no writer sets it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// `pid` let go of the resource or left its queue. Without `pid`: nobody holds or waits for it.
@@ -2726,14 +2736,14 @@ pub struct ProcessDetached {
     /// The leader's start time; absent clears the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
-    /// The session the job started in (Linux `/proc/<pid>/stat`): its processes stay its
+    /// The session the job started in (Linux `/proc/<pid>/stat`, macOS `getsid`): its processes stay its
     /// agent's once the leader exits or they leave the group, even when their environment is
     /// unreadable (#470).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<u32>,
     /// Written by the host alone, with `started`: its scan found the leader alive at that start
-    /// and, where its environment reads, carrying the job mark of `agent` (#483). Readers only
-    /// until every host runs this; no writer sets it yet.
+    /// and, where its environment reads, carrying the job mark of `agent` (#483). Until
+    /// then the record gives its agent neither the group nor the session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub confirmed: bool,
 }
@@ -2945,6 +2955,27 @@ pub struct SpawnRequested {
     /// analysis (#2823). Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+}
+
+/// Where a requested agent starts, see [`SpawnRequested::place`].
+pub enum StartPlace<'a> {
+    /// In this existing tree.
+    Tree(&'a str),
+    /// In the host's own checkout of the repository.
+    Checkout,
+    /// In a worktree the host makes for it.
+    New,
+}
+
+impl SpawnRequested {
+    /// Asked by the host that starts it and by `handoff --dry-run`, so both say the same (#3075).
+    pub fn place(&self) -> StartPlace<'_> {
+        match &self.worktree {
+            Some(tree) => StartPlace::Tree(tree),
+            None if self.in_place => StartPlace::Checkout,
+            None => StartPlace::New,
+        }
+    }
 }
 
 /// Where an expected task duration came from.

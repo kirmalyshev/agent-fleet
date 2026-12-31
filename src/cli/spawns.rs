@@ -1152,9 +1152,10 @@ fn handoff_dry_run(
         ),
         _ => req.name.clone(),
     };
-    let place = match &req.worktree {
-        Some(tree) => format!("{tree} on {}", req.branch),
-        None => format!("a new worktree on {}", req.branch),
+    let place = match req.place() {
+        StartPlace::Tree(tree) => format!("{tree} on {}", req.branch),
+        StartPlace::Checkout => format!("the main checkout of {}", req.repo),
+        StartPlace::New => format!("a new worktree on {}", req.branch),
     };
     let level = req.level.map_or(String::new(), |l| l.to_string());
     format!(

@@ -49,7 +49,7 @@ pub struct Proc {
     /// The process-group id — the group leader's pid — when the platform reports it.
     pub pgid: Option<u32>,
     /// The session id (Linux `/proc/<pid>/stat`, readable even under `PR_SET_DUMPABLE=0`);
-    /// macOS `ps` reports none (#470).
+    /// on macOS by `getsid` (#470).
     pub sid: Option<u32>,
     /// STAT Z: exited, waiting for its parent to reap it.
     pub zombie: bool,
@@ -252,6 +252,17 @@ pub(crate) use os::terminal_of;
 
 /// `pid`'s environment, NUL-separated.
 pub(crate) use os::environ;
+
+/// Whether this system can hide the environment of its own programs, so that an empty one may be
+/// one it held back (#3083). A Mac does with System Integrity Protection on.
+pub(crate) use os::hides_environments;
+
+/// Whether `pid` has a controlling terminal; `None` where that cannot be told.
+pub(crate) use os::has_terminal;
+
+/// Every process the service manager started, whatever it is called; `None` when any of them
+/// may be missing.
+pub(crate) use os::service_pids;
 
 /// The user `pid` runs as; `None` when it cannot be told, and everywhere but Linux.
 pub(crate) use os::owner;

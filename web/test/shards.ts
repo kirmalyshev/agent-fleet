@@ -9,8 +9,8 @@ import {fileURLToPath} from 'node:url';
 export const SHARDS = ['1', '2', '3', 'hub', 'webkit'] as const;
 export type Shard = (typeof SHARDS)[number];
 
-/** Needs the built hub, so the `host-install` job runs it. */
-export const HUB = ['panes.tmux.browser.test.ts'];
+/** Need the built hub, so the `host-install` job runs them. */
+export const HUB = ['delta.hub.test.ts', 'panes.tmux.browser.test.ts'];
 /** Needs WebKit, which only its own job installs. */
 export const WEBKIT = ['startNew.webkit.browser.test.ts'];
 /** What Safari must do too: these run in Chromium with the others, and once more in WebKit's job. */

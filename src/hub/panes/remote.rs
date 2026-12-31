@@ -17,6 +17,7 @@ use super::{CHECK, STALLED, Seat, replaced};
 use crate::cmdline::sh_quote;
 use crate::hub::{Shared, Tokens, error};
 use crate::pane_input::{Fate, Input, LATE_MS, Sent, refused, refused_keys};
+use crate::pane_keeper::Says;
 use crate::remote_pane::{MAX_MESSAGE, MAX_VIEWS, Open, gone};
 
 /// How long a host has to dial the view's socket.
@@ -298,6 +299,9 @@ fn probed(text: &str) -> Option<String> {
 enum Passed {
     Typed,
     Beat,
+    Remembers,
+    /// Of a page that gave its name.
+    Named,
     Scrolled,
     Stale,
     Frame,
@@ -314,6 +318,8 @@ fn passed(text: &str, types: bool) -> Option<Passed> {
     match serde_json::from_str::<Kind>(text).ok()?.r#type {
         "typed" if types => Some(Passed::Typed),
         "beat" if types => Some(Passed::Beat),
+        "remembers" if types => Some(Passed::Remembers),
+        "named" | "last" if types => Some(Passed::Named),
         // Said to a reader too: what it sees is then not the pane's newest.
         "scrolled" => Some(Passed::Scrolled),
         "stale" => Some(Passed::Stale),
@@ -359,6 +365,31 @@ fn forwarded(text: &str) -> Result<String, String> {
         Some(why) => Err(why.into()),
         None => serde_json::to_string(&sent).map_err(|e| e.to_string()),
     }
+}
+
+/// A page's name and what it heard, for a host that remembers. Who opened the page is this hub's
+/// to say, or one phone could ask for the results of another.
+fn page_word(text: &str, seat: &Seat) -> Option<String> {
+    let mut said: Says = serde_json::from_str(text).ok()?;
+    if let Says::Name { by, .. } = &mut said {
+        *by = Some(match &seat.peer {
+            Some(phone) => phone.mark(),
+            None => "board".into(),
+        });
+    }
+    serde_json::to_string(&said).ok()
+}
+
+/// What the hub does not pass on, of a page with a name: under its number, as the host never
+/// hears of it and refuses what comes behind it until the page says that it knows.
+fn refused_named(why: &str, text: &str) -> String {
+    let n = serde_json::from_str::<Value>(text).map_or(Value::Null, |v| v["n"].clone());
+    if n.is_null() {
+        return refused(why);
+    }
+    let mut said = refused_keys(why, Fate::NotSent);
+    (said["from"], said["n"]) = (n.clone(), n);
+    said.to_string()
 }
 
 /// The host's beat as the page gets it: the hub adds nothing, renews nothing.
@@ -445,6 +476,8 @@ async fn live(
     };
     // The host says that it types first or never: the page decides its look before a frame.
     let (mut first, mut types, mut typed) = (true, false, false);
+    // It keeps what became of a page's inputs, and this page gave it a name.
+    let (mut remembers, mut named) = (false, false);
     // When the host's newest beat came.
     let mut beaten: Option<Instant> = None;
     let mut check = tokio::time::interval(CHECK);
@@ -470,6 +503,7 @@ async fn live(
                     // Nothing else of a host reaches the page: not a word that would have it
                     // offer typing, from whoever holds that host's token.
                     let Some(kind) = passed(&text, types) else { continue };
+                    remembers |= kind == Passed::Remembers;
                     let mut said = text.as_str().to_string();
                     if kind == Passed::Beat {
                         // The host's number and no other word; one without a number is none.
@@ -493,7 +527,18 @@ async fn live(
                         Some(answer) => Some(answer),
                         // No keystroke leaves the hub for a host that does not type.
                         None if !types => refusal(&text),
-                        None if beaten.is_none_or(|at| {
+                        None if remembers && let Some(word) = page_word(&text, seat) => {
+                            if let Some(end) = over() {
+                                break end;
+                            }
+                            named = true;
+                            if say(&mut host, word).await.is_none() {
+                                break End::Lost;
+                            }
+                            None
+                        }
+                        // The host judges the age of what a page with a name typed.
+                        None if !named && beaten.is_none_or(|at| {
                             at.elapsed() > Duration::from_millis(LATE_MS)
                         }) => Some(stalled(&text)),
                         None => match forwarded(&text) {
@@ -511,6 +556,7 @@ async fn live(
                                 }
                                 None
                             }
+                            Err(why) if named => Some(refused_named(&why, &text)),
                             Err(why) => Some(refused(&why)),
                         },
                     };

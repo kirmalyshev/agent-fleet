@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use anyhow::Context as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -54,6 +55,10 @@ fn named<'a>(panes: &'a Panes, handle: &str, name: &str) -> Result<&'a super::Pa
 }
 
 impl View {
+    pub(crate) fn is_same(&self, other: &View) -> bool {
+        self.handle == other.handle
+    }
+
     /// The terminal `handle`, when `panes` has it titled with the agent's `name`.
     pub(crate) fn find(bin: &str, panes: &Panes, handle: &str, name: &str) -> Result<View, String> {
         named(panes, handle, name)?;
@@ -97,6 +102,15 @@ impl View {
             shown: Vec::new(),
             failed: 0,
         })
+    }
+
+    /// What the terminal shows now, as plain text.
+    pub(crate) async fn screen(&self) -> anyhow::Result<String> {
+        let got = Orca::new(self.bin.clone().into())
+            .screen(&self.handle)
+            .await?;
+        let text = got["read"]["text"].as_str();
+        Ok(text.context("Orca gave no screen")?.into())
     }
 
     async fn send(&self, text: &str) -> Result<(), Fault> {
