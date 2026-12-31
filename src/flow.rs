@@ -607,6 +607,7 @@ mod tests {
     fn waiting_lists_ready_and_in_review_prs_oldest_first_with_the_reason() {
         let mut s = State::default();
         let ready_at = |mins: i64| crate::pr_lifecycle::Ready {
+            told: None,
             sha: SHA1.into(),
             worker: "w".into(),
             profile: None,

@@ -333,8 +333,9 @@ of it.
    Add it only once every `agent-fleet` on that machine knows the section: an older one refuses the
    whole file, so take the section out before you roll a machine back.
 2. Restart the hub.
-3. In a terminal of your own on any machine that reaches the hub: `agent-fleet pair`. Scan the
-   code with the app, or open the link on the phone. It pairs one phone, within 10 minutes.
+3. On the board, on a computer: "Connect a phone" in the side menu. Or in a terminal of your own
+   on any machine that reaches the hub: `agent-fleet pair`. Scan the code with the app, or open
+   the link on the phone. It pairs one phone, within 10 minutes.
 4. `agent-fleet devices` lists the paired phones and when each was last seen. A lost one:
    `agent-fleet devices remove <name>`, which closes its connections at once.
 
@@ -612,6 +613,18 @@ repository's own fleet.toml. A bad entry turns the retire off for every reposito
 names it; [the protocol](PROTOCOL.md) has the full order. A build from before this setting refuses
 a fleet.toml with this table: add the lines only once the hub and every host run a version that
 knows them, and remove them before you roll a machine back.
+
+An agent whose pull request is open and only waits, for a release for example, may go too: when all
+of its work is pushed to it, its `READY` stands at that head, and an open task nobody holds links
+the pull request and says what it waits for:
+
+```sh
+agent-fleet task add 7-release --queued --url https://github.com/owner/repo/pull/7 --title "merge after the release"
+agent-fleet block 7-release "every host runs 0.1.16"
+```
+
+A `retire` that is refused names what is missing. The pull request and its branch stay as they are.
+Once nothing holds the task any more, its lead is told `UNBLOCKED` and gives it to somebody.
 
 Try a route without starting anything: `agent-fleet spawn owner/repo#123 --dry-run`. The
 keys are explained in [docs/fleet.example.toml](fleet.example.toml).
@@ -915,6 +928,8 @@ that machine in `removed-from-temp.jsonl` in the host's data dir. It keeps 90 da
 the size, and for each git clone or worktree its repository and commit, so that you can fetch it
 again. For example `grep try-17 ~/.local/share/agent-fleet/removed-from-temp.jsonl`. `gone` means
 all of it went; `partly` names what went and where the rest is. This file is not sent to the hub.
+A rest that a removal left half deleted is removed by a later pass, unless something in it is new or
+changed since; then it stays and is named.
 The answer to `agent-fleet sweep` is: it lists by path what that sweep removed and kept, and the
 hub's log keeps it.
 
@@ -2022,8 +2037,18 @@ and its lead, or for a default branch the root and the leads, once for each atte
 gate` it also starts that job again, once for each job and commit: on the default branch, and for a PR an agent of the
 fleet holds, never a person's. GitHub starts no job of a run that still goes on, so the tick ends the run first, and
 only when no other job of it works or waits. Everywhere else, and when it is lost a second time, the tell has the
-commands to do it by hand. A step without a `timeout-minutes` that the workflow file says plainly is not judged,
-so give each step one.
+commands to do it by hand. For a step without a `timeout-minutes` that the workflow file says plainly this cannot be
+known, so give each step one.
+
+In such a step a job is told as slow instead, to the same agents, once it runs twice as long as usual and at least 5
+minutes more. Usual is the middle of its last 20 green runs on the default branch; with fewer than 10 nothing is said.
+It may be a test that hangs or a machine that is gone: the fleet ends and starts nothing. A job told at three commits
+that each ended green is left alone for a week.
+
+When jobs wait for a machine 20 minutes longer than usual, the lead for CI (else the repository's lead) gets one tell
+for all of them, with how many wait and how long, and one when it is over. For a machine of your own that takes no job
+it says that it may be off.
+
 When every failed job ran on a Mac, the PRs behind it do not wait for one: once a PR with that `Fixes-main` line has
 merged and Linux is green with it, merges go on while the Mac proves it. A job that fails again with the mend in holds
 them until it passes, however many mends follow.
@@ -2188,10 +2213,18 @@ rests or never leaves, or the new one does not start after three tries), the han
 to `coordinator-handover.md` unless a fresher handover was written there meanwhile, a session-
 and attempt-tagged `rotate.failed` event records why (a
 `doctor` `rotate` finding until a new session of the coordinator comes up), and `BLOCKED` tells
-say why and how to restart by hand, with the tail of the pane's screen when the old session did
+say why, with the tail of the pane's screen when the old session did
 not leave; a dialog still up then gets `esc`, so the pane takes prompts again. While the old
 session stays, the tell goes to `coordinator`. Once the pane is at its shell, the standing leads
 are told now and the `coordinator` copy waits for the next holder of the role.
+
+A failed rotation that left no coordinator repairs itself: the host looks every minute, and as soon
+as nothing stands in the way it starts a new one with the handover, in a new workspace named
+`coordinator`. It types nothing into the old pane. Until then you have a card that says why and
+since when. The card also comes 5 minutes after a coordinator went in another way, also by your own
+`/exit`; if that was on purpose, nothing need be done. It goes away by itself. To start one
+yourself: `agent-fleet coordinator claude` in a new terminal; it is refused while the host is
+starting one.
 A failure before the attempt enters the rotation file has no attempt for `rotate.failed`; it is
 still reported as a `BLOCKED` tell rather than only in the log.
 A start try that fails (herdr can answer `timeout` while claude is still starting) counts as
@@ -2535,7 +2568,10 @@ answer is marked as a question that should not have come (`avoidable` in `agent-
 no other answer says anything about that, so nothing adds to the "needed" count since #2881.
 Before it a tick that was on until taken off marked every answer, "avoidable" also when nobody
 touched it. When the answer came
-in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
+in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. With
+`--from-now-on` (also on `goal decide`) it is marked as holding from now on, and only such notes,
+and those written before the mark, stand open under **What you told your leads** on the Goals
+page; the rest are under **All notes**. A note that corrects or changes a marked one is marked too. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a new
 goal, a merge, a deploy, money, deleting, sending outside, access or a login, personal or
@@ -3337,7 +3373,7 @@ what the first ring leaves alone: a lead with one agent at work and others at re
 
 **Who could take more.** An implementer that nothing keeps: no limit of its account, no open
 question, blocker, dependency or declared wait, no background job of its own in the last hour, no
-`CHANGES` to answer, no READY that waits for a verdict, nothing its lead told it in the last 30
+`CHANGES` to answer (as a verdict, or as a tell after its READY), no READY that waits for a verdict, nothing its lead told it in the last 30
 minutes, and no open task without a READY. Waiting for the merge keeps nobody.
 
 **Which work.** Tasks nobody holds, in [the order of goals and tasks](PROTOCOL.md#the-one-order).
@@ -3345,6 +3381,10 @@ Then open issues of the connected repositories on GitHub that are no task yet, a
 nobody, that no open pull request names (`Closes`, `Fixes`, `Refs`) and that somebody touched within
 14 days: what matches the lead's areas first, then the newest, which the ring marks `by date alone`.
 Only repositories in which a lead had an agent's worktree within 7 days count.
+
+On a public repository anybody may open an issue, so a ring and `doctor` name one by its number
+and never by its title: not the title, and not which of its words fit a lead (`it fits what this
+lead works on`). A task of an issue is named by its number too, and so is one with a link.
 
 **To keep a piece from being named**, park it: `agent-fleet task add <task> --queued`, then
 `agent-fleet block <task> "<why>" --until "<when>"`. A word in a tell is not read.

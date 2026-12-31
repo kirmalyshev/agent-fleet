@@ -73,7 +73,7 @@ async fn requests_loop(host: Arc<Host>) {
     let mut orphans_seen = crate::host::orphans::Seen::default();
     let mut gates_seen = crate::host::gate_green::Seen::default();
     let mut unsure_seen = crate::host::unsure::Seen::default();
-    let mut unblocked_told = HashSet::new();
+    let mut unblocked_told = crate::idle::UnblockedTold::default();
     let mut whose_told = HashSet::new();
     let mut profiles_told = HashSet::new();
     let mut windows_told = HashSet::new();

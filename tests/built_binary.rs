@@ -3587,7 +3587,12 @@ fn logging_hub(
 
 /// Waits until `path` holds `what` `times` over, and gives its text.
 fn said(path: &Path, what: &str, times: usize) -> String {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    said_within(path, what, times, std::time::Duration::from_secs(60))
+}
+
+/// `said`, for a wait given in full.
+fn said_within(path: &Path, what: &str, times: usize, wait: std::time::Duration) -> String {
+    let until = std::time::Instant::now() + wait;
     loop {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         if text.matches(what).count() >= times {
@@ -3672,7 +3677,9 @@ fn a_hubs_exec_goes_on_in_its_file_and_on_its_old_output() {
     let new = h.join("agent-fleet.new");
     copy(&new);
     std::fs::rename(&new, &exe).unwrap();
-    let shown = said(&old, listening, 2);
+    // A new binary whose first `--version` is slow is asked again after `RETRY` (60 s): the poll,
+    // the check, that retry and a second check take about 80 s; 150 s leaves room for a slow Mac.
+    let shown = said_within(&old, listening, 2, std::time::Duration::from_secs(150));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let ended = hub.try_wait().unwrap();
     let _ = hub.kill();

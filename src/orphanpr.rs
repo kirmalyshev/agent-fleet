@@ -222,6 +222,13 @@ pub enum CloseOut {
     Refused(String),
 }
 
+const NAMED: &str = "an open task names it, so it is not closed";
+
+/// Whether an open task's link is this pull request (#3185): its agent was let go, or is to come.
+fn kept_in_mind(s: &crate::state::State, repo: &str, n: u64) -> bool {
+    crate::release_wait::naming(s, repo, n).next().is_some()
+}
+
 /// The `Closing` re-check, the pure half of `close`: the head `gh` reads now must be the
 /// snapshot's `snap_sha`, and no live or returning agent may own `head` — nor may an
 /// agent's branch be unknown (`live_branches`' `unknown`, the earlier guard of the kind).
@@ -280,6 +287,9 @@ where
         unknown,
     ) {
         return Ok(CloseOut::Refused(why));
+    }
+    if kept_in_mind(&s, repo, n) {
+        return Ok(CloseOut::Refused(NAMED.into()));
     }
     let why = match by {
         Some(by) => format!("#{by} merged since and closes the same issue"),
@@ -398,6 +408,11 @@ pub async fn scan(
         match fetch(bin, repo, cfg.watch.of(repo)).await {
             Ok(snap) => found.extend(classify(&snap, &live, cfg, now)),
             Err(e) => errs.push((repo.clone(), format!("{e:#}"))),
+        }
+    }
+    for o in &mut found {
+        if matches!(o.action, OrphanPr::Closing { .. }) && kept_in_mind(s, &o.repo, o.number) {
+            o.action = OrphanPr::Reported(NAMED);
         }
     }
     if unknown {
@@ -1062,6 +1077,36 @@ esac
         let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
         assert!(calls.starts_with("pr close 1 -R o/r --comment"), "{calls}");
         assert!(!calls.contains("--delete-branch"), "{calls}");
+    }
+
+    /// #3185: the task that keeps a pull request in mind keeps it open, however old it is.
+    #[tokio::test]
+    async fn a_pull_request_an_open_task_links_is_reported_and_never_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_gh(dir.path());
+        let cfg = Config {
+            repos: Some(vec!["o/r".into()]),
+            ..Config::default()
+        };
+        let free = with_root();
+        let closing = |o: &Orphan| matches!(o.action, OrphanPr::Closing { .. });
+        let (found, errs) = scan(&bin, &free, &cfg, Utc::now()).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        let would: Vec<_> = found.into_iter().filter(closing).collect();
+        assert!(!would.is_empty());
+        for o in would {
+            let mut s = free.clone();
+            let open = crate::event::TaskState::Submitted;
+            let mut task = crate::state::task_for_test("r", "last steps", open, None, Utc::now());
+            task.url = Some(format!("https://github.com/o/r/pull/{}", o.number));
+            s.tasks.insert("task:r/later".into(), task);
+            let (found, _) = scan(&bin, &s, &cfg, Utc::now()).await;
+            let same = found.iter().find(|f| f.number == o.number).unwrap();
+            assert_eq!(same.action, OrphanPr::Reported(NAMED));
+            // A task made between the scan and the close counts as well.
+            let note = close_note(&bin, || async { Ok(s) }, &o).await;
+            assert!(note.contains(NAMED), "{note}");
+        }
     }
 
     #[tokio::test]

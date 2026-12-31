@@ -15,7 +15,7 @@ mod course;
 mod marks;
 mod order;
 #[allow(unused_imports)] // for the commands and the board (#3035)
-pub use course::{Course, Step};
+pub use course::{Course, Step, stage_followed};
 #[allow(unused_imports)] // for the commands and the board (#2130)
 pub use marks::*;
 pub use order::Place;
@@ -39,6 +39,9 @@ pub struct Goal {
     /// Its stage (#3035). `None`: the goal works with none.
     #[serde(default, skip_serializing_if = "Course::is_none")]
     course: Course,
+    /// When its last pause ended: a queued spawn's time to wait counts from there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resumed: Option<DateTime<Utc>>,
     /// The lead's own sentences on where it stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<Said>,
@@ -909,6 +912,7 @@ impl State {
                 answers,
                 asked: Asked::None,
                 course: Course::None,
+                resumed: None,
                 links: Vec::new(),
                 said: None,
                 waits: BTreeMap::new(),

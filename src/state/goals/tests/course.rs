@@ -714,3 +714,89 @@ fn a_new_lead_resumes_what_the_old_one_paused() {
     l.by(OTHER, resumed());
     assert!(matches!(l.course(), Course::Active { .. }));
 }
+
+/// A queued spawn's 2 hours do not run while its goal is paused, and count anew from the resume.
+#[test]
+fn a_queued_spawn_waits_through_a_pause() {
+    let mut l = understood_goal();
+    let since = l.at;
+    let named: Vec<String> = vec!["o/r".into(), "--goal".into(), "fast-checks".into()];
+    let own: Vec<String> = vec!["o/r".into()];
+    for args in [&named, &own] {
+        assert_eq!(l.s.queue_clock(LEAD, args, since), Some(since));
+    }
+    l.by(PERSON, paused());
+    for args in [&named, &own] {
+        assert_eq!(l.s.queue_clock(LEAD, args, since), None);
+    }
+    // Another's spawn, of no goal, is not held.
+    assert_eq!(l.s.queue_clock(OTHER, &own, since), Some(since));
+    l.by(PERSON, resumed());
+    let from = l.at;
+    for args in [&named, &own] {
+        assert_eq!(l.s.queue_clock(LEAD, args, since), Some(from));
+    }
+}
+
+/// What the hub writes of its own: a new open goal begins with its interview, unless its Start
+/// new text was pressed "Start without questions"; a round is a wait on the person while open.
+#[test]
+fn the_hub_follows_a_new_goal_and_a_round() {
+    let mut l = Log::new();
+    let follows = |l: &mut Log, actor: &str, body: Known, re: Option<&str>| {
+        let e = l.event(actor, body, None, re);
+        let follows = l.s.stage_follows(&e);
+        l.apply(&e);
+        follows
+            .into_iter()
+            .map(|f| {
+                l.apply(&f);
+                serde_json::to_value(&f).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    l.by(
+        PERSON,
+        Known::GoalNoQuestions(GoalNoQuestions { start: "x".into() }),
+    );
+    let none: Vec<String> = Vec::new();
+    assert_eq!(
+        follows(&mut l, PERSON, created("goal:b", false), Some("x")),
+        none
+    );
+    assert_eq!(follows(&mut l, ROOT, created("goal:c", true), None), none);
+    assert_eq!(
+        follows(&mut l, PERSON, created(G, false), None),
+        ["goal.workflow"]
+    );
+    l.by(PERSON, given(LEAD));
+    assert_eq!(follows(&mut l, LEAD, asked(), None), ["goal.wait_added"]);
+    let r = l.round().id.clone();
+    let one = answers(vec![picked(1, &["this"])], false, None, "board");
+    assert_eq!(follows(&mut l, PERSON, one, Some(&r)), none);
+    assert_eq!(
+        follows(&mut l, PERSON, all_recommended(), Some(&r)),
+        ["goal.wait_ended"]
+    );
+    assert!(l.goal().waits.is_empty());
+}
+
+/// A pause of another goal of a lead with other work holds no queued spawn of it: it may run
+/// out.
+#[test]
+fn a_pause_of_another_goal_does_not_stop_a_queued_spawns_clock() {
+    let mut l = understood_goal();
+    let since = l.at;
+    let own: Vec<String> = vec!["o/r".into()];
+    l.by(ROOT, created("goal:b", false));
+    let task = "task:p/b";
+    l.task(task, ROOT);
+    l.assign(task, LEAD);
+    l.set_goal(ROOT, task, Some("goal:b"));
+    l.by(PERSON, paused());
+    assert_eq!(l.s.refuses_start_by(LEAD), None);
+    assert_eq!(l.s.queue_clock(LEAD, &own, since), Some(since));
+}

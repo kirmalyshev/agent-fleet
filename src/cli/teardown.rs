@@ -320,7 +320,7 @@ async fn gate(
     match by_agent_may(&state, by, agent, card, plain, now) {
         Ok(ask) => {
             // What it leaves open is named, or nobody would think of it again (#3010).
-            if ask.is_some() && !crate::work_ended::nobodys(&state, agent).is_empty() {
+            if ask.is_some() && !state.nobodys(agent).is_empty() {
                 eprintln!("{}: give it on", crate::idle::given_up(&state, agent));
             }
             Ok(ask)

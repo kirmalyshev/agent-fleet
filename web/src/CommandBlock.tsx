@@ -15,7 +15,8 @@ import {Caps} from './KeyHint.tsx';
 /** How long the button says "Copied". */
 const SAID_MS = 2000;
 
-export function CommandBlock({of: {machine, command}, hasKey}: {of: Command; hasKey?: boolean}) {
+/** `label` names what is no command to run, such as a link (#3175). */
+export function CommandBlock({of: {machine, command}, hasKey, label = 'Command'}: {of: Command; hasKey?: boolean; label?: string}) {
   const {isMobile} = useAppShellMobile();
   // `selected`: the page has no clipboard, or the browser refused it.
   const [state, setState] = useState<'ready' | 'copied' | 'selected'>('ready');
@@ -50,7 +51,7 @@ export function CommandBlock({of: {machine, command}, hasKey}: {of: Command; has
                   Run on <Text type="supporting" weight="semibold">{machine}</Text>
                 </>
               ) : (
-                'Command'
+                label
               )}
             </Text>
           </StackItem>

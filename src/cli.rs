@@ -1716,6 +1716,12 @@ pub(crate) enum GoalCmd {
         /// The Start new text's event id, where the words are quoted from it.
         #[arg(long)]
         re: Option<String>,
+        /// The person said it holds from now on, not for one case: it stands open under "What
+        /// you told your leads". Without it the note is under "All notes". In doubt leave it out.
+        /// Once given it stays with the note and with what corrects or changes it; only the
+        /// person takes it away, with "That is wrong".
+        #[arg(long)]
+        from_now_on: bool,
     },
     /// Write down a goal: a lead, the coordinator or the person.
     ///
@@ -1830,6 +1836,86 @@ pub(crate) enum GoalCmd {
     },
     /// The wait is over (`agent-fleet goals` shows each one's id).
     Waited { wait: String },
+    /// Ask the person a round of questions on a goal: its lead.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Ask {
+        goal: String,
+        /// JSON: {"round": 1, "questions": [{"q": 1, "title": .., "text": ..,
+        /// "options": [..], "recommended": [..], "several": false, "facts": ..}]}
+        #[arg(long)]
+        file: std::path::PathBuf,
+    },
+    /// Write down an answer the person gave in your pane: the goal's lead.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    #[command(group = clap::ArgGroup::new("answer").required(true).multiple(true))]
+    Answered {
+        goal: String,
+        /// The question's number.
+        #[arg(long)]
+        q: u32,
+        /// Their own words.
+        #[arg(group = "answer")]
+        words: Option<String>,
+        /// An option they picked; repeat for several.
+        #[arg(long, group = "answer")]
+        picked: Vec<String>,
+        /// They took your recommendation.
+        #[arg(long, group = "answer", conflicts_with_all = ["words", "picked"])]
+        recommended: bool,
+    },
+    /// What you understood, for the person's yes: the goal's lead. Each part at most 1000
+    /// characters.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Summary {
+        goal: String,
+        /// What it means.
+        #[arg(long)]
+        means: String,
+        /// How we know it is reached.
+        #[arg(long)]
+        reached_when: String,
+        /// The form of the solution.
+        #[arg(long)]
+        form: String,
+        #[arg(long)]
+        not_wanted: String,
+        #[arg(long)]
+        risks: String,
+    },
+    /// Move an understood goal to a stage: its lead. A step back says why.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Stage {
+        goal: String,
+        /// design, architecture, breakdown or work.
+        stage: String,
+        #[arg(long)]
+        why: Option<String>,
+    },
+    /// Pause a goal with stages: its lead or the coordinator. Nothing new starts; what runs
+    /// goes on.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Pause {
+        goal: String,
+        #[arg(long)]
+        why: String,
+        /// What ends the pause.
+        #[arg(long)]
+        ends: String,
+        /// When to remind of it (RFC 3339). It ends nothing by itself.
+        #[arg(long)]
+        until: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// End a pause you made, or one a lead of the goal made where you lead it now.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Resume { goal: String },
+    /// Start a goal without its interview, on the person's word: the coordinator.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Skip {
+        goal: String,
+        /// The person's words.
+        #[arg(long)]
+        said: String,
+    },
     /// Put a goal before another one in the order work is offered by; with no other, last of the
     /// placed ones. The coordinator. What the person placed, only the person moves.
     Before {
@@ -2074,6 +2160,10 @@ pub(crate) enum AskCmd {
         /// decides nothing by itself. `-` reads it from the standard input.
         #[arg(long)]
         answer: Option<String>,
+        /// The person said that answer holds from now on, not for this one card. In doubt leave
+        /// it out.
+        #[arg(long, requires = "answer")]
+        from_now_on: bool,
     },
 }
 

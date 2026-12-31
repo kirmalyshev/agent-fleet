@@ -800,7 +800,15 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 let pads = pads_left(host, &sp.request.agent).await;
                 let prompted = crate::idle::at_prompt(state, &sp.request.agent, chrono::Utc::now())
                     .filter(|_| req.request.rule.is_some());
+                // Read before the close: the end of its life takes away what shows it.
+                let waits = (req.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE))
+                    .then(|| crate::release_wait::shown(state, &sp.request.agent).ok())
+                    .flatten();
                 let mut done = run_here(&here).await;
+                if let Some(waits) = waits.filter(|_| done.outcome.removed()) {
+                    done.text
+                        .push_str(&format!("; {waits} (asked by {})", req.by));
+                }
                 if let Some(p) = prompted.filter(|_| done.outcome == RetireOutcome::Retired) {
                     done.text.push_str(&format!(
                         "; it was at its program's prompt since its first question at {} UTC",
@@ -1534,6 +1542,94 @@ mod tests {
         });
         let why = before_close(&host, &id).await.expect("refused");
         assert!(why.contains("new work"), "{why}");
+    }
+
+    /// #3185: the retire writes who let it go, the pull request and the task that takes it up, and
+    /// leaves the branch at the remote. One whose head moved after the first look is refused at the
+    /// second, right before the close.
+    #[tokio::test]
+    async fn an_agent_whose_pull_request_waits_is_let_go_on_the_record_unless_its_head_moved() {
+        for moved in [false, true] {
+            let f = fx();
+            configure(&f);
+            f.mark("agent:h/s/t-1");
+            let (sock, calls) = herdr(f.co.parent().unwrap());
+            let (host, store) = serving_host(&f, sock);
+            let (head, _, sp) = crate::retire::tests::released_later(&f);
+            // The hook runs only from a checkout whose origin is the agent's repository.
+            sh(
+                &f.co,
+                &["remote", "set-url", "origin", "https://github.com/o/r"],
+            );
+            wrote_spawn(&store, &sp);
+            let up = crate::event::AgentUp {
+                agent: "agent:h/s/t-1".into(),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: Some("p1".into()),
+            };
+            wrote(&store, crate::event::Known::AgentUp(up), 88);
+            // After the spawn: `log` begins two hours ago.
+            for mut e in crate::release_wait::tests::log(&head) {
+                e.ts += chrono::Duration::minutes(40);
+                store.append(&e).unwrap();
+            }
+            let ask: crate::event::RetireRequested = serde_json::from_value(serde_json::json!({
+                "agent": "agent:h/s/t-1", "host": "h", "rule": crate::state::TASK_ENDED_RULE
+            }))
+            .unwrap();
+            // The cleanup's own ask: a lead's is judged by the screen as well.
+            let by = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let ask =
+                Envelope::new(by, "p", crate::event::Known::RetireRequested(ask)).into_event();
+            store.append(&ask).unwrap();
+            let id = ask.id;
+            let now_at = if moved { "f".repeat(40) } else { head.clone() };
+            *host.open_heads.lock().unwrap() = std::sync::Arc::new(move |_: &str| {
+                Ok(vec![crate::worktree::OpenHead {
+                    number: 7,
+                    branch: "feat".into(),
+                    fork: false,
+                    sha: Some(now_at.clone()),
+                    review: Some(String::new()),
+                }])
+            });
+            let why = before_close(&host, &id).await;
+            assert_eq!(why.is_some(), moved, "{why:?}");
+            serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
+            let written = host.replica.lock().unwrap().all().unwrap();
+            let answers: Vec<_> = (written.iter())
+                .filter_map(|e| match &e.body {
+                    crate::event::Body::Known(crate::event::Known::RetireResult(r)) => {
+                        Some(r.text.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let text = answers.join("\n");
+            let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close");
+            assert_eq!(closed, !moved, "{text}");
+            if moved {
+                assert!(text.contains("its READY was at"), "{text}");
+                assert!(f.wt.exists());
+                continue;
+            }
+            for part in [
+                "o/r#7",
+                &head,
+                crate::release_wait::tests::TASK,
+                "asked by host:h",
+            ] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+            let refs = f.co.parent().unwrap().join("remote.git");
+            let there = crate::retire::git(&refs, &["rev-parse", "refs/heads/feat"]).unwrap();
+            assert_eq!(there.trim(), head);
+        }
     }
 
     /// #2830: the last question before a close asks off the runtime's thread, so that the
