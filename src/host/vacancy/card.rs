@@ -135,6 +135,7 @@ fn card(f: &Facts) -> AskRaised {
         addressee: None,
         passes: vec![],
         merge_yes: None,
+        builds: None,
     }
 }
 

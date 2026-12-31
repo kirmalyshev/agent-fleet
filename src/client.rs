@@ -2160,6 +2160,7 @@ mod tests {
             },
             "p",
             Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: format!("b{n}"),
                 owner: None,
                 unblocks_when: None,

@@ -77,6 +77,7 @@ impl Log {
                 expect: None,
             }),
             "blocked" => Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "the rates are not known".into(),
                 owner: None,
                 unblocks_when: None,

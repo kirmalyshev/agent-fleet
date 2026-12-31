@@ -7116,6 +7116,7 @@ pub(crate) mod tests {
                 },
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: format!("b{n}"),
                     owner: None,
                     unblocks_when: None,
@@ -7220,6 +7221,7 @@ pub(crate) mod tests {
                 },
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: format!("b{n}"),
                     owner: None,
                     unblocks_when: None,
@@ -7361,6 +7363,7 @@ pub(crate) mod tests {
             s.blockers.insert(
                 id.into(),
                 crate::state::Blocker {
+                    agent: None,
                     task: None,
                     what: "sim lock".into(),
                     owner: None,

@@ -662,6 +662,7 @@ pub(crate) async fn sweep_leftover_scratch(
                         .add(None, crate::cleared::TEMPORARY, again.bytes);
                 }
                 let at = r.path.display().to_string();
+                eprintln!("agent-fleet host: removed {at} ({} bytes)", again.bytes);
                 rep.removed.push(format!(
                     "{at} ({}, last written {})",
                     super::size_said(&at, again.bytes),

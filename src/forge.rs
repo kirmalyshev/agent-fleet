@@ -199,6 +199,16 @@ pub async fn push_runs(gh: &str, repo: &str, commit: &str) -> Result<Vec<serde_j
     github::push_runs(gh, repo, commit).await
 }
 
+/// GitHub's time now, and how many REST calls are left this hour. Asking it counts as none.
+pub async fn clock_and_calls(gh: &str) -> Result<(chrono::DateTime<chrono::Utc>, u64)> {
+    github::clock_and_calls(gh).await
+}
+
+/// The newest 100 CI runs of `repo` whose status is `status`.
+pub async fn runs_that_are(gh: &str, repo: &str, status: &str) -> Result<Vec<serde_json::Value>> {
+    github::runs_that_are(gh, repo, status).await
+}
+
 /// The jobs of CI run `run`: `jobs`, at most 100 of them, and `total_count`.
 pub async fn run_jobs(gh: &str, repo: &str, run: u64) -> Result<serde_json::Value> {
     github::run_jobs(gh, repo, run).await

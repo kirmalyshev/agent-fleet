@@ -165,7 +165,7 @@ export type GoalPage = {
   versions: number;
   waits: number;
   /** Open questions, by the id of their Inbox card, and what each holds up. */
-  asks: {id: string; holds?: {title: string; url?: string; ref?: string; pr?: Pull}}[];
+  asks: {id: string; holds?: {title: string; url?: string; ref?: string; pr?: Pull; /** Absent from an older hub. */ task?: string}}[];
   /** `left` is the goal's open tasks as the hub counts them; `why`, the text the lead wrote in
    *  the proposal's `left`. */
   closing?: {proposal: string; by: string; version: number; at: string; reached: string[]; left: {title: string; url?: string; ref?: string}[]; why?: string};
@@ -177,7 +177,7 @@ export type GoalPage = {
    *  version the lead has confirmed, the current one too; absent only when it has confirmed none.
    *  `toldAt` is the time of the tell to it, from the log; absent when none is found. */
   behind?: {works?: number; newIn?: {was: string; now: string}[]; toldAt?: string; notLooked: number};
-  said?: {text: string; at: string};
+  said?: {text: string; at: string; /** Who said it; absent from an older hub. */ by?: string};
   counts: {done: number; all: number; working: number; blocked: number; todo: number; moved: string; stillDays?: number};
   /** `followed` is false when the goal has no lead or a gone one. */
   others: {id: string; what: string; on: string; since: string; followed?: boolean}[];

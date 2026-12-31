@@ -259,6 +259,10 @@ pub fn has_terminal(pid: u32) -> Option<bool> {
     Some(info.pbi_flags & CONTROLT != 0 || !matches!(info.e_tdev, 0 | u32::MAX))
 }
 
+pub fn on_terminal(pid: u32) -> Option<bool> {
+    has_terminal(pid)
+}
+
 /// launchd keeps its jobs by domain, and `list` shows those of one.
 pub fn service_pids() -> Option<HashSet<u32>> {
     let mut all = launchd_pids(&output("launchctl", &["list"])?);

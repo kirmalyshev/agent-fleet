@@ -19,7 +19,9 @@ are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
   reaches the hub. Every app on a phone can reach a loopback port, so a connection is served, and
   the hub dialled, only when its first request carries the secret of this launch (the launch
   address, then an `HttpOnly`, `SameSite=Strict` cookie), with its own `Host` and no other
-  `Origin`.
+  `Origin`. The web view gets a 401 only for a refusal that is believed.
+- **A refusal** is believed only after four in a row, half a second apart: a handshake cut short
+  looks like one, and a hub that refuses has its kept board dropped.
 - **The key**: one item in the platform's key store holds the paired hubs and their private keys.
   The app writes no file of its own with them and nothing to web storage.
 
@@ -54,6 +56,12 @@ are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
   kept board is gone back to when it answers. The way back waits for no answer of the hub: a
   refusal or silence that comes late leaves the board then, and only while that same visit of the
   board is still up.
+- **A refused phone**: when the hub refuses a request of the board that is up, the app leaves it for
+  its own page, which says that the hub does not let this phone in and keeps trying. The board's
+  page would ask for a token, which the hub reads from no phone. That board is not kept, and
+  unsent words on it are lost.
+- **No board**: a page with nothing but the forwarder's word that the hub is away is left for the
+  waiting screen, and the board kept, whichever load brought it.
 - **Back from the background**, a forwarder whose port the system took is replaced.
 - **Forget and Start over** drop the hub's forwarder, which holds its key, and the web view's
   data.

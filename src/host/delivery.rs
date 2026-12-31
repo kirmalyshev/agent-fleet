@@ -3290,6 +3290,7 @@ mod tests {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -3488,6 +3489,7 @@ mod tests {
         ];
         if wait {
             events.push(by_a(Known::BlockerRaised(crate::event::BlockerRaised {
+                agent: None,
                 what: "the person's answers".into(),
                 owner: None,
                 unblocks_when: None,

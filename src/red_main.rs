@@ -20,6 +20,7 @@ pub mod gone;
 pub mod lost;
 pub mod mend;
 pub mod night;
+pub mod silent;
 
 /// One workflow with a failure on the branch that no newer commit has passed.
 #[derive(Clone, Debug, PartialEq)]
@@ -240,6 +241,28 @@ impl Cache {
             self.used.lock().unwrap().insert(key, found.clone());
         }
         Some(found)
+    }
+
+    /// The file at `path` at the commit `sha`, which never changes; `None` when there is none, or
+    /// GitHub did not give it.
+    async fn file(&self, bin: &str, repo: &str, path: &str, sha: &str) -> Option<String> {
+        if path.is_empty() || sha.is_empty() {
+            return None;
+        }
+        let key = format!("{repo} {sha} {path}");
+        let kept = self.used.lock().unwrap().get(&key).cloned();
+        let found = match kept.or_else(|| self.old.get(&key).cloned()) {
+            Some(v) => v,
+            None => {
+                let via = crate::forge::Via {
+                    program: bin,
+                    limit: crate::forge::LIMIT,
+                };
+                Value::from(crate::forge::file(via, repo, path, sha).await.ok()??)
+            }
+        };
+        self.used.lock().unwrap().insert(key, found.clone());
+        found.as_str().map(String::from)
     }
 }
 

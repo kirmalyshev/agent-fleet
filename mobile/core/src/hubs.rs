@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use keyring_core::Entry;
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::link::{PairLink, hex};
 use crate::noise::{self, Failure, Peer};
 use crate::vault::{self, VaultError};
-use crate::{Forwarder, link};
+use crate::{Forwarder, Watch, link};
 
 /// A device's name as the hub keeps it, in characters.
 const MAX_NAME: usize = 64;
@@ -180,19 +181,34 @@ impl Hubs {
 
     /// Whether the hub `id` lets this phone in now; `None` when the phone knows no such hub.
     pub async fn probe(&self, id: &str) -> Result<Option<Result<(), Failure>>, VaultError> {
+        self.probe_within(id, noise::PATIENCE).await
+    }
+
+    /// [`Hubs::probe`], for a hub that is away once it has not answered for `each`. One that
+    /// refuses is asked a few times, each time that long at most.
+    pub async fn probe_within(
+        &self,
+        id: &str,
+        each: Duration,
+    ) -> Result<Option<Result<(), Failure>>, VaultError> {
         let Some(paired) = self.find(id)? else {
             return Ok(None);
         };
-        Ok(Some(noise::dial(&paired.peer(), &[]).await.map(drop)))
+        let looked = noise::dial_paired(&paired.peer(), each, || true).await;
+        Ok(Some(looked.map(drop)))
     }
 
     /// A loopback forwarder to the hub `id`, with a secret of its own. Hold one at a time: a web
-    /// view sends a cookie of 127.0.0.1 to every port of it.
-    pub async fn forward(&self, id: &str) -> Result<Option<Forwarder>, ForwardError> {
+    /// view sends a cookie of 127.0.0.1 to every port of it. `watch` hears of the hub's refusals.
+    pub async fn forward(
+        &self,
+        id: &str,
+        watch: Option<Watch>,
+    ) -> Result<Option<Forwarder>, ForwardError> {
         let Some(paired) = self.find(id).map_err(ForwardError::Vault)? else {
             return Ok(None);
         };
-        let forwarder = Forwarder::start(paired).await;
+        let forwarder = Forwarder::start(paired, watch).await;
         forwarder.map(Some).map_err(|_| ForwardError::Listen)
     }
 
@@ -263,6 +279,17 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// A phone that is paired with `hub` alone, and the hub's id.
+    pub(crate) fn paired_with(hub: &Paired) -> (Hubs, String) {
+        let hubs = Hubs::new(memory());
+        let kept = Kept {
+            hubs: vec![hub.clone()],
+            last: None,
+        };
+        write(&hubs.entry(), &kept).unwrap();
+        (hubs, hex(&hub.hub_key))
+    }
+
     #[tokio::test]
     async fn a_hub_that_does_not_answer_is_not_kept() {
         let hubs = Hubs::new(memory());
@@ -320,7 +347,7 @@ pub(crate) mod tests {
         let hubs = Hubs::new(memory());
         for id in ["", "nonsense", &"ab".repeat(32)] {
             assert_eq!(hubs.probe(id).await, Ok(None));
-            assert!(hubs.forward(id).await.unwrap().is_none());
+            assert!(hubs.forward(id, None).await.unwrap().is_none());
             assert_eq!(hubs.forget(id), Ok(false));
         }
     }
