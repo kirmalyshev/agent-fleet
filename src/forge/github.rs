@@ -226,13 +226,6 @@ pub(super) async fn runs_started_by(
     serde_json::from_str(&text(bin, &args).await?).context("gh run list: bad JSON")
 }
 
-pub(super) async fn push_runs(bin: &str, repo: &str, commit: &str) -> Result<Vec<Value>> {
-    let path = format!("repos/{repo}/actions/runs?head_sha={commit}&event=push&per_page=100");
-    let said: Value = serde_json::from_str(&text(bin, &["api", &path]).await?)?;
-    let runs = said["workflow_runs"].as_array();
-    Ok(runs.context("no list of runs")?.clone())
-}
-
 pub(super) async fn clock_and_calls(
     bin: &str,
     repo: &str,

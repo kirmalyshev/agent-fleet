@@ -6130,11 +6130,16 @@ one is refused and starts nothing.
   read when the batch is gathered is left out too: a batch waits for no reviewer.
 - **The base's runs of a lot:** off unless `[merge] ends_older_runs` names workflows, as GitHub
   shows their names (`ends_older_runs = ["Rust"]`): elsewhere a push run may be a deploy under
-  way. After each merge the batch cancels the unfinished push runs of those workflows of the
-  merge before it (#2696), never of its first or its newest merge: the gate passed the tip. A run
-  stays when a job of it failed (its red stays readable), or when the newer commit did not start
-  its workflow (a `paths` filter). What GitHub does not list or refuses is said, and the batch goes
-  on. A cancelled commit gets no tag from CI. It needs a token that may write Actions.
+  way. After each merge, and once more when it is over, also when it stopped half way, the batch
+  cancels the unfinished push runs of those workflows that a newer merge of its own has overtaken
+  (#2696): the gate passed the tip. Of each workflow the newest of its commits that started it
+  keeps its run (a `paths` filter may leave newer ones out), and no run of a commit that is not
+  the batch's is touched. A run stays when a job of it failed (its red stays readable). A look is
+  one call to GitHub, and two for each run it ends; the last look first waits for the newest
+  merge's run, as GitHub lists it some seconds after the push: up to 20 calls, a second apart,
+  after the batch's end is written. Without that run it ends nothing. What GitHub does not list or
+  refuses is said, and the batch
+  goes on. A cancelled commit gets no tag from CI. It needs a token that may write Actions.
 - **Red:** every red is run a second time. The stack is halved until one PR is left of it, green
   parts merging at once. If the last red stack held more than that PR, the gate first runs on it
   alone on the base as it is: the gate also compares with the base and asks things of single PRs
