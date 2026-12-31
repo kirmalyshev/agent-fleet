@@ -209,6 +209,16 @@ fn spawn_request(
     }
 }
 
+/// A spawn a goal's stage holds (#3035). The retry of a queued one keeps its entry waiting,
+/// with why, as one that waits for a multiplexer does.
+fn held(retry: bool, why: String) -> Result<()> {
+    if retry {
+        eprintln!("{why}");
+        std::process::exit(queued::EXIT_CANNOT_START);
+    }
+    bail!(why)
+}
+
 /// Sends a spawn's request. A goal's stage can refuse the one of a goal's lead (#3035), so that
 /// one is sent or refused at once: a refused line of the spool makes a host fold its whole log
 /// again.
@@ -524,7 +534,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         if let Ok(me) = &me
             && let Some(why) = state.refuses_start_by(&me.id)
         {
-            bail!(why);
+            held(queued.is_some(), why)?;
         }
         if let Some(g) = &work_goal {
             let name = name.clone().unwrap_or_else(|| {
@@ -540,7 +550,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             if let Some(why) =
                 state.refuses_holding(g, &task, leads.then_some(agent.as_str()), leads)
             {
-                bail!(why);
+                held(queued.is_some(), why)?;
             }
         }
         if let (Some((slug, pr)), Ok(me)) = (&reviews, &me) {

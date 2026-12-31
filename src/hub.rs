@@ -84,6 +84,8 @@ pub struct Hub {
     db: Option<PathBuf>,
     /// The presses of the goals page the hub remembers (#2191).
     goal_presses: goals::press::Presses,
+    /// `writers::STAGES_ON`; a test turns it on.
+    stages_on: bool,
     /// Completed picture uploads since start; with the names' hash, part of `/board`'s ETag.
     images_version: u64,
     /// The events in the log: counted when it opened and at each append, so that no request
@@ -415,6 +417,7 @@ impl Hub {
             phones: None,
             fetchers: Default::default(),
             goal_presses: Default::default(),
+            stages_on: crate::writers::STAGES_ON,
             peers: Default::default(),
             book: Default::default(),
             images_version: 0,
@@ -652,16 +655,6 @@ impl Hub {
         self.state.refuses_order(e)
     }
 
-    /// A goal's stages (#3035): their events, with the release's switch (`on`) and the table,
-    /// and what a stage that is not passed yet refuses.
-    fn refuses_stages(&self, on: bool, e: &event::Event) -> Option<String> {
-        match self.state.refuses_course(e) {
-            Some(_) if !on => Some("this release does not write a goal's stages yet".into()),
-            Some(why) => why.err(),
-            None => self.state.refuses_locked(e),
-        }
-    }
-
     /// `submit_seen` with no search made: the log is read here where it is needed.
     #[cfg(test)]
     pub fn submit_as(&mut self, raw: &Value, scope: &Scope) -> Result<Accepted, Reject> {
@@ -718,7 +711,10 @@ impl Hub {
         if let Some(why) = self.state.refuses_goal(&e.body) {
             return Err(Reject::Conflict(why));
         }
-        if let Some(why) = self.refuses_stages(crate::writers::STAGES_ON, &e.clone().into_event()) {
+        if let Some(why) = self
+            .state
+            .refuses_stages(self.stages_on, &e.clone().into_event())
+        {
             return Err(Reject::Conflict(why));
         }
         if let Some(why) = self.refuses_order(crate::writers::WRITERS_ON, &e.clone().into_event()) {
@@ -961,6 +957,21 @@ impl Hub {
             if !events.is_empty() {
                 events.insert(0, e.into_event());
                 let id = events[0].id.clone();
+                self.append_all(events)?;
+                return Ok(Accepted {
+                    id,
+                    duplicate: false,
+                });
+            }
+        }
+        // A goal's stages (#3035): what the hub writes of its own goes in the same commit.
+        if self.stages_on {
+            let first = e.clone().into_event();
+            let follows = self.state.stage_follows(&first);
+            if !follows.is_empty() {
+                let id = first.id.clone();
+                let mut events = vec![first];
+                events.extend(follows);
                 self.append_all(events)?;
                 return Ok(Accepted {
                     id,
@@ -9425,7 +9436,7 @@ console.log("ok");
                 serde_json::from_value(serde_json::json!({"type": name, "data": data})).unwrap();
             let e = Envelope::new(agent("agent:h/s/x"), "p", k).re("y");
             let raw = serde_json::to_value(&e).unwrap();
-            let why = h.refuses_stages(false, &e.into_event());
+            let why = h.state.refuses_stages(false, &e.into_event());
             assert!(why.is_some_and(|w| w.contains("does not write")), "{name}");
             // And through the door every writer comes by, unless the writer's kind stops it
             // first.

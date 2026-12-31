@@ -5,8 +5,12 @@
 
 use super::*;
 use crate::event::{
-    GoalRoundAnswered, GoalRoundAsked, GoalSummedUp, Question, RoundAnswer, Stage, WorkflowMode,
+    Envelope, GoalRoundAnswered, GoalRoundAsked, GoalSummedUp, Question, RoundAnswer, Stage,
+    WorkflowMode,
 };
+
+/// The words of the wait a round stands for, before its number.
+const ROUND_WAIT: &str = "Questions on the board: round ";
 
 /// How many "Start without questions" presses are kept.
 const MAX_NO_QUESTIONS: usize = 200;
@@ -541,6 +545,9 @@ impl State {
         if let Some(Ok((goal, next))) = self.course_step(e, k)
             && let Some(g) = self.goals.get_mut(&goal)
         {
+            if matches!(k, Known::GoalResumed(_)) {
+                g.resumed = Some(e.ts);
+            }
             g.course = next;
             g.moved = e.ts;
         }
@@ -578,6 +585,37 @@ impl State {
         })
     }
 
+    /// Since when the 2 hours of a queued spawn count: from when it was queued, or a later end
+    /// of a pause. `None`: its goal is paused, so none count: it waits and starts afterwards.
+    /// Its goal is the one its arguments name, else any that who queued it leads.
+    pub(crate) fn queue_clock(
+        &self,
+        by: &str,
+        args: &[String],
+        since: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        let named = (args.iter())
+            .find_map(|a| a.strip_prefix("--goal="))
+            .or_else(|| {
+                args.windows(2)
+                    .find(|w| w[0] == "--goal")
+                    .map(|w| w[1].as_str())
+            })
+            .map(|g| format!("goal:{}", g.trim_start_matches("goal:")));
+        let its = self.goals.iter().filter(|(id, g)| match &named {
+            Some(named) => *id == named,
+            None => g.answers.lead() == Some(by),
+        });
+        let mut clock = since;
+        for (_, g) in its {
+            if matches!(g.course, Course::Paused { .. }) && !g.phase.ended() {
+                return None;
+            }
+            clock = clock.max(g.resumed.unwrap_or(since));
+        }
+        Some(clock)
+    }
+
     /// The open tasks `agent` holds: each with its goal, if it has one.
     fn open_tasks_of<'a>(
         &'a self,
@@ -609,6 +647,90 @@ impl State {
 
     pub(crate) fn is_lead_role(&self, agent: &str) -> bool {
         (self.roles.get(agent)).is_some_and(|r| is_lead_level(r.level))
+    }
+
+    /// A goal's stages (#3035) at the hub's door: their events, with the release's switch (`on`)
+    /// and the table, and what a stage that is not passed yet refuses.
+    pub(crate) fn refuses_stages(&self, on: bool, e: &Event) -> Option<String> {
+        match self.refuses_course(e) {
+            Some(_) if !on => Some("this release does not write a goal's stages yet".into()),
+            Some(why) => why.err(),
+            None => self.refuses_locked(e),
+        }
+    }
+
+    /// What the hub writes of its own after `e`, which it is about to log: a new open goal
+    /// begins with its interview, and a round that waits for answers is a wait on the person,
+    /// which every older page and terminal shows.
+    pub(crate) fn stage_follows(&self, e: &Event) -> Vec<Event> {
+        let crate::event::Body::Known(k) = &e.body else {
+            return Vec::new();
+        };
+        let goal = match k {
+            Known::GoalCreated(d) => &d.goal,
+            Known::GoalAccepted(d) => &d.goal,
+            Known::GoalRoundAsked(d) => &d.goal,
+            Known::GoalRoundAnswered(d) => &d.goal,
+            Known::GoalWorkflow(d) => &d.goal,
+            _ => return Vec::new(),
+        };
+        let mut after = self.clone();
+        after.apply(e);
+        let Some(g) = after.goals.get(goal) else {
+            return Vec::new();
+        };
+        let write = |actor: &Actor, body: Known| {
+            let mut f = Envelope::new(actor.clone(), e.project.clone(), body);
+            f.ts = e.ts;
+            f
+        };
+        let hub = Actor {
+            kind: ActorKind::Hub,
+            id: "hub".into(),
+        };
+        let mut out = Vec::new();
+        let new = matches!(k, Known::GoalCreated(_) | Known::GoalAccepted(_));
+        let asked_not = g
+            .start
+            .as_ref()
+            .is_some_and(|s| after.no_questions.contains(s));
+        if new && g.phase == GoalPhase::Open && g.course.is_none() && !asked_not {
+            let body = Known::GoalWorkflow(crate::event::GoalWorkflow {
+                goal: goal.clone(),
+                mode: WorkflowMode::Interview,
+                words: None,
+            });
+            out.push(write(&hub, body).into_event());
+        }
+        let open = matches!(
+            &g.course,
+            Course::Active {
+                at: Step::Interview { round: Some(_) }
+            }
+        );
+        match k {
+            // As its lead: an older fold takes a wait from nobody else.
+            Known::GoalRoundAsked(d) if open => {
+                let body = Known::GoalWaitAdded(crate::event::GoalWaitAdded {
+                    goal: goal.clone(),
+                    what: format!("{ROUND_WAIT}{}", d.round),
+                    on: "operator".into(),
+                    pr: None,
+                    since: None,
+                });
+                out.push(write(&e.actor, body).into_event());
+            }
+            Known::GoalRoundAnswered(_) | Known::GoalWorkflow(_) if !open => {
+                for (wait, w) in &g.waits {
+                    if w.what.starts_with(ROUND_WAIT) {
+                        let body = Known::GoalWaitEnded(crate::event::GoalWaitEnded {});
+                        out.push(write(&hub, body).re(wait.clone()).into_event());
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
     }
 
     /// The doors a locked goal shuts. A host's and the hub's own events pass: they follow what
