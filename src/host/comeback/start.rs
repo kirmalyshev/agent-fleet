@@ -697,6 +697,7 @@ impl Host {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
             note_options: vec![],
             not_urgent: false,
             rule: Some("only a person can clear it".into()),

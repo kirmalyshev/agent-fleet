@@ -56,7 +56,7 @@ impl Repo {
         self.pulls.values().any(|about| about.contains(&n))
     }
 
-    fn take(&mut self, items: &[Value]) {
+    fn take(&mut self, name: &str, items: &[Value]) {
         for v in items {
             let Some(n) = v["number"].as_u64() else {
                 continue;
@@ -68,8 +68,7 @@ impl Repo {
             }
             let text = |k: &str| v[k].as_str().unwrap_or_default();
             if v.get("pull_request").is_some() {
-                let said = format!("{}\n{}", text("title"), text("body"));
-                self.pulls.insert(n, about(&said));
+                self.pulls.insert(n, crate::forge::issues_named(v, name));
             } else if let (Ok(created), Ok(touched)) =
                 (text("created_at").parse(), text("updated_at").parse())
             {
@@ -85,27 +84,6 @@ impl Repo {
             }
         }
     }
-}
-
-/// The issues a pull request's text says it is about: `Closes #1, #2`, `Refs #3`.
-fn about(text: &str) -> BTreeSet<u64> {
-    const WORDS: [&str; 11] = [
-        "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
-        "ref", "refs",
-    ];
-    let mut out = BTreeSet::new();
-    let mut named = false;
-    for word in text.split_whitespace() {
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '#');
-        if let Some(n) = word.strip_prefix('#').and_then(|n| n.parse().ok()) {
-            if named {
-                out.insert(n);
-            }
-        } else if word != "and" {
-            named = WORDS.contains(&word.to_lowercase().as_str());
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -185,7 +163,7 @@ async fn read(gh: &str, name: &str, r: &mut Repo, now: DateTime<Utc>) -> Option<
         match (status, items) {
             (304, _) => break,
             (_, Some(items)) => {
-                fresh.take(items);
+                fresh.take(name, items);
                 let touched = items.iter().filter_map(|v| v["updated_at"].as_str());
                 let newest = touched.filter_map(|t| t.parse().ok()).max();
                 fresh.since = fresh.since.max(newest);
@@ -228,22 +206,22 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_request_names_its_issues_after_a_word_that_says_so() {
-        assert_eq!(about("Closes #1, #2 and #3. After #4"), [1, 2, 3].into());
-        assert_eq!(about("x (Refs #5)\nsee #6"), [5].into());
-    }
-
-    #[test]
     fn what_closes_leaves_the_list() {
         let mut r = Repo::default();
-        r.take(&[
-            item(1, "open", None),
-            item(2, "open", None),
-            item(3, "open", Some("Refs #2")),
-        ]);
+        r.take(
+            "o/r",
+            &[
+                item(1, "open", None),
+                item(2, "open", None),
+                item(3, "open", Some("Refs #2")),
+            ],
+        );
         assert_eq!(r.open.keys().copied().collect::<Vec<_>>(), [1, 2]);
         assert!(r.has_pull(2) && !r.has_pull(1));
-        r.take(&[item(1, "closed", None), item(3, "closed", Some("Refs #2"))]);
+        r.take(
+            "o/r",
+            &[item(1, "closed", None), item(3, "closed", Some("Refs #2"))],
+        );
         assert_eq!(r.open.keys().copied().collect::<Vec<_>>(), [2]);
         assert!(!r.has_pull(2));
     }

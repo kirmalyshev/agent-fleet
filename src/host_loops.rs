@@ -37,6 +37,7 @@ async fn loops(
         r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
         r = tokio::spawn(requests_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
         r = tokio::spawn(crate::load_watch::watch_loop(host.clone())) => bail!("the load watch stopped: {r:?}"),
+        r = tokio::spawn(crate::machine_watch::watch_loop(host.clone())) => bail!("the machine watch stopped: {r:?}"),
         r = tokio::spawn(crate::battery::watch_loop(host.clone())) => bail!("the battery watch stopped: {r:?}"),
         r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),
         r = tokio::spawn(crate::tick::pr_end_loop(host.clone())) => bail!("PR watching stopped: {r:?}"),

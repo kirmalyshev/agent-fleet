@@ -9,6 +9,7 @@ use std::time::Duration;
 
 mod answer;
 pub(super) mod changes;
+pub(super) mod issues;
 pub(super) mod orphans;
 pub(super) mod reads;
 pub(super) mod states;
@@ -227,6 +228,45 @@ pub(super) async fn runs_started_by(
 
 pub(super) async fn push_runs(bin: &str, repo: &str, commit: &str) -> Result<Vec<Value>> {
     let path = format!("repos/{repo}/actions/runs?head_sha={commit}&event=push&per_page=100");
+    let said: Value = serde_json::from_str(&text(bin, &["api", &path]).await?)?;
+    let runs = said["workflow_runs"].as_array();
+    Ok(runs.context("no list of runs")?.clone())
+}
+
+pub(super) async fn clock_and_calls(
+    bin: &str,
+    repo: &str,
+) -> Result<(chrono::DateTime<chrono::Utc>, u64)> {
+    let out = text(bin, &["api", "-i", &format!("repos/{repo}")]).await?;
+    let header = |name: &str| {
+        let mut head = out.lines().take_while(|l| !l.trim().is_empty());
+        head.find_map(|l| {
+            let (key, value) = l.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    };
+    let date = header("date").context("GitHub gave no date")?;
+    let date = chrono::DateTime::parse_from_rfc2822(date)?;
+    let left = header("x-ratelimit-remaining").context("no count of calls")?;
+    Ok((date.with_timezone(&chrono::Utc), left.parse()?))
+}
+
+pub(super) async fn runs_that_are(bin: &str, repo: &str, status: &str) -> Result<Vec<Value>> {
+    runs(bin, repo, &format!("status={status}")).await
+}
+
+pub(super) async fn runs_on(bin: &str, repo: &str, branch: &str) -> Result<Vec<Value>> {
+    let branch = super::enc(branch).replace('/', "%2F");
+    runs(bin, repo, &format!("branch={branch}")).await
+}
+
+pub(super) async fn run_now(bin: &str, repo: &str, run: u64) -> Result<Value> {
+    let path = format!("repos/{repo}/actions/runs/{run}");
+    serde_json::from_str(&text(bin, &["api", &path]).await?).context("gh api: bad JSON")
+}
+
+async fn runs(bin: &str, repo: &str, of: &str) -> Result<Vec<Value>> {
+    let path = format!("repos/{repo}/actions/runs?{of}&per_page=100");
     let said: Value = serde_json::from_str(&text(bin, &["api", &path]).await?)?;
     let runs = said["workflow_runs"].as_array();
     Ok(runs.context("no list of runs")?.clone())

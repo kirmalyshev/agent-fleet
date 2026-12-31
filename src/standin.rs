@@ -7,18 +7,21 @@
 //!
 //! A trial (#2571) is the same with a real agent program, whose file is not in the scratch. Only
 //! `kill` asks for it (`Owner::trial`), and it takes more: the program works in the scratch,
-//! the caller started the server, which says itself that nobody is attached, and no agent of the fleet has that
-//! conversation.
+//! the caller started the server, which says itself that nobody is attached, and no agent of the
+//! fleet has that conversation. Where that cannot be told, the trial is refused (`not_the_fleets`).
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use crate::program::Program;
+use crate::program::account::Sessions;
 use crate::scan::{Procs, inside, real};
 use crate::state::State;
+use crate::transcripts::Session;
 
 /// Who would own a stand-in.
 pub struct Owner<'a> {
@@ -179,6 +182,92 @@ fn unattached(procs: &Procs, server: u32, sockets: &[String]) -> Result<(), Stri
     Ok(())
 }
 
+/// Why `pid`, which runs `program`, may have a conversation of the fleet's; `Ok` when it has
+/// none. Asked of a program that writes no record of its own conversation: then either its home
+/// is in the scratch with all its conversations, or no agent of this host has one of `program`.
+/// `sessions` is the host's record of them. Only where it cannot be told does the refusal name how
+/// to end the server on `socket`.
+fn not_the_fleets(
+    pid: u32,
+    program: &Program,
+    owner: &Owner<'_>,
+    sessions: &BTreeMap<String, Session>,
+    socket: &str,
+) -> Result<(), String> {
+    crate::platform::environ(pid).ok_or("its environment cannot be read")?;
+    let unknown = |why: &str| {
+        Err(format!(
+            "which conversation it has cannot be told: {why}. First look which conversation \
+             runs in its pane. Only when it is none of the fleet's, and only as the one who \
+             started that tmux server: `tmux -S {socket} kill-server`; otherwise ask your lead"
+        ))
+    };
+    let own = |path: &Path| {
+        owner
+            .scratch
+            .iter()
+            .any(|d| inside(&path.to_string_lossy(), d))
+    };
+    let home = program
+        .start
+        .home
+        .filter(|_| !program.conversations.is_empty())
+        .and_then(|(var, _)| crate::scan::env_value(pid, var))
+        .map(PathBuf::from)
+        // A relative one is read from a folder the program may have left.
+        .filter(|h| h.is_absolute())
+        .and_then(|h| h.canonicalize().ok())
+        .filter(|h| own(h));
+    if let Some(home) = home {
+        let mut seen = HashSet::new();
+        let mut todo: Vec<PathBuf> = program.conversations.iter().map(|c| home.join(c)).collect();
+        while let Some(path) = todo.pop() {
+            if let Err(e) = path.symlink_metadata()
+                && e.kind() == std::io::ErrorKind::NotFound
+            {
+                continue;
+            }
+            // Where a link leads. A link to nothing is unread too: the target may come.
+            let Some(at) = path.canonicalize().ok().filter(|p| own(p)) else {
+                return unknown(&format!(
+                    "{} leads out of your scratch folder",
+                    path.display()
+                ));
+            };
+            let name = at.file_name().unwrap_or_default().to_string_lossy();
+            if sessions.values().any(|s| name.contains(&s.id)) {
+                return Err("an agent of the fleet has that conversation, or it is a copy".into());
+            }
+            if at.is_dir() && seen.insert(at.clone()) {
+                let Ok(inner) =
+                    std::fs::read_dir(&at).and_then(Iterator::collect::<Result<Vec<_>, _>>)
+                else {
+                    return unknown(&format!("{} cannot be read", at.display()));
+                };
+                todo.extend(inner.iter().map(std::fs::DirEntry::path));
+            }
+        }
+        return Ok(());
+    }
+    // A kind the fleet does not know may be any program.
+    let of_it = |kind: &str| kind == program.kind || Program::of(kind).is_none();
+    let recorded = sessions.values().any(|s| of_it(&s.kind));
+    // One that is up may have a conversation the host has not written down.
+    let up = owner
+        .state
+        .agents
+        .values()
+        .any(|a| a.host == owner.host && a.kind.as_deref().is_none_or(of_it));
+    if recorded || up {
+        return unknown(&format!(
+            "an agent of the fleet here may have one of {}, and this one has no home of its own \
+             in your scratch folder",
+            program.title
+        ));
+    }
+    Ok(())
+}
+
 /// Why `pid`, a real agent program on `server`, is no trial of `owner`'s; `Ok` when it is.
 fn trial_of(
     procs: &Procs,
@@ -218,16 +307,20 @@ fn trial_of(
         );
     }
     // Read at each asking, so an agent that took it up meanwhile counts.
-    let taken: HashSet<String> = crate::transcripts::read_sessions(&trial.data)
-        .map_err(|e| format!("which conversations the fleet's agents have cannot be read: {e}"))?
-        .into_values()
-        .map(|s| s.id)
-        .collect();
+    let sessions = crate::transcripts::read_sessions(&trial.data)
+        .map_err(|e| format!("which conversations the fleet's agents have cannot be read: {e}"))?;
+    let name = procs.0.get(&pid).map_or("", |p| p.name.as_str());
+    let program = Program::of_process(name).ok_or("which agent program it is cannot be told")?;
+    let writes_record = program.account.sessions == Sessions::Claude;
     let args = crate::scan::args_of(pid)?.ok_or("its command line cannot be read")?;
+    // Asked of every program: a record under its pid counts, whoever wrote it.
     let held = (trial.session_of)(pid)?;
     let mut named = args.split([' ', '=']).chain(held.as_deref());
-    if named.any(|id| taken.contains(id)) {
+    if named.any(|id| sessions.values().any(|s| s.id == id)) {
         return Err("an agent of the fleet has that conversation".into());
+    }
+    if !writes_record {
+        not_the_fleets(pid, program, owner, &sessions, socket)?;
     }
     match attached(socket) {
         Some(false) => Ok(()),
@@ -545,6 +638,18 @@ pub(crate) mod stage {
         outside: bool,
         env: &[(&str, &str)],
     ) -> Stage {
+        stage_of("claude", "", scratch, linked, outside, env)
+    }
+
+    /// `stage_with`, its program called `name` and started with `words` too.
+    pub fn stage_of(
+        name: &str,
+        words: &str,
+        scratch: Option<PathBuf>,
+        linked: bool,
+        outside: bool,
+        env: &[(&str, &str)],
+    ) -> Stage {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         // Given a scratch folder, the server works inside it.
@@ -555,7 +660,7 @@ pub(crate) mod stage {
         std::fs::create_dir_all(scratch.join("bin")).unwrap();
         std::fs::create_dir_all(&tree).unwrap();
         let scratch = std::fs::canonicalize(&scratch).unwrap();
-        let program = scratch.join("bin/claude");
+        let program = scratch.join("bin").join(name);
         if linked {
             std::os::unix::fs::symlink("/bin/bash", &program).unwrap();
         } else {
@@ -575,7 +680,11 @@ pub(crate) mod stage {
         watch.tmux(&socket);
         watch.folder(&root);
         watch.folder(short.path());
-        let run = format!("exec '{}' '{}'", program.display(), script.display());
+        let run = format!(
+            "exec '{}' '{}' {words}",
+            program.display(),
+            script.display()
+        );
         let out = Command::new("tmux")
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -594,7 +703,7 @@ pub(crate) mod stage {
             let procs = crate::scan::Procs::read();
             // Its `sleep` shows that the script runs.
             procs.tree(server).into_iter().find(|p| {
-                procs.0.get(p).is_some_and(|x| x.name == "claude") && procs.tree(*p).len() > 1
+                procs.0.get(p).is_some_and(|x| x.name == name) && procs.tree(*p).len() > 1
             })
         });
         Stage {
@@ -612,8 +721,10 @@ pub(crate) mod stage {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::stage::{ME, Stage, has_tmux, stage, stage_with, tmux, until};
+    use super::stage::{ME, Stage, has_tmux, stage, stage_of, stage_with, tmux, until};
     use super::*;
+    use crate::program::Program;
+    use crate::program::account::Sessions;
     use crate::test_watch::short_dir;
 
     fn owner<'a>(s: &Stage, state: &'a State) -> Owner<'a> {
@@ -890,10 +1001,20 @@ mod tests {
     }
 
     fn asks(s: &Stage, taken: &[&str], held: fn(u32) -> Result<Option<String>, String>) -> String {
-        let state = State::default();
+        let taken: Vec<_> = taken.iter().map(|&id| (id, "x")).collect();
+        asks_of(s, &State::default(), &taken, held)
+    }
+
+    /// `asks`, the kind of each conversation of `taken` beside it.
+    fn asks_of(
+        s: &Stage,
+        state: &State,
+        taken: &[(&str, &str)],
+        held: fn(u32) -> Result<Option<String>, String>,
+    ) -> String {
         let data = tempfile::tempdir().unwrap();
         save(data.path(), taken);
-        let owner = owner(s, &state).trial(Trial {
+        let owner = owner(s, state).trial(Trial {
             caller: std::process::id(),
             data: data.path().to_path_buf(),
             session_of: held,
@@ -902,12 +1023,12 @@ mod tests {
     }
 
     /// The host's record, an agent for each conversation of `taken`.
-    fn save(data: &std::path::Path, taken: &[&str]) {
+    fn save(data: &std::path::Path, taken: &[(&str, &str)]) {
         let all: serde_json::Map<String, serde_json::Value> = taken
             .iter()
             .enumerate()
-            .map(|(i, id)| {
-                let session = serde_json::json!({"id": id, "kind": "x"});
+            .map(|(i, (id, kind))| {
+                let session = serde_json::json!({"id": id, "kind": kind});
                 (format!("agent:h/s/{i}"), session)
             })
             .collect();
@@ -1014,5 +1135,181 @@ mod tests {
         let s = stage_with(None, true, false, &[("AGENT_FLEET_JOB", ME)]);
         let why = asks(&s, &[], NO_RECORD);
         assert!(why.contains("not in your scratch folder"), "{why}");
+    }
+
+    /// A program that keeps its conversations in a home of its own, and one that writes a record.
+    fn programs() -> (&'static Program, &'static Program) {
+        let all = crate::program::all();
+        let of = |is: &dyn Fn(&Program) -> bool| *all.iter().find(|p| is(p)).unwrap();
+        (
+            of(&|p| !p.conversations.is_empty()),
+            of(&|p| p.account.sessions == Sessions::Claude),
+        )
+    }
+
+    /// `trial` with `program`, started with `words` and the variable of its home set to `home`,
+    /// a path in the scratch.
+    fn trial_with(
+        program: &Program,
+        words: &str,
+        home: Option<&str>,
+    ) -> (tempfile::TempDir, Stage) {
+        let dir = short_dir();
+        let scratch = dir.path().to_path_buf();
+        let at = home.map(|h| scratch.join(h).display().to_string());
+        let mut env = vec![("AGENT_FLEET_JOB", ME)];
+        if let Some(at) = &at {
+            env.push((program.start.home.unwrap().0, at));
+        }
+        let s = stage_of(program.process, words, Some(scratch), true, false, &env);
+        (dir, s)
+    }
+
+    /// Only one program writes down which conversation it has. Of any other it is not known,
+    /// unless no agent here has one of that program.
+    #[test]
+    fn a_trial_whose_conversation_cannot_be_told_is_refused() {
+        if !has_tmux() {
+            return;
+        }
+        let (program, recorded) = programs();
+        let none = State::default();
+        // A helper of the program goes the same way.
+        for words in ["", "app-server"] {
+            let (_dir, s) = trial_with(program, words, None);
+            let asks = |state: &State, taken: &[(&str, &str)]| asks_of(&s, state, taken, NO_RECORD);
+            let why = asks(&none, &[("one", program.kind)]);
+            assert!(why.contains("cannot be told"), "{words}: {why}");
+            // How its maker ends it: the look comes before the command.
+            let look = why.find("First look which conversation runs in its pane");
+            let socket = real(s.socket.to_str().unwrap());
+            let end = why.find(&format!("`tmux -S {socket} kill-server`"));
+            assert_eq!(why.matches("kill-server").count(), 1, "{why}");
+            assert!(why.contains("only as the one who started"), "{why}");
+            assert!(look.is_some() && look < end, "{why}");
+            assert!(why.contains("none of the fleet's"), "{why}");
+
+            assert_eq!(asks(&none, &[("one", recorded.kind)]), "", "{words}");
+            let why = asks(&none, &[("one", "no-such-program")]);
+            assert!(why.contains("cannot be told"), "an unknown kind: {why}");
+
+            // An agent whose conversation the host has not written down.
+            let up = |host: &str| {
+                let agent = serde_json::json!({ "host": host, "kind": program.kind,
+                    "state": "working", "since": "2026-01-01T00:00:00Z" });
+                let mut state = State::default();
+                let agent = serde_json::from_value(agent).unwrap();
+                state.agents.insert("agent:h/s/other".into(), agent);
+                state
+            };
+            let why = asks(&up("h"), &[("one", recorded.kind)]);
+            assert!(why.contains("cannot be told"), "{words}: {why}");
+            assert_eq!(asks(&up("elsewhere"), &[("one", recorded.kind)]), "");
+        }
+        let (_dir, s) = trial_with(program, "resume held-one", None);
+        let unread = not_the_fleets(u32::MAX, program, &owner(&s, &none), &BTreeMap::new(), "");
+        assert!(unread.unwrap_err().contains("environment cannot be read"));
+        let why = asks_of(&s, &none, &[("held-one", program.kind)], NO_RECORD);
+        assert!(why.contains("has that conversation"), "{why}");
+        assert!(!why.contains("kill-server"), "{why}");
+    }
+
+    /// A home in the scratch counts when all of its conversations are there too.
+    #[test]
+    fn a_home_in_the_scratch_proves_a_trial_only_with_its_conversations() {
+        use std::os::unix::fs::symlink;
+        if !has_tmux() {
+            return;
+        }
+        let (program, _) = programs();
+        let none = State::default();
+        let taken = [("held-one", program.kind)];
+        let theirs = tempfile::tempdir().unwrap();
+        std::fs::write(theirs.path().join("theirs.jsonl"), "").unwrap();
+
+        let (_dir, s) = trial_with(program, "", Some("home"));
+        let asks = || asks_of(&s, &none, &taken, NO_RECORD);
+        let home = s.scratch.join("home");
+        let why = asks();
+        assert!(why.contains("cannot be told"), "no such home: {why}");
+        std::fs::create_dir(&home).unwrap();
+        assert_eq!(asks(), "", "no conversation yet");
+        for folder in program.conversations {
+            let folder = home.join(folder);
+            for to in [theirs.path(), std::path::Path::new("/nonexistent-folder")] {
+                symlink(to, &folder).unwrap();
+                let why = asks();
+                assert!(why.contains("cannot be told"), "{}: {why}", to.display());
+                std::fs::remove_file(&folder).unwrap();
+            }
+            let day = folder.join("2026/12");
+            std::fs::create_dir_all(&day).unwrap();
+            std::fs::write(day.join("log-own.jsonl"), "").unwrap();
+            symlink(&day, folder.join("again")).unwrap();
+            assert_eq!(asks(), "", "its own");
+            let link = day.join("linked.jsonl");
+            symlink(theirs.path().join("theirs.jsonl"), &link).unwrap();
+            let why = asks();
+            assert!(why.contains("cannot be told"), "one of them: {why}");
+            std::fs::remove_file(&link).unwrap();
+            // A copy of a home brings the fleet's conversations with it.
+            let copy = day.join("log-held-one.jsonl");
+            std::fs::write(&copy, "").unwrap();
+            let why = asks();
+            assert!(why.contains("has that conversation"), "{why}");
+            assert!(!why.contains("kill-server"), "{why}");
+            std::fs::remove_file(&copy).unwrap();
+        }
+        // A record under its pid counts for any program, whatever its home says.
+        let why = asks_of(&s, &none, &taken, |_| Ok(Some("held-one".into())));
+        assert!(why.contains("has that conversation"), "{why}");
+        let why = asks_of(&s, &none, &taken, |_| {
+            Err("its session record is torn".into())
+        });
+        assert!(why.contains("record is torn"), "{why}");
+        std::fs::rename(&home, s.scratch.join("its-own")).unwrap();
+        symlink(theirs.path(), &home).unwrap();
+        let why = asks();
+        assert!(why.contains("cannot be told"), "a linked home: {why}");
+    }
+
+    /// An agent of the program ran here once. A trial on the person's own home is refused with the
+    /// way its maker has; one with a home made for it is ended as before.
+    #[tokio::test]
+    async fn a_trial_needs_a_home_made_for_it_once_the_program_ran_here() {
+        if !has_tmux() {
+            return;
+        }
+        let (program, _) = programs();
+        let state = State::default();
+        let taken = [("held-one", program.kind)];
+        let persons = tempfile::tempdir().unwrap();
+        for home in [None, Some(persons.path().to_str().unwrap())] {
+            let (_dir, s) = trial_with(program, "", home);
+            let why = asks_of(&s, &state, &taken, NO_RECORD);
+            assert!(why.contains("cannot be told"), "{home:?}: {why}");
+            let socket = real(s.socket.to_str().unwrap());
+            assert!(
+                why.contains(&format!("tmux -S {socket} kill-server")),
+                "{why}"
+            );
+            assert!(why.ends_with("ask your lead"), "{why}");
+        }
+
+        let (_dir, s) = trial_with(program, "", Some("home"));
+        std::fs::create_dir(s.scratch.join("home")).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        save(data.path(), &taken);
+        let owner = owner(&s, &state).trial(Trial {
+            caller: std::process::id(),
+            data: data.path().to_path_buf(),
+            session_of: NO_RECORD,
+        });
+        let names = crate::kill::names().unwrap();
+        let named = |p: u32| crate::kill::is_agent_program(&names, p);
+        let tree = holding(&Procs::read(), s.stand_in, &owner, &named).expect("proven");
+        assert!(tree.trial);
+        let note = end(&tree, &owner, &named, Duration::from_secs(5)).await;
+        assert!(note[0].starts_with("ended"), "{note:?}");
     }
 }

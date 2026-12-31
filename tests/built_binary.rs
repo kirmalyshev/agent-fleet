@@ -1086,6 +1086,15 @@ struct ReviewHub {
 impl ReviewHub {
     /// `more`: a (type, `data`) the host `h` wrote after the lead's role.
     fn start(more: &[(&str, &str)]) -> Self {
+        let by_host: Vec<_> = more
+            .iter()
+            .map(|(ty, data)| ("host:h", *ty, *data))
+            .collect();
+        Self::start_by(&by_host)
+    }
+
+    /// `more`: (actor, type, `data`), written to the log before the hub starts.
+    fn start_by(more: &[(&str, &str, &str)]) -> Self {
         use std::time::{Duration, Instant};
         let home = tempfile::tempdir().unwrap();
         let h = home.path();
@@ -1107,14 +1116,15 @@ impl ReviewHub {
         assert!(ok, "git init");
         let role = r#"{"agent":"agent:h/s/lead","level":"domain-lead"}"#;
         let now = chrono::Utc::now().to_rfc3339();
-        let rows: Vec<(String, &str, String)> = [("agent.role", role)]
+        let rows: Vec<(String, &str, String)> = [("host:h", "agent.role", role)]
             .iter()
             .chain(more)
             .enumerate()
-            .map(|(i, (ty, data))| {
+            .map(|(i, (actor, ty, data))| {
+                let kind = actor.split(':').next().unwrap();
                 let id = format!("01J000000000000000000000{i:02}");
                 let json = format!(
-                    r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"s","data":{data}}}"#
+                    r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"{now}","actor":{{"kind":"{kind}","id":"{actor}"}},"project":"s","data":{data}}}"#
                 );
                 (id, *ty, json)
             })
@@ -1275,6 +1285,41 @@ fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
         pr.contains("named_reviewer") && pr.contains("agent:h/s/o-rv7"),
         "{pr}"
     );
+}
+
+/// #3035: a lead with nothing but a goal that waits for the person's yes starts nobody, and
+/// nothing is left behind: no task, no queue entry, also with `--no-goal`.
+#[test]
+fn a_lead_with_only_a_goal_in_its_interview_spawns_nothing() {
+    let board = "human:board";
+    let fleet = ReviewHub::start_by(&[
+        (
+            board,
+            "goal.created",
+            r#"{"goal":"goal:a","project":"s","text":"A"}"#,
+        ),
+        (
+            board,
+            "goal.given",
+            r#"{"goal":"goal:a","lead":"agent:h/s/lead"}"#,
+        ),
+        (
+            board,
+            "goal.workflow",
+            r#"{"goal":"goal:a","mode":"interview"}"#,
+        ),
+    ]);
+    for args in [&["--no-goal"][..], &["--no-goal", "--dry-run"], &[]] {
+        let out = fleet.spawn("agent:h/s/lead", &[&["--title", "a thing"], args].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {err}");
+        assert!(err.contains("has not confirmed"), "{args:?}: {err}");
+        let state = fleet.state();
+        for kept in ["tasks", "queued", "spawns"] {
+            let empty = state[kept].as_object().is_none_or(|o| o.is_empty());
+            assert!(empty, "{args:?} wrote {kept}: {}", state[kept]);
+        }
+    }
 }
 
 /// #2830, #1268: without `--no-wait` the reviewer is named as soon as its spawn is asked for where

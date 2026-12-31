@@ -75,6 +75,7 @@ mod limits;
 mod load_watch;
 mod lock;
 mod lockowner;
+mod machine_watch;
 mod mask;
 mod merge;
 mod mux;

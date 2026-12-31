@@ -652,6 +652,16 @@ impl Hub {
         self.state.refuses_order(e)
     }
 
+    /// A goal's stages (#3035): their events, with the release's switch (`on`) and the table,
+    /// and what a stage that is not passed yet refuses.
+    fn refuses_stages(&self, on: bool, e: &event::Event) -> Option<String> {
+        match self.state.refuses_course(e) {
+            Some(_) if !on => Some("this release does not write a goal's stages yet".into()),
+            Some(why) => why.err(),
+            None => self.state.refuses_locked(e),
+        }
+    }
+
     /// `submit_seen` with no search made: the log is read here where it is needed.
     #[cfg(test)]
     pub fn submit_as(&mut self, raw: &Value, scope: &Scope) -> Result<Accepted, Reject> {
@@ -706,6 +716,9 @@ impl Hub {
             return Err(Reject::Conflict(why));
         }
         if let Some(why) = self.state.refuses_goal(&e.body) {
+            return Err(Reject::Conflict(why));
+        }
+        if let Some(why) = self.refuses_stages(crate::writers::STAGES_ON, &e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
         if let Some(why) = self.refuses_order(crate::writers::WRITERS_ON, &e.clone().into_event()) {
@@ -832,6 +845,9 @@ impl Hub {
                 }
             }
             if let Some(why) = self.state.refuses_merge_yes(d) {
+                return Err(Reject::BadRequest(why));
+            }
+            if let Some(why) = self.state.refuses_builds(d) {
                 return Err(Reject::BadRequest(why));
             }
         }
@@ -8311,6 +8327,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8506,6 +8523,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8544,6 +8562,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 question: "who signs in?".into(),
                 options: vec!["done".into()],
                 recommendation: None,
@@ -8901,6 +8920,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8955,6 +8975,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 passes,
                 merge_yes: None,
+                builds: None,
                 addressee: to.map(Into::into),
                 ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
             })
@@ -9024,6 +9045,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 passes,
                 merge_yes: None,
+                builds: None,
                 addressee: to.map(Into::into),
                 ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
             })
@@ -9375,6 +9397,44 @@ console.log("ok");
     }
 
     #[test]
+    fn with_the_switch_off_no_event_of_a_goals_stages_is_logged() {
+        let mut h = hub();
+        let data = [
+            ("goal.workflow", r#"{"goal":"goal:a","mode":"interview"}"#),
+            (
+                "goal.round_asked",
+                r#"{"goal":"goal:a","round":1,"questions":[]}"#,
+            ),
+            (
+                "goal.round_answered",
+                r#"{"goal":"goal:a","rest_as_recommended":true,"via":"board"}"#,
+            ),
+            (
+                "goal.summed_up",
+                r#"{"goal":"goal:a","means":"m","reached_when":"r","form":"f","not_wanted":"n","risks":"k"}"#,
+            ),
+            ("goal.understood", r#"{"goal":"goal:a"}"#),
+            ("goal.stage", r#"{"goal":"goal:a","stage":"design"}"#),
+            ("goal.paused", r#"{"goal":"goal:a","why":"w","ends":"e"}"#),
+            ("goal.resumed", r#"{"goal":"goal:a"}"#),
+            ("goal.no_questions", r#"{"start":"x"}"#),
+        ];
+        for (name, data) in data {
+            let data: Value = serde_json::from_str(data).unwrap();
+            let k: Known =
+                serde_json::from_value(serde_json::json!({"type": name, "data": data})).unwrap();
+            let e = Envelope::new(agent("agent:h/s/x"), "p", k).re("y");
+            let raw = serde_json::to_value(&e).unwrap();
+            let why = h.refuses_stages(false, &e.into_event());
+            assert!(why.is_some_and(|w| w.contains("does not write")), "{name}");
+            // And through the door every writer comes by, unless the writer's kind stops it
+            // first.
+            let got = h.submit_as(&raw, &Scope::Shared(Arc::default()));
+            assert!(got.is_err(), "{name}");
+        }
+    }
+
+    #[test]
     fn with_the_switch_off_every_order_of_projects_is_taken() {
         let h = hub();
         let body = Known::ProjectOrdered(event::ProjectOrdered {
@@ -9428,6 +9488,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -9470,6 +9531,7 @@ console.log("ok");
                         addressee: None,
                         passes: vec![],
                         merge_yes: None,
+                        builds: None,
                         note_options: vec![],
                         not_urgent: false,
                         rule: None,
@@ -9547,6 +9609,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -11243,7 +11306,7 @@ console.log("ok");
             (&row(&h)["agent"], &row(&h)["waits"]),
             (&Value::Null, &Value::Null)
         );
-        let text = "Set up cleanup for o/shop on h: start one agent";
+        let text = "Set up o/shop for the fleet on h: start one agent";
         h.give(text, "p1", t0).unwrap();
         // A second browser's press while the first is open.
         let again = h.give(text, "q1", t0 + secs(1));
@@ -12351,6 +12414,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -12387,6 +12451,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

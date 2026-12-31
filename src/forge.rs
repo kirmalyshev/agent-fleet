@@ -26,6 +26,7 @@ mod remote;
 mod server;
 mod writes;
 
+pub use github::issues::{close_issue, named as issues_named, open_prs_naming};
 pub use github::orphans::{
     close_orphan_pr, open_prs_of_branch, orphan_issues, orphan_merged_prs, orphan_open_prs,
     orphan_pr_now,
@@ -197,6 +198,28 @@ pub async fn runs_started_by(
 /// The CI runs a push of `commit` started.
 pub async fn push_runs(gh: &str, repo: &str, commit: &str) -> Result<Vec<serde_json::Value>> {
     github::push_runs(gh, repo, commit).await
+}
+
+/// GitHub's time now, and how many REST calls are left this hour, from the headers of a real answer
+/// about `repo`. It costs one call: `rate_limit` costs none and gives another count, which said
+/// 4,999 left in the second a call was refused with none left.
+pub async fn clock_and_calls(gh: &str, repo: &str) -> Result<(chrono::DateTime<chrono::Utc>, u64)> {
+    github::clock_and_calls(gh, repo).await
+}
+
+/// The newest 100 CI runs of `repo` whose status is `status`.
+pub async fn runs_that_are(gh: &str, repo: &str, status: &str) -> Result<Vec<serde_json::Value>> {
+    github::runs_that_are(gh, repo, status).await
+}
+
+/// The newest 100 CI runs on `branch`.
+pub async fn runs_on(gh: &str, repo: &str, branch: &str) -> Result<Vec<serde_json::Value>> {
+    github::runs_on(gh, repo, branch).await
+}
+
+/// CI run `run` as it is now, with its `status` and `run_attempt`.
+pub async fn run_now(gh: &str, repo: &str, run: u64) -> Result<serde_json::Value> {
+    github::run_now(gh, repo, run).await
 }
 
 /// The jobs of CI run `run`: `jobs`, at most 100 of them, and `total_count`.

@@ -6,7 +6,8 @@ use snow::Builder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
-use crate::noise::{MAX_HANDSHAKE, PATTERN, PROLOGUE, receive, send};
+use crate::hubs::tests::paired_with;
+use crate::noise::{MAX_HANDSHAKE, PATTERN, PROLOGUE, REFUSAL_PAUSE, REFUSALS, receive, send};
 
 /// What the stand-in hub does with a connection.
 #[derive(Clone, Copy, PartialEq)]
@@ -111,7 +112,7 @@ async fn stand(manner: Manner) -> Stand {
 }
 
 async fn forwarder(stand: &Stand) -> Forwarder {
-    Forwarder::start(stand.paired.clone()).await.unwrap()
+    Forwarder::start(stand.paired.clone(), None).await.unwrap()
 }
 
 fn request(f: &Forwarder, path: &str, more: &str) -> String {
@@ -259,10 +260,50 @@ async fn a_hub_that_refuses_or_is_gone_is_said_without_its_secrets() {
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     paired.address = free.local_addr().unwrap().to_string();
     drop(free);
-    let f = Forwarder::start(paired).await.unwrap();
+    let f = Forwarder::start(paired, None).await.unwrap();
     let said = says(&f, request(&f, "/", &cookie(&f)).as_bytes()).await;
     assert!(said.starts_with("HTTP/1.1 503 "), "{said}");
     assert!(said.ends_with("hub not reachable"), "{said}");
+}
+
+/// Only the hub's own refusal is told, and with what was so when the request began.
+#[tokio::test]
+async fn a_refused_request_is_told_with_what_was_up_when_it_began() {
+    let refusing = stand(Manner::Refuse).await;
+    let dropping = stand(Manner::DropFirst).await;
+    let gone = stand(Manner::Echo).await;
+    let mut away = gone.paired.clone();
+    drop(gone);
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    away.address = free.local_addr().unwrap().to_string();
+    drop(free);
+    let mut other = refusing.paired.clone();
+    other.hub_key[0] ^= 1;
+    for (paired, told) in [
+        (refusing.paired.clone(), vec![1]),
+        (dropping.paired.clone(), vec![]),
+        (away, vec![]),
+        (other, vec![]),
+    ] {
+        let up = Arc::new(AtomicUsize::new(1));
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let watch: Watch = Box::new({
+            let (up, heard) = (up.clone(), heard.clone());
+            move || {
+                // A later visit has begun by the time the answer comes.
+                let (began, heard) = (up.fetch_add(1, Ordering::SeqCst), heard.clone());
+                Box::new(move || heard.lock().unwrap().push(began))
+            }
+        });
+        let f = Forwarder::start(paired, Some(watch)).await.unwrap();
+        let mut wire = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
+        let head = request(&f, "/board", &cookie(&f));
+        wire.write_all(head.as_bytes()).await.unwrap();
+        // The first byte of an answer, whoever gives it.
+        exactly(&mut wire, 1).await;
+        assert_eq!(up.load(Ordering::SeqCst), 2);
+        assert_eq!(*heard.lock().unwrap(), told);
+    }
 }
 
 #[tokio::test]
@@ -302,6 +343,32 @@ async fn a_request_given_up_while_the_hub_is_dialled_never_reaches_it() {
         assert_eq!(stand.dialled.load(Ordering::SeqCst), 1);
         assert_eq!(stand.asked.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn a_look_at_a_hub_does_not_believe_one_refusal_either() {
+    let each = Duration::from_secs(3);
+    for (manner, answer, dialled) in [
+        (Manner::DropFirst, Ok(()), 2),
+        (Manner::Refuse, Err(Failure::Refused), REFUSALS),
+    ] {
+        let stand = stand(manner).await;
+        let (hubs, id) = paired_with(&stand.paired);
+        assert_eq!(hubs.probe_within(&id, each).await, Ok(Some(answer)));
+        assert_eq!(stand.dialled.load(Ordering::SeqCst), dialled);
+    }
+}
+
+#[tokio::test]
+async fn a_look_waits_for_a_silent_hub_no_longer_than_it_was_told() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut paired = stand(Manner::Echo).await.paired.clone();
+    paired.address = silent.local_addr().unwrap().to_string();
+    let (hubs, id) = paired_with(&paired);
+    let looked = hubs.probe_within(&id, Duration::from_millis(200));
+    let looked = tokio::time::timeout(Duration::from_secs(5), looked).await;
+    let looked = looked.expect("gives up");
+    assert_eq!(looked, Ok(Some(Err(Failure::Unreachable))));
 }
 
 #[tokio::test]

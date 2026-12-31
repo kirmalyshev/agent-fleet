@@ -771,6 +771,9 @@ impl Hub {
                 return Err(Reject::Conflict(why).into());
             }
             let e = checked(e)?;
+            if let Some(why) = trial.refuses_locked(&e) {
+                return Err(Reject::Conflict(why).into());
+            }
             let of = |state: &State| {
                 let task = e.task.as_ref().and_then(|t| state.tasks.get(t));
                 let goal = match &e.body {

@@ -750,9 +750,12 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
                 t.blocked_by.iter().cloned().collect::<Vec<_>>().join(", ")
             )
         };
+        let due = t.due.as_ref().map_or_else(String::new, |d| {
+            format!("  [due {}]", d.at.format("%Y-%m-%dT%H:%MZ"))
+        });
         let _ = writeln!(
             out,
-            "{id:<28} {:<15} {:>7}  {:<36} {}{blocked}",
+            "{id:<28} {:<15} {:>7}  {:<36} {}{blocked}{due}",
             state_name(t.state()),
             ago(now, t.since),
             t.owner_or_finisher().unwrap_or("-"),
@@ -1002,6 +1005,20 @@ pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
     }
     if let Some(u) = &t.url {
         let _ = writeln!(out, "  spec      {u}");
+    }
+    if let Some(due) = &t.due {
+        let when = match due.at > now {
+            true => format!("in {}", ago(due.at, now)),
+            false => format!("{} ago", ago(now, due.at)),
+        };
+        let _ = writeln!(
+            out,
+            "  due       {} ({when})",
+            due.at.format("%Y-%m-%dT%H:%MZ")
+        );
+    }
+    if let Some(reason) = &t.reason {
+        let _ = writeln!(out, "  said      {}", visible(reason));
     }
     for d in &t.blocked_by {
         let _ = writeln!(out, "  blocked by {d}");
@@ -1635,6 +1652,7 @@ mod tests {
                 addressee: None,
                 passes: Vec::new(),
                 merge_yes: None,
+                builds: None,
             })
         };
         let mut s = State::default();
@@ -2308,6 +2326,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2353,6 +2372,7 @@ mod tests {
                     addressee: None,
                     passes: vec![],
                     merge_yes: None,
+                    builds: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,
@@ -2382,6 +2402,7 @@ mod tests {
                     addressee: None,
                     passes: vec![],
                     merge_yes: None,
+                    builds: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,
