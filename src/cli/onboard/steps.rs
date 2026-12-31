@@ -2733,6 +2733,7 @@ async fn steps(
             Err(e) => e,
         });
     }
+    crate::connected::mend(&ctx.cli.instance, &ctx.paths.dir)?;
     std::fs::create_dir_all(&ctx.paths.dir)
         .with_context(|| format!("create {}", ctx.paths.dir.display()))?;
     journal.begin()?;

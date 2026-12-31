@@ -6,8 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::Context as _;
-
+use crate::connected_since::{self as since, Checkout, List as Since, folder, named};
 use crate::sweep::{Keep, Phrase};
 use crate::tmpdir::repos;
 
@@ -29,11 +28,6 @@ pub(crate) struct Ground {
     remotes: OnceLock<BTreeSet<String>>,
 }
 
-fn folder(repo: &Path) -> Option<PathBuf> {
-    let bare = || repo.join("objects").is_dir().then(|| repo.to_path_buf());
-    std::fs::canonicalize(repos::common_dir(repo).or_else(bare)?).ok()
-}
-
 /// The remotes of the repository at `folder`, as they are compared: a path by its git folder.
 fn remotes(at: &Path) -> BTreeSet<String> {
     let said = |url: String| match Path::new(&url).is_absolute() {
@@ -44,30 +38,59 @@ fn remotes(at: &Path) -> BTreeSet<String> {
     urls.into_iter().filter_map(said).collect()
 }
 
-/// The checkout of every repository connected on this machine: the `[repos]` of `own`'s
-/// fleet.toml and of every other instance's, and the `--repo` flags of their hosts.
+/// [`named`] without the names.
 pub(crate) fn list(own: &str) -> anyhow::Result<Vec<PathBuf>> {
-    let dirs = crate::client::Paths::instance_dirs().context("the instances cannot be listed")?;
-    let instances = dirs.into_iter().map(|(name, data)| {
-        let config = crate::fleet_config::machine_dir(&name);
-        (PathBuf::from(data), config)
-    });
-    let mut all = served_by(instances)?;
-    if let Some(dir) = crate::fleet_config::machine_dir(own) {
-        all.extend(crate::fleet_config::registered(&dir)?.into_values());
-    }
-    Ok(all)
+    Ok(named(own)?.into_iter().map(|(_, at)| at).collect())
 }
 
-/// What the instances with these data and config folders serve.
-fn served_by(
-    instances: impl Iterator<Item = (PathBuf, Option<PathBuf>)>,
-) -> anyhow::Result<Vec<PathBuf>> {
-    let mut all = Vec::new();
-    for (data, config) in instances {
-        all.extend(crate::fleet_config::served(&data, config.as_deref())?.into_values());
+/// Notes since when each of `all` is connected, for the host on `data_dir`, and leaves out what
+/// could not be noted: nothing there is the fleet's to act on yet, no program either.
+#[cfg(not(test))]
+pub(crate) fn noted(all: Vec<Checkout>, data_dir: &Path) -> Vec<PathBuf> {
+    let asked = || {
+        let dirs = crate::client::Paths::instance_dirs().unwrap_or_default();
+        let mut dirs = dirs.into_iter().map(|(_, d)| PathBuf::from(d));
+        crate::old_trees::file(data_dir).exists()
+            || dirs.any(|d| crate::old_trees::file(&d).exists())
+    };
+    noted_in(&since::file(data_dir), all, data_dir, asked())
+}
+
+fn noted_in(file: &Path, all: Vec<Checkout>, data_dir: &Path, asked: bool) -> Vec<PathBuf> {
+    let list = since::note(file, data_dir, &all, asked).unwrap_or_else(|_| since::read(file));
+    let all = all.into_iter().map(|(_, at)| at);
+    all.filter(|at| !unnoted(&list, at)).collect()
+}
+
+/// Whether the project of the checkout `at` does not stand in a list that can be read.
+fn unnoted(list: &Since, at: &Path) -> bool {
+    folder(at).is_some_and(|f| list.misses(&f))
+}
+
+/// `setup`: a list nobody can read is begun anew.
+pub(crate) fn mend(own: &str, data_dir: &Path) -> anyhow::Result<()> {
+    let file = since::file(data_dir);
+    match since::read(&file) {
+        Since::Unknown(_) => since::mend(&file, data_dir, &named(own)?).map_err(anyhow::Error::msg),
+        _ => Ok(()),
     }
-    Ok(all)
+}
+
+/// For `doctor`: a list nobody can read, and each connected project that does not stand in it.
+pub(crate) fn findings(own: &str, data_dir: &Path) -> Vec<crate::doctor::Finding> {
+    let file = since::file(data_dir);
+    let list = since::read(&file);
+    let say = |text| crate::doctor::finding("since", file.display().to_string(), text);
+    let mut out: Vec<_> = list.wrong().map(say).into_iter().collect();
+    let all = named(own).unwrap_or_default();
+    for (name, at) in all.into_iter().filter(|(_, at)| unnoted(&list, at)) {
+        let name = name.unwrap_or_else(|| at.display().to_string());
+        out.push(say(format!(
+            "not noted yet since when {name} is connected, so the fleet cleans up nothing there. \
+             The host notes it within minutes; if this stays, see that the file can be written and this computer's clock is right"
+        )));
+    }
+    out
 }
 
 impl Ground {
@@ -156,6 +179,7 @@ impl Ground {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::connected_since::served_by;
 
     thread_local! {
         static LIST: std::cell::RefCell<Option<Result<Vec<PathBuf>, String>>> =
@@ -285,9 +309,61 @@ pub(crate) mod tests {
             let own = (toml.clone(), Some(toml.clone()));
             served_by([(flags.clone(), None), own].into_iter())
         };
-        let want: Vec<PathBuf> = vec!["/co/flag".into(), "/co/toml".into()];
+        let named = |name: &str, at: &str| (Some(name.to_string()), PathBuf::from(at));
+        let want = vec![named("o/flag", "/co/flag"), named("o/toml", "/co/toml")];
         assert_eq!(all().unwrap(), want);
         std::fs::write(&file, "[repos").unwrap();
         assert!(all().is_err(), "one that cannot be read is no empty one");
+    }
+
+    /// (d) of #2968: a host with `--repo` stops, another instance notes what is connected, and it
+    /// starts again. Whoever lets its flags go while it is down (#3074) must keep this.
+    #[tokio::test]
+    async fn a_restart_of_a_host_with_a_flag_moves_no_project() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (co, _) = crate::host::tests::repo_tree(&root, "a");
+        let [flags, other] = ["flags", "other"].map(|n| root.join(n));
+        let flag = [("o/flag".to_string(), co)].into();
+        let file = root.join("list.json");
+        let look = || {
+            let all = [(flags.clone(), None), (other.clone(), None)];
+            noted_in(&file, served_by(all.into_iter()).unwrap(), &root, false);
+            since::read(&file)
+        };
+        std::fs::create_dir(&other).unwrap();
+        since::note(&file, &root, &[], false).unwrap();
+        let start = async || {
+            crate::fleet_config::note_flags(&flags, &flag)
+                .await
+                .unwrap()
+        };
+        let held = start().await;
+        let before = look();
+        assert_eq!(before.later().count(), 1);
+        drop(held);
+        assert_eq!(look(), before, "it is down");
+        let _held = start().await;
+        assert_eq!(look(), before);
+    }
+
+    /// (i) of #2968: nothing in it is the fleet's to act on until its time is noted.
+    #[test]
+    fn a_project_that_cannot_be_noted_is_not_yet_the_fleets() {
+        let d = tempfile::tempdir().unwrap();
+        let (here, _) = crate::host::tests::repo_tree(&d.path().canonicalize().unwrap(), "a");
+        let _list = since::tests::not_noted(None);
+        let file = d.path().join("list.json");
+        let all = || vec![(Some("o/new".to_string()), here.clone())];
+        std::fs::write(&file, "{}").unwrap();
+        let busy = crate::lock::try_lock(&file.with_extension("lock")).unwrap();
+        assert!(noted_in(&file, all(), d.path(), false).is_empty());
+        drop(busy);
+        assert_eq!(noted_in(&file, all(), d.path(), false).len(), 1);
+        assert_eq!(since::read(&file).later().count(), 1);
+        // Away, and connected again while the file is held.
+        noted_in(&file, vec![], d.path(), false);
+        let _busy = crate::lock::try_lock(&file.with_extension("lock")).unwrap();
+        assert!(noted_in(&file, all(), d.path(), false).is_empty());
     }
 }
