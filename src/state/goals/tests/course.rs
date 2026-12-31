@@ -148,6 +148,7 @@ fn states() -> Vec<(&'static str, Course)> {
         why: "w".into(),
         ends: "e".into(),
         until: None,
+        since: None,
     };
     let open = Round {
         id: "r1".into(),
@@ -799,4 +800,31 @@ fn a_pause_of_another_goal_does_not_stop_a_queued_spawns_clock() {
     l.by(PERSON, paused());
     assert_eq!(l.s.refuses_start_by(LEAD), None);
     assert_eq!(l.s.queue_clock(LEAD, &own, since), Some(since));
+}
+
+/// A goal asked to be closed shows nothing to answer, so no wait calls for an answer; "Not yet"
+/// brings it back.
+#[test]
+fn the_wait_of_a_round_stands_only_while_the_goal_is_open() {
+    let mut l = placed();
+    let follow = |l: &mut Log, actor: &str, body: Known, re: Option<&str>| {
+        let e = l.event(actor, body, None, re);
+        let follows = l.s.stage_follows(&e);
+        l.apply(&e);
+        follows.iter().for_each(|f| l.apply(f));
+        e.id
+    };
+    let waits = |l: &Log| {
+        let waits = l.goal().waits.values();
+        waits.map(|w| w.what.clone()).collect::<Vec<_>>()
+    };
+    follow(&mut l, LEAD, asked(), None);
+    assert_eq!(waits(&l), ["Questions on the board: round 1"]);
+    let version = l.goal().words.version;
+    follow(&mut l, LEAD, confirmed(version), None);
+    let closing = follow(&mut l, LEAD, close_proposed(version), None);
+    assert!(matches!(l.goal().phase, GoalPhase::Closing(_)));
+    assert!(waits(&l).is_empty(), "{:?}", waits(&l));
+    follow(&mut l, PERSON, returned(), Some(&closing));
+    assert_eq!(waits(&l), ["Questions on the board: round 1"]);
 }

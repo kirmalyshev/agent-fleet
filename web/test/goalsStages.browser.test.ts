@@ -151,6 +151,11 @@ test('a goal with no task says before the yes when tasks come', () => {
   return at(goal, COMPUTER, async tab => void (await tab.getByText('Tasks come after your yes.', {exact: true}).waitFor()));
 });
 
+const eventually = async (tab: Page, is: () => Promise<boolean>) => {
+  for (let i = 0; !(await is()) && i < 200; i++) await tab.waitForTimeout(100);
+  assert.ok(await is());
+};
+
 /** The hub's page follows each press, as it does: the tab is not opened again. */
 const following = (tab: Page, after: (body: Record<string, unknown>) => Course) =>
   tab.route('**/board/goals', route => {
@@ -246,5 +251,89 @@ test('Send after a failed Start without questions is another press', () => {
     await until(tab, () => bodies.length === 2);
     assert.equal(bodies[1]!.without_questions, undefined);
     assert.notEqual(bodies[1]!.press, bodies[0]!.press);
+  }, /500/);
+});
+
+test('Try again in a round sends the words typed last', () => {
+  page = {...goalPage(), course: interview};
+  return at(goal, COMPUTER, async (tab, sent, answer) => {
+    answer(500, {error: 'the line was cut'});
+    const words = tab.locator('[data-question="2"]').getByLabel('Or answer in your own words');
+    await words.fill('Two euros');
+    await tab.getByRole('button', {name: 'Send answer 2'}).click();
+    await tab.getByText(/the line was cut/).waitFor();
+    await words.fill('Three euros');
+    answer(200, {now: new Date().toISOString()});
+    await tab.getByRole('button', {name: 'Try again'}).click();
+    await until(tab, () => sent.length === 2);
+    assert.deepEqual(without(sent[1]!), {do: 'round', goal: CHECKOUT, round: 'R1', via: 'board', answers: [{q: 2, words: 'Three euros'}]});
+    await eventually(tab, async () => (await words.inputValue()) === '');
+  }, /500/);
+});
+
+test('Try again in Not yet sends the words typed last', () => {
+  page = {...goalPage(), course: summary};
+  return at(goal, COMPUTER, async (tab, sent, answer) => {
+    answer(500, {error: 'the line was cut'});
+    await tab.getByRole('button', {name: 'Not yet'}).click();
+    const words = tab.getByLabel('What is not right yet?');
+    await words.fill('the price');
+    await tab.getByRole('button', {name: 'Send my words on the summary'}).click();
+    await tab.getByText(/the line was cut/).waitFor();
+    await words.fill('the price and the date');
+    answer(200, {now: new Date().toISOString()});
+    await tab.getByRole('button', {name: 'Try again'}).click();
+    await until(tab, () => sent.length === 2);
+    assert.equal((sent[1] as {words: string}).words, 'the price and the date');
+    await eventually(tab, async () => (await words.inputValue()) === '');
+  }, /500/);
+});
+
+/** A resume and a new pause between two looks: the page never saw the goal active. */
+test('a new pause can be ended, though the page saw no resume', {timeout: 45_000}, () => {
+  const pause = (since: string): Course => ({state: 'paused', at: {stage: 'placed'}, by: 'human:board', why: 'the bank', ends: 'its word', since});
+  page = {...goalPage(), course: pause('2030-01-01T10:00:00Z')};
+  return at(goal, COMPUTER, async (tab, sent) => {
+    await following(tab, () => pause('2030-01-01T11:00:00Z'));
+    await tab.getByRole('button', {name: 'Resume'}).click();
+    await until(tab, () => sent.length === 1);
+    await eventually(tab, async () => !(await tab.getByRole('button', {name: 'Resume'}).isDisabled()));
+    await tab.getByRole('button', {name: 'Resume'}).click();
+    await until(tab, () => sent.length === 2);
+  });
+});
+
+// The page looks at the board again only every few seconds.
+test('a paused goal stands in the list in the plain colour, and the line over it counts it', {timeout: 45_000}, () => {
+  const kept = board.goals!;
+  return at('goals', COMPUTER, async tab => {
+    const rows = kept.rows.map((r, i) => (i === 1 ? {...r, holds: {line: 'paused' as const, text: 'Paused by you', since: new Date().toISOString(), rest: 'the bank'}} : r));
+    board.goals = {...kept, rows, sums: {goals: 12, moving: 6, waiting: 3, stuck: 2, paused: 1}};
+    try {
+      await tab.getByText('12 goals: 6 move, 3 wait for you, 2 stuck, 1 paused.').waitFor({timeout: 30_000});
+      const line = tab.getByText(/^Paused by you, .*: the bank$/);
+      const moves = tab.getByText('3 finished since yesterday').first();
+      const colour = (e: Element) => getComputedStyle(e).color;
+      assert.equal(await line.evaluate(colour), await moves.evaluate(colour));
+    } finally {
+      board.goals = kept;
+    }
+  });
+});
+
+test('Try again after All as recommended leaves out what was typed since', () => {
+  page = {...goalPage(), course: interview};
+  return at(goal, COMPUTER, async (tab, sent, answer) => {
+    answer(500, {error: 'the line was cut'});
+    await tab.getByRole('button', {name: 'All as recommended'}).first().click();
+    await tab.getByText(/the line was cut/).waitFor();
+    const words = tab.locator('[data-question="2"]').getByLabel('Or answer in your own words');
+    await words.fill('Two euros');
+    answer(200, {now: new Date().toISOString()});
+    await tab.getByRole('button', {name: 'Try again'}).click();
+    await until(tab, () => sent.length === 2);
+    assert.deepEqual((sent[1] as {answers: unknown}).answers, [{q: 1, as_recommended: true}, {q: 3, as_recommended: true}]);
+    await tab.waitForTimeout(500);
+    assert.equal(await words.inputValue(), 'Two euros');
   }, /500/);
 });

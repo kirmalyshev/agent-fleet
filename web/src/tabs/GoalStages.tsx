@@ -1,6 +1,6 @@
 // A goal's stages on its page (#3035): a pause, the lead's round of questions, and the summary
 // that waits for the person's yes. The hub holds the state; this page sends presses.
-import {useState} from 'react';
+import {useRef, useState} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
@@ -10,6 +10,7 @@ import {TextArea} from '@astryxdesign/core/TextArea';
 import {Token} from '@astryxdesign/core/Token';
 import type {Course, GoalPage, Question, Round, RoundAnswer, Summary} from '../goals.ts';
 import {short} from '../goalsView.ts';
+import type {PressBody} from '../goalsPress.ts';
 import {load, save} from '../storage.ts';
 import {Failed, usePress, type Press} from './GoalActs.tsx';
 import {Dim, Words} from './goalParts.tsx';
@@ -35,10 +36,15 @@ function useDraft(key: string) {
   return [draft, put] as const;
 }
 
+/** What a question's fields hold. */
+type Draft = {picked: string[]; words: string};
+
+const answerOf = (q: number, {picked, words}: Draft): RoundAnswer => ({q, ...(picked.length && {picked}), ...(words.trim() && {words: words.trim()})});
+
 const said = (a: RoundAnswer, q: Question) =>
   a.as_recommended ? q.recommended.join(', ') : [a.picked?.join(', '), a.words].filter(Boolean).join(' · ');
 
-function Asked({round, q, press, onSend, onTouched}: {round: Round; q: Question; press: Press; /** `taken`: called once the hub has the answer. */ onSend: (answer: RoundAnswer, taken: () => void) => void; onTouched: (q: number, isTouched: boolean) => void}) {
+function Asked({round, q, press, onSend, onTouched}: {round: Round; q: Question; press: Press; /** `taken`: called once the hub has the answer. */ onSend: (answer: RoundAnswer, taken: () => void) => void; onTouched: (q: number, draft: Draft) => void}) {
   const {isMobile} = useAppShellMobile();
   const size = isMobile ? 'lg' : 'md';
   const given = round.answers?.find(a => a.answer.q === q.q);
@@ -48,11 +54,11 @@ function Asked({round, q, press, onSend, onTouched}: {round: Round; q: Question;
   const touch = (nextPicked: string[], nextWords: string) => {
     setPicked(nextPicked);
     setWords(nextWords);
-    onTouched(q.q, !!nextPicked.length || !!nextWords.trim());
+    onTouched(q.q, {picked: nextPicked, words: nextWords});
   };
   // Cleared once the hub has it: a refusal or a cut line leaves what was ticked and typed.
   const send = () =>
-    onSend({q: q.q, ...(picked.length && {picked}), ...(words.trim() && {words: words.trim()})}, () => {
+    onSend(answerOf(q.q, {picked, words}), () => {
       setChanging(false);
       touch([], '');
     });
@@ -112,6 +118,21 @@ function Questions({goal, round, token}: {goal: GoalPage; round: Round; token: s
     () => new Set(round.questions.filter(q => load(`round:${round.id}:${q.q}`)).map(q => q.q)),
   );
   const via = isMobile ? 'phone' : 'board';
+  const drafts = useRef(new Map<number, Draft>());
+  // “Try again” sends what the fields hold now, not what they held at the first press.
+  const now = (body: PressBody): PressBody | undefined => {
+    if (body.do !== 'round') return body;
+    const answers = body.answers.flatMap(a => {
+      const draft = drafts.current.get(a.q);
+      if (!draft) return [a];
+      const isTouched = draft.picked.length || draft.words.trim();
+      // Touched since "All as recommended": it waits for its own Send, as at the first press.
+      if (a.as_recommended) return isTouched ? [] : [a];
+      return isTouched ? [answerOf(a.q, draft)] : [];
+    });
+    if (JSON.stringify(answers) === JSON.stringify(body.answers)) return body;
+    return answers.length ? {...body, answers} : undefined;
+  };
   const send = (answers: RoundAnswer[], taken?: () => void) => void press.send({do: 'round', goal: goal.id, round: round.id, answers, via}, taken);
   // Only what nobody has touched: what is ticked or typed and not sent stays.
   const open = round.questions.filter(q => !touched.has(q.q) && !round.answers?.some(a => a.answer.q === q.q));
@@ -128,14 +149,17 @@ function Questions({goal, round, token}: {goal: GoalPage; round: Round; token: s
       <Heading level={2} wordBreak="break-word">{`${goal.lead ? short(goal.lead.agent) : 'The lead'} asks you`}</Heading>
       <Dim>{`Round ${round.number} · ${done} of ${round.questions.length} answered. Nothing starts before your yes.`}</Dim>
       {all}
-      <Failed press={press} />
+      <Failed press={press} now={now} />
       {round.questions.map(q => (
-        <Asked key={q.q} round={round} q={q} press={press} onSend={(a, taken) => send([a], taken)} onTouched={(n, is) => setTouched(was => {
-          const next = new Set(was);
-          if (is) next.add(n);
-          else next.delete(n);
-          return next;
-        })} />
+        <Asked key={q.q} round={round} q={q} press={press} onSend={(a, taken) => send([a], taken)} onTouched={(n, draft) => {
+          drafts.current.set(n, draft);
+          setTouched(was => {
+            const next = new Set(was);
+            if (draft.picked.length || draft.words.trim()) next.add(n);
+            else next.delete(n);
+            return next;
+          });
+        }} />
       ))}
       {all}
     </VStack>
@@ -181,7 +205,7 @@ function SummedUp({goal, summary, token}: {goal: GoalPage; summary: Summary; tok
         </VStack>
       </Card>
       <Dim>Nothing starts before your yes.</Dim>
-      <Failed press={press} />
+      <Failed press={press} typed={words.trim()} resend={body => void press.send(body, () => setWords(''))} />
       {isNot ? (
         <VStack gap={2}>
           <TextArea label="What is not right yet?" value={words} onChange={setWords} rows={3} />
@@ -207,7 +231,7 @@ export const stagesAsk = ({course, phase}: GoalPage) =>
 export function GoalStages({goal, token}: {goal: GoalPage; token: string}) {
   const course = goal.course;
   if (!course) return null;
-  if (course.state === 'paused') return <Paused goal={goal} course={course} token={token} />;
+  if (course.state === 'paused') return <Paused key={course.since ?? `${course.by}: ${course.why}`} goal={goal} course={course} token={token} />;
   const {at} = course;
   if (at.stage === 'interview' && at.round) return <Questions key={at.round.id} goal={goal} round={at.round} token={token} />;
   if (at.stage === 'summary') return <SummedUp key={at.id} goal={goal} summary={at} token={token} />;

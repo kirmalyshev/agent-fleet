@@ -10,7 +10,7 @@ use crate::doctor::AgentHold;
 use crate::idle_work::{LONG, Rest, Why as RestWhy, rest};
 use crate::pr_lifecycle::{PrLifecycle, VerdictState};
 use crate::quiet::QUIET_BEFORE_RETIRE;
-use crate::state::{Asked, GoalPhase, OPERATOR, State, Task, TaskRow};
+use crate::state::{Asked, Course, Goal, GoalPhase, OPERATOR, State, Task, TaskRow};
 
 /// What of a goal waits for the operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +27,12 @@ pub enum Why {
     /// Something waits for the operator, also when other work goes on. `n` in all, the same count
     /// as `goal_waits_for_operator`; `what` and `id` are of the oldest.
     Operator { what: What, id: String, n: usize },
+    /// Somebody paused it (#3035): nothing new starts. Its choice, so it is neither moving nor
+    /// stuck. It comes before all that its tasks and agents say.
+    Paused { by: String, why: String },
+    /// The person has not said yes to what it means, and nothing of it waits for them: its lead
+    /// is to ask its questions.
+    Preparing { lead: Preparing },
     /// Agents work on it: all that each of them could work on is of this goal.
     Moves { agents: usize },
     /// Nobody works, and its lead is between two turns: at rest since `Stands::since`, for less than
@@ -59,12 +65,32 @@ pub enum Why {
     NoTask,
 }
 
-/// A goal in the line over the list: every open goal is in exactly one.
+/// What the lead does that is to ask a goal's questions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Preparing {
+    Works,
+    /// Between two turns, for less than an hour, as `Why::Between`.
+    Between,
+    /// It rests for a reason it gives.
+    Rests {
+        agent: String,
+        rest: RestWhy,
+    },
+    /// It rests and gives none.
+    Silent {
+        agent: String,
+    },
+    Gone,
+    Nobody,
+}
+
+/// A goal in the line over the list: every open goal is in one of the first three, or paused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Line {
     Moves,
     Operator,
     Stuck,
+    Paused,
 }
 
 impl Why {
@@ -72,7 +98,11 @@ impl Why {
         match self {
             Why::Moves { .. }
             | Why::Between { moves: true, .. }
-            | Why::Shared { moved: true, .. } => Line::Moves,
+            | Why::Shared { moved: true, .. }
+            | Why::Preparing {
+                lead: Preparing::Works | Preparing::Between,
+            } => Line::Moves,
+            Why::Paused { .. } => Line::Paused,
             Why::Operator { .. } => Line::Operator,
             _ => Line::Stuck,
         }
@@ -176,6 +206,16 @@ pub fn goal_stands(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> 
     let n = asks.len();
     if let Some((since, what, id)) = asks.into_iter().min_by_key(|(since, ..)| *since) {
         return say(Why::Operator { what, id, n }, Some(since));
+    }
+    // The stages before the tasks and agents: what they say of a goal that may start nothing
+    // would read as a fault.
+    if let Course::Paused { by, why, since, .. } = g.course() {
+        let (by, why) = (by.clone(), why.clone());
+        return say(Why::Paused { by, why }, *since);
+    }
+    if g.course().before_yes() {
+        let (lead, since) = preparing(s, g, now);
+        return say(Why::Preparing { lead }, since);
     }
 
     let tasks: Vec<(&str, &Task, TaskWhy)> = (s.tasks.iter())
@@ -363,6 +403,33 @@ pub fn task_stands(s: &State, id: &str, now: DateTime<Utc>) -> Option<TaskWhy> {
             one_goal,
         },
     })
+}
+
+/// What the goal's lead does before the person's yes, and since when.
+fn preparing(s: &State, g: &Goal, now: DateTime<Utc>) -> (Preparing, Option<DateTime<Utc>>) {
+    let Some(agent) = g.answers().lead().map(|l| s.running_now(l)) else {
+        return (Preparing::Nobody, None);
+    };
+    if let Some(since) = s.agent_gone(&agent, now) {
+        return (Preparing::Gone, since);
+    }
+    let Some(r) = rests(s, &agent, now) else {
+        return (Preparing::Works, s.agents.get(&agent).map(|a| a.since));
+    };
+    // Owing a task, holding none, able to take more or just told says nothing of why no question
+    // is there: a new goal's lead has just been told of it.
+    let silent =
+        r.why.unexplained() || matches!(r.why, RestWhy::Ended | RestWhy::OwesTask | RestWhy::Told);
+    let since = match r.why {
+        RestWhy::Told => s.agents.get(&agent).map(|a| a.since),
+        _ => r.since,
+    };
+    let lead = match r.why {
+        _ if silent && since.is_some_and(|at| now - at < LONG) => Preparing::Between,
+        _ if silent => Preparing::Silent { agent },
+        rest => Preparing::Rests { agent, rest },
+    };
+    (lead, since)
 }
 
 /// The coordinator, an agent in a lead's role, or the lead of a goal.
@@ -856,5 +923,190 @@ mod tests {
         };
         assert!(held(why(&s)), "{:?}", why(&s));
         assert_eq!(bar(&s, &t), Bar::Held);
+    }
+
+    fn stage(name: &str) -> Value {
+        json!({"state": "active", "at": {"stage": name}})
+    }
+
+    fn paused(by: &str) -> Value {
+        json!({"state": "paused", "at": {"stage": "work", "since": at(0)}, "by": by,
+            "why": "the bank", "ends": "its answer", "since": at(30)})
+    }
+
+    #[test]
+    fn a_paused_goal_says_who_why_and_since_and_is_in_no_count_of_the_three() {
+        let mut s = fleet();
+        up(&mut s, A, "working", 0);
+        task(&mut s, 2, Some(A));
+        goal(&mut s, json!({"course": paused("human:board")}));
+        let (by, why_) = ("human:board".to_string(), "the bank".to_string());
+        assert_eq!(why(&s), Why::Paused { by, why: why_ });
+        assert_eq!(why(&s).line(), Line::Paused);
+        assert_eq!(since(&s), Some(at(30)));
+        let marks = s.goal_marks(G, at(30 * 24 * 60));
+        assert!(!marks.does_not_move, "it stands still on purpose");
+
+        // A pause that no time was kept of loads, and shows none.
+        let mut old = paused("human:board");
+        old.as_object_mut().unwrap().remove("since");
+        goal(&mut s, json!({"course": old}));
+        assert!(matches!(why(&s), Why::Paused { .. }));
+        assert_eq!(since(&s), None);
+    }
+
+    /// The hub takes an answer to a question, a close and a change while a goal is paused.
+    #[test]
+    fn a_question_a_close_or_a_change_of_a_paused_goal_still_waits_for_the_operator() {
+        let closing = json!({"state": "closing", "id": "c1", "version": 1, "by": LEAD,
+            "at": at(40), "reached": []});
+        let change = json!({"state": "waiting", "id": crate::event::new_id(), "by": LEAD,
+            "why": "w", "on": 1, "text": "ship more"});
+        for (more, what) in [
+            (json!({"phase": closing}), What::Close),
+            (json!({"asked": change}), What::Change),
+        ] {
+            let mut s = fleet();
+            let mut more = more;
+            more["course"] = paused("human:board");
+            goal(&mut s, more);
+            assert!(
+                matches!(why(&s), Why::Operator { what: w, .. } if w == what),
+                "{:?}",
+                why(&s)
+            );
+        }
+        let mut s = fleet();
+        let t = task(&mut s, 2, Some(LEAD));
+        goal(&mut s, json!({"course": paused("human:board")}));
+        let ask = json!({"question": "Which?"});
+        put(&mut s, 3, LEAD, "ask.raised", Some(&t), ask);
+        let answer = |w: Why| {
+            matches!(
+                w,
+                Why::Operator {
+                    what: What::Question,
+                    ..
+                }
+            )
+        };
+        assert!(answer(why(&s)), "{:?}", why(&s));
+    }
+
+    /// The hub ends the wait of a round and of a summary at a pause: it would refuse the answer.
+    #[test]
+    fn an_open_round_or_summary_of_a_paused_goal_says_paused() {
+        let question = json!({"q": 1, "title": "t", "text": "x", "recommended": ["y"]});
+        let summary = json!({"goal": G, "means": "m", "reached_when": "r", "form": "f",
+            "not_wanted": "n", "risks": "k"});
+        for (kind, data) in [
+            (
+                "goal.round_asked",
+                json!({"goal": G, "round": 1, "questions": [question]}),
+            ),
+            ("goal.summed_up", summary),
+        ] {
+            let mut s = fleet();
+            goal(&mut s, json!({"course": stage("placed")}));
+            let send = |s: &mut State, min: i64, by: &str, kind: &str, data: &Value| {
+                let actor = by.split(':').next().unwrap();
+                let e = json!({"id": crate::event::new_id(), "v": 1, "ts": at(min),
+                    "actor": {"kind": actor, "id": by}, "project": "r", "type": kind,
+                    "data": data});
+                let e: crate::event::Event = serde_json::from_value(e).unwrap();
+                let follows = s.stage_follows(&e);
+                s.apply(&e);
+                follows.iter().for_each(|f| s.apply(f));
+            };
+            send(&mut s, 2, LEAD, kind, &data);
+            assert!(
+                matches!(
+                    why(&s),
+                    Why::Operator {
+                        what: What::Wait,
+                        ..
+                    }
+                ),
+                "{kind}: {:?}",
+                why(&s)
+            );
+            let pause = json!({"goal": G, "why": "the bank", "ends": "its answer"});
+            send(&mut s, 3, "human:board", "goal.paused", &pause);
+            assert!(
+                matches!(why(&s), Why::Paused { .. }),
+                "{kind}: {:?}",
+                why(&s)
+            );
+            assert_eq!(since(&s), Some(at(3)));
+        }
+    }
+
+    #[test]
+    fn before_the_yes_the_goal_moves_while_its_lead_is_at_work_and_else_is_stuck() {
+        let before = |state: &str, min: i64| {
+            let mut s = State::default();
+            up(&mut s, LEAD, state, min);
+            goal(&mut s, json!({"course": stage("placed")}));
+            s
+        };
+        let lead = |s: &State| match why(s) {
+            Why::Preparing { lead } => (lead, why(s).line()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(lead(&before("working", 1)), (Preparing::Works, Line::Moves));
+        // It holds no task, and was up a moment ago.
+        assert_eq!(
+            lead(&before("idle", 190)),
+            (Preparing::Between, Line::Moves)
+        );
+        let agent = || LEAD.to_string();
+        assert_eq!(
+            lead(&before("idle", 1)),
+            (Preparing::Silent { agent: agent() }, Line::Stuck)
+        );
+
+        // Only just told of the goal: between turns, and stuck by the same hour as any rest.
+        for (since, line) in [(190, Line::Moves), (139, Line::Stuck)] {
+            let mut told = before("idle", since);
+            told.told.insert(LEAD.into(), at(195));
+            assert_eq!(why(&told).line(), line, "at rest since minute {since}");
+        }
+
+        let mut held = before("idle", 190);
+        let wait = json!({"what": "the bank answers"});
+        put(&mut held, 191, LEAD, "blocker.raised", None, wait);
+        assert!(matches!(
+            lead(&held),
+            (Preparing::Rests { .. }, Line::Stuck)
+        ));
+
+        let mut gone = before("idle", 1);
+        put(
+            &mut gone,
+            2,
+            "host:h",
+            "agent.down",
+            None,
+            json!({"agent": LEAD}),
+        );
+        assert_eq!(lead(&gone), (Preparing::Gone, Line::Stuck));
+
+        let mut nobody = before("working", 1);
+        goal(
+            &mut nobody,
+            json!({"course": stage("placed"), "answers": {"state": "nobody"}}),
+        );
+        assert_eq!(lead(&nobody), (Preparing::Nobody, Line::Stuck));
+
+        // A goal whose yes is given, and one with no stages, stand as ever.
+        for course in [
+            json!({"state": "none"}),
+            json!({"state": "active",
+            "at": {"stage": "understood", "yes": "y"}}),
+        ] {
+            let mut s = before("working", 1);
+            goal(&mut s, json!({"course": course}));
+            assert_eq!(why(&s), Why::NoTask);
+        }
     }
 }

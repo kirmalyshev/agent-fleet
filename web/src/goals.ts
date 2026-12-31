@@ -15,7 +15,7 @@ export type GoalsBoard = {
    *  waits for the person, then the proposed, then the rest. */
   rows: GoalRow[];
   /** How many of them move, wait for the person or are stuck; absent from an older hub. */
-  sums?: {goals: number; moving: number; waiting: number; stuck: number};
+  sums?: {goals: number; moving: number; waiting: number; stuck: number; paused?: number};
   /** In the order of the page's sections. */
   projects: GoalProject[];
   /** Their names as the order of projects stands. Absent from an older hub. */
@@ -81,7 +81,7 @@ export type GoalMark = 'asking' | 'working' | 'stuck' | 'idle' | 'none';
 /** A goal's tasks by the part of its bar each is in (#2576). */
 export type Way = {done: number; working: number; yours: number; held: number; todo: number};
 /** Why a goal moves or does not, in the hub's words. */
-export type Holds = {line: 'moves' | 'operator' | 'stuck'; text: string; since?: string; /** Said after `since`. */ rest?: string};
+export type Holds = {line: 'moves' | 'operator' | 'stuck' | 'paused'; text: string; since?: string; /** Said after `since`. */ rest?: string};
 
 export type GoalRow = {
   way?: Way;
@@ -197,7 +197,7 @@ export type Stage =
   | {stage: 'placed' | 'understood' | 'design' | 'architecture' | 'breakdown' | 'work'}
   | {stage: 'interview'; round?: Round}
   | ({stage: 'summary'} & Summary);
-export type Course = {state: 'active'; at: Stage} | {state: 'paused'; at: Stage; by: string; why: string; ends: string; until?: string};
+export type Course = {state: 'active'; at: Stage} | {state: 'paused'; at: Stage; by: string; why: string; ends: string; since?: string; until?: string};
 
 export type GoalPage = {
   decisionsFailed?: string;
