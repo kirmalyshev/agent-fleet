@@ -406,6 +406,7 @@ const lines = since => {
   return all.split('\n').filter(l => /^\d{4}-/.test(l)).map(l => l.slice(11));
 };
 const trialFrom = Date.now();
+if (!results.find(r => r.name.startsWith('01-pairs')).ok) throw new Error('not paired: no trial');
 for (let go = 1; go <= 20 && Date.now() - trialFrom < 25 * 60000; go++) {
   const since = Date.now();
   await step(`06b-trial-${String(go).padStart(2, '0')}`, away);

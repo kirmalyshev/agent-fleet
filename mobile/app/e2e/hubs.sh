@@ -8,7 +8,11 @@ hub=$(cd "$(dirname "$0")/../../.." && pwd)/target/debug/agent-fleet
 case $which in a) board=17710 phones=17720 ;; b) board=17711 phones=17721 ;; esac
 home=$work/$which
 
+# How often this hub has said that it holds its phones' port: another process may answer there.
+heard() { grep -cF "listening for phones on 127.0.0.1:$phones" "$work/hub-$which.log" 2>/dev/null || true; }
 start() {
+  local before board_up=
+  before=$(heard)
   env -u AGENT_FLEET_HUB HOME="$home" XDG_DATA_HOME="$home/data" XDG_CONFIG_HOME="$home/config" \
     AGENT_FLEET_CONFIG_DIR="$home/machine" AGENT_FLEET_HOME="$home/fleet" \
     AGENT_FLEET_HERDR=false AGENT_FLEET_ORCA=false \
@@ -16,10 +20,11 @@ start() {
     >>"$work/hub-$which.log" 2>&1 &
   echo $! >"$home/pid"
   for _ in $(seq 100); do
-    curl -sf -H "Authorization: Bearer $(cat "$home/token")" "http://127.0.0.1:$board/board" >/dev/null && return
+    curl -sf -H "Authorization: Bearer $(cat "$home/token")" "http://127.0.0.1:$board/board" >/dev/null && board_up=1
+    [ -n "$board_up" ] && [ "$(heard)" -gt "${before:-0}" ] && return
     sleep 0.2
   done
-  echo "hub $which did not start" >&2
+  echo "hub $which did not start, or did not get port $phones for phones" >&2
   return 1
 }
 post() {
