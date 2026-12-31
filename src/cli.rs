@@ -1914,17 +1914,20 @@ pub(crate) enum TaskCmd {
         #[arg(long, conflicts_with_all = ["failed", "rest", "given_up"])]
         all: bool,
         /// Why no change of code belongs to it (a trial, a question).
-        #[arg(long, value_name = "WHY", requires = "all")]
+        #[arg(long, value_name = "WHY", requires = "all",
+            conflicts_with_all = ["failed", "rest", "given_up"])]
         no_code: Option<String>,
         /// What is left: it becomes a task of its own on the same issue, with no owner. Say
         /// when with --due or --after.
         #[arg(long, value_name = "WHAT", conflicts_with_all = ["failed", "given_up"])]
         rest: Option<String>,
         /// When the rest is due, ahead and with its zone: 2026-03-02T03:00Z.
-        #[arg(long, value_name = "TIME", requires = "rest")]
+        #[arg(long, value_name = "TIME", requires = "rest",
+            conflicts_with_all = ["failed", "all", "no_code", "given_up"])]
         due: Option<String>,
         /// A task the rest waits on; repeat for several.
-        #[arg(long, value_name = "TASK", requires = "rest")]
+        #[arg(long, value_name = "TASK", requires = "rest",
+            conflicts_with_all = ["failed", "all", "no_code", "given_up"])]
         after: Vec<String>,
         /// It will not be done: closes the issue as not planned. The task's lead or the
         /// coordinator. The reason stays in the fleet, not on the issue.
@@ -2614,6 +2617,10 @@ mod tests {
             "stats --tokens --to 2026-01-01T00:00:00Z",
             "repo add /co --no-forge --url u",
             "repo add /co --no-forge --required-job j",
+            "task done t --all --due 2026-03-02T03:00Z",
+            "task done t --given-up w --after t2",
+            "task done t --failed --no-code w",
+            "task done t --failed --all",
         ] {
             let words = std::iter::once("agent-fleet").chain(line.split(' '));
             assert!(Cli::try_parse_from(words).is_err(), "{line}");
