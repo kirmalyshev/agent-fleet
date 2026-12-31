@@ -54,6 +54,7 @@ mod ci;
 mod closing;
 pub(crate) mod decisions;
 pub use ci::CI_TELL;
+mod agreed;
 mod episodes;
 mod first_steps;
 mod gates;
@@ -204,6 +205,10 @@ pub struct State {
     /// The closing words each up agent's lead told it last (#3004). Gone when its life ends.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub closing: BTreeMap<String, closing::ClosingWords>,
+    /// The issues the operator said yes to on a card with `builds`, by `owner/repo#n` (#3172).
+    /// Kept while the work goes on, so it outlives the card.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agreed: BTreeMap<String, agreed::Agreed>,
     /// The tasks each up agent held and does not any more, by agent and task: `task.unassigned`
     /// (#2797). One goes when the agent is given the task again, all when its life ends.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

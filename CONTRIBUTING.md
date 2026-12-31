@@ -147,6 +147,7 @@ installers goes there.
 | `src/state/given.rs` | What came of a task given on the board (#1535): the agents linked to it by the `ref` of a `GO` or by a new agent's spawn, their tasks, and the outcome. |
 | `src/state/giveups.rs` | The reducer's give-ups asked through the hub (#1830): each `giveup.requested` and the one answer of the host it names. |
 | `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised, the broadcast loop window (`LOOP_WINDOW`). |
+| `src/state/agreed.rs` | Which card asks the operator's yes to work, and the issues agreed so far (#3172). |
 | `src/state/merge_card.rs` | Which card asks the operator's yes to a merge, to which pull requests and heads, and which answer is that yes (#2898): one rule for the merge, the hub and `ask`. |
 | `src/state/chase.rs` | The tables of a tell that waits for an answer: how far it got (`TellPhase`) and how far the reminding got (`Chase`), used by the next two. |
 | `src/state/closing.rs` | The reducer's closing words of a lead (#3004): the `DONE`, `MERGED` and `INFO` that hold no finished agent once read, and the tell before them that still does. |
@@ -290,10 +291,11 @@ installers goes there.
 | `src/standing.rs` | The host's pass over its fleet.toml `[leads]` (#1265): declare the set, start a missing lead, stop one that keeps going down, tell the root; `doctor`'s `lead` findings. Tests in `src/standing/tests.rs`. |
 | `src/stall.rs` | One up agent's folded stall push/escalation ladder (`Classified -> Pushed -> Escalated`) and never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold -> Reported`, or `Started`), keyed by full agent id and session; the breaker of a profile whose agents never start (`Closed -> Open -> Probing`), keyed `host:profile`. |
 | `src/cache.rs` | Legacy agent-named cache dirs under `~/.cache`: spawn-proof attribution, sizing and removal only when no process has one open. |
-| `src/red_main/filters.rs` | #2254: a workflow file's `paths` filters, read strictly, so that a red one holds only what it can concern. |
+| `src/red_main/filters.rs` | #2254: a workflow file's `paths` filters, read strictly, so that a red one holds only what it can concern; and the time limit of a step (#3173). |
 | `src/red_main/gone.rs` | #2586: a red or red night whose workflow is gone or disabled by hand is taken back once; asked of GitHub only while the notice is open. |
 | `src/red_main/lost.rs` | #2713: a job whose machine GitHub lost or never gave, proved by its annotation: no red, and one re-run of the newest run's job. |
 | `src/red_main/mend.rs` | #2775: the states of a red whose failed jobs are all Mac ones; a merged mend with Linux green lets merges go on until the Mac says. |
+| `src/red_main/silent.rs` | #3173: a running job whose machine is gone, noticed by a step past its own limit and told once for each attempt. |
 | `src/red_main/night.rs` | #2254: the scheduled runs of a gated repository's default branch; a red or three silent nights are told to the leads once and hold no merge. |
 | `src/sweep.rs` | Disk cleanup inside the host: extra worktrees attributed per agent (`agent-trees.json` — a cwd sighting, or a linked tree named for the agent alone and made while it was up, which gets the spawn marker), the reap at retire, the orphan sweep under disk pressure and daily, the idle-tree pass's git proofs and removal (the rule is `worktree::idle_tree`), per-agent cargo targets, stale `*-target` caches under disk pressure (`[sweep]`), a connected repo's own `[sweep] clean` from its committed fleet.toml, the retire of a dead agent's own worktree (`[sweep] dead_tree_after`), `uv cache prune`, and the floor pass (#577): under the disk floor, regenerable data goes oldest first with no grace, and one decision card names what is left. |
 | `src/sweep/fetch_left.rs` | The files a cut-off fetch leaves in a connected repository's `objects/pack` (#2650): removed by name once old and open in no process. |

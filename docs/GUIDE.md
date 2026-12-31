@@ -934,8 +934,10 @@ that fails proves nothing.
 The daily run is a day apart for each repository; a host's first one waits between 5 and 65
 minutes, by host and repository, and none starts while an agent is being started on that host.
 It offers a cleanup only on proof: `clean` fails (`fails`), `left` still lists something after it
-(`leftovers`), or there is neither `clean` nor `retire` and `left` lists something or the sweep
-keeps a finished tree for files it cannot read (`missing`). Two daily runs in a row raise one card
+(`leftovers`), or there is a `retire` and no `clean` and `left` lists something (`leftovers`, the
+card says that things stay there that belong to no worktree), or there is neither `clean` nor
+`retire` and `left` lists something or the sweep keeps a finished tree for files it cannot read
+(`missing`). Two daily runs in a row raise one card
 on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordinator starts that
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
@@ -1951,7 +1953,8 @@ red-branch tell, and a line of a `TICK` that another machine told in the last tw
 told again.
 
 A tick asks GitHub, for each connected repository, 3 GraphQL requests and 3 to 9 REST requests
-(measured; more while CI runs, and the first tick of a machine reads each CI job once). So that
+(measured; more while CI runs, and the first tick of a machine reads each CI job once), and for the look at running
+jobs 2 REST requests and one for each unfinished run. So that
 it stays at a tenth of the hourly limit, the host ticks every 5 minutes up to 8 repositories,
 every 10 up to 16, every 15 up to 24, and so on.
 
@@ -1981,6 +1984,11 @@ whose body has `Fixes-main: <failed sha>` until each failed job has passed there
 A job whose machine GitHub lost, or never gave it, does not count either, on GitHub's own annotation of that job.
 The coordinator's tick starts such a job of the newest run again, once; lost a second time it is said as never
 tested. A run with another failed job stays red and is left alone.
+Such a machine is noticed while the job still counts as running, for every watched open PR and every default branch: a
+step more than 2 minutes past its own `timeout-minutes` has nobody left to end it. The tick then tells the PR's agent
+and its lead, or for a default branch the root and the leads, once for each attempt, with the commands to start the job
+again; it does not do so itself. A step without a `timeout-minutes` that the workflow file says plainly is not judged,
+so give each step one.
 When every failed job ran on a Mac, the PRs behind it do not wait for one: once a PR with that `Fixes-main` line has
 merged and Linux is green with it, merges go on while the Mac proves it. A job that fails again with the mend in holds
 them until it passes, however many mends follow.

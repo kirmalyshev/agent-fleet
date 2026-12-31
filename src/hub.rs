@@ -847,6 +847,9 @@ impl Hub {
             if let Some(why) = self.state.refuses_merge_yes(d) {
                 return Err(Reject::BadRequest(why));
             }
+            if let Some(why) = self.state.refuses_builds(d) {
+                return Err(Reject::BadRequest(why));
+            }
         }
         // The chat that handed a task in closes a question of it with the person's words
         // (#2192), and nothing else.
@@ -8324,6 +8327,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8519,6 +8523,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8557,6 +8562,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 question: "who signs in?".into(),
                 options: vec!["done".into()],
                 recommendation: None,
@@ -8914,6 +8920,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8968,6 +8975,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 passes,
                 merge_yes: None,
+                builds: None,
                 addressee: to.map(Into::into),
                 ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
             })
@@ -9037,6 +9045,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 passes,
                 merge_yes: None,
+                builds: None,
                 addressee: to.map(Into::into),
                 ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
             })
@@ -9479,6 +9488,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -9521,6 +9531,7 @@ console.log("ok");
                         addressee: None,
                         passes: vec![],
                         merge_yes: None,
+                        builds: None,
                         note_options: vec![],
                         not_urgent: false,
                         rule: None,
@@ -9598,6 +9609,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -12402,6 +12414,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -12438,6 +12451,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

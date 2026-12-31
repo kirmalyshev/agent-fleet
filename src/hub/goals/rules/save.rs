@@ -887,6 +887,7 @@ fn pressed(
         addressee: None,
         passes: Vec::new(),
         merge_yes: None,
+        builds: None,
     };
     let mut raised = envelope(host, Known::AskRaised(raised));
     // Keep mine has no pull request: a task with no issue, which a question must name.

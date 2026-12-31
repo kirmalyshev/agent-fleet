@@ -994,6 +994,7 @@ fn what_waits_for_the_person_is_counted_once() {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
         })
     };
     l.say(LEAD, ask(), Some(T), None);
