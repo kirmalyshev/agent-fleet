@@ -50,6 +50,16 @@ pub struct Pace {
     accounts: BTreeMap<String, Account>,
 }
 
+/// What a page says of a quota that carries no agent more.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Until {
+    pub window: String,
+    /// When it ends at the pace of the last day, or its reset when that comes first.
+    pub at: DateTime<Utc>,
+    /// It lasts until the reset for those at work, and only one more does not fit.
+    pub lasts: bool,
+}
+
 struct Carries {
     /// How many more agents at work, round the clock until the reset; under 1 it is none.
     more: f64,
@@ -182,6 +192,24 @@ impl Pace {
             && self.others(keys, now).all(|(_, a)| a.used >= SPENT)
     }
 
+    /// Until when the quota keeps a new agent from starting: `None` unless `none_more`. Of several
+    /// accounts, the one that lasts longest.
+    pub fn until(&self, keys: &BTreeSet<String>, now: DateTime<Utc>) -> Option<Until> {
+        if !self.none_more(keys, now) {
+            return None;
+        }
+        let own = keys.iter().filter_map(|k| self.accounts.get(k));
+        let own = own.filter(|a| a.known(now)).filter_map(|a| {
+            let (ends, resets) = (a.carries(now)?.ends, a.resets?);
+            Some(Until {
+                window: a.window.clone(),
+                at: ends.min(resets),
+                lasts: ends >= resets,
+            })
+        });
+        own.max_by_key(|u| u.at)
+    }
+
     fn others<'a>(
         &'a self,
         keys: &'a BTreeSet<String>,
@@ -217,7 +245,7 @@ impl Pace {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn at(min: i64) -> DateTime<Utc> {
@@ -225,7 +253,7 @@ mod tests {
     }
 
     /// An account watched for `hours`, `works` agents at it, used from `from` by `pct` an hour.
-    fn watched(hours: i64, works: usize, from: f64, pct: f64) -> (Pace, DateTime<Utc>) {
+    pub(crate) fn watched(hours: i64, works: usize, from: f64, pct: f64) -> (Pace, DateTime<Utc>) {
         let mut a = Account::default();
         for min in 0..=hours * 60 {
             let w = QuotaWindow {
@@ -255,6 +283,9 @@ mod tests {
         );
         assert!(p.none_more(&own(), now));
         assert!(!p.spent(&own(), now));
+        let until = p.until(&own(), now).unwrap();
+        assert_eq!((until.window.as_str(), until.lasts), ("week", false));
+        assert_eq!(hours(until.at - now).round(), 50.0);
     }
 
     #[test]
@@ -264,6 +295,18 @@ mod tests {
         let text = p.text(&own(), now);
         assert!(text.contains("carries 5 more (22% used"), "{text}");
         assert!(!p.none_more(&own(), now));
+        assert_eq!(p.until(&own(), now), None);
+    }
+
+    /// 0.45% an hour with 3 at work, 0.15% each: 55% over 100 hours carry 3.7. They last until the
+    /// reset, one more does not.
+    #[test]
+    fn a_quota_just_enough_for_those_at_work_names_the_reset_and_no_day_after_it() {
+        let (p, now) = watched(10, 3, 40.5, 0.45);
+        assert!(p.none_more(&own(), now));
+        let until = p.until(&own(), now).unwrap();
+        assert!(until.lasts);
+        assert_eq!(until.at - now, Duration::hours(100));
     }
 
     #[test]
