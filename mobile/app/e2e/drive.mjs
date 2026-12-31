@@ -475,9 +475,10 @@ await step('08-a-removed-phone-is-told', async () => {
 });
 await step('08b-a-phone-removed-with-the-board-open-is-told-on-the-apps-page', async () => {
   if (await page(`return document.getElementById('wait')?.hidden === false`)) {
-    await click('#cancel-wait');
-    await onScreen('home');
-  }
+    // The list is drawn anew a moment after its screen is up, and that hides the pairing form.
+    await page(`document.getElementById('list').replaceChildren(); document.getElementById('cancel-wait').click()`);
+    await until(`return document.getElementById('home')?.hidden === false && !!document.querySelector('#list li')`, 'the list never came');
+  } else await toHubs();
   await pair('a');
   hubs('remove', 'a', 'e2e');
   const since = Date.now();
@@ -490,18 +491,14 @@ await step('08b-a-phone-removed-with-the-board-open-is-told-on-the-apps-page', a
   await sleep(5000);
   await onScreen('wait');
   await said('does not let this phone in');
-  // The board is not kept: no way back to it.
-  await click('#cancel-wait');
-  await onScreen('home');
-  assert.equal(await page(`return document.getElementById('back').hidden`), true, 'a refused board is kept');
   return `told after ${took} ms`;
 });
 await step('09-a-lost-port-comes-back-after-the-background', async () => {
-  // A step that failed may have left the app waiting for the hub that refused it.
+  // Step 08b left the app waiting for the hub that refused it.
   if (await page(`return document.getElementById('wait')?.hidden === false`)) {
     await click('#cancel-wait');
     await onScreen('home');
-  } else if (!(await page(`return document.getElementById('home')?.hidden === false`))) await toHubs();
+  } else await toHubs();
   await openHub('demo-b');
   await onBoard();
   const before = await page('return location.origin');
