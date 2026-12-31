@@ -54,6 +54,7 @@ mod ci;
 mod closing;
 pub(crate) mod decisions;
 pub use ci::CI_TELL;
+mod agreed;
 mod episodes;
 mod first_steps;
 mod gates;
@@ -204,6 +205,10 @@ pub struct State {
     /// The closing words each up agent's lead told it last (#3004). Gone when its life ends.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub closing: BTreeMap<String, closing::ClosingWords>,
+    /// The issues the operator said yes to on a card with `builds`, by `owner/repo#n` (#3172).
+    /// Kept while the work goes on, so it outlives the card.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agreed: BTreeMap<String, agreed::Agreed>,
     /// The tasks each up agent held and does not any more, by agent and task: `task.unassigned`
     /// (#2797). One goes when the agent is given the task again, all when its life ends.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -486,6 +491,9 @@ pub struct State {
     /// Goals by `goal:<slug>` (#2130), ended ones too: a name is used once in the fleet.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub goals: BTreeMap<String, Goal>,
+    /// The Start new texts whose goal takes no interview (#3035), the newest 200.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub no_questions: BTreeSet<String>,
     /// The placed goals, the first first: one order for the whole hub (#2576).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub goal_order: Vec<Place>,
@@ -3232,7 +3240,16 @@ impl State {
                 }
             }
             Known::TreeClaim(_) => self.fold_retire(e, k),
-            Known::GoalCreated(_)
+            Known::GoalWorkflow(_)
+            | Known::GoalRoundAsked(_)
+            | Known::GoalRoundAnswered(_)
+            | Known::GoalSummedUp(_)
+            | Known::GoalUnderstood(_)
+            | Known::GoalStage(_)
+            | Known::GoalPaused(_)
+            | Known::GoalResumed(_)
+            | Known::GoalNoQuestions(_)
+            | Known::GoalCreated(_)
             | Known::GoalChanged(_)
             | Known::GoalChangeProposed(_)
             | Known::GoalChangeAccepted(_)

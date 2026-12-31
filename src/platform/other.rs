@@ -64,6 +64,18 @@ pub fn memory_pressed() -> bool {
     false
 }
 
+pub fn memory_word() -> super::MemoryWord {
+    super::MemoryWord::Silent
+}
+
+pub fn memory_held(_: u32) -> Option<u64> {
+    None
+}
+
+pub fn program_name(_: u32) -> Option<String> {
+    None
+}
+
 pub fn full_swap_is_a_shortage() -> bool {
     true
 }
@@ -85,6 +97,10 @@ pub fn hides_environments() -> bool {
 }
 
 pub fn has_terminal(_: u32) -> Option<bool> {
+    None
+}
+
+pub fn on_terminal(_: u32) -> Option<bool> {
     None
 }
 

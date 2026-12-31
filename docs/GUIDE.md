@@ -820,19 +820,18 @@ It also takes the checkout you stand in, so a repository a host serves through `
 checked from its checkout.
 Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines
 with no `# agent-fleet:accepted <where>` line: such a script may repeat that tool. The scripts only wrap the repository's own tools.
-`agent-fleet repo sample [owner/repo]` has one of your agents work on them, in two steps. First it
-reads and reports: what the repository already has for a worktree, what is particular there, and
-what is missing; a command it found says "found, not tried". Then it proposes changes to the
-repository's own tools and waits: it builds only what the owner accepts, in one draft pull request
-it never merges. It is an ordinary agent: its brief asks this of it, and nothing holds it to that.
-Its new worktree is prepared like any other, so the repository's own `ready` runs first. A new file is the last resort and needs a yes for exactly that file; `repo check`
-reports a `.agent-fleet/*.sh` that the default branch lacks and that carries no
-`# agent-fleet:accepted <where>` line. The command says which program and profile it starts and asks
-once (`--yes` without a terminal); a second call names the agent that is at it.
+`agent-fleet repo sample [owner/repo]` has one of your agents set the repository up: it finds how the
+project is prepared, tested and cleaned, has the fleet use those commands, and tries them in a clone of its
+own. You get one pull request, and nothing in the project changes before it is merged. A command the agent did
+not run is not switched on: it stands there as a suggestion. It is an ordinary agent on your AI plan: its brief
+asks this of it, and nothing holds it to that. Its worktree is prepared like any other, so the
+repository's own `ready` runs before this agent. The command says which program and profile it starts and asks
+once (`--yes` without a terminal); a second call names the agent that is at it. `repo check` reports a
+`.agent-fleet/*.sh` that the default branch lacks and that carries no `# agent-fleet:accepted <where>` line.
 
 With no agent, `agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
-and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
+and it is committed. `repo sample --print brief` is the text such an agent gets.
 
 On the board, the Hosts tab lists the repositories the hosts serve, each with **Set up cleanup…**:
 it asks first, then sends the coordinator one task to start such an agent. The line names the agent
@@ -911,6 +910,14 @@ Where a folder lies in memory (a `/tmp` that is a tmpfs, on Linux), its size is 
 memory in the sweep's report, the floor card, `doctor` and a retire's answer, and what goes from
 it is summed apart, not as freed disk.
 
+To see what cleanup removed directly in a temp folder (`/tmp`, and on Linux `$TMPDIR`), look on
+that machine in `removed-from-temp.jsonl` in the host's data dir. It keeps 90 days: when, the path,
+the size, and for each git clone or worktree its repository and commit, so that you can fetch it
+again. For example `grep try-17 ~/.local/share/agent-fleet/removed-from-temp.jsonl`. `gone` means
+all of it went; `partly` names what went and where the rest is. This file is not sent to the hub.
+The answer to `agent-fleet sweep` is: it lists by path what that sweep removed and kept, and the
+hub's log keeps it.
+
 A due sweep also removes what a cut-off fetch left in a connected repository: the `tmp_pack_*`,
 `tmp_idx_*` and `tmp_rev_*` files in `objects/pack` that no process has open and nothing wrote
 into for 24 hours. It runs no `git gc` or `git prune`.
@@ -926,9 +933,11 @@ that fails proves nothing.
 The daily run is a day apart for each repository; a host's first one waits between 5 and 65
 minutes, by host and repository, and none starts while an agent is being started on that host.
 It offers a cleanup only on proof: `clean` fails (`fails`), `left` still lists something after it
-(`leftovers`), or there is neither `clean` nor `retire` and `left` lists something or the sweep
-keeps a finished tree for files it cannot read (`missing`). Two daily runs in a row raise one card
-on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordinator starts that
+(`leftovers`), or there is a `retire` and no `clean` and `left` lists something (`leftovers`, the
+card says that things stay there that belong to no worktree), or there is neither `clean` nor
+`retire` and `left` lists something or the sweep keeps a finished tree for files it cannot read
+(`missing`). Two daily runs in a row raise one card
+on the Inbox, "Have an agent set it up" or "No"; on a yes the coordinator starts that
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
 
@@ -1566,8 +1575,8 @@ the fleet did not start; T3 Code, whose panes have no shell; or a container an a
 A lower class does not free memory. While a job of the heavy queue (`[heavy]`) runs, the host
 also watches the machine: when for a minute the 1-minute load stays over 3 a core while memory is
 short (the same floor the queue admits by), or over 8 a core whatever the memory, it tells the
-job's owner and the root coordinator `HIGH LOAD`, with what it measured and the job's processes,
-once per job. It stops nothing. macOS and Linux alike.
+job's owner `HIGH LOAD`, with what it measured and the job's processes, once per job; where the job
+is nobody's or the coordinator's own, the coordinator. It stops nothing. macOS and Linux alike.
 
 When several jobs wait for the heavy queue, a merge check goes first, then whatever has waited 30
 minutes, then reviewers, then the order of your goals and tasks, then age. Right after a merge
@@ -1578,6 +1587,39 @@ among queued spawns and offers of work. `agent-fleet priority` prints it; `agent
 and `agent-fleet task before` change it, for the coordinator or you, and so do the arrows of **In
 order** on the board's Goals tab, for you
 ([PROTOCOL](PROTOCOL.md#the-one-order)).
+
+## A machine that gets short
+
+The host looks at its machine every 30 seconds, on macOS and Linux, with no setting, also while no
+agent and no heavy job runs. It tells the coordinator before the limit is reached; while no
+coordinator is up it tells the leads on that machine too.
+
+| | It rings when | It is over when, for an hour (disk: three) |
+|---|---|---|
+| Memory with swap | the system itself says so for 5 minutes (macOS: its pressure level is a warning and a second sign is there; Linux: programs waited for memory over 10% of the last minute); or swap is over 30% of the memory with under 25% free, for 10 minutes; or under 20% is free and the last half hour leads to 5% within 20 minutes | over 15% is free, the swap is under 22% or 30% is free, and the system says nothing |
+| Memory, critical | for a minute: macOS says critical, or under 10% is free | |
+| Disk | under 5 GB is free, or under 15 GB and the last half hour leads to 5 GB within 20 minutes; both only when the host's own sweep did not help within 10 minutes | over 10 GB is free |
+| Disk, critical | under 2 GB is free | |
+| Load | over 3 a core for 15 minutes | under 2 a core |
+
+Of more than 40 GB of memory these shares are taken as of 40 GB. On a small disk the four lines are
+at most 2, 5, 10 and 15% of it. The disk is the one the worktrees are on: a home or data folder on
+another disk is not watched there. One shortage is one message, one more if it becomes critical (and
+again if it becomes so after six hours of not being it), and one when it is over (`MACHINE SHORT`,
+`MACHINE CRITICAL`, `MACHINE OK`). It has the numbers and the five biggest programs by name, also
+those that are not the fleet's, and how much of them is; a process that could be read only in part
+is counted as such. For a full disk it has what fills it by kind, and what the host freed itself;
+what the host kept and why is in the sweep's own `DECIDE disk floor`. The host stops nothing for it.
+
+The message asks for no new agents and no heavy work there for an hour, not until it is over: a Mac
+gives its swap back late, so an episode can stay open for days after the machine can be used again.
+`agent-fleet top` on that machine prints the numbers. Work may start when over 25% of the memory
+(of 40 GB at most) and over 10 GB of the disk are free and the load is under 3 a core.
+
+What was told stands in `machine-watch.json` in the host's data folder, so a restart rings nothing
+twice. `machine-watch.log` beside it has one line of numbers every 5 minutes, for two weeks at most
+(250 KB): time, free memory, swap, load, free disk, macOS' level, Linux' percent. It is there to check
+these limits, goes nowhere else, and may be deleted. A scratch host does not watch.
 
 ## On battery
 
@@ -1944,7 +1986,8 @@ red-branch tell, and a line of a `TICK` that another machine told in the last tw
 told again.
 
 A tick asks GitHub, for each connected repository, 3 GraphQL requests and 3 to 9 REST requests
-(measured; more while CI runs, and the first tick of a machine reads each CI job once). So that
+(measured; more while CI runs, and the first tick of a machine reads each CI job once), and for the look at running
+jobs 2 REST requests and one for each unfinished run. So that
 it stays at a tenth of the hourly limit, the host ticks every 5 minutes up to 8 repositories,
 every 10 up to 16, every 15 up to 24, and so on.
 
@@ -1974,6 +2017,14 @@ whose body has `Fixes-main: <failed sha>` until each failed job has passed there
 A job whose machine GitHub lost, or never gave it, does not count either, on GitHub's own annotation of that job.
 The coordinator's tick starts such a job of the newest run again, once; lost a second time it is said as never
 tested. A run with another failed job stays red and is left alone.
+Such a machine is noticed while the job still counts as running, for every watched open PR and every default branch: a
+step more than 2 minutes past its own `timeout-minutes` has nobody left to end it. The tick then tells the PR's agent
+and its lead, or for a default branch the root and the leads, once for each attempt. In a repository with a `[merge]
+gate` it also starts that job again, once for each job and commit: on the default branch, and for a PR an agent of the
+fleet holds, never a person's. GitHub starts no job of a run that still goes on, so the tick ends the run first, and
+only when no other job of it works or waits. Everywhere else, and when it is lost a second time, the tell has the
+commands to do it by hand. A step without a `timeout-minutes` that the workflow file says plainly is not judged,
+so give each step one.
 When every failed job ran on a Mac, the PRs behind it do not wait for one: once a PR with that `Fixes-main` line has
 merged and Linux is green with it, merges go on while the Mac proves it. A job that fails again with the mend in holds
 them until it passes, however many mends follow.
@@ -3322,7 +3373,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `pr` | Open a pull request, or comment on one, on a OneDev server. On GitHub use `gh` |
 | `dep` | Dependencies between tasks: <task> is blocked by <on> |
 | `block` | Raise a blocker on a task. Prints the blocker id |
-| `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. An agent program on a tmux server of your own (socket and its working directory in your scratch, the server started by you, nobody attached, no fleet agent's conversation) is your trial and may be ended. A refusal kills nothing and is logged |
+| `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. An agent program on a tmux server of your own (socket and its working directory in your scratch, the server started by you, nobody attached, no fleet agent's conversation) is your trial and may be ended; one whose conversation cannot be told is refused. Look first which conversation runs in its pane; only when it is none of the fleet's, and only as the one who started that tmux server: `tmux -S <full path of its socket> kill-server`, never without `-S`; otherwise ask your lead. A multiplexer server (tmux, screen and their like) is spared, and so is what runs in one without your mark: only a test server of your own, its socket in your scratch and nobody attached, may be ended. A refusal kills nothing and is logged |
 | `keep` | Declare a process on this host intentional: it — and each descendant of it, whatever the descendant's working directory — gets no ORPHAN verdict or kill suggestion while the keep holds — until `--until` passes, the process exits, the owning agent retires, or, with no `--until` set, the owner stays down past a restart's length. Only the agent whose assigned worktree it runs in, or its lead, may keep it. A process no worktree owns is kept for `--for` — default: the caller — and only the named agent itself, a domain-lead or the root-coordinator may write that keep. The keeper may be an agent of another host (a job it started here over ssh), given a token here that may post as it. `proc`, `ps` and `doctor` show it kept, with `--why` |
 | `hand-over` | Hand a folder of your own scratch to the fleet: this computer's host removes it, build output you are done with. It goes only when the folder is inside the scratch of the agent whose pane you run in (its folder of the fleet's, or the scratchpad of the Claude session that runs there), is a cargo target or Xcode derived data by what is in it, holds no git repository and no file of a secret's name, and no process has it open or works in it. Otherwise it stays, and the answer says why |
 | `run` | Run a command detached, in its own process group, recorded as this agent's job: the `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the group id; its start time pins the record against pid reuse) attribute it and its whole subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers it, and your retire stops the group. For long jobs — dev stacks, release gates — that must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log. With `--heavy` and no `--detach` the command waits on the machine's heavy-job queue, then runs in the foreground with inherited stdio and its exit code |
@@ -3339,7 +3390,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only. `--role` and `--estimate` pick the model where `[classes]` is set |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
-| `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback; a domain lead whose profile has none keeps its own), then close the replaced agent's pane and workspace. `--dry-run` only says what it would do |
+| `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback; a domain lead whose profile has none keeps its own), then close the replaced agent's pane and workspace, not while its prompt line holds unsent text. `--dry-run` only says what it would do |
 | `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says stash (a patch first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>`. Its lead needs none for an agent that the cleanup would take as it is |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `worktree` | Say whose a worktree is, when the fleet has no record of it (`claim`) |

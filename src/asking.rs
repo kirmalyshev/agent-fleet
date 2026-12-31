@@ -162,6 +162,7 @@ mod tests {
                 secs,
                 A,
                 Known::BlockerRaised(crate::event::BlockerRaised {
+                    agent: None,
                     what: "the person's answers".into(),
                     owner: None,
                     unblocks_when: None,

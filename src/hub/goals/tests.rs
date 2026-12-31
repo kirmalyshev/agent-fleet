@@ -390,6 +390,7 @@ impl Log {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
         });
         self.say(LEAD, ask, Some(task));
     }

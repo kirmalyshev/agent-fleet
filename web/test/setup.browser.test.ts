@@ -6,7 +6,7 @@ import {polled, soon} from './clock.ts';
 import {fakeHub, overflow} from './harness.ts';
 
 const REPO = 'acme/storefront-checkout-and-payments-service';
-const WARN = /The coordinator starts one of your agents/;
+const WARN = /An agent can now set up/;
 const served = (more: object = {}) => ({repo: REPO, hosts: ['studio', 'mini'], agent: null as string | null, waits: null as string | null, ...more});
 const withHub = () => ({...rest(), given: {coordinator: 'agent:studio/fleet/lead' as string | null, sent: [] as object[], repos: [served()]}});
 let data = withHub();
@@ -39,7 +39,7 @@ test('the first press only asks, a double click or a held Enter sends nothing, a
     await button(tab, 'Set up cleanup…').click();
     await tab.getByText(WARN).waitFor();
     assert.equal(await tab.evaluate(() => document.activeElement?.textContent), 'Cancel');
-    await button(tab, 'Start it').focus();
+    await button(tab, 'Yes, set it up').focus();
     await tab.keyboard.down('Enter');
     await tab.keyboard.down('Enter');
     await tab.keyboard.up('Enter');
@@ -48,7 +48,7 @@ test('the first press only asks, a double click or a held Enter sends nothing, a
     await button(tab, 'Set up cleanup…').dblclick();
     assert.equal(sent.length, 0, 'the second click of a double one');
     await tab.clock.runFor(1000);
-    await button(tab, 'Start it').click();
+    await button(tab, 'Yes, set it up').click();
     await tab.getByText('Cleanup scripts: with the coordinator').waitFor();
     assert.equal(sent.length, 1);
     assert.equal(sent[0].text, cleanupTask(REPO, 'studio'));
@@ -60,7 +60,7 @@ test('a refused press says why and is sent again under the same id', () =>
     const sent = await tasks(tab, () => (refused ? {status: 409, json: {error: 'no coordinator is up'}} : {status: 200, json: {id: 'm1'}}));
     await button(tab, 'Set up cleanup…').click();
     await tab.clock.runFor(1000);
-    await button(tab, 'Start it').click();
+    await button(tab, 'Yes, set it up').click();
     await tab.getByText('Not sent: no coordinator is up').waitFor();
     refused = false;
     await button(tab, 'Try again').click();
@@ -110,7 +110,7 @@ test('a refusal stays while another repository has its agent, and under a filter
     await tab.route('**/board/task', route => route.fulfill({status: 409, json: {error: 'refused by the hub'}}));
     await button(tab, 'Set up cleanup…').click();
     await tab.clock.runFor(1000);
-    await button(tab, 'Start it').click();
+    await button(tab, 'Yes, set it up').click();
     await tab.getByText('Not sent: refused by the hub').waitFor();
     // Past a poll asked after the refusal.
     await polled(tab);
@@ -155,11 +155,11 @@ test('on a phone the buttons are 44 px high and nothing runs off the side', () =
     assert.equal(cut, false, 'the label is whole');
     await button(tab, 'Set up cleanup…').tap();
     await tab.getByText(WARN).waitFor();
-    for (const name of ['Start it', 'Cancel']) assert.ok((await button(tab, name).boundingBox())!.height >= 44, name);
+    for (const name of ['Yes, set it up', 'Cancel']) assert.ok((await button(tab, name).boundingBox())!.height >= 44, name);
     assert.deepEqual(await overflow(tab), []);
   }));
 
-test('an open question is still there after a reload, takes no focus, and Start it sends the task', () =>
+test('an open question is still there after a reload, takes no focus, and the yes sends the task', () =>
   open('#tab=hosts&token=good', {}, async tab => {
     const sent = await tasks(tab);
     await button(tab, 'Set up cleanup…').click();
@@ -168,7 +168,7 @@ test('an open question is still there after a reload, takes no focus, and Start 
     await tab.reload();
     await tab.getByText(WARN).waitFor();
     assert.notEqual(await tab.evaluate(() => document.activeElement?.textContent), 'Cancel');
-    await button(tab, 'Start it').click();
+    await button(tab, 'Yes, set it up').click();
     await tab.getByText('Cleanup scripts: with the coordinator').waitFor();
     assert.equal(sent.length, 1);
     assert.equal(sent[0].text, cleanupTask(REPO, 'studio'));
