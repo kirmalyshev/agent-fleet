@@ -12,17 +12,18 @@ const ROWS = Array.from({length: 21}, (_, y) => (y % 2 ? '10'.repeat(11) : '01'.
 const OLD = {name: 'old tablet', paired_at: '2026-01-01T00:00:00Z'};
 
 /** `held` keeps a read of the phones waiting. */
-type Phones = {devices: {name: string; paired_at: string}[]; pair: {status: number; json: unknown}; off: number; asked: string[]; held?: Promise<void>};
+type Phones = {devices: {name: string; paired_at: string}[]; pair: {status: number; json: unknown}; off: number; asked: string[]; answered: number; held?: Promise<void>};
 
 /** Answers the hub's three phone addresses, and counts the codes asked for. */
 async function phones(page: Page): Promise<Phones> {
-  const hub: Phones = {devices: [OLD], pair: {status: 200, json: {link: LINK, minutes: 10, qr: ROWS}}, off: 0, asked: []};
+  const hub: Phones = {devices: [OLD], pair: {status: 200, json: {link: LINK, minutes: 10, qr: ROWS}}, off: 0, asked: [], answered: 0};
   await page.route('**/phones/**', async route => {
     const path = new URL(route.request().url()).pathname;
     hub.asked.push(path);
     if (path === '/phones/pair') return route.fulfill(hub.pair);
     await hub.held;
-    return route.fulfill(hub.off ? {status: hub.off, json: {error: 'no'}} : {json: {devices: hub.devices}});
+    await route.fulfill(hub.off ? {status: hub.off, json: {error: 'no'}} : {json: {devices: hub.devices}});
+    hub.answered += 1;
   });
   return hub;
 }
@@ -80,12 +81,17 @@ test('a phone that took the code in its last seconds is still named', () =>
     const made = await phones(page);
     // Over at an odd second, between two of the reads made every two.
     made.pair = {status: 200, json: {link: LINK, minutes: 0.75, qr: ROWS}};
+    await page.getByText('Connect a phone').first().waitFor();
+    // From here the page's time moves by the test alone.
+    await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1000);
     await press(page);
     await code(page).waitFor();
     await page.clock.runFor(44_500);
-    await page.waitForTimeout(200);
+    // The read before the press and one every two seconds: none is left on its way to see the phone.
+    for (let i = 0; made.answered < 23 && i < 200; i++) await page.waitForTimeout(50);
+    assert.equal(made.answered, 23);
     made.devices = [OLD, {name: 'pocket phone', paired_at: '2026-02-01T00:00:00Z'}];
-    await page.clock.runFor(800);
+    await page.clock.runFor(500);
     await dialog(page).getByText('“pocket phone” is paired.').waitFor();
   }));
 
