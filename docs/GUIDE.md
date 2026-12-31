@@ -1592,13 +1592,14 @@ coordinator is up it tells the leads on that machine too.
 | Disk, critical | under 2 GB is free | |
 | Load | over 3 a core for 15 minutes | under 2 a core |
 
-Of more than 40 GB of memory these shares are taken as of 40 GB. On a small disk the four lines are at
-most 2, 5, 10 and 15% of it. One shortage is one message, one more if it becomes critical, and one
-when it is over (`MACHINE SHORT`, `MACHINE CRITICAL`, `MACHINE OK`). It has the numbers and the five
-biggest programs by name, also those that are not the fleet's, and how much of them is; a process that
-could be read only in part is counted as such. For a full disk it has what fills it by kind, and what
-the host freed itself; that nothing more can be freed is told once, by this message or by the sweep's
-own `DECIDE disk floor`. The host stops nothing for it.
+Of more than 40 GB of memory these shares are taken as of 40 GB. On a small disk the four lines are
+at most 2, 5, 10 and 15% of it. The disk is the one the worktrees are on: a home or data folder on
+another disk is not watched there. One shortage is one message, one more if it becomes critical (and
+again if it becomes so after six hours of not being it), and one when it is over (`MACHINE SHORT`,
+`MACHINE CRITICAL`, `MACHINE OK`). It has the numbers and the five biggest programs by name, also
+those that are not the fleet's, and how much of them is; a process that could be read only in part
+is counted as such. For a full disk it has what fills it by kind, and what the host freed itself;
+what the host kept and why is in the sweep's own `DECIDE disk floor`. The host stops nothing for it.
 
 What was told stands in `machine-watch.json` in the host's data folder, so a restart rings nothing
 twice. `machine-watch.log` beside it has one line of numbers every 5 minutes, for two weeks at most

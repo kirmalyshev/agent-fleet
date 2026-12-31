@@ -169,8 +169,8 @@ pub(super) fn by_disk(disk: Option<&DiskReport>, now: DateTime<Utc>) -> String {
     )
 }
 
-/// In every sentence that the host can free nothing more.
-pub(super) const NOTHING_MORE: &str = "it may delete";
+/// Where somebody finds what they have to decide on. The sweep's card is sent once a day.
+const LIST: &str = "what it kept and why is in its `DECIDE disk floor` message of today";
 
 /// What the host itself did about a full disk: nobody is to be asked for what it can do.
 pub(super) fn freed(f: Freeing) -> String {
@@ -179,12 +179,12 @@ pub(super) fn freed(f: Freeing) -> String {
     match (f.done, f.began) {
         (Some(done), _) if f.freed == 0 => {
             format!(
-                " The host looked at {} and found nothing {NOTHING_MORE}.",
+                " The host looked at {} and found nothing it may delete; {LIST}.",
                 at(done)
             )
         }
         (Some(done), _) => format!(
-            " The host freed {} and at {} found nothing more {NOTHING_MORE}.",
+            " The host freed {} and at {} found nothing more it may delete; {LIST}.",
             gb(f.freed),
             at(done)
         ),

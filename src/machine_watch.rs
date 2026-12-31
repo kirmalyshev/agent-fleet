@@ -69,6 +69,9 @@ const AHEAD: f64 = 20.0;
 /// freed all day is one shortage: with an hour, a day of the replay had five.
 const OVER: i64 = 60;
 const DISK_OVER: i64 = 180;
+/// A machine that was out of `Critical` for this many hours rings anew when it is critical again,
+/// though the episode never ended: one of memory stood open for 71 hours in the replay.
+const ANEW: i64 = 6;
 /// No look for this many minutes: the machine slept or the host was stopped. Waits begin anew.
 const AWAY: i64 = 5;
 /// What was told, in the host's data dir: a restart rings nothing twice and forgets no end. An
@@ -173,14 +176,18 @@ pub(crate) enum News {
     Over,
 }
 
-/// The worst that was told of an episode: it only grows until the episode is over.
+/// The worst that was told of an episode. It grows until the episode is over, but for a
+/// `Critical` that was left `ANEW` ago: that one is told again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Told {
     #[default]
     Nothing,
     Short,
-    Critical,
+    Critical {
+        /// When it was left; while it lasts, when it was told.
+        left: DateTime<Utc>,
+    },
 }
 
 /// Where an episode stands, with what belongs to that place alone.
@@ -269,10 +276,16 @@ impl Episode {
         } else if *self == Episode::Building {
             self.go(Episode::Calm);
         }
-        let told = self.told();
+        let told = match self.told() {
+            Told::Critical { .. } if self.phase() == Phase::Critical => {
+                Told::Critical { left: now }
+            }
+            Told::Critical { left } if now - left >= Duration::hours(ANEW) => Told::Short,
+            told => told,
+        };
         if signs.critical {
             self.go(Episode::Critical { told });
-        } else if signs.short || *self == (Episode::Critical { told }) && !signs.well {
+        } else if signs.short || self.phase() == Phase::Critical && !signs.well {
             self.go(Episode::Short { told });
         } else if signs.well {
             self.go(Episode::Easing { since: now, told });
@@ -281,7 +294,7 @@ impl Episode {
             *since = now;
         }
         match *self {
-            Episode::Critical { told } if told < Told::Critical => Some(News::Critical),
+            Episode::Critical { told } if told <= Told::Short => Some(News::Critical),
             Episode::Short { told } if told < Told::Short => Some(News::Short),
             Episode::Easing { since, told } if now - since >= Duration::minutes(over) => {
                 if told > Told::Nothing {
@@ -451,13 +464,13 @@ impl Watch {
 
     /// What became of a message: only one that went out moves the episode.
     pub(crate) fn told(&mut self, what: What, news: News, sent: bool) {
-        if !sent {
+        let Some(now) = self.seen.back().map(|s| s.look.at).filter(|_| sent) else {
             return;
-        }
+        };
         let episode = self.at(what);
         match news {
             News::Short => episode.tell(Told::Short),
-            News::Critical => episode.tell(Told::Critical),
+            News::Critical => episode.tell(Told::Critical { left: now }),
             News::Over => episode.go(Episode::Calm),
         }
     }

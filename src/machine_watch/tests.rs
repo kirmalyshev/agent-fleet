@@ -143,6 +143,29 @@ fn a_shortage_that_becomes_critical_rings_once_more_and_never_a_third_time() {
     assert_eq!(news, [(1, What::Memory, News::Critical)]);
 }
 
+/// An episode can stand open for days: a second emergency in it is not silent.
+#[test]
+fn critical_counts_anew_once_the_machine_was_out_of_it_for_six_hours() {
+    let critical = |m| Look {
+        memory_free: Some(2 * GIB),
+        ..deep_in_swap(m)
+    };
+    for (again, rings) in [(400, 2), (478, 2), (479, 3), (3000, 3)] {
+        let mut w = Watch::default();
+        let news = run(&mut w, 0, again + 10, |m| match m {
+            100..=119 => critical(m),
+            _ if m >= again => critical(m),
+            _ => deep_in_swap(m),
+        });
+        let what: Vec<_> = news.iter().map(|n| n.2).collect();
+        let want = [News::Short, News::Critical, News::Critical];
+        assert_eq!(what, want[..rings], "{again}: {news:?}");
+    }
+    // One that goes on for longer is still one.
+    let news = run(&mut Watch::default(), 0, 1000, critical);
+    assert_eq!(news, [(1, What::Memory, News::Critical)]);
+}
+
 /// Every line is reached on a small machine, from both sides, and a calm one is silent.
 #[test]
 fn small_machines_and_those_with_no_swap_ring_and_end() {
@@ -491,7 +514,7 @@ fn a_full_disk_is_said_by_kind_with_what_the_host_freed() {
         ..f
     };
     assert!(
-        freed(done).contains("found nothing it may delete"),
+        freed(done).contains("found nothing it may delete; what it kept"),
         "{}",
         freed(done)
     );
@@ -528,6 +551,21 @@ fn a_name_carries_no_title_and_no_folder() {
     assert_eq!(plain("tmux: server"), "tmux");
     assert_eq!(plain("Web Content"), "Web Content");
     assert_eq!(plain(""), "?");
+}
+
+/// The host ends, and takes its update, also while a reading never comes back.
+#[test]
+fn a_reading_that_never_comes_back_does_not_hold_the_end_of_the_host() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let read = runtime.block_on(async {
+        let mut r = Reader::new("test", std::time::Duration::from_millis(100));
+        r.read(|| std::thread::sleep(std::time::Duration::from_secs(60)))
+            .await
+    });
+    assert_eq!(read, None);
+    let began = std::time::Instant::now();
+    drop(runtime);
+    assert!(began.elapsed().as_secs() < 10, "{:?}", began.elapsed());
 }
 
 /// A look that hangs or panics is lost alone.

@@ -460,8 +460,8 @@ struct SweepJob {
     free_before: Vec<(PathBuf, u64, u64)>,
 }
 
-/// What the sweep and the machine watch (#3161) know of each other's word on a full disk: that
-/// nothing more can be freed is told once, by the sweep's card or by the ring.
+/// What the machine watch (#3161) knows of the sweep of a full disk. That nothing more can be
+/// freed is the sweep's card to say, with the list of what it kept: a ring only refers to it.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Freeing {
     /// Since when this host frees space on the worktrees' disk, without having had room since.
@@ -472,8 +472,6 @@ pub(crate) struct Freeing {
     pub done: Option<chrono::DateTime<Utc>>,
     /// When the sweep's card said so.
     pub said: Option<chrono::DateTime<Utc>>,
-    /// A ring said so.
-    pub rung: bool,
 }
 
 impl Freeing {
@@ -492,13 +490,8 @@ impl Host {
         *self.freeing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The machine watch told that nothing more can be freed.
-    pub(crate) fn disk_rung(&self) {
-        self.freeing.lock().unwrap_or_else(|e| e.into_inner()).rung = true;
-    }
-
     /// The one card of filesystems that are `still` short (#577): the key it was sent under.
-    /// The machine watch (#3161) and this card do not both speak of one shortage.
+    /// The machine watch (#3161) hears of it: a ring that comes later does not repeat it.
     async fn tell_floor(
         &self,
         still: &[String],
@@ -512,12 +505,11 @@ impl Host {
             .collect();
         let day = Utc::now().format("%Y-%m-%d");
         let key = format!("floor card {day} {}", roots.join(" "));
-        let here = roots.iter().any(|r| self.only_watched_disk(&[r]));
+        let here = roots.iter().any(|r| self.is_watched_disk(r));
         if here {
             self.freeing.lock().unwrap_or_else(|e| e.into_inner()).done = Some(Utc::now());
         }
-        // A ring said it of this disk already: what was kept stands in `sweep-last.json`.
-        if told.contains(&key) || self.freeing().rung && self.only_watched_disk(&roots) {
+        if told.contains(&key) {
             return None;
         }
         let to = crate::event::COORDINATOR.into();
@@ -530,11 +522,11 @@ impl Host {
         Some(key)
     }
 
-    /// Whether the filesystems of `roots` are all the one the machine watch looks at.
-    fn only_watched_disk(&self, roots: &[&str]) -> bool {
+    /// Whether `root` is on the filesystem the machine watch looks at.
+    fn is_watched_disk(&self, root: &str) -> bool {
         let of = |p: &Path| (self.fs)(p).map(|(device, ..)| device);
         let watched = of(&self.worktree_volume());
-        watched.is_some() && roots.iter().all(|r| of(Path::new(r)) == watched)
+        watched.is_some() && of(Path::new(root)) == watched
     }
 }
 
@@ -2468,24 +2460,19 @@ mod tests {
         assert!(spool.contains("Biggest programs"), "{spool}");
     }
 
-    /// #3161, #577: of one full disk the coordinator hears from the machine watch or from the
-    /// sweep that nothing more can be freed, never from both; another disk's card is not held back.
+    /// #3161, #577: the card with what was kept goes out whether or not the watch rang before,
+    /// and the watch hears of the one about its own disk.
     #[tokio::test]
-    async fn a_full_disk_is_told_by_the_sweep_or_by_the_machine_watch() {
+    async fn the_sweeps_card_goes_out_and_the_machine_watch_hears_of_its_own_disk() {
         fn two_disks(p: &Path) -> Option<(u64, u64, u64)> {
             let other = p.starts_with("/elsewhere");
             Some((1 + u64::from(other), 1_000_000_000, 500_000_000_000))
         }
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = crate::host::tests::fake_host_fs(
-            dir.path(),
-            "idle",
-            "claude",
-            ("", false),
-            None,
-            two_disks,
-        )
-        .await;
+        let nobody = ("", false);
+        let (host, _fake, _) =
+            crate::host::tests::fake_host_fs(dir.path(), "idle", "claude", nobody, None, two_disks)
+                .await;
         let cards = || {
             let spool = std::fs::read_to_string(dir.path().join("spool.jsonl"));
             spool
@@ -2498,21 +2485,19 @@ mod tests {
             ["/elsewhere: 1.0 GB free".into()],
         );
         let nothing = HashSet::new();
-
-        host.disk_rung();
-        assert_eq!(host.tell_floor(&here, &[], &nothing).await, None);
-        assert_eq!((cards(), host.freeing().said), (0, None), "a ring said it");
-        assert!(host.freeing().done.is_some());
         assert!(host.tell_floor(&there, &[], &nothing).await.is_some());
-        assert_eq!((cards(), host.freeing().said), (1, None), "another disk");
-
-        // A ring that could not say it yet: the card goes out after it.
-        *host.freeing.lock().unwrap() = Freeing::default();
+        let f = host.freeing();
+        assert_eq!((cards(), f.done, f.said), (1, None, None), "another disk");
         let key = host.tell_floor(&here, &[], &nothing).await.unwrap();
         assert_eq!(cards(), 2);
-        assert!(host.freeing().said.is_some(), "so the watch stays silent");
+        assert!(host.freeing().said.is_some());
+        // Once a day; that nothing more can be freed is still known.
+        *host.freeing.lock().unwrap() = Freeing::default();
         let told = HashSet::from([key]);
-        assert_eq!(host.tell_floor(&here, &[], &told).await, None, "once a day");
+        assert_eq!(host.tell_floor(&here, &[], &told).await, None);
+        let f = host.freeing();
+        assert_eq!((cards(), f.said), (2, None));
+        assert!(f.done.is_some());
 
         // Room again: the next shortage is a new one.
         let mut f = host.freeing();
@@ -2524,7 +2509,7 @@ mod tests {
             "the first sweep counts"
         );
         f.sweep(false, Utc::now());
-        assert_eq!((f.began, f.said, f.done, f.rung), (None, None, None, false));
+        assert_eq!((f.began, f.said, f.done), (None, None, None));
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot;
 
 use super::{Look, News, Watch, What, ring};
 use crate::event::{COORDINATOR, Level, MachineStats, TellKind};
@@ -19,7 +19,7 @@ const LOOK: Duration = Duration::from_secs(30);
 const LIMIT: Duration = Duration::from_secs(20);
 /// A reading that failed is stood in for by the one before for this long.
 const STANDS: chrono::Duration = chrono::Duration::minutes(3);
-/// Readings of one kind that hang at a time; with so many no further one is begun.
+/// Those of one kind that hang at a time; with so many no further one is begun.
 const HANGING: usize = 3;
 
 /// #3161: the numbers behind the rules, for whoever checks these. In the host's data dir and
@@ -31,12 +31,13 @@ const NOTE_EVERY: chrono::Duration = chrono::Duration::minutes(5);
 /// Two weeks of them.
 pub(super) const NOTES_KEPT: usize = 14 * 24 * 12;
 
-/// Reads something that blocks, off the runtime and with a limit. A reading that hangs or
-/// panics is lost alone: the next one is begun beside it.
+/// Does something that blocks, with a limit. What hangs or panics is lost alone: the next one is
+/// begun beside it. A thread of its own and not one of the runtime's, which would wait for it
+/// when the host ends.
 pub(super) struct Reader<T> {
     of: &'static str,
     limit: Duration,
-    hanging: Vec<JoinHandle<T>>,
+    hanging: Vec<oneshot::Receiver<T>>,
 }
 
 impl<T: Send + 'static> Reader<T> {
@@ -49,27 +50,28 @@ impl<T: Send + 'static> Reader<T> {
     }
 
     pub(super) async fn read(&mut self, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-        self.hanging.retain(|h| !h.is_finished());
+        self.hanging
+            .retain_mut(|h| matches!(h.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
         if self.hanging.len() >= HANGING {
             return None;
         }
-        let mut reading = tokio::task::spawn_blocking(f);
-        match tokio::time::timeout(self.limit, &mut reading).await {
-            Ok(Ok(read)) => Some(read),
-            Ok(Err(e)) => {
-                eprintln!("agent-fleet host: machine watch: {}: {e}", self.of);
-                None
-            }
-            Err(_) => {
-                eprintln!(
-                    "agent-fleet host: machine watch: {} not read within {} s",
-                    self.of,
-                    self.limit.as_secs()
-                );
-                self.hanging.push(reading);
-                None
-            }
-        }
+        let (answer, mut reading) = oneshot::channel();
+        let begun = std::thread::Builder::new()
+            .name("machine-watch".into())
+            .spawn(move || answer.send(f()).is_ok());
+        let why = match begun {
+            Err(e) => e.to_string(),
+            Ok(_) => match tokio::time::timeout(self.limit, &mut reading).await {
+                Ok(Ok(read)) => return Some(read),
+                Ok(Err(_)) => "it panicked".into(),
+                Err(_) => {
+                    self.hanging.push(reading);
+                    format!("not done within {} s", self.limit.as_secs())
+                }
+            },
+        };
+        eprintln!("agent-fleet host: machine watch: {}: {why}", self.of);
+        None
     }
 }
 
@@ -171,6 +173,7 @@ pub(crate) async fn watch_loop(host: Arc<Host>) {
     let mut machine = Reader::new("memory and load", LIMIT);
     let mut disk = Reader::new("the disk", LIMIT);
     let mut users = Reader::new("the biggest programs", LIMIT);
+    let mut files = Reader::new("its own files", LIMIT);
     let (mut machine_was, mut disk_was) = (Last(None), Last(None));
     // Who held the most when the shortage began to build, in case nobody can be read later.
     let mut early: Option<String> = None;
@@ -207,7 +210,7 @@ pub(crate) async fn watch_loop(host: Arc<Host>) {
                     ..look
                 },
             );
-            let _ = tokio::task::spawn_blocking(move || note(&at, &line)).await;
+            files.read(move || note(&at, &line)).await;
             worst = MemoryWord::Silent;
         }
 
@@ -240,7 +243,7 @@ pub(crate) async fn watch_loop(host: Arc<Host>) {
         if watch.states() != before {
             let saved = watch.save_later();
             let at = dir.clone();
-            let _ = tokio::task::spawn_blocking(move || saved.save(&at)).await;
+            files.read(move || saved.save(&at)).await;
         }
     }
 }
@@ -299,16 +302,11 @@ async fn serve(
         News::Over => "INFO",
         _ => TellKind::HighLoad.wire(),
     };
-    // As the words above had it; a sweep that ends meanwhile sends its card.
-    let done = what == What::Disk && news != News::Over && biggest.contains(ring::NOTHING_MORE);
     let mut sent = false;
     for to in receivers(state, &host.cfg.host) {
         sent |= host
             .tell_ref(to, kind, &format!("machine:{}", what.name()), text.clone())
             .await;
-    }
-    if sent && done {
-        host.disk_rung();
     }
     watch.told(what, news, sent);
 }
