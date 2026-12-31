@@ -873,9 +873,7 @@ pub fn due(
         }
         let name = short(id);
         // Its lead keeps it at rest on purpose (#2576) and needs no ring about its own word.
-        if s.kept(id)
-            .is_some_and(|(_, b)| b.wake_at.is_none_or(|w| now < w))
-        {
+        if s.kept(id).is_some_and(|(_, b)| now < b.quiet_until()) {
             continue;
         }
         // With the moment the hold was set, never an age: the text must not change by itself,
@@ -3459,7 +3457,13 @@ mod tests {
         );
         kept.wake_at = None;
         s.blockers.insert("k1".into(), kept);
-        assert!(acts(&s, 10_000, Config::default()).is_empty());
+        let week = 7 * 24 * 60;
+        assert!(acts(&s, week - 1, Config::default()).is_empty());
+        let late = acts(&s, week, Config::default());
+        assert!(
+            matches!(&late[..], [(_, Act::Ring { kind: "HELD", .. })]),
+            "a forgotten word hides nobody for ever: {late:?}"
+        );
     }
 
     /// #1069: a BLOCKED question the lead has answered (it told the agent since) is no hold:

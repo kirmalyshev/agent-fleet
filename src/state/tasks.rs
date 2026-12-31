@@ -601,6 +601,17 @@ pub struct Blocker {
     pub since: DateTime<Utc>,
 }
 
+/// How long the word that an agent rests on purpose keeps its lead's rings away when it names no
+/// time (#2576): a forgotten one must not hide an idle agent for ever.
+const KEPT_FOR: chrono::Duration = chrono::Duration::days(7);
+
+impl Blocker {
+    /// Until when nobody is rung about the agent it keeps at rest.
+    pub(crate) fn quiet_until(&self) -> DateTime<Utc> {
+        self.wake_at.unwrap_or(self.since + KEPT_FOR)
+    }
+}
+
 /// How long after a declared wait the agent may still be seen working before the wait counts as
 /// over: the turn that raised it is still ending.
 const WAIT_GRACE: chrono::Duration = chrono::Duration::minutes(2);
