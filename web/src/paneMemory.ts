@@ -18,14 +18,21 @@ export const MOST_TEXT = 100_000;
 /**
  * `off`: this hub remembers nothing, and the page types as before. `away`: kept, with no socket to
  * type on. `naming`: the name is said and not answered. `open`: what is typed goes at once.
+ * `shut`: as `away`, but something was given up or refused. What is typed after it is not kept, or
+ * "delete it" would go without the "do not" before it. `full`: the same on an open socket, where too
+ * much has no answer yet.
  * `stopped`: nothing is typed under this name again, and the next socket starts as `off`.
  */
-export type Mode = 'off' | 'away' | 'naming' | 'open' | 'stopped';
+export type Mode = 'off' | 'away' | 'naming' | 'open' | 'shut' | 'full' | 'stopped';
 export const MODES: Record<Mode, Mode[]> = {
   off: ['away'],
-  away: ['naming', 'off', 'stopped'],
-  naming: ['open', 'away', 'off', 'stopped'],
-  open: ['away', 'stopped'],
+  away: ['naming', 'shut', 'off', 'stopped'],
+  naming: ['open', 'away', 'shut', 'off', 'stopped'],
+  open: ['full', 'away', 'stopped'],
+  // Out only once the page is named on a socket: not by a try that fails, nor by a new terminal.
+  shut: ['open', 'off', 'stopped'],
+  // Out once all has its end, or with its socket.
+  full: ['open', 'shut', 'stopped'],
   stopped: ['off'],
 };
 
@@ -94,7 +101,8 @@ export function paneMemory() {
     mode = next;
     return true;
   };
-  const isWaiting = () => queue.length > 0 && mode !== 'open';
+  const isOn = () => mode === 'open' || mode === 'full';
+  const isWaiting = () => queue.length > 0 && !isOn();
   const step = (part: Partial<Step> = {}): Step => {
     const was = waiting.has(self);
     if (was !== isWaiting()) {
@@ -146,7 +154,7 @@ export function paneMemory() {
   };
 
   const introduce = (): object[] => {
-    if (!remembers || !hasBeat || isNamed || !beat || !move('naming')) return [];
+    if (!remembers || !hasBeat || isNamed || !beat || !(mode === 'shut' || move('naming'))) return [];
     isNamed = true;
     namedAt = Date.now();
     const first = queue[0]?.n;
@@ -168,12 +176,14 @@ export function paneMemory() {
     mode: () => mode,
     /** What is typed is kept until it has its end, also with no socket. */
     isKeeping: () => mode !== 'off' && mode !== 'stopped',
+    /** What is typed now is kept: nothing before it was given up. */
+    isTaking: () => mode === 'away' || mode === 'naming' || mode === 'open',
     /** Something is kept back. */
     isWaiting,
     /** Until the oldest of what is kept back is given up. */
     left: () => (isWaiting() ? Math.max(0, HOLDS_MS - since(queue[0].pressed)) : null),
     /** Since when an answer is waited for on this socket. */
-    askedAt: () => (mode === 'naming' ? namedAt : mode === 'open' ? (queue[0]?.sentAt ?? null) : null),
+    askedAt: () => (isOn() ? (queue[0]?.sentAt ?? null) : isNamed && (mode === 'naming' || mode === 'shut') ? namedAt : null),
     hasMessage: () => queue.some(e => e.settle),
 
     remembers() {
@@ -190,7 +200,7 @@ export function paneMemory() {
     /** The socket's first frame: by then its hub has said whether it remembers. */
     drawn: () => (remembers ? step() : forget()),
     named({on, known}: {on: boolean; known: boolean}) {
-      if (mode !== 'naming') return step();
+      if (mode !== 'naming' && !(mode === 'shut' && isNamed)) return step();
       if (!on) return forget();
       move('open');
       refusals = known ? 0 : null;
@@ -198,10 +208,14 @@ export function paneMemory() {
       const ended = isOld() || (!known && queue[0]?.n !== undefined) ? giveUp() : {};
       return step({...ended, say: flow()});
     },
-    /** `null`: it is refused, as too much is kept already. */
+    /** `null`: it is refused, as too much is kept already or something before it did not go. */
     press(input: Input, name: string | undefined, settle: Settle | undefined, isLive: boolean): Step | null {
+      if (mode === 'shut' || mode === 'full') return null;
       const isFull = mode !== 'open' && queue.reduce((sum, e) => sum + sizeOf(e.input), sizeOf(input)) > MOST_TEXT;
-      if (queue.length >= MOST || isFull) return null;
+      if (queue.length >= MOST || isFull) {
+        move(mode === 'open' ? 'full' : 'shut');
+        return null;
+      }
       queue.push({input, name, settle, pressed: now(), beat: beat?.at, after: beat ? since(beat.came) : 0, kept: mode !== 'open' || (!!gap && !gap.isSaid), isCut: !isLive});
       return step({say: flow()});
     },
@@ -210,6 +224,7 @@ export function paneMemory() {
       queue = queue.filter(e => e.n === undefined || e.n > n);
       if (gap && n > gap.upTo) gap = null;
       if (refusals !== null && done.length) refusals = 0;
+      if (mode === 'full' && !queue.length) move('open');
       return step({ends: done.map(entry => ({entry, outcome: {how: 'typed'}})), say: flow()});
     },
     /** `isStale`: the name was stopped while the page was away, so it needs a new one and a new socket. */
@@ -243,11 +258,13 @@ export function paneMemory() {
         move('stopped');
         renew();
       }
+      if (mode === 'full' && !queue.length) move('open');
       return {...step({...done, say: flow()}), isStale};
     },
     /** The program ends: all up to `n` is settled, and nothing after it was typed or will be. */
     last(n: number) {
-      if ((mode !== 'open' && mode !== 'naming') || !move('away')) return step();
+      if (!isNamed || !['naming', 'open', 'full', 'shut'].includes(mode)) return step();
+      if (mode !== 'shut') move(mode === 'full' ? 'shut' : 'away');
       const done = queue.filter(e => e.n !== undefined && e.n <= n);
       queue = queue.filter(e => e.n === undefined || e.n > n);
       for (const entry of queue) [entry.n, entry.sentAt, entry.kept, entry.isCut] = [undefined, undefined, true, true];
@@ -258,13 +275,20 @@ export function paneMemory() {
     cut() {
       [remembers, isNamed, hasBeat, refusals] = [false, false, false, null];
       if (mode === 'stopped') move('off');
-      else if (mode !== 'off' && mode !== 'away') move('away');
+      else if (mode === 'full') move('shut');
+      else if (mode === 'naming' || mode === 'open') move('away');
       for (const entry of queue) [entry.sentAt, entry.kept, entry.isCut] = [undefined, true, true];
       if (gap) gap.isSaid = false;
       return step();
     },
     /** What is kept back too long is given up, and all behind it. */
-    expire: () => step(isWaiting() && isOld() ? giveUp() : {}),
+    expire() {
+      if (!isWaiting() || !isOld()) return step();
+      move('shut');
+      return step(giveUp());
+    },
+    /** Something typed did not go and was named while there is no live socket. */
+    shut: () => void (!isOn() && move('shut')),
     /** Nothing is typed any more: the pane ended, or typing there was turned off. */
     stop() {
       const all = giveUp();

@@ -119,8 +119,8 @@ function answerNothing({parser}: Terminal) {
   parser.registerCsiHandler({prefix: '?', final: 'h'}, onlyReports);
 }
 
-/** What a pane could not send as its agent was replaced: the pane of the next one says it. */
-let handed: {agent: string; typed: Typed[]} | null = null;
+/** What a pane could not send as its agent was replaced, by agent: the pane of the next one says it. */
+const handed = new Map<string, Typed[]>();
 
 type Props = {
   agent: string;
@@ -242,7 +242,7 @@ export function PaneTerm({agent, life, token, remote, split, about, below, isPho
   const typeIn = (input: Input) => {
     const next = typedInto(held.current, input, uploading());
     // Over a socket that is not there and with no memory, nothing waits: it is said as unsent.
-    if (next.held && linkNow.current !== 'live' && !memory.isKeeping()) return send.current(input);
+    if (next.held && linkNow.current !== 'live' && !memory.isTaking()) return send.current(input);
     keep(next.held);
     return next.send.map(one => send.current(one)).every(Boolean);
   };
@@ -260,6 +260,8 @@ export function PaneTerm({agent, life, token, remote, split, about, below, isPho
     const lost = held.current?.queue;
     if (!lost) return;
     keep(null);
+    // What is typed next would go without it.
+    if (linkNow.current !== 'live') memory.shut();
     addUnsent(lost.map(input => ({input})));
   };
   const discard = (file: Attached) => {
@@ -321,9 +323,10 @@ export function PaneTerm({agent, life, token, remote, split, about, below, isPho
   }, []);
 
   useEffect(() => {
-    if (handed?.agent !== agent) return;
-    addUnsent(handed.typed);
-    handed = null;
+    const typed = handed.get(agent);
+    if (!typed) return;
+    handed.delete(agent);
+    addUnsent(typed);
   }, []);
 
   // The terminal is made anew under the one who types, as when the system turns dark: the new one
@@ -420,7 +423,7 @@ export function PaneTerm({agent, life, token, remote, split, about, below, isPho
         const isLate = Date.now() - cut >= HOLDS_MS;
         cutAt.current = next.state === 'live' ? null : cut;
         // A held Enter waits over a cut as long as what is typed does.
-        if (isLate || (next.state !== 'live' && !memory.isKeeping())) lose();
+        if (isLate || (next.state !== 'live' && !memory.isTaking())) lose();
         if (next.state === 'live') return;
         cutEnds.current = setTimeout(lose, Math.max(0, cut + HOLDS_MS - Date.now()));
         // The next hub says for itself.
@@ -585,8 +588,9 @@ export function PaneTerm({agent, life, token, remote, split, about, below, isPho
       socket.close(isDrawn.current);
       if (!isDrawn.current && unsentNow.current.length) {
         // For one drawn in the same step alone: a pane opened later is not told.
-        const own = (handed = {agent, typed: unsentNow.current});
-        setTimeout(() => handed === own && (handed = null));
+        const typed = unsentNow.current;
+        handed.set(agent, typed);
+        setTimeout(() => handed.get(agent) === typed && handed.delete(agent));
       }
       unfollow();
       hadKeys.current = !!host.current?.contains(document.activeElement);

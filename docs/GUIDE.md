@@ -2355,7 +2355,8 @@ prompt's keys (`1` `2` `3`, the arrows, Enter, Esc) and **Send text anyway**.
 **When the line is cut while you type,** keep typing: the page holds what has no answer and sends it
 once the line is back, each key once and in order, also over an update of the hub. What could not go
 within a minute is not typed later: the page names it under the terminal, and so it does with what
-may have arrived. Look at the pane before you type that again. Closing the tab or leaving the pane
+may have arrived. What you type after that is held no more until the line is back, so that no end of
+a sentence goes without its beginning. Look at the pane before you type it again. Closing the tab or leaving the pane
 loses what is held, and it is never stored. Hub and host must both be new enough; else a key typed
 into a cut line is named at once.
 

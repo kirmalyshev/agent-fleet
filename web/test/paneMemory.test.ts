@@ -132,6 +132,7 @@ function view({isFar = false, memory = paneMemory()}: {isFar?: boolean; memory?:
 }
 
 const text = (text: string): Input => ({type: 'text', text});
+const tooMuch: Input = {type: 'paste', text: 'p'.repeat(100_001)};
 /** What other tests left. */
 let before = 0;
 beforeEach(() => {
@@ -145,9 +146,11 @@ afterEach(() => mock.timers.reset());
 test('the table of what a page may type with lists every legal move and no other', () => {
   const legal: [Mode, Mode][] = [
     ['off', 'away'],
-    ['away', 'naming'], ['away', 'off'], ['away', 'stopped'],
-    ['naming', 'open'], ['naming', 'away'], ['naming', 'off'], ['naming', 'stopped'],
-    ['open', 'away'], ['open', 'stopped'],
+    ['away', 'naming'], ['away', 'shut'], ['away', 'off'], ['away', 'stopped'],
+    ['naming', 'open'], ['naming', 'away'], ['naming', 'shut'], ['naming', 'off'], ['naming', 'stopped'],
+    ['open', 'full'], ['open', 'away'], ['open', 'stopped'],
+    ['shut', 'open'], ['shut', 'off'], ['shut', 'stopped'],
+    ['full', 'open'], ['full', 'shut'], ['full', 'stopped'],
     ['stopped', 'off'],
   ];
   const all = Object.keys(MODES) as Mode[];
@@ -161,6 +164,12 @@ test('a word that comes in a state it does not belong to changes nothing', () =>
     away: m => void m.remembers(),
     naming: m => (m.remembers(), void m.beat(1)),
     open: m => (m.remembers(), m.beat(1), void m.named({on: true, known: false})),
+    // Refused while the name was said and not answered, and with all sent but unanswered.
+    shut: m => (m.remembers(), m.beat(1), void m.press(tooMuch, undefined, undefined, false)),
+    full: m => {
+      (m.remembers(), m.beat(1), m.named({on: true, known: false}));
+      for (let i = 0; i <= MOST; i++) m.press(text('x'), undefined, undefined, true);
+    },
     stopped: m => (m.remembers(), m.beat(1), m.named({on: true, known: false}), void m.stop()),
   };
   const words: Record<string, (m: Memory) => unknown> = {
@@ -172,13 +181,18 @@ test('a word that comes in a state it does not belong to changes nothing', () =>
     drawn: m => m.drawn(),
     typed: m => m.typed(7),
     refused: m => m.refused({type: 'refused', why: '', n: 7}),
+    'all typed': m => m.typed(MOST),
+    'too much': m => m.press(tooMuch, undefined, undefined, false),
+    lost: m => m.shut(),
     remembers: m => m.remembers(),
     beat: m => m.beat(2),
   };
   const moves: Record<Mode, Partial<Record<keyof typeof words, Mode>>> = {
     off: {remembers: 'away'},
-    away: {beat: 'naming', stop: 'stopped'},
-    naming: {named: 'open', unnamed: 'off', last: 'away', cut: 'away', stop: 'stopped'},
+    away: {beat: 'naming', stop: 'stopped', 'too much': 'shut', lost: 'shut'},
+    naming: {named: 'open', unnamed: 'off', last: 'away', cut: 'away', stop: 'stopped', 'too much': 'shut', lost: 'shut'},
+    shut: {named: 'open', unnamed: 'off', stop: 'stopped'},
+    full: {'all typed': 'open', last: 'shut', cut: 'shut', stop: 'stopped'},
     open: {last: 'away', cut: 'away', stop: 'stopped'},
     stopped: {cut: 'off'},
   };
@@ -438,6 +452,74 @@ test('kept for 60 s it is given up with all behind it, also over a sleep, and is
     assert.deepEqual(v.pane, ['c']);
     v.socket().close();
   }
+});
+
+test('after 60 s nothing typed behind what was given up is kept, over failed tries and a new terminal, until the line is back', () => {
+  for (const between of ['nothing', 'tries', 'terminal'] as const) {
+    const v = view();
+    v.up();
+    v.last().end();
+    v.type('do not ');
+    pass(60_000);
+    if (between === 'tries') for (let i = 0; i < 3; i++) (v.last().end(), pass(30_000));
+    if (between === 'terminal') v.again();
+    assert.deepEqual(v.type('rm\r'), [false, false, false], between);
+    assert.equal(described(v.unsent), 'do not rm[Enter]');
+    assert.equal(keptTyping.count(), before);
+    v.socket().wake();
+    assert.ok(!v.last().isClosed);
+    // Named on the next socket, and not answered yet.
+    v.line.answers = false;
+    v.up();
+    assert.deepEqual(v.type('x'), [false], between);
+    v.last().hub({type: 'named', on: true, known: true});
+    v.line.answers = true;
+    v.type('ok');
+    assert.deepEqual(v.pane, ['o', 'k'], between);
+    assert.equal(described(v.unsent), 'do not rm[Enter]x');
+    v.socket().close();
+  }
+});
+
+test('behind a paste refused as too much nothing goes; what was kept before it does', () => {
+  const v = view();
+  v.up();
+  v.last().end();
+  v.type('a');
+  assert.equal(v.socket().send(tooMuch), false);
+  assert.deepEqual(v.type('\r'), [false]);
+  pass(250);
+  v.up();
+  assert.deepEqual(v.pane, ['a']);
+  assert.ok(described(v.unsent).startsWith('[pasted: ppp'));
+  v.type('b');
+  assert.deepEqual(v.pane, ['a', 'b']);
+});
+
+test('with too much unanswered on an open line nothing is taken until all has its end', () => {
+  const v = view();
+  v.up();
+  v.line.answers = false;
+  for (let i = 0; i < MOST; i++) v.type('x');
+  assert.deepEqual(v.type('no'), [false, false]);
+  v.last().hub({type: 'typed', n: MOST - 1});
+  assert.deepEqual(v.type('rm'), [false, false], 'one has no answer yet');
+  v.last().hub({type: 'typed', n: MOST});
+  v.line.answers = true;
+  assert.deepEqual(v.type('k'), [true]);
+  assert.equal(described(v.unsent), 'norm');
+  assert.equal(v.pane.length, MOST + 1);
+  // Cut while full, it stays shut.
+  v.line.answers = false;
+  for (let i = 0; i < MOST; i++) v.type('x');
+  v.type('n');
+  v.last().end();
+  assert.deepEqual(v.type('r'), [false]);
+  v.line.answers = true;
+  pass(250);
+  v.up();
+  assert.deepEqual(v.type('y'), [true]);
+  assert.equal(v.pane.length, 2 * MOST + 2);
 });
 
 test('while something waits the page tries after 0.25, 0.5, 1, 2 and 2 s, and else as before', () => {

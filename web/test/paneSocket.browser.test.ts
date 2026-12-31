@@ -197,3 +197,45 @@ test('what is kept for 60 s is said unsent, and never typed (#2879)', () =>
     await page.waitForTimeout(300);
     assert.equal(letters(sockets[1]), '');
   }));
+
+test('in a split where both agents are replaced in one step each next terminal names its own (#2879)', () => {
+  const lead = {...seat, agent: 'agent:studio/acme/lead', role: 'domain-lead'};
+  seats = [seat, lead];
+  return hub
+    .open('#tab=kanban&token=good', DESK, async page => {
+      const live: Record<string, {end: () => void}> = {};
+      await page.routeWebSocket(/\/board\/pane\?/, route => {
+        const query = new URL(route.url()).searchParams;
+        const [name, life] = [query.get('agent')!.split('/').pop()!, query.get('life')!];
+        // One try for each life is drawn, and then nobody answers until the next life is there.
+        if (live[`${name} ${life}`]) return;
+        live[`${name} ${life}`] = {end: () => void route.close()};
+        route.onMessage(data => {
+          const message = JSON.parse(String(data));
+          if (message.type === 'name') route.send(JSON.stringify({type: 'named', on: true, known: false}));
+          else if (message.n) route.send(JSON.stringify({type: 'typed', n: message.n}));
+        });
+        for (const said of [{type: 'answers'}, {type: 'remembers'}, {type: 'beat', at: 5000}]) route.send(JSON.stringify(said));
+        route.send(frame(`${name} of ${life}`));
+      });
+      await page.reload();
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      const pane = (name: string) => page.locator(`[data-split$="${name}"]`);
+      await page.getByText('coordinator of a').waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.press('Alt+d');
+      await pane('lead').getByText('lead of a').waitFor();
+      for (const name of ['coordinator', 'lead']) {
+        await pane(name).locator('[data-pane]').click();
+        live[`${name} a`].end();
+        await pane(name).getByText('Connection lost. Reconnecting.').or(pane(name).getByText('Connecting.')).first().waitFor();
+        await page.keyboard.type(`for ${name}`);
+      }
+      seats = [{...seat, life: 'b'}, {...lead, life: 'b'}];
+      for (const name of ['coordinator', 'lead']) {
+        await pane(name).getByText(`${name} of b`).waitFor({timeout: 20_000});
+        await pane(name).locator('[data-unsent]').getByText(`Not confirmed as sent: for ${name}.`).waitFor();
+      }
+    })
+    .finally(() => void (seats = [seat]));
+});
