@@ -172,6 +172,11 @@ const subscribe = (listener: () => void) => {
 const UNDER_WAY: ReadonlySet<Answer['phase']> = new Set(['saving', 'failed', 'saved', 'withdrawing']);
 const isUnsent = (card: Card, mine?: Answer) => (!!mine && UNDER_WAY.has(mine.phase)) || (!!card.isChanging && !!(card.draft?.trim() || card.files?.length));
 
+/** An emptied field keeps its copy while the person is still in the card: clearing the words to type
+ *  them anew must not close it under the caret. It makes no copy of a card with nothing typed. */
+const isKeptFor = (id: string, card: Card, mine?: Answer) =>
+  isUnsent(card, mine) || (!!card.was && !!card.isChanging && globalThis.document?.activeElement?.closest<HTMLElement>('[data-card]')?.dataset.card === id);
+
 /** The answered cards of the hub's board as last read. */
 let listed = new Map<string, Was>();
 /** Each card with an unsent change has the newest copy of it, and no other card has one. */
@@ -180,7 +185,7 @@ function withCopies(cards: Kept['cards']): Kept['cards'] {
   for (const [id, card] of Object.entries(cards)) {
     // Another tab's: its press may be unknown here, so only that tab removes the copy.
     if (theirs.has(id)) continue;
-    const was = isUnsent(card, answers.get()[id]) ? (listed.get(id) ?? card.was) : undefined;
+    const was = isKeptFor(id, card, answers.get()[id]) ? (listed.get(id) ?? card.was) : undefined;
     if (was === card.was || JSON.stringify(was) === JSON.stringify(card.was)) continue;
     next ??= {...cards};
     const {was: _, ...rest} = card;
@@ -191,8 +196,14 @@ function withCopies(cards: Kept['cards']): Kept['cards'] {
 function boardRead({inbox = [], images = {}}: Board) {
   // A copy says what was answered. A pending answer is the hub's alone: kept, it would be on its way for good.
   listed = new Map(inbox.filter(item => item.answer).map(({pending: _, ...item}) => [item.id, {item, pictures: images[item.id]}]));
+  dropCopies();
+}
+/** Writes the copies anew where what keeps one has changed without a word typed. */
+function dropCopies() {
   if (withCopies(kept.cards) !== kept.cards) set(kept);
 }
+// The person left a card: asked a moment later, when the focus is where it went.
+globalThis.window?.addEventListener('focusout', () => setTimeout(dropCopies));
 
 /** `board` with the cards it no longer lists whose change is unsent, each where the hub had it (by
  *  id). They are answered, so nothing counts them as open. */
@@ -217,7 +228,7 @@ export function useUnsentKept(live: Live): Live {
     if (live.data) boardRead(live.data);
   }, [live.data]);
   const there = new Set((live.data?.inbox ?? []).map(item => item.id));
-  const gone = Object.entries(cards).filter(([id, card]) => card.was && !there.has(id) && isUnsent(card, mine[id]));
+  const gone = Object.entries(cards).filter(([id, card]) => card.was && !there.has(id) && isKeptFor(id, card, mine[id]));
   const data = useMemo(() => live.data && withUnsent(live.data, gone.map(([, card]) => card.was!)), [live.data, gone.map(([id]) => id).join(' ')]);
   return data === live.data ? live : {...live, data};
 }

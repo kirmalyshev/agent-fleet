@@ -466,6 +466,13 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       await polled(page);
       assert.equal(await words(page), 'yearly, but say the monthly price too');
       await card(page, 'first').getByRole('textbox').fill('');
+      // With the caret still in it the card stays, over a board read too.
+      await polled(page);
+      assert.equal(await words(page), '');
+      await card(page, 'first').getByRole('textbox').pressSequentially('anew');
+      assert.equal(await words(page), 'anew');
+      await card(page, 'first').getByRole('textbox').fill('');
+      await card(page, 'first').getByRole('textbox').blur();
       await card(page, 'first').waitFor({state: 'detached'});
     }));
 
