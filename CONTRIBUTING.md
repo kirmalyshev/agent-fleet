@@ -136,6 +136,7 @@ installers goes there.
 | `src/state/given.rs` | What came of a task given on the board (#1535): the agents linked to it by the `ref` of a `GO` or by a new agent's spawn, their tasks, and the outcome. |
 | `src/state/giveups.rs` | The reducer's give-ups asked through the hub (#1830): each `giveup.requested` and the one answer of the host it names. |
 | `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised, the broadcast loop window (`LOOP_WINDOW`). |
+| `src/state/agreed.rs` | Which card asks the operator's yes to work, and the issues agreed so far (#3172). |
 | `src/state/merge_card.rs` | Which card asks the operator's yes to a merge, to which pull requests and heads, and which answer is that yes (#2898): one rule for the merge, the hub and `ask`. |
 | `src/state/chase.rs` | The tables of a tell that waits for an answer: how far it got (`TellPhase`) and how far the reminding got (`Chase`), used by the next two. |
 | `src/state/closing.rs` | The reducer's closing words of a lead (#3004): the `DONE`, `MERGED` and `INFO` that hold no finished agent once read, and the tell before them that still does. |

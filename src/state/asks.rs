@@ -43,6 +43,9 @@ pub struct Ask {
     /// `ask.raised`'s `merge_yes` (#2898).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_yes: Option<crate::event::MergeYes>,
+    /// `ask.raised`'s `builds` (#3172).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builds: Option<crate::event::Builds>,
     /// How far the reminders of the one it waits on are (#1750, #2823).
     #[serde(flatten, default, with = "reminder_wire")]
     #[schemars(with = "reminder_wire::Wire")]
@@ -1637,6 +1640,7 @@ impl State {
                         addressee: d.addressee.clone(),
                         passes: d.passes.clone(),
                         merge_yes: d.merge_yes.clone(),
+                        builds: d.builds.clone(),
                         reminder: Reminder::default(),
                         since: ts,
                     }),
@@ -1662,6 +1666,7 @@ impl State {
                         a.event = Some(e.id.clone());
                     }
                     *ask = next;
+                    self.note_agreed(re, ts);
                 }
             }
             // The first claim counts; one of an answer that is not kept changes nothing.
@@ -1810,6 +1815,7 @@ mod tests {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -2406,6 +2412,7 @@ mod tests {
                     addressee: to.map(Into::into),
                     passes,
                     merge_yes: None,
+                    builds: None,
                     ..raised("q")
                 }),
             )
@@ -2958,6 +2965,7 @@ mod tests {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -3021,6 +3029,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

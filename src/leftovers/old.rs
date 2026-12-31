@@ -258,6 +258,7 @@ pub(crate) fn card(about: &About, host: &str, trees: &[Tree]) -> AskRaised {
         addressee: None,
         passes: vec![],
         merge_yes: None,
+        builds: None,
     }
 }
 

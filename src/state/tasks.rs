@@ -1343,7 +1343,7 @@ impl State {
     }
 
     /// The repositories every host reports, keyed for `record_of`.
-    fn connected_repos(&self) -> BTreeMap<String, std::path::PathBuf> {
+    pub(super) fn connected_repos(&self) -> BTreeMap<String, std::path::PathBuf> {
         self.hosts
             .values()
             .flat_map(|h| {

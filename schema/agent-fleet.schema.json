@@ -658,6 +658,17 @@
                 "null"
               ]
             },
+            "builds": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Builds"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The one option that is a yes to work, and to which issues (#3172).\n`State::refuses_builds` says which the hub takes. Read now, written once every host\nreads it."
+            },
             "cause": {
               "description": "Set on a host's escalation (#567): the stall only a person can clear, `<cause>@<host>`.\nOne open ask per cause; the host withdraws it when the cause clears.",
               "type": [
@@ -1082,6 +1093,28 @@
           "required": [
             "boot_id",
             "ticks"
+          ],
+          "type": "object"
+        },
+        "Builds": {
+          "additionalProperties": false,
+          "description": "Work the operator is asked for: `option`, alone or with a note behind it, agrees to each of\n`issues`. It approves nothing.",
+          "properties": {
+            "issues": {
+              "description": "Each `owner/repo#n`.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "option": {
+              "description": "The text of one of the card's options.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "option",
+            "issues"
           ],
           "type": "object"
         },
@@ -8260,6 +8293,31 @@
           ],
           "type": "string"
         },
+        "Agreed": {
+          "description": "The operator's yes to one issue.",
+          "properties": {
+            "ask": {
+              "description": "The card, by its `ask.raised` id.",
+              "type": "string"
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "note": {
+              "description": "What they wrote behind the option.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "ask",
+            "at"
+          ],
+          "type": "object"
+        },
         "Answer": {
           "properties": {
             "commit": {
@@ -8486,6 +8544,17 @@
                 "string",
                 "null"
               ]
+            },
+            "builds": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Builds"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`ask.raised`'s `builds` (#3172)."
             },
             "by": {
               "type": "string"
@@ -9056,6 +9125,28 @@
               "type": "object"
             }
           ]
+        },
+        "Builds": {
+          "additionalProperties": false,
+          "description": "Work the operator is asked for: `option`, alone or with a note behind it, agrees to each of\n`issues`. It approves nothing.",
+          "properties": {
+            "issues": {
+              "description": "Each `owner/repo#n`.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "option": {
+              "description": "The text of one of the card's options.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "option",
+            "issues"
+          ],
+          "type": "object"
         },
         "Changed": {
           "properties": {
@@ -17890,6 +17981,13 @@
           "additionalProperties": {
             "$ref": "#/$defs/Agent"
           },
+          "type": "object"
+        },
+        "agreed": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Agreed"
+          },
+          "description": "The issues the operator said yes to on a card with `builds`, by `owner/repo#n` (#3172).\nKept while the work goes on, so it outlives the card.",
           "type": "object"
         },
         "answers": {
