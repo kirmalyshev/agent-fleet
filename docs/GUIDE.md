@@ -911,6 +911,14 @@ Where a folder lies in memory (a `/tmp` that is a tmpfs, on Linux), its size is 
 memory in the sweep's report, the floor card, `doctor` and a retire's answer, and what goes from
 it is summed apart, not as freed disk.
 
+To see what cleanup removed directly in a temp folder (`/tmp`, and on Linux `$TMPDIR`), look on
+that machine in `removed-from-temp.jsonl` in the host's data dir. It keeps 90 days: when, the path,
+the size, and for each git clone or worktree its repository and commit, so that you can fetch it
+again. For example `grep try-17 ~/.local/share/agent-fleet/removed-from-temp.jsonl`. `gone` means
+all of it went; `partly` names what went and where the rest is. This file is not sent to the hub.
+The answer to `agent-fleet sweep` is: it lists by path what that sweep removed and kept, and the
+hub's log keeps it.
+
 A due sweep also removes what a cut-off fetch left in a connected repository: the `tmp_pack_*`,
 `tmp_idx_*` and `tmp_rev_*` files in `objects/pack` that no process has open and nothing wrote
 into for 24 hours. It runs no `git gc` or `git prune`.
