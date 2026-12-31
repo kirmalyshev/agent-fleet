@@ -48,6 +48,7 @@ mod follow;
 mod forge;
 mod freed;
 mod git;
+mod goal_stands;
 mod handoff;
 mod heavy;
 mod held;
