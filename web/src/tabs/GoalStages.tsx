@@ -13,8 +13,8 @@ import {load, save} from '../storage.ts';
 import {Failed, usePress, type Press} from './GoalActs.tsx';
 import {Dim, Words} from './goalParts.tsx';
 
-/** The wait the hub stands up for an open round: this block says it, so no list does too. */
-export const isRoundWait = (what: string) => what.startsWith('Questions on the board: round ');
+/** The waits the hub stands up for a round and a summary: this block says them, so no list of the goal's page does too. */
+export const isStageWait = (what: string) => what.startsWith('Questions on the board: round ') || what === 'The summary on the board waits for your yes';
 
 const PARTS: [keyof Summary, string][] = [
   ['means', 'What it means'],

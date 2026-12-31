@@ -671,8 +671,10 @@ commit as what caused it:
 
 - `goal.workflow` `interview` for a new open goal, or one accepted, unless its Start new text has
   a `goal.no_questions`;
-- with a `goal.round_asked`, a `goal.wait_added` on `operator`, "Questions on the board: round N",
-  in the lead's name, which every older page shows; and `goal.wait_ended` once no round is open.
+- while a round is open, a `goal.wait_added` on `operator`, "Questions on the board: round N",
+  and while a summary waits, "The summary on the board waits for your yes", in the lead's name,
+  which every older page shows; `goal.wait_ended` once there is nothing to answer, a pause
+  included, and the wait anew after the resume.
 
 Before the person's yes, and while paused, nothing new starts on the goal. The hub refuses (409),
 and `task add --goal` and `spawn --goal` refuse before they write anything:

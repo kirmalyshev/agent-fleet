@@ -35,7 +35,7 @@ import {GoalsMap} from './GoalsMap.tsx';
 import {OrderOfProjects} from './ProjectOrder.tsx';
 import {ProposalsPage} from './Proposals.tsx';
 import {BetweenLeads, DecidedByLeads} from './GoalLeads.tsx';
-import {GoalStages, isRoundWait} from './GoalStages.tsx';
+import {GoalStages, isStageWait} from './GoalStages.tsx';
 import {GoalTop, topOf} from './GoalTop.tsx';
 import {GoalWay} from './GoalWay.tsx';
 import {NewNotes, NotesPage} from './Notes.tsx';
@@ -458,7 +458,7 @@ function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, topped}: {
       />,
     );
   }
-  for (const {id, what, pr, since, agentGone} of goal.forYou.filter(w => w.id !== topped?.wait && !isRoundWait(w.what))) {
+  for (const {id, what, pr, since, agentGone} of goal.forYou.filter(w => w.id !== topped?.wait && !isStageWait(w.what))) {
     const openPull = pr && <Button size={size} variant="secondary" label={`Open PR #${pr.number}`} href={pr.url} target="_blank" />;
     rows.push(
       <ListItem

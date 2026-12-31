@@ -519,6 +519,7 @@ fn the_hub_writes_a_goals_stages_and_the_person_answers_by_press() {
         submit(h, LEAD, serde_json::from_value(body).unwrap())
     };
     let first = summed_up(&mut h);
+    assert_eq!(waits(&h), ["The summary on the board waits for your yes"]);
     let no = json!({"do": "not-understood", "goal": "goal:a", "summary": first,
         "words": "not that", "via": "phone"});
     press_it(&mut h, "s3", no).unwrap();
@@ -529,11 +530,16 @@ fn the_hub_writes_a_goals_stages_and_the_person_answers_by_press() {
     press_it(&mut h, "s5", yes(&second)).unwrap();
     assert_eq!(stage(&h)["at"]["stage"], "understood");
     let change = |act: &str| json!({"do": "stages", "goal": "goal:a", "act": act, "why": "the bank", "ends": "its word"});
+    assert!(waits(&h).is_empty(), "the yes ends the summary's wait");
     press_it(&mut h, "s6", change("pause")).unwrap();
     assert_eq!(stage(&h)["state"], "paused");
     press_it(&mut h, "s7", change("resume")).unwrap();
     press_it(&mut h, "s8", change("interview")).unwrap();
     submit(&mut h, LEAD, asked(2));
+    press_it(&mut h, "s9a", change("pause")).unwrap();
+    assert!(waits(&h).is_empty(), "a paused goal calls for no answer");
+    press_it(&mut h, "s9b", change("resume")).unwrap();
+    assert_eq!(waits(&h), ["Questions on the board: round 2"]);
     press_it(&mut h, "s9", change("skip")).unwrap();
     assert_eq!(stage(&h)["at"]["stage"], "work");
     assert!(waits(&h).is_empty(), "a skip ends the round's wait");
