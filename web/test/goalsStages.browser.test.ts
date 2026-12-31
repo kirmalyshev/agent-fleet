@@ -102,3 +102,11 @@ test('Change offers only the moves of where the goal stands', () => {
     assert.deepEqual(without(sent[0]!), {do: 'stages', goal: CHECKOUT, act: 'pause', why: 'the bank', ends: 'its word'});
   });
 });
+
+test('before the lead has asked, the page says that nothing starts yet', () => {
+  page = {...goalPage(), course: {state: 'active', at: {stage: 'placed'}}};
+  return at(goal, PHONE, async tab => {
+    await tab.getByText('Nothing new starts before your yes.', {exact: false}).waitFor();
+    await fits(tab);
+  });
+});

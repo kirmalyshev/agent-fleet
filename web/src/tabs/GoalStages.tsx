@@ -197,5 +197,10 @@ export function GoalStages({goal, token}: {goal: GoalPage; token: string}) {
   const {at} = course;
   if (at.stage === 'interview' && at.round) return <Questions key={at.round.id} goal={goal} round={at.round} token={token} />;
   if (at.stage === 'summary') return <SummedUp key={at.id} goal={goal} summary={at} token={token} />;
+  // Locked, with nothing of the person's to do yet: said, so a goal where nothing starts is no riddle.
+  if (at.stage === 'placed' || at.stage === 'interview') {
+    const who = goal.lead ? short(goal.lead.agent) : 'its lead';
+    return <Dim>{`Nothing new starts before your yes. Next: ${who} asks you its questions, or writes down what it understood.`}</Dim>;
+  }
   return null;
 }
