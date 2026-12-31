@@ -76,7 +76,7 @@ test('the title is the second column, and each header sorts, again the other way
 
 test('filters by state, owner and project, with a count and one press to clear, kept over a reload', async () => {
   await open('#tab=tasks&token=good', wide, async tab => {
-    await tab.getByText('3 shown', {exact: true}).waitFor();
+    await reads(tab, 'gamma alpha beta');
     const pick = async (filter: string, option: string) => {
       await tab.getByRole('combobox', {name: filter}).click();
       await tab.getByRole('option', {name: option}).click();

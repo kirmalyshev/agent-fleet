@@ -19,7 +19,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::agent_id::short;
 use crate::kill::ScratchDir;
 use crate::platform::{Listening, Proc};
-use crate::scan::{Attrib, Leftover, Marks, Procs, inside, mark_owner, marks_of_env};
+use crate::scan::{Attrib, Leftover, Marks, Procs, inside, mark_owner, marks_of_env, tmux_socket};
 use crate::state::State;
 
 /// What the proof reads of a process beside the table. A test gives its own.
@@ -66,53 +66,7 @@ pub(crate) enum Verdict {
 }
 
 fn tmux_named(p: &Proc) -> bool {
-    p.name.split(':').next() == Some("tmux")
-}
-
-fn var(env: &[u8], key: &str) -> Option<String> {
-    env.split(|&b| b == 0)
-        .filter_map(|e| std::str::from_utf8(e).ok())
-        .find_map(|e| e.strip_prefix(key)?.strip_prefix('=').map(str::to_string))
-}
-
-/// The socket a tmux process with `argv` and `env` talks on. `None`: it cannot be told.
-fn socket(argv: &[String], env: &[u8], uid: u32) -> Option<String> {
-    // A title written over the arguments says nothing about the flags.
-    if Path::new(argv.first()?).file_name()? != "tmux" {
-        return None;
-    }
-    let (mut path, mut label) = (None, None);
-    let mut words = argv[1..].iter();
-    while let Some(word) = words.next() {
-        let Some(flags) = word.strip_prefix('-').filter(|f| !f.is_empty()) else {
-            break;
-        };
-        let flag = flags.chars().next()?;
-        let joined = &flags[flag.len_utf8()..];
-        if "SLfcT".contains(flag) {
-            let value = match joined {
-                "" => words.next()?.clone(),
-                joined => joined.to_string(),
-            };
-            match flag {
-                'S' => path = Some(value),
-                'L' => label = Some(value),
-                _ => {}
-            }
-        } else if !flags.chars().all(|c| "2CDluvNhV".contains(c)) {
-            return None;
-        }
-    }
-    let path = match (path, label) {
-        (Some(path), _) => path,
-        (None, None) if var(env, "TMUX").is_some() => var(env, "TMUX")?.split(',').next()?.into(),
-        (None, label) => {
-            let dir = var(env, "TMUX_TMPDIR").filter(|d| !d.is_empty());
-            let dir = dir.as_deref().unwrap_or("/tmp");
-            format!("{dir}/tmux-{uid}/{}", label.as_deref().unwrap_or("default"))
-        }
-    };
-    Path::new(&path).is_absolute().then_some(path)
+    crate::scan::mux_of(&p.name) == Some("tmux")
 }
 
 /// The script a shell runs: the kernel says the program is a listed shell, and `argv[1]` is the
@@ -287,7 +241,8 @@ fn prove(
         if owner.is_some_and(|u| u != look.uid) {
             continue;
         }
-        let theirs = (look.environ)(pid).and_then(|env| socket(&(look.argv)(pid), &env, look.uid));
+        let theirs =
+            (look.environ)(pid).and_then(|env| tmux_socket(&(look.argv)(pid), &env, look.uid));
         let Some(theirs) = theirs else {
             return Err(format!("the socket of tmux pid {pid} cannot be told"));
         };

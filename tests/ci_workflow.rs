@@ -99,8 +99,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
                 .any(|line| line.trim().starts_with("run: cargo build")),
             "cargo test already builds what {part} runs"
         );
-        // #2003: the Mac lints for a release only (`release-build.yml`); the `clippy` job covers
-        // every merge.
+        // No Mac lints: the clippy job covers the Mac target at every merge (scripts/clippy-mac.sh).
         assert!(!macos.contains("cargo clippy"));
     }
 }

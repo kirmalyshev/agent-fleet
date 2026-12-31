@@ -35,7 +35,7 @@ pub fn listed(s: &State, now: chrono::DateTime<chrono::Utc>) -> Listed {
             let task = ListedTask {
                 goal_no,
                 task: id.to_string(),
-                title: t.title.clone(),
+                title: crate::event::clean_title(&t.title),
                 owner: t.owner().map(str::to_string),
             };
             Some((at, task))

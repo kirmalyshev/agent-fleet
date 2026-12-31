@@ -45,7 +45,7 @@ pub(super) struct Found {
 
 impl Found {
     /// Whether nothing the walk reads differs: what is there, its newest write and change.
-    fn same_as(&self, other: &Found) -> bool {
+    pub(super) fn same_as(&self, other: &Found) -> bool {
         (self.newest, self.changed) == (other.newest, other.changed)
             && (self.entries, self.foreign) == (other.entries, other.foreign)
             && self.clones == other.clones
@@ -191,6 +191,17 @@ async fn judge_scratch_tree(tree: &Path, pr_head: PrHead) -> Result<String, Keep
     super::vet(tree, pr_head).await
 }
 
+/// The first worktree `remove_trees` would refuse for a reason known before one goes, and why:
+/// asked of all of them, so that no folder goes partly for it and no removal is said to have
+/// failed (#3151).
+pub(super) fn refused(found: &Found) -> Option<(PathBuf, Keep)> {
+    let why = |t: &PathBuf| {
+        let why = super::locked(t).or_else(|| super::before_fleet(&t.to_string_lossy()));
+        Some((t.clone(), why?))
+    };
+    found.trees.iter().find_map(why)
+}
+
 /// Remove each proven worktree of `trees` through git; the first that fails stops the rest.
 pub(super) async fn remove_trees(
     trees: &[PathBuf],
@@ -219,6 +230,7 @@ pub(super) async fn remove_trees(
             rep.cleared.tree_freed(repo.as_deref(), &sizes);
         }
         let at = t.display().to_string();
+        eprintln!("agent-fleet host: removed {at} ({size} bytes)");
         rep.removed
             .push(format!("{at} ({})", super::size_said(&at, size)));
     }
@@ -320,6 +332,10 @@ pub async fn sweep_scratchpads(
             continue;
         }
         if let Err((at, why)) = prove(&pad, &found, &mut first, pr_head).await {
+            keep(rep, &at, why);
+            continue;
+        }
+        if let Some((at, why)) = refused(&found) {
             keep(rep, &at, why);
             continue;
         }
@@ -889,6 +905,29 @@ pub(super) mod tests {
         let _line = crate::since::tests::fleet_was_first();
         remove().await.unwrap();
         assert!(!tree.exists());
+    }
+
+    /// #3151: asked before the first worktree goes, so neither goes and nothing "failed".
+    #[tokio::test]
+    async fn one_worktree_from_before_the_fleet_keeps_the_others_of_its_scratchpad() {
+        for old in ["one", "two"] {
+            let r = rig();
+            let main = r.root.parent().unwrap().join("main");
+            clone_at(&main);
+            let trees = ["one", "two"].map(|n| r.pad.join(n));
+            for t in &trees {
+                let path = t.to_str().unwrap();
+                sh(&main, &["worktree", "add", "-q", "--detach", path]);
+            }
+            crate::sweep::made_long_ago(&r.pad.join(old));
+            let _line = crate::since::tests::fleet_of_ten_days();
+            let rep = run(&r, idle()).await;
+            assert!(trees.iter().all(|t| t.exists()), "{rep:?}");
+            assert!(rep.removed.is_empty(), "{rep:?}");
+            assert_eq!(rep.kept[0].0, r.pad.join(old).display().to_string());
+            assert_eq!(&*rep.kept[0].2, Phrase::BeforeFleet.text(), "{rep:?}");
+            assert_eq!(rep.kept[0].2.class(), crate::sweep::Class::Quiet);
+        }
     }
 
     #[tokio::test]

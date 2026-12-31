@@ -31,6 +31,7 @@ pub(crate) mod containers;
 use bare::{BarePane, Proof, close_bare, open_window};
 mod kept;
 pub(crate) mod mux_left;
+mod open_pr;
 pub(crate) mod reviewed;
 mod serve;
 #[cfg(test)]
@@ -1102,7 +1103,8 @@ pub(crate) fn merged_pr_keeps(
 /// Why a rule may not retire `agent`: an open or draft PR in the repository of its spawn has a
 /// head branch the agent worked on (its tree's current one, or one its HEAD reflog names), or
 /// that cannot be told (#1444). The hub's `State.prs` binds an implementer only on `READY`, so
-/// GitHub is asked: `open` is `worktree::open_heads`. `None`: no PR keeps it.
+/// GitHub is asked: `open` is `worktree::open_heads`. `None`: no PR keeps it, or the one there is
+/// waits for others alone (`open_pr`, #3185).
 pub(crate) fn open_pr_keeps(
     state: &crate::state::State,
     agent: &str,
@@ -1196,20 +1198,27 @@ pub(crate) fn open_pr_keeps(
         }
     }
     let repo = &sp.request.repo;
-    match open(repo) {
-        Err(e) => Some(format!("the open PRs of {repo} cannot be read: {e:#}")),
-        Ok(prs) => prs
-            .iter()
-            // A fork's `main` is no branch of ours, and every tree has been on ours.
-            .filter(|p| !(p.fork && matches!(p.branch.as_str(), "main" | "master")))
-            .filter(|p| {
-                !(reviewed
-                    && state.reviewer_of(repo, p.number, agent).is_some()
-                    && state.implementer_of(repo, p.number) != Some(agent))
-            })
-            .find(|p| branches.contains(&p.branch))
-            .map(|p| format!("{repo}#{} is open on its branch {}", p.number, p.branch)),
-    }
+    let listed = match open(repo) {
+        Err(e) => return Some(format!("the open PRs of {repo} cannot be read: {e:#}")),
+        Ok(prs) => prs,
+    };
+    let found = listed
+        .iter()
+        // A fork's `main` is no branch of ours, and every tree has been on ours.
+        .filter(|p| !(p.fork && matches!(p.branch.as_str(), "main" | "master")))
+        .filter(|p| {
+            !(reviewed
+                && state.reviewer_of(repo, p.number, agent).is_some()
+                && state.implementer_of(repo, p.number) != Some(agent))
+        })
+        .filter(|p| branches.contains(&p.branch))
+        .collect::<Vec<_>>();
+    let first = found.first()?;
+    let why = open_pr::keeps(state, agent, tree.as_deref(), &found)?;
+    Some(format!(
+        "{repo}#{} is open on its branch {}, and to leave it open: {why}",
+        first.number, first.branch
+    ))
 }
 
 /// Every uncommitted change in `wt` that is work, labelled against `base` and `origin/<branch>`.
@@ -4514,7 +4523,7 @@ pub(crate) async fn unsent_in(mux: &Mux, kind: Option<&str>, pane: &str) -> Opti
 
 /// Refuses to close the pane an agent somebody started by hand was left in over a draft (#3075).
 /// A pane that is another agent's by now is not closed anyway.
-/// ponytail: a person's own pane only; every other one is #3085.
+/// ponytail: a person's own pane only; every other replaced agent's is #3169.
 async fn no_draft(
     state: &crate::state::State,
     agent: &str,
@@ -9472,9 +9481,138 @@ profile = "p"
                     number: 7,
                     branch: (*b).into(),
                     fork: false,
+                    sha: None,
+                    review: None,
                 })
                 .collect())
         }
+    }
+
+    /// The tree of `f` on `feat`, pushed whole to a remote of its own: the head, and the state in
+    /// which its agent waits for a release alone.
+    pub(super) fn released_later(f: &Fx) -> (String, crate::state::State, crate::state::Spawn) {
+        let root = f.co.parent().unwrap();
+        sh(root, &["init", "-q", "--bare", "remote.git"]);
+        let url = root.join("remote.git");
+        // `configure` may have named an origin already.
+        for (key, value) in [
+            ("url", url.to_str().unwrap()),
+            ("fetch", "+refs/heads/*:refs/remotes/origin/*"),
+        ] {
+            sh(&f.co, &["config", &format!("remote.origin.{key}"), value]);
+        }
+        sh(&f.co, &["push", "-q", "origin", "main"]);
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "the work"]);
+        sh(&f.wt, &["push", "-q", "origin", "feat"]);
+        let head = git(&f.wt, &["rev-parse", "HEAD"]).unwrap();
+        let head = head.trim().to_string();
+        let (s, sp) = spawned_in(f, "agent:h/s/t-1");
+        let log = crate::release_wait::tests::log(&head);
+        (head, crate::release_wait::tests::fold(s, &log), sp)
+    }
+
+    fn open_at(sha: &str) -> crate::worktree::OpenHead {
+        crate::worktree::OpenHead {
+            number: 7,
+            branch: "feat".into(),
+            fork: false,
+            sha: Some(sha.into()),
+            review: Some(String::new()),
+        }
+    }
+
+    /// #3185: one case for each thing the host must prove; GitHub's silence is no proof.
+    #[test]
+    fn a_pull_request_that_waits_alone_lets_its_agent_go_and_every_doubt_keeps_it() {
+        use crate::worktree::OpenHead;
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (head, s, _) = released_later(&f);
+        let ask = |prs: Vec<OpenHead>| open_pr_keeps(&s, id, &|_: &str| Ok(prs.clone()));
+        let fine = || open_at(&head);
+        assert_eq!(ask(vec![fine()]), None);
+        let approved = OpenHead {
+            review: Some("APPROVED".into()),
+            ..fine()
+        };
+        assert_eq!(ask(vec![approved]), None);
+
+        let base = git(&f.wt, &["rev-parse", "HEAD~1"]).unwrap();
+        let other = OpenHead {
+            number: 8,
+            ..fine()
+        };
+        for (prs, says) in [
+            (vec![open_at(base.trim())], "its READY was at"),
+            (
+                vec![OpenHead {
+                    sha: None,
+                    ..fine()
+                }],
+                "did not name the head",
+            ),
+            (
+                vec![OpenHead {
+                    review: None,
+                    ..fine()
+                }],
+                "did not say what the reviews",
+            ),
+            (
+                vec![OpenHead {
+                    review: Some("CHANGES_REQUESTED".into()),
+                    ..fine()
+                }],
+                "asks for changes",
+            ),
+            (
+                vec![OpenHead {
+                    fork: true,
+                    ..fine()
+                }],
+                "not for this one",
+            ),
+            (vec![other.clone()], "not for this one"),
+            (vec![fine(), other], "more than one"),
+        ] {
+            let why = ask(prs).expect("kept");
+            assert!(why.contains(says), "{why}");
+        }
+        let silent = |_: &str| anyhow::bail!("gh is down");
+        let why = open_pr_keeps(&s, id, &silent).expect("kept");
+        assert!(why.contains("cannot be read"), "{why}");
+
+        // Another branch of the remote has the commit, the pull request does not.
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        sh(&f.wt, &["push", "-q", "origin", "HEAD:refs/heads/aside"]);
+        let why = ask(vec![fine()]).expect("kept");
+        assert!(why.contains("its worktree is at"), "{why}");
+        sh(&f.wt, &["reset", "-q", "--hard", &head]);
+        assert_eq!(ask(vec![fine()]), None);
+
+        std::fs::write(f.wt.join("new.txt"), "x").unwrap();
+        let why = ask(vec![fine()]).expect("kept");
+        assert!(why.contains("uncommitted"), "{why}");
+        std::fs::remove_file(f.wt.join("new.txt")).unwrap();
+        std::fs::write(f.wt.join("a.txt"), "changed").unwrap();
+        sh(&f.wt, &["update-index", "--assume-unchanged", "a.txt"]);
+        let why = ask(vec![fine()]).expect("kept");
+        assert!(
+            why.contains("uncommitted"),
+            "git status shows nothing: {why}"
+        );
+        sh(&f.wt, &["update-index", "--no-assume-unchanged", "a.txt"]);
+        sh(&f.wt, &["checkout", "-q", "a.txt"]);
+        assert_eq!(ask(vec![fine()]), None);
+
+        // The remote-tracking branch is gone, so git shows no remote that has the commit.
+        sh(&f.wt, &["update-ref", "-d", "refs/remotes/origin/feat"]);
+        sh(&f.wt, &["update-ref", "-d", "refs/remotes/origin/aside"]);
+        let why = ask(vec![fine()]).expect("kept");
+        assert!(why.contains("on no remote"), "{why}");
+        // Git cannot answer at all.
+        std::fs::write(f.wt.join(".git"), "gitdir: /nowhere\n").unwrap();
+        assert!(ask(vec![fine()]).is_some());
     }
 
     /// #1444: every branch the tree's HEAD reflog names counts, not only the current one.
@@ -9600,6 +9738,8 @@ profile = "p"
                 number: 8,
                 branch: "feat".into(),
                 fork: false,
+                sha: None,
+                review: None,
             }])
         };
         let why = open_pr_keeps(&s, id, &eight).expect("kept");

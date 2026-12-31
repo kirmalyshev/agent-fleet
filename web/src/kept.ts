@@ -1,8 +1,13 @@
 // What the disk sweeps kept (#1716), as `GET /kept` answers it, sorted into three lists: only the
 // operator can decide, the fleet removes it by itself later, and the fleet does not touch it.
-import type {Fleet} from './fleet.ts';
+import {plural, type Fleet} from './fleet.ts';
 
-export type Kept = {at: string; first?: string | null; host: string; path: string; reason: string; bytes?: number | null};
+export type Kept = {
+  at: string; first?: string | null; host: string; path: string; reason: string; bytes?: number | null;
+  /** Who last had the tree, `was` the name it had it under, and the goal of its newest task.
+   * A hub from before #2918 sends none, and neither does one that has no record. */
+  agent?: string; was?: string; goal?: {id: string; text: string};
+};
 
 export type Where = 'yours' | 'later' | 'left';
 export type Item = {
@@ -14,9 +19,16 @@ export type Item = {
   /** When the state first and last held a record of this path. */
   since: string; at: string;
   where: Where;
+  /** Kept because the sweep means to: not something it tried and could not do. */
+  isOnPurpose: boolean;
   why: string;
   /** What it waits for, or why nothing says it goes. */
   waits: string;
+  agent?: string;
+  was?: string;
+  goal?: {id: string; text: string};
+  /** What removing it would lose, as far as the host's counts say. Never "nothing". */
+  lost: string;
   /** For `yours`: the command to look, and the tree it may be decided for. */
   look?: string;
   canDecide?: boolean;
@@ -75,6 +87,36 @@ const RULES: Rule[] = [
 /** `496_small_files_…` is one record of 496. The counts in other reasons are of commits. */
 const countIn = (code: string) => Number(/^(\d+)_small_files_and_folders_left_loose$/.exec(code)?.[1]) || undefined;
 
+/** Reasons the sweep keeps a path for on purpose, beside all of `later`. A reason no rule knows
+ * is not one. */
+const ON_PURPOSE = /nothing_marks_it|small_files_and_folders_left_loose$|person_keeps|^written_in_the_last/;
+
+/** What a count does not cover, by the reason's words. */
+const UNCOUNTED: Record<string, string> = {
+  'It holds ignored files that are not build output': 'ignored files are not counted',
+  'It has a stash': 'the stash is not counted',
+  'Commits that only its reflog holds': 'commits only the reflog holds are not counted',
+  'A rebase or bisect stopped halfway': 'the stopped rebase or bisect is not counted',
+};
+
+/** The count a reason stands on, by its words, and what to say where the report has none. */
+const COUNTED: Record<string, ['unpushed' | 'dirty', string]> = {
+  'Commits are on no remote': ['unpushed', 'the host’s last report counts no commit'],
+  'Files are not committed': ['dirty', 'the host’s last report counts no file'],
+};
+
+function wouldLose(tree: {unpushed?: number; dirty?: number} | undefined, why: string): string {
+  const counts = [
+    tree?.unpushed ? `${plural(tree.unpushed, 'commit')} nowhere else` : '',
+    tree?.dirty ? `${plural(tree.dirty, 'file')} not committed` : '',
+  ].filter(Boolean).join(', ');
+  const own = COUNTED[why];
+  const missing = !counts ? 'the host’s last report counts nothing' : own && !tree?.[own[0]] ? own[1] : '';
+  const unknown = !tree ? 'the host does not report this folder' : (UNCOUNTED[why] ?? missing);
+  if (!unknown) return `Would be lost: ${counts}`;
+  return counts ? `Would be lost: ${counts}. The rest is not known: ${unknown}.` : `What would be lost is not known: ${unknown}`;
+}
+
 const quoted = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`;
 
 function ruled(code: string): {where: Where; why: string; waits: string; look?: string} {
@@ -104,6 +146,9 @@ export function keptItems(kept: Kept[], fleet: Fleet, now = Date.now()): Item[] 
       if (where === 'yours' && up.has(key)) ({where, why, waits, look} = {...ruled('is_up_in')});
       return {
         key, host: last.host, path: last.path, count: countIn(last.reason), bytes: last.bytes || undefined, since, at: last.at, where, why, waits,
+        isOnPurpose: where === 'later' || ON_PURPOSE.test(last.reason),
+        agent: last.agent, was: last.was, goal: last.goal,
+        lost: wouldLose(fleet.state.worktrees[key]?.state, why),
         look: look && `git -C ${quoted(last.path)} ${look}`,
         // `retire --decide` answers for uncommitted files in a tree; for commits there is none.
         canDecide: where === 'yours' && look === 'status --short' && key in fleet.state.worktrees,

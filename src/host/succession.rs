@@ -237,7 +237,10 @@ mod tests {
         deaf: Arc<AtomicBool>,
     ) -> (Arc<Host>, Arc<FakeHerdr>, State) {
         use axum::response::IntoResponse;
-        let (_offline, fake, _) = fake_host(dir, "idle", "claude", ("> ", true)).await;
+        // An empty prompt line: the old pane holds no draft.
+        let rule = "─".repeat(20);
+        let empty = format!("{rule}\n❯ \n{rule}\n");
+        let (_offline, fake, _) = fake_host(dir, "idle", "claude", (&empty, true)).await;
         // herdr names a shell for every live pane; pid 1 holds no session.
         fake.shell_pids.lock().unwrap().insert("w:1".into(), 1);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

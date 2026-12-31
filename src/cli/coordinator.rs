@@ -148,6 +148,9 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             let attempt = std::env::var(crate::seat::ATTEMPT_ENV).ok();
             let data = crate::client::Paths::resolve(instance)?.dir;
             crate::seat::refuse_start_by_command(&data, attempt.as_deref())?;
+            if rotate::start_under_way(&dir) {
+                bail!(HOST_STARTS);
+            }
             if let Some(why) = root_elsewhere(cli).await {
                 bail!("{why}");
             }
@@ -193,7 +196,11 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let at = folder.as_deref().unwrap_or(&cwd);
                 match crate::client::Paths::resolve(instance) {
-                    Ok(p) => starts::coordinator(&p.dir, &id, program, args, at),
+                    Ok(p) => {
+                        note_start_by_hand(&p.dir, &dir, &id, || {
+                            starts::coordinator(&p.dir, &id, program, args, at)
+                        })?;
+                    }
                     Err(e) => eprintln!("agent-fleet: no record of this start: {e:#}"),
                 }
             }
@@ -343,8 +350,25 @@ pub(crate) async fn repo_check(ctx: &Ctx, one: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// The `[coordinator] cwd` folder of a rotation and the prompt file its new session reads.
-type Moved = (PathBuf, PathBuf);
+const HOST_STARTS: &str = "the host is starting a new coordinator right now, in a workspace of its \
+    own: nothing was started. Look again in some minutes";
+
+/// Notes a start by hand, then looks once more whether the host began one: the host looks for the
+/// note after it began, so one of the two always sees the other (#3163).
+fn note_start_by_hand(
+    data: &std::path::Path,
+    cfg_dir: &std::path::Path,
+    id: &str,
+    note: impl FnOnce(),
+) -> Result<()> {
+    let before = starts::read(data, id);
+    note();
+    if rotate::start_under_way(cfg_dir) {
+        starts::put_back(data, id, before);
+        bail!(HOST_STARTS);
+    }
+    Ok(())
+}
 
 /// The socket the `herdr` CLI talks to from here.
 pub(crate) fn herdr_socket() -> Result<std::path::PathBuf> {
@@ -656,6 +680,7 @@ async fn rotation_start(
     let mut current = rotate::read_rotation(dir).await?;
     let stale_incarnation = match &current {
         rotate::Rotation::Nudged { session: old, .. }
+        | rotate::Rotation::Vacant { session: old, .. }
         | rotate::Rotation::Failed { session: old, .. } => old != &session,
         _ => false,
     };
@@ -829,6 +854,10 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     // #2012: the times of the open PRs' checks, and the heads they were read of.
     let mut timed = Vec::new();
     let mut unread = false;
+    // #3173: the open PRs of each repository, whose running checks are looked at last.
+    let mut lists: Vec<(String, Vec<crate::prs::OpenPr>)> = Vec::new();
+    let mut lost_book = None;
+    let mut main_runs = None;
     // #2233: for a first baseline, every PR on no live branch, sure or not.
     let mut unheld = tick::Snapshot::default();
     if cfg.prs {
@@ -886,6 +915,27 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         let spooled = tick::spooled_tells(&ctx.paths.spool());
         rings = tick::checks_rings(&state, results, &spooled);
         rings.extend(ci_time::rings(&state, chrono::Utc::now(), &spooled));
+        // #3173: before the red ones are read, so that the lost job of a run that is over runs
+        // again by then.
+        if !*dry_run && !*baseline && replica.is_none() {
+            let book = red_main::silent::again::Book::load(dir.join("ci-lost.json"));
+            let mut book = book.map_err(|e| format!("what it did before is not known: {e:#}"));
+            if let Ok(book) = &mut book {
+                let read = results.iter().chain(&others.results);
+                let read = read.filter_map(|(slug, prs)| Some((&**slug, &**prs.as_ref().ok()?)));
+                let read: Vec<(&str, &[_])> = read.collect();
+                // As it was before this goes on: the lists were read then.
+                let all = read
+                    .iter()
+                    .flat_map(|(r, prs)| prs.iter().map(move |p| (*r, p)));
+                let on = all.filter(|(r, p)| book.is_on(r, p));
+                let on: Vec<String> = on.map(|(r, p)| format!("{r}#{}", p.number)).collect();
+                rings.retain(|ring| !on.contains(&ring.reference));
+                let went = red_main::silent::again::go_on(&gh, &state, &dir, book, &read).await;
+                rings.extend(went);
+            }
+            lost_book = Some(book);
+        }
         // #1433: a red default branch, asked for all repositories at once.
         let jobs_file = dir.join("ci-jobs.json");
         let jobs = red_main::Cache::load(&jobs_file);
@@ -904,6 +954,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         if let Err(e) = jobs.save(&jobs_file) {
             eprintln!("agent-fleet: tick: CI jobs not kept: {e:#}");
         }
+        main_runs = Some(jobs);
         for (slug, read) in reds {
             match read {
                 Ok(Some((branch, mut ci))) => {
@@ -944,6 +995,11 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                     eprintln!("agent-fleet: tick: CI of {slug}'s default branch unknown: {e:#}");
                 }
             }
+        }
+        if !*dry_run && !*baseline && replica.is_none() {
+            // A list that could not be read has no PRs, and its default branch is still looked at.
+            let all = listed.results.into_iter().chain(others.results);
+            lists.extend(all.map(|(slug, prs)| (slug, prs.unwrap_or_default())));
         }
     }
     // #454: no `gh` needed; the host tells the implementer a veto or a gate refusal itself.
@@ -1145,6 +1201,61 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             eprintln!("agent-fleet: tick: pr.state of {what} not written: {e:#}");
         }
     }
+    write_rings(ctx, &host, rings).await;
+    // A tick that failed above does not count; a quiet one does.
+    if woke.is_ok()
+        && !*dry_run
+        && let Err(e) = tick::write_completed(&tick::completed_path(&dir), chrono::Utc::now())
+    {
+        eprintln!("agent-fleet: tick: completion not recorded: {e:#}");
+    }
+    // #3173: last, as it may wait a minute for its second look: nothing else waits with it.
+    if let Some(book) = lost_book.filter(|_| !lists.is_empty()) {
+        let mut book = book;
+        let book = book.as_mut().map_err(|why| why.as_str());
+        running_jobs(ctx, &host, &gh, &dir, &state, &lists, book, main_runs).await;
+    }
+    woke
+}
+
+/// #3173: the running jobs of the open PRs and default branches: whose machine is gone, which are
+/// slow, and what waits long for a machine. `main_runs` has the runs the red reads listed.
+#[allow(clippy::too_many_arguments)]
+async fn running_jobs(
+    ctx: &Ctx,
+    host: &Actor,
+    gh: &str,
+    dir: &std::path::Path,
+    state: &State,
+    lists: &[(String, Vec<crate::prs::OpenPr>)],
+    book: Result<&mut red_main::silent::again::Book, &str>,
+    main_runs: Option<red_main::Cache>,
+) {
+    let file = dir.join("ci-files.json");
+    let cache = red_main::Cache::load(&file);
+    let repos: Vec<_> = lists
+        .iter()
+        .map(|(r, prs)| (r.as_str(), &prs[..]))
+        .collect();
+    let seen = red_main::silent::look(gh, &repos, &cache, red_main::silent::APART).await;
+    if let Some(mut seen) = seen {
+        let lost = std::mem::take(&mut seen.lost);
+        let lost = red_main::silent::again::act(gh, state, dir, book, lost).await;
+        let spooled = tick::spooled_tells(&ctx.paths.spool());
+        let rings = red_main::silent::rings(state, &lost, &spooled);
+        write_rings(ctx, host, rings).await;
+        let main_runs = main_runs.unwrap_or_default();
+        let asks = (gh, &cache, &main_runs);
+        let who = |repo: &str| ci_time::lead(state, repo, chrono::Utc::now());
+        let rings = red_main::usual::rings(asks, state, dir, &seen, &spooled, &who).await;
+        write_rings(ctx, host, rings).await;
+    }
+    if let Err(e) = cache.save(&file) {
+        eprintln!("agent-fleet: tick: workflow files not kept: {e:#}");
+    }
+}
+
+async fn write_rings(ctx: &Ctx, host: &Actor, rings: Vec<MsgSent>) {
     for ring in rings {
         let what = format!("{} {} to {}", ring.kind, ring.reference, ring.to);
         println!("coordinator tick: {what}");
@@ -1156,14 +1267,6 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             eprintln!("agent-fleet: tick: {what} not written: {e:#}");
         }
     }
-    woke?;
-    // Last, so a tick that failed above does not count; a quiet one does.
-    if !*dry_run
-        && let Err(e) = tick::write_completed(&tick::completed_path(&dir), chrono::Utc::now())
-    {
-        eprintln!("agent-fleet: tick: completion not recorded: {e:#}");
-    }
-    Ok(())
 }
 
 pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
@@ -1231,7 +1334,11 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             }
             let text = match over {
                 true => format!(
-                    "coordinator rotate failed: {reason}. The handover is back at {}; log: {}",
+                    "coordinator rotate failed: {reason}. {}The handover is back at {}; log: {}",
+                    match at_shell {
+                        true => format!("{}. ", rotate::LOOKS_AGAIN),
+                        false => String::new(),
+                    },
                     rotate::handover_path(&dir).display(),
                     log_path.display()
                 ),
@@ -1273,28 +1380,8 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
             return Err(anyhow::Error::msg(reason));
         }
-        let prep = || -> Result<(String, Vec<String>, Option<Moved>)> {
-            let folder = rotate::coordinator_folder(&dir)?;
-            let dir = std::path::absolute(&dir)?;
-            let name = rotate::name_of(&me.id, pane)?.to_string();
-            let prompt = rotate::rotated_prompt(
-                &setup::with_rules(&dir, setup::coordinator_prompt(&dir)?)?,
-                &handover,
-            );
-            // Its own file: a `coordinator claude` meanwhile must not drop the handover
-            // from the command a failure reports.
-            let file = setup::write_prompt(&dir, rotate::PROMPT_FILE, &prompt)?;
-            let argv = setup::claude_argv(
-                &file,
-                Some((pane, &name)),
-                rotate::ROTATED_OPENING,
-                crate::fleet_config::coordinator_model(&dir)?.as_deref(),
-                &setup::lean_args(&dir)?,
-            );
-            Ok((name, argv, folder.map(|f| (f, file))))
-        };
-        let (name, argv, folder) = match prep() {
-            Ok(prepared) => prepared,
+        let (name, argv, folder) = match rotate::prepare(&dir, &me.id, pane, &handover) {
+            Ok(p) => (p.name, p.argv, p.folder.map(|f| (f, p.prompt))),
             Err(e) => {
                 let reason = format!("{e:#}");
                 if let Err(w) =
@@ -1345,6 +1432,20 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 }
             }
         });
+        let (old_tx, mut old_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (old_dir, old_session) = (dir.clone(), session.clone());
+        let old_writer = tokio::spawn(async move {
+            while let Some(held) = old_rx.recv().await {
+                let old = rotate::RotationEvent::Old {
+                    attempt,
+                    session: old_session.clone(),
+                    held,
+                };
+                if let Err(e) = rotate::update_rotation(&old_dir, &old).await {
+                    eprintln!("agent-fleet: rotate: write down the old session: {e:#}");
+                }
+            }
+        });
         // What a doorbell left unsent in the old session's box may name; unread: none is ours.
         let tells: std::collections::BTreeSet<String> = ctx
             .state()
@@ -1371,6 +1472,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     steps: Some(&step_tx),
                     tells: Some(&tells),
                     data: Some(&data),
+                    old: Some(&old_tx),
                     folder: folder
                         .as_ref()
                         .map(|(path, prompt)| rotate::Folder { path, prompt }),
@@ -1379,6 +1481,10 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             .await;
             drop(step_tx);
             drop(late_tx);
+            drop(old_tx);
+            if let Err(e) = old_writer.await {
+                eprintln!("agent-fleet: rotate: writer of the old session: {e:#}");
+            }
             if let Err(e) = step_writer.await {
                 eprintln!("agent-fleet: rotate: rotation step writer: {e:#}");
             }
@@ -2423,4 +2529,37 @@ fn ask(question: &str, default: &str) -> Result<String> {
     std::io::stdin().read_line(&mut said)?;
     let said = said.trim();
     Ok(if said.is_empty() { default } else { said }.to_string())
+}
+
+#[cfg(test)]
+mod by_hand_tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::Path;
+
+    /// #3163: the host began a try between the command's first look and its note.
+    #[tokio::test]
+    async fn a_start_by_hand_gives_way_to_a_try_of_the_host() {
+        let d = tempfile::tempdir().unwrap();
+        let id = "agent:h/s/coordinator";
+        let note = || starts::coordinator(d.path(), id, "omp", &[], Path::new("/by-hand"));
+        note_start_by_hand(d.path(), d.path(), id, note).unwrap();
+        let noted = |want: bool| {
+            let is = matches!(starts::read(d.path(), id), starts::Read::Found(r) if r.folder == "/by-hand");
+            assert_eq!(is, want);
+        };
+        noted(true);
+        starts::remove(d.path(), id);
+        let me = std::process::id();
+        let vacancy = json!({ "agent": id, "pane": "w:1", "since": chrono::Utc::now(),
+            "reason": "r", "handover": "" });
+        let rotating = json!({ "state": "rotating", "attempt": 2, "session": "s", "agent": id,
+            "pid": me, "pid_started": rotate::process_started(me), "started": chrono::Utc::now(),
+            "step": { "step": "exit_sent", "dialog_answered": false }, "handover": "",
+            "pane": "w:1", "again": vacancy });
+        std::fs::write(rotate::rotation_path(d.path()), rotating.to_string()).unwrap();
+        assert!(rotate::start_under_way(d.path()));
+        assert!(note_start_by_hand(d.path(), d.path(), id, note).is_err());
+        noted(false);
+    }
 }

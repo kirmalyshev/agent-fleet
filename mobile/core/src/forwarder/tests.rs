@@ -6,7 +6,8 @@ use snow::Builder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
-use crate::noise::{MAX_HANDSHAKE, PATTERN, PROLOGUE, receive, send};
+use crate::hubs::tests::paired_with;
+use crate::noise::{MAX_HANDSHAKE, PATTERN, PROLOGUE, REFUSAL_PAUSE, REFUSALS, receive, send};
 
 /// What the stand-in hub does with a connection.
 #[derive(Clone, Copy, PartialEq)]
@@ -15,13 +16,21 @@ enum Manner {
     Echo,
     /// Closes after message 3, as for a removed phone.
     Refuse,
+    /// Closes the first connection after message 3, and admits every later one as `Echo`.
+    DropFirst,
+    /// Admits as `Echo`, but only after `SLOW`.
+    Slow,
     /// Admits, then sends a frame that does not decrypt.
     Garble,
 }
 
+const SLOW: Duration = Duration::from_millis(500);
+
 struct Stand {
     paired: Paired,
     dialled: Arc<AtomicUsize>,
+    /// The connections on which something came once it was admitted.
+    asked: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -38,11 +47,14 @@ async fn stand(manner: Manner) -> Stand {
     let address = listener.local_addr().unwrap().to_string();
     let dialled = Arc::new(AtomicUsize::new(0));
     let count = dialled.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let asking = asked.clone();
     let task = tokio::spawn(async move {
         loop {
             let (mut wire, _) = listener.accept().await.unwrap();
-            count.fetch_add(1, Ordering::SeqCst);
+            let before = count.fetch_add(1, Ordering::SeqCst);
             let hub_private = hub_private.clone();
+            let asking = asking.clone();
             tokio::spawn(async move {
                 let mut noise = Builder::new(PATTERN.parse().unwrap())
                     .prologue(PROLOGUE)
@@ -59,8 +71,11 @@ async fn stand(manner: Manner) -> Stand {
                 send(&mut wire, &out[..n]).await.unwrap();
                 let third = receive(&mut wire, MAX_HANDSHAKE).await.unwrap();
                 noise.read_message(&third, &mut clear).unwrap();
-                if manner == Manner::Refuse {
+                if manner == Manner::Refuse || (manner == Manner::DropFirst && before == 0) {
                     return;
+                }
+                if manner == Manner::Slow {
+                    tokio::time::sleep(SLOW).await;
                 }
                 let noise = noise.into_stateless_transport_mode().unwrap();
                 let n = noise.write_message(0, &[], &mut out).unwrap();
@@ -74,6 +89,9 @@ async fn stand(manner: Manner) -> Stand {
                 while let Ok(sealed) = receive(&mut wire, 65535).await {
                     let n = noise.read_message(got, &sealed, &mut clear).unwrap();
                     got += 1;
+                    if got == 1 {
+                        asking.fetch_add(1, Ordering::SeqCst);
+                    }
                     let m = noise.write_message(got, &clear[..n], &mut out).unwrap();
                     send(&mut wire, &out[..m]).await.unwrap();
                 }
@@ -88,12 +106,13 @@ async fn stand(manner: Manner) -> Stand {
             name: None,
         },
         dialled,
+        asked,
         task,
     }
 }
 
 async fn forwarder(stand: &Stand) -> Forwarder {
-    Forwarder::start(stand.paired.clone()).await.unwrap()
+    Forwarder::start(stand.paired.clone(), None).await.unwrap()
 }
 
 fn request(f: &Forwarder, path: &str, more: &str) -> String {
@@ -233,6 +252,7 @@ async fn a_hub_that_refuses_or_is_gone_is_said_without_its_secrets() {
     let f = forwarder(&refusing).await;
     let said = says(&f, request(&f, "/", &cookie(&f)).as_bytes()).await;
     assert!(said.starts_with("HTTP/1.1 401 "), "{said}");
+    assert_eq!(refusing.dialled.load(Ordering::SeqCst), REFUSALS);
 
     let gone = stand(Manner::Echo).await;
     let mut paired = gone.paired.clone();
@@ -240,10 +260,115 @@ async fn a_hub_that_refuses_or_is_gone_is_said_without_its_secrets() {
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     paired.address = free.local_addr().unwrap().to_string();
     drop(free);
-    let f = Forwarder::start(paired).await.unwrap();
+    let f = Forwarder::start(paired, None).await.unwrap();
     let said = says(&f, request(&f, "/", &cookie(&f)).as_bytes()).await;
     assert!(said.starts_with("HTTP/1.1 503 "), "{said}");
     assert!(said.ends_with("hub not reachable"), "{said}");
+}
+
+/// Only the hub's own refusal is told, and with what was so when the request began.
+#[tokio::test]
+async fn a_refused_request_is_told_with_what_was_up_when_it_began() {
+    let refusing = stand(Manner::Refuse).await;
+    let dropping = stand(Manner::DropFirst).await;
+    let gone = stand(Manner::Echo).await;
+    let mut away = gone.paired.clone();
+    drop(gone);
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    away.address = free.local_addr().unwrap().to_string();
+    drop(free);
+    let mut other = refusing.paired.clone();
+    other.hub_key[0] ^= 1;
+    for (paired, told) in [
+        (refusing.paired.clone(), vec![1]),
+        (dropping.paired.clone(), vec![]),
+        (away, vec![]),
+        (other, vec![]),
+    ] {
+        let up = Arc::new(AtomicUsize::new(1));
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let watch: Watch = Box::new({
+            let (up, heard) = (up.clone(), heard.clone());
+            move || {
+                // A later visit has begun by the time the answer comes.
+                let (began, heard) = (up.fetch_add(1, Ordering::SeqCst), heard.clone());
+                Box::new(move || heard.lock().unwrap().push(began))
+            }
+        });
+        let f = Forwarder::start(paired, Some(watch)).await.unwrap();
+        let mut wire = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
+        let head = request(&f, "/board", &cookie(&f));
+        wire.write_all(head.as_bytes()).await.unwrap();
+        // The first byte of an answer, whoever gives it.
+        exactly(&mut wire, 1).await;
+        assert_eq!(up.load(Ordering::SeqCst), 2);
+        assert_eq!(*heard.lock().unwrap(), told);
+    }
+}
+
+#[tokio::test]
+async fn one_handshake_cut_short_is_no_refusal() {
+    let stand = stand(Manner::DropFirst).await;
+    let f = forwarder(&stand).await;
+    let head = request(&f, "/board", &cookie(&f));
+    let mut wire = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
+    wire.write_all(head.as_bytes()).await.unwrap();
+    // The hub's echo of the request, and no 401 of the forwarder's.
+    let said = exactly(&mut wire, head.len()).await;
+    assert_eq!(String::from_utf8_lossy(&said), head);
+    assert_eq!(stand.dialled.load(Ordering::SeqCst), 2);
+    assert_eq!(stand.asked.load(Ordering::SeqCst), 1);
+}
+
+/// The page gives a press up while the hub is dialled, and the person presses again: were the
+/// first one carried after all, it would be sent twice.
+#[tokio::test]
+async fn a_request_given_up_while_the_hub_is_dialled_never_reaches_it() {
+    // Given up before the second dial, and while the hub is about to admit the first.
+    for manner in [Manner::DropFirst, Manner::Slow] {
+        let stand = stand(manner).await;
+        let f = forwarder(&stand).await;
+        // More than is read with the head: the end comes behind bytes that nobody has read.
+        let body = "x".repeat(8 * 1024);
+        let press = request(&f, "/board/answer", &cookie(&f)) + &body;
+        let mut wire = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
+        wire.write_all(press.as_bytes()).await.unwrap();
+        while stand.dialled.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(SLOW / 5).await;
+        drop(wire);
+        // Long enough for every dial there could be.
+        tokio::time::sleep(REFUSAL_PAUSE * 3 + SLOW).await;
+        assert_eq!(stand.dialled.load(Ordering::SeqCst), 1);
+        assert_eq!(stand.asked.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_look_at_a_hub_does_not_believe_one_refusal_either() {
+    let each = Duration::from_secs(3);
+    for (manner, answer, dialled) in [
+        (Manner::DropFirst, Ok(()), 2),
+        (Manner::Refuse, Err(Failure::Refused), REFUSALS),
+    ] {
+        let stand = stand(manner).await;
+        let (hubs, id) = paired_with(&stand.paired);
+        assert_eq!(hubs.probe_within(&id, each).await, Ok(Some(answer)));
+        assert_eq!(stand.dialled.load(Ordering::SeqCst), dialled);
+    }
+}
+
+#[tokio::test]
+async fn a_look_waits_for_a_silent_hub_no_longer_than_it_was_told() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut paired = stand(Manner::Echo).await.paired.clone();
+    paired.address = silent.local_addr().unwrap().to_string();
+    let (hubs, id) = paired_with(&paired);
+    let looked = hubs.probe_within(&id, Duration::from_millis(200));
+    let looked = tokio::time::timeout(Duration::from_secs(5), looked).await;
+    let looked = looked.expect("gives up");
+    assert_eq!(looked, Ok(Some(Err(Failure::Unreachable))));
 }
 
 #[tokio::test]

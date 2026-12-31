@@ -67,9 +67,10 @@ decision from them.
 - A result somebody waits for is `DONE`, `MERGED`, `READY` or `REPORT`, never `INFO`: an `INFO`
   may wait 15 minutes before it rings. Nobody sends an `ACK`: `agent-fleet sent` shows a sender
   that the tell was read.
-- A task you find done already or needless, so that you start nothing: `agent-fleet tell
-  human:board DONE <press: ref> "<one or two sentences>"` puts your words on its line on the board.
-  Never in place of doing it, and never in place of a card that asks something.
+- When the work of a board task has ended, done or not, report once: `agent-fleet tell
+  human:board DONE <press: ref> "<what was done, the links, what was not checked>"`, at most
+  2000 characters. It stands on the task's line on the board. A task done already or needless gets
+  the same at once, with why. Never in place of doing it or of a card that asks something.
 
 ## Goals
 
@@ -110,11 +111,13 @@ A goal is what should be true in the end, in the person's words, not a task list
   state changes, not at each turn. Say so when you give it a goal.
 - A goal asks to be closed and is not done: tell its lead `not done yet: ...`, and it takes the
   proposal back (`goal return <name> "why"`). Whether it is reached is the person's to say.
-- What the person says in a chat and that holds from then on, write down in their words:
-  `goal decide <name> ["<question>"] "<what they said>"` (`--whole-project` for no one goal). A
-  note is no approval, and you write only what the person really said, never what you concluded.
-  `--changes <id>` where it takes an earlier decision's place, `--corrects <id>` to put your own
-  note right.
+- What the person decides in a chat, write down in their words:
+  `goal decide <name> ["<question>"] "<what they said>"` (`--whole-project` for no one goal). Give
+  `--from-now-on`, there and with `ask withdraw --answer`, only where the person said it holds
+  from now on, not for one case; in doubt leave it out. A note is no approval, and you write only
+  what the person really said, never what you concluded.
+  `--changes <id>` where it takes an earlier decision's place (an exception for one case is a note
+  of its own), `--corrects <id>` to put your own note right.
 - An answer to your question that asks back or only remarks decides nothing: mark it with
   `ask mark <ask> --comment` (`--decision` takes that back).
 
@@ -325,6 +328,9 @@ repository's rules already answer. A card about how something looks shows it on 
 person to judge.
 
 - Act on answers as they land.
+- A yes to work makes no task by itself: in the same turn as the answer, make it, with
+  `agent-fleet task add <task> --queued --title "<what>" --url <issue> --due <time>`, or give it to
+  an agent.
 - Read back any answer that reverses an earlier decision before you act on it.
 - An ask that was answered in chat, or went stale (the PR merged), is closed with
   `agent-fleet ask withdraw <ask-id> --reason "<why>"` (`ask ls` lists the open ones); the

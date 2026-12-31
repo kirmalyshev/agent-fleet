@@ -151,6 +151,7 @@ fn card(chats: &[(Line, String, String)], says: &[String]) -> AskRaised {
         addressee: None,
         passes: vec![],
         merge_yes: None,
+        builds: None,
     }
 }
 

@@ -1474,8 +1474,9 @@ pub async fn run(
             }
             continue;
         }
-        let before = crate::sweep::Phrase::BeforeFleet.text();
-        let old = |r: &&Row| matches!(&r.verdict, Verdict::Blocked { why } if why.contains(before));
+        use crate::sweep::Phrase::{BeforeFleet, BeforeProject};
+        let of = |r: &Row, p: crate::sweep::Phrase| matches!(&r.verdict, Verdict::Blocked { why } if why.contains(p.text()));
+        let old = |r: &&Row| of(r, BeforeFleet) || of(r, BeforeProject);
         let retire: Vec<&Row> = sc.rows.iter().filter(|r| r.verdict.retires()).collect();
         for r in &sc.rows {
             match &r.verdict {
@@ -1504,8 +1505,12 @@ pub async fn run(
                 _ => {}
             }
         }
-        let old: Vec<&Row> = sc.rows.iter().filter(old).collect();
-        if !old.is_empty() {
+        for phrase in [BeforeFleet, BeforeProject] {
+            let old: Vec<&Row> = sc.rows.iter().filter(|r| of(r, phrase)).collect();
+            if old.is_empty() {
+                continue;
+            }
+            let before = phrase.text();
             out += &match old.len() {
                 1 => format!("  1 worktree stays, it is {before}:\n"),
                 n => format!("  {n} worktrees stay, each {before}:\n"),
@@ -3554,6 +3559,38 @@ mod tests {
         assert!(!Path::new(&tree).exists());
     }
 
+    /// A worktree a person made in a project before they connected it is theirs, though the fleet
+    /// was here first; one the fleet or its agent made there goes as before.
+    #[tokio::test]
+    async fn a_project_connected_later_loses_no_tree_from_before() {
+        use crate::connected_since::tests as projects;
+        let (_dir, repo, tree, _) = pushed();
+        let _line = since::fleet_was_first();
+        const STAYS: &str = "from before its project was connected";
+        let ready = async || {
+            matches!(
+                ruled(&repo, &tree, &no_owner(), 4).await,
+                Idle::Ready { .. }
+            )
+        };
+        assert!(ready().await, "no list yet: by the computer's time");
+        {
+            let _list = projects::connected(&repo, -1);
+            assert!(ready().await, "it was made after the connection");
+        }
+        let _list = projects::connected(&repo, 1);
+        keeps(ruled(&repo, &tree, &no_owner(), 4).await, STAYS);
+        assert!(crate::born::record(&crate::born::Birth {
+            path: tree.clone(),
+            agent: "agent:h/s/dv-1".into(),
+            session: None,
+            task: None,
+            at: Utc::now(),
+            command: None,
+        }));
+        assert!(crate::sweep::before_fleet(&tree).is_none());
+    }
+
     /// Put back from a backup a tree is born anew; its first reflog entry still tells.
     #[test]
     fn a_tree_put_back_from_a_backup_keeps_its_age() {
@@ -3623,5 +3660,27 @@ mod tests {
             "{said}"
         );
         assert!(Path::new(&tree).exists());
+    }
+
+    /// Whoever runs it in a project nobody connected wants the cleaning; in one just connected it
+    /// waits until a host has noted since when.
+    #[tokio::test]
+    async fn dev_clean_goes_as_before_where_nobody_connected_the_project() {
+        use crate::connected_since::tests::not_noted;
+        let (_dir, repo, tree, _) = pushed();
+        let _line = since::fleet_was_first();
+        let repos = [("o/r".to_string(), repo.clone())];
+        const STAYS: &str = "it is from before its project was connected";
+        for (connected, stays) in [(&[][..], false), (&[&*repo][..], true)] {
+            let _list = not_noted(Some(connected));
+            let fleet = Stub(std::sync::Mutex::new(Some(State::default())), true);
+            let said = run(&fleet, &repos, Some(&no_owner()), true).await;
+            assert_eq!(said.contains(STAYS), stays, "{said}");
+            let idle = matches!(
+                ruled(&repo, &tree, &no_owner(), 4).await,
+                Idle::Ready { .. }
+            );
+            assert_eq!(idle, !stays, "the rule `dev clean` asks");
+        }
     }
 }

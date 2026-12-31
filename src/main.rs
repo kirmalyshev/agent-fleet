@@ -31,6 +31,7 @@ mod client;
 mod cmdline;
 mod comeback;
 mod connected;
+mod connected_since;
 mod context_snapshot;
 mod daemon_log;
 mod decide;
@@ -47,6 +48,7 @@ mod follow;
 mod forge;
 mod freed;
 mod git;
+mod goal_stands;
 mod handoff;
 mod heavy;
 mod held;
@@ -61,6 +63,9 @@ mod hub;
 mod hub_file;
 mod idle;
 mod idle_state;
+mod idle_watch;
+mod idle_work;
+mod issue_list;
 mod job;
 mod kill;
 mod lead_advice;
@@ -71,6 +76,7 @@ mod limits;
 mod load_watch;
 mod lock;
 mod lockowner;
+mod machine_watch;
 mod mask;
 mod merge;
 mod mux;
@@ -99,10 +105,12 @@ mod prs;
 mod queued;
 mod quiet;
 mod quota;
+mod quota_pace;
 mod recommend;
 mod red_main;
 mod rejects;
 mod release;
+mod release_wait;
 mod remote_pane;
 mod replay;
 mod repo_scripts;
@@ -1173,10 +1181,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let events = client
                 .events_of(&["agent.usage"], room::cursor(&state, since))
                 .await?;
-            let peaks = scorecard::resources(&events, now, now - since)
-                .into_iter()
-                .map(|r| (r.agent, (r.rss_peak_gb * (1u64 << 30) as f64) as u64))
-                .collect();
+            let peaks = scorecard::peaks(&events, now, since);
             print!("{}", room::render(&room::room(&state, &peaks, now), &state));
         }
         Cmd::Top => print!(
@@ -1728,6 +1733,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 &state,
                 crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
             )));
+            f.extend(idle_watch::findings(&state, &ctx.paths.dir));
             let waits = host::comeback_waits(&ctx.paths.dir);
             f.extend(doctor::comeback_findings(waits));
             let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
@@ -1889,6 +1895,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 false => Ok(Vec::new()),
             };
             f.extend(doctor::ownerless_findings(&state, &host, &others));
+            f.extend(connected::findings(&ctx.cli.instance, &ctx.paths.dir));
             f.extend(leftovers::old::findings(&state, &host, &ctx.paths.dir));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,

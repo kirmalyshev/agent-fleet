@@ -26,9 +26,9 @@ pub use crate::retire_state::Retire;
 pub use gates::{GateRun, Green, RedAgain};
 pub(crate) use gates::{red_task, red_title};
 #[cfg(test)]
-pub use given::MAX_ANSWER;
+pub use given::MAX_REPORT;
+pub(crate) use given::{ANSWER_SHOWN, PASSES, SETUP_TEST_CHAT};
 pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
-pub(crate) use given::{PASSES, SETUP_TEST_CHAT};
 pub use given::{chat_task_head, chat_task_text};
 pub use giveups::{CardYes, Giveup};
 pub(crate) use goals::*;
@@ -54,6 +54,7 @@ mod ci;
 mod closing;
 pub(crate) mod decisions;
 pub use ci::CI_TELL;
+mod agreed;
 mod episodes;
 mod first_steps;
 mod gates;
@@ -81,6 +82,8 @@ mod retire_hand;
 mod spawns;
 mod succession;
 mod sweeps;
+pub(crate) use sweeps::HadTrees;
+pub use sweeps::KeptItem;
 mod tasks;
 mod tokens;
 mod windows;
@@ -202,6 +205,10 @@ pub struct State {
     /// The closing words each up agent's lead told it last (#3004). Gone when its life ends.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub closing: BTreeMap<String, closing::ClosingWords>,
+    /// The issues the operator said yes to on a card with `builds`, by `owner/repo#n` (#3172).
+    /// Kept while the work goes on, so it outlives the card.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agreed: BTreeMap<String, agreed::Agreed>,
     /// The tasks each up agent held and does not any more, by agent and task: `task.unassigned`
     /// (#2797). One goes when the agent is given the task again, all when its life ends.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -484,6 +491,9 @@ pub struct State {
     /// Goals by `goal:<slug>` (#2130), ended ones too: a name is used once in the fleet.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub goals: BTreeMap<String, Goal>,
+    /// The Start new texts whose goal takes no interview (#3035), the newest 200.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub no_questions: BTreeSet<String>,
     /// The placed goals, the first first: one order for the whole hub (#2576).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub goal_order: Vec<Place>,
@@ -2761,6 +2771,9 @@ impl State {
                     self.move_reminder(ask, &ReminderMove::Carried { tell: &e.id });
                 }
                 let to = self.recipient(&d.to).unwrap_or(&d.to).to_string();
+                if e.actor.id != to {
+                    self.note_changes_told(&to, &d.kind, ts);
+                }
                 if matches!(e.actor.kind, ActorKind::Agent | ActorKind::Human)
                     && e.actor.id != to
                     && self.agents.contains_key(&to)
@@ -3230,7 +3243,16 @@ impl State {
                 }
             }
             Known::TreeClaim(_) => self.fold_retire(e, k),
-            Known::GoalCreated(_)
+            Known::GoalWorkflow(_)
+            | Known::GoalRoundAsked(_)
+            | Known::GoalRoundAnswered(_)
+            | Known::GoalSummedUp(_)
+            | Known::GoalUnderstood(_)
+            | Known::GoalStage(_)
+            | Known::GoalPaused(_)
+            | Known::GoalResumed(_)
+            | Known::GoalNoQuestions(_)
+            | Known::GoalCreated(_)
             | Known::GoalChanged(_)
             | Known::GoalChangeProposed(_)
             | Known::GoalChangeAccepted(_)
@@ -3596,7 +3618,7 @@ impl State {
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.prune_mail(e.ts);
         self.prune_peer_tells(e.ts);
-        self.prune_given();
+        self.prune_given(e.ts);
         let mail = &self.mail;
         self.escalated
             .retain(|id| mail.get(id).is_some_and(Mail::queued));

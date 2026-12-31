@@ -44,6 +44,8 @@ pub struct Keep {
     /// For `Unreadable`: the proof itself, without what is written around it. One path is one ask
     /// however the sweep reached it.
     unreadable: Option<Box<str>>,
+    /// Its evidence names a person's file: `sent` leaves it out.
+    private: bool,
 }
 
 impl Keep {
@@ -56,6 +58,7 @@ impl Keep {
             failed: None,
             loose: false,
             unreadable: None,
+            private: false,
         }
     }
 
@@ -197,6 +200,24 @@ impl Keep {
         }
     }
 
+    /// `seen_now`, with evidence that stays on this machine (#3133): the name of a file that is
+    /// more likely a person's than an agent's.
+    pub fn seen_here(self, evidence: &str) -> Self {
+        Keep {
+            private: true,
+            ..self.seen_now(evidence)
+        }
+    }
+
+    /// The text for whoever is not on this machine.
+    pub fn sent(&self) -> &str {
+        if self.private {
+            self.reason()
+        } else {
+            &self.text
+        }
+    }
+
     /// Two reasons that both hold: the graver class, both texts, and an episode of their reasons
     /// without the evidence.
     pub fn and(self, other: Self) -> Self {
@@ -205,7 +226,10 @@ impl Keep {
             _ => other.class,
         };
         let stable = format!("{}; {}", self.reason(), other.reason());
-        Self::new(class, format!("{self}; {other}")).stable(stable)
+        Keep {
+            private: self.private || other.private,
+            ..Self::new(class, format!("{self}; {other}")).stable(stable)
+        }
     }
 
     /// The same reason with `end` after it, e.g. what was not done.
@@ -225,6 +249,11 @@ impl Keep {
 
     /// The same reason found inside something, or by a step that `prefix` names.
     pub fn within(self, prefix: &str) -> Self {
+        // `stable` goes, and with it the only short form two joined reasons have.
+        let short = match self.private {
+            true => Some(self.reason().into()),
+            false => self.fixed,
+        };
         Keep {
             // What is expected of the thing itself is news of a step that failed on it.
             class: match self.class {
@@ -233,7 +262,7 @@ impl Keep {
             },
             text: format!("{prefix}{}", self.text),
             stable: None,
-            fixed: self.fixed.map(|f| format!("{prefix}{f}").into()),
+            fixed: short.map(|f: Box<str>| format!("{prefix}{f}").into()),
             failed: None,
             ..self
         }
@@ -319,6 +348,34 @@ mod tests {
         ] {
             assert_eq!(Keep::hook_said(why).class(), class, "{why}");
         }
+    }
+
+    /// #3133: however a reason is wrapped, what it saw on this machine is not sent.
+    #[test]
+    fn what_is_seen_here_is_never_sent() {
+        let here = || Keep::plain("files beside").seen_here("plan.docx");
+        let other = || Keep::plain("dirty").seen_now("1 file");
+        for (keep, sent) in [
+            (here(), "files beside"),
+            (here().and(other()), "files beside; dirty"),
+            (other().and(here()), "dirty; files beside"),
+            (here().within("in /w: "), "in /w: files beside"),
+            (here().then("; left"), "files beside"),
+            (here().remove_failed(), "remove failed: files beside"),
+            (here().saved_in("/p"), "files beside"),
+            (
+                here().and(other()).within("in /w: "),
+                "in /w: files beside; dirty",
+            ),
+            (
+                here().and(other()).remove_failed(),
+                "remove failed: files beside; dirty",
+            ),
+        ] {
+            assert!(keep.to_string().contains("plan.docx"), "{keep}");
+            assert_eq!(keep.sent(), sent);
+        }
+        assert_eq!(other().sent(), "dirty. Seen now: 1 file");
     }
 
     #[test]

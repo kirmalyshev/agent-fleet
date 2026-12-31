@@ -75,6 +75,7 @@ const CAREFUL: Program = Program {
     queues_input: false,
     takes_in: false,
     token_log: TokenLog::No,
+    conversations: &[],
     compaction: Compaction::Before,
     cache_dir: None,
     ends_turn_with: None,
@@ -459,7 +460,9 @@ mod tests {
             skills,
             token_log: _,
             asking,
+            conversations,
         } = parse(kind, text, true).unwrap();
+        assert!(conversations.is_empty());
         assert_eq!((k, process), ("omp", "omp"));
         assert!(offered == Offer::Alone && !queues_input && !takes_in);
         assert!(turn_prompt.is_none() && !stop_check && typed.is_none());

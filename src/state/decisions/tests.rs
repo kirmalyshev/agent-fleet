@@ -131,6 +131,7 @@ fn raised() -> Known {
         addressee: None,
         passes: vec![],
         merge_yes: None,
+        builds: None,
     })
 }
 
@@ -578,7 +579,7 @@ fn every_order(l: &mut Log, ask: &str, left: usize, path: &mut Vec<String>) {
                 let Some(AskState::Open(a)) = l.s.asks.get(ask) else {
                     panic!("the ask is open")
                 };
-                l.book.answered(&e, Kind::Answer, ask, a, &name);
+                l.book.answered(&e, Kind::Answer, ask, a, &name, None);
             }
         }
         if l.book != before {
@@ -722,7 +723,7 @@ fn random_order(seed: u64) {
             };
             let a = a.clone();
             let e = l.event(PERSON, answer_of(&words), Some(ask));
-            l.book.answered(&e, Kind::Answer, ask, &a, &words);
+            l.book.answered(&e, Kind::Answer, ask, &a, &words, None);
             let q = asks.iter().position(|q| q == ask).unwrap();
             order.push(format!("answer {words} of question {q}"));
         } else {

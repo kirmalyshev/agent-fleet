@@ -101,27 +101,17 @@ pub(crate) async fn sample_agent(
         ..Default::default()
     };
     let d = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name())?;
-    // Another host prepares the worktree by its own fleet.toml.
-    let checkout = crate::fleet_config::machine_dir(&ctx.cli.instance)
-        .filter(|_| d.host == ctx.host_name())
-        .and_then(|m| crate::fleet_config::registered(&m).ok()?.remove(&repo));
-    let ready = match &checkout {
-        Some(at) => {
-            crate::repo_scripts::check(at, Some(&cfg), crate::repo_scripts::Script::Ready).await
-        }
-        None => crate::repo_scripts::Found::Unknown,
-    };
     let whom = format!(
         "{} (profile {}) on {}",
         cfg.profiles[&d.profile].kind, d.profile, d.host
     );
-    println!("{}", sample_says(&repo, &whom, &ready));
+    println!("{}", sample_says(&repo, &whom));
     if !yes {
         use std::io::{IsTerminal, Write};
         if !std::io::stdin().is_terminal() {
             bail!("not a terminal to ask in: pass --yes to start it");
         }
-        print!("Start it? [y/N] ");
+        print!("Set it up? [y/N] ");
         std::io::stdout().flush()?;
         let mut said = String::new();
         std::io::stdin().read_line(&mut said)?;
@@ -141,31 +131,19 @@ pub(crate) async fn sample_agent(
     )?))
 }
 
-/// What `repo sample` says before its yes: the agent is an ordinary one, so what it is asked to
-/// leave alone is only asked, and a spawn runs the repository's own `ready` (#2895).
-fn sample_says(repo: &str, whom: &str, ready: &crate::repo_scripts::Found) -> String {
-    let first = match ready {
-        crate::repo_scripts::Found::Uses(command) => {
-            format!("the fleet first runs this repository's own `{command}`")
-        }
-        _ => "the fleet first runs this repository's own command to prepare one, if it finds one"
-            .to_string(),
-    };
-    format!(
-        "This starts an agent on {repo}: {whom}. It works in a new worktree, where {first}. It is \
-         asked to look first: change nothing, run none of the repository's commands, report and \
-         propose. Then it builds only what you accept, in a draft pull request. It is only asked: \
-         nothing holds it to that."
-    )
+/// What `repo sample` says before its yes, then who it is.
+fn sample_says(repo: &str, whom: &str) -> String {
+    let says = crate::repo_scripts::setup_says(repo);
+    format!("{says}\nThe agent: {whom}.")
 }
 
 /// The brief that goes to the agent: the one in the binary, for `repo`, reporting to `lead`. A
 /// result left on the agent's own screen reaches nobody.
 fn sample_brief(repo: &str, lead: &str) -> String {
     format!(
-        "Repository: {repo}\n\n{}\nSend your report and proposals:\n`agent-fleet tell {lead} ASK {repo} \
-         \"<the owner's yes is needed: report, then numbered proposals>\"`\nWhen you are done, send \
-         the result (the pull request's link, or in one line why there is none):\n`agent-fleet tell {lead} DONE {repo} \"<result>\"`\n",
+        "Repository: {repo}\n\n{}\nWhen the pull request is ready, or if there is none, send your \
+         lead one line:\n`agent-fleet tell {lead} READY {repo}#<number> \"<full head sha>: the \
+         owner's to merge\"`\n`agent-fleet tell {lead} DONE {repo} \"<why there is none>\"`\n",
         crate::repo_scripts::BRIEF
     )
 }
@@ -207,6 +185,32 @@ fn spawn_request(
         Some(q) => request.re(q),
         None => request,
     }
+}
+
+/// A spawn a goal's stage holds (#3035). The retry of a queued one keeps its entry waiting,
+/// with why, as one that waits for a multiplexer does.
+fn held(retry: bool, why: String) -> Result<()> {
+    if retry {
+        eprintln!("{why}");
+        std::process::exit(queued::EXIT_CANNOT_START);
+    }
+    bail!(why)
+}
+
+/// Sends a spawn's request. A goal's stage can refuse the one of a goal's lead (#3035), so that
+/// one is sent or refused at once: a refused line of the spool makes a host fold its whole log
+/// again.
+pub(crate) async fn send_request(
+    ctx: &Ctx,
+    state: &State,
+    request: Envelope<Known>,
+) -> Result<String> {
+    if !state.leads_staged_goal(&request.actor.id) {
+        return ctx.write(request).await;
+    }
+    ctx.client()?.write_exclusive(&request).await?;
+    println!("spawn.requested {}", request.id);
+    Ok(request.id)
 }
 
 /// What `unqueue` says once its drop is written, by what the entry did.
@@ -316,8 +320,8 @@ async fn reviews_writer(ctx: &Ctx, state: &State, queued: Option<&str>) -> Resul
 
 /// The agent name a spawn without `--name` gets.
 ///
-/// A domain lead is named for its job, the title's words: no profile prefix and no issue number,
-/// both of which change while the job stays (#1356).
+/// A domain lead with no issue is named for its job, the title's words, with no profile prefix
+/// (#1356). One started on an issue is named by its number: an issue's title is a stranger's.
 fn default_name(
     level: Level,
     prefix: &str,
@@ -325,7 +329,7 @@ fn default_name(
     reviews: Option<&(String, u64)>,
     title: &str,
 ) -> String {
-    if level == Level::DomainLead {
+    if level == Level::DomainLead && issue.is_none() {
         return crate::brief::title_slug(title, 32);
     }
     match (issue, reviews) {
@@ -477,6 +481,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         reason: reason.as_deref().or(unreasoned),
         reviews: reviews.is_some(),
     };
+    // The work's goal.
+    let work_goal = (goal.as_deref().map(super::goals::goal_id))
+        // A caller with no name has no goal to pass on; the spawn says so further down.
+        .or_else(|| {
+            me.as_ref()
+                .ok()
+                .filter(|_| !*no_goal)
+                .and_then(|a| super::goals::inherited(&state, &a.id))
+        });
     let decided = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name());
     // Before anything is written, a queue entry included: a review that would not count starts no
     // agent (#1268). Over the limits there is no decision yet, so the one an empty fleet would get
@@ -493,6 +506,31 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         _ => None,
     };
     if let Some(d) = decided.as_ref().ok().or(unlimited.as_ref()) {
+        // A goal whose stage holds new work (#3035) starts nobody, but its own lead, and a lead
+        // with nothing but such a goal starts nobody at all: asked before the first write, the
+        // queue's too.
+        if let Ok(me) = &me
+            && let Some(why) = state.refuses_start_by(&me.id)
+        {
+            held(queued.is_some(), why)?;
+        }
+        if let Some(g) = &work_goal {
+            let name = name.clone().unwrap_or_else(|| {
+                let prefix = &cfg.profiles[&d.profile].prefix;
+                default_name(d.level, prefix, issue_n, reviews.as_ref(), &issue.title)
+            });
+            let task = match issue_n {
+                Some(n) => crate::state::task_id(&repo, n),
+                None => crate::brief::title_task_id(&repo, &name),
+            };
+            let agent = format!("agent:{}/{}/{name}", d.host, cfg.session);
+            let leads = matches!(d.level, Level::DomainLead | Level::ImplementationLead);
+            if let Some(why) =
+                state.refuses_holding(g, &task, leads.then_some(agent.as_str()), leads)
+            {
+                held(queued.is_some(), why)?;
+            }
+        }
         if let (Some((slug, pr)), Ok(me)) = (&reviews, &me) {
             let prefix = &cfg.profiles[&d.profile].prefix;
             let name = name.clone().unwrap_or_else(|| {
@@ -706,15 +744,6 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     }
     // Shown where the decision is made (#2198); a spawn goes on without it.
     let advice = super::assess::at_spawn(ctx, &repo, &issue.title, issue_n).await;
-    // The work's goal stands first in the brief: a lead cannot confirm words it has not read.
-    let work_goal = (goal.as_deref().map(super::goals::goal_id))
-        // A caller with no name has no goal to pass on; the spawn says so further down.
-        .or_else(|| {
-            me.as_ref()
-                .ok()
-                .filter(|_| !*no_goal)
-                .and_then(|a| super::goals::inherited(&state, &a.id))
-        });
     // Who may not take the task off its goal hears it before anything is started.
     if *no_goal
         && state.tasks.contains_key(&task)
@@ -849,7 +878,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         .then(|| finished_by(&state, &task))
         .flatten();
     let request = spawn_request(me.clone(), &ctx.cli.project, req, queued.as_deref());
-    let id = ctx.write(request).await?;
+    let id = send_request(ctx, &state, request).await?;
     // A kind that was given is kept also when the advice did not come in time: the kind alone.
     let assessed = match &advice {
         Some(a) => Some(a.kept(kind.clone())),
@@ -1283,10 +1312,10 @@ mod tests {
     }
 
     #[test]
-    fn a_domain_lead_is_named_for_its_job_without_prefix_or_issue() {
+    fn a_domain_lead_is_named_for_its_job_and_on_an_issue_by_the_number() {
         let name = |level, issue| default_name(level, "c-", issue, None, "UI lead");
         assert_eq!(name(Level::DomainLead, None), "ui-lead");
-        assert_eq!(name(Level::DomainLead, Some(7)), "ui-lead");
+        assert_eq!(name(Level::DomainLead, Some(7)), "c-7");
         assert_eq!(name(Level::Implementer, None), "c-ui-lead");
         assert_eq!(name(Level::Implementer, Some(7)), "c-7");
     }
@@ -1492,22 +1521,12 @@ mod sample_tests {
     }
 
     #[test]
-    fn before_the_yes_it_says_what_runs_and_what_is_only_asked() {
-        use crate::repo_scripts::Found;
-        let said = sample_says("o/demo", "claude", &Found::Uses("./dev setup".into()));
-        assert!(said.contains("first runs this repository's own `./dev setup`"));
-        assert!(said.contains("nothing holds it to that"), "{said}");
-        assert!(!said.contains("read-only"), "{said}");
-        let said = sample_says("o/demo", "claude", &Found::Unknown);
-        assert!(said.contains("if it finds one"), "{said}");
-    }
-
-    #[test]
-    fn its_brief_says_whom_to_send_the_result_to() {
+    fn its_brief_is_one_step_and_says_whom_to_send_the_result_to() {
         let brief = sample_brief("o/demo", "agent:h/s/lead");
-        assert!(
-            brief.contains("agent-fleet tell agent:h/s/lead DONE o/demo"),
-            "{brief}"
-        );
+        for said in ["READY o/demo#<number>", "DONE o/demo"] {
+            let tell = format!("agent-fleet tell agent:h/s/lead {said}");
+            assert!(brief.contains(&tell), "{brief}");
+        }
+        assert!(!brief.contains(" ASK "), "nothing waits for a yes: {brief}");
     }
 }

@@ -1,3 +1,4 @@
+import {AgentLinks} from './agentLink.tsx';
 import {useEffect, useState, type ComponentType, type ReactNode} from 'react';
 import {load, MENU, save} from './storage.ts';
 import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
@@ -54,6 +55,7 @@ import {setFilter, useAnswers, useKept, useUnsentKept} from './inboxStore.ts';
 import {GROUPS, More, TabBar, useCoordinator, type Coordinator} from './Phone.tsx';
 import {QuestionScreen} from './PhoneInbox.tsx';
 import {useTabScroll} from './scroll.ts';
+import {ConnectPhone} from './ConnectPhone.tsx';
 import {InboxTab} from './tabs/Inbox.tsx';
 import type {TabProps} from './tabs/tab.ts';
 import {tabAddress} from './taskView.ts';
@@ -441,12 +443,19 @@ export function Frame({
               ];
             })}
           </SideNavSection>
+          {/* Not on a paired phone, which the app signs in as `phone`: the hub refuses it there. */}
+          {token !== 'phone' && (
+            <SideNavSection title="Phones" isHeaderHidden>
+              <ConnectPhone token={token} />
+            </SideNavSection>
+          )}
         </SideNav>
       }>
       <VersionSaid version={version} />
       <BoardKeys board={live.data} views={VIEWS} onAppearance={onAppearance} onSignOut={onSignOut} />
       {/* Keyed, so a change of tab closes its window. */}
       {live.data?.given && <StartNew key={tab} given={live.data.given} isPromptPage={isPromptPage} />}
+      <AgentLinks board={live.data} token={token}>
       <HasStart.Provider value={!!live.data?.given && !hasOwnStart}>
         <Body
           tab={tab}
@@ -494,6 +503,7 @@ export function Frame({
         )}
       </Body>
       </HasStart.Provider>
+      </AgentLinks>
     </AppShell>
   );
 }

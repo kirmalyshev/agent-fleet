@@ -32,12 +32,22 @@ printf 'ready-to-be-read\r\n'
 tee -a "$1"
 "#;
 
-/// The next `tmux` of the path; while the file `blind` is there, the check of an open view fails,
-/// by the format only it asks for.
+/// The `tmux` in the folder `REAL`; while the file `blind` is there, the check of an open view
+/// fails, by the format only it asks for. Who asked is in `asked`, by pid.
 const SHIM: &str = r#"#!/bin/sh
-case "$*" in *pane_synchronized*) [ -e "${0%/shim/tmux}/blind" ] && { echo 'no answer' >&2; exit 1; } ;; esac
-PATH=${PATH#*:} exec tmux "$@"
+at=${0%/shim/tmux}
+case "$*" in *pane_synchronized*)
+  echo $PPID >>"$at/asked"
+  [ -e "$at/blind" ] && { echo 'no answer' >&2; exit 1; } ;;
+esac
+PATH='REAL':$PATH exec tmux "$@"
 "#;
+
+/// The folder of the machine's own `tmux`.
+fn real_tmux() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find(|d| d.join("tmux").is_file())
+}
 
 /// The far host's line to the hub.
 struct Line {
@@ -131,9 +141,7 @@ impl Fleet {
 
     fn env(&self, who: &str) -> Vec<(&'static str, String)> {
         let at = |p: &str| self.path(p).display().to_string();
-        let tmux = std::env::var_os("PATH")
-            .and_then(|p| std::env::split_paths(&p).find(|d| d.join("tmux").is_file()))
-            .map_or_else(String::new, |d| format!(":{}", d.display()));
+        let tmux = real_tmux().map_or_else(String::new, |d| format!(":{}", d.display()));
         vec![
             (
                 "PATH",
@@ -343,7 +351,14 @@ impl Fleet {
         std::os::unix::fs::symlink("/bin/bash", &shell).unwrap();
         write_script(&dir.path().join("agent.sh"), AGENT);
         std::fs::create_dir(dir.path().join("shim")).unwrap();
-        write_script(&dir.path().join("shim/tmux"), SHIM);
+        let real = real_tmux().unwrap().display().to_string();
+        write_script(&dir.path().join("shim/tmux"), &SHIM.replace("REAL", &real));
+        // A host puts its login shell's path first, and a Mac's has the real tmux before the shim.
+        // This file is read after the system's own.
+        let first = format!("PATH='{}':$PATH\n", dir.path().join("shim").display());
+        for who in ["hub", "far", "other"] {
+            std::fs::write(dir.path().join(who).join(".bash_profile"), &first).unwrap();
+        }
         let socket = HubSocket::new();
         let watch = Watch::new();
         watch.folder(dir.path());
@@ -708,6 +723,12 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
         &["display-message", "-p", "-t", &coordinator, "#{pane_tty}"],
     );
     let print = |text: &str| std::fs::write(&tty, format!("\x1b[2J\x1b[H{text}\r\n")).unwrap();
+    // Else `blind` blinds nobody, and the view is waited for in vain.
+    let far = std::fs::read_to_string(fleet.path("far.pid")).unwrap();
+    fleet.until("the far host checks its pane through the shim", || {
+        let asked = std::fs::read_to_string(fleet.path("asked")).ok()?;
+        asked.lines().any(|pid| pid == far).then_some(())
+    });
     std::fs::write(fleet.path("blind"), "").unwrap();
     assert_eq!(message(&mut seen, "stale").await["on"], true);
     print("nobodys-business");
@@ -1036,6 +1057,10 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
         say(&mut page, input).await;
     }
     while message(&mut page, "typed").await["n"] != 2 {}
+    // `typed` says tmux took the keys; the program writes its file a moment later.
+    fleet.until("named-two in the file", || {
+        got().contains("named-two").then_some(())
+    });
     let typed = got();
     assert_eq!(typed.matches("named-one").count(), 1, "{typed}");
     assert!(typed.find("named-one") < typed.find("named-two"), "{typed}");
@@ -1060,6 +1085,10 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     let third = json!({"type": "text", "text": "named-three\r", "n": 3, "after": 0});
     say(&mut page, third).await;
     assert_eq!(message(&mut page, "typed").await["n"], 3);
+    // Counted once the third line is in the file, so that the count is final.
+    fleet.until("named-three in the file", || {
+        got().contains("named-three").then_some(())
+    });
     assert_eq!(got().matches("named-").count(), 3);
 
     let mut page = typed_view().await;
