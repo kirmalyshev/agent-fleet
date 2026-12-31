@@ -119,8 +119,13 @@ function answerNothing({parser}: Terminal) {
   parser.registerCsiHandler({prefix: '?', final: 'h'}, onlyReports);
 }
 
+/** What a pane could not send as its agent was replaced: the pane of the next one says it. */
+let handed: {agent: string; typed: Typed[]} | null = null;
+
 type Props = {
   agent: string;
+  /** Its incarnation: what is typed here is for this one, and never for a later one. */
+  life: string;
   token: string;
   /** The other computer it runs on (#2500): nothing here types until that computer says it takes typing. */
   remote?: string;
@@ -141,11 +146,13 @@ type Props = {
   composerSlot?: HTMLElement | null;
 };
 
-export function PaneTerm({agent, token, remote, split, about, below, isPhone = false, hasField, isBlocked = false, stateAt = 0, composerSlot}: Props) {
+export function PaneTerm({agent, life, token, remote, split, about, below, isPhone = false, hasField, isBlocked = false, stateAt = 0, composerSlot}: Props) {
   const host = useRef<HTMLDivElement>(null);
   const send = useRef<(input: Input, name?: string, settle?: (outcome: Outcome) => void) => boolean>(() => false);
   // Typed here and not confirmed by the hub: it may not have reached the pane.
   const [unsent, setUnsent] = useState<Typed[]>([]);
+  const unsentNow = useRef<Typed[]>([]);
+  const addUnsent = (more: Typed[]) => setUnsent((unsentNow.current = [...unsentNow.current, ...more]));
   const [link, setLink] = useState<Link>({state: 'connecting'});
   const [refused, setRefused] = useState<string | null>(null);
   const [history, setHistory] = useState<string | null>(null);
@@ -253,7 +260,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
     const lost = held.current?.queue;
     if (!lost) return;
     keep(null);
-    setUnsent(before => [...before, ...lost.map(input => ({input}))]);
+    addUnsent(lost.map(input => ({input})));
   };
   const discard = (file: Attached) => {
     if (held.current?.waits.includes(file.key)) release();
@@ -270,7 +277,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
       if (!isDrawn.current) return;
       if (outcome.how === 'refused') return notEntered(`${label} was not typed: ${outcome.why}`);
       if (outcome.how === 'unconfirmed') {
-        setUnsent(before => [...before, {input, name: label}]);
+        addUnsent([{input, name: label}]);
         return lose();
       }
       const next = arrived(held.current, key, uploading());
@@ -313,7 +320,11 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
     };
   }, []);
 
-  useEffect(() => setUnsent([]), [agent]);
+  useEffect(() => {
+    if (handed?.agent !== agent) return;
+    addUnsent(handed.typed);
+    handed = null;
+  }, []);
 
   // The terminal is made anew under the one who types, as when the system turns dark: the new one
   // takes the keys, else the letters typed on work the page's shortcuts (#2719).
@@ -346,7 +357,9 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
     };
     const moved = () => term.buffer.active.cursorY !== row && follow();
     const fit = () => {
-      const {clientWidth: width, clientHeight: height} = box.current!;
+      // Gone, as in `follow`.
+      if (!box.current) return;
+      const {clientWidth: width, clientHeight: height} = box.current;
       const fontSize = fontFor({width, height}, term.cols, term.rows);
       term.options.fontSize = fontSize;
       setSize({cols: term.cols, rows: term.rows, fontSize});
@@ -395,7 +408,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
       term.focus();
     };
     const socket = paneSocket({
-      open: () => new WebSocket(paneUrl(location, agent), protocols(token)),
+      open: () => new WebSocket(paneUrl(location, agent, life), protocols(token)),
       answerMs: answerMs(location.hostname),
       isFar: isRemote,
       isHidden: () => document.visibilityState === 'hidden',
@@ -476,7 +489,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
         else if (message.type === 'refused') setRefused(message.why);
       },
       onUnsent: more => {
-        setUnsent(before => [...before, ...more]);
+        addUnsent(more);
         // Given up while the line is away: the Enter held behind it goes no more.
         if (linkNow.current !== 'live') lose();
       },
@@ -570,11 +583,16 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
       clearTimeout(turn);
       clearTimeout(cutEnds.current);
       socket.close(isDrawn.current);
+      if (!isDrawn.current && unsentNow.current.length) {
+        // For one drawn in the same step alone: a pane opened later is not told.
+        const own = (handed = {agent, typed: unsentNow.current});
+        setTimeout(() => handed === own && (handed = null));
+      }
       unfollow();
       hadKeys.current = !!host.current?.contains(document.activeElement);
       term.dispose();
     };
-  }, [code, agent, token, mode, isAndroid, isRemote, tries]);
+  }, [code, agent, life, token, mode, isAndroid, isRemote, tries]);
 
   // A phone's Read comes up with the output; leaving it leaves none of it behind.
   useEffect(() => {
@@ -676,7 +694,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
             {/* It may have arrived: a lost confirmation looks the same as lost input. */}
             <Text type="supporting" style={{overflowWrap: 'anywhere'}}>{`Not confirmed as sent: ${described(unsent)}. Check the pane before you type it again.`}</Text>
           </StackItem>
-          <Button size="sm" variant="ghost" label="Dismiss" style={{flexShrink: 0}} onClick={() => setUnsent([])} />
+          <Button size="sm" variant="ghost" label="Dismiss" style={{flexShrink: 0}} onClick={() => setUnsent((unsentNow.current = []))} />
         </HStack>
       )}
       {!hasField && !isShut && <KeptMessage agent={agent} hasNoFiles={isRemote} isLive={link.state === 'live'} send={(input, settle) => send.current(input, undefined, settle)} />}

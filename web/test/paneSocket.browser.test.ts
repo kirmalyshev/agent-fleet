@@ -9,6 +9,8 @@ import {fakeHub} from './harness.ts';
 
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
 let seats: object[] = [seat];
+/** `other`: another agent is there than the page was opened for. */
+let lives: {other?: boolean} = {};
 const hub = fakeHub(path => (path === '/board' ? BOARD : path === '/board/panes' ? {panes: seats} : undefined));
 
 const DESK = {viewport: {width: 1280, height: 900}};
@@ -19,10 +21,14 @@ const frame = (words: string) =>
 
 /** The panes with a socket played here: each one's messages, and `isSilent` for a network gone under it. */
 async function open(page: Page, {answers, remembers = false, isFar = false}: {answers: boolean; remembers?: boolean; isFar?: boolean}) {
-  const sockets: {said: {type: string; n?: number; text?: string}[]; isSilent: boolean; end: () => void}[] = [];
+  const sockets: {said: {type: string; n?: number; text?: string}[]; isSilent: boolean; end: () => void; url: string}[] = [];
   await page.routeWebSocket(/\/board\/pane\?/, (route: WebSocketRoute) => {
-    const socket = {said: [] as (typeof sockets)[number]['said'], isSilent: false, end: () => void route.close()};
+    const socket = {said: [] as (typeof sockets)[number]['said'], isSilent: false, end: () => void route.close(), url: route.url()};
     sockets.push(socket);
+    if (lives.other) {
+      route.send(JSON.stringify({type: 'gone', reason: 'the agent was replaced', final: true}));
+      return void route.close();
+    }
     route.onMessage(data => {
       const message = JSON.parse(String(data));
       socket.said.push(message);
@@ -133,6 +139,30 @@ for (const isFar of [false, true])
         assert.equal(await notice(page).count(), 0);
       })
       .finally(() => void (seats = [seat]));
+  });
+
+for (const isFar of [false, true])
+  test(`what was kept for an agent that was replaced ${isFar ? 'on another computer ' : ''}is named, also under the next one's terminal (#2879)`, () => {
+    const now = isFar ? {...seat, host: 'attic', remote: true} : seat;
+    seats = [now];
+    return hub
+      .open('#tab=kanban&token=good', DESK, async page => {
+        const sockets = await open(page, {answers: true, remembers: true, isFar});
+        await typing(page);
+        lives = {other: true};
+        sockets[0].end();
+        await page.getByText('Connection lost. Reconnecting.').waitFor();
+        await page.keyboard.type('rm');
+        await notice(page).getByText('Not confirmed as sent: rm.').waitFor();
+        assert.equal(letters(sockets[1]), '');
+        lives = {};
+        seats = [{...now, life: 'b'}];
+        await page.getByText('screen 3').waitFor({timeout: 20_000});
+        assert.match(sockets[2].url, /life=b$/);
+        await notice(page).getByText('Not confirmed as sent: rm.').waitFor();
+        assert.equal(letters(sockets[2]), '');
+      })
+      .finally(() => void ([seats, lives] = [[seat], {}]));
   });
 
 test('a terminal made anew as the page turns light goes on with what was typed (#2879)', () =>

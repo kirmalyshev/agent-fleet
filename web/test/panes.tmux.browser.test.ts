@@ -40,7 +40,7 @@ async function until(what: string, done: () => boolean | Promise<boolean>) {
   assert.fail(`never: ${what}`);
 }
 
-type Pane = {port: number; base: string; dir: string; got: string; pane: string; leadPane: string; leadGot: string; read: () => string; leadRead: () => string; answers: string; leadAnswers: string; restart: () => Promise<void>};
+type Pane = {port: number; base: string; dir: string; got: string; pane: string; leadPane: string; leadGot: string; read: () => string; leadRead: () => string; answers: string; leadAnswers: string; restart: () => Promise<void>; replace: () => Promise<void>};
 
 /** A hub of its own on a tmux server of its own, with a coordinator and a lead that write down what they read. */
 async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {}) {
@@ -101,7 +101,12 @@ async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {
     await post(2, 'host', `host:${host}`, 'agent.up', {agent: lead, host, kind: 'claude', state: 'idle', pane: leadPane});
     await post(3, 'agent', lead, 'agent.role', {agent: lead, level: 'domain-lead'});
 
-    await run({port, base, dir, got, pane, leadPane, leadGot, read, leadRead, answers, leadAnswers, restart});
+    /** Another agent under the coordinator's name, in its pane. */
+    const replace = async () => {
+      await post(4, 'host', `host:${host}`, 'agent.down', {agent});
+      await post(5, 'host', `host:${host}`, 'agent.up', {agent, host, kind: 'claude', state: 'idle', pane});
+    };
+    await run({port, base, dir, got, pane, leadPane, leadGot, read, leadRead, answers, leadAnswers, restart, replace});
   } finally {
     hub?.kill();
     try {
@@ -202,8 +207,10 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
  * byte passes either way on the WebSockets open now, and none of them is closed. New ones pass.
  */
 async function silentProxy(to: number) {
+  let isDown = false;
   const open: {isSilent: boolean; isSocket: boolean; ends: Socket[]}[] = [];
   const server = createServer(from => {
+    if (isDown) return void from.destroy();
     const hub = connect(to, '127.0.0.1');
     const pair = {isSilent: false, isSocket: false, ends: [from, hub]};
     open.push(pair);
@@ -221,6 +228,8 @@ async function silentProxy(to: number) {
   return {
     base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     silence: () => open.filter(pair => pair.isSocket).forEach(pair => void (pair.isSilent = true)),
+    /** Nothing gets through while it is. */
+    down: (is: boolean) => void (isDown = is),
     cut: () => open.filter(pair => pair.isSocket).forEach(pair => pair.ends.forEach(end => end.destroy())),
     close: () => {
       open.forEach(pair => pair.ends.forEach(end => end.destroy()));
@@ -260,6 +269,26 @@ test('what is typed into a pane over a network gone silent arrives over the next
       await until('it was typed', () => it.read().endsWith('after'));
       assert.equal(it.read().slice(it.answers.length), 'beforelost words\rafter');
       assert.equal(await page.locator('[data-unsent]').count(), 0);
+    }),
+  ));
+
+test('what is typed while the line is cut and the agent is replaced goes to nobody, and is named', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
+  withPane(it =>
+    behindProxy(it, async (page, proxy) => {
+      proxy.down(true);
+      proxy.cut();
+      await page.getByText('Connection lost. Reconnecting.').waitFor();
+      await page.keyboard.type('for the old one');
+      await it.replace();
+      proxy.down(false);
+      // It stays under the terminal of the one that came.
+      await page.waitForResponse(reply => new URL(reply.url()).pathname === '/board/panes', {timeout: 15_000});
+      await page.getByText('Typing goes to this pane').or(page.getByText('Watching.')).waitFor({timeout: 15_000});
+      await page.locator('[data-unsent]').getByText('Not confirmed as sent: for the old one.').waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.type('new');
+      await until('it was typed', () => it.read().endsWith('new'));
+      assert.equal(it.read().slice(it.answers.length), 'beforenew');
     }),
   ));
 

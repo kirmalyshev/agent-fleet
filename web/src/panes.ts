@@ -115,8 +115,9 @@ export const protocols = (token: string) => [
   `token.${Array.from(new TextEncoder().encode(token), b => b.toString(16).padStart(2, '0')).join('')}`,
 ];
 
-export const paneUrl = (page: {protocol: string; host: string}, agent: string) =>
-  `${page.protocol === 'https:' ? 'wss' : 'ws'}://${page.host}/board/pane?agent=${encodeURIComponent(agent)}`;
+/** `life`: a hub ends the socket of a page that was opened for another one than is there now. */
+export const paneUrl = (page: {protocol: string; host: string}, agent: string, life: string) =>
+  `${page.protocol === 'https:' ? 'wss' : 'ws'}://${page.host}/board/pane?agent=${encodeURIComponent(agent)}&life=${encodeURIComponent(life)}`;
 
 /** One socket's state. */
 export type Link = {state: 'connecting'} | {state: 'live'} | {state: 'gone'; why: string; isFinal?: boolean} | {state: 'lost'};
