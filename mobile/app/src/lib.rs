@@ -226,7 +226,7 @@ async fn back<R: Runtime>(
     app: State<'_, App>,
     id: String,
 ) -> Result<&'static str, Trouble> {
-    let turn = lock(&app.way).ask();
+    let turn = lock(&app.way).ask("the way back");
     let open = app.open.lock().await;
     let Some(open) = open.as_ref().filter(|open| open.id == id) else {
         return Ok("no");
@@ -241,7 +241,7 @@ async fn back<R: Runtime>(
     let gone = Url::parse(&at).ok().map(|at| window.navigate(at));
     if !matches!(gone, Some(Ok(()))) {
         let mut way = lock(&app.way);
-        way.leave(None);
+        way.leave(None, "a way back that did not load");
         return Err(Trouble::new("other", "the board did not open"));
     }
     show_hub(&window, open.name.as_deref());
@@ -249,7 +249,9 @@ async fn back<R: Runtime>(
     tauri::async_runtime::spawn(async move {
         let looked = hubs.probe(&id).await;
         if let Ok(Some(seen)) = &looked {
-            told(&format!("late: the hub was looked at: {seen:?}"));
+            told(&format!(
+                "late: visit {turn}, the hub was looked at: {seen:?}"
+            ));
         }
         match looked {
             Ok(Some(Err(agent_fleet_phone::Failure::Refused))) => refused_late(&app, turn, &id),
@@ -265,11 +267,16 @@ async fn back<R: Runtime>(
 /// The hub refuses the phone: off its board, whose every request is refused, to the app's page,
 /// which says it. Nothing of that board can be sent any more, so it is not kept.
 fn refused_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str) {
-    if go_home_if(app, &format!("open={id}"), Some((turn, None))) {
+    if go_home_if(
+        app,
+        &format!("open={id}"),
+        Some((turn, None)),
+        "a late refusal",
+    ) {
         lock(&app.state::<App>().way).release();
         told("late refusal: went to the app's page");
     } else {
-        told("late refusal: that visit of the board is over");
+        told(&format!("late refusal: visit {turn} of the board is over"));
     }
 }
 
@@ -295,15 +302,20 @@ async fn away_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str, at: Str
             }
             let state = app.state::<App>();
             if !lock(&state.way).still_up(turn) {
-                return told("late away: that visit of the board is over");
+                return told(&format!("late away: visit {turn} of the board is over"));
             }
             *lock(&state.unsent) = all;
         }
     }
-    if go_home_if(app, &format!("wait={id}"), Some((turn, Some(at)))) {
+    if go_home_if(
+        app,
+        &format!("wait={id}"),
+        Some((turn, Some(at))),
+        "a hub found away",
+    ) {
         told("late away: went to the waiting screen");
     } else {
-        told("late away: that visit of the board is over");
+        told(&format!("late away: visit {turn} of the board is over"));
     }
 }
 
@@ -323,7 +335,7 @@ fn unsent(app: State<'_, App>) -> &'static str {
 /// The person went elsewhere: a board still being opened does not appear.
 #[tauri::command]
 fn cancel(app: State<'_, App>) {
-    lock(&app.way).cancel();
+    lock(&app.way).cancel("the app's page, which went elsewhere");
 }
 
 /// Drops the forwarder of the hub `id` (of any, for `None`), which holds that hub's key, and
@@ -333,7 +345,7 @@ async fn disconnect<R: Runtime>(
     app: &App,
     id: Option<&str>,
 ) -> Result<(), Trouble> {
-    lock(&app.way).cancel();
+    lock(&app.way).cancel("a hub forgotten, or a start over");
     let mut open = app.open.lock().await;
     if id.is_none_or(|id| open.as_ref().is_some_and(|o| o.id == id)) {
         lock(&app.way).release();
@@ -789,14 +801,14 @@ fn strip_pressed() {
             // last look found it.
             if answered(there, until).await == Some(false) {
                 told("strip: the board is not there yet, to the list");
-                go_home(&app, "hubs");
+                go_home(&app, "hubs", "a press on the strip");
                 return;
             }
             *lock(&app.state::<App>().unsent) = answered(all, until).await;
             match answered(memory, until).await {
                 Some(false) => {
                     told("strip: to the list");
-                    go_home(&app, "hubs");
+                    go_home(&app, "hubs", "a press on the strip");
                     told("strip: went");
                 }
                 Some(true) => {
@@ -949,7 +961,7 @@ fn ask_before_leaving<R: Runtime>(window: &WebviewWindow<R>, words: &'static str
 fn leave_board() {
     if let Some(app) = PRESSED.get() {
         let app = app.clone();
-        tauri::async_runtime::spawn(async move { go_home(&app, "hubs") });
+        tauri::async_runtime::spawn(async move { go_home(&app, "hubs", "a press on the strip") });
     }
 }
 
@@ -973,8 +985,8 @@ pub extern "system" fn Java_io_github_kirmalyshev_agentfleet_phone_MainActivity_
 }
 
 /// Leaves the board for the app's page. `then` is the part after `#`.
-fn go_home<R: Runtime>(app: &AppHandle<R>, then: &str) {
-    go_home_if(app, then, None);
+fn go_home<R: Runtime>(app: &AppHandle<R>, then: &str, by: &'static str) {
+    go_home_if(app, then, None, by);
 }
 
 /// [`go_home`], for a late answer of the way back `late.0` only while its board is up; `false`:
@@ -983,6 +995,7 @@ fn go_home_if<R: Runtime>(
     app: &AppHandle<R>,
     then: &str,
     late: Option<(Turn, Option<String>)>,
+    by: &'static str,
 ) -> bool {
     let Some(window) = app.get_webview_window(WINDOW) else {
         return false;
@@ -1004,7 +1017,7 @@ fn go_home_if<R: Runtime>(
                     .or(Some(went));
             }
         }
-        way.leave(at);
+        way.leave(at, by);
     }
     show_hub(&window, None);
     let home = lock(&state.home).clone();
@@ -1025,7 +1038,7 @@ async fn resumed<R: Runtime>(app: AppHandle<R>) {
     let on_board = lock(&state.way).board().is_some();
     if on_board && !open.forwarder.alive().await {
         *lock(&state.unsent) = None;
-        go_home(&app, &format!("open={}", open.id));
+        go_home(&app, &format!("open={}", open.id), "a lost port");
     }
 }
 
@@ -1093,7 +1106,7 @@ pub fn run() {
                         let state = window.state::<App>();
                         if load.event() == PageLoadEvent::Started && nav::is_app_page(load.url()) {
                             if lock(&state.way).board().is_some() {
-                                lock(&state.way).leave(None);
+                                lock(&state.way).leave(None, "a load of the app's page");
                                 *lock(&state.unsent) = None;
                             }
                             show_hub(&window, None);

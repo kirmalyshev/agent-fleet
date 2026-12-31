@@ -33,21 +33,39 @@ pub struct Way {
 #[derive(Clone, Copy)]
 pub struct Turn(u64);
 
+/// Its number, as the log names a visit.
+impl std::fmt::Display for Turn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 impl Way {
-    pub fn ask(&mut self) -> Turn {
-        self.turn += 1;
+    /// `by`: who asks, for the log, as in the two below.
+    pub fn ask(&mut self, by: &'static str) -> Turn {
+        self.cancel(by);
         Turn(self.turn)
     }
 
     /// Every call made before this is stale.
-    pub fn cancel(&mut self) {
+    pub fn cancel(&mut self, by: &'static str) {
+        if let Some(over) = self.over(by) {
+            crate::told(&over);
+        }
         self.turn += 1;
+    }
+
+    /// The log's line when `by` ends the turn whose board is up: from here on no late answer of
+    /// that visit acts.
+    fn over(&self, by: &str) -> Option<String> {
+        let up = matches!(self.place, Place::Board { .. });
+        up.then(|| format!("way: visit {} of the board is over, by {by}", self.turn))
     }
 
     /// To the app's page, from a board that was at `at`; it is kept. Not one that was still at its
     /// launch address: it never got the launch's cookie, so it is opened anew.
-    pub fn leave(&mut self, at: Option<String>) {
-        self.cancel();
+    pub fn leave(&mut self, at: Option<String>, by: &'static str) {
+        self.cancel(by);
         if let Place::Board { origin } = &self.place {
             let root = format!("{origin}/");
             let launching = format!("{root}__launch");
@@ -123,7 +141,7 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// `work`, for a person who stays: `None` when they went elsewhere while it ran. It runs to its
 /// end all the same, so what it kept is kept.
 pub async fn unless_left<T>(way: &Mutex<Way>, work: impl Future<Output = T>) -> Option<T> {
-    let turn = lock(way).ask();
+    let turn = lock(way).ask("a pairing");
     let done = work.await;
     lock(way).holds(turn).then_some(done)
 }
@@ -139,7 +157,7 @@ pub async fn switch<F, E>(
     go: impl FnOnce(&F) -> Result<(), E>,
     stale: E,
 ) -> Result<(), E> {
-    let turn = lock(way).ask();
+    let turn = lock(way).ask("the opening of a hub");
     let mut open = open.lock().await;
     if !lock(way).holds(turn) {
         return Err(stale);
@@ -157,7 +175,7 @@ pub async fn switch<F, E>(
     let gone = go(&made);
     if gone.is_err() {
         let mut way = lock(way);
-        way.leave(None);
+        way.leave(None, "a board that did not load");
         way.release();
     }
     *open = Some(made);
@@ -223,11 +241,11 @@ mod tests {
     #[test]
     fn a_late_answer_acts_only_while_the_board_of_its_way_back_is_up() {
         let mut way = Way::default();
-        let turn = way.ask();
+        let turn = way.ask("a test");
         assert!(way.show(turn, "http://127.0.0.1:1".into()));
         let again = |way: &mut Way| {
-            way.leave(Some("http://127.0.0.1:1/goals".into()));
-            let turn = way.ask();
+            way.leave(Some("http://127.0.0.1:1/goals".into()), "a test");
+            let turn = way.ask("a test");
             assert!(way.back(turn).is_some());
             assert!(way.still_up(turn));
             turn
@@ -235,12 +253,12 @@ mod tests {
 
         // A newer call.
         let back = again(&mut way);
-        way.ask();
+        way.ask("a test");
         assert!(!way.still_up(back));
 
         // The list.
         let back = again(&mut way);
-        way.leave(None);
+        way.leave(None, "a test");
         assert!(!way.still_up(back));
 
         // The list, then the same hub again: A, the list, A.
@@ -249,11 +267,25 @@ mod tests {
         assert!(!way.still_up(first) && way.still_up(second));
 
         // Another hub.
-        way.leave(None);
+        way.leave(None, "a test");
         way.release();
-        let other = way.ask();
+        let other = way.ask("a test");
         assert!(way.show(other, "http://127.0.0.1:2".into()));
         assert!(!way.still_up(second) && way.still_up(other));
+    }
+
+    #[test]
+    fn who_ended_a_visit_is_said_once_with_its_number() {
+        let mut way = Way::default();
+        let turn = way.ask("a test");
+        assert_eq!(way.over("a test"), None);
+        assert!(way.show(turn, "http://127.0.0.1:1".into()));
+        assert_eq!(
+            way.over("a press").as_deref(),
+            Some("way: visit 1 of the board is over, by a press")
+        );
+        way.leave(None, "a press");
+        assert_eq!(way.over("a later call"), None);
     }
 
     #[tokio::test]
@@ -300,7 +332,7 @@ mod tests {
             }
         });
         settle().await;
-        lock(&app.way).cancel();
+        lock(&app.way).cancel("a test");
         finish.send(()).ok();
         assert_eq!(working.await.unwrap(), None);
         assert_eq!(*lock(&app.made), ["paired"]);
@@ -312,7 +344,7 @@ mod tests {
         let app = Arc::new(App::default());
         let (first, one) = call(&app, "a");
         settle().await;
-        lock(&app.way).cancel();
+        lock(&app.way).cancel("a test");
         first.send(()).ok();
         assert_eq!(one.await.unwrap(), Err("stale"));
         assert!(lock(&app.shown).is_empty());
@@ -322,26 +354,26 @@ mod tests {
     #[test]
     fn a_board_left_for_the_list_is_gone_back_to_where_it_was_until_it_is_released() {
         let mut way = Way::default();
-        let turn = way.ask();
+        let turn = way.ask("a test");
         assert!(way.show(turn, "http://127.0.0.1:1".to_owned()));
-        way.leave(Some("http://127.0.0.1:1/#tasks".to_owned()));
+        way.leave(Some("http://127.0.0.1:1/#tasks".to_owned()), "a test");
         assert!(way.kept() && way.board().is_none());
-        let stale = way.ask();
-        let turn = way.ask();
+        let stale = way.ask("a test");
+        let turn = way.ask("a test");
         assert_eq!(way.back(stale), None);
         assert_eq!(way.back(turn).as_deref(), Some("http://127.0.0.1:1/#tasks"));
         assert_eq!(way.board(), Some("http://127.0.0.1:1"));
         // From elsewhere than the board's own origin: its first page.
-        way.leave(Some("http://127.0.0.1:2/".to_owned()));
-        let turn = way.ask();
+        way.leave(Some("http://127.0.0.1:2/".to_owned()), "a test");
+        let turn = way.ask("a test");
         assert_eq!(way.back(turn).as_deref(), Some("http://127.0.0.1:1/"));
-        way.leave(None);
+        way.leave(None, "a test");
         way.release();
-        let turn = way.ask();
+        let turn = way.ask("a test");
         assert_eq!(way.back(turn), None);
         // Left before the launch ended: nothing to go back to.
         assert!(way.show(turn, "http://127.0.0.1:1".to_owned()));
-        way.leave(Some("http://127.0.0.1:1/__launch?k=0".to_owned()));
+        way.leave(Some("http://127.0.0.1:1/__launch?k=0".to_owned()), "a test");
         assert!(!way.kept());
     }
 }
