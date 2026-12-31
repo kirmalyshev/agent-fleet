@@ -20,7 +20,7 @@ type Agents = Record<string, {state?: string; since?: string}>;
 export const agentsOf = (board: Board) => board.state.agents as Agents;
 export type Paneof = (agent: string) => string | null;
 
-export const SAYS: Record<Mark & (GoalMark | 'proposed'), string> = {proposed: 'new goal', asking: 'waits for you', working: 'in work', stuck: 'blocked', idle: 'nobody works on it', none: 'no task yet'};
+export const SAYS: Record<Mark & (GoalMark | 'proposed'), string> = {proposed: 'new goal', asking: 'waits for you', working: 'in work', stuck: 'held', idle: 'stands still', none: 'no task yet'};
 export const isProposed = (row: GoalRow) => row.waits?.ask === 'accept';
 /** Puts the heading that says `name` at the top, once it is drawn. */
 export function useAtHeading(name?: string) {

@@ -2,9 +2,6 @@
 //! (#2576). Worked out from the state, never stored. The goals page asks here and `idle_work`
 //! says why an agent rests, so the page and the agent list cannot say two things of one agent.
 
-// The goals page asks it once its words are decided (#2918).
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};

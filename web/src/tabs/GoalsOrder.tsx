@@ -13,19 +13,15 @@ import {Token} from '@astryxdesign/core/Token';
 import {ArrowDown, ArrowUp, ChevronDown, ChevronRight, Pin} from 'lucide-react';
 import {AgentLink} from '../agentLink.tsx';
 import {pressId} from '../answers.ts';
-import type {GoalsOrder as Order, OrderedGoal} from '../goals.ts';
+import type {GoalRow, GoalsOrder as Order, OrderedGoal} from '../goals.ts';
 import {postPress, type PressBody} from '../goalsPress.ts';
-import {goalAddress, matches, plural, short} from '../goalsView.ts';
+import {goalAddress, matches, short} from '../goalsView.ts';
 import {taskAddress} from '../taskView.ts';
 import {Dim, Tagged, TALL} from './goalParts.tsx';
+import {Bar, Holds} from './Way.tsx';
 
 /** How many of a goal's rows show before "N more". */
 const SHOWN = 5;
-
-export function orderSummary({goals}: Order): string {
-  const tasks = goals.reduce((n, g) => n + g.begun.length + g.free.length, 0);
-  return `${plural(goals.length, 'goal')}, ${plural(tasks, 'open task')}.`;
-}
 
 /** One arrow press: the row, which way, and the row drawn beside it there. */
 type Move = {id: string; isTask: boolean; up: boolean; past: string};
@@ -73,7 +69,7 @@ function Opener({isOpen, onToggle, children}: {isOpen: boolean; onToggle: () => 
   );
 }
 
-function OneGoal({goal, number, before, after, isChanging, isWaiting, isMore, onMore, onMove}: {goal: OrderedGoal; number: number; /** The goals drawn beside it. */ before?: string; after?: string; isChanging: boolean; isWaiting: boolean; isMore: boolean; onMore: () => void; onMove: (move: Move) => void}) {
+function OneGoal({now, row, goal, number, before, after, isChanging, isWaiting, isMore, onMore, onMove}: {now: number; /** The same goal's row in the lists: its bar and its line. */ row?: GoalRow; goal: OrderedGoal; number: number; /** The goals drawn beside it. */ before?: string; after?: string; isChanging: boolean; isWaiting: boolean; isMore: boolean; onMore: () => void; onMove: (move: Move) => void}) {
   const {isMobile} = useAppShellMobile();
   const [isBegun, setBegun] = useState(false);
   const blocked = goal.begun.filter(t => t.kind === 'blocked').length;
@@ -94,11 +90,11 @@ function OneGoal({goal, number, before, after, isChanging, isWaiting, isMore, on
         </div>
         {isChanging && <Arrows isWaiting={isWaiting} id={goal.id} name={goal.text} up={goal.up ? goalMove(true, before) : undefined} down={goal.down ? goalMove(false, after) : undefined} onMove={onMove} />}
       </div>
-      {said && (
-        <HStack>
-          <Opener isOpen={isBegun} onToggle={() => setBegun(!isBegun)}>{said}</Opener>
-        </HStack>
-      )}
+      <Holds id={goal.id} holds={row?.holds} now={now} />
+      <HStack gap={3} vAlign="center" wrap="wrap">
+        <Bar way={row?.way} />
+        {said && <Opener isOpen={isBegun} onToggle={() => setBegun(!isBegun)}>{said}</Opener>}
+      </HStack>
       {isBegun &&
         goal.begun.map(t => (
           <div key={t.id} style={{paddingInlineStart: 32}}>
@@ -136,7 +132,7 @@ function OneGoal({goal, number, before, after, isChanging, isWaiting, isMore, on
   );
 }
 
-export function GoalsOrder({order, filter, token}: {order: Order; filter: string; token: string}) {
+export function GoalsOrder({order, rows, filter, token, now}: {rows: GoalRow[]; order: Order; filter: string; token: string; now: number}) {
   const {isMobile} = useAppShellMobile();
   const [isAsked, setAsked] = useState(false);
   const [more, setMore] = useState<ReadonlySet<string>>(new Set());
@@ -206,6 +202,8 @@ export function GoalsOrder({order, filter, token}: {order: Order; filter: string
         {shown.map(({goal, at}) => (
           <OneGoal
             key={goal.id}
+            now={now}
+            row={rows.find(r => r.id === goal.id)}
             goal={goal}
             number={at + 1}
             before={order.goals[at - 1]?.id}

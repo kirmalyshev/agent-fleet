@@ -31,6 +31,7 @@ requests are yours to keep.
 - A pull request ready to merge that someone else merges is yours to announce: the full head sha,
   the verdict, what was not checked. An agent: tell it directly. Another person: comment on it where
   the repository's rules say so, else first one card to your own person: it goes out in their name.
+- A card that asks for a merge marks its yes with `--merge-yes` and `--head` (`agent-fleet ask --help`).
 - A proposed goal of your project that another leads: read it, then `agent-fleet goal check <goal>
   <version> "<what you saw>"`. It opens nothing; the yes is the person's. The version stands in
   `agent-fleet goals`; new words need a new check. Not fit: tell the coordinator why and do not

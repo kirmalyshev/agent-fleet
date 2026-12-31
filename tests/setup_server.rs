@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use setup_home::{
-    Home, free_port, git, hold_opened, hold_port, holders, open_lock, soon, tmux_machine,
+    Home, free_port, git, hold_port, holders, lock_opened, lock_port, open_lock, soon, tmux_machine,
 };
 
 /// A GitLab that signs anybody in, until `refuses` is set. Its project's address.
@@ -193,7 +193,7 @@ fn holds_a_port_for_another_program() {
         return;
     };
     let number = std::env::var("TEST_PORT").unwrap().parse().unwrap();
-    let _port = hold_port(locks.as_ref(), number).unwrap();
+    let _port = lock_port(locks.as_ref(), number).unwrap();
     std::fs::write(std::path::Path::new(&locks).join("held"), "").unwrap();
     std::thread::sleep(std::time::Duration::from_secs(300));
 }
@@ -215,22 +215,26 @@ fn a_port_is_one_tests_alone_until_it_ends() {
         .spawn()
         .unwrap();
     soon("held", || locks.join("held").exists().then_some(()));
-    assert!(hold_port(&locks, one.number).is_none(), "the other has it");
-    let mine = hold_port(&locks, two.number).unwrap();
+    assert!(lock_port(&locks, one.number).is_none(), "the other has it");
+    let mine = lock_port(&locks, two.number).unwrap();
     assert!(
-        hold_port(&locks, two.number).is_none(),
+        lock_port(&locks, two.number).is_none(),
         "in one program too"
     );
     drop(mine);
     assert!(!locks.join(two.number.to_string()).exists(), "left behind");
-    assert!(hold_port(&locks, two.number).is_some());
+    assert!(lock_port(&locks, two.number).is_some());
 
     other.kill().unwrap();
     other.wait().unwrap();
-    assert!(hold_port(&locks, one.number).is_some(), "it is dead");
+    assert!(lock_port(&locks, one.number).is_some(), "it is dead");
 
     // One that a program listens on is not given out, and its holder is named.
-    let _listens = std::net::TcpListener::bind(("127.0.0.1", two.number)).unwrap();
+    // A program that another thread starts may still have a copy of the listener of `free_port`.
+    let _listens = soon("the port free", || {
+        std::net::TcpListener::bind(("127.0.0.1", two.number)).ok()
+    });
+    assert!(lock_port(&locks, two.number).is_some(), "no test holds it");
     assert!(hold_port(&locks, two.number).is_none());
     if std::path::Path::new("/proc/self/cmdline").exists() {
         let me = std::process::id();
@@ -250,10 +254,10 @@ fn a_lock_whose_file_was_removed_meanwhile_holds_nothing_and_removes_nothing() {
     let file = dir.path().join(port.number.to_string());
     let opened = open_lock(&file);
     std::fs::remove_file(&file).unwrap();
-    let third = hold_port(dir.path(), port.number).unwrap();
-    assert!(hold_opened(file.clone(), opened, port.number).is_none());
+    let third = lock_port(dir.path(), port.number).unwrap();
+    assert!(lock_opened(file.clone(), opened, port.number).is_none());
     assert!(file.exists(), "the third's file is gone");
-    assert!(hold_port(dir.path(), port.number).is_none());
+    assert!(lock_port(dir.path(), port.number).is_none());
     drop(third);
     assert!(!file.exists());
 }

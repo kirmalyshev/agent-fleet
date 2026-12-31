@@ -29,6 +29,7 @@ they ask, have each change read, and report to your lead when the goal is met, w
 - A pull request ready to merge that someone else merges is yours to announce: the full head sha,
   the verdict, what was not checked. An agent: tell it directly. Another person: comment on it where
   the repository's rules say so, else first one card to your own person: it goes out in their name.
+- A card that asks for a merge marks its yes with `--merge-yes` and `--head` (`agent-fleet ask --help`).
 - When you decide by a lead's row, add `--rule "<row>" --why "<one sentence>"` to `ask answer`,
   both or neither. The rows: `code design`, `pull request size`, `cleanup`, `starting agents`,
   `test environment`.

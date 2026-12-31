@@ -2574,16 +2574,17 @@ merge approval, money, access, any other or no rule, and a host's escalation hav
 answer is marked as a question that should not have come (`avoidable` in `agent-fleet ask log`);
 no other answer says anything about that, so nothing adds to the "needed" count since #2881.
 Before it a tick that was on until taken off marked every answer, "avoidable" also when nobody
-touched it. When the answer came
-in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. With
-`--from-now-on` (also on `goal decide`) it is marked as holding from now on, and only such notes,
-and those written before the mark, stand open under **What you told your leads** on the Goals
-page; the rest are under **All notes**. A note that corrects or changes a marked one is marked too. When
-someone else than the asker writes it, the hub tells the asker those words in the same step. That
-does not close another agent's card that has a command, comes from a host, or is about a new
-goal, a merge, a deploy, money, deleting, sending outside, access or a login, personal or
-customer data, the fleet's settings or guards, or names no rule the fleet knows: such a card waits
-for your press on the board.
+touched it. A card that asks for a merge marks the option that is your yes (`ask --merge-yes
+"<option>" --head <owner/repo>#<n>@<full sha>`): pressing it approves exactly those merges at those
+heads, any other answer none. When the answer came in chat, `agent-fleet ask withdraw <id> --reason
+<why> --answer <what was said>` keeps it. With `--from-now-on` (also on `goal decide`) it is marked
+as holding from now on, and only such notes, and those written before the mark, stand open under
+**What you told your leads** on the Goals page; the rest are under **All notes**. A note that
+corrects or changes a marked one is marked too. When someone else than the asker writes it, the hub
+tells the asker those words in the same step. That does not close another agent's card that has a
+command, comes from a host, or is about a new goal, a merge, a deploy, money, deleting, sending
+outside, access or a login, personal or customer data, the fleet's settings or guards, or names no
+rule the fleet knows: such a card waits for your press on the board.
 What was decided before is found with `agent-fleet decisions <words>`, and `ask` shows it to an
 agent before it raises a question: a repeated question, or a second card within an hour on an
 issue already answered, is refused unless the agent says what changed (`--new-fact`, shown on the card). When
@@ -2647,12 +2648,17 @@ work seen for it leaves a day after it was read. The × on a line clears it at o
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
 prompt says so and keeps your text.
 
-The Goals table says under "Tasks done" how many are blocked, and at the right when each goal last
-moved; where the window cuts that column off, a goal that does not move says so in words under its
-own. What waits for you in a row (**Start it?**, **Close it?**) is a link to the goal, where you
-answer. A project's **Decisions** and, where its Rules screen answers, **Rules** stand beside its
-name. By project, a goal whose lead is gone or missing has **Give to another** or **Give to a lead**,
-the window of the goal's page. The row then names the new lead, or says when the coordinator was asked for one.
+Over the lists one line counts the goals that move, wait for you and are stuck. Each goal has a bar,
+a part a task (past 20 a block a kind): done, with an agent, for you or held, not begun; and one
+line under its words says why it moves or does not, the first that fits of: what waits for you, who
+works, when a lead with a task of it was last at work, whom outside it waits for, why its agent rests, what blocks
+it, work handed in that waits for the merge, an agent with several tasks, work that nobody does. The
+mark beside the goal says the same: it turns only while the goal moves, is a red triangle where it
+is held, a circle where it stands for another reason. The line leads to the goal, where you answer.
+So does **Start it?** of a proposed goal. A project's **Decisions** and, where its Rules screen
+answers, **Rules** stand beside its name. By project, a goal whose lead is gone or missing has
+**Give to another** or **Give to a lead**, the window of the goal's page. The row then names the new
+lead, or says when the coordinator was asked for one.
 
 **In order** lists the goals as the queues take them: the projects you put in order first, then the
 order of goals. Under a goal, its tasks under way and blocked are one line that opens, and the list
