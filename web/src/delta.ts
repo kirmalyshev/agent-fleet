@@ -114,6 +114,7 @@ export function distrust(token: string, names: string[]) {
   if (!isTrusted) return;
   isTrusted = false;
   const page = document.querySelector<HTMLMetaElement>('meta[name="board-page"]')?.content ?? '';
-  const body = JSON.stringify({page, names: names.slice(0, MOST_NAMES).map(name => name.slice(0, MOST_CHARS))});
+  // By characters: half of a pair is no text to the hub, and it would refuse them all.
+  const body = JSON.stringify({page, names: names.slice(0, MOST_NAMES).map(name => [...name].slice(0, MOST_CHARS).join(''))});
   fetch('/board/differs', {method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'}, body, signal: AbortSignal.timeout(30_000)}).catch(() => {});
 }

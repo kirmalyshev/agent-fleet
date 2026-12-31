@@ -2,6 +2,7 @@
 // `AGENT_FLEET_BIN`, a built `agent-fleet`.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import {once} from 'node:events';
 import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {createServer, type AddressInfo} from 'node:net';
 import {tmpdir} from 'node:os';
@@ -80,7 +81,12 @@ test('many steps of a changing board, merged by the page, are the hub’s board 
     await step();
     assert.ok(deltas > steps * 0.8, `${deltas} of ${steps} answers were changes`);
   } finally {
-    hub.kill();
+    // It may write there until it is gone.
+    if (hub.exitCode === null && hub.signalCode === null) {
+      const gone = once(hub, 'exit');
+      hub.kill();
+      await gone;
+    }
     rmSync(dir, {recursive: true, force: true});
   }
 });

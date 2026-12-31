@@ -122,10 +122,11 @@ test('a wrong board is replaced at once and named once, nothing typed is lost, a
 
 test('changes that do not fit bring the whole board at once', () =>
   open(async (page, hub) => {
-    hub.spoil(delta => delta.push({at: ['state', 'no such map'], set: {a: 1}}));
+    // Longer than the hub takes: cut between two characters and never within one.
+    hub.spoil(delta => delta.push({at: ['state', `x${'\u{1F600}'.repeat(200)}`], set: {a: 1}}));
     await sees(page, hub, 'Changed once');
     await arrived(hub.differs, 1);
-    assert.deepEqual(hub.differs[0]!.names, ['state/no such map']);
+    assert.deepEqual(hub.differs[0]!.names, [`state/x${'\u{1F600}'.repeat(113)}`]);
     assert.equal(hub.sinces.at(-1), null);
   }));
 
