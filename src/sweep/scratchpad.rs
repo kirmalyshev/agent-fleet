@@ -36,7 +36,7 @@ pub(super) struct Found {
     changed: (i64, i64),
     entries: usize,
     /// Where the walk started.
-    top: PathBuf,
+    pub(super) top: PathBuf,
     /// The user whose files these should be.
     uid: u32,
     /// A socket, pipe or device, or another user's file, is inside (#1477).
