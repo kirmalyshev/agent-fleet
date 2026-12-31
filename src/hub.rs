@@ -12208,6 +12208,21 @@ console.log("ok");
             "{link}"
         );
         assert!(link.ends_with("&name=desk"), "{link}");
+        // The squares the page draws (#3175): a square of them, with a finder in its first corner.
+        let qr: Vec<&str> = made["qr"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert!(
+            qr.len() >= 21 && qr.iter().all(|r| r.len() == qr.len()),
+            "{qr:?}"
+        );
+        assert!(
+            qr[0].starts_with("11111110") && qr[0].ends_with("01111111"),
+            "{qr:?}"
+        );
         let (_, listed) = ask("devices", Some("shared")).await;
         assert_eq!(listed["devices"][0]["name"], "pocket", "{listed}");
         assert!(listed["devices"][0].get("key").is_none(), "{listed}");
