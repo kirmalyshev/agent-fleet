@@ -141,11 +141,11 @@ test('the coordinator is called that, and a paused goal says why it has no task'
   page = {...goalPage(), tasks: [], course: {state: 'paused', at: {stage: 'placed'}, by: 'coordinator', why: 'the bank', ends: 'its word'}};
   return at(goal, COMPUTER, async tab => {
     await tab.getByText('Paused by the coordinator: the bank').waitFor();
-    await tab.getByText('Paused: no new tasks.').waitFor();
+    await tab.getByText('Paused: no new tasks.', {exact: true}).waitFor();
   });
 });
 
 test('a goal with no task says before the yes when tasks come', () => {
   page = {...goalPage(), tasks: [], course: summary};
-  return at(goal, COMPUTER, async tab => void (await tab.getByText('Tasks come after your yes.').waitFor()));
+  return at(goal, COMPUTER, async tab => void (await tab.getByText('Tasks come after your yes.', {exact: true}).waitFor()));
 });

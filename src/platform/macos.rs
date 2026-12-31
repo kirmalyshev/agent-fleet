@@ -415,6 +415,23 @@ pub fn memory() -> Memory {
     }
 }
 
+pub fn booted_at() -> Option<DateTime<Utc>> {
+    // SAFETY: sysctlbyname writes the value and length of the type passed here.
+    let at = unsafe {
+        let mut at: libc::timeval = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::timeval>();
+        (libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            &mut at as *mut libc::timeval as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) == 0)
+            .then_some(at)?
+    };
+    DateTime::from_timestamp(at.tv_sec, 0)
+}
+
 /// What `parse_vm_stat` sums: active, wired and what the compressor holds.
 // `libc` points to a crate of its own for the Mach calls; the one here is all that is needed.
 #[allow(deprecated)]

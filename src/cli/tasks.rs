@@ -585,7 +585,13 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             after,
             goal,
             no_goal,
+            due,
         } => {
+            // Refused before anything is written.
+            let due = due
+                .as_deref()
+                .map(|d| cli::due::due_at(d, now))
+                .transpose()?;
             let task = ctx.task_id(task);
             let project = ctx.project_of(&task);
             let me = ctx.me().await?;
@@ -607,6 +613,9 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 None => new.then(|| cli::goals::inherited(&known, &me.id)).flatten(),
             };
             let off = *no_goal && !new && cli::goals::hung(&known, &me, &task)?.is_some();
+            if due.is_some() {
+                cli::due::may_set_due(&known, &me, &task)?;
+            }
             if let Some(g) = &goal {
                 cli::goals::open_goal(&known, g)?;
                 // Refused by its stage (#3035) before the task is made, not half-way.
@@ -645,13 +654,13 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
                 on_goal(ctx, &me, &task, goal.as_deref(), off).await?;
                 println!("{task} queued, no owner");
-                return Ok(());
+                return add_due(ctx, &task, due).await;
             }
             if known.owner_of(&task) == Some(agent.as_str()) {
                 println!("{task} is already assigned to {agent}");
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
                 on_goal(ctx, &me, &task, goal.as_deref(), off).await?;
-                return Ok(());
+                return add_due(ctx, &task, due).await;
             }
             let assigned = claim_of(&known, me.clone(), &project, &task, &agent, lead.clone());
             let id = assigned.id.clone();
@@ -659,6 +668,14 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             println!("task.assigned {id}: {task} → {agent}");
             add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
             on_goal(ctx, &me, &task, goal.as_deref(), off).await?;
+            add_due(ctx, &task, due).await?;
+        }
+        TaskCmd::Due { task, when, .. } => {
+            let due = when
+                .as_deref()
+                .map(|d| cli::due::due_at(d, now))
+                .transpose()?;
+            cli::due::set_due(ctx, task, due).await?;
         }
         TaskCmd::OffGoal { task } => {
             let task = ctx.task_id(task);
@@ -713,21 +730,7 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         TaskCmd::Rm { task: None, .. } => {
             unreachable!("clap requires a task without --orphaned")
         }
-        TaskCmd::Done { task, failed } => {
-            let state = if *failed {
-                TaskState::Failed
-            } else {
-                TaskState::Completed
-            };
-            ctx.task_event(
-                task,
-                Known::TaskState(TaskStateChanged {
-                    state,
-                    reason: None,
-                }),
-            )
-            .await?;
-        }
+        TaskCmd::Done { .. } => cli::ended::done(ctx, &crate::forge::program(), now).await?,
         TaskCmd::Ls { all } => print!("{}", ui::tasks(&ctx.state_to_show().await?, *all, now)),
         TaskCmd::Rename {
             task,
@@ -775,6 +778,14 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `task add --due`, once the task is there.
+async fn add_due(ctx: &Ctx, task: &str, due: Option<DateTime<Utc>>) -> Result<()> {
+    let Some(due) = due else { return Ok(()) };
+    cli::due::set_due(ctx, task, Some(due))
+        .await
+        .context("the task is added, its due time is not")
 }
 
 /// Whether a spooled event creates `id` (`task.created`, or a rename to it).
@@ -1112,17 +1123,20 @@ where
             ask,
             reason,
             answer,
+            from_now_on,
         }) => {
             let id = ctx.ask_id(ask).await?;
             let answer = answer.clone();
             let answer = answer.map(cli::chat::words_or_stdin).transpose()?;
+            // Said of an answer only: a plain withdrawal says nothing of it.
+            let standing = answer.is_some().then_some(*from_now_on);
             let e = Envelope::new(
                 ctx.me().await?,
                 &ctx.cli.project,
                 Known::AskWithdrawn(AskWithdrawn {
                     answer,
                     reason: reason.clone(),
-                    standing: None,
+                    standing,
                 }),
             );
             if let Err(err) = ctx.write(e.re(&id)).await {

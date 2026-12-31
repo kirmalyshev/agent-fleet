@@ -5483,7 +5483,7 @@
           "additionalProperties": false,
           "properties": {
             "reason": {
-              "description": "Why, when the writer is not the one whose work it is (#2576).",
+              "description": "Why, when the writer is not the one whose work it is (#2576), or what an end leaves\n(#3172: `task done --all`, `--rest`, `--given-up`).",
               "type": [
                 "string",
                 "null"
@@ -16267,6 +16267,14 @@
         "Rung": {
           "description": "The newest day past due that was rung for, and who heard it then.",
           "properties": {
+            "at": {
+              "description": "When the message of the pieces nobody holds last named it (#3172).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "day": {
               "description": "Whole days of 24 hours past the due time.",
               "format": "int64",
@@ -17319,6 +17327,13 @@
             },
             "project": {
               "type": "string"
+            },
+            "reason": {
+              "description": "The `reason` of the `task.state` that ended it, or what was said of the end later\n(#3172); gone once somebody claims it again.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "record": {
               "anyOf": [
