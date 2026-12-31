@@ -20,6 +20,7 @@ hub/goals 2
 hub/goals/decisions 1
 hub/goals/press 1
 idle_work 3
+idle_work/page 1
 lead_advice 2
 lead_advice/offers 2
 merge 2
