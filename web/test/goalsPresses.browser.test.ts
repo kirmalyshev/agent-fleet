@@ -128,6 +128,8 @@ test('a question is answered on the goal’s page with the Inbox’s card, Undo 
 
 test('on a phone a question opens its screen, and Back returns to the goal', () =>
   at(goal, PHONE, async tab => {
+    // The goal's own page first: the list, which stands a moment longer, asks the same question.
+    await tab.getByRole('heading', {name: WORDS}).waitFor();
     await tab.getByRole('link', {name: /What should the order button say/}).click();
     await tab.getByRole('button', {name: 'Inbox', exact: true}).click();
     await tab.getByRole('button', {name: 'Change', exact: true}).waitFor();
