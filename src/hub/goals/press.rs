@@ -823,7 +823,7 @@ impl Hub {
                 ..
             } => {
                 let d = GoalRoundAnswered {
-                    goal: id,
+                    goal: id.clone(),
                     answers: answers.clone(),
                     rest_as_recommended: *rest,
                     not_yet: None,
@@ -832,7 +832,7 @@ impl Hub {
                 let events = vec![at(Known::GoalRoundAnswered(d), Some(round))];
                 (
                     events,
-                    "answered your questions (`agent-fleet goals` shows the goal)".into(),
+                    format!("answered your questions (`agent-fleet goal interview {id}` shows them)"),
                     "these answers change nothing",
                 )
             }

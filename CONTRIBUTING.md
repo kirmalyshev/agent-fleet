@@ -197,7 +197,7 @@ installers goes there.
 | `src/hub/goals/proposals.rs` | The work agents propose in a project, `GET /board/goals/proposals` (#2823). |
 | `src/cli/ended.rs` | `task done`: the end of a task and what its open issue still needs, `--all`, `--rest`, `--given-up` (#3172). |
 | `src/cli/due.rs` | A task's due time: `task due`, `task add --due` (#2656). |
-| `src/cli/goals.rs` | `agent-fleet goal` and `--goal`: each event is folded first and written only if the fold takes it. |
+| `src/cli/goals.rs` | `agent-fleet goal` and `--goal`: each event is folded first and written only if the fold takes it. `goals/interview.rs` reads a goal's rounds and summaries from the log. |
 | `src/hub/owed.rs` | Writes the reminders of questions nobody answered (#2967). |
 | `src/hub/peers.rs` | The link between two hubs (#2570): dialing and accepting it, sending a tell, what the far hub may make this one write, receipts and the reminder. |
 | `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, which multiplexer a seat's pane is in, and each socket's input, refused once the agent left its pane. |

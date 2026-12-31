@@ -4,6 +4,8 @@
 //! The fold drops a goal event its writer may not write, in silence. So each is folded on the
 //! hub's state first, and written only if it changes what it is about.
 
+mod interview;
+
 use std::collections::BTreeSet;
 
 use crate::cli::writes;
@@ -37,6 +39,11 @@ async fn decide(
     (changes, corrects): (Option<String>, Option<String>),
     (new_project, from_now_on): (bool, bool),
 ) -> Result<()> {
+    if let GoalCmd::Interview { goal } = cmd {
+        let events = ctx.client()?.events_of(&interview::TYPES, None).await?;
+        println!("{}", interview::read(&goal_id(goal), &events));
+        return Ok(());
+    }
     let me = ctx.me().await?;
     let client = ctx.client()?;
     let state = client.state().await.map_err(|err| {
@@ -658,6 +665,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     let mut added = None;
     let (goal, body) = match cmd {
         GoalCmd::Decide { .. } => unreachable!("answered above"),
+        GoalCmd::Interview { .. } => unreachable!("answered above"),
         GoalCmd::Ask { .. }
         | GoalCmd::Answered { .. }
         | GoalCmd::Summary { .. }
