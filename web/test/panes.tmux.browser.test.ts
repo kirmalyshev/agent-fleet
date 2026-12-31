@@ -35,9 +35,10 @@ const freePort = () =>
     });
   });
 
-async function until(what: string, done: () => boolean | Promise<boolean>) {
+/** Waits until `done`; `what` may be told when it is not, as the failure is said then. */
+async function until(what: string | (() => string | Promise<string>), done: () => boolean | Promise<boolean>) {
   for (const end = Date.now() + 15000; Date.now() < end; await new Promise(next => setTimeout(next, 50))) if (await done()) return;
-  assert.fail(`never: ${what}`);
+  assert.fail(`never: ${typeof what === 'string' ? what : await what()}`);
 }
 
 type Pane = {port: number; base: string; dir: string; got: string; pane: string; leadPane: string; leadGot: string; read: () => string; leadRead: () => string; answers: string; leadAnswers: string; restart: () => Promise<void>; replace: () => Promise<void>};
@@ -239,6 +240,11 @@ async function silentProxy(to: number) {
 }
 
 /** A page of the pane behind a proxy, ready to be typed into. */
+/** The words of `words` (see the test) that are not in `text`, for a failure to name them. */
+function missingWords(text: string) {
+  const missing = Array.from({length: 120}, (_, i) => String(i).padStart(4, '0') + ' ').filter(word => !text.includes(word));
+  return `${120 - missing.length} of 120 words in, missing ${missing.length ? missing.slice(0, 8).join('|') + (missing.length > 8 ? '...' : '') : 'none'}`;
+}
 async function behindProxy({port, read}: Pane, run: (page: Page, proxy: Awaited<ReturnType<typeof silentProxy>>) => Promise<void>) {
   const proxy = await silentProxy(port);
   const browser = await chromium.launch();
@@ -297,6 +303,14 @@ test('600 keys typed while the line is cut, goes silent and the hub is restarted
     behindProxy(it, async (page, proxy) => {
       const words = Array.from({length: 120}, (_, i) => `${String(i).padStart(4, '0')} `).join('');
       let isTyped = false;
+      // The keys the page has taken, counted in the page, for a failure to say how far the typing was.
+      await page.evaluate(() => {
+        const w = window as Window & {typed?: number};
+        w.typed = 0;
+        addEventListener('keydown', () => void (w.typed = (w.typed ?? 0) + 1), true);
+      });
+      const typedSoFar = () => page.evaluate(() => (window as Window & {typed?: number}).typed ?? 0);
+      const startedAt = it.read().length;
       const typing = page.keyboard.type(words, {delay: 15}).then(() => (isTyped = true));
       const breaks = [proxy.cut, proxy.silence, it.restart];
       let broken = 0;
@@ -307,7 +321,7 @@ test('600 keys typed while the line is cut, goes silent and the hub is restarted
         await new Promise(next => setTimeout(next, 100));
         const arrived = it.read().length;
         // Only while keys are still to come: once all are typed, nothing is waited for.
-        await until('keys arrive again', () => isTyped || it.read().length > arrived);
+        await until(async () => `keys arrive again: ${it.read().length - startedAt} characters arrived since the typing began, ${await typedSoFar()} keys typed so far, typing ${isTyped ? 'ended' : 'going on'}; ${missingWords(it.read().slice(startedAt))}; named as unsent on the page: ${JSON.stringify(await page.locator('[data-unsent]').allTextContents())}; the pane holds ${JSON.stringify(it.read().slice(-40))}`, () => isTyped || it.read().length > arrived);
         await new Promise(next => setTimeout(next, 300));
       }
       await typing;
