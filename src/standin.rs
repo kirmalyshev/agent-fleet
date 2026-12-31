@@ -1267,7 +1267,7 @@ mod tests {
             Err("its session record is torn".into())
         });
         assert!(why.contains("record is torn"), "{why}");
-        std::fs::remove_dir_all(&home).unwrap();
+        std::fs::rename(&home, s.scratch.join("its-own")).unwrap();
         symlink(theirs.path(), &home).unwrap();
         let why = asks();
         assert!(why.contains("cannot be told"), "a linked home: {why}");
