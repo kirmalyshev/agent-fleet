@@ -26,11 +26,16 @@ while IFS= read -r line; do
 done
 "#;
 
+/// What a hub says that finds its port taken.
+const PORT_TAKEN: &str = "Address already in use";
+
 pub struct Home {
     /// Before `dir`: it ends the server and removes the folder.
     pub watch: Watch,
     pub dir: tempfile::TempDir,
     pub port: u16,
+    /// Every port this home was given, held until its programs have ended.
+    pub ports: Vec<Port>,
     /// What a test sets for every program it starts, as a shorter wait.
     pub env: Vec<(&'static str, &'static str)>,
 }
@@ -137,7 +142,8 @@ impl Home {
         self.watch.process(setup.id());
         let out = setup.wait_with_output().unwrap();
         // #2773: what the hub itself said is in its pane, gone with this home once the test fails.
-        if String::from_utf8_lossy(&out.stdout).contains("the hub does not answer") {
+        let said = String::from_utf8_lossy(&out.stdout);
+        if said.contains("the hub does not answer") || said.contains(PORT_TAKEN) {
             eprintln!("{}", self.hub_evidence());
         }
         out
@@ -163,8 +169,57 @@ impl Home {
         }
         let mut ss = Command::new("ss");
         ss.args(["-tanp", &format!("( sport = :{} )", self.port)]);
-        format!("{all}--- sockets on port {}\n{}", self.port, run(ss))
+        let sockets = run(ss);
+        format!(
+            "{all}--- sockets on port {}\n{sockets}{}",
+            self.port,
+            holders(&sockets)
+        )
     }
+
+    /// `soon` for what a hub has to do: a hub that could not start ends the wait at once, and the
+    /// failure says who has its port.
+    pub fn soon_with_hub<T>(&self, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+        let mut looks = 0;
+        soon(what, || {
+            let got = look();
+            looks += 1;
+            // One look in five: it asks tmux for every pane.
+            if got.is_none() && looks % 5 == 0 {
+                let evidence = self.hub_evidence();
+                assert!(!evidence.contains(PORT_TAKEN), "never {what}:\n{evidence}");
+            }
+            got
+        })
+    }
+
+    /// Another port for this home, not the one it has.
+    pub fn another_port(&mut self) -> u16 {
+        self.ports.push(free_port());
+        self.ports.last().unwrap().number
+    }
+}
+
+/// Whose the processes are that `ss` names: the command of each and its fleet's folder, and nothing
+/// else of its environment. Linux only.
+pub fn holders(ss: &str) -> String {
+    let mut all = String::new();
+    for pid in ss.split("pid=").skip(1) {
+        let pid = pid.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+        let read = |what: &str| {
+            let raw = std::fs::read(format!("/proc/{pid}/{what}")).unwrap_or_default();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            text.split_terminator('\0').map(String::from).collect()
+        };
+        let (command, env): (Vec<String>, Vec<String>) = (read("cmdline"), read("environ"));
+        let home = env.iter().find(|v| v.starts_with("AGENT_FLEET_HOME="));
+        all.push_str(&format!(
+            "--- pid {pid}: {}\n    {}\n",
+            command.join(" "),
+            home.map_or("no AGENT_FLEET_HOME", String::as_str)
+        ));
+    }
+    all
 }
 
 pub fn git(dir: &Path, args: &[&str]) {
@@ -172,17 +227,55 @@ pub fn git(dir: &Path, args: &[&str]) {
     assert!(ok.unwrap().success(), "git {args:?}");
 }
 
+/// A port that is this test's alone until it is dropped (#2773). A hub takes its port seconds after
+/// the test chose it, and all tests of a file begin at once: without the lock two of them, also of
+/// two test programs, were now and then given the same one.
+pub struct Port {
+    pub number: u16,
+    file: PathBuf,
+    /// The system lets go of it with its process, however that ends.
+    _held: std::fs::File,
+}
+
+impl Drop for Port {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
+/// `number`, unless a test holds it or a program listens there. The locks are files in `locks`.
+pub fn hold_port(locks: &Path, number: u16) -> Option<Port> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::create_dir_all(locks).unwrap();
+    let file = locks.join(number.to_string());
+    let mut open = std::fs::OpenOptions::new();
+    let held = open.create(true).append(true).open(&file).unwrap();
+    held.try_lock().ok()?;
+    // Whoever held it may have removed the file since it was opened: that lock keeps nobody out.
+    let same = std::fs::metadata(&file).is_ok_and(|m| m.ino() == held.metadata().unwrap().ino());
+    let port = same.then_some(Port {
+        number,
+        file,
+        _held: held,
+    })?;
+    let free = std::net::TcpListener::bind(("127.0.0.1", number)).is_ok();
+    free.then_some(port)
+}
+
 /// A port for the hub that the system gives to nobody by itself (it hands out 32768 and up): one
-/// it gave and took back could be another test's, or an outgoing connection's, before the hub
-/// listens there. Random, so two tests rarely try the same.
-pub fn free_port() -> u16 {
+/// it gave and took back could be an outgoing connection's before the hub listens there.
+pub fn free_port() -> Port {
+    // SAFETY: getuid only reads.
+    let uid = unsafe { libc::getuid() };
+    // Not in TMPDIR: each test run may have one of its own.
+    let locks = PathBuf::from(format!("/tmp/agent-fleet-test-ports-{uid}"));
     std::iter::repeat_with(|| {
         let mut b = [0; 2];
         getrandom::fill(&mut b).unwrap();
         20000 + u16::from_le_bytes(b) % 12000
     })
     .take(100)
-    .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+    .find_map(|port| hold_port(&locks, port))
     .expect("no free port from 20000 to 32000")
 }
 
@@ -207,7 +300,8 @@ pub fn tmux_machine() -> Option<Home> {
     let home = Home {
         watch,
         dir,
-        port,
+        port: port.number,
+        ports: vec![port],
         env,
     };
     for sub in ["bin", "sh", "h", "t", "cfg", "repo"] {
