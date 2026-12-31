@@ -1049,7 +1049,7 @@ mod tests {
             assert_eq!(got.mode.map(|m| (m.word, m.from)), Some((said, "yours")));
         }
         let got = read_with("", "");
-        assert_eq!((got.mode, got.asked, got.writes), (None, None, false));
+        assert_eq!((got.mode, got.asked, got.writes), (None, None, true));
         assert_eq!(got.rows.len(), crate::decide::rows().len());
     }
 

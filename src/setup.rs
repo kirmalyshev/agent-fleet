@@ -2299,7 +2299,17 @@ digest_sec = 0
         assert!(changed);
         assert_eq!(got, top(&co));
         let after = std::fs::read_to_string(cfg.path().join("fleet.toml")).unwrap();
-        assert!(after.starts_with(&before), "only a line is added:\n{after}");
+        let mut rest: Vec<&str> = after.lines().collect();
+        let same = before
+            .lines()
+            .zip(after.lines())
+            .take_while(|(a, b)| a == b);
+        rest.remove(same.count());
+        assert_eq!(
+            rest,
+            before.lines().collect::<Vec<_>>(),
+            "only a line is added:\n{after}"
+        );
         assert_eq!(
             registered(cfg.path()).unwrap(),
             BTreeMap::from([("o/r".into(), top(&co))])

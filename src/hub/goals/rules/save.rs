@@ -33,9 +33,13 @@ use crate::fleet_config::{FleetConfig, MergeMode};
 use crate::state::AskState;
 
 /// The first published version that reads `[merge] mode` and `[decide]` of a repository's own
-/// file. `None`
-/// until the release's number is known, and Save writes nothing until then.
-const FIRST_VERSION: Option<&str> = None;
+/// file: an older one starts no agent in a repository that has either. The number is about
+/// reading, not about the switch. With `None` Save writes nothing.
+const FIRST_VERSION: Option<&str> = Some("0.1.11");
+
+/// The last published version without the switch: it reads `[decide]` and does not follow it.
+/// `[merge] mode` is followed from [`FIRST_VERSION`] on.
+const LAST_UNSWITCHED: &str = "0.1.17";
 
 /// The whole press: git, the repository's hook and the forge.
 const LIMIT: Duration = Duration::from_secs(300);
@@ -476,9 +480,16 @@ fn pull_request(
         Change::Mode(_) => "[merge] mode",
         Change::Decide(..) => "[decide]",
     };
+    let unfollowed = match change {
+        Change::Mode(_) => String::new(),
+        Change::Decide(..) => format!(
+            " A version that is not newer than {LAST_UNSWITCHED} reads the line and does not \
+             follow it: it goes on asking the person."
+        ),
+    };
     let body = format!(
         "Everybody who runs agent-fleet on this repository needs version {first} or newer: an \
-         older one knows no `{unknown}` and starts no agent here.\n\nSaved on the board's \
+         older one knows no `{unknown}` and starts no agent here.{unfollowed}\n\nSaved on the board's \
          Rules page. It changes `{named}` of `{FILE}` and nothing else."
     );
     let ours_branch = change.branch();
@@ -503,7 +514,16 @@ fn pull_request(
                 }
                 let text = with_key(said.unwrap_or_default(), table, key, value)?;
                 if said.is_none_or(crate::fleet_config::is_addition) {
-                    keeps_the_machines(machine, checkout, &text, (table, key))?;
+                    let kept = keeps_the_machines(machine, checkout, &text, (table, key));
+                    // With no file there, the one line would be all of it: said in plain words.
+                    if said.is_none() && kept.is_err() {
+                        bail!(
+                            "Not saved: {slug} has no settings file of its own ({FILE}), and this \
+                             one line would become all of it. Add the whole file first, with its \
+                             brief and profiles, then press Save again."
+                        );
+                    }
+                    kept?;
                 }
                 let head = commit(d, checkout, &base, &text, &title)?;
                 if !is_the_change(d, checkout, &base, &head, change)? {
