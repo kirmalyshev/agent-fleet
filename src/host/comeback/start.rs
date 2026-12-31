@@ -425,6 +425,19 @@ impl Host {
         Ok((pane, workspace))
     }
 
+    /// Whether the return is on and brings `agent` back: it is on its list, and not given up.
+    pub(in crate::host) fn comeback_brings(&self, agent: &str) -> bool {
+        let list = self
+            .comeback_switch()
+            .then(|| load::<List>(&self.cfg.data_dir, LIST));
+        list.flatten().is_some_and(|l| {
+            let e = l.agents.get(agent);
+            e.is_some_and(|e| {
+                matches!(e.state, Return::Wanted | Return::Starting | Return::Held(_))
+            })
+        })
+    }
+
     /// Whether the return is starting `agent` now.
     pub(in crate::host) fn comeback_starting(&self, agent: &str) -> bool {
         let list = load::<List>(&self.cfg.data_dir, LIST);
@@ -673,6 +686,11 @@ impl Host {
                 format!("not brought back after a crash: {why}"),
             );
         }
+        // No coordinator has a card of its own (#3163).
+        held.retain(|(agent, _)| {
+            let root = state.roles.get(agent);
+            root.is_none_or(|r| r.level != Level::RootCoordinator)
+        });
         if !held.is_empty() && !list.carded {
             self.comeback_card(state, cause, held).await;
         }
@@ -684,7 +702,10 @@ impl Host {
         let mine = format!("@{}", self.cfg.host);
         let stale = state.asks.iter().filter(|(_, a)| {
             a.open().and_then(|a| a.cause.as_deref()).is_some_and(|c| {
-                c.starts_with("comeback:") && c.ends_with(&mine) && Some(c) != current
+                c.starts_with("comeback:")
+                    && !crate::host::vacancy::is_ours(c)
+                    && c.ends_with(&mine)
+                    && Some(c) != current
             })
         });
         for (id, _) in stale {

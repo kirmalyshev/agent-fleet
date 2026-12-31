@@ -68,6 +68,10 @@ pub fn full_swap_is_a_shortage() -> bool {
     true
 }
 
+pub fn booted_at() -> Option<chrono::DateTime<chrono::Utc>> {
+    None
+}
+
 pub fn boot_start(_: u32) -> Option<BootStart> {
     None
 }

@@ -1,5 +1,5 @@
 //! While no coordinator runs (#3163): the look, each minute, whether a new one may start now, the
-//! start in a workspace of its own. The state is
+//! start in a workspace of its own, and the operator's one card. The state is
 //! `rotate::Rotation::Vacant`; only a coordinator that is up ends it.
 
 use std::path::{Path, PathBuf};
@@ -19,6 +19,9 @@ use crate::pane_shell::{program_missing, shell_alone};
 use crate::rotate::{self, Made, Rotation, RotationEvent as Move, Step, Vacancy};
 use crate::seat::{MayStart, may_start_coordinator};
 use crate::state::State;
+
+mod card;
+pub(super) use card::is_ours;
 
 /// The longest one try takes. A start that never answers ends here, back in the vacancy.
 const TRY_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 8 * 60 });
@@ -487,6 +490,7 @@ impl Host {
                 eprintln!("agent-fleet host: {why}");
             }
         }
+        self.vacancy_card(dir).await;
     }
 
     /// The start itself; the pane it runs in.

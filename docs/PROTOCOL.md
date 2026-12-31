@@ -3803,6 +3803,12 @@ every 10 minutes. Out of `Vacant` leads only a coordinator that is up, anywhere,
 back in its pane before its end was written. While the hub does not answer nothing is started and
 no card can go out; both follow at the first pass after it answers.
 
+While the host's coordinator is gone the operator has one card, cause `comeback:coordinator@<host>`:
+from `Vacant` at once (a first try that still runs has 2 minutes), and after 5 minutes when it went
+without a rotation, by a crash or a person's own `/exit`. It says why and since when, stays through
+the tries, and is withdrawn when a coordinator is up or sits in a chat. `coordinator-seen.json` in
+the data dir keeps which coordinator was last up here, since when there is none, and that the card was raised.
+
 `agent-fleet coordinator rotate` retires the rotating session: it writes a `msg.read` for each
 `ROTATE` tell to that agent that is still unread, and adds the session (from its snapshot) to
 `claude-rotate-nudged.json` in the data dir, whose sessions never count against the threshold

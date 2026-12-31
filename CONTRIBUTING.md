@@ -208,6 +208,7 @@ installers goes there.
 | `src/host/comeback.rs` | #2215: who was up under the multiplexer's server and what each held (`mux-up.json`); the list of those to come back when another one answers (`return.json`) and what is logged of it. |
 | `src/host/comeback/start.rs` | #2215: the host starts those of the list itself, one after the other, behind `[comeback] start` (off by default): the search for a session that already runs, the start, what an agent gets back, and who hears of one not brought back. |
 | `src/host/vacancy.rs` | #3163: while no coordinator runs, the look each minute whether one may start, and the start in a workspace of its own. |
+| `src/host/vacancy/card.rs` | #3163: the operator's one card while this host's coordinator is gone, in whatever way. |
 | `src/host/starts.rs` | The host's side of the start record: kept right on each scan, its session proved as soon as it is seen (#2215), and made for an agent already up that is proved the fleet's. |
 | `src/host/restart.rs` | The host's side of `agent-fleet restart`: the runs (`restarts.json`), the wait for the turn's end, the refusals, `/exit`, the resume, the proof, and the pane held meanwhile (`restart_holds`). |
 | `src/host/restart/right.rs` | #2215: putting a bare program right after a loss: the proof, the wait for rest, the shell set up again, the starts. |

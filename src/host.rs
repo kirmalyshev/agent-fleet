@@ -345,6 +345,8 @@ pub(crate) struct Host {
     comeback_busy: std::sync::atomic::AtomicBool,
     /// Held while a try to start a coordinator where there is none runs (#3163).
     vacancy_try: Arc<tokio::sync::Mutex<()>>,
+    /// One look at that card at a time: a pass and the end of a try each take one.
+    vacancy_said: tokio::sync::Mutex<()>,
     /// When the list's open entries were last looked at.
     comeback_looked: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     /// The ids of the blockers the log resolved: the list of those to come back drops them.
@@ -822,6 +824,7 @@ impl Host {
             comeback_file: Mutex::default(),
             comeback_busy: Default::default(),
             vacancy_try: Default::default(),
+            vacancy_said: Default::default(),
             comeback_looked: Default::default(),
             resolved: Mutex::default(),
             up_since: chrono::Utc::now(),

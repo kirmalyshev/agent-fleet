@@ -226,12 +226,13 @@ impl Host {
     /// (`rotate::due`): its claude context snapshot reached the machine fleet.toml's
     /// `[coordinator] rotate_at_tokens`, or it was compacted 3 times this incarnation and its turn
     /// is over (#458). Never while a rotation is in flight.
-    /// And, before that, the look at a rotation that left no coordinator.
+    /// And, before that, the look at a rotation that left no coordinator, and its card.
     pub(super) async fn rotate_once(self: &Arc<Self>, cfg_warned: &mut bool) {
         let Some(dir) = self.cfg.config_dir.as_deref() else {
             return;
         };
         self.rotate_look(dir, cfg_warned).await;
+        self.vacancy_card(dir).await;
     }
 
     async fn rotate_look(self: &Arc<Self>, dir: &Path, cfg_warned: &mut bool) {
@@ -1143,7 +1144,7 @@ mod tests {
             "nothing stands in the way any more"
         );
         host.rotate_once(&mut false).await;
-        assert_eq!((carded, attempt().await), (0, 2), "(cards, attempts)");
+        assert_eq!((carded, attempt().await), (1, 2), "(cards, attempts)");
     }
 
     /// The recovery that proves a dead finish child did its work: a fresh local incarnation
