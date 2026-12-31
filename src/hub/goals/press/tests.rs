@@ -1650,6 +1650,8 @@ fn what_a_note_on_an_older_one_comes_to() {
         Correction,
         Change,
         Retry,
+        /// The same words, with `--changes` naming the very note that says them.
+        RetryNamed,
     }
     use Way::*;
     // The old note's mark, the way, then what stands without the flag and with it.
@@ -1657,12 +1659,15 @@ fn what_a_note_on_an_older_one_comes_to() {
         (T, Correction, T, T),
         (T, Change, T, T),
         (T, Retry, T, T),
+        (T, RetryNamed, T, T),
         (F, Correction, F, T),
         (F, Change, F, T),
         (F, Retry, F, T),
+        (F, RetryNamed, F, T),
         (NONE, Correction, NONE, T),
         (NONE, Change, F, T),
         (NONE, Retry, NONE, T),
+        (NONE, RetryNamed, NONE, T),
     ] {
         for (flag, expected) in [(false, without), (true, with)] {
             let case = format!("{old:?} {way:?} flag {flag}");
@@ -1699,13 +1704,14 @@ fn what_a_note_on_an_older_one_comes_to() {
                 Correction => note("spaces", Some(flag), Some(first.clone()), None),
                 Change => note("spaces", Some(flag), None, Some(first.clone())),
                 Retry => note("tabs", Some(flag), None, None),
+                RetryNamed => note("tabs", Some(flag), None, Some(first.clone())),
             };
             let got = again(&mut note);
             // The same command once more writes nothing.
             let twice = again(&mut note);
             assert!(twice.duplicate && twice.id == got.id, "{case}");
             // Only a retry that adds nothing is no new note.
-            let is_new = !matches!(way, Retry) || (flag && old != T);
+            let is_new = !matches!(way, Retry | RetryNamed) || (flag && old != T);
             assert_eq!(!got.duplicate, is_new, "{case}");
             let book = h.book.get().unwrap();
             assert!(book.holds(&got.id), "{case}");
@@ -1745,4 +1751,42 @@ fn a_struck_note_said_again_with_the_flag_stays_struck() {
     assert!(why.contains("Undo is the way back"), "{why}");
     let board = serde_json::to_value(h.goals_board(Utc::now())).unwrap();
     assert_eq!(board["noted"].as_array().unwrap().len(), 0, "{board}");
+}
+
+/// #2584: the flag on words another note says, naming one that still stands: nothing written.
+#[test]
+fn a_flagged_retry_that_names_a_note_still_standing_is_refused() {
+    // Marked or not, the note that says the words is left as it is.
+    for of_the_retried in [Some(false), Some(true)] {
+        let mut h = hub();
+        let state = h.state.clone();
+        lead_says(&mut h, created(false));
+        h.take_book(state, Default::default(), None).unwrap();
+        let body = |words: &str, standing, corrects: Option<&str>| {
+            Known::DecisionNoted(crate::event::DecisionNoted {
+                words: words.into(),
+                question: None,
+                goal: Some("goal:a".into()),
+                said: "chat".into(),
+                corrects: corrects.map(Into::into),
+                changes: None,
+                standing,
+            })
+        };
+        let a = lead_says(&mut h, body("spaces", Some(false), None));
+        let b = lead_says(&mut h, body("tabs", of_the_retried, None));
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: LEAD.into(),
+        };
+        let e = Envelope::new(actor, "project:p", body("tabs", Some(true), Some(&a)));
+        let raw = serde_json::to_value(&e).unwrap();
+        let why = h.submit_as(&raw, &crate::hub::Scope::Shared(Default::default()));
+        let why = format!("{:?}", why.unwrap_err());
+        assert!(why.contains(&a) && why.contains(&b), "{why}");
+        let book = h.book.get().unwrap();
+        assert_eq!(book.entries.len(), 2);
+        assert!(book.holds(&a) && book.holds(&b));
+        assert_eq!(book.entries[&b].holds, of_the_retried);
+    }
 }

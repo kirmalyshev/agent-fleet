@@ -719,7 +719,7 @@ impl Hub {
         let mut retry = self.refuses_note(&e)?;
         // The correction it was made into is held to the same rules.
         if let Some(id) = &retry
-            && self.marks_by_correcting(&mut e, id)
+            && self.marks_by_correcting(&mut e, id)?
         {
             retry = self.refuses_note(&e)?;
         }
@@ -1157,20 +1157,39 @@ impl Hub {
 
     /// #2584: a note said again with `--from-now-on`, where the one that stands has no such mark,
     /// is no retry: it is written as a correction of that note, so the mark is not dropped. Also
-    /// where the command named another to correct: that one the standing note already replaced.
-    fn marks_by_correcting(&self, e: &mut event::Envelope<Known>, retried: &str) -> bool {
+    /// where the command named a note to correct or change that no longer holds, or that note
+    /// itself. Where the one named to correct still holds beside it, nothing is written: marking
+    /// the other would leave both standing.
+    fn marks_by_correcting(
+        &self,
+        e: &mut event::Envelope<Known>,
+        retried: &str,
+    ) -> Result<bool, Reject> {
         let Known::DecisionNoted(d) = &mut e.body else {
-            return false;
+            return Ok(false);
         };
-        let Ok(book) = self.book.read() else {
-            return false;
-        };
-        let holds = book.entries.get(retried).and_then(|e| e.holds);
-        if d.standing != Some(true) || holds == Some(true) {
-            return false;
+        let book = self.book.read_or_retry().map_err(Reject::Conflict)?;
+        if d.standing != Some(true) {
+            return Ok(false);
+        }
+        if let Some(other) = &d.corrects
+            && other != retried
+            && book.holds(other)
+        {
+            return Err(Reject::Conflict(format!(
+                "{retried} already says these words and {other} still stands, so nothing is \
+                 written: word it so that it replaces {other}, or leave out --corrects to mark \
+                 {retried}"
+            )));
+        }
+        if book.entries.get(retried).and_then(|e| e.holds) == Some(true) {
+            return Ok(false);
+        }
+        if d.changes.as_deref() == Some(retried) {
+            d.changes = None;
         }
         d.corrects = Some(retried.into());
-        true
+        Ok(true)
     }
 
     /// #2584: a note that corrects or changes one that holds from now on holds so too, flag or
