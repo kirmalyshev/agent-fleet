@@ -651,7 +651,10 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         anyhow::anyhow!("hub unreachable ({err}); a goal is refused, not spooled")
     })?;
     if let Some(body) = stage_command(&state, cmd)? {
-        crate::writers::require_if(crate::writers::STAGES_ON, "a goal's stages")?;
+        // A resume only ends a hold: a release with the stages off takes it too, for a goal that
+        // was paused before one went back to it.
+        let resume = matches!(cmd, GoalCmd::Resume { .. });
+        crate::writers::require_if(crate::writers::STAGES_ON || resume, "a goal's stages")?;
         let (goal, body, re) = body;
         let project = open_goal(&state, &goal)?.project.clone();
         let mut e = Envelope::new(me, project, body);
