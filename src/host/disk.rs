@@ -1100,7 +1100,10 @@ impl Host {
                 done.reap_reports.push(rep.text(&why_retired));
             }
         }
+        // The due sweep's report, as an asker gets it.
+        let mut due = None;
         if let Some(why) = job.why {
+            crate::sweep::gone::prune(&self.cfg.data_dir, Utc::now());
             // Ended sessions' scratchpads go first (#1402): the largest thing under the floor,
             // and what they free may spare the caches below.
             let mut pads = crate::sweep::Report::default();
@@ -1120,9 +1123,12 @@ impl Host {
                 let uid = unsafe { libc::getuid() };
                 crate::sweep::sweep_tmp(
                     &crate::sweep::tmp_roots(),
-                    uid,
-                    &protected,
-                    &repos,
+                    &crate::sweep::Around {
+                        uid,
+                        protected: &protected,
+                        others: &repos,
+                        data_dir: &self.cfg.data_dir,
+                    },
                     probe,
                     crate::sweep::real_pr_head,
                     &mut pads,
@@ -1481,6 +1487,7 @@ impl Host {
                 }
             }
             done.report = Some(full.text(why));
+            due = Some(full.text_sent(why));
             done.kept = full.kept.clone();
             done.unreadable = Some(
                 full.kept
@@ -1507,7 +1514,7 @@ impl Host {
         if !job.asked.is_empty() {
             let after = crate::sweep::free_by_fs(&job.roots, self.fs);
             let mut answer = done.reap_report.clone().unwrap_or_default();
-            if let Some(due) = &done.report {
+            if let Some(due) = &due {
                 if !answer.is_empty() {
                     answer.push('\n');
                 }

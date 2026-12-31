@@ -88,6 +88,10 @@ pub fn has_terminal(_: u32) -> Option<bool> {
     None
 }
 
+pub fn on_terminal(_: u32) -> Option<bool> {
+    None
+}
+
 pub fn service_pids() -> Option<std::collections::HashSet<u32>> {
     None
 }

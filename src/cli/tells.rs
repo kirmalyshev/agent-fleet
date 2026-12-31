@@ -833,6 +833,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                     })
                 } else {
                     Known::BlockerRaised(BlockerRaised {
+                        agent: None,
                         what: said.clone(),
                         owner: Some(to.clone()),
                         unblocks_when: None,

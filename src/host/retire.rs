@@ -761,6 +761,7 @@ impl Host {
         .await;
         let Some(issue) = issue else { return };
         let b = Known::BlockerRaised(BlockerRaised {
+            agent: None,
             what: format!(
                 "retire of {wt} not done: {}",
                 crate::cmdline::tail(&format!("{e:#}"))

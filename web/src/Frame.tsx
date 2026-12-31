@@ -1,3 +1,4 @@
+import {AgentLinks} from './agentLink.tsx';
 import {useEffect, useState, type ComponentType, type ReactNode} from 'react';
 import {load, MENU, save} from './storage.ts';
 import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
@@ -447,6 +448,7 @@ export function Frame({
       <BoardKeys board={live.data} views={VIEWS} onAppearance={onAppearance} onSignOut={onSignOut} />
       {/* Keyed, so a change of tab closes its window. */}
       {live.data?.given && <StartNew key={tab} given={live.data.given} isPromptPage={isPromptPage} />}
+      <AgentLinks board={live.data} token={token}>
       <HasStart.Provider value={!!live.data?.given && !hasOwnStart}>
         <Body
           tab={tab}
@@ -494,6 +496,7 @@ export function Frame({
         )}
       </Body>
       </HasStart.Provider>
+      </AgentLinks>
     </AppShell>
   );
 }

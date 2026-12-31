@@ -1,3 +1,4 @@
+import {stateWord} from './taskView.ts';
 import {HStack} from '@astryxdesign/core/Layout';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Text} from '@astryxdesign/core/Text';
@@ -11,8 +12,8 @@ const TONES: Record<string, 'success' | 'warning'> = {working: 'success', blocke
 export function State({state}: {state: string}) {
   return (
     <HStack gap={1} vAlign="center">
-      <StatusDot variant={TONES[state] ?? 'neutral'} label={state} />
-      <Text>{state}</Text>
+      <StatusDot variant={TONES[state] ?? 'neutral'} label={stateWord(state)} />
+      <Text>{stateWord(state)}</Text>
     </HStack>
   );
 }

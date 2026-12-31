@@ -544,7 +544,9 @@ pub(crate) enum Cmd {
     /// `agent-fleet` command there other than `hub`/`host` is no daemon. An agent program on a
     /// tmux server of your own (socket and its working directory in your scratch, the server
     /// started by you, nobody attached, no fleet agent's conversation) is your trial and may be
-    /// ended. A refusal kills nothing and is logged.
+    /// ended. A multiplexer server (tmux, screen and their like) is spared, and so is what runs
+    /// in one without your mark: only a test server of your own, its socket in your scratch and
+    /// nobody attached, may be ended. A refusal kills nothing and is logged.
     Kill {
         #[arg(required = true)]
         pids: Vec<u32>,
@@ -886,7 +888,8 @@ pub(crate) enum Cmd {
     },
     /// Hand an agent's issue, branch and existing worktree to a new agent of `--to`
     /// (default: its profile's fallback; a domain lead whose profile has none keeps its own),
-    /// then close the replaced agent's pane and workspace. `--dry-run` only says what it would do.
+    /// then close the replaced agent's pane and workspace, not while its prompt line holds unsent
+    /// text. `--dry-run` only says what it would do.
     Handoff {
         /// The agent: a name or full id with a spawn record.
         agent: String,

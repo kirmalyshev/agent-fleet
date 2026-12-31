@@ -4502,10 +4502,48 @@ async fn read_tally<T: Send + 'static>(
     .await?
 }
 
-/// `GET /kept`: what disk sweeps kept (#1716), as the state holds it. A route of its own, so
-/// `/board` does not carry it to every tab.
+/// A kept path, and what the hub knows of who had it (#2918).
+#[derive(Serialize)]
+struct KeptOf<'a> {
+    #[serde(flatten)]
+    item: &'a crate::state::KeptItem,
+    /// The agent that last had the tree, under the name it has now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<&'a str>,
+    /// The name it had the tree under, where that is another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    was: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal: Option<KeptGoal<'a>>,
+}
+
+#[derive(Serialize)]
+struct KeptGoal<'a> {
+    id: &'a str,
+    text: &'a str,
+}
+
+/// `GET /kept`: what disk sweeps kept (#1716). A route of its own, so `/board` does not carry it
+/// to every tab.
 async fn get_kept(AxState(hub): AxState<Shared>) -> Response {
-    let kept = hub.lock().unwrap().state.sweep_kept.clone();
+    let hub = hub.lock().unwrap();
+    let state = &hub.state;
+    // Once, not once a path: every writer waits for this lock.
+    let trees = crate::state::HadTrees::of(state);
+    let kept: Vec<KeptOf> = (state.sweep_kept.iter())
+        .map(|item| {
+            let had = trees.last_in_tree(&item.host, &item.path);
+            let agent = had.map(|a| state.current(a));
+            KeptOf {
+                item,
+                agent,
+                was: had.filter(|a| agent != Some(*a)),
+                goal: agent
+                    .and_then(|a| trees.last_goal_of(a))
+                    .map(|(id, text)| KeptGoal { id, text }),
+            }
+        })
+        .collect();
     Json(kept).into_response()
 }
 
@@ -5637,6 +5675,7 @@ mod tests {
                 },
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: "the review".into(),
                     owner: owner.map(Into::into),
                     unblocks_when: None,
@@ -7347,6 +7386,137 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn kept_names_who_had_the_tree_under_the_name_it_has_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let mut hub = Hub::new(store).unwrap();
+        let by_host = |ty: &str, data: Value| {
+            let host = event::Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let body = serde_json::from_value::<Known>(json!({"type": ty, "data": data})).unwrap();
+            Envelope::new(host, "p", body).into_event()
+        };
+        for e in [
+            by_host(
+                "agent.up",
+                json!({"agent": "agent:h/s/up", "host": "h", "state": "working"}),
+            ),
+            by_host(
+                "agent.usage",
+                json!({"agent": "agent:h/s/up", "cwd": "/w/a"}),
+            ),
+            by_host(
+                "sweep.kept",
+                json!({"host": "h", "path": "/w/a", "reason": "dirty"}),
+            ),
+            by_host(
+                "sweep.kept",
+                json!({"host": "h", "path": "/w/b", "reason": "dirty"}),
+            ),
+            by_host(
+                "sweep.kept",
+                json!({"host": "h", "path": "/w/c", "reason": "dirty"}),
+            ),
+        ] {
+            hub.state.apply(&e);
+        }
+        hub.state.worktrees.insert(
+            crate::state::worktree_key("h", "/w/a"),
+            serde_json::from_value(json!({"since": "2026-03-02T10:00:00Z", "state": {
+                "host": "h", "path": "/w/a", "repo": "/w", "head": "a", "unpushed": 0,
+                "dirty": 0, "files": [], "last_commit": "2026-03-02T10:00:00Z"}}))
+            .unwrap(),
+        );
+        // One that was started into a tree and has since taken another name.
+        let mut asked = spawn_request();
+        (asked.agent, asked.host) = ("agent:h/s/old".into(), "h".into());
+        asked.worktree = Some("/w/b".into());
+        let spawn =
+            crate::state::Spawn::requested(asked, "you".into(), "p".into(), chrono::Utc::now());
+        hub.state.spawns.insert("s1".into(), spawn);
+        // An older start into a tree that somebody works in since: the later one had it.
+        let mut asked = spawn_request();
+        (asked.agent, asked.host) = ("agent:h/s/before".into(), "h".into());
+        asked.worktree = Some("/w/a".into());
+        let day_ago = chrono::Utc::now() - chrono::Duration::days(1);
+        let spawn = crate::state::Spawn::requested(asked, "you".into(), "p".into(), day_ago);
+        hub.state.spawns.insert("s0".into(), spawn);
+        // One task under a goal each, the second held under the name it had then.
+        let by_you = |n: u8, task: Option<&str>, ty: &str, data: Value| {
+            serde_json::from_value(json!({"id": format!("01J0000000000000000000001{n}"),
+                "v": 1, "ts": "2026-03-02T10:00:00Z",
+                "actor": {"kind": "human", "id": crate::event::BOARD_ACTOR},
+                "project": "p", "task": task, "type": ty, "data": data}))
+            .unwrap()
+        };
+        let mut n = 0;
+        for (goal, task, agent) in [
+            ("goal:one", "task:t1", "agent:h/s/up"),
+            ("goal:two", "task:t2", "agent:h/s/old"),
+        ] {
+            for (task, ty, data) in [
+                (
+                    None,
+                    "goal.created",
+                    json!({"goal": goal, "project": "p", "text": goal}),
+                ),
+                (Some(task), "task.created", json!({"title": "a task"})),
+                (Some(task), "task.assigned", json!({"agent": agent})),
+                (Some(task), "task.goal", json!({"goal": goal})),
+            ] {
+                n += 1;
+                hub.state.apply(&by_you(n, task, ty, data));
+            }
+        }
+        hub.state
+            .renamed
+            .insert("agent:h/s/old".into(), "agent:h/s/new".into());
+        let app = router(hub, "tok".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let kept: Value = reqwest::Client::new()
+            .get(format!("{base}/kept"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let of = |path: &str| {
+            (kept.as_array().unwrap().iter())
+                .find(|k| k["path"] == path)
+                .unwrap()
+                .clone()
+        };
+        let had = |path: &str| {
+            let k = of(path);
+            (
+                k["agent"].as_str().map(str::to_string),
+                k["was"].as_str().map(str::to_string),
+            )
+        };
+        assert_eq!(had("/w/a"), (Some("agent:h/s/up".into()), None));
+        assert_eq!(
+            had("/w/b"),
+            (Some("agent:h/s/new".into()), Some("agent:h/s/old".into()))
+        );
+        assert!(of("/w/c").get("agent").is_none(), "no record, no field");
+        assert_eq!(
+            of("/w/a")["goal"],
+            json!({"id": "goal:one", "text": "goal:one"})
+        );
+        assert_eq!(
+            of("/w/b")["goal"],
+            json!({"id": "goal:two", "text": "goal:two"})
+        );
+        assert!(of("/w/c").get("goal").is_none());
+    }
+
     /// #774: `/board` carries the first paint; a write must still show on the very next read.
     #[tokio::test]
     async fn a_write_is_on_the_board_one_poll_later() {
@@ -8123,6 +8293,7 @@ console.log("ok");
         h.state.blockers.insert(
             "blocker".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:p/open".into()),
                 what: "wait".into(),
                 owner: Some("agent:h/s/up".into()),
