@@ -176,6 +176,7 @@ installers goes there.
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/hub/commit.rs` | One commit for all that waits (#2649): the writes are held in `store`'s list and a thread commits them outside the hub's lock; what a write request waits for, and what a failed commit takes back. |
 | `src/hub/delta.rs` | `/board?since=` (#3117): which entries of the board changed since the one the asker holds, and when only the whole board will do. |
+| `src/hub/differs.rs` | `POST /board/differs` (#3117): a page says which entries of the board it merged are not the hub's (`web/src/delta.ts`); the log line, and the hub's one tell to the coordinator. |
 | `src/hub/wait.rs` | The `/board` requests kept until there is news (#1534): what wakes them, how many, how often the board is built for them. |
 | `src/hub/chats.rs` | The board's part of work handed in from a chat (#2192): `given.chats` (the tasks, the answers chats gave) and `/board/retake`, "This was not me". |
 | `src/hub/goals.rs` | What the board shows of goals (#2130): `board.goals` and one goal's page, in the types of `web/src/goals.ts`. It orders and words what `src/state/goals/marks.rs` counts. |

@@ -40,6 +40,7 @@ mod book;
 mod chats;
 mod commit;
 mod delta;
+mod differs;
 mod files;
 mod fonts;
 mod goals;
@@ -96,6 +97,8 @@ pub struct Hub {
     board_cache: [Option<Built>; 2],
     /// What changed on the board of each mode, for those who ask with `since`.
     board_deltas: [Arc<Mutex<delta::Deltas>>; 2],
+    /// What was said of a page whose merged board was not the hub's.
+    differs: differs::Said,
     /// The `/board` requests kept until the board is another one.
     waiters: wait::Waiters,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
@@ -420,6 +423,7 @@ impl Hub {
             runs: None,
             board_cache: [None, None],
             board_deltas: Default::default(),
+            differs: Default::default(),
             committer: None,
             progress: Default::default(),
             waiters: wait::Waiters::default(),
@@ -3176,6 +3180,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/kept", get(get_kept))
         .route("/tokens", get(get_tokens))
         .route("/board", get(get_board))
+        .route("/board/differs", differs::route())
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))

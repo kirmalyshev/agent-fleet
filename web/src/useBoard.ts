@@ -1,8 +1,11 @@
 import {useEffect, useState} from 'react';
 import type {Board} from './board.ts';
+import {asksForChanges, distrust, isDelta, next} from './delta.ts';
 
 const POLL_MS = 3000;
 const ANSWER_MS = 30_000;
+/** How long the page goes on with boards it put together itself before it compares one with the hub's (#3117). */
+const CHECK_MS = 600_000;
 
 /** `askedAt` is when the last answered poll began; `isHeld`, that the hub keeps the next one until there is news; `skew` is the hub's clock less this one's, for the deadlines it names. */
 export type Live = {data: Board | null; path: string; loadedAt: number; askedAt: number; isHeld: boolean; error: string | null; skew: number;
@@ -45,6 +48,7 @@ const isVisible = () => document.visibilityState === 'visible';
  * any other hub, and a hidden page, 3 seconds after. An unchanged board is a 304, or the same
  * text, and redraws nothing but its age. `onRefused` runs when the hub refuses the token.
  * `path` is `/board` or `/board?all=1`; one answer's text and ETag belong to one of them.
+ * The hub answers with what changed since the board held here, where it can (`delta.ts`).
  */
 export function useBoard(token: string, path: string, onRefused: () => void): Live {
   const [live, setLive] = useState(NOTHING);
@@ -52,7 +56,14 @@ export function useBoard(token: string, path: string, onRefused: () => void): Li
     let turn = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let etag: string | null = null;
+    /** The last answer, when it was a whole board. */
     let body: string | null = null;
+    /** The board as the hub has it. The page's own changes to it are made elsewhere, on a copy. */
+    let held: Board | null = null;
+    /** Changes were put into it since the hub last sent it whole. */
+    let isMerged = false;
+    /** When it was last the hub's own, or compared with it. */
+    let provedAt = 0;
     /** The seconds the hub keeps a request; 0: it keeps none. */
     let holds = 0;
     let isWaiting = false;
@@ -60,26 +71,42 @@ export function useBoard(token: string, path: string, onRefused: () => void): Li
       clearTimeout(timer);
       turn.abort();
       const mine = (turn = new AbortController());
-      const seconds = mayWait && etag && isVisible() ? holds : 0;
+      const isCheck = isMerged && performance.now() - provedAt >= CHECK_MS;
+      const seconds = mayWait && !isCheck && etag && isVisible() ? holds : 0;
       isWaiting = seconds > 0;
       // The ages on the page go on while nothing arrives.
       const ticks = seconds ? setInterval(() => setLive(was => ({...was})), POLL_MS) : undefined;
       let gap = POLL_MS;
       try {
         const headers: Record<string, string> = {Authorization: `Bearer ${token}`};
-        if (etag) headers['If-None-Match'] = etag;
+        if (etag && !isCheck) headers['If-None-Match'] = etag;
         const signal = AbortSignal.any([mine.signal, AbortSignal.timeout(ANSWER_MS)]);
         const early = takeEarly(token, path);
         const askedAt = early?.askedAt ?? Date.now();
-        const url = seconds ? `${path}${path.includes('?') ? '&' : '?'}wait=${seconds}` : path;
+        const query = [seconds && `wait=${seconds}`, asksForChanges() && `since=${encodeURIComponent(etag ?? '')}`, isCheck && 'whole=1'].filter(Boolean).join('&');
+        const url = query ? `${path}${path.includes('?') ? '&' : '?'}${query}` : path;
         const reply = await (early?.reply ?? fetch(url, {headers, cache: 'no-store', signal}));
         const heardAt = performance.now();
         if (reply.status === 401) return onRefused();
         if (!reply.ok && reply.status !== 304) throw new Error(`The hub answered ${reply.status}.`);
-        const text = reply.status === 304 ? body : await reply.text();
-        const fresh = text !== null && text !== body ? (JSON.parse(text) as Board) : null;
+        const text = reply.status === 304 ? null : await reply.text();
+        const answer = text !== null && text !== body ? (JSON.parse(text) as Board) : null;
         if (mine.signal.aborted) return;
-        if (reply.status !== 304) [body, etag] = [text, reply.headers.get('ETag')];
+        let fresh = answer;
+        if (answer && isDelta(answer)) {
+          const {board, wrong} = next(held, answer);
+          if (wrong.length) distrust(token, wrong);
+          if (!board) {
+            // The board shown is an older one of the hub's own. This request brings the whole.
+            etag = body = null;
+            return void poll(false);
+          }
+          [fresh, body] = [board, null];
+          if (answer.whole) [isMerged, provedAt] = [false, performance.now()];
+          else isMerged ||= board !== held;
+        } else if (text !== null) [body, isMerged, provedAt] = [text, false, performance.now()];
+        if (text !== null) etag = reply.headers.get('ETag');
+        held = fresh ?? held;
         holds = Number(reply.headers.get('Board-Wait')) || 0;
         const isHeld = holds > 0;
         const page = reply.headers.get('Board-Page');

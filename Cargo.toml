@@ -29,7 +29,9 @@ rustix = { version = "1", features = ["fs", "net", "stdio", "system", "termios"]
 schemars = { version = "1", features = ["chrono04"] }
 serde = { version = "1", features = ["derive"] }
 # A float in the saved state (`checkpoint`) reads back as the one that was written.
-# `raw_value`: a board is split into its entries without reading them (#3117).
+# `raw_value`: a board is split into its entries without reading them (#3117). The feature holds for
+# the whole program: everywhere, an object whose first key is serde_json's private token
+# `$serde_json::private::RawValue` is read into a `Value` as the JSON in that key's text.
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
