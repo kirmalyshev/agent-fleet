@@ -3429,8 +3429,8 @@ those as `old-tasks`, to give or close.
 A task can end while a part of its issue is not done, and nobody notices. The coordinator's host looks
 for that once a minute and tells the lead a day later, by number:
 
-- the task ended, its issue is open, and nobody said what is left;
-- it ended with `--all`, and nothing of it is on main, or its issue is still open;
+- the task ended, its issue is open, and `task done` was given no word of what is left;
+- it ended with `--all`, and no merged pull request about its issue is known, or the issue is still open;
 - it ended with a rest, and no task has that rest;
 - a pull request has been READY for 12 hours and is not merged. The line says what its task waits for,
   in the task's words, or that nothing is on record.

@@ -3819,7 +3819,8 @@ is never stored (`Facts::stage`, tested over every combination):
   keeps for 30 days how a pull request ended (`ended`), and since when it notes that (`noted`): an
   end before it is not known, and `--all` is then believed.
 - `doctor` has the same list as `work-path`, with how many ends of the last 7 days had no word.
-- Numbers and task ids only, never a title.
+- It names numbers and task ids, never a title. Two things are quoted: the rest a task ended with, and
+  what a task says it waits for.
 
 `GET /board` has `rest` (`AtRest` of `web/src/atRest.ts`): `agents`, by agent that is idle or done,
 its `kind` (`waits`, `free`, `unexplained`, `full`, `over`, `lead`) and `why` in words; `counts`, in

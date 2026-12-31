@@ -130,7 +130,7 @@ fn a_task_that_ends_in_silence_is_named_a_day_later_to_its_lead_then_the_coordin
     );
     let text = &rings[0].text;
     assert!(
-        text.contains("task:r/7 ended, o/r#7 is open, and nobody said what is left"),
+        text.contains("task:r/7 ended with no word of what is left, and o/r#7 is open"),
         "{text}"
     );
     assert!(text.contains("--rest \"<what>\" --due <time>"), "{text}");
@@ -177,18 +177,34 @@ fn the_day_counts_from_the_end_of_the_pull_request() {
     }
 }
 
+/// The list forgets the end of a pull request after a month; what was said stays said.
+#[test]
+fn an_end_the_list_forgot_is_not_told_anew() {
+    let s = end(fleet(), 17, None);
+    let mut ledger = begun();
+    assert_eq!(
+        look(&s, &list(54, &[7], &[], &[(8, 30, true)]), &mut ledger, 54).len(),
+        1
+    );
+    assert_eq!(
+        look(&s, &list(78, &[7], &[], &[(8, 30, true)]), &mut ledger, 78).len(),
+        1
+    );
+    assert!(look(&s, &list(800, &[7], &[], &[]), &mut ledger, 800).is_empty());
+}
+
 /// `--all` is a claim: with nothing merged it is named, with the issue closed too.
 #[test]
 fn all_with_nothing_on_main_is_named_and_with_a_merge_it_is_over() {
     let s = end(fleet(), 17, Some("all"));
     let text = heard(&s, 48, list(48, &[], &[], &[]));
     assert!(
-        text.contains("said to be all of o/r#7, and nothing of it is on main"),
+        text.contains("said to be all of o/r#7, and no merged pull request about it is known"),
         "{text}"
     );
     let text = heard(&s, 48, list(48, &[], &[], &[(8, 16, false)]));
     assert!(
-        text.contains("nothing of it is on main"),
+        text.contains("no merged pull request about it is known"),
         "closed, not merged: {text}"
     );
     assert_eq!(heard(&s, 48, list(48, &[], &[], &[(8, 16, true)])), "");
@@ -380,6 +396,34 @@ fn a_ready_nobody_merged_is_named_after_twelve_hours_with_what_it_waits_for() {
         text.contains("task:r/7 says it waits for: every host runs 0.1.14"),
         "{text}"
     );
+}
+
+/// A second READY of the same pull request is another piece: its lead hears of it first, whether
+/// or not the coordinator had heard of the first one.
+#[test]
+fn a_newer_ready_is_told_to_the_lead_anew() {
+    let l = |h| list(h, &[7], &[(8, 7)], &[]);
+    let to = |r: &[Ring]| r.iter().map(|r| r.to.clone()).collect::<Vec<_>>();
+    for root_heard in [false, true] {
+        let s = handed_in(fleet(), 12);
+        let mut ledger = begun();
+        assert_eq!(to(&look(&s, &l(24), &mut ledger, 24)), [LEAD]);
+        if root_heard {
+            assert_eq!(to(&look(&s, &l(48), &mut ledger, 48)), [ROOT]);
+        }
+        // While the new one is under 12 hours old nobody hears, and it is not the old one.
+        let s = handed_in(s, 60);
+        assert!(look(&s, &l(71), &mut ledger, 71).is_empty());
+        let rings = look(&s, &l(72), &mut ledger, 72);
+        assert_eq!(to(&rings), [LEAD], "root heard of the first: {root_heard}");
+        assert!(
+            rings[0].text.contains("READY since 29 Dec 12:00Z"),
+            "{rings:?}"
+        );
+        assert!(look(&s, &l(95), &mut ledger, 95).is_empty());
+        assert_eq!(to(&look(&s, &l(96), &mut ledger, 96)), [ROOT]);
+        assert!(look(&s, &l(200), &mut ledger, 200).is_empty());
+    }
 }
 
 #[test]

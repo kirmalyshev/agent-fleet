@@ -53,9 +53,9 @@ impl Word {
 pub enum Stage {
     /// An open task, an open pull request or an open card has it.
     InWork,
-    /// The task ended and its issue is open: nobody said what is left.
+    /// The task ended and its issue is open, and `task done` said nothing of what is left.
     Unsaid,
-    /// Said to be all, and no pull request about it was merged.
+    /// Said to be all, and no merged pull request about it is known.
     NotOnMain,
     /// Said to be all and merged, and its issue is open.
     LeftOpen,
@@ -107,6 +107,8 @@ pub struct Piece {
 struct Said {
     stage: Stage,
     at: DateTime<Utc>,
+    /// Since when it stood so: a newer READY, or a newer end, is another piece.
+    since: DateTime<Utc>,
     /// The coordinator heard of it too.
     #[serde(default)]
     root: bool,
@@ -156,13 +158,15 @@ pub fn due(
     pieces.extend(ready(s, read, repo, start, elsewhere, now));
     ledger.unsaid.retain(|_, at| now - *at < KEPT);
     ledger.told.retain(|_, at| now - *at < DAY);
-    // What moved on is named again should it come back.
-    ledger.said.retain(|key, said| {
-        let still = pieces
-            .iter()
-            .any(|p| p.key == *key && p.stage == said.stage);
-        still || said.stage == Stage::Ready && read_open(read, key)
-    });
+    // What moved on is named again should it come back. A READY that is not named now, while its
+    // merge runs or another pass told of it, stays said.
+    ledger
+        .said
+        .retain(|key, said| match pieces.iter().find(|p| p.key == *key) {
+            // An earlier time is no news: the list forgets how a pull request ended.
+            Some(p) => p.stage == said.stage && p.since <= said.since,
+            None => said.stage == Stage::Ready && read_open(read, key),
+        });
     let root = s.coordinator();
     let mut lines: BTreeMap<&str, Vec<(&Piece, bool)>> = BTreeMap::new();
     for p in &pieces {
@@ -189,6 +193,7 @@ pub fn due(
             let first = Said {
                 stage: p.stage,
                 at: now,
+                since: p.since,
                 root: false,
             };
             let said = ledger.said.entry(p.key.clone()).or_insert(first);
@@ -279,9 +284,13 @@ fn ended(
         let issue = format!("{repo}#{n}");
         let text = match facts.stage() {
             Stage::InWork | Stage::Over | Stage::Ready => continue,
-            Stage::Unsaid => format!("{id} ended, {issue} is open, and nobody said what is left"),
+            Stage::Unsaid => {
+                format!("{id} ended with no word of what is left, and {issue} is open")
+            }
             Stage::NotOnMain => {
-                format!("{id} was said to be all of {issue}, and nothing of it is on main")
+                format!(
+                    "{id} was said to be all of {issue}, and no merged pull request about it is known"
+                )
             }
             Stage::LeftOpen => {
                 format!("{id} was said to be all of {issue}, it was merged, and the issue is open")
