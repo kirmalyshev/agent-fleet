@@ -396,6 +396,8 @@ const away = async () => {
   await onBoard('it did not go back', 90000);
   // The same port: gone back to, not opened anew.
   assert.equal(await page('return location.origin'), origin);
+  // The board's frame is there before its fields are. One that stays away or empty fails here.
+  await until(`return !!document.querySelector('textarea')?.value`, 'no words in the field, or no field');
   assert.equal(await page(`return document.querySelector('textarea').value`), words);
 };
 // TRIAL, never merged (#3141): 06b again and again, a red one too, with the app's own lines of each.
