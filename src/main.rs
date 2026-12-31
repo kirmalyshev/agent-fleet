@@ -31,6 +31,7 @@ mod client;
 mod cmdline;
 mod comeback;
 mod connected;
+mod connected_since;
 mod context_snapshot;
 mod daemon_log;
 mod decide;
@@ -1889,6 +1890,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 false => Ok(Vec::new()),
             };
             f.extend(doctor::ownerless_findings(&state, &host, &others));
+            f.extend(connected::findings(&ctx.cli.instance, &ctx.paths.dir));
             f.extend(leftovers::old::findings(&state, &host, &ctx.paths.dir));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
