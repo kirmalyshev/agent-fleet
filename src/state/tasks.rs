@@ -657,11 +657,7 @@ pub const IDLE_WITH: &str = "idle with ";
 
 /// The 3 oldest of `tasks` by title, then how many more: one line, to type into a pane.
 pub fn named_tasks(tasks: &[(&str, &Task)]) -> String {
-    let shown: Vec<_> = tasks
-        .iter()
-        .take(3)
-        .map(|(_, t)| t.title.as_str())
-        .collect();
+    let shown: Vec<_> = tasks.iter().take(3).map(|(id, t)| t.said(id)).collect();
     match tasks.len().saturating_sub(3) {
         0 => shown.join("; "),
         more => format!("{} and {more} more", shown.join("; ")),
@@ -753,7 +749,7 @@ impl State {
             let mut text = format!(
                 "due since {}: {}",
                 due.at.format("%Y-%m-%dT%H:%MZ"),
-                t.title
+                t.said(tid)
             );
             if let Some((_, b)) = self.holding(tid).next() {
                 text += &format!(" (blocked: {})", b.what);
@@ -795,7 +791,7 @@ impl State {
                 (None, Some(_)) => "nobody has it now".into(),
             };
             let since = due.at.format("%Y-%m-%dT%H:%MZ");
-            text += &format!("\n- {}: {begun}, due since {since}", t.title);
+            text += &format!("\n- {}: {begun}, due since {since}", t.said(tid));
             if let Some((_, b)) = self.holding(tid).next() {
                 text += &format!(" (blocked: {})", b.what);
             }
@@ -940,7 +936,7 @@ impl State {
         }
         task.blocked_by.iter().find_map(|on| {
             let t = self.tasks.get(on)?;
-            (!t.state().is_terminal()).then(|| format!("waits for: {}", t.title))
+            (!t.state().is_terminal()).then(|| format!("waits for: {}", t.said(on)))
         })
     }
 
@@ -2004,6 +2000,20 @@ pub fn task_project(repo: &str) -> &str {
 /// runs `AGENT_FLEET_PROJECT=<repo name> agent-fleet task add <issue>`.
 pub fn task_id(repo: &str, issue: u64) -> String {
     format!("task:{}/{issue}", task_project(repo))
+}
+
+impl Task {
+    /// The title a message of the fleet may quote. None for a task of an issue or with a link:
+    /// its title may be a forge's words (#2573). Any link counts: `record_of` knows those of
+    /// GitHub alone, and none with a word behind the number.
+    pub(crate) fn own_title(&self, id: &str) -> Option<&str> {
+        (self.url.is_none() && issue_of(id).is_none()).then_some(self.title.as_str())
+    }
+
+    /// How such a message names the task: by that title, else by its id.
+    pub(crate) fn said<'a>(&'a self, id: &'a str) -> &'a str {
+        self.own_title(id).unwrap_or(id)
+    }
 }
 
 /// `task:<project>/<n>` with `n` all digits is the task of issue `n` of the repository the

@@ -320,8 +320,8 @@ async fn reviews_writer(ctx: &Ctx, state: &State, queued: Option<&str>) -> Resul
 
 /// The agent name a spawn without `--name` gets.
 ///
-/// A domain lead is named for its job, the title's words: no profile prefix and no issue number,
-/// both of which change while the job stays (#1356).
+/// A domain lead with no issue is named for its job, the title's words, with no profile prefix
+/// (#1356). One started on an issue is named by its number: an issue's title is a stranger's.
 fn default_name(
     level: Level,
     prefix: &str,
@@ -329,7 +329,7 @@ fn default_name(
     reviews: Option<&(String, u64)>,
     title: &str,
 ) -> String {
-    if level == Level::DomainLead {
+    if level == Level::DomainLead && issue.is_none() {
         return crate::brief::title_slug(title, 32);
     }
     match (issue, reviews) {
@@ -1312,10 +1312,10 @@ mod tests {
     }
 
     #[test]
-    fn a_domain_lead_is_named_for_its_job_without_prefix_or_issue() {
+    fn a_domain_lead_is_named_for_its_job_and_on_an_issue_by_the_number() {
         let name = |level, issue| default_name(level, "c-", issue, None, "UI lead");
         assert_eq!(name(Level::DomainLead, None), "ui-lead");
-        assert_eq!(name(Level::DomainLead, Some(7)), "ui-lead");
+        assert_eq!(name(Level::DomainLead, Some(7)), "c-7");
         assert_eq!(name(Level::Implementer, None), "c-ui-lead");
         assert_eq!(name(Level::Implementer, Some(7)), "c-7");
     }

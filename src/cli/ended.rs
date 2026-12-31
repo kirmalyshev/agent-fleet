@@ -679,7 +679,9 @@ mod tests {
         assert_eq!(rings.len(), 1);
         assert_eq!(rings[0].to, LEAD);
         let text = &rings[0].text;
-        assert!(text.contains("the page: nobody has begun"), "{text}");
+        // The rest links its issue, so the ring names it by its id.
+        let begun = format!("{}: nobody has begun", rings[0].task);
+        assert!(text.contains(&begun), "{text}");
     }
 
     /// The hub fails after the first write, and after the second: said loudly, the end keeps the

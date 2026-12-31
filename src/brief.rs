@@ -184,7 +184,7 @@ pub async fn gh_issue(repo: &str, n: u64) -> Result<Issue> {
     let issue = crate::forge::issue(repo, n).await?;
     Ok(Issue {
         repo: repo.to_string(),
-        title: issue.title,
+        title: crate::event::clean_title(&issue.title),
         labels: issue.labels,
     })
 }
