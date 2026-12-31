@@ -3011,7 +3011,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 "rotate",
                 id,
                 format!(
-                    "coordinator rotate failed {} ago: {}; the host asks the coordinator again after its next compaction or {} h, and a pane left at its shell needs a start by hand (the BLOCKED tell has the command)",
+                    "coordinator rotate failed {} ago: {}; the host asks the coordinator again after its next compaction or {} h, and where the old session is gone its host starts a new one by itself (the card says what stands in the way)",
                     ago(now, *at),
                     reason,
                     crate::rotate::RENUDGE.num_hours()

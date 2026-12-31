@@ -6,6 +6,8 @@ pub(crate) mod chat;
 pub(crate) mod coordinator;
 pub(crate) mod coordinator_move;
 pub(crate) mod ctx;
+pub(crate) mod due;
+pub(crate) mod ended;
 pub(crate) mod found;
 pub(crate) mod gate;
 pub(crate) mod goals;
@@ -1828,6 +1830,86 @@ pub(crate) enum GoalCmd {
     },
     /// The wait is over (`agent-fleet goals` shows each one's id).
     Waited { wait: String },
+    /// Ask the person a round of questions on a goal: its lead.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Ask {
+        goal: String,
+        /// JSON: {"round": 1, "questions": [{"q": 1, "title": .., "text": ..,
+        /// "options": [..], "recommended": [..], "several": false, "facts": ..}]}
+        #[arg(long)]
+        file: std::path::PathBuf,
+    },
+    /// Write down an answer the person gave in your pane: the goal's lead.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    #[command(group = clap::ArgGroup::new("answer").required(true).multiple(true))]
+    Answered {
+        goal: String,
+        /// The question's number.
+        #[arg(long)]
+        q: u32,
+        /// Their own words.
+        #[arg(group = "answer")]
+        words: Option<String>,
+        /// An option they picked; repeat for several.
+        #[arg(long, group = "answer")]
+        picked: Vec<String>,
+        /// They took your recommendation.
+        #[arg(long, group = "answer", conflicts_with_all = ["words", "picked"])]
+        recommended: bool,
+    },
+    /// What you understood, for the person's yes: the goal's lead. Each part at most 1000
+    /// characters.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Summary {
+        goal: String,
+        /// What it means.
+        #[arg(long)]
+        means: String,
+        /// How we know it is reached.
+        #[arg(long)]
+        reached_when: String,
+        /// The form of the solution.
+        #[arg(long)]
+        form: String,
+        #[arg(long)]
+        not_wanted: String,
+        #[arg(long)]
+        risks: String,
+    },
+    /// Move an understood goal to a stage: its lead. A step back says why.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Stage {
+        goal: String,
+        /// design, architecture, breakdown or work.
+        stage: String,
+        #[arg(long)]
+        why: Option<String>,
+    },
+    /// Pause a goal with stages: its lead or the coordinator. Nothing new starts; what runs
+    /// goes on.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Pause {
+        goal: String,
+        #[arg(long)]
+        why: String,
+        /// What ends the pause.
+        #[arg(long)]
+        ends: String,
+        /// When to remind of it (RFC 3339). It ends nothing by itself.
+        #[arg(long)]
+        until: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// End a pause you made, or one a lead of the goal made where you lead it now.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Resume { goal: String },
+    /// Start a goal without its interview, on the person's word: the coordinator.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Skip {
+        goal: String,
+        /// The person's words.
+        #[arg(long)]
+        said: String,
+    },
     /// Put a goal before another one in the order work is offered by; with no other, last of the
     /// placed ones. The coordinator. What the person placed, only the person moves.
     Before {
@@ -1865,6 +1947,20 @@ pub(crate) enum TaskCmd {
         /// taken off it.
         #[arg(long, conflicts_with = "goal")]
         no_goal: bool,
+        /// When it is due, ahead and with its zone: 2026-03-02T03:00Z. From then its owner is
+        /// rung once a day while it stays open; with no owner, its lead.
+        #[arg(long, value_name = "TIME")]
+        due: Option<String>,
+    },
+    /// Say when an open task is due, or with --clear that it no longer is. Its owner, who made
+    /// it, a lead above either or the coordinator; a person at a shell cannot yet.
+    Due {
+        task: String,
+        /// Ahead and with its zone: 2026-03-02T03:00Z.
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        when: Option<String>,
+        #[arg(long)]
+        clear: bool,
     },
     /// Take an open task off the goal it hangs on; it is not cancelled. Its owner, who made it,
     /// a lead above either, the coordinator or the person.
@@ -1893,11 +1989,37 @@ pub(crate) enum TaskCmd {
         #[arg(long, conflicts_with_all = ["title", "source"])]
         remove: bool,
     },
-    /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
+    /// Finish a task: completed, or with --failed failed. Frees it for a new claim. While its
+    /// issue stays open and no open pull request names it, say what is left with one of --all,
+    /// --rest and --given-up, now or once the task has ended.
     Done {
         task: String,
         #[arg(long)]
         failed: bool,
+        /// Nothing is left: closes the issue too, unless another open task or pull request
+        /// names it.
+        #[arg(long, conflicts_with_all = ["failed", "rest", "given_up"])]
+        all: bool,
+        /// Why no change of code belongs to it (a trial, a question).
+        #[arg(long, value_name = "WHY", requires = "all",
+            conflicts_with_all = ["failed", "rest", "given_up"])]
+        no_code: Option<String>,
+        /// What is left: it becomes a task of its own on the same issue, with no owner. Say
+        /// when with --due or --after.
+        #[arg(long, value_name = "WHAT", conflicts_with_all = ["failed", "given_up"])]
+        rest: Option<String>,
+        /// When the rest is due, ahead and with its zone: 2026-03-02T03:00Z.
+        #[arg(long, value_name = "TIME", requires = "rest",
+            conflicts_with_all = ["failed", "all", "no_code", "given_up"])]
+        due: Option<String>,
+        /// A task the rest waits on; repeat for several.
+        #[arg(long, value_name = "TASK", requires = "rest",
+            conflicts_with_all = ["failed", "all", "no_code", "given_up"])]
+        after: Vec<String>,
+        /// It will not be done: closes the issue as not planned. The task's lead or the
+        /// coordinator. The reason stays in the fleet, not on the issue.
+        #[arg(long, value_name = "WHY", conflicts_with = "failed")]
+        given_up: Option<String>,
     },
     /// Cancel a task, with --release only give it up, or with --orphaned cancel every open
     /// task whose owner is gone or which is ownerless past submitted.
@@ -2582,6 +2704,10 @@ mod tests {
             "stats --tokens --to 2026-01-01T00:00:00Z",
             "repo add /co --no-forge --url u",
             "repo add /co --no-forge --required-job j",
+            "task done t --all --due 2026-03-02T03:00Z",
+            "task done t --given-up w --after t2",
+            "task done t --failed --no-code w",
+            "task done t --failed --all",
         ] {
             let words = std::iter::once("agent-fleet").chain(line.split(' '));
             assert!(Cli::try_parse_from(words).is_err(), "{line}");

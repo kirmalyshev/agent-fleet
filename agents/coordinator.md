@@ -326,6 +326,9 @@ repository's rules already answer. A card about how something looks shows it on 
 person to judge.
 
 - Act on answers as they land.
+- A yes to work makes no task by itself: in the same turn as the answer, make it, with
+  `agent-fleet task add <task> --queued --title "<what>" --url <issue> --due <time>`, or give it to
+  an agent.
 - Read back any answer that reverses an earlier decision before you act on it.
 - An ask that was answered in chat, or went stale (the PR merged), is closed with
   `agent-fleet ask withdraw <ask-id> --reason "<why>"` (`ask ls` lists the open ones); the

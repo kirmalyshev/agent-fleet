@@ -57,6 +57,7 @@ pub(crate) use succession::FINISH_HOLDS;
 mod tokens;
 mod typing;
 pub(crate) mod unsure;
+mod vacancy;
 
 pub(crate) use delivery::*;
 use disk::*;
@@ -345,6 +346,10 @@ pub(crate) struct Host {
     comeback_file: Mutex<()>,
     /// Set while one look of the return is at work.
     comeback_busy: std::sync::atomic::AtomicBool,
+    /// Held while a try to start a coordinator where there is none runs (#3163).
+    vacancy_try: Arc<tokio::sync::Mutex<()>>,
+    /// One look at that card at a time: a pass and the end of a try each take one.
+    vacancy_said: tokio::sync::Mutex<()>,
     /// When the list's open entries were last looked at.
     comeback_looked: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     /// The ids of the blockers the log resolved: the list of those to come back drops them.
@@ -354,6 +359,9 @@ pub(crate) struct Host {
     /// Test: how often the panes are re-read, when not `presence`'s own interval.
     #[cfg(test)]
     pub(crate) slow_reread: Mutex<Option<Duration>>,
+    /// A test keeps a new coordinator from having been up long enough: how many looks saw it.
+    #[cfg(test)]
+    pub(crate) stay_held: Mutex<Option<usize>>,
     /// Events folded into the view so far (#1245): the start's fold watchdog reads it, so a
     /// long fold that moves is never taken for a hang.
     folded: std::sync::atomic::AtomicU64,
@@ -822,11 +830,15 @@ impl Host {
             ran,
             comeback_file: Mutex::default(),
             comeback_busy: Default::default(),
+            vacancy_try: Default::default(),
+            vacancy_said: Default::default(),
             comeback_looked: Default::default(),
             resolved: Mutex::default(),
             up_since: chrono::Utc::now(),
             #[cfg(test)]
             slow_reread: Mutex::default(),
+            #[cfg(test)]
+            stay_held: Mutex::default(),
             folded: Default::default(),
             start: crate::host_start::Start::default(),
             versions: Default::default(),
@@ -4738,9 +4750,111 @@ pub(crate) mod tests {
         pub(super) worktrees: Mutex<Vec<Value>>,
         /// Each `pane.close` target.
         pub(super) closed: Mutex<Vec<String>>,
+        /// The workspaces made and not closed: a workspace's pane, and whether an agent is in it.
+        pub(super) rooms: Mutex<std::collections::BTreeMap<String, bool>>,
+        pub(super) made: Mutex<usize>,
+        /// What an `agent.start` does.
+        pub(super) start: Mutex<FakeStart>,
+        /// The parameters of each `agent.start`.
+        pub(super) starts: Mutex<Vec<Value>>,
+        /// Each pane something was typed into, by whatever call.
+        pub(super) typed: Mutex<Vec<String>>,
+        /// `agent.rename` with no name: the panes whose name was taken away.
+        pub(super) freed: Mutex<Vec<String>>,
+    }
+
+    #[derive(Default, Clone, Copy, PartialEq)]
+    pub(super) enum FakeStart {
+        #[default]
+        Works,
+        Fails,
+        /// It is never answered, and nothing runs.
+        Silent,
+        /// The old pane still has the name, until it is taken away.
+        Named,
+        /// It works, and the program is gone again after the first look at it.
+        Fleeting,
     }
 
     impl FakeHerdr {
+        /// The calls about a workspace the host makes, and its pane.
+        fn room(&self, req: &Value) -> Option<std::result::Result<Value, &'static str>> {
+            let p = &req["params"];
+            let method = req["method"].as_str().unwrap();
+            let pane = p["target"].as_str().or(p["pane_id"].as_str());
+            let pane = pane.unwrap_or_default().to_string();
+            let types = [
+                "pane.send_input",
+                "pane.send_keys",
+                "agent.prompt",
+                "agent.send_keys",
+            ];
+            if types.contains(&method) || method == "agent.start" {
+                self.typed.lock().unwrap().push(pane.clone());
+            }
+            let mut rooms = self.rooms.lock().unwrap();
+            Some(match method {
+                "workspace.create" => {
+                    let mut made = self.made.lock().unwrap();
+                    *made += 1;
+                    let (id, pane) = (format!("n{made}"), format!("n{made}:p1"));
+                    rooms.insert(pane.clone(), false);
+                    Ok(
+                        json!({ "workspace": { "workspace_id": id }, "root_pane": { "pane_id": pane } }),
+                    )
+                }
+                "workspace.close" => {
+                    let id = p["workspace_id"].as_str().unwrap();
+                    match rooms.remove(&format!("{id}:p1")) {
+                        Some(_) => Ok(json!({})),
+                        None => Err("workspace_not_found"),
+                    }
+                }
+                "agent.rename" if p["name"].is_null() => {
+                    self.freed.lock().unwrap().push(pane);
+                    Ok(json!({}))
+                }
+                "agent.start" => {
+                    self.starts.lock().unwrap().push(p.clone());
+                    match *self.start.lock().unwrap() {
+                        FakeStart::Named if self.freed.lock().unwrap().is_empty() => {
+                            return Some(Err("agent_name_taken"));
+                        }
+                        FakeStart::Works | FakeStart::Named | FakeStart::Fleeting => {
+                            rooms.insert(pane, true);
+                            Ok(json!({}))
+                        }
+                        FakeStart::Fails | FakeStart::Silent => Err("no_such_program"),
+                    }
+                }
+                _ => {
+                    let runs = *rooms.get(&pane)?;
+                    match method {
+                        "agent.get" => {
+                            let mut a =
+                                json!({ "pane_id": pane, "name": "a", "agent_status": "idle" });
+                            if runs {
+                                a["agent"] = "claude".into();
+                            }
+                            Ok(json!({ "agent": a }))
+                        }
+                        "pane.process_info" => {
+                            let front = if runs { 999_999_998 } else { 999_999_997 };
+                            if *self.start.lock().unwrap() == FakeStart::Fleeting {
+                                rooms.insert(pane, false);
+                            }
+                            Ok(json!({ "process_info": { "shell_pid": 999_999_997,
+                                "foreground_process_group_id": front } }))
+                        }
+                        "pane.send_input" | "pane.send_keys" | "pane.wait_for_output" => {
+                            Ok(json!({}))
+                        }
+                        _ => return None,
+                    }
+                }
+            })
+        }
+
         pub(super) async fn set(&self, status: &str) {
             *self.status.lock().unwrap() = status.into();
             let ev = json!({ "event": "pane.agent_status_changed", "data": {
@@ -4762,6 +4876,22 @@ pub(crate) mod tests {
                     let req: Value = serde_json::from_str(&line).unwrap();
                     let reply =
                         |result: Value| format!("{}\n", json!({ "id": "fleet", "result": result }));
+                    if let Some(said) = fake.room(&req) {
+                        let silent = *fake.start.lock().unwrap() == FakeStart::Silent;
+                        if silent && req["method"] == "agent.start" {
+                            std::future::pending::<()>().await;
+                        }
+                        let said = match said {
+                            Ok(result) => reply(result),
+                            Err(code) => format!(
+                                "{}\n",
+                                json!({ "id": "fleet", "error": { "code": code,
+                                    "message": "candidates: terminal_id=t pane_id=w:1 status=Idle" } })
+                            ),
+                        };
+                        wr.write_all(said.as_bytes()).await.unwrap();
+                        return;
+                    }
                     match req["method"].as_str().unwrap() {
                         "events.subscribe" => {
                             wr.write_all(

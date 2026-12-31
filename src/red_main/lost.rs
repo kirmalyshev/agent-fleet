@@ -192,7 +192,8 @@ pub async fn act(
             continue;
         }
         // #3173: the ring said it while the job still ran, so only a start is news.
-        let is_said = super::silent::was_told(s, spooled, &reference, (l.run, &l.job));
+        let job = (l.run, l.job.as_str());
+        let is_said = super::silent::was_told(s, spooled, &reference, job);
         if is_said && l.then != Then::Rerun {
             continue;
         }
@@ -515,6 +516,18 @@ esac
         };
         let both = [never, hand];
         assert_eq!(act(&gh.bin(), &s, "o/r", "main", &both, &ring).await, []);
+        let slow = "run 3 job `mac` (attempt 1) is slower than usual: and so on";
+        let slow = [checks("agent:h/s/root", "o/r@main", slow.into())];
+        // A guess holds back no proof, also when it was told at an earlier attempt.
+        for l in both.chunks(1) {
+            let said = act(&gh.bin(), &s, "o/r", "main", l, &slow).await;
+            assert_eq!(said, act(&gh.bin(), &s, "o/r", "main", l, &[]).await);
+            let words = match l[0].then {
+                Then::Never => "is never tested",
+                _ => "gh run rerun 3 --failed",
+            };
+            assert!(said[0].text.contains(words), "{said:?}");
+        }
         assert_eq!(
             act(&gh.bin(), &s, "o/r", "main", &both[..1], &[])
                 .await

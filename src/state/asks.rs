@@ -345,7 +345,8 @@ impl Ask {
     /// A host's card with no stall behind it: its offer to have a repository's cleanup written
     /// (#1891), cause `cleanup:<reason>:<owner/repo>@<host>`, or its worktrees nobody owns
     /// (#1830), cause `ownerless@<host>`, the agents its return after a crash did not bring
-    /// back with nobody up to hear it (#2215), cause `comeback:<when>@<host>`, a held input box
+    /// back with nobody up to hear it (#2215), cause `comeback:<when>@<host>`, no coordinator
+    /// (#3163), cause `comeback:coordinator@<host>`, a held input box
     /// (#2566), cause `box:<agent>@<host>`, or a `since` line it cannot read (#2968), cause
     /// `since@<host>`. The slow pass neither withdraws it nor rings it as an escalation, and it
     /// blocks no work. Only the host that raised it knows whether it still stands.

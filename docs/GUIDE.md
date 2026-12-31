@@ -333,8 +333,9 @@ of it.
    Add it only once every `agent-fleet` on that machine knows the section: an older one refuses the
    whole file, so take the section out before you roll a machine back.
 2. Restart the hub.
-3. In a terminal of your own on any machine that reaches the hub: `agent-fleet pair`. Scan the
-   code with the app, or open the link on the phone. It pairs one phone, within 10 minutes.
+3. On the board, on a computer: "Connect a phone" in the side menu. Or in a terminal of your own
+   on any machine that reaches the hub: `agent-fleet pair`. Scan the code with the app, or open
+   the link on the phone. It pairs one phone, within 10 minutes.
 4. `agent-fleet devices` lists the paired phones and when each was last seen. A lost one:
    `agent-fleet devices remove <name>`, which closes its connections at once.
 
@@ -915,6 +916,8 @@ that machine in `removed-from-temp.jsonl` in the host's data dir. It keeps 90 da
 the size, and for each git clone or worktree its repository and commit, so that you can fetch it
 again. For example `grep try-17 ~/.local/share/agent-fleet/removed-from-temp.jsonl`. `gone` means
 all of it went; `partly` names what went and where the rest is. This file is not sent to the hub.
+A rest that a removal left half deleted is removed by a later pass, unless something in it is new or
+changed since; then it stays and is named.
 The answer to `agent-fleet sweep` is: it lists by path what that sweep removed and kept, and the
 hub's log keeps it.
 
@@ -2023,8 +2026,18 @@ and its lead, or for a default branch the root and the leads, once for each atte
 gate` it also starts that job again, once for each job and commit: on the default branch, and for a PR an agent of the
 fleet holds, never a person's. GitHub starts no job of a run that still goes on, so the tick ends the run first, and
 only when no other job of it works or waits. Everywhere else, and when it is lost a second time, the tell has the
-commands to do it by hand. A step without a `timeout-minutes` that the workflow file says plainly is not judged,
-so give each step one.
+commands to do it by hand. For a step without a `timeout-minutes` that the workflow file says plainly this cannot be
+known, so give each step one.
+
+In such a step a job is told as slow instead, to the same agents, once it runs twice as long as usual and at least 5
+minutes more. Usual is the middle of its last 20 green runs on the default branch; with fewer than 10 nothing is said.
+It may be a test that hangs or a machine that is gone: the fleet ends and starts nothing. A job told at three commits
+that each ended green is left alone for a week.
+
+When jobs wait for a machine 20 minutes longer than usual, the lead for CI (else the repository's lead) gets one tell
+for all of them, with how many wait and how long, and one when it is over. For a machine of your own that takes no job
+it says that it may be off.
+
 When every failed job ran on a Mac, the PRs behind it do not wait for one: once a PR with that `Fixes-main` line has
 merged and Linux is green with it, merges go on while the Mac proves it. A job that fails again with the mend in holds
 them until it passes, however many mends follow.
@@ -2189,10 +2202,18 @@ rests or never leaves, or the new one does not start after three tries), the han
 to `coordinator-handover.md` unless a fresher handover was written there meanwhile, a session-
 and attempt-tagged `rotate.failed` event records why (a
 `doctor` `rotate` finding until a new session of the coordinator comes up), and `BLOCKED` tells
-say why and how to restart by hand, with the tail of the pane's screen when the old session did
+say why, with the tail of the pane's screen when the old session did
 not leave; a dialog still up then gets `esc`, so the pane takes prompts again. While the old
 session stays, the tell goes to `coordinator`. Once the pane is at its shell, the standing leads
 are told now and the `coordinator` copy waits for the next holder of the role.
+
+A failed rotation that left no coordinator repairs itself: the host looks every minute, and as soon
+as nothing stands in the way it starts a new one with the handover, in a new workspace named
+`coordinator`. It types nothing into the old pane. Until then you have a card that says why and
+since when. The card also comes 5 minutes after a coordinator went in another way, also by your own
+`/exit`; if that was on purpose, nothing need be done. It goes away by itself. To start one
+yourself: `agent-fleet coordinator claude` in a new terminal; it is refused while the host is
+starting one.
 A failure before the attempt enters the rotation file has no attempt for `rotate.failed`; it is
 still reported as a `BLOCKED` tell rather than only in the log.
 A start try that fails (herdr can answer `timeout` while claude is still starting) counts as
@@ -3139,6 +3160,25 @@ any profile, and then needs `--reason` too.
    By hand it is `agent-fleet retire`, a person's command; an agent runs it only with the person's
    yes. Uncommitted work is shown to the lead and kept: an agent can stash or keep it, only a
    person deletes it.
+
+**When a task ends and its issue stays open** (#3172), a part of the work may be left. While an open
+pull request or another open task names the issue, `agent-fleet task done <task>` is the whole end.
+Else it ends the task too, and prints three commands, one of which says what is left:
+
+| What is so | Command | What it does |
+|---|---|---|
+| Nothing is left | `agent-fleet task done <task> --all` | closes the issue; with `--no-code "<why>"` for work that changes no code. While an open pull request or another open task names the issue, it stays open |
+| A part is left | `agent-fleet task done <task> --rest "<what>" --due 2026-03-02T03:00Z` (or `--after <task>`) | makes a task of that part on the same issue, under the same goal, with no owner. On a closed issue it writes nothing and names two ways, as the fleet ends each open task of a closed issue |
+| It will not be done | `agent-fleet task done <task> --given-up "<why>"` | cancels the task and closes the issue as not planned; only for the task's lead or the coordinator. The reason stays in the fleet and is not put on the issue |
+
+They also work once the task has ended. `agent-fleet task show <task>` shows what was said. When a rest
+could not be written, the command ends with an error and prints the one that writes what is missing.
+
+**Later.** `agent-fleet task due <task> <time>` (or `task add --due`) says when a task is due,
+`--clear` that it no longer is. From that time its owner is rung once a day while it is open. Due
+tasks that nobody holds, or a person does, go to their lead, all in one message a day, which says of
+each whether anybody has begun or who holds it. A yes on a card makes no task yet: the lead that asked makes it in the same turn, with
+`agent-fleet task add <task> --queued --due <time>`.
 
 ## When an agent stops
 

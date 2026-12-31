@@ -25,8 +25,9 @@ use super::super::{
 use crate::event::{
     AnswerMarked, Body, DecisionRestored, DecisionStruck, Envelope, GoalAccepted,
     GoalChangeAccepted, GoalChangeRefused, GoalChanged, GoalClosed, GoalCreated, GoalGiven,
-    GoalMoved, GoalOrdered, GoalOutcome, GoalReopened, GoalReturned, Known, LinkRole, MsgSent,
-    TaskGoalSet, TaskOrdered, over_goal_limit,
+    GoalMoved, GoalNoQuestions, GoalOrdered, GoalOutcome, GoalPaused, GoalReopened, GoalResumed,
+    GoalReturned, GoalRoundAnswered, GoalUnderstood, GoalWorkflow, Known, LinkRole, MsgSent,
+    RoundAnswer, TaskGoalSet, TaskOrdered, WorkflowMode, over_goal_limit,
 };
 use crate::priority::{goals_in_queue, project_at};
 use crate::state::decisions::{Book, Entry, Kind, Standing, because};
@@ -68,8 +69,23 @@ fn goal_named(k: &Known) -> Option<&str> {
         Known::GoalMoved(d) => &d.goal,
         Known::GoalReopened(d) => &d.goal,
         Known::GoalReturned(d) => &d.goal,
+        Known::GoalRoundAnswered(d) => &d.goal,
+        Known::GoalUnderstood(d) => &d.goal,
+        Known::GoalWorkflow(d) => &d.goal,
+        Known::GoalPaused(d) => &d.goal,
+        Known::GoalResumed(d) => &d.goal,
         _ => return None,
     })
+}
+
+/// What "Change" on a goal's page does to its stages.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StageAct {
+    Interview,
+    Skip,
+    Pause,
+    Resume,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +98,42 @@ pub(in crate::hub) struct GoalPress {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "do", rename_all = "kebab-case")]
 enum Action {
+    /// Answers to the open round of a goal's lead (#3035); `rest`: "All as recommended".
+    Round {
+        goal: String,
+        round: String,
+        #[serde(default)]
+        answers: Vec<RoundAnswer>,
+        #[serde(default)]
+        rest: bool,
+        via: String,
+    },
+    /// "Yes, that is it" on the summary.
+    Understood {
+        goal: String,
+        summary: String,
+    },
+    /// "Not yet" on the summary, with what is not right.
+    NotUnderstood {
+        goal: String,
+        summary: String,
+        words: String,
+        via: String,
+    },
+    /// "Ask me first", "Start without questions", "Pause" and "Resume" on a goal's page.
+    Stages {
+        goal: String,
+        act: StageAct,
+        #[serde(default)]
+        why: String,
+        #[serde(default)]
+        ends: String,
+        until: Option<DateTime<Utc>>,
+    },
+    /// "Start without questions" at a Start new text.
+    NoQuestions {
+        start: String,
+    },
     /// "Add a link" on a goal's page.
     Link {
         goal: String,
@@ -255,8 +307,13 @@ impl Action {
             | Self::Again { goal, .. }
             | Self::Give { goal, .. }
             | Self::Move { goal, .. }
-            | Self::Reopen { goal } => Some(goal),
+            | Self::Reopen { goal }
+            | Self::Round { goal, .. }
+            | Self::Understood { goal, .. }
+            | Self::NotUnderstood { goal, .. }
+            | Self::Stages { goal, .. } => Some(goal),
             Self::Link { .. }
+            | Self::NoQuestions { .. }
             | Self::Proposal { .. }
             | Self::Unstart { .. }
             | Self::Lead { .. }
@@ -455,6 +512,17 @@ impl Hub {
 
     fn press_once(&mut self, p: &GoalPress, now: DateTime<Utc>) -> Result<Value, Refused> {
         match &p.action {
+            Action::NoQuestions { start } => {
+                let body = Known::GoalNoQuestions(GoalNoQuestions {
+                    start: start.clone(),
+                });
+                let e = checked(event("default", now, body, None))?;
+                if let Some(why) = self.state.refuses_stages(self.stages_on, &e) {
+                    return Err(Reject::Conflict(why).into());
+                }
+                self.append_all(vec![e])?;
+                return Ok(answer(now, false));
+            }
             Action::Link {
                 goal,
                 url,
@@ -737,7 +805,97 @@ impl Hub {
                     "the goal cannot be reopened so",
                 )
             }
-            Action::Link { .. }
+            Action::Round {
+                round,
+                answers,
+                rest,
+                via,
+                ..
+            } => {
+                let d = GoalRoundAnswered {
+                    goal: id,
+                    answers: answers.clone(),
+                    rest_as_recommended: *rest,
+                    not_yet: None,
+                    via: via.clone(),
+                };
+                let events = vec![at(Known::GoalRoundAnswered(d), Some(round))];
+                (
+                    events,
+                    "answered your questions (`agent-fleet goals` shows the goal)".into(),
+                    "these answers change nothing",
+                )
+            }
+            Action::Understood { summary, .. } => {
+                let d = GoalUnderstood { goal: id };
+                let events = vec![at(Known::GoalUnderstood(d), Some(summary))];
+                (
+                    events,
+                    "said yes to your summary: the work may start".into(),
+                    "there is no summary to say yes to",
+                )
+            }
+            Action::NotUnderstood {
+                summary,
+                words,
+                via,
+                ..
+            } => {
+                let d = GoalRoundAnswered {
+                    goal: id,
+                    answers: Vec::new(),
+                    rest_as_recommended: false,
+                    not_yet: Some(words.clone()),
+                    via: via.clone(),
+                };
+                let events = vec![at(Known::GoalRoundAnswered(d), Some(summary))];
+                (
+                    events,
+                    format!("said not yet to your summary: {words}"),
+                    "there is no summary to say not yet to",
+                )
+            }
+            Action::Stages {
+                act,
+                why,
+                ends,
+                until,
+                ..
+            } => {
+                let workflow = |mode| {
+                    Known::GoalWorkflow(GoalWorkflow {
+                        goal: id.clone(),
+                        mode,
+                        words: None,
+                    })
+                };
+                let (body, said) = match act {
+                    StageAct::Interview => (
+                        workflow(WorkflowMode::Interview),
+                        "asks to be asked first: nothing new starts before their yes".to_string(),
+                    ),
+                    StageAct::Skip => (
+                        workflow(WorkflowMode::None),
+                        "lets the goal start without questions".into(),
+                    ),
+                    StageAct::Pause => (
+                        Known::GoalPaused(GoalPaused {
+                            goal: id.clone(),
+                            why: why.clone(),
+                            ends: ends.clone(),
+                            until: *until,
+                        }),
+                        format!("paused it: {why}"),
+                    ),
+                    StageAct::Resume => (
+                        Known::GoalResumed(GoalResumed { goal: id.clone() }),
+                        "resumed it".into(),
+                    ),
+                };
+                (vec![at(body, None)], said, "the goal does not stand so")
+            }
+            Action::NoQuestions { .. }
+            | Action::Link { .. }
             | Action::Proposal { .. }
             | Action::Unstart { .. }
             | Action::Lead { .. }
@@ -790,7 +948,7 @@ impl Hub {
                 return Err(Reject::Conflict(why).into());
             }
             let e = checked(e)?;
-            if let Some(why) = trial.refuses_locked(&e) {
+            if let Some(why) = trial.refuses_stages(self.stages_on, &e) {
                 return Err(Reject::Conflict(why).into());
             }
             let of = |state: &State| {
