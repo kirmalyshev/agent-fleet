@@ -5592,6 +5592,7 @@ mod tests {
                 resource: "sim".into(),
                 holder: None,
                 waiting: vec![crate::state::Hold {
+                    agent: None,
                     pid: 40,
                     started: None,
                     cwd: None,

@@ -258,10 +258,13 @@ fn remove_takes_a_coordinator_that_came_out_of_the_queue() {
     home.limit_load("0.000001");
     let out = std::thread::scope(|scope| {
         let setup = scope.spawn(|| home.setup(&[]));
-        soon("queued", || {
+        home.soon_with_hub("queued", || {
+            let over = setup.is_finished();
             let state = home.agent_fleet(&["state", "--json"]).1;
-            let state = serde_json::from_str::<serde_json::Value>(&state).ok()?;
-            state["queued"].as_object()?.keys().next().map(drop)
+            let state = serde_json::from_str::<serde_json::Value>(&state).ok();
+            let queued = state.and_then(|s| s["queued"].as_object()?.keys().next().map(drop));
+            assert!(queued.is_some() || !over, "setup ended and nothing queued");
+            queued
         });
         home.limit_load("100000.0");
         setup.join().unwrap()
@@ -299,7 +302,14 @@ fn a_coordinator_that_leaves_the_queue_late_has_time_to_start() {
         .unwrap();
     home.watch.process(setup.id());
     let said = || std::fs::read_to_string(&at).unwrap();
-    let shows = |line: &str| soon(line, || said().contains(line).then_some(()));
+    let mut shows = |line: &str| {
+        home.soon_with_hub(line, || {
+            let over = setup.try_wait().unwrap().is_some();
+            let shown = said().contains(line);
+            assert!(shown || !over, "setup ended without {line:?}:\n{}", said());
+            shown.then_some(())
+        })
+    };
     shows("waiting up to 290 s in case it can start");
     home.limit_load("100000.0");
     // The start is held until then, so it is this line that ends the first wait, not the clock.
@@ -495,9 +505,7 @@ fn another_port_is_refused_while_the_host_still_talks_to_the_old_one() {
     let out = home.setup(&[]);
     assert!(out.status.success(), "{out:?}");
     let old = home.port;
-    let new = std::iter::repeat_with(setup_home::free_port)
-        .find(|p| *p != old)
-        .unwrap();
+    let new = home.another_port();
     let refused = |home: &setup_home::Home, parts: &[&str]| {
         let before = written(home);
         let out = home.setup(&[]);
@@ -565,7 +573,7 @@ fn another_port_is_refused_while_the_host_still_talks_to_the_old_one() {
     std::fs::remove_file(home.at("data/hub")).unwrap();
     tmux(&home, &["new-window", "-d", "-t", "fleet:", "-n", "second"]);
     tmux(&home, &["send-keys", "-t", "fleet:second", &line, "Enter"]);
-    soon("the second hub's address", || {
+    home.soon_with_hub("the second hub's address", || {
         let said = std::fs::read_to_string(home.at("data/hub")).ok()?;
         (said == format!("http://127.0.0.1:{new}\n")).then_some(())
     });
@@ -597,9 +605,7 @@ fn a_host_just_ended_is_not_said_to_run() {
     let out = home.setup(&[]);
     assert!(out.status.success(), "{out:?}");
     home.kill_the_host();
-    home.port = std::iter::repeat_with(setup_home::free_port)
-        .find(|p| *p != home.port)
-        .unwrap();
+    home.port = home.another_port();
     let out = home.setup(&[]);
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(

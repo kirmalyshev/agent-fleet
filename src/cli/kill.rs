@@ -138,6 +138,11 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             {
                 let sp = scan::Procs::read();
                 let attrib = scan::Attrib::of(s, &host, &sp, Vec::new(), scan::env_mark);
+                // Whose each is by its marks, by the name that agent has now (#3083).
+                h.claims = pids
+                    .iter()
+                    .map(|&p| (p, kill::Claim::of(s, &a.id, attrib.whose(&sp, p))))
+                    .collect();
                 h.marked = scan::attributed(&sp, &attrib, &a.id, &std::collections::HashSet::new())
                     .into_iter()
                     .map(|l| l.pid)
@@ -271,13 +276,20 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         .filter(|&p| kill::is_agent_program(&t, p))
         .collect();
     let named = |p: u32| agent_named.contains(&p);
-    let mut standins: std::collections::HashMap<u32, (u32, standin::Member)> = Default::default();
+    let mut standins: std::collections::HashMap<
+        u32,
+        (std::sync::Arc<standin::Tree>, standin::Member),
+    > = Default::default();
     let mut trial_servers: std::collections::HashSet<u32> = Default::default();
     if let Some(owner) = &owner {
         for &pid in pids {
+            if standins.contains_key(&pid) {
+                continue;
+            }
             if let Some(tree) = standin::holding(&live, pid, owner, &named) {
                 // In a trial only its agent programs take the new way, and its server when
                 // nothing but they and what they started would end with it.
+                let tree = std::sync::Arc::new(tree);
                 let server = tree.server;
                 let programs = || tree.members.iter().filter(|m| named(m.pid));
                 let only_programs = tree.members.iter().all(|m| {
@@ -292,13 +304,14 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     tree.members
                         .iter()
                         .filter(|m| !tree.trial || new_way(m.pid))
-                        .map(|&m| (m.pid, (server, m))),
+                        .map(|&m| (m.pid, (tree.clone(), m))),
                 );
             }
         }
     }
     for &pid in standins.keys() {
         homes.marked.insert(pid);
+        homes.proven.insert(pid);
         // A server the proof covers loses the multiplexer's refusal with its programs.
         if let Some(p) = t.get_mut(&pid)
             && (named(pid) || trial_servers.contains(&pid))
@@ -443,10 +456,16 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     why = format!("{why}; {hint}");
                 }
                 if let Some(owner) = &owner
-                    && named(pid)
+                    && (named(pid) || t.get(&pid).is_some_and(|p| scan::mux_of(&p.name).is_some()))
                     && let Some(no) = standin::why_not(&live, pid, owner, &named)
                 {
-                    why = format!("{why}; not a trial of yours: {no}; ask your lead");
+                    let what = if named(pid) { "trial" } else { "test server" };
+                    let ask = if no.ends_with("ask your lead") {
+                        ""
+                    } else {
+                        "; ask your lead"
+                    };
+                    why = format!("{why}; not a {what} of yours: {no}{ask}");
                 }
                 if let Some(Err(no)) = in_pad.get(&pid) {
                     why = format!("{why}; not a throwaway of your session: {no}");
@@ -500,26 +519,29 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     }
     let mut failed: std::collections::BTreeMap<u32, String> = Default::default();
     let mut signal = |pid: u32, sig| {
-        let unproven =
-            owner
-                .as_ref()
-                .zip(standins.get(&pid))
-                .is_some_and(|(owner, &(server, member))| {
-                    !standin::still(server, member, owner, &named)
-                });
-        if let Some(err) = unproven
-            .then(|| "no longer proven a test stand-in; not signalled".to_string())
-            .or_else(|| send(pid, sig))
-        {
-            failed.insert(pid, err);
-            false
-        } else {
-            true
+        let unproven = owner
+            .as_ref()
+            .zip(standins.get(&pid))
+            .is_some_and(|(owner, (tree, member))| !standin::still(tree, *member, owner, &named));
+        // Gone with its server, which a signal before this one ended: nothing is left to do.
+        if unproven && !scan::alive(pid) {
+            return Sent::Gone;
         }
+        let sent = if unproven {
+            Sent::Failed("no longer proven a test stand-in; not signalled".into())
+        } else {
+            send(pid, sig)
+        };
+        if let Sent::Failed(err) = &sent {
+            failed.insert(pid, err.clone());
+        }
+        sent
     };
-    for &pid in pids {
-        signal(pid, libc::SIGTERM);
-    }
+    let gone: std::collections::HashSet<u32> = pids
+        .iter()
+        .copied()
+        .filter(|&pid| signal(pid, libc::SIGTERM) == Sent::Gone)
+        .collect();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(*grace);
     let mut left: Vec<u32> = pids.clone();
     while !left.is_empty() && std::time::Instant::now() < deadline {
@@ -529,7 +551,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let running = scan::Procs::read();
     let mut killed = std::collections::HashSet::new();
     for &pid in &left {
-        if same_attempt(&running, pid) && signal(pid, libc::SIGKILL) {
+        if same_attempt(&running, pid) && signal(pid, libc::SIGKILL) == Sent::Yes {
             killed.insert(pid);
         }
     }
@@ -537,6 +559,13 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         if let Some(err) = failed.get(&pid) {
             eprintln!(
                 "agent-fleet kill: {pid} ({}): {err}",
+                t.get(&pid).map_or("?", |p| &p.name)
+            );
+            continue;
+        }
+        if gone.contains(&pid) {
+            println!(
+                "{pid} ({}): already gone, no signal sent",
                 t.get(&pid).map_or("?", |p| &p.name)
             );
             continue;
@@ -632,14 +661,27 @@ fn keep_of_another<'a>(
     scan::covering_keep(state, live, host, pid, now).filter(|k| Some(k.agent.as_str()) != caller)
 }
 
-/// `kill(2)` with its result checked. ESRCH is not a failure: the process is already gone.
-fn send(pid: u32, sig: i32) -> Option<String> {
+/// What became of one signal.
+#[derive(Debug, PartialEq)]
+enum Sent {
+    Yes,
+    /// The process ended before it: no failure, and no signal reached it.
+    Gone,
+    Failed(String),
+}
+
+/// `kill(2)` with its result checked.
+fn send(pid: u32, sig: i32) -> Sent {
     // SAFETY: kill only sends a signal.
     if unsafe { libc::kill(pid as i32, sig) } == 0 {
-        return None;
+        return Sent::Yes;
     }
     let err = std::io::Error::last_os_error();
-    (err.raw_os_error() != Some(libc::ESRCH)).then(|| format!("signal {sig} failed: {err}"))
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        Sent::Gone
+    } else {
+        Sent::Failed(format!("signal {sig} failed: {err}"))
+    }
 }
 
 #[cfg(test)]
@@ -651,9 +693,9 @@ mod tests {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();
         child.wait().unwrap();
-        assert_eq!(send(pid, libc::SIGTERM), None, "ESRCH: already gone");
-        assert!(send(std::process::id(), 9999).unwrap().contains("failed"));
-        assert_eq!(send(std::process::id(), 0), None);
+        assert_eq!(send(pid, libc::SIGTERM), Sent::Gone, "ESRCH");
+        assert!(matches!(send(std::process::id(), 9999), Sent::Failed(e) if e.contains("failed")));
+        assert_eq!(send(std::process::id(), 0), Sent::Yes);
     }
 
     #[test]

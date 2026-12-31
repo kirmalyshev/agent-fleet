@@ -12,7 +12,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use setup_home::{Home, git, soon, tmux_machine};
+use setup_home::{
+    Home, free_port, git, hold_opened, hold_port, holders, open_lock, soon, tmux_machine,
+};
 
 /// A GitLab that signs anybody in, until `refuses` is set. Its project's address.
 fn gitlab(refuses: Arc<AtomicBool>) -> String {
@@ -181,4 +183,77 @@ fn a_person_at_a_terminal_is_asked_where_the_project_is_kept() {
     assert!(said.contains("The fleet has no token for"), "{said}");
     // Enter at the merge question is "ask", and the end of the run says so.
     assert!(said.contains("the fleet asks you every time"), "{said}");
+}
+
+/// The other test program of the next test: it holds a port until it is ended.
+#[test]
+#[ignore = "the next test starts it"]
+fn holds_a_port_for_another_program() {
+    let Ok(locks) = std::env::var("TEST_PORT_LOCKS") else {
+        return;
+    };
+    let number = std::env::var("TEST_PORT").unwrap().parse().unwrap();
+    let _port = hold_port(locks.as_ref(), number).unwrap();
+    std::fs::write(std::path::Path::new(&locks).join("held"), "").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(300));
+}
+
+/// #2773: two tests are never given the same port, also of two programs; one that died holds none.
+#[test]
+fn a_port_is_one_tests_alone_until_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let locks = dir.path().join("locks");
+    // Held for real too, so that no test beside this one listens there.
+    let (one, two) = (free_port(), free_port());
+    assert_ne!(one.number, two.number);
+
+    let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "holds_a_port_for_another_program", "--ignored"])
+        .env("TEST_PORT_LOCKS", &locks)
+        .env("TEST_PORT", one.number.to_string())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    soon("held", || locks.join("held").exists().then_some(()));
+    assert!(hold_port(&locks, one.number).is_none(), "the other has it");
+    let mine = hold_port(&locks, two.number).unwrap();
+    assert!(
+        hold_port(&locks, two.number).is_none(),
+        "in one program too"
+    );
+    drop(mine);
+    assert!(!locks.join(two.number.to_string()).exists(), "left behind");
+    assert!(hold_port(&locks, two.number).is_some());
+
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(hold_port(&locks, one.number).is_some(), "it is dead");
+
+    // One that a program listens on is not given out, and its holder is named.
+    let _listens = std::net::TcpListener::bind(("127.0.0.1", two.number)).unwrap();
+    assert!(hold_port(&locks, two.number).is_none());
+    if std::path::Path::new("/proc/self/cmdline").exists() {
+        let me = std::process::id();
+        let said = holders(&format!("users:((\"x\",pid={me},fd=9))"));
+        assert!(said.contains(&format!("pid {me}: ")), "{said}");
+        assert_eq!(said.lines().count(), 2, "{said}");
+    }
+}
+
+/// A test opens the lock's file, its holder removes it, and a third makes it anew and holds it: the
+/// first gets no port and leaves the third's file where it is.
+#[test]
+fn a_lock_whose_file_was_removed_meanwhile_holds_nothing_and_removes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    // Held for real too, so that no test beside this one listens there.
+    let port = free_port();
+    let file = dir.path().join(port.number.to_string());
+    let opened = open_lock(&file);
+    std::fs::remove_file(&file).unwrap();
+    let third = hold_port(dir.path(), port.number).unwrap();
+    assert!(hold_opened(file.clone(), opened, port.number).is_none());
+    assert!(file.exists(), "the third's file is gone");
+    assert!(hold_port(dir.path(), port.number).is_none());
+    drop(third);
+    assert!(!file.exists());
 }

@@ -198,7 +198,7 @@ pub fn records(events: &[Event]) -> Vec<Record> {
                     s.expect_s = d.expect.as_ref().map(|x| x.seconds);
                 }
             }
-            (Known::TaskState(d), Some(t)) => {
+            (Known::TaskState(d), Some(t)) if d.said_later().is_none() => {
                 if let Some(s) = tasks.get_mut(t) {
                     s.done = (d.state == TaskState::Completed).then_some(e.ts);
                 }

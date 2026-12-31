@@ -155,15 +155,13 @@ fn verdict<'a>(
                 .map(|(by, at)| format!("by {by}, written {}", at.format("%Y-%m-%d %H:%M:%S UTC")))
                 .collect();
             let mut why = format!("CHANGES at {} {}", sha8(sha), named.join("; "));
-            if changes
-                .iter()
-                .any(|(by, _)| open.is_some_and(|o| state.holds(o, by)))
-            {
-                why.push_str("; a lead's or the root's is lifted only by its writer or the root");
+            // Each open one, by what lifts that one: its writer may be up, or gone.
+            for (by, _) in &changes {
+                if let Some(o) = open {
+                    why.push_str(&format!("; next: {}", state.how_lifted(o, by, &key)));
+                }
             }
-            why.push_str(&format!(
-                "; next: answer it, then its writer runs `agent-fleet verdict {key} READY <sha>`, after the time named"
-            ));
+            why.push_str("; a READY counts only after the time named");
             Err(why)
         }
         VerdictState::Ready { sha, by, .. } => Ok((sha.as_str(), by.as_str())),
@@ -4343,6 +4341,72 @@ esac
             "{e}"
         );
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    /// #2830: the refusal names, for each open CHANGES, what lifts that one.
+    #[test]
+    fn a_changes_refusal_names_only_what_works() {
+        const LEAD: &str = "agent:h/s/lead";
+        const READER: &str = "agent:h/s/rv";
+        const OTHER: &str = "agent:h/s/rv2";
+        let refusal = |writers: &[&str], up: &[&str]| {
+            let mut state = worker_ready_unjudged(H);
+            let pane = state.agents.values().next().unwrap().clone();
+            for who in [LEAD, READER, OTHER] {
+                state.agents.remove(who);
+            }
+            for who in up {
+                state.agents.insert(who.to_string(), pane.clone());
+            }
+            let Some(crate::pr_lifecycle::PrLifecycle::Open(o)) = state.prs.get_mut("o/r#7") else {
+                panic!("open")
+            };
+            o.ready.as_mut().unwrap().lead = Some(LEAD.into());
+            let at = chrono::Utc::now();
+            o.verdict = crate::pr_lifecycle::VerdictState::Changes {
+                sha: H.into(),
+                by: writers[0].into(),
+                at,
+                at_head: Some(true),
+            };
+            o.other_changes = writers[1..].iter().map(|w| (w.to_string(), at)).collect();
+            verdict("o/r", 7, Some(&state)).unwrap_err()
+        };
+        let runs = "runs `agent-fleet verdict o/r#7 READY <sha>`";
+        let spawn = "start a new reviewer with `agent-fleet spawn <owner/repo> --reviews o/r#7`, or push a new head";
+
+        let up = refusal(&[READER], &[READER]);
+        assert!(
+            up.contains(&format!("answer it, then {READER} {runs}")),
+            "{up}"
+        );
+        assert!(!up.contains("gone") && !up.contains("spawn"), "{up}");
+
+        let gone = refusal(&[READER], &[]);
+        assert!(
+            gone.contains(&format!("{READER} is gone: {spawn}")),
+            "{gone}"
+        );
+        assert!(!gone.contains(runs), "{gone}");
+
+        let lead = refusal(&[LEAD], &[LEAD]);
+        let both = format!("answer it, then {LEAD} or the root {runs}; nobody else lifts it");
+        assert!(lead.contains(&both), "{lead}");
+        // No new reviewer lifts a lead's, so none is named, its writer gone or not.
+        let lead_gone = refusal(&[LEAD], &[]);
+        let root = format!("{LEAD} is gone: the root {runs}, or push a new head");
+        assert!(lead_gone.contains(&root), "{lead_gone}");
+        assert!(!lead_gone.contains("spawn"), "{lead_gone}");
+
+        let mix = refusal(&[READER, OTHER, LEAD], &[OTHER, LEAD]);
+        for part in [
+            format!("{READER} is gone: {spawn}"),
+            format!("answer it, then {OTHER} {runs}"),
+            both,
+        ] {
+            assert!(mix.contains(&part), "{part}: {mix}");
+        }
+        assert_eq!(mix.matches("written ").count(), 3, "{mix}");
     }
 
     /// A spawn as `review::serve` writes it for this PR at `sha`.

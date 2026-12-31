@@ -1,3 +1,4 @@
+import type {AtRest} from './atRest.ts';
 import type {PeerLink, PeerTell} from './across.ts';
 import type {HeavyQueue} from './fleet.ts';
 import type {OnBoard} from './tokens.ts';
@@ -35,7 +36,7 @@ export type Board = {
   /** The goals (#2130), empty or not; a hub older than goals sends none. */
   goals?: GoalsBoard;
   /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
-  given?: {coordinator: string | null; sent: Given[]; older?: Given[]; repos?: Served[]; chats?: Chats};
+  given?: {/** Goals are asked about here (#3035): Start new offers to skip it. */ stages?: boolean; coordinator: string | null; sent: Given[]; older?: Given[]; repos?: Served[]; chats?: Chats};
   /** `[hub] pane_message_field`: a computer has a message field under a pane's terminal (#2093). */
   pane_message_field?: boolean;
   images?: Record<string, string[]>;
@@ -44,6 +45,8 @@ export type Board = {
   under?: Record<string, string>;
   /** Each machine's heavy queue (#2598); a hub from before sends none. */
   heavy?: HeavyQueue[];
+  /** Why each agent at rest rests, and the work nobody has (#2576); a hub from before sends none. */
+  rest?: AtRest;
   tokens?: OnBoard;
   /** How many tasks the hub has and how many it sent: `/board?all=1` sends them all. */
   task_window?: {total: number; shipped: number};

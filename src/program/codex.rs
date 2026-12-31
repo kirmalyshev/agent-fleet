@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::account::{Account, Endpoint, Gate, Quota, QuotaFile, Sessions, ts};
 use super::screen::{
-    Blocking, Lines, ProgramScreen, Screen, StateReader, USUAL, draft, prompt_glyph_shows,
+    Blocking, Lines, ProgramScreen, Screen, StateReader, USUAL, bottom, draft, prompt_glyph_shows,
 };
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, TokenLog};
@@ -24,6 +24,7 @@ pub(super) const CODEX: Program = Program {
     queues_input: false,
     takes_in: false,
     token_log: TokenLog::Rollouts(rollouts),
+    conversations: &["sessions", "archived_sessions"],
     compaction: Compaction::Before,
     cache_dir: Some("codex"),
     ends_turn_with: Some(StuckCause::Quota),
@@ -123,7 +124,7 @@ const HOOK_SCREENS: [&[&[&str]]; 2] = [
 ];
 
 fn blocking(lines: &[String]) -> Option<&'static str> {
-    let tail = &lines[lines.len().saturating_sub(15)..];
+    let tail = bottom(lines, 15);
     if switch_picker(tail) {
         return Some(SWITCH_PICKER_CAUSE);
     }

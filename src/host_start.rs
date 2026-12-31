@@ -1,5 +1,6 @@
 //! How long the last start of a host took, and in which part (#3019). The host writes it into its
-//! data dir as it goes; `doctor` on the same machine reads it.
+//! data dir as it goes; `doctor` on the same machine reads it. The running host asks its own
+//! `Start` how long it was silent (`update::hold`, #3081).
 
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -95,6 +96,12 @@ impl Start {
             t.events = events;
             t.fold.get_or_insert(now);
         });
+    }
+
+    /// Seconds from the process start until this start had folded the log; `None` while it has
+    /// not.
+    pub(crate) fn fold(&self) -> Option<f64> {
+        self.times.lock().unwrap().as_ref()?.fold
     }
 
     /// The first pass over the panes or the worktrees is done.

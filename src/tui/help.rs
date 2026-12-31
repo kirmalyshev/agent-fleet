@@ -15,12 +15,12 @@ Esc   back   q   quit, from the tabs   [ ]   other instance (tui --all)
 3 Agents     Enter its pane, m message, R role, H hand over
 4 Tasks      n new, a assign, d done, u release, x cancel, b block,
              B unblock, w wait for another task, W no longer, Enter pane
+5 Rules      Who decides what: Enter all of a project, o to change it
 6 Work       Worktrees: x remove a free one, K kill what a removed one left
              Resources: L add a limit, U remove the chosen one
              Flow: pull requests that wait for a reviewer
 7 Health     Findings: Enter goes to what it is about, K kills a hung one
-             Machines: load, memory and disk
-             Usage: memory and processor time of each agent
+             Machines: load, memory, disk   Usage: what each agent takes
 :   any command of agent-fleet; Tab completes it
 S   spawn, tried first      c   tell the coordinator      O   last output
 

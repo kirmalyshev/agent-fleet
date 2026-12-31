@@ -575,6 +575,18 @@ fn a_row_taken_back_is_told_to_every_standing_lead_of_the_repository() {
             "{text}"
         );
     }
+    // A deploy goes under a name no chat may close.
+    let pull = Pull {
+        number: 8,
+        url: "https://example.com/o/shop/pull/8".into(),
+        ..pull
+    };
+    let change = Change::Decide(row("deploy"), Who::Person);
+    let head = "b".repeat(40);
+    assert!(record(&mut h, "shop", SLUG, change, &pull, &head, false, "p2").unwrap());
+    let open = "until https://example.com/o/shop/pull/8 is merged, with --rule \"other\"";
+    let told = (h.state.mail.values()).filter(|m| m.msg.text.contains(open));
+    assert_eq!(told.count(), 2);
 }
 
 #[test]

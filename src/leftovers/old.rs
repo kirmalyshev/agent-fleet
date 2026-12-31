@@ -1,7 +1,8 @@
 //! The one card about the worktrees from before the fleet, and the removal on the person's
 //! "Delete" (#2968). What it remembers, and the table, are `old_trees`'. Once, 3 days after the
 //! fleet began here at the earliest, it asks about every such tree that only its age keeps;
-//! a tree that comes to that later is on no card.
+//! a tree that comes to that later is on no card. A project connected later has a card of its
+//! own, 3 days after that, for what was in it before (`About::Project`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -14,9 +15,10 @@ use chrono::{DateTime, Utc};
 
 use super::Stage;
 use crate::connected::Ground;
+use crate::connected_since::{self as projects, List, When};
 use crate::event::{AskRaised, Known, MsgSent};
 use crate::host::Host;
-use crate::old_trees::{self, Card, Move, Raised, Said, Script, Stayed, Tree};
+use crate::old_trees::{self, About, Card, Move, Raised, Said, Script, Stayed, Tree};
 use crate::state::State;
 use crate::worktree::{Idle, Ownership};
 
@@ -39,6 +41,7 @@ type Owned<'a> = Pin<Box<dyn Future<Output = Option<Ownership>> + Send + 'a>>;
 
 /// What the pass reads of the world; a test has its own.
 struct Eyes<'a> {
+    about: &'a About,
     host: &'a str,
     dir: &'a Path,
     machine: Option<&'a Path>,
@@ -55,7 +58,12 @@ struct Eyes<'a> {
 
 impl Eyes<'_> {
     fn said(&self, card: &Raised) -> Option<Said> {
-        Some(old_trees::said(&(self.state)()?, self.host, card))
+        Some(old_trees::said(
+            &(self.state)()?,
+            self.about,
+            self.host,
+            card,
+        ))
     }
 }
 
@@ -67,11 +75,54 @@ fn answered(dir: &Path) -> Result<BTreeSet<String>, String> {
     Ok(trees.map(|(p, _)| p).collect())
 }
 
+/// Since when what the card asks about is told from what came later; `None`: in doubt, and
+/// nothing goes on it. A later project's own time does not need the fleet's, only that there is
+/// a fleet.
+fn began(about: &About, list: &List) -> Option<DateTime<Utc>> {
+    use crate::since::Line;
+    let line = crate::since::here();
+    if matches!(list, List::Unknown(_)) {
+        return None;
+    }
+    match about {
+        About::Start => line.began(),
+        About::Project { folder, .. } => match list.of(Path::new(folder))?.when {
+            When::Later { time } => {
+                matches!(line, Line::Since { .. } | Line::Existing).then_some(time)
+            }
+            When::FromStart | When::Away => None,
+        },
+    }
+}
+
+/// Whether the project of the card was taken away since: known, not in doubt.
+fn away(about: &About, list: &List) -> bool {
+    use crate::since::Line;
+    let About::Project { folder, .. } = about else {
+        return false;
+    };
+    matches!(crate::since::here(), Line::Since { .. } | Line::Existing)
+        && (list.of(Path::new(folder))).is_some_and(|p| p.when == When::Away)
+}
+
+/// Whether the tree at `path` is one this card asks about: each is of one card alone.
+fn of_card(about: &About, list: &List, path: &str) -> bool {
+    let Some(at) = projects::folder(Path::new(path)) else {
+        return false;
+    };
+    let later = || (list.of(&at)).is_some_and(|p| matches!(p.when, When::Later { .. }));
+    match about {
+        About::Start => !later(),
+        About::Project { folder, .. } => projects::key(&at) == *folder,
+    }
+}
+
 /// Every tree the card asks about: nothing but its age keeps it. None before the time has come.
 async fn look(eyes: &Eyes<'_>) -> Result<Vec<Tree>, String> {
     let idle = chrono::Duration::from_std(crate::worktree::IDLE).expect("3 days");
     let due = |at: DateTime<Utc>| eyes.now - at >= idle;
-    if !crate::since::here().began().is_some_and(due) {
+    let list = projects::here();
+    if !began(eyes.about, &list).is_some_and(due) {
         return Ok(Vec::new());
     }
     let state = (eyes.state)().ok_or("the fleet state cannot be read")?;
@@ -89,6 +140,7 @@ async fn look(eyes: &Eyes<'_>) -> Result<Vec<Tree>, String> {
         if answered.contains(path)
             || path.contains(char::is_control)
             || repo.contains(char::is_control)
+            || !of_card(eyes.about, &list, path)
             || crate::retire::old_here(&state, eyes.host, path).is_none()
             || ground.keeps(path).is_some()
         {
@@ -136,9 +188,14 @@ fn name(path: &str) -> &str {
 
 /// The projects of `trees` whose own cleanup script removes them: it may do more than the card
 /// says of the others.
-fn scripts(trees: &[Tree]) -> Option<String> {
+fn scripts(about: &About, trees: &[Tree]) -> Option<String> {
     let with = trees.iter().filter(|t| t.script.is_some());
-    let names: BTreeSet<&str> = with.map(|t| name(&t.repo)).collect();
+    let names: BTreeSet<&str> = with
+        .map(|t| match about {
+            About::Start => name(&t.repo),
+            About::Project { name, .. } => name,
+        })
+        .collect();
     let names: Vec<&str> = names.into_iter().collect();
     let all = match names.as_slice() {
         [] => return None,
@@ -158,12 +215,15 @@ fn scripts(trees: &[Tree]) -> Option<String> {
 
 /// The card. Its text names every tree with its whole path; the board shows the first three by
 /// their names and opens the paths (`OldTrees` in `web/src/tabs/Inbox.tsx`).
-pub(crate) fn card(host: &str, trees: &[Tree]) -> AskRaised {
+pub(crate) fn card(about: &About, host: &str, trees: &[Tree]) -> AskRaised {
+    let before = about.before();
     let one = trees.len() == 1;
     let question = match one {
-        true => "1 worktree from before the fleet has not been used for 3 days. Delete it?".into(),
+        true => {
+            format!("1 worktree from before {before} has not been used for 3 days. Delete it?")
+        }
         false => format!(
-            "{} worktrees from before the fleet have not been used for 3 days. Delete them?",
+            "{} worktrees from before {before} have not been used for 3 days. Delete them?",
             trees.len()
         ),
     };
@@ -171,7 +231,7 @@ pub(crate) fn card(host: &str, trees: &[Tree]) -> AskRaised {
     let mut context =
         format!("{whose} commits are pushed. Files git ignores, such as .env, go too.");
     // On the first line: the board takes each further one for a worktree.
-    if let Some(more) = scripts(trees) {
+    if let Some(more) = scripts(about, trees) {
         context += &format!(" {more}");
     }
     context.push('\n');
@@ -188,7 +248,7 @@ pub(crate) fn card(host: &str, trees: &[Tree]) -> AskRaised {
         options: old_trees::options(trees.len()).to_vec(),
         recommendation: None,
         context: Some(context),
-        cause: Some(old_trees::cause(host)),
+        cause: Some(about.cause(host)),
         note_options: vec![],
         not_urgent: false,
         lead: None,
@@ -198,6 +258,7 @@ pub(crate) fn card(host: &str, trees: &[Tree]) -> AskRaised {
         addressee: None,
         passes: vec![],
         merge_yes: None,
+        builds: None,
     }
 }
 
@@ -261,6 +322,9 @@ async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
     if ground.unread() {
         return None;
     }
+    if away(eyes.about, &projects::here()) {
+        return stays(crate::sweep::Phrase::NotConnected.text().into());
+    }
     if let Some(why) = ground.keeps(&t.path) {
         return stays(why.to_string());
     }
@@ -302,6 +366,7 @@ async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
         probe,
         pr_head,
         eyes.machine,
+        &Default::default(),
         yes,
     )
     .await;
@@ -335,8 +400,10 @@ async fn remove(eyes: &Eyes<'_>, card: &Raised, t: &Tree) -> Option<Move> {
 async fn follow(eyes: &Eyes<'_>, mut card: Card) -> Result<(Card, Option<String>), String> {
     let mut text = None;
     loop {
-        // In doubt since when there is a fleet nothing from before it goes.
-        if crate::since::here().began().is_none() {
+        // In doubt since when there is a fleet, or the project is connected, nothing goes. One
+        // taken away is no doubt: a "Delete" ends, with each tree left as it is.
+        let list = projects::here();
+        if began(eyes.about, &list).is_none() && !away(eyes.about, &list) {
             return Ok((card, text));
         }
         let id = card.card().clone();
@@ -358,8 +425,8 @@ async fn follow(eyes: &Eyes<'_>, mut card: Card) -> Result<(Card, Option<String>
         let Some(after) = step.and_then(|m| old_trees::next(&card, &m)) else {
             return Ok((card, text));
         };
-        old_trees::write(eyes.dir, &after)?;
-        text = told(eyes.host, &card, &after).or(text);
+        eyes.about.write(eyes.dir, &after)?;
+        text = told(eyes.about, eyes.host, &card, &after).or(text);
         card = after;
     }
 }
@@ -371,9 +438,9 @@ fn given_up(s: &State, host: &str, ledger: &super::Ledger) -> Vec<(String, Strin
         let Stage::GivenUp { at } = stage else {
             continue;
         };
-        if !Path::new(path).exists() || crate::retire::old_here(s, host, path).is_none() {
-            continue;
-        }
+        let old = crate::retire::old_here(s, host, path).filter(|_| Path::new(path).exists());
+        let Some(old) = old else { continue };
+        let old = old.reason();
         let day = at.format("%Y-%m-%d %H:%M UTC");
         let next = match Utc::now() - *at < super::GIVEN_UP_FOR {
             true => format!("`agent-fleet retire --worktree {path} --give-up` takes it for a day"),
@@ -384,7 +451,7 @@ fn given_up(s: &State, host: &str, ledger: &super::Ledger) -> Vec<(String, Strin
         };
         let holds = crate::doctor::holds(s, host, path);
         let text = format!(
-            "from before the fleet; the operator gave it up on {day}, and it still stands: \
+            "{old}; the operator gave it up on {day}, and it still stands: \
              {next}. It holds: {holds}"
         );
         out.push((path.clone(), text));
@@ -401,13 +468,41 @@ pub(crate) fn findings(s: &State, host: &str, dir: &Path) -> Vec<crate::doctor::
     let ledger = super::read_ledger(&dir.join("ownerless.json")).unwrap_or_default();
     let given = given_up(s, host, &ledger);
     let mut out: Vec<_> = given.iter().map(|(p, text)| say(p, text.clone())).collect();
-    let card = match old_trees::read(dir) {
+    let list = projects::here();
+    let later = list.all().map(|(folder, p)| About::Project {
+        folder: folder.clone(),
+        name: p.name.clone(),
+    });
+    for about in std::iter::once(About::Start).chain(later) {
+        out.extend(findings_of(&about, &list, s, host, dir, &ledger, &given));
+    }
+    out
+}
+
+/// The same of one card alone.
+fn findings_of(
+    about: &About,
+    list: &List,
+    s: &State,
+    host: &str,
+    dir: &Path,
+    ledger: &super::Ledger,
+    given: &[(String, String)],
+) -> Vec<crate::doctor::Finding> {
+    // One that cannot be read says so below.
+    let about = &about.as_raised(dir).unwrap_or_else(|_| about.clone());
+    let before = about.before();
+    let mut out = Vec::new();
+    let say = |path: &str, text: String| {
+        crate::doctor::finding("ownerless", format!("{host}:{path}"), text)
+    };
+    let card = match about.read(dir) {
         Ok(Some(card)) => card,
         Ok(None) => return out,
         Err(why) => {
-            let file = old_trees::file(dir).display().to_string();
+            let file = about.file(dir).display().to_string();
             let text = format!(
-                "{why}. It keeps the person's answer about the worktrees from before the fleet: \
+                "{why}. It keeps the person's answer about the worktrees from before {before}: \
                  until it can be read none of them goes and no card asks about them"
             );
             out.push(say(&file, text));
@@ -429,7 +524,7 @@ pub(crate) fn findings(s: &State, host: &str, dir: &Path) -> Vec<crate::doctor::
             out.push(say(
                 &t.path,
                 format!(
-                    "from before the fleet; the operator said Delete, but it stayed: {}. `git worktree \
+                    "from before {before}; the operator said Delete, but it stayed: {}. `git worktree \
                      remove` it yourself",
                     t.why
                 ),
@@ -439,9 +534,10 @@ pub(crate) fn findings(s: &State, host: &str, dir: &Path) -> Vec<crate::doctor::
     let others = (s.worktrees.values())
         .map(|w| &w.state)
         .filter(|w| w.host == host && w.path != w.repo && !known.contains(w.path.as_str()))
-        .filter(|w| still(&w.path) && crate::retire::old_here(s, host, &w.path).is_some())
+        .filter(|w| still(&w.path) && of_card(about, list, &w.path))
+        .filter(|w| crate::retire::old_here(s, host, &w.path).is_some())
         .count();
-    if others > 0 && crate::since::here().began().is_some() {
+    if others > 0 && began(about, list).is_some() {
         let (trees, stay) = match others {
             1 => ("1 worktree", "stays, and no card asks about it"),
             _ => ("worktrees", "stay, and no card asks about them"),
@@ -454,7 +550,7 @@ pub(crate) fn findings(s: &State, host: &str, dir: &Path) -> Vec<crate::doctor::
         out.push(say(
             "old-trees",
             format!(
-                "{n}{trees} from before the fleet {stay}: it was asked once. `git worktree \
+                "{n}{trees} from before {before} {stay}: it was asked once. `git worktree \
                  remove` what you do not need"
             ),
         ));
@@ -464,9 +560,10 @@ pub(crate) fn findings(s: &State, host: &str, dir: &Path) -> Vec<crate::doctor::
 
 /// What the coordinator hears once the "Delete" is carried out and something stayed, or once it
 /// ends before that: the person believes that the folders are gone.
-fn told(host: &str, before: &Card, after: &Card) -> Option<String> {
+fn told(about: &About, host: &str, before: &Card, after: &Card) -> Option<String> {
     let said = format!(
-        "The operator said Delete to the worktrees from before the fleet on {host}. {} went",
+        "The operator said Delete to the worktrees from before {} on {host}. {} went",
+        about.before(),
         after.judged()?.gone.len()
     );
     let stayed = |j: &old_trees::Judged| -> Vec<String> {
@@ -509,7 +606,7 @@ fn told(host: &str, before: &Card, after: &Card) -> Option<String> {
     Some(text)
 }
 
-async fn send(host: &Host, dir: &Path, card: &Card) -> Result<(), String> {
+async fn send(host: &Host, about: &About, card: &Card) -> Result<(), String> {
     let Card::Asked {
         card: raised,
         trees,
@@ -518,16 +615,19 @@ async fn send(host: &Host, dir: &Path, card: &Card) -> Result<(), String> {
     else {
         return Ok(());
     };
-    let mut text = self::card(&host.cfg.host, trees);
+    let mut text = self::card(about, &host.cfg.host, trees);
     // As the file has it, whatever version of the program sends it.
     text.options[1] = raised.delete.clone();
     let mut ask = host.presence(Known::AskRaised(text));
     ask.id = raised.id.clone();
     if !host.publish(ask).await {
-        return Err("the card about the worktrees from before the fleet was not sent".into());
+        let before = about.before();
+        return Err(format!(
+            "the card about the worktrees from before {before} was not sent"
+        ));
     }
     let sent = old_trees::next(card, &Move::Sent).ok_or("the card was sent already")?;
-    old_trees::write(dir, &sent)
+    about.write(&host.cfg.data_dir, &sent)
 }
 
 async fn pass(host: &Host, may_look: bool) -> Result<(), String> {
@@ -538,7 +638,51 @@ async fn pass(host: &Host, may_look: bool) -> Result<(), String> {
     else {
         return Ok(());
     };
-    let before = old_trees::read(dir)?;
+    let list = projects::here();
+    let mut cards = vec![About::Start];
+    // The list is the whole computer's: a scratch host has no part in it.
+    if !projects::file(dir)
+        .parent()
+        .is_some_and(|b| crate::since::passes_by(dir, b))
+    {
+        cards.extend(list.all().map(|(folder, p)| About::Project {
+            folder: folder.clone(),
+            name: p.name.clone(),
+        }));
+    }
+    let mut failed = Vec::new();
+    for about in &cards {
+        // One that cannot be read stops that project alone.
+        if let Err(why) = one(host, about, may_look).await {
+            failed.push(why);
+        }
+    }
+    match failed.is_empty() {
+        true => Ok(()),
+        false => Err(failed.join("; ")),
+    }
+}
+
+/// May this instance raise the card about `trees` now? Once for a project on the whole computer,
+/// and on disk before the card is.
+fn first_to_ask(dir: &Path, about: &About, trees: &[Tree]) -> Result<bool, String> {
+    let of = |t: &Tree| Some(projects::key(&projects::folder(Path::new(&t.path))?));
+    let folders = trees.iter().filter_map(of).collect();
+    let first = projects::ask(&projects::file(dir), &folders)?;
+    // The first card is the instance's own, as it was before there was the list.
+    Ok(first || *about == About::Start)
+}
+
+async fn one(host: &Host, about: &About, may_look: bool) -> Result<(), String> {
+    let dir = host.cfg.data_dir.as_path();
+    let about = &about.as_raised(dir)?;
+    let before = about.read(dir)?;
+    if before.is_none()
+        && let About::Project { folder, .. } = about
+        && !(projects::here().of(Path::new(folder))).is_some_and(|p| !p.asked)
+    {
+        return Ok(());
+    }
     // Asked at every read: with the hub away, or its log read anew, the replica may lack the
     // person's last word.
     let state = || {
@@ -548,6 +692,7 @@ async fn pass(host: &Host, may_look: bool) -> Result<(), String> {
     let none = Default::default();
     let own = || Box::pin(host.ownership(&none)) as Owned;
     let eyes = Eyes {
+        about,
         host: &host.cfg.host,
         dir,
         machine: host.cfg.config_dir.as_deref(),
@@ -570,17 +715,20 @@ async fn pass(host: &Host, may_look: bool) -> Result<(), String> {
         if trees.is_empty() {
             return Ok(());
         }
+        if !first_to_ask(dir, about, &trees)? {
+            return Ok(());
+        }
         let asked = Card::Asked {
             card: Raised::new(id, trees.len()),
             trees,
             sent: false,
         };
         // Before it is sent: one card ever, whatever stops here.
-        old_trees::write(dir, &asked)?;
-        return send(host, dir, &asked).await;
+        about.write(dir, &asked)?;
+        return send(host, about, &asked).await;
     };
     if matches!(before, Card::Asked { sent: false, .. }) {
-        return send(host, dir, &before).await;
+        return send(host, about, &before).await;
     }
     // A restart of the host waits for the removal under way.
     let Some(_busy) = host.busy_guard("the worktrees from before the fleet") else {
@@ -669,6 +817,7 @@ mod tests {
         card: String,
         /// How many days from now it is.
         days: i64,
+        about: About,
     }
 
     impl World {
@@ -701,6 +850,7 @@ mod tests {
                 state: Mutex::new(s),
                 card: ulid::Ulid::from_datetime((Utc::now() + HOUR).into()).to_string(),
                 days: 4,
+                about: About::Start,
             }
         }
 
@@ -737,6 +887,7 @@ mod tests {
                 })
             };
             f(&Eyes {
+                about: &self.about,
                 host: "h",
                 dir: &self.root,
                 machine: None,
@@ -768,7 +919,13 @@ mod tests {
         /// The card about every tree, raised and on the board.
         async fn asked(&self) -> Card {
             let trees = self.look().await.unwrap();
-            raise(&mut self.state.lock().unwrap(), "h", &self.card, &trees);
+            raise(
+                &mut self.state.lock().unwrap(),
+                &self.about,
+                "h",
+                &self.card,
+                &trees,
+            );
             Card::Asked {
                 card: Raised::new(self.card.clone(), trees.len()),
                 trees,
@@ -857,6 +1014,154 @@ mod tests {
         assert!(w.look().await.is_err());
     }
 
+    impl World {
+        /// The card is the one of the project, connected `hours` from now.
+        fn later(&mut self, hours: i64) -> crate::connected_since::tests::Pretend {
+            let folder = projects::folder(&self.root.join("co")).unwrap();
+            self.about = About::Project {
+                folder: projects::key(&folder),
+                name: "acme/shop".into(),
+            };
+            projects::tests::connected(&self.root.join("co"), hours)
+        }
+    }
+
+    /// Also where there is no record of since when there is a fleet.
+    #[tokio::test]
+    async fn a_later_project_has_a_card_of_its_own_three_days_after_it_was_connected() {
+        for line in [
+            Line::Existing,
+            Line::Since {
+                time: Utc::now() - chrono::Duration::days(30),
+            },
+        ] {
+            let mut w = World::new(&["a", "b"]);
+            let _line = since::pretend(line);
+            let _list = w.later(1);
+            assert_eq!(names(&w.look().await.unwrap()), ["a", "b"]);
+            w.days = 2;
+            assert!(w.look().await.unwrap().is_empty(), "too early");
+            w.days = 4;
+            w.about = About::Start;
+            assert!(
+                w.look().await.unwrap().is_empty(),
+                "no tree is on two cards"
+            );
+        }
+        let mut w = World::new(&["a"]);
+        let _line = since::fleet_was_first();
+        let _list = w.later(1);
+        for line in [Line::NoFile, Line::Unknown("x".into())] {
+            let _line = since::pretend(line);
+            assert!(w.look().await.unwrap().is_empty());
+        }
+        let _line = since::fleet_comes_later();
+        let _list = projects::tests::pretend(List::Unknown("x".into()));
+        for about in [About::Start, w.about.clone()] {
+            w.about = about;
+            assert!(w.look().await.unwrap().is_empty(), "a list nobody can read");
+        }
+    }
+
+    #[test]
+    fn the_card_of_a_later_project_says_which_and_an_older_hub_knows_it() {
+        let about = About::Project {
+            folder: "/co/.git".into(),
+            name: "acme/shop".into(),
+        };
+        let tree = |name: &str| Tree {
+            path: format!("/w/{name}"),
+            real: format!("/w/{name}"),
+            repo: "/co".into(),
+            made: Utc::now(),
+            tip: "a".into(),
+            script: Some(Script {
+                run: "x".into(),
+                sha256: String::new(),
+            }),
+        };
+        let two = card(&about, "h", &[tree("a"), tree("b")]);
+        assert_eq!(
+            two.question,
+            "2 worktrees from before acme/shop was connected have not been used for 3 days. \
+             Delete them?"
+        );
+        assert_eq!(
+            two.options,
+            [
+                "Keep — you are not asked about them again",
+                "Delete — these 2 only"
+            ]
+        );
+        let words = two.context.unwrap();
+        assert!(
+            words.contains("acme/shop's own cleanup script runs too"),
+            "{words}"
+        );
+        let one = card(&about, "h", &[tree("a")]);
+        assert_eq!(
+            one.question,
+            "1 worktree from before acme/shop was connected has not been used for 3 days. Delete it?"
+        );
+        assert_eq!(one.options[0], "Keep — you are not asked about it again");
+        // What a hub and a page of before this go by (`Ask::about_old_trees`, `inbox.ts`).
+        let cause = one.cause.unwrap();
+        assert!(cause.starts_with("ownerless@") && cause.ends_with("/before-fleet"));
+        assert_ne!(cause, About::Start.cause("h"));
+    }
+
+    #[tokio::test]
+    async fn a_yes_to_one_project_deletes_nothing_of_another() {
+        let _line = since::fleet_was_first();
+        let mut w = World::new(&["a", "b"]);
+        let _list = w.later(1);
+        let asked = w.asked().await;
+        w.say(&delete(2));
+        // The answer is on the card of another one.
+        let own = std::mem::replace(&mut w.about, About::Start);
+        assert_eq!(w.follow(&asked).await, asked);
+        let About::Project { folder, .. } = &own else {
+            unreachable!()
+        };
+        let name = "acme/other".into();
+        let folder = folder.clone();
+        w.about = About::Project { folder, name };
+        assert_eq!(w.follow(&asked).await, asked);
+        assert_eq!(w.stands(&["a", "b"]), [true, true]);
+        w.about = own;
+        assert!(matches!(w.follow(&asked).await, Card::Done { .. }));
+        assert_eq!(w.stands(&["a", "b"]), [false, false]);
+        assert!(!old_trees::file(&w.root).exists(), "the first card's file");
+    }
+
+    /// As on the first card: the "Delete" ends, and the project connected again wakes nothing.
+    #[tokio::test]
+    async fn a_yes_to_a_project_taken_away_since_ends_with_its_trees_left() {
+        let line = since::fleet_was_first();
+        let mut w = World::new(&["a"]);
+        let list = w.later(1);
+        let asked = w.asked().await;
+        w.say(&delete(1));
+        drop(list);
+        let co = w.root.join("co");
+        let (folder, gone) = projects::tests::project(&co, "acme/shop", When::Away);
+        let _list = projects::tests::pretend(List::Known([(folder, gone)].into()));
+        drop(line);
+        let line = since::pretend(Line::Unknown("x".into()));
+        assert_eq!(w.follow(&asked).await, asked, "in doubt it waits");
+        drop(line);
+        let _line = since::fleet_was_first();
+        let done = w.follow(&asked).await;
+        assert!(matches!(done, Card::Done { .. }), "{done:?}");
+        let text = told(&w.about, "h", &asked, &done).unwrap();
+        assert!(text.contains("not connected"), "{text}");
+        let said = findings(&w.state.lock().unwrap(), "h", &w.root);
+        assert!(said[0].detail.contains("not connected"), "{said:?}");
+        let _list = w.later(1);
+        assert_eq!(w.follow(&done).await, done);
+        assert_eq!(w.stands(&["a"]), [true]);
+    }
+
     /// #3060: nobody is asked about a tree of a repository nobody connected, and one taken away
     /// after the card keeps its trees.
     #[tokio::test]
@@ -939,7 +1244,7 @@ mod tests {
         w.say(&delete(4));
         // The host alone carries it out: an agent's `retire` is refused as before.
         let deleting = old_trees::next(&asked, &Move::Delete).unwrap();
-        old_trees::write(&w.root, &deleting).unwrap();
+        About::Start.write(&w.root, &deleting).unwrap();
         assert!(needs("a") && needs("d"));
 
         let done = w.follow(&asked).await;
@@ -949,11 +1254,11 @@ mod tests {
         assert_eq!(judged.stayed[0].path, w.path("b"));
         assert!(judged.stayed[0].why.contains("last commit"), "{judged:?}");
         assert!(matches!(done, Card::Done { .. }));
-        assert_eq!(old_trees::read(&w.root), Ok(Some(done.clone())));
+        assert_eq!(About::Start.read(&w.root), Ok(Some(done.clone())));
         assert!(needs("b") && needs("d"));
-        let text = told("h", &asked, &done).unwrap();
+        let text = told(&About::Start, "h", &asked, &done).unwrap();
         assert!(text.contains(&w.path("b")) && text.contains("2 went"));
-        assert_eq!(told("h", &done, &done), None);
+        assert_eq!(told(&About::Start, "h", &done, &done), None);
         assert_eq!(w.follow(&done).await, done);
 
         let s = w.state.lock().unwrap();
@@ -1017,7 +1322,7 @@ mod tests {
         ] {
             assert!(why(name).contains(want), "{name}: {}", why(name));
         }
-        let text = told("h", &asked, &done).unwrap();
+        let text = told(&About::Start, "h", &asked, &done).unwrap();
         assert!(text.contains("a link to another place"), "{text}");
     }
 
@@ -1119,7 +1424,7 @@ mod tests {
                 panic!()
             };
             assert_eq!(trees[0].script.is_some(), before.is_some());
-            let words = card("h", trees).context.unwrap();
+            let words = card(&About::Start, "h", trees).context.unwrap();
             let first = words.lines().next().unwrap();
             assert_eq!(first.contains("co's own cleanup script"), before.is_some());
             put(after);
@@ -1157,7 +1462,7 @@ mod tests {
             };
             let mut trees: Vec<Tree> = with.iter().map(|r| tree(r, Some(script.clone()))).collect();
             trees.extend(without.iter().map(|r| tree(r, None)));
-            let text = card("h", &trees).context.unwrap();
+            let text = card(&About::Start, "h", &trees).context.unwrap();
             // Every line but the first is a worktree, for the board.
             assert!(text.lines().skip(2).all(|l| l.starts_with("- ")), "{text}");
             text.lines().next().unwrap().to_string()
@@ -1233,9 +1538,11 @@ mod tests {
         w.say(&delete(3));
         let left = trees[..2].to_vec();
         let judged = Default::default();
-        old_trees::write(&w.root, &Card::Deleting { card, left, judged }).unwrap();
+        About::Start
+            .write(&w.root, &Card::Deleting { card, left, judged })
+            .unwrap();
         git(&w.root.join("co"), &["worktree", "remove", &w.path("a")]);
-        let again = old_trees::read(&w.root).unwrap().unwrap();
+        let again = About::Start.read(&w.root).unwrap().unwrap();
         let done = w.follow(&again).await;
         assert_eq!(done.judged().unwrap().gone, [w.path("a"), w.path("b")]);
         w.say(&delete(3));
@@ -1255,7 +1562,7 @@ mod tests {
         let see = |s: &State| {
             let mut s = s.clone();
             if !Path::new(&gone).exists() {
-                answer(&mut s, &w.card, "Keep — you are not asked again");
+                answer(&mut s, &w.card, "Keep — you are not asked about them again");
             }
             Some(s)
         };
@@ -1279,7 +1586,7 @@ mod tests {
         w.say(&delete(1));
         let reads = std::sync::atomic::AtomicUsize::new(0);
         // Asked before the move and before the tree: then it is kept, or cannot be read.
-        for later in ["Keep — you are not asked again", ""] {
+        for later in ["Keep — you are not asked about them again", ""] {
             reads.store(0, std::sync::atomic::Ordering::Relaxed);
             let see = |s: &State| {
                 let mut s = s.clone();
@@ -1304,7 +1611,10 @@ mod tests {
         let line = since::fleet_comes_later();
         let w = World::new(&["a"]);
         let asked = w.asked().await;
-        for words in ["Keep — you are not asked again", "the old one can go"] {
+        for words in [
+            "Keep — you are not asked about them again",
+            "the old one can go",
+        ] {
             w.say(words);
             assert!(matches!(w.follow(&asked).await, Card::Kept { .. }));
         }
@@ -1321,13 +1631,13 @@ mod tests {
         w.state.lock().unwrap().asks.clear();
         let over = w.follow(&deleting).await;
         assert!(matches!(over, Card::Withdrawn { .. }), "{over:?}");
-        let text = told("h", &deleting, &over).unwrap();
+        let text = told(&About::Start, "h", &deleting, &over).unwrap();
         assert!(
             text.contains("0 went") && text.contains(&format!("{}: stays", w.path("a"))),
             "{text}"
         );
         // One nobody said Delete to is taken back without a word.
-        assert_eq!(told("h", &asked, &over), None);
+        assert_eq!(told(&About::Start, "h", &asked, &over), None);
         assert_eq!(w.stands(&["a"]), [true]);
     }
 
@@ -1346,7 +1656,7 @@ mod tests {
             tree("/w/blog/login", "/code/blog"),
             tree("/w/cart", "/code/shop"),
         ];
-        let ask = card("h", &trees);
+        let ask = card(&About::Start, "h", &trees);
         assert_eq!(
             ask.question,
             "3 worktrees from before the fleet have not been used for 3 days. Delete them?"
@@ -1358,7 +1668,10 @@ mod tests {
         );
         assert_eq!(
             ask.options,
-            ["Keep — you are not asked again", "Delete — these 3 only"]
+            [
+                "Keep — you are not asked about them again",
+                "Delete — these 3 only"
+            ]
         );
     }
 
@@ -1414,7 +1727,7 @@ mod tests {
                     id: id.into(),
                 };
                 use crate::event::{ActorKind, AskAnswered, Envelope};
-                let ask = Known::AskRaised(card("h", std::slice::from_ref(&tree)));
+                let ask = Known::AskRaised(card(&About::Start, "h", std::slice::from_ref(&tree)));
                 let mut ask = Envelope::new(by(ActorKind::Host, "host:h"), "p", ask);
                 ask.id = raised.id.clone();
                 let yes = Known::AskAnswered(AskAnswered {
@@ -1436,13 +1749,13 @@ mod tests {
                 left: vec![tree],
                 judged: Default::default(),
             };
-            old_trees::write(&dir, &deleting).unwrap();
+            About::Start.write(&dir, &deleting).unwrap();
             host.pretend_hub(false);
             pass(&host, true).await.unwrap();
-            assert_eq!(old_trees::read(&dir), Ok(Some(deleting)));
+            assert_eq!(About::Start.read(&dir), Ok(Some(deleting)));
             host.pretend_hub(true);
             pass(&host, true).await.unwrap();
-            let after = old_trees::read(&dir).unwrap().unwrap();
+            let after = About::Start.read(&dir).unwrap().unwrap();
             match answered {
                 true => assert!(matches!(after, Card::Done { .. }), "{after:?}"),
                 false => assert!(matches!(after, Card::Withdrawn { .. }), "{after:?}"),
@@ -1483,15 +1796,132 @@ mod tests {
             trees,
             sent: false,
         };
-        old_trees::write(dir, &asked).unwrap();
+        About::Start.write(dir, &asked).unwrap();
         for _ in 0..2 {
             pass(&host, true).await.unwrap();
             assert_eq!(cards(), std::slice::from_ref(&id));
         }
-        let Ok(Some(Card::Asked { sent: true, .. })) = old_trees::read(dir) else {
+        let Ok(Some(Card::Asked { sent: true, .. })) = About::Start.read(dir) else {
             panic!("the file does not say it was sent")
         };
         let asks = host.view().unwrap();
         assert!(asks.state.asks[&id].ask().no_stall());
+    }
+
+    /// The list names the project otherwise since then: the card goes out, and is found again,
+    /// under the name it was made with.
+    #[tokio::test]
+    async fn a_delete_is_found_on_the_card_of_a_project_that_got_its_name_since() {
+        use crate::event::{Actor, ActorKind, AskAnswered, Envelope};
+        let _line = since::fleet_was_first();
+        let w = World::new(&["a"]);
+        let co = w.root.join("co");
+        let time = Utc::now() + HOUR;
+        let (folder, named) = projects::tests::project(&co, "acme/shop", When::Later { time });
+        let about = About::Project {
+            folder: folder.clone(),
+            name: "shop".into(),
+        };
+        let file = w.root.join("repos-since.json");
+        let list = std::collections::BTreeMap::from([(folder, named)]);
+        std::fs::write(&file, serde_json::to_string(&list).unwrap()).unwrap();
+        let _list = projects::tests::pretend_file(file);
+        // Gone already, so that no proof is asked.
+        let tree = Tree {
+            path: w.path("gone"),
+            real: w.path("gone"),
+            repo: co.display().to_string(),
+            made: Utc::now(),
+            tip: "a".into(),
+            script: None,
+        };
+        let raised = Raised::new(crate::event::new_id(), 1);
+        let (id, answer) = (raised.id.clone(), raised.delete.clone());
+        let asked = Card::Asked {
+            card: raised,
+            trees: vec![tree],
+            sent: false,
+        };
+        about.write(&w.root, &asked).unwrap();
+        let host = host(&w.root, store(&w.root));
+        host.pretend_hub(true);
+        pass(&host, true).await.unwrap();
+        let cause = host.view().unwrap().state.asks[&id].ask().cause.clone();
+        assert_eq!(cause.as_deref(), Some("ownerless@h/shop/before-fleet"));
+        let by = Actor {
+            kind: ActorKind::Human,
+            id: "human:op".into(),
+        };
+        let yes = Known::AskAnswered(AskAnswered {
+            answer,
+            approve: false,
+            approves: None,
+            msg: "m".into(),
+            avoidable: None,
+            rule: None,
+            why: None,
+        });
+        let yes = Envelope::new(by, "p", yes).re(&id);
+        store(&w.root).append(&yes.into_event()).unwrap();
+        pass(&host, true).await.unwrap();
+        let done = about.read(&w.root).unwrap().unwrap();
+        assert!(matches!(done, Card::Done { .. }), "{done:?}");
+        assert_eq!(done.judged().unwrap().gone, [w.path("gone")]);
+        assert_eq!(about.as_raised(&w.root), Ok(about.clone()), "the name");
+    }
+
+    /// Two instances share the list and the cards' folder. One card's file cannot be read.
+    #[tokio::test]
+    async fn a_card_nobody_can_read_stops_its_project_alone_and_one_instance_follows_a_card() {
+        let _line = since::fleet_was_first();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let time = Utc::now() + HOUR;
+        let list = ["a", "b"].map(|name| {
+            std::fs::create_dir_all(root.join(name).join(".git")).unwrap();
+            let when = When::Later { time };
+            projects::tests::project(&root.join(name), &format!("acme/{name}"), when)
+        });
+        let abouts = list.clone().map(|(folder, p)| About::Project {
+            folder,
+            name: p.name,
+        });
+        let file = root.join("repos-since.json");
+        let list = std::collections::BTreeMap::from(list);
+        std::fs::write(&file, serde_json::to_string(&list).unwrap()).unwrap();
+        let _list = projects::tests::pretend_file(file);
+        let dirs = ["one", "two"].map(|n| root.join(n));
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let raised = Raised::new(crate::event::new_id(), 0);
+        let id = raised.id.clone();
+        let asked = Card::Asked {
+            card: raised,
+            trees: vec![],
+            sent: false,
+        };
+        for about in &abouts {
+            about.write(&dirs[0], &asked).unwrap();
+        }
+        let torn = abouts[0].file(&dirs[0]);
+        std::fs::write(&torn, "{").unwrap();
+        for (dir, sent) in [(&dirs[1], 0), (&dirs[0], 1)] {
+            let host = host(dir, store(dir));
+            assert!(
+                pass(&host, true)
+                    .await
+                    .unwrap_err()
+                    .contains("cannot be read")
+            );
+            assert_eq!(host.view().unwrap().state.asks.len(), sent);
+        }
+        let Ok(Some(Card::Asked { sent, card, .. })) = abouts[1].read(&dirs[0]) else {
+            panic!("the other project's card")
+        };
+        assert!(sent && card.id == id);
+        let said = findings(&State::default(), "h", &dirs[0]);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].detail.contains("from before acme/a was connected"));
     }
 }

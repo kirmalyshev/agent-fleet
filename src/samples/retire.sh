@@ -15,7 +15,12 @@ tree=$1
 
 # 1. Stop this worktree's services:
 #   (cd "$tree" && ./dev down)
-#   docker compose -p "$(basename "$tree")" down --volumes
+#   Docker Compose, by the folder it was started from: a folder in another clone can have the same
+#   project name. For a compose file in a folder inside the tree, name that folder in the label:
+#   l=com.docker.compose.project
+#   mine=$(docker ps -a --filter "label=$l.working_dir=$tree" --format "{{.Label \"$l\"}}")
+#   for p in $(printf '%s\n' "$mine" | sort -u); do docker compose -p "$p" down --volumes; done
+#   A volume with no container left stays; `left` is the place that names it.
 # 2. Drop its database and free its slot:
 #   (cd "$tree" && ./dev db drop)
 # 3. Remove the worktree (without this line the tree stays):

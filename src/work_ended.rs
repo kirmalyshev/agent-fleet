@@ -41,7 +41,10 @@ pub(crate) fn ended(s: &State, id: &str, by_lead: bool) -> Result<Ended, String>
     let (ended, at) = if let Some(back) = s.given_back.get(id) {
         for task in back.keys() {
             let holder = s.tasks.get(task).and_then(|t| t.owner_or_finisher());
-            if holder.is_none() && !by_lead {
+            // The one task from which another agent takes up its open pull request is nobody's
+            // on purpose (#3185).
+            let left = || crate::release_wait::shown(s, id).is_ok_and(|w| w.task == *task);
+            if holder.is_none() && !by_lead && !left() {
                 return Err(format!("{NONE}: {task}, which it held, is nobody's now"));
             }
         }
@@ -54,18 +57,6 @@ pub(crate) fn ended(s: &State, id: &str, by_lead: bool) -> Result<Ended, String>
         return Err(format!("{NONE} {MORE}"));
     }
     Ok(ended)
-}
-
-/// The open tasks `id` gave back that nobody holds now: a lead that ends it is told them.
-pub(crate) fn nobodys<'a>(s: &'a State, id: &str) -> Vec<&'a str> {
-    let back = s.given_back.get(id).into_iter().flat_map(|b| b.keys());
-    back.filter(|task| {
-        s.tasks
-            .get(*task)
-            .is_some_and(|t| t.owner_or_finisher().is_none() && !t.state().is_terminal())
-    })
-    .map(String::as_str)
-    .collect()
 }
 
 /// The pull request of `id` that merged, and when: named by its READY, or of its spawn's branch,

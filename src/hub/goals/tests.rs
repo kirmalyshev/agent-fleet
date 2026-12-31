@@ -121,6 +121,20 @@ fn with_no_goal_the_board_has_the_goals_block_all_the_same() {
 }
 
 #[test]
+fn a_goals_page_says_who_said_the_lead_line() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "Faster", false);
+    let said = Known::GoalSaid(GoalSaid {
+        goal: "goal:a".into(),
+        text: "Half of it is done.".into(),
+    });
+    l.say(LEAD, said, None);
+    let page = l.page("goal:a");
+    assert_eq!(page["said"]["text"], "Half of it is done.");
+    assert_eq!(page["said"]["by"], LEAD);
+}
+
+#[test]
 fn a_goals_page_carries_its_web_links_and_offers_new_ones() {
     let mut l = Log::new();
     l.goal(LEAD, "goal:a", "Faster", false);
@@ -373,6 +387,7 @@ impl Log {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
         });
         self.say(LEAD, ask, Some(task));
     }
@@ -513,6 +528,32 @@ fn a_reached_goal_leaves_the_rows_and_is_counted() {
     let b = l.board();
     assert_eq!(b["rows"].as_array().unwrap().len(), 1);
     assert_eq!(b["projects"][0]["reached"], 1);
+}
+
+#[test]
+fn a_goals_page_dates_a_reached_goals_close() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    let closed = Known::GoalClosed(GoalClosed {
+        goal: "goal:a".into(),
+        outcome: GoalOutcome::Reached,
+        why: None,
+    });
+    l.say(BOARD_ACTOR, closed, None);
+    let steps = l.page("goal:a")["steps"].clone();
+    let close = steps.as_array().unwrap().last().unwrap();
+    assert_eq!(close["at"], json!(l.at), "{steps}");
+}
+
+#[test]
+fn a_goals_page_names_the_task_a_question_holds() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.task("task:p/1", Some("goal:a"));
+    let q = json!({"question": "keep it?", "addressee": crate::state::OPERATOR});
+    let q = Known::AskRaised(serde_json::from_value(q).unwrap());
+    l.say(ROOT, q, Some("task:p/1"));
+    assert_eq!(l.page("goal:a")["asks"][0]["holds"]["task"], "task:p/1");
 }
 
 #[test]

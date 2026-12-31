@@ -34,6 +34,7 @@ mod comeback;
 pub(crate) use comeback::{still_coming, waits as comeback_waits, would_come_back_now};
 mod delivery;
 mod disk;
+pub(crate) use disk::Freeing;
 mod failures;
 mod files;
 mod force;
@@ -56,6 +57,7 @@ pub(crate) use succession::FINISH_HOLDS;
 mod tokens;
 mod typing;
 pub(crate) mod unsure;
+mod vacancy;
 
 pub(crate) use delivery::*;
 use disk::*;
@@ -221,6 +223,9 @@ pub(crate) struct RefusedAdoption {
     pub(crate) at: DateTime<Utc>,
 }
 
+/// A record of a detached job: its leader's pid and start, and the agent it names.
+type DetachedKey = (u32, DateTime<Utc>, String);
+
 pub(crate) struct Host {
     pub(crate) cfg: Config,
     pub(crate) client: Client,
@@ -244,6 +249,8 @@ pub(crate) struct Host {
     /// a report is applied whole before the next one moves a pane (#535).
     panes: PaneStore,
     refused_adoptions: Mutex<BTreeMap<String, RefusedAdoption>>,
+    /// When each `proc.detached` of this host came in live, by this host's clock (#3083).
+    detached_seen: Mutex<HashMap<DetachedKey, DateTime<Utc>>>,
     /// Agent id → the herdr session it last ran (`sessions.json` in the data dir), so a pane
     /// herdr restores unnamed on that session is the agent again (#404).
     sessions: Mutex<BTreeMap<String, Session>>,
@@ -263,6 +270,8 @@ pub(crate) struct Host {
     pub(crate) probe: crate::sweep::Prober,
     /// What a dead tree's retire asks instead of `real_probe`: set by a test only (#2875).
     pub(crate) dead_probe: std::sync::OnceLock<crate::sweep::Prober>,
+    /// The looks at docker of the cleanup's pass (#2882).
+    pub(crate) containers: crate::retire::containers::Looks,
     /// Reads the other instances on this machine, for the idle-tree proof; a test has none.
     pub(crate) others: OthersReader,
     /// The uploaded files not here yet (`files::Fetch`).
@@ -331,10 +340,16 @@ pub(crate) struct Host {
     ran: Mutex<ran::Ran>,
     /// The battery as `battery::watch_loop` last read it (#2472).
     pub(crate) power: Mutex<Option<crate::platform::Power>>,
+    /// What the sweep and the machine watch know of each other's word on a full disk (#3161).
+    pub(crate) freeing: Mutex<Freeing>,
     /// Held over each read and write of `mux-up.json` (`comeback.rs`).
     comeback_file: Mutex<()>,
     /// Set while one look of the return is at work.
     comeback_busy: std::sync::atomic::AtomicBool,
+    /// Held while a try to start a coordinator where there is none runs (#3163).
+    vacancy_try: Arc<tokio::sync::Mutex<()>>,
+    /// One look at that card at a time: a pass and the end of a try each take one.
+    vacancy_said: tokio::sync::Mutex<()>,
     /// When the list's open entries were last looked at.
     comeback_looked: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     /// The ids of the blockers the log resolved: the list of those to come back drops them.
@@ -344,6 +359,9 @@ pub(crate) struct Host {
     /// Test: how often the panes are re-read, when not `presence`'s own interval.
     #[cfg(test)]
     pub(crate) slow_reread: Mutex<Option<Duration>>,
+    /// A test keeps a new coordinator from having been up long enough: how many looks saw it.
+    #[cfg(test)]
+    pub(crate) stay_held: Mutex<Option<usize>>,
     /// Events folded into the view so far (#1245): the start's fold watchdog reads it, so a
     /// long fold that moves is never taken for a hang.
     folded: std::sync::atomic::AtomicU64,
@@ -501,6 +519,7 @@ async fn stop_scratch(view: Arc<View>, host: String, them: Vec<scan::Leftover>) 
 /// A hold or queue seat on the wire, pinned to its process attempt.
 fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
     ResourceHold {
+        agent: None,
         host: host.to_string(),
         resource: resource.to_string(),
         pid: h.pid(),
@@ -736,6 +755,7 @@ impl Host {
             scanned_at: Mutex::default(),
             panes: PaneStore::default(),
             refused_adoptions: Mutex::default(),
+            detached_seen: Mutex::default(),
             sessions,
             next_epoch: AtomicU64::new(1),
             next_report: AtomicU64::new(1),
@@ -753,6 +773,7 @@ impl Host {
                 crate::sweep::real_probe
             },
             dead_probe: Default::default(),
+            containers: Default::default(),
             others: if cfg!(test) {
                 |_| Box::pin(async { (Ok(Vec::new()), Ok(Default::default()), Ok(Vec::new())) })
             } else {
@@ -761,7 +782,7 @@ impl Host {
                         let own = crate::scan::real(&dir.to_string_lossy());
                         let others = crate::cli::ctx::other_instances(Some(own)).await;
                         // The host's own instance is among the listed ones.
-                        let connected = crate::cli::ctx::connected("default");
+                        let connected = crate::connected::list("default");
                         (others, crate::cli::ctx::attributions(&dir), connected)
                     })
                 }
@@ -773,6 +794,7 @@ impl Host {
             restarts,
             force_said: Default::default(),
             power: Mutex::default(),
+            freeing: Mutex::default(),
             programs_started: Mutex::default(),
             proofs: Default::default(),
             parked: Mutex::default(),
@@ -808,11 +830,15 @@ impl Host {
             ran,
             comeback_file: Mutex::default(),
             comeback_busy: Default::default(),
+            vacancy_try: Default::default(),
+            vacancy_said: Default::default(),
             comeback_looked: Default::default(),
             resolved: Mutex::default(),
             up_since: chrono::Utc::now(),
             #[cfg(test)]
             slow_reread: Mutex::default(),
+            #[cfg(test)]
+            stay_held: Mutex::default(),
             folded: Default::default(),
             start: crate::host_start::Start::default(),
             versions: Default::default(),
@@ -1408,7 +1434,7 @@ impl Host {
     }
 
     /// The volume whose free space `host.health` reports: the worktrees' own, else the data dir's.
-    fn worktree_volume(&self) -> PathBuf {
+    pub(crate) fn worktree_volume(&self) -> PathBuf {
         crate::scan::herdr_worktrees()
             .and_then(|p| p.ancestors().find(|a| a.exists()).map(Path::to_path_buf))
             .unwrap_or_else(|| self.cfg.data_dir.clone())
@@ -1704,17 +1730,27 @@ impl Host {
     /// Which worktrees are the fleet's to act on by itself, read now (#3060).
     pub(crate) fn ground(&self, state: &State) -> crate::connected::Ground {
         #[cfg(not(test))]
-        let list = crate::cli::ctx::connected("default");
+        let list = crate::connected_since::named("default");
         #[cfg(test)]
         let Some(list) = crate::connected::tests::pretended() else {
             return crate::connected::Ground::every();
         };
+        #[cfg(test)]
+        let list = list.map(|all| all.into_iter().map(|at| (None, at)).collect::<Vec<_>>());
         // And this host's own, a flag with no name for its repository too.
         let list = list.and_then(|mut all| {
-            all.extend(self.cfg.checkouts_now()?.into_values());
-            all.extend(self.cfg.repos.iter().map(PathBuf::from));
+            let own = self.cfg.checkouts_now()?;
+            let named = |at: &PathBuf| own.values().any(|o| o == at);
+            let flags = self.cfg.repos.iter().map(PathBuf::from);
+            all.extend(flags.filter(|at| !named(at)).map(|at| (None, at)));
+            all.extend(crate::connected_since::with_names(own));
             Ok(all)
         });
+        // Before any pass uses it: none sees a project connected and not noted.
+        #[cfg(not(test))]
+        let list = list.map(|all| crate::connected::noted(all, &self.cfg.data_dir));
+        #[cfg(test)]
+        let list = list.map(|all| all.into_iter().map(|(_, at)| at).collect());
         let here = (state.spawns.values()).filter(|s| s.request.host == self.cfg.host);
         let spawned = here.filter_map(|s| Some(scan::real(s.fleet_made()?)));
         crate::connected::Ground::new(list, spawned.collect())
@@ -2710,7 +2746,7 @@ impl Host {
                 .0
                 .keys()
                 .copied()
-                .filter(|&pid| attrib.owner(procs, pid).is_some_and(|a| up.contains(&a))),
+                .filter(|&pid| attrib.spared_by(procs, pid, up).is_some()),
         );
         for (pid, why) in scan::worktree_orphans(
             procs,
@@ -3030,7 +3066,11 @@ impl Host {
             // The host's check of a new record (#483): the leader alive at its start and, where
             // its environment reads, marked for the record's agent. One not yet confirmable is
             // tried again next scan.
-            if !d.confirmed && scan::detached_confirmable(procs, d, scan::env_mark) {
+            let seen = match d.confirmed || scan::env_mark(d.pid).is_some() {
+                true => false,
+                false => self.saw_detached(procs, d).await,
+            };
+            if !d.confirmed && scan::detached_confirmable(procs, d, scan::env_mark, || seen) {
                 self.publish(self.presence(Known::ProcessDetached(ProcessDetached {
                     host: self.cfg.host.clone(),
                     pid: d.pid,
@@ -3069,6 +3109,47 @@ impl Host {
             })))
             .await;
         }
+    }
+
+    /// Whether a record whose leader hides its environment is confirmed all the same.
+    async fn saw_detached(&self, procs: &scan::Procs, d: &crate::state::Detached) -> bool {
+        // Elsewhere only a process that hides itself is unread (#483).
+        if !crate::platform::hides_environments() {
+            return true;
+        }
+        let key = (d.pid, d.started, d.agent.clone());
+        let arrived = self.detached_seen.lock().unwrap().get(&key).copied();
+        if !scan::begun_with_record(procs, d, arrived) {
+            return false;
+        }
+        let pid = d.pid;
+        let look = tokio::task::spawn_blocking(move || scan::Sight {
+            arrived,
+            terminal: crate::platform::has_terminal(pid),
+            services: crate::platform::service_pids(),
+            logins: crate::kill::login_shells().ok(),
+        });
+        match tokio::time::timeout(Duration::from_secs(20), look).await {
+            Ok(Ok(seen)) => scan::seen_detached(procs, d, &seen),
+            _ => false,
+        }
+    }
+
+    /// Notes when an agent's record of a detached job here came in on the live stream.
+    fn note_detached(&self, e: &Event, now: DateTime<Utc>) {
+        let Body::Known(Known::ProcessDetached(d)) = &e.body else {
+            return;
+        };
+        let Some(started) = d.started.filter(|_| d.host == self.cfg.host) else {
+            return;
+        };
+        if e.actor.kind != ActorKind::Agent {
+            return;
+        }
+        let mut seen = self.detached_seen.lock().unwrap();
+        // Some scans later it is confirmed or never will be.
+        seen.retain(|_, at| now - *at < chrono::Duration::hours(1));
+        seen.entry((d.pid, started, d.agent.clone())).or_insert(now);
     }
 
     /// `scan_once`, in order: hot groups judged, reported, and stopped when every member carries a
@@ -3446,6 +3527,7 @@ impl Host {
             .client
             .follow(cursor.as_deref(), |e| {
                 let id = e.id.clone();
+                self.note_detached(&e, Utc::now());
                 self.ingest(&[e], Some(&id))?;
                 self.wake.notify_one();
                 Ok(())
@@ -4601,7 +4683,7 @@ pub(crate) mod tests {
 
     /// A herdr stand-in: one pane `w:1` with one agent `a`, speaking the same NDJSON socket API.
     #[derive(Default)]
-    pub(super) struct FakeHerdr {
+    pub(crate) struct FakeHerdr {
         status: Mutex<String>,
         pub(super) prompts: Mutex<Vec<String>>,
         /// The `(target, text)` of each `agent.prompt`.
@@ -4668,9 +4750,111 @@ pub(crate) mod tests {
         pub(super) worktrees: Mutex<Vec<Value>>,
         /// Each `pane.close` target.
         pub(super) closed: Mutex<Vec<String>>,
+        /// The workspaces made and not closed: a workspace's pane, and whether an agent is in it.
+        pub(super) rooms: Mutex<std::collections::BTreeMap<String, bool>>,
+        pub(super) made: Mutex<usize>,
+        /// What an `agent.start` does.
+        pub(super) start: Mutex<FakeStart>,
+        /// The parameters of each `agent.start`.
+        pub(super) starts: Mutex<Vec<Value>>,
+        /// Each pane something was typed into, by whatever call.
+        pub(super) typed: Mutex<Vec<String>>,
+        /// `agent.rename` with no name: the panes whose name was taken away.
+        pub(super) freed: Mutex<Vec<String>>,
+    }
+
+    #[derive(Default, Clone, Copy, PartialEq)]
+    pub(super) enum FakeStart {
+        #[default]
+        Works,
+        Fails,
+        /// It is never answered, and nothing runs.
+        Silent,
+        /// The old pane still has the name, until it is taken away.
+        Named,
+        /// It works, and the program is gone again after the first look at it.
+        Fleeting,
     }
 
     impl FakeHerdr {
+        /// The calls about a workspace the host makes, and its pane.
+        fn room(&self, req: &Value) -> Option<std::result::Result<Value, &'static str>> {
+            let p = &req["params"];
+            let method = req["method"].as_str().unwrap();
+            let pane = p["target"].as_str().or(p["pane_id"].as_str());
+            let pane = pane.unwrap_or_default().to_string();
+            let types = [
+                "pane.send_input",
+                "pane.send_keys",
+                "agent.prompt",
+                "agent.send_keys",
+            ];
+            if types.contains(&method) || method == "agent.start" {
+                self.typed.lock().unwrap().push(pane.clone());
+            }
+            let mut rooms = self.rooms.lock().unwrap();
+            Some(match method {
+                "workspace.create" => {
+                    let mut made = self.made.lock().unwrap();
+                    *made += 1;
+                    let (id, pane) = (format!("n{made}"), format!("n{made}:p1"));
+                    rooms.insert(pane.clone(), false);
+                    Ok(
+                        json!({ "workspace": { "workspace_id": id }, "root_pane": { "pane_id": pane } }),
+                    )
+                }
+                "workspace.close" => {
+                    let id = p["workspace_id"].as_str().unwrap();
+                    match rooms.remove(&format!("{id}:p1")) {
+                        Some(_) => Ok(json!({})),
+                        None => Err("workspace_not_found"),
+                    }
+                }
+                "agent.rename" if p["name"].is_null() => {
+                    self.freed.lock().unwrap().push(pane);
+                    Ok(json!({}))
+                }
+                "agent.start" => {
+                    self.starts.lock().unwrap().push(p.clone());
+                    match *self.start.lock().unwrap() {
+                        FakeStart::Named if self.freed.lock().unwrap().is_empty() => {
+                            return Some(Err("agent_name_taken"));
+                        }
+                        FakeStart::Works | FakeStart::Named | FakeStart::Fleeting => {
+                            rooms.insert(pane, true);
+                            Ok(json!({}))
+                        }
+                        FakeStart::Fails | FakeStart::Silent => Err("no_such_program"),
+                    }
+                }
+                _ => {
+                    let runs = *rooms.get(&pane)?;
+                    match method {
+                        "agent.get" => {
+                            let mut a =
+                                json!({ "pane_id": pane, "name": "a", "agent_status": "idle" });
+                            if runs {
+                                a["agent"] = "claude".into();
+                            }
+                            Ok(json!({ "agent": a }))
+                        }
+                        "pane.process_info" => {
+                            let front = if runs { 999_999_998 } else { 999_999_997 };
+                            if *self.start.lock().unwrap() == FakeStart::Fleeting {
+                                rooms.insert(pane, false);
+                            }
+                            Ok(json!({ "process_info": { "shell_pid": 999_999_997,
+                                "foreground_process_group_id": front } }))
+                        }
+                        "pane.send_input" | "pane.send_keys" | "pane.wait_for_output" => {
+                            Ok(json!({}))
+                        }
+                        _ => return None,
+                    }
+                }
+            })
+        }
+
         pub(super) async fn set(&self, status: &str) {
             *self.status.lock().unwrap() = status.into();
             let ev = json!({ "event": "pane.agent_status_changed", "data": {
@@ -4692,6 +4876,22 @@ pub(crate) mod tests {
                     let req: Value = serde_json::from_str(&line).unwrap();
                     let reply =
                         |result: Value| format!("{}\n", json!({ "id": "fleet", "result": result }));
+                    if let Some(said) = fake.room(&req) {
+                        let silent = *fake.start.lock().unwrap() == FakeStart::Silent;
+                        if silent && req["method"] == "agent.start" {
+                            std::future::pending::<()>().await;
+                        }
+                        let said = match said {
+                            Ok(result) => reply(result),
+                            Err(code) => format!(
+                                "{}\n",
+                                json!({ "id": "fleet", "error": { "code": code,
+                                    "message": "candidates: terminal_id=t pane_id=w:1 status=Idle" } })
+                            ),
+                        };
+                        wr.write_all(said.as_bytes()).await.unwrap();
+                        return;
+                    }
                     match req["method"].as_str().unwrap() {
                         "events.subscribe" => {
                             wr.write_all(
@@ -5062,7 +5262,7 @@ pub(crate) mod tests {
     }
 
     /// As `fake_host`, with a hub that answers.
-    pub(super) async fn fake_host_with_hub(dir: &Path) -> (Arc<Host>, Arc<FakeHerdr>) {
+    pub(crate) async fn fake_host_with_hub(dir: &Path) -> (Arc<Host>, Arc<FakeHerdr>) {
         let hub = crate::hub::Hub::new(Store::open(&dir.join("hub.db")).unwrap()).unwrap();
         let app = crate::hub::router(hub, "t".into());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6920,6 +7120,7 @@ pub(crate) mod tests {
                 },
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: format!("b{n}"),
                     owner: None,
                     unblocks_when: None,
@@ -7024,6 +7225,7 @@ pub(crate) mod tests {
                 },
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: format!("b{n}"),
                     owner: None,
                     unblocks_when: None,
@@ -7165,6 +7367,7 @@ pub(crate) mod tests {
             s.blockers.insert(
                 id.into(),
                 crate::state::Blocker {
+                    agent: None,
                     task: None,
                     what: "sim lock".into(),
                     owner: None,
@@ -7354,6 +7557,58 @@ pub(crate) mod tests {
             zombie,
             service: None,
         }
+    }
+
+    /// #3083: when a record came in is this host's own word: a time set back on the event changes
+    /// nothing, a repeat neither, and only an agent's record of a job here is noted.
+    #[tokio::test]
+    async fn a_detached_record_is_noted_when_it_comes_in_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let now = chrono::Utc::now();
+        let started = now - chrono::Duration::minutes(1);
+        let record = |on: &str, kind: ActorKind, id: &str| {
+            let actor = Actor {
+                kind,
+                id: id.into(),
+            };
+            let mut e = Envelope::new(
+                actor,
+                "s",
+                Known::ProcessDetached(ProcessDetached {
+                    host: on.into(),
+                    pid: 4242,
+                    agent: "agent:h/s/a".into(),
+                    cmd: None,
+                    started: Some(started),
+                    sid: Some(4242),
+                    confirmed: false,
+                }),
+            );
+            // Set back to look as if it was written at once.
+            e.ts = started;
+            e.into_event()
+        };
+        let noted = || {
+            host.detached_seen
+                .lock()
+                .unwrap()
+                .values()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        host.note_detached(&record("h2", ActorKind::Agent, "agent:h/s/a"), now);
+        host.note_detached(&record("h", ActorKind::Host, "host:h"), now);
+        assert!(noted().is_empty());
+        let e = record("h", ActorKind::Agent, "agent:h/s/a");
+        host.ingest(std::slice::from_ref(&e), None).unwrap();
+        assert!(
+            noted().is_empty(),
+            "a page read after a reconnect is not live"
+        );
+        host.note_detached(&e, now);
+        host.note_detached(&e, now + chrono::Duration::seconds(5));
+        assert_eq!(noted(), [now]);
     }
 
     /// The host side of `proc.unkept`: a keep whose process is gone or a zombie is ended; a

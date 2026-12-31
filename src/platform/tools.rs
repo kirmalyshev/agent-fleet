@@ -1,6 +1,6 @@
 //! What `ps`, `lsof`, `launchctl`, `vm_stat` and `sysctl` print.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -64,6 +64,15 @@ pub fn parse_ps(s: &str) -> HashMap<u32, Proc> {
         .collect()
 }
 
+/// The program a file's path names: the outermost app, else the file. `None` for a file called
+/// by a version, as Claude Code's is.
+pub fn name_of_path(path: &str) -> Option<String> {
+    let app = path.split('/').find_map(|part| part.strip_suffix(".app"));
+    let name = app.or_else(|| path.rsplit('/').next())?;
+    let version = name.starts_with(|c: char| c.is_ascii_digit());
+    (!name.is_empty() && !version).then(|| name.to_string())
+}
+
 /// `ps` lstart, `Sat Nov 15 21:31:45 2025` in the local zone, → Utc.
 pub fn parse_lstart(s: &str) -> Option<DateTime<Utc>> {
     chrono::NaiveDateTime::parse_from_str(s, "%a %b %d %H:%M:%S %Y")
@@ -105,6 +114,31 @@ pub fn launchd_units(s: &str) -> HashMap<u32, String> {
             .then_some((pid, label.to_string()))
         })
         .collect()
+}
+
+/// Every pid `launchctl list` has, whatever its label.
+pub fn launchd_pids(s: &str) -> HashSet<u32> {
+    s.lines()
+        .filter_map(|l| l.split('\t').next()?.trim().parse().ok())
+        .filter(|&p| p != 0)
+        .collect()
+}
+
+/// The pids of the jobs `launchctl print <domain>` names: its `services` block has pid, status
+/// and label in a line, and 0 for one that does not run. `None`: there is no such block.
+pub fn launchd_domain_pids(s: &str) -> Option<HashSet<u32>> {
+    let mut lines = s.lines().map(str::trim);
+    lines.find(|l| *l == "services = {")?;
+    let mut pids = HashSet::new();
+    for l in lines {
+        if l == "}" {
+            return Some(pids);
+        }
+        let pid = l.split_whitespace().next();
+        let pid = pid.and_then(|p| p.parse::<u32>().ok());
+        pids.extend(pid.filter(|&p| p != 0));
+    }
+    None
 }
 
 pub(super) fn ps_argv(pid: u32) -> Vec<String> {

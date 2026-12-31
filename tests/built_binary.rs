@@ -1086,6 +1086,15 @@ struct ReviewHub {
 impl ReviewHub {
     /// `more`: a (type, `data`) the host `h` wrote after the lead's role.
     fn start(more: &[(&str, &str)]) -> Self {
+        let by_host: Vec<_> = more
+            .iter()
+            .map(|(ty, data)| ("host:h", *ty, *data))
+            .collect();
+        Self::start_by(&by_host)
+    }
+
+    /// `more`: (actor, type, `data`), written to the log before the hub starts.
+    fn start_by(more: &[(&str, &str, &str)]) -> Self {
         use std::time::{Duration, Instant};
         let home = tempfile::tempdir().unwrap();
         let h = home.path();
@@ -1107,14 +1116,15 @@ impl ReviewHub {
         assert!(ok, "git init");
         let role = r#"{"agent":"agent:h/s/lead","level":"domain-lead"}"#;
         let now = chrono::Utc::now().to_rfc3339();
-        let rows: Vec<(String, &str, String)> = [("agent.role", role)]
+        let rows: Vec<(String, &str, String)> = [("host:h", "agent.role", role)]
             .iter()
             .chain(more)
             .enumerate()
-            .map(|(i, (ty, data))| {
+            .map(|(i, (actor, ty, data))| {
+                let kind = actor.split(':').next().unwrap();
                 let id = format!("01J000000000000000000000{i:02}");
                 let json = format!(
-                    r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"s","data":{data}}}"#
+                    r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"{now}","actor":{{"kind":"{kind}","id":"{actor}"}},"project":"s","data":{data}}}"#
                 );
                 (id, *ty, json)
             })
@@ -1275,6 +1285,41 @@ fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
         pr.contains("named_reviewer") && pr.contains("agent:h/s/o-rv7"),
         "{pr}"
     );
+}
+
+/// #3035: a lead with nothing but a goal that waits for the person's yes starts nobody, and
+/// nothing is left behind: no task, no queue entry, also with `--no-goal`.
+#[test]
+fn a_lead_with_only_a_goal_in_its_interview_spawns_nothing() {
+    let board = "human:board";
+    let fleet = ReviewHub::start_by(&[
+        (
+            board,
+            "goal.created",
+            r#"{"goal":"goal:a","project":"s","text":"A"}"#,
+        ),
+        (
+            board,
+            "goal.given",
+            r#"{"goal":"goal:a","lead":"agent:h/s/lead"}"#,
+        ),
+        (
+            board,
+            "goal.workflow",
+            r#"{"goal":"goal:a","mode":"interview"}"#,
+        ),
+    ]);
+    for args in [&["--no-goal"][..], &["--no-goal", "--dry-run"], &[]] {
+        let out = fleet.spawn("agent:h/s/lead", &[&["--title", "a thing"], args].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {err}");
+        assert!(err.contains("has not confirmed"), "{args:?}: {err}");
+        let state = fleet.state();
+        for kept in ["tasks", "queued", "spawns"] {
+            let empty = state[kept].as_object().is_none_or(|o| o.is_empty());
+            assert!(empty, "{args:?} wrote {kept}: {}", state[kept]);
+        }
+    }
 }
 
 /// #2830, #1268: without `--no-wait` the reviewer is named as soon as its spawn is asked for where
@@ -1561,6 +1606,124 @@ fn a_queued_reviews_spawn_is_not_needed_once_somebody_has_the_review() {
         state["spawns"].as_object().is_none_or(|s| s.is_empty()),
         "{state}"
     );
+}
+
+/// #2882: a reviewer asked for in another repository than the PR's is refused where the host serves
+/// the PR's, with the command that works; the retry of one queued before too, once nobody has the
+/// review. Where the PR's repository can start none, it goes on and one line says why.
+#[test]
+fn a_reviewer_gets_no_tree_of_another_repository_where_the_host_serves_the_prs() {
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    let (lead, rv) = ("agent:h/s/lead", "agent:h/s/rv");
+    let health = |free: u64, repos: &[&str]| {
+        serde_json::json!({ "host": "h", "disk_free": free, "disk_total": 1000000000000_u64,
+            "agents": 0, "repos": repos, "claude_untrusted": [] })
+    };
+    let full = health(2000000000, &["o/r"]).to_string();
+    let fleet = ReviewHub::start(&[("host.health", &full)]);
+    let typed = ["--reviews", "other/repo#7", "--profile", "opus"];
+    // Queued while the host does not serve the PR's repository.
+    let out = fleet.spawn(lead, &typed);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let state = fleet.state();
+    let (id, entry) = state["queued"].as_object().unwrap().iter().next().unwrap();
+    let kept: Vec<&str> = (entry["request"]["args"].as_array().unwrap().iter())
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let retry = || {
+        let end = ["--no-queue", "--no-wait", "--queued", id.as_str()];
+        let args = [&["--as", lead][..], &kept, &end].concat();
+        let out = fleet.cli().args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        (out.status.code(), err)
+    };
+    assert_eq!(retry().0, Some(75), "it waits for room");
+
+    let both = ["o/r", "other/repo"];
+    fleet.post(1, "host:h", "host.health", health(2000000000, &both), None);
+    let run = "h serves other/repo, and a reviewer's tree belongs to the repository it reviews; \
+               run `agent-fleet spawn other/repo --reviews other/repo#7` and add your other flags";
+    // No checkout of the PR's repository here: nobody knows that the other command would work.
+    let (code, err) = retry();
+    assert!(
+        code == Some(75) && !err.contains("no checkout of other/repo"),
+        "said once: {err}"
+    );
+    let other = fleet.home.path().join("other");
+    std::fs::create_dir_all(other.join(".agent-fleet")).unwrap();
+    let has = |profile: &str| {
+        let toml = format!(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.{profile}]\nkind = \"devin\"\nprefix = \"f-\"\n[[rules]]\nprofile = \"{profile}\"\n"
+        );
+        std::fs::write(other.join(".agent-fleet/fleet.toml"), toml).unwrap();
+    };
+    has("opus");
+    let cfg = fleet.home.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let repos = format!("[repos]\n\"other/repo\" = {:?}\n", other.to_str().unwrap());
+    std::fs::write(cfg.join("fleet.toml"), repos).unwrap();
+    let (code, err) = retry();
+    assert!(code == Some(1) && err.contains(run), "{code:?} {err}");
+    // Somebody has the review: nobody is sent to start a second one elsewhere.
+    let ready = serde_json::json!({ "to": lead, "kind": "READY", "ref": "other/repo#7",
+        "text": format!("done {SHA}") });
+    fleet.post(2, "agent:h/s/dv", "msg.sent", ready, None);
+    let named = serde_json::json!({ "repo": "other/repo", "pr": 7, "reviewer": rv });
+    fleet.post(3, lead, "review.named", named, None);
+    let up = serde_json::json!({ "agent": rv, "host": "h", "state": "working" });
+    fleet.post(4, "host:h", "agent.up", up, None);
+    let (code, err) = retry();
+    assert!(
+        code == Some(80) && !err.contains("refused"),
+        "{code:?} {err}"
+    );
+    assert!(err.contains("not started:"), "{err}");
+
+    // Typed, with room and without; `--host` is named only when it was given.
+    let host = [&typed[..], &["--host", "h"]].concat();
+    for (n, free) in [(5, 2000000000), (6, 900000000000)] {
+        fleet.post(n, "host:h", "host.health", health(free, &both), None);
+        for (args, end) in [(&typed[..], "#7` and"), (&host, "#7 --host h` and")] {
+            let out = fleet.spawn(lead, args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && err.contains(end), "{err}");
+        }
+    }
+    let state = fleet.state();
+    let none = |v: &serde_json::Value| v.as_object().is_none_or(|s| s.is_empty());
+    assert!(none(&state["spawns"]), "{state}");
+    assert_eq!(state["queued"].as_object().unwrap().len(), 1, "{state}");
+
+    // `post` writes as session `p`, and a spawn that goes on asks for the host's.
+    let ours = fleet.home.path().join("repo/.agent-fleet/fleet.toml");
+    let toml = std::fs::read_to_string(&ours).unwrap();
+    std::fs::write(&ours, toml.replace("session = \"s\"", "session = \"p\"")).unwrap();
+    // It goes on, and one line says why, where the PR's repository has no such profile and where
+    // it is not on this machine.
+    for (name, why) in [
+        (
+            "o-none",
+            "the fleet.toml of other/repo has no review profile `opus`",
+        ),
+        (
+            "o-unknown",
+            "this machine has no checkout of other/repo, so it is not known",
+        ),
+    ] {
+        if name == "o-none" {
+            has("fast");
+        } else {
+            std::fs::remove_file(cfg.join("fleet.toml")).unwrap();
+        }
+        let out = fleet.spawn(lead, &[&typed[..], &["--name", name]].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        let line = format!("gets a tree of o/r, though h serves other/repo: {why}");
+        assert_eq!(err.matches(&line).count(), 1, "{err}");
+        let state = fleet.state().to_string();
+        assert!(state.contains(&format!("agent:h/p/{name}")), "{state}");
+    }
 }
 
 /// #1830: `--give-up --host` asks as the pane's own agent whatever `--as` says, since who asks is
@@ -2047,6 +2210,8 @@ fn ask_without_a_rule_or_a_reason_raises_nothing_and_says_how_to_ask_again() {
         &[][..],
         &["--rule", "money"],
         &["--why", "w", "--rule", " "],
+        // A name that is not on the list (#2725): the printed command holds one that is.
+        &["--rule", "weakening a guard", "--why", "w"],
     ] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
         for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
@@ -2070,7 +2235,12 @@ fn ask_without_a_rule_or_a_reason_raises_nothing_and_says_how_to_ask_again() {
             err.contains("--why '<one sentence>'") || given.contains(&"w"),
             "{err}"
         );
-        assert!(err.contains("merge approval, "), "{err}");
+        assert!(err.contains("\n  merge approval: "), "{err}");
+        assert_eq!(
+            err.contains("--rule other --why w\n"),
+            given.contains(&"weakening a guard"),
+            "{err}"
+        );
     }
 }
 
@@ -3417,7 +3587,12 @@ fn logging_hub(
 
 /// Waits until `path` holds `what` `times` over, and gives its text.
 fn said(path: &Path, what: &str, times: usize) -> String {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    said_within(path, what, times, std::time::Duration::from_secs(60))
+}
+
+/// `said`, for a wait given in full.
+fn said_within(path: &Path, what: &str, times: usize, wait: std::time::Duration) -> String {
+    let until = std::time::Instant::now() + wait;
     loop {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         if text.matches(what).count() >= times {
@@ -3502,7 +3677,9 @@ fn a_hubs_exec_goes_on_in_its_file_and_on_its_old_output() {
     let new = h.join("agent-fleet.new");
     copy(&new);
     std::fs::rename(&new, &exe).unwrap();
-    let shown = said(&old, listening, 2);
+    // A new binary whose first `--version` is slow is asked again after `RETRY` (60 s): the poll,
+    // the check, that retry and a second check take about 80 s; 150 s leaves room for a slow Mac.
+    let shown = said_within(&old, listening, 2, std::time::Duration::from_secs(150));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let ended = hub.try_wait().unwrap();
     let _ = hub.kill();

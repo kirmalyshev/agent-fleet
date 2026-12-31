@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::cleared::Cleared;
+use crate::held_checkout::{Look, Record, holds};
 use crate::sweep::Keep;
 
 /// The expensive disk-use breakdown (`dust`, never du) is refreshed at most this often.
@@ -459,6 +460,76 @@ struct SweepJob {
     free_before: Vec<(PathBuf, u64, u64)>,
 }
 
+/// What the machine watch (#3161) knows of the sweep of a full disk. That nothing more can be
+/// freed is the sweep's card to say, with the list of what it kept: a ring only refers to it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Freeing {
+    /// Since when this host frees space on the worktrees' disk, without having had room since.
+    pub began: Option<chrono::DateTime<Utc>>,
+    /// What it freed since then.
+    pub freed: u64,
+    /// When it last found nothing more that it may delete, the disk still short.
+    pub done: Option<chrono::DateTime<Utc>>,
+    /// When the sweep's card said so.
+    pub said: Option<chrono::DateTime<Utc>>,
+}
+
+impl Freeing {
+    /// `short`: the worktrees' disk is under the sweep's line, and a sweep begins at `now`.
+    fn sweep(&mut self, short: bool, now: chrono::DateTime<Utc>) {
+        if short {
+            self.began.get_or_insert(now);
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
+impl Host {
+    pub(crate) fn freeing(&self) -> Freeing {
+        *self.freeing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The one card of filesystems that are `still` short (#577): the key it was sent under.
+    /// The machine watch (#3161) hears of it: a ring that comes later does not repeat it.
+    async fn tell_floor(
+        &self,
+        still: &[String],
+        kept: &[(String, u64, crate::sweep::Keep)],
+        told: &HashSet<String>,
+    ) -> Option<String> {
+        let card = crate::sweep::floor_card(still, kept)?;
+        let roots: Vec<&str> = still
+            .iter()
+            .map(|s| s.rsplit_once(": ").map_or(s.as_str(), |(r, _)| r))
+            .collect();
+        let day = Utc::now().format("%Y-%m-%d");
+        let key = format!("floor card {day} {}", roots.join(" "));
+        let here = roots.iter().any(|r| self.is_watched_disk(r));
+        if here {
+            self.freeing.lock().unwrap_or_else(|e| e.into_inner()).done = Some(Utc::now());
+        }
+        if told.contains(&key) {
+            return None;
+        }
+        let to = crate::event::COORDINATOR.into();
+        if !self.tell(to, "BLOCKED", card).await {
+            return None;
+        }
+        if here {
+            self.freeing.lock().unwrap_or_else(|e| e.into_inner()).said = Some(Utc::now());
+        }
+        Some(key)
+    }
+
+    /// Whether `root` is on the filesystem the machine watch looks at.
+    fn is_watched_disk(&self, root: &str) -> bool {
+        let of = |p: &Path| (self.fs)(p).map(|(device, ..)| device);
+        let watched = of(&self.worktree_volume());
+        watched.is_some() && of(Path::new(root)) == watched
+    }
+}
+
 /// Persist a sent key once and suppress it for the rest of this sweep run too.
 fn remember_told(sent: Vec<String>, done: &mut SweepDone, run_told: &mut HashSet<String>) {
     done.told.extend(sent.iter().cloned());
@@ -494,7 +565,8 @@ struct SweepDone {
     /// The asks it answers and their answer: the report and the free space per filesystem.
     asked: Vec<String>,
     answer: String,
-    /// What the due sweep kept (`(path, bytes, why)`): one `sweep.kept` event each (#619).
+    /// What the due sweep kept (`(path, bytes, why)`): one `sweep.kept` event each (#619), of what
+    /// `sweep::gathered` makes of it.
     kept: Vec<(String, u64, crate::sweep::Keep)>,
     /// The trees a due sweep kept for files it could not read; `None` when none ran.
     unreadable: Option<BTreeSet<String>>,
@@ -548,19 +620,6 @@ impl Sweeps {
             }
         }
     }
-}
-
-/// Why the checkout at `root` is not to be touched: a process of `procs` works in it. Unread
-/// cwds (`None`) prove nothing runs there, so they hold it too.
-fn busy_in(procs: Option<&scan::Procs>, root: &str) -> Option<String> {
-    let Some(procs) = procs else {
-        return Some("what runs in it cannot be read".to_string());
-    };
-    procs.0.iter().find_map(|(&pid, p)| {
-        let cwd = scan::real(p.cwd.as_deref()?);
-        (pid != std::process::id() && scan::inside(&cwd, root))
-            .then(|| format!("process {pid} ({}) works in it", p.name))
-    })
 }
 
 impl Host {
@@ -631,7 +690,7 @@ impl Host {
                     // again (the told keys expire after a day). A lost one is not resent; the
                     // report in sweep-last.json still names it.
                     let mut wrote = Vec::new();
-                    for (path, bytes, why) in std::mem::take(&mut done.kept) {
+                    for (path, bytes, why) in crate::sweep::gathered(&done.kept) {
                         if wrote.len() >= crate::sweep::KEPT_EVENTS_MAX {
                             break;
                         }
@@ -900,6 +959,11 @@ impl Host {
                 host.run_repo_cleans(dirs, w, told, daily, trees).await
             });
         }
+        let watched_short = crate::sweep::short_here(self.fs, &self.worktree_volume());
+        if !watched_short || why.is_some() {
+            let mut freeing = self.freeing.lock().unwrap_or_else(|e| e.into_inner());
+            freeing.sweep(watched_short, Utc::now());
+        }
         if gone.is_empty() && why.is_none() {
             return;
         }
@@ -1112,7 +1176,10 @@ impl Host {
                 done.reap_reports.push(rep.text(&why_retired));
             }
         }
+        // The due sweep's report, as an asker gets it.
+        let mut due = None;
         if let Some(why) = job.why {
+            crate::sweep::gone::prune(&self.cfg.data_dir, Utc::now());
             // Ended sessions' scratchpads go first (#1402): the largest thing under the floor,
             // and what they free may spare the caches below.
             let mut pads = crate::sweep::Report::default();
@@ -1132,9 +1199,12 @@ impl Host {
                 let uid = unsafe { libc::getuid() };
                 crate::sweep::sweep_tmp(
                     &crate::sweep::tmp_roots(),
-                    uid,
-                    &protected,
-                    &repos,
+                    &crate::sweep::Around {
+                        uid,
+                        protected: &protected,
+                        others: &repos,
+                        data_dir: &self.cfg.data_dir,
+                    },
                     probe,
                     crate::sweep::real_pr_head,
                     &mut pads,
@@ -1371,6 +1441,7 @@ impl Host {
             rep.kept.extend(pads.kept);
             rep.kept.extend(trep.kept);
             let mut dead_lead_full = crate::sweep::Report::default();
+            self.containers.begin();
             // Dead agents' own worktrees the fleet made (#438): the same due sweep retires
             // each one proved safe, a `removed`/`kept` line apiece in this report — a kept
             // one once, like the target caches'. A broken `[sweep]` is said by the "target
@@ -1470,28 +1541,18 @@ impl Host {
             // Still under the floor with nothing regenerable left (#577): one decision card,
             // never a question per path; once a day per short filesystem.
             if floor {
+                self.freeing.lock().unwrap_or_else(|e| e.into_inner()).freed += rep.freed;
                 let still = crate::sweep::short_filesystems(
                     &job.roots,
                     crate::sweep::floor_line(),
                     self.fs,
                 );
-                if let Some(card) = crate::sweep::floor_card(&still, &full.kept) {
-                    let roots: Vec<&str> = still
-                        .iter()
-                        .map(|s| s.rsplit_once(": ").map_or(s.as_str(), |(r, _)| r))
-                        .collect();
-                    let day = Utc::now().format("%Y-%m-%d");
-                    let key = format!("floor card {day} {}", roots.join(" "));
-                    if !run_told.contains(&key)
-                        && self
-                            .tell(crate::event::COORDINATOR.into(), "BLOCKED", card)
-                            .await
-                    {
-                        remember_told(vec![key], &mut done, &mut run_told);
-                    }
+                if let Some(key) = self.tell_floor(&still, &full.kept, &run_told).await {
+                    remember_told(vec![key], &mut done, &mut run_told);
                 }
             }
             done.report = Some(full.text(why));
+            due = Some(full.text_sent(why));
             done.kept = full.kept.clone();
             done.unreadable = Some(
                 full.kept
@@ -1518,7 +1579,7 @@ impl Host {
         if !job.asked.is_empty() {
             let after = crate::sweep::free_by_fs(&job.roots, self.fs);
             let mut answer = done.reap_report.clone().unwrap_or_default();
-            if let Some(due) = &done.report {
+            if let Some(due) = &due {
                 if !answer.is_empty() {
                     answer.push('\n');
                 }
@@ -1579,7 +1640,15 @@ impl Host {
                     let now = Utc::now();
                     let machine = self.cfg.config_dir.as_deref();
                     let reaped = crate::worktree::reap_idle(
-                        repo, at, &own, host, now, probe, pr_head, machine,
+                        repo,
+                        at,
+                        &own,
+                        host,
+                        now,
+                        probe,
+                        pr_head,
+                        machine,
+                        &self.containers,
                     );
                     (reaped.await, size)
                 }
@@ -1662,41 +1731,36 @@ impl Host {
     /// behind is told to the repository's lead once a head.
     async fn catch_up(&self, repo: &str, dir: &Path) {
         let root = scan::real(&dir.to_string_lossy());
-        // Read when asked, right before the merge: an agent may start during the fetches.
-        let busy = || async { busy_in(scan::table_wait().await.as_ref(), &root) };
-        let (head, why) = match crate::git::catch_up(dir, busy).await {
-            crate::git::CaughtUp::Not => return,
+        let mut record = Record::load(&self.cfg.data_dir);
+        // Two looks: before the fetch, and right before the merge, as an agent may start during
+        // the fetches. A shell is idle only when both say so.
+        let before = Look::now(&root).await;
+        let busy = || async { holds(before.as_ref(), Look::now(&root).await.as_ref()) };
+        let (cause, why) = match crate::git::catch_up(dir, busy).await {
+            crate::git::CaughtUp::Not => return record.free(&root),
+            // It may be held as before: what is recorded stands.
+            crate::git::CaughtUp::Unknown => return,
             crate::git::CaughtUp::Moved { from, to } => {
                 eprintln!("agent-fleet host: {repo}: fast-forwarded {root} from {from} to {to}");
-                return;
+                return record.free(&root);
             }
-            crate::git::CaughtUp::Held { head, why } => (head, why),
+            crate::git::CaughtUp::Held { cause, why } => (cause, why),
         };
-        let file = self.cfg.data_dir.join("checkouts-held.json");
-        let mut told: std::collections::BTreeMap<String, String> = std::fs::read(&file)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        if told.get(&root) == Some(&head) {
+        let Some(who_clears) = record.held(&root, cause, &why, Utc::now()) else {
             return;
-        }
+        };
         let lead = self.view().ok().and_then(|v| {
             v.state
                 .repo_lead(crate::state::task_project(repo), Utc::now())
         });
         let text = format!(
             "{repo}: the checkout {root} on host {} is behind its default branch and was not \
-             pulled: {why}. Until it is, scripts merged since run nowhere there.",
+             pulled: {why}. Until it is, scripts merged since run nowhere there. {who_clears}",
             self.cfg.host
         );
         let to = lead.unwrap_or_else(|| crate::event::COORDINATOR.into());
         if self.tell(to, "INFO", text).await {
-            told.insert(root, head);
-            if let Ok(json) = serde_json::to_vec(&told)
-                && let Err(e) = std::fs::write(&file, json)
-            {
-                eprintln!("agent-fleet host: {}: {e}", file.display());
-            }
+            record.told(&root, cause, Utc::now());
         }
     }
 
@@ -1827,6 +1891,7 @@ impl Host {
                                 addressee: None,
                                 passes: vec![],
                                 merge_yes: None,
+                                builds: None,
                                 note_options: vec![],
                                 not_urgent: true,
                                 rule: Some("only a person decides to add a cleanup".into()),
@@ -1878,9 +1943,78 @@ mod tests {
         std::fs::write(origin.join(".agent-fleet/a"), "a").unwrap();
         push_one(&origin);
         git_in(root, &["clone", "-q", "origin", "co"]);
+        // No upkeep of the test's own: what a pull's merge starts may not be over by the next look.
+        git_in(&co, &["config", "maintenance.auto", "false"]);
         crate::write_script(&origin.join(".agent-fleet/clean.sh"), "#!/bin/sh\n");
         push_one(&origin);
         (origin, co)
+    }
+
+    /// Gives the checkout `co` an upkeep that is due and takes 3 s, and leaves `mark` as it runs.
+    fn slow_upkeep(co: &Path, mark: &Path) {
+        git_in(co, &["config", "maintenance.auto", "true"]);
+        git_in(co, &["config", "maintenance.strategy", "gc"]);
+        git_in(co, &["config", "gc.autoPackLimit", "1"]);
+        let hook = format!("sh -c 'echo ran >> \"{}\"; sleep 3'", mark.display());
+        git_in(co, &["config", "gc.recentObjectsHook", &hook]);
+        let loose = |text: &str| {
+            std::fs::write(co.join(".git/x"), text).unwrap();
+            let out = crate::git::command(co, &["hash-object", "-w", ".git/x"]).output();
+            String::from_utf8(out.unwrap().stdout).unwrap()
+        };
+        // Two packs make it due; an old object nothing names makes git ask the hook.
+        for text in ["one", "two"] {
+            let id = loose(text);
+            let pack = crate::git::command(co, &["pack-objects", "-q", ".git/objects/pack/pack"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn();
+            let mut pack = pack.unwrap();
+            std::io::Write::write_all(&mut pack.stdin.take().unwrap(), id.as_bytes()).unwrap();
+            assert!(pack.wait().unwrap().success());
+        }
+        let id = loose("old");
+        let (head, tail) = id.trim().split_at(2);
+        let object = co.join(".git/objects").join(head).join(tail);
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(40 * 24 * 3600);
+        let object = std::fs::File::open(object).unwrap();
+        object.set_modified(long_ago).unwrap();
+    }
+
+    /// #3159: the upkeep the host starts is not in the checkout at the look before its own merge,
+    /// and runs all the same, also where nothing is merged.
+    #[tokio::test]
+    async fn the_hosts_own_upkeep_holds_no_pull_and_runs() {
+        for case in ["behind", "up to date", "no scripts"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (host, _fake, _) = fake_host_cfg(&root, "idle", "claude", ("", false), None).await;
+            let (origin, co) = behind_checkout(&root);
+            match case {
+                "up to date" => git_in(&co, &["pull", "-q"]),
+                "no scripts" => {
+                    git_in(&origin, &["rm", "-rq", ".agent-fleet"]);
+                    git_in(&origin, &["commit", "-qm", "none"]);
+                }
+                _ => {}
+            }
+            let mark = root.join("upkeep-ran");
+            slow_upkeep(&co, &mark);
+            host.catch_up("o/r", &co).await;
+            if case == "behind" {
+                let record = std::fs::read_to_string(host.cfg.data_dir.join("checkouts-held.json"));
+                assert!(co.join(".agent-fleet/clean.sh").exists(), "{record:?}");
+            }
+            let lock = co.join(".git/objects/maintenance.lock");
+            let over = async || mark.exists() && !lock.exists();
+            for _ in 0..600 {
+                if over().await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(over().await, "{case}: the upkeep did not run to its end");
+        }
     }
 
     fn git_in(dir: &Path, args: &[&str]) {
@@ -1921,9 +2055,9 @@ mod tests {
     }
 
     /// #2011: a process working in the checkout holds it, and the coordinator is told, with no
-    /// lead, once per head.
+    /// lead, once a cause (#3062).
     #[tokio::test]
-    async fn a_held_checkout_is_told_once_a_head() {
+    async fn a_held_checkout_is_told_once_a_cause() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (host, _fake, _) = fake_host_cfg(&root, "idle", "claude", ("", false), None).await;
@@ -1951,7 +2085,8 @@ mod tests {
         assert_eq!(first[0].0, crate::event::COORDINATOR);
         assert!(first[0].1.contains("works in it"), "{}", first[0].1);
         assert!(!co.join(".agent-fleet/clean.sh").exists(), "not pulled");
-        // With a lead of the repository up, a new head is told to it.
+        assert!(first[0].1.contains("Whoever runs it"), "{}", first[0].1);
+        // With a lead of the repository up, another cause is told to it, and a new head is not.
         const LEAD: &str = "agent:h/s/r-lead";
         let up = Known::AgentUp(crate::event::AgentUp {
             agent: LEAD.into(),
@@ -1973,13 +2108,83 @@ mod tests {
         std::fs::write(origin.join("new"), "n").unwrap();
         push_one(&origin);
         host.catch_up("o/r", &co).await;
+        assert_eq!(told().len(), 1, "a new head is no new cause");
+        std::fs::write(co.join("mine"), "m").unwrap();
+        host.catch_up("o/r", &co).await;
         let second = told();
         assert_eq!(second.len(), 2, "{second:?}");
         assert!(second.iter().any(|(to, _)| to == LEAD), "{second:?}");
         inside.kill().unwrap();
         inside.wait().unwrap();
-        let unread = busy_in(None, "/w").unwrap();
-        assert!(unread.contains("cannot be read"), "{unread}");
+        // git fails to answer: the hold and its time stand.
+        let record = || std::fs::read_to_string(host.cfg.data_dir.join("checkouts-held.json"));
+        let before = record().unwrap();
+        assert!(before.contains("since"), "{before}");
+        git_in(&co, &["remote", "set-url", "origin", "/nowhere"]);
+        git_in(&co, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        host.catch_up("o/r", &co).await;
+        assert_eq!(record().unwrap(), before);
+    }
+
+    /// #3062: a shell somebody left open does not hold the pull, one that runs something does.
+    #[tokio::test]
+    async fn a_checkout_with_only_an_idle_shell_in_it_is_pulled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = fake_host_cfg(&root, "idle", "claude", ("", false), None).await;
+        let (_origin, co) = behind_checkout(&root);
+        let moved = || co.join(".agent-fleet/clean.sh").exists();
+        let mut pty = crate::platform::pty::Pty::open();
+        let mut shell = std::process::Command::new("bash")
+            .current_dir(&co)
+            .env("HOME", &root)
+            .stdin(pty.side())
+            .stdout(pty.side())
+            .stderr(pty.side())
+            .spawn()
+            .unwrap();
+        let (pid, ran) = (shell.id(), root.join("ran"));
+        let children = || {
+            let procs = scan::table().unwrap();
+            procs.0.values().filter(|p| p.ppid == pid).count()
+        };
+        // The child stands elsewhere: the shell alone is in the checkout.
+        pty.type_in(&format!(
+            "(cd / && exec sleep 60) & touch '{}'\n",
+            ran.display()
+        ));
+        for _ in 0..500 {
+            if ran.exists() && children() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        host.catch_up("o/r", &co).await;
+        let pulled_over_a_child = moved();
+        pty.type_in("kill %1; wait\n");
+        // At rest: two looks agree, as `catch_up` asks. Its prompt is drawn after its child is gone.
+        let at = scan::real(&co.to_string_lossy());
+        let mut before = Look::now(&at).await;
+        let mut held = None;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = Look::now(&at).await;
+            held = holds(before.as_ref(), now.as_ref());
+            if held.is_none() {
+                break;
+            }
+            before = now;
+        }
+        // What the second says, not the first.
+        let _ = std::fs::remove_file(host.cfg.data_dir.join("checkouts-held.json"));
+        host.catch_up("o/r", &co).await;
+        let pulled = moved();
+        let record = std::fs::read_to_string(host.cfg.data_dir.join("checkouts-held.json"));
+        shell.kill().unwrap();
+        shell.wait().unwrap();
+        assert!(!pulled_over_a_child, "a shell with a child holds it");
+        assert_eq!(held, None, "the shell came to no rest");
+        assert!(pulled, "an idle shell does not: {record:?}");
     }
 
     /// #2011: the processes are read after the fetch, so one that started during it holds the
@@ -2285,6 +2490,116 @@ mod tests {
         assert_eq!(spool.matches("\"disk.freed\"").count(), 2, "{spool}");
     }
 
+    /// #3161: the loop reads this very machine and notes what it read, with no heavy queue set up.
+    #[tokio::test]
+    async fn the_machine_watch_looks_at_once_and_with_no_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        // A look saves its states last, on a thread that `abort` does not stop, and only when one
+        // changed. Out of this one every look goes, whatever it reads, so the save shows that the
+        // look is over and nothing writes any more once the folder is gone.
+        let saved = dir.path().join("machine-watch.json");
+        let since = Utc::now() - chrono::Duration::days(1);
+        let easing = json!({"disk": {"easing": {"since": since, "told": "nothing"}}}).to_string();
+        std::fs::write(&saved, &easing).unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        assert!(host.cfg.heavy_root.is_none());
+        let watch = tokio::spawn(crate::machine_watch::watch_loop(host.clone()));
+        let mut over = false;
+        for _ in 0..300 {
+            over = std::fs::read_to_string(&saved).unwrap() != easing;
+            if over {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(over, "no look came to its end");
+        assert!(!watch.is_finished());
+        watch.abort();
+        let line = std::fs::read_to_string(dir.path().join("machine-watch.log")).unwrap();
+        let numbers: Vec<f64> = line
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        assert_eq!(numbers.len(), 7, "{line}");
+        assert!(
+            numbers[1] > 0.0 && numbers[4] > 0.0,
+            "memory and disk: {line}"
+        );
+    }
+
+    /// #3161: with no hub and no coordinator the ring is kept, and the leads of this machine
+    /// have theirs beside it.
+    #[tokio::test]
+    async fn the_machine_watch_rings_while_the_hub_is_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let state = host.view().unwrap();
+        assert!(crate::machine_watch::ring_for_test(&host, &state.state).await);
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        assert_eq!(
+            spool.matches("MACHINE CRITICAL on h: memory").count(),
+            1,
+            "{spool}"
+        );
+        assert!(
+            spool.contains("HIGH-LOAD") && spool.contains("machine:memory"),
+            "{spool}"
+        );
+        assert!(spool.contains("Biggest programs"), "{spool}");
+    }
+
+    /// #3161, #577: the card with what was kept goes out whether or not the watch rang before,
+    /// and the watch hears of the one about its own disk.
+    #[tokio::test]
+    async fn the_sweeps_card_goes_out_and_the_machine_watch_hears_of_its_own_disk() {
+        fn two_disks(p: &Path) -> Option<(u64, u64, u64)> {
+            let other = p.starts_with("/elsewhere");
+            Some((1 + u64::from(other), 1_000_000_000, 500_000_000_000))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let nobody = ("", false);
+        let (host, _fake, _) =
+            crate::host::tests::fake_host_fs(dir.path(), "idle", "claude", nobody, None, two_disks)
+                .await;
+        let cards = || {
+            let spool = std::fs::read_to_string(dir.path().join("spool.jsonl"));
+            spool
+                .unwrap_or_default()
+                .matches("DECIDE disk floor")
+                .count()
+        };
+        let (here, there) = (
+            ["/w: 1.0 GB free".into()],
+            ["/elsewhere: 1.0 GB free".into()],
+        );
+        let nothing = HashSet::new();
+        assert!(host.tell_floor(&there, &[], &nothing).await.is_some());
+        let f = host.freeing();
+        assert_eq!((cards(), f.done, f.said), (1, None, None), "another disk");
+        let key = host.tell_floor(&here, &[], &nothing).await.unwrap();
+        assert_eq!(cards(), 2);
+        assert!(host.freeing().said.is_some());
+        // Once a day; that nothing more can be freed is still known.
+        *host.freeing.lock().unwrap() = Freeing::default();
+        let told = HashSet::from([key]);
+        assert_eq!(host.tell_floor(&here, &[], &told).await, None);
+        let f = host.freeing();
+        assert_eq!((cards(), f.said), (2, None));
+        assert!(f.done.is_some());
+
+        // Room again: the next shortage is a new one.
+        let mut f = host.freeing();
+        f.sweep(true, Utc::now());
+        let began = f.began;
+        f.sweep(true, Utc::now() + chrono::Duration::minutes(30));
+        assert!(
+            began.is_some() && f.began == began,
+            "the first sweep counts"
+        );
+        f.sweep(false, Utc::now());
+        assert_eq!((f.began, f.said, f.done), (None, None, None));
+    }
+
     #[tokio::test]
     async fn a_retired_agents_reap_report_is_kept_even_without_a_due_sweep() {
         let dir = tempfile::tempdir().unwrap();
@@ -2467,6 +2782,109 @@ mod tests {
                 .await;
         }
         assert_eq!(schedule.offer("cleanup:fails:o/r@h"), Some(Offer::Suspect));
+    }
+
+    #[tokio::test]
+    async fn a_retire_and_left_without_clean_is_told_on_the_second_bad_day() {
+        use crate::cleanup_watch::{Clean, Left, Offer};
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        crate::write_script(
+            &repo.join(".agent-fleet").join("retire.sh"),
+            "#!/bin/sh\nexit 0\n",
+        );
+        crate::write_script(
+            &repo.join(".agent-fleet").join("left.sh"),
+            "#!/bin/sh\necho '- db_of_a_gone_tree'\n",
+        );
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "maintenance.auto", "false"],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "c"],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        }
+        let cause = "cleanup:leftovers:o/r@h";
+        let mut schedule = crate::sweep::Schedule::default();
+        let state = State::default();
+        async fn day(
+            host: &crate::host::Host,
+            repo: &Path,
+            state: &State,
+            schedule: &mut crate::sweep::Schedule,
+        ) {
+            let done = host
+                .run_repo_cleans(
+                    vec![("o/r".to_string(), repo.to_path_buf())],
+                    "daily",
+                    HashSet::new(),
+                    BTreeSet::from(["o/r".to_string()]),
+                    BTreeSet::new(),
+                )
+                .await;
+            assert!(done.ran, "a finished run keeps its claim");
+            let seen = done.seen.clone();
+            assert_eq!(seen[0].clean, Clean::None, "{:?}", done.report);
+            assert!(seen[0].has_retire, "a retire script is there");
+            assert_eq!(
+                seen[0].left,
+                Left::Listed(vec!["- db_of_a_gone_tree".into()])
+            );
+            host.offer_cleanups(state, schedule, seen).await;
+        }
+        day(&host, &repo, &state, &mut schedule).await;
+        assert_eq!(schedule.offer(cause), Some(Offer::Suspect));
+        let cards = |host: &crate::host::Host| -> Vec<(String, String, String)> {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    crate::event::Body::Known(Known::AskRaised(a)) => Some((
+                        a.cause.clone()?,
+                        a.question.clone(),
+                        a.context.clone().unwrap_or_default(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(cards(&host).is_empty(), "one bad day is not news");
+        day(&host, &repo, &state, &mut schedule).await;
+        assert_eq!(schedule.offer(cause), Some(Offer::Asked { good: 0 }));
+        let raised = cards(&host);
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert_eq!(raised[0].0, cause);
+        assert!(
+            raised[0]
+                .1
+                .starts_with("o/r on h: things stay there that belong to no worktree."),
+            "{}",
+            raised[0].1
+        );
+        assert!(
+            raised[0].2.contains("left: - db_of_a_gone_tree"),
+            "the card names what stays: {}",
+            raised[0].2
+        );
     }
 
     #[tokio::test]
@@ -2890,8 +3308,8 @@ mod tests {
         sw.job.start(async {
             SweepDone {
                 kept: vec![
-                    ("/t/a".into(), 7, Keep::in_use_by(42, "")),
-                    ("/t/b".into(), 9, Keep::quiet("agent:h/s/a is up in it")),
+                    ("/t/a".into(), 9, Keep::in_use_by(42, "")),
+                    ("/t/b".into(), 7, Keep::quiet("agent:h/s/a is up in it")),
                 ],
                 ..SweepDone::default()
             }
@@ -2908,13 +3326,54 @@ mod tests {
         let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
         let kept: Vec<&str> = spool.lines().filter(|l| l.contains("sweep.kept")).collect();
         assert_eq!(kept.len(), 2, "{spool}");
-        assert!(kept[0].contains("\"path\":\"/t/a\"") && kept[0].contains("\"bytes\":7"));
+        assert!(kept[0].contains("\"path\":\"/t/a\"") && kept[0].contains("\"bytes\":9"));
         assert!(
             kept[0].contains("\"reason\":\"in_use_by_pid\""),
             "{}",
             kept[0]
         );
         assert!(!kept[0].contains("regenerable"));
+    }
+
+    /// #2882: loose files come first in a sweep's report, and once took all the events it may write.
+    #[tokio::test]
+    async fn loose_files_push_no_unique_work_out_of_what_a_sweep_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        std::fs::write(
+            dir.path().join("sweep-last.json"),
+            json!({ "daily": Utc::now().timestamp() }).to_string(),
+        )
+        .unwrap();
+        let mut sw = Sweeps::load(dir.path());
+        sw.job.start(async {
+            let most = crate::sweep::KEPT_EVENTS_MAX;
+            let small = (0..most).map(|i| (format!("/tmp/f{i}"), 5, Keep::plain("old").loose()));
+            // Not small, so each is a line of its own.
+            let large = (0..most).map(|i| {
+                let bytes = 20_000_000;
+                (format!("/tmp/l{i}"), bytes, Keep::plain("old").loose())
+            });
+            let work = ("/t/unpushed".into(), 1, Keep::work("unpushed"));
+            SweepDone {
+                kept: small.chain(large).chain([work]).collect(),
+                ..SweepDone::default()
+            }
+        });
+        for _ in 0..6000 {
+            if sw.job.finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let state = crate::state::State::default();
+        host.sweep_once(&mut sw, &BTreeMap::new(), &[], &BTreeMap::new(), &state)
+            .await;
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        let kept: Vec<&str> = spool.lines().filter(|l| l.contains("sweep.kept")).collect();
+        assert_eq!(kept.len(), crate::sweep::KEPT_EVENTS_MAX);
+        assert!(kept[0].contains("\"path\":\"/t/unpushed\""), "{}", kept[0]);
+        assert!(!spool.contains("/tmp/f"), "no small one by its name");
     }
 
     #[tokio::test]

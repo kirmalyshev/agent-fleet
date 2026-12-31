@@ -31,7 +31,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::event::{self, ActorKind, Known, Reject};
 use crate::flow;
 use crate::follow::{Refusal, file_id, follow_binary, restart_command, version_follows};
-use crate::state::{AskState, BOARD_TASK, State};
+use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
@@ -39,6 +39,8 @@ mod app;
 mod book;
 mod chats;
 mod commit;
+mod delta;
+mod differs;
 mod files;
 mod fonts;
 mod goals;
@@ -82,6 +84,8 @@ pub struct Hub {
     db: Option<PathBuf>,
     /// The presses of the goals page the hub remembers (#2191).
     goal_presses: goals::press::Presses,
+    /// `writers::STAGES_ON`; a test turns it on.
+    stages_on: bool,
     /// Completed picture uploads since start; with the names' hash, part of `/board`'s ETag.
     images_version: u64,
     /// The events in the log: counted when it opened and at each append, so that no request
@@ -91,8 +95,17 @@ pub struct Hub {
     board_start: String,
     /// What `look_at_own_host` last found: served beside the state, never stored.
     runs: Option<crate::state::HubRuns>,
+    /// What the host on this machine read of the work and the quota, and in which minute the hub
+    /// took it from the host's files (#2576).
+    rest_read: (u64, Option<crate::idle_work::page::Read>),
+    /// Behind a lock of its own: a board is built from a hub nobody changes.
+    rest_next: Mutex<crate::idle_work::page::Ranked>,
     /// The newest `/board` body of each mode: without all tasks, and with.
     board_cache: [Option<Built>; 2],
+    /// What changed on the board of each mode, for those who ask with `since`.
+    board_deltas: [Arc<Mutex<delta::Deltas>>; 2],
+    /// What was said of a page whose merged board was not the hub's.
+    differs: differs::Said,
     /// The `/board` requests kept until the board is another one.
     waiters: wait::Waiters,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
@@ -116,6 +129,8 @@ pub struct Hub {
     local: panes::Local,
     /// The other machines that offer their panes (#2500).
     remote: panes::Remote,
+    /// The pages that type into this machine's panes and gave their name (#2879).
+    pane_names: panes::PageNames,
     /// The hub's `pane-tokens` file, read at each connection.
     pane_tokens: Option<PathBuf>,
     /// The fleet instance this hub serves: its tmux server holds the panes it may show.
@@ -407,13 +422,18 @@ impl Hub {
             phones: None,
             fetchers: Default::default(),
             goal_presses: Default::default(),
+            stages_on: crate::writers::STAGES_ON,
             peers: Default::default(),
             book: Default::default(),
             images_version: 0,
             events,
             board_start: ulid::Ulid::new().to_string(),
             runs: None,
+            rest_read: (0, None),
+            rest_next: Default::default(),
             board_cache: [None, None],
+            board_deltas: Default::default(),
+            differs: Default::default(),
             committer: None,
             progress: Default::default(),
             waiters: wait::Waiters::default(),
@@ -429,6 +449,7 @@ impl Hub {
             tally_reads: 0,
             local: panes::Local::default(),
             remote: Default::default(),
+            pane_names: Default::default(),
             pane_tokens: None,
             instance: None,
             quiet_tells: false,
@@ -697,6 +718,12 @@ impl Hub {
         if let Some(why) = self.state.refuses_goal(&e.body) {
             return Err(Reject::Conflict(why));
         }
+        if let Some(why) = self
+            .state
+            .refuses_stages(self.stages_on, &e.clone().into_event())
+        {
+            return Err(Reject::Conflict(why));
+        }
         if let Some(why) = self.refuses_order(crate::writers::WRITERS_ON, &e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
@@ -705,12 +732,20 @@ impl Hub {
         if matches!(e.body, Known::SaidKept(_)) {
             return self.keep_said(e);
         }
-        if let Some(id) = self.refuses_note(&e)? {
+        let mut retry = self.refuses_note(&e)?;
+        // The correction it was made into is held to the same rules.
+        if let Some(id) = &retry
+            && self.marks_by_correcting(&mut e, id)?
+        {
+            retry = self.refuses_note(&e)?;
+        }
+        if let Some(id) = retry {
             return Ok(Accepted {
                 id,
                 duplicate: true,
             });
         }
+        self.keeps_from_now_on(&mut e);
         let raw_event = e.clone().into_event();
         if let Some(why) = self
             .state
@@ -821,6 +856,9 @@ impl Hub {
                 }
             }
             if let Some(why) = self.state.refuses_merge_yes(d) {
+                return Err(Reject::BadRequest(why));
+            }
+            if let Some(why) = self.state.refuses_builds(d) {
                 return Err(Reject::BadRequest(why));
             }
         }
@@ -1017,6 +1055,9 @@ impl Hub {
     }
 
     fn append(&mut self, e: event::Event) -> Result<Accepted, Reject> {
+        if self.stages_on && crate::state::stage_followed(&e) {
+            return self.append_all(vec![e]);
+        }
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
         if self.store.append(&e).map_err(internal)? {
             self.events += 1;
@@ -1135,6 +1176,68 @@ impl Hub {
         }
         Ok(None)
     }
+
+    /// #2584: a note said again with `--from-now-on`, where the one that stands has no such mark,
+    /// is no retry: it is written as a correction of that note, so the mark is not dropped. Also
+    /// where the command named a note to correct or change that no longer holds, or that note
+    /// itself. Where the one named to correct still holds beside it, nothing is written: marking
+    /// the other would leave both standing.
+    fn marks_by_correcting(
+        &self,
+        e: &mut event::Envelope<Known>,
+        retried: &str,
+    ) -> Result<bool, Reject> {
+        let Known::DecisionNoted(d) = &mut e.body else {
+            return Ok(false);
+        };
+        let book = self.book.read_or_retry().map_err(Reject::Conflict)?;
+        if d.standing != Some(true) {
+            return Ok(false);
+        }
+        if let Some(other) = &d.corrects
+            && other != retried
+            && book.holds(other)
+        {
+            return Err(Reject::Conflict(format!(
+                "{retried} already says these words and {other} still stands, so nothing is \
+                 written: word it so that it replaces {other}, or leave out --corrects to mark \
+                 {retried}"
+            )));
+        }
+        if book.entries.get(retried).and_then(|e| e.holds) == Some(true) {
+            return Ok(false);
+        }
+        if d.changes.as_deref() == Some(retried) {
+            d.changes = None;
+        }
+        d.corrects = Some(retried.into());
+        Ok(true)
+    }
+
+    /// #2584: a note that corrects or changes one that holds from now on holds so too, flag or
+    /// no flag: a forgotten one takes no standing word off the open list. And a correction of a
+    /// note that was never marked stays unmarked: a mended spelling takes nothing off that list,
+    /// while a change is a new word and keeps what its writer said of it.
+    fn keeps_from_now_on(&self, e: &mut event::Envelope<Known>) {
+        let Known::DecisionNoted(d) = &mut e.body else {
+            return;
+        };
+        let Ok(book) = self.book.read() else {
+            return;
+        };
+        let old = |id: &Option<String>| id.as_ref().and_then(|id| book.entries.get(id));
+        let held = |id| old(id).is_some_and(|e| e.holds == Some(true));
+        if held(&d.corrects) || held(&d.changes) {
+            d.standing = Some(true);
+        } else if d.standing == Some(false)
+            && let Some(was) = old(&d.corrects)
+            && was.holds.is_none()
+            && (d.changes.is_none() || d.changes == was.changes)
+        {
+            d.standing = None;
+        }
+    }
+
     /// The board's human channel: the operator answers an open Inbox question, or changes an
     /// answer already given — the asker gets a fresh `msg.sent` that says it replaces the old
     /// one. Appends the doorbell to the asker and `ask.answered` naming it in one transaction,
@@ -1289,7 +1392,9 @@ impl Hub {
             } else {
                 DONE_SHOWN
             };
-            finished.is_some_and(|at| now - at >= shown)
+            // A report that comes late is shown its own day.
+            let from = finished.map(|at| answered_at(id).map_or(at, |said| at.max(said)));
+            from.is_some_and(|at| now - at >= shown)
         };
         let sent: Vec<Value> = ids
             .into_iter()
@@ -1325,7 +1430,7 @@ impl Hub {
                     // An answer's line counts its age from the answer.
                     "since": answered_at(id).unwrap_or(since),
                     "state": state,
-                    "outcome": work.map(|w| self.state.outcome_of(w)),
+                    "outcome": work.map(|w| self.state.line_outcome(w)),
                     "answer": work.and_then(|w| match &w.phase {
                         crate::state::GivenPhase::Answered { words, .. } => Some(words),
                         crate::state::GivenPhase::Open => None,
@@ -1342,6 +1447,10 @@ impl Hub {
         let older = sent.split_off(sent.len().min(GIVEN_SHOWN));
         let mut given =
             json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos });
+        // Start new offers "Start without questions" only where goals are asked about at all.
+        if self.stages_on {
+            given["stages"] = json!(true);
+        }
         // Absent when there is nothing of a chat, so an older page sees what it saw.
         if !older.is_empty() {
             given["older"] = Value::Array(older);
@@ -1372,7 +1481,9 @@ impl Hub {
             self.state
                 .given_work
                 .iter()
-                .filter(|(id, w)| w.chat.is_none() && !mail.contains_key(id))
+                .filter(|(id, w)| {
+                    w.chat.is_none() && !w.waits_for_report() && !mail.contains_key(id)
+                })
                 .map(|(id, w)| (w.since, id)),
         );
         ids.sort_by(|a, b| b.cmp(a));
@@ -1932,15 +2043,41 @@ impl Hub {
 
     /// Appends `events` in one transaction and folds them: the log has all of them or none.
     fn append_all(&mut self, events: Vec<event::Event>) -> Result<Accepted, Reject> {
+        let asked = events.last().map(|e| e.id.clone());
+        let events = self.with_stage_follows(events);
         self.store
             .bulk(&events)
             .map_err(|e| Reject::Internal(e.to_string()))?;
         self.events += events.len() as u64;
         let mut last = Err(Reject::Internal("no event to write".into()));
         for e in events {
-            last = self.applied(e);
+            let asked = asked.as_ref() == Some(&e.id);
+            let accepted = self.applied(e);
+            if asked || accepted.is_err() {
+                last = accepted;
+            }
         }
         last
+    }
+
+    /// `events` with what the hub writes of its own for a goal's stages (#3035), each after the
+    /// one that causes it and in the same commit: every path that appends comes through here.
+    fn with_stage_follows(&self, events: Vec<event::Event>) -> Vec<event::Event> {
+        if !self.stages_on || !events.iter().any(crate::state::stage_followed) {
+            return events;
+        }
+        let mut after = self.state.clone();
+        let mut out = Vec::new();
+        for e in events {
+            let follows = after.stage_follows(&e);
+            after.apply(&e);
+            out.push(e);
+            for f in follows {
+                after.apply(&f);
+                out.push(f);
+            }
+        }
+        out
     }
 
     /// Saves the operator's answer without sending it (#1269): `send_due` sends it `HOLD` later,
@@ -2261,8 +2398,6 @@ const PRESS_TYPE: &str = "msg.sent";
 const GIVEN_SHOWN: usize = 3;
 /// How long a finished one stays listed (#1971).
 const DONE_SHOWN: chrono::Duration = chrono::Duration::minutes(10);
-/// How long an answered one does, unless cleared: it leaves no work behind to look at (#1902).
-const ANSWER_SHOWN: chrono::Duration = chrono::Duration::days(1);
 /// The store's note of the sent tasks the operator cleared from the list: a JSON list of ids.
 /// The hub's own, not an event: it changes nothing about the work.
 const DISMISSED: &str = "board.dismissed";
@@ -2973,6 +3108,12 @@ pub async fn serve(
         let operator = Scope::Shared(tokens.own.clone());
         phones::start(&shared, config, dir, operator);
     }
+    (shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pane_names
+        .ends)
+        .are_mine();
     let app = router_shared(shared.clone(), tokens);
     match exe {
         Ok(exe) => {
@@ -2994,7 +3135,13 @@ pub async fn serve(
                         .unwrap_or_else(|e| e.into_inner())
                         .waiters
                         .release();
-                    tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(200)));
+                    // Before the lock below, which each write into a pane asks for.
+                    let last_words = async {
+                        let wait = tokio::time::sleep(Duration::from_millis(200));
+                        tokio::join!(wait, crate::pane_keeper::last_word());
+                    };
+                    let runtime = tokio::runtime::Handle::current();
+                    tokio::task::block_in_place(|| runtime.block_on(last_words));
                     // Between requests: one that writes twice (an answer) is not cut in half.
                     let mut held = shared.lock().unwrap_or_else(|e| e.into_inner());
                     held.drain();
@@ -3157,6 +3304,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/kept", get(get_kept))
         .route("/tokens", get(get_tokens))
         .route("/board", get(get_board))
+        .route("/board/differs", differs::route())
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
@@ -3340,6 +3488,8 @@ struct Built {
 struct Board {
     etag: String,
     body: Bytes,
+    /// When it was built.
+    at: Instant,
     /// `None`: it is the board of now. Otherwise it was built before the last change, and the
     /// next build is due then.
     due: Option<Instant>,
@@ -3348,7 +3498,16 @@ struct Board {
 /// The board as it is now. With `every`, a body built less than that ago stands for now, so kept
 /// requests build no more often.
 fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Board, Reject> {
-    let scan_dirs = hub.lock().unwrap().open_inbox_image_dirs();
+    let now = chrono::Utc::now();
+    let minute = now.timestamp() as u64 / 60;
+    let (scan_dirs, rest_files) = {
+        let hub = hub.lock().unwrap();
+        let due = hub.rest_read.0 != minute;
+        let files = due.then(|| hub.local.data.clone()).flatten();
+        (hub.open_inbox_image_dirs(), files)
+    };
+    // The host's files are read as the images are: with nobody waiting for the hub meanwhile.
+    let rest = rest_files.map(|d| crate::idle_watch::kept_for_board(&d, now));
     let scanned: BTreeMap<String, Vec<String>> = scan_dirs
         .into_iter()
         .filter_map(|(id, dir)| {
@@ -3356,9 +3515,11 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
             (!names.is_empty()).then_some((id, names))
         })
         .collect();
-    let now = chrono::Utc::now();
-    let minute = now.timestamp() as u64 / 60;
     let mut hub = hub.lock().unwrap();
+    // Two requests may have read them in one minute, or one may come late: the newer stays.
+    if let Some(rest) = rest.filter(|_| hub.rest_read.0 < minute) {
+        hub.rest_read = (minute, rest);
+    }
     let open: BTreeSet<String> = hub
         .state
         .inbox()
@@ -3388,6 +3549,7 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
             return Ok(Board {
                 etag: built.etag.clone(),
                 body: built.body.clone(),
+                at: built.at,
                 due: due.filter(|_| !is_current),
             });
         }
@@ -3400,22 +3562,25 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
     body.extend_from_slice(&spliced);
     let etag = content_etag(&body);
     let body = Bytes::from(body);
+    let at = Instant::now();
     hub.board_cache[usize::from(all)] = Some(Built {
         key,
         etag: etag.clone(),
         body: body.clone(),
-        at: Instant::now(),
+        at,
     });
     Ok(Board {
         etag,
         body,
+        at,
         due: None,
     })
 }
 
 /// What the board shows: the state its views render, `doctor`'s findings, and which worktree
 /// each agent is in. `?wait=<seconds>` with the board's `ETag` is answered when there is another
-/// board, or with `304` when the time is over.
+/// board, or with `304` when the time is over. `?since=<ETag>` is answered with what changed since
+/// that board, where the hub can tell and it is less.
 async fn get_board(
     AxState(hub): AxState<Shared>,
     Query(q): Query<BoardQuery>,
@@ -3434,7 +3599,20 @@ async fn get_board(
             Err(r) => return reject(r),
         };
         if !if_none_match(&headers, &board.etag) {
-            break (board.etag, board.body);
+            break match &q.since {
+                Some(since) => {
+                    let deltas = hub.lock().unwrap().board_deltas[usize::from(all)].clone();
+                    let newest = delta::Newest {
+                        at: board.at,
+                        etag: board.etag,
+                        body: board.body,
+                    };
+                    let is_whole = q.whole.as_deref() == Some("1");
+                    // Off the hub's lock: nobody but those who ask so waits for it.
+                    deltas.lock().unwrap().answer(newest, since, is_whole)
+                }
+                None => (board.etag, board.body),
+            };
         }
         let Some((_, changes)) = kept.as_mut() else {
             return not_modified(&board.etag, holds);
@@ -3517,6 +3695,10 @@ fn content_etag(body: &[u8]) -> String {
 struct BoardQuery {
     all: Option<String>,
     wait: Option<u64>,
+    /// The `ETag` of the board the asker holds; empty: none yet, and it will ask for changes.
+    since: Option<String>,
+    /// `1`, with `since`: the changes and the whole board, both of one build, to compare.
+    whole: Option<String>,
 }
 
 pub(crate) const FNV_START: u64 = 0xcbf29ce484222325;
@@ -3649,6 +3831,13 @@ fn board_json(
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"heavy\":", &crate::broadcast::queues(s))?;
+    let rest = crate::idle_work::page::page(
+        s,
+        hub.rest_read.1.as_ref(),
+        &mut hub.rest_next.lock().unwrap(),
+        now,
+    );
+    put(&mut body, b",\"rest\":", &rest)?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
     put(&mut body, b",\"goals\":", &hub.goals_board(now))?;
@@ -3783,6 +3972,9 @@ struct TaskBody {
     text: String,
     /// The page's id of this press.
     press: String,
+    /// "Start without questions": a goal made from this text begins with none (#3035).
+    #[serde(default)]
+    without_questions: bool,
 }
 
 /// Refuses a scoped token on the board's human channel: it is a host's or an agent's, never the
@@ -3889,8 +4081,18 @@ async fn post_task(
     };
     let mut hub = hub.lock().unwrap();
     let now = chrono::Utc::now();
-    match operator_only(&scope).and_then(|()| hub.give_after(&b.text, &b.press, now, seen.as_ref()))
-    {
+    let given = operator_only(&scope).and_then(|()| {
+        if b.without_questions && !hub.stages_on {
+            return Err(Reject::Conflict("goals have no questions here yet".into()));
+        }
+        let a = hub.give_after(&b.text, &b.press, now, seen.as_ref())?;
+        // Under the same lock: no goal is made from the text in between.
+        if b.without_questions && !a.id.is_empty() && !hub.state.no_questions.contains(&a.id) {
+            hub.no_questions(&a.id, now)?;
+        }
+        Ok(a)
+    });
+    match given {
         Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate, "now": now })).into_response(),
         Err(r) => board_reject(r, now, json!({})),
     }
@@ -4453,10 +4655,48 @@ async fn read_tally<T: Send + 'static>(
     .await?
 }
 
-/// `GET /kept`: what disk sweeps kept (#1716), as the state holds it. A route of its own, so
-/// `/board` does not carry it to every tab.
+/// A kept path, and what the hub knows of who had it (#2918).
+#[derive(Serialize)]
+struct KeptOf<'a> {
+    #[serde(flatten)]
+    item: &'a crate::state::KeptItem,
+    /// The agent that last had the tree, under the name it has now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<&'a str>,
+    /// The name it had the tree under, where that is another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    was: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal: Option<KeptGoal<'a>>,
+}
+
+#[derive(Serialize)]
+struct KeptGoal<'a> {
+    id: &'a str,
+    text: &'a str,
+}
+
+/// `GET /kept`: what disk sweeps kept (#1716). A route of its own, so `/board` does not carry it
+/// to every tab.
 async fn get_kept(AxState(hub): AxState<Shared>) -> Response {
-    let kept = hub.lock().unwrap().state.sweep_kept.clone();
+    let hub = hub.lock().unwrap();
+    let state = &hub.state;
+    // Once, not once a path: every writer waits for this lock.
+    let trees = crate::state::HadTrees::of(state);
+    let kept: Vec<KeptOf> = (state.sweep_kept.iter())
+        .map(|item| {
+            let had = trees.last_in_tree(&item.host, &item.path);
+            let agent = had.map(|a| state.current(a));
+            KeptOf {
+                item,
+                agent,
+                was: had.filter(|a| agent != Some(*a)),
+                goal: agent
+                    .and_then(|a| trees.last_goal_of(a))
+                    .map(|(id, text)| KeptGoal { id, text }),
+            }
+        })
+        .collect();
     Json(kept).into_response()
 }
 
@@ -5588,6 +5828,7 @@ mod tests {
                 },
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: "the review".into(),
                     owner: owner.map(Into::into),
                     unblocks_when: None,
@@ -7298,6 +7539,137 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn kept_names_who_had_the_tree_under_the_name_it_has_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let mut hub = Hub::new(store).unwrap();
+        let by_host = |ty: &str, data: Value| {
+            let host = event::Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let body = serde_json::from_value::<Known>(json!({"type": ty, "data": data})).unwrap();
+            Envelope::new(host, "p", body).into_event()
+        };
+        for e in [
+            by_host(
+                "agent.up",
+                json!({"agent": "agent:h/s/up", "host": "h", "state": "working"}),
+            ),
+            by_host(
+                "agent.usage",
+                json!({"agent": "agent:h/s/up", "cwd": "/w/a"}),
+            ),
+            by_host(
+                "sweep.kept",
+                json!({"host": "h", "path": "/w/a", "reason": "dirty"}),
+            ),
+            by_host(
+                "sweep.kept",
+                json!({"host": "h", "path": "/w/b", "reason": "dirty"}),
+            ),
+            by_host(
+                "sweep.kept",
+                json!({"host": "h", "path": "/w/c", "reason": "dirty"}),
+            ),
+        ] {
+            hub.state.apply(&e);
+        }
+        hub.state.worktrees.insert(
+            crate::state::worktree_key("h", "/w/a"),
+            serde_json::from_value(json!({"since": "2026-03-02T10:00:00Z", "state": {
+                "host": "h", "path": "/w/a", "repo": "/w", "head": "a", "unpushed": 0,
+                "dirty": 0, "files": [], "last_commit": "2026-03-02T10:00:00Z"}}))
+            .unwrap(),
+        );
+        // One that was started into a tree and has since taken another name.
+        let mut asked = spawn_request();
+        (asked.agent, asked.host) = ("agent:h/s/old".into(), "h".into());
+        asked.worktree = Some("/w/b".into());
+        let spawn =
+            crate::state::Spawn::requested(asked, "you".into(), "p".into(), chrono::Utc::now());
+        hub.state.spawns.insert("s1".into(), spawn);
+        // An older start into a tree that somebody works in since: the later one had it.
+        let mut asked = spawn_request();
+        (asked.agent, asked.host) = ("agent:h/s/before".into(), "h".into());
+        asked.worktree = Some("/w/a".into());
+        let day_ago = chrono::Utc::now() - chrono::Duration::days(1);
+        let spawn = crate::state::Spawn::requested(asked, "you".into(), "p".into(), day_ago);
+        hub.state.spawns.insert("s0".into(), spawn);
+        // One task under a goal each, the second held under the name it had then.
+        let by_you = |n: u8, task: Option<&str>, ty: &str, data: Value| {
+            serde_json::from_value(json!({"id": format!("01J0000000000000000000001{n}"),
+                "v": 1, "ts": "2026-03-02T10:00:00Z",
+                "actor": {"kind": "human", "id": crate::event::BOARD_ACTOR},
+                "project": "p", "task": task, "type": ty, "data": data}))
+            .unwrap()
+        };
+        let mut n = 0;
+        for (goal, task, agent) in [
+            ("goal:one", "task:t1", "agent:h/s/up"),
+            ("goal:two", "task:t2", "agent:h/s/old"),
+        ] {
+            for (task, ty, data) in [
+                (
+                    None,
+                    "goal.created",
+                    json!({"goal": goal, "project": "p", "text": goal}),
+                ),
+                (Some(task), "task.created", json!({"title": "a task"})),
+                (Some(task), "task.assigned", json!({"agent": agent})),
+                (Some(task), "task.goal", json!({"goal": goal})),
+            ] {
+                n += 1;
+                hub.state.apply(&by_you(n, task, ty, data));
+            }
+        }
+        hub.state
+            .renamed
+            .insert("agent:h/s/old".into(), "agent:h/s/new".into());
+        let app = router(hub, "tok".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let kept: Value = reqwest::Client::new()
+            .get(format!("{base}/kept"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let of = |path: &str| {
+            (kept.as_array().unwrap().iter())
+                .find(|k| k["path"] == path)
+                .unwrap()
+                .clone()
+        };
+        let had = |path: &str| {
+            let k = of(path);
+            (
+                k["agent"].as_str().map(str::to_string),
+                k["was"].as_str().map(str::to_string),
+            )
+        };
+        assert_eq!(had("/w/a"), (Some("agent:h/s/up".into()), None));
+        assert_eq!(
+            had("/w/b"),
+            (Some("agent:h/s/new".into()), Some("agent:h/s/old".into()))
+        );
+        assert!(of("/w/c").get("agent").is_none(), "no record, no field");
+        assert_eq!(
+            of("/w/a")["goal"],
+            json!({"id": "goal:one", "text": "goal:one"})
+        );
+        assert_eq!(
+            of("/w/b")["goal"],
+            json!({"id": "goal:two", "text": "goal:two"})
+        );
+        assert!(of("/w/c").get("goal").is_none());
+    }
+
     /// #774: `/board` carries the first paint; a write must still show on the very next read.
     #[tokio::test]
     async fn a_write_is_on_the_board_one_poll_later() {
@@ -7404,7 +7776,7 @@ mod tests {
         }
     }
 
-    fn write_task(h: &mut Hub, task: &str, terminal_age: Option<chrono::Duration>) {
+    pub(super) fn write_task(h: &mut Hub, task: &str, terminal_age: Option<chrono::Duration>) {
         let now = chrono::Utc::now();
         let mut created = Envelope::new(
             agent("agent:h/s/a"),
@@ -7670,7 +8042,7 @@ mod tests {
     }
 
     /// A board server whose hub the test can still write to.
-    async fn kept_board_server() -> (Shared, String) {
+    pub(super) async fn kept_board_server() -> (Shared, String) {
         let shared: Shared = Arc::new(Mutex::new(hub()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -8074,6 +8446,7 @@ console.log("ok");
         h.state.blockers.insert(
             "blocker".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:p/open".into()),
                 what: "wait".into(),
                 owner: Some("agent:h/s/up".into()),
@@ -8091,6 +8464,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8156,6 +8530,7 @@ console.log("ok");
                 host: "h".into(),
                 resource: "sim".into(),
                 holder: Some(crate::state::Hold {
+                    agent: None,
                     pid: 4,
                     started: Some(now),
                     cwd: Some("/wt".into()),
@@ -8285,6 +8660,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8323,6 +8699,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 question: "who signs in?".into(),
                 options: vec!["done".into()],
                 recommendation: None,
@@ -8423,7 +8800,11 @@ console.log("ok");
             kind: ActorKind::Host,
             id: "host:h".into(),
         };
-        let card = Known::AskRaised(crate::leftovers::old::card("h", &[tree]));
+        let card = Known::AskRaised(crate::leftovers::old::card(
+            &crate::old_trees::About::Start,
+            "h",
+            &[tree],
+        ));
         let card = Envelope::new(host, "p", card);
         let ask = card.id.clone();
         let raw = serde_json::to_value(&card).unwrap();
@@ -8676,6 +9057,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -8730,6 +9112,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 passes,
                 merge_yes: None,
+                builds: None,
                 addressee: to.map(Into::into),
                 ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
             })
@@ -8799,6 +9182,7 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 passes,
                 merge_yes: None,
+                builds: None,
                 addressee: to.map(Into::into),
                 ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
             })
@@ -9150,6 +9534,44 @@ console.log("ok");
     }
 
     #[test]
+    fn with_the_switch_off_no_event_of_a_goals_stages_is_logged() {
+        let mut h = hub();
+        let data = [
+            ("goal.workflow", r#"{"goal":"goal:a","mode":"interview"}"#),
+            (
+                "goal.round_asked",
+                r#"{"goal":"goal:a","round":1,"questions":[]}"#,
+            ),
+            (
+                "goal.round_answered",
+                r#"{"goal":"goal:a","rest_as_recommended":true,"via":"board"}"#,
+            ),
+            (
+                "goal.summed_up",
+                r#"{"goal":"goal:a","means":"m","reached_when":"r","form":"f","not_wanted":"n","risks":"k"}"#,
+            ),
+            ("goal.understood", r#"{"goal":"goal:a"}"#),
+            ("goal.stage", r#"{"goal":"goal:a","stage":"design"}"#),
+            ("goal.paused", r#"{"goal":"goal:a","why":"w","ends":"e"}"#),
+            ("goal.resumed", r#"{"goal":"goal:a"}"#),
+            ("goal.no_questions", r#"{"start":"x"}"#),
+        ];
+        for (name, data) in data {
+            let data: Value = serde_json::from_str(data).unwrap();
+            let k: Known =
+                serde_json::from_value(serde_json::json!({"type": name, "data": data})).unwrap();
+            let e = Envelope::new(agent("agent:h/s/x"), "p", k).re("y");
+            let raw = serde_json::to_value(&e).unwrap();
+            let why = h.state.refuses_stages(false, &e.into_event());
+            assert!(why.is_some_and(|w| w.contains("does not write")), "{name}");
+            // And through the door every writer comes by, unless the writer's kind stops it
+            // first.
+            let got = h.submit_as(&raw, &Scope::Shared(Arc::default()));
+            assert!(got.is_err(), "{name}");
+        }
+    }
+
+    #[test]
     fn with_the_switch_off_every_order_of_projects_is_taken() {
         let h = hub();
         let body = Known::ProjectOrdered(event::ProjectOrdered {
@@ -9203,6 +9625,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -9245,6 +9668,7 @@ console.log("ok");
                         addressee: None,
                         passes: vec![],
                         merge_yes: None,
+                        builds: None,
                         note_options: vec![],
                         not_urgent: false,
                         rule: None,
@@ -9322,6 +9746,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -10340,6 +10765,51 @@ console.log("ok");
         }
     }
 
+    /// #3035: "Start without questions" goes in with the text; refused while goals are not asked about.
+    #[tokio::test]
+    async fn a_task_sent_without_questions_is_remembered() {
+        let shared: Shared = Arc::new(Mutex::new(hub()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let tokens = Tokens::load("tok".into(), std::path::Path::new("/nonexistent")).unwrap();
+        let app = router_shared(shared.clone(), tokens);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        {
+            let mut h = shared.lock().unwrap();
+            let role = declares("agent:h/s/root", Level::RootCoordinator, None);
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        }
+        presence(
+            &mut shared.lock().unwrap(),
+            "agent:h/s/root",
+            Some(AgentState::Idle),
+        );
+        let post = async |press: &str| {
+            reqwest::Client::new()
+                .post(format!("{base}/board/task"))
+                .bearer_auth("tok")
+                .json(&json!({ "text": "Gifts", "press": press, "without_questions": true }))
+                .send()
+                .await
+                .unwrap()
+        };
+        assert_eq!(post("p1").await.status(), StatusCode::CONFLICT);
+        assert!(shared.lock().unwrap().state.no_questions.is_empty());
+        shared.lock().unwrap().stages_on = true;
+        let said: Value = post("p1").await.json().await.unwrap();
+        let id = said["id"].as_str().unwrap().to_string();
+        assert!(
+            shared.lock().unwrap().state.no_questions.contains(&id),
+            "{said}"
+        );
+        assert_eq!(post("p1").await.status(), StatusCode::OK);
+        let log = shared.lock().unwrap().store.all().unwrap();
+        let written = log
+            .iter()
+            .filter(|e| serde_json::to_value(e).unwrap()["type"] == "goal.no_questions");
+        assert_eq!(written.count(), 1, "the same press again writes nothing");
+    }
+
     /// #1496: the board's task field over HTTP: who gets it, one press once, what it refuses,
     /// and what the board says became of it.
     #[tokio::test]
@@ -11018,7 +11488,7 @@ console.log("ok");
             (&row(&h)["agent"], &row(&h)["waits"]),
             (&Value::Null, &Value::Null)
         );
-        let text = "Set up cleanup for o/shop on h: start one agent";
+        let text = "Set up o/shop for the fleet on h: start one agent";
         h.give(text, "p1", t0).unwrap();
         // A second browser's press while the first is open.
         let again = h.give(text, "q1", t0 + secs(1));
@@ -11119,7 +11589,7 @@ console.log("ok");
             );
             h.submit(&serde_json::to_value(e).unwrap())
         };
-        let long = "x".repeat(crate::state::MAX_ANSWER + 1);
+        let long = "x".repeat(crate::state::MAX_REPORT + 1);
         for (from, kind, reference, text) in [
             ("agent:h/s/a", "DONE", "press:p1", "no"),
             (root, "INFO", "press:p1", "no"),
@@ -11146,26 +11616,128 @@ console.log("ok");
         let at = |after| h.given(chrono::Utc::now() + after)["sent"].clone();
         assert_eq!(at(DONE_SHOWN)[0]["answer"], json!("Already there."));
         assert_eq!(at(ANSWER_SHOWN), json!([]));
+    }
 
-        // One an agent has taken on ends by that agent's work, not by an answer.
-        h.give("do it", "p2", t0).unwrap();
-        presence(&mut h, "agent:h/s/a", Some(AgentState::Idle));
-        let go = Envelope::new(
-            agent(root),
-            "s",
-            Known::MsgSent(event::MsgSent {
-                to: "agent:h/s/a".into(),
-                kind: "GO".into(),
-                reference: "press:p2".into(),
-                text: "do it".into(),
+    /// #2884: a chat's early report turns Failed with its own task, and with no later one.
+    #[test]
+    fn a_reported_chat_line_follows_its_own_tasks_alone() {
+        for own_fails in [true, false] {
+            let mut h = hub();
+            let root = "agent:h/s/root";
+            let a = "agent:h/s/a";
+            let chat = "agent:h/chat/1a2b";
+            let role = declares(root, Level::RootCoordinator, None);
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+            presence(&mut h, root, Some(AgentState::Idle));
+            presence(&mut h, a, Some(AgentState::Idle));
+            let tell = |h: &mut Hub, from: &str, to: &str, kind: &str, reference: &str| {
+                let body = Known::MsgSent(event::MsgSent {
+                    to: to.into(),
+                    kind: kind.into(),
+                    reference: reference.into(),
+                    text: "do it".into(),
+                    closes: Vec::new(),
+                    group: None,
+                    answer_by: None,
+                });
+                let e = Envelope::new(agent(from), "s", body);
+                let id = e.id.clone();
+                h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+                id
+            };
+            let assign = |h: &mut Hub, task: &str| {
+                let body = Known::TaskAssigned(event::TaskAssigned {
+                    agent: a.into(),
+                    lead: None,
+                    expect: None,
+                });
+                let e = Envelope::new(agent(a), "s", body).task(task);
+                let id = e.id.clone();
+                h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+                id
+            };
+            let end = |h: &mut Hub, task: &str, attempt: &str, state| {
+                let body = Known::TaskState(event::TaskStateChanged {
+                    state,
+                    reason: None,
+                });
+                let e = Envelope::new(agent(a), "s", body).task(task).re(attempt);
+                h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+            };
+            let task = tell(&mut h, chat, event::COORDINATOR, BOARD_TASK, "chat:1a2b");
+            tell(&mut h, root, a, "GO", &task);
+            let own = assign(&mut h, "task:o/r#1");
+            tell(&mut h, root, event::BOARD_ACTOR, "DONE", &task);
+            let later = assign(&mut h, "task:o/r#2");
+            let word =
+                |h: &Hub| h.given(chrono::Utc::now())["chats"]["tasks"][0]["outcome"].clone();
+            assert_eq!(word(&h), "answered");
+            let (own_end, later_end) = match own_fails {
+                true => (event::TaskState::Failed, event::TaskState::Completed),
+                false => (event::TaskState::Completed, event::TaskState::Failed),
+            };
+            end(&mut h, "task:o/r#1", &own, own_end);
+            end(&mut h, "task:o/r#2", &later, later_end);
+            assert_eq!(word(&h), if own_fails { "failed" } else { "answered" });
+        }
+    }
+
+    /// #2884: the coordinator passes a board task on, the work ends, and it reports the result.
+    #[test]
+    fn a_board_task_takes_a_report_after_its_work_ended() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let a = "agent:h/s/a";
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        presence(&mut h, a, Some(AgentState::Idle));
+        h.give("do it", "p1", chrono::Utc::now()).unwrap();
+        let tell = |to: &str, kind: &str, text: &str| {
+            let body = Known::MsgSent(event::MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: "press:p1".into(),
+                text: text.into(),
                 closes: Vec::new(),
                 group: None,
                 answer_by: None,
-            }),
+            });
+            serde_json::to_value(Envelope::new(agent(root), "s", body)).unwrap()
+        };
+        h.submit(&tell(a, "GO", "do it")).unwrap();
+        let assigned = Known::TaskAssigned(event::TaskAssigned {
+            agent: a.into(),
+            lead: None,
+            expect: None,
+        });
+        let assigned = Envelope::new(agent(a), "s", assigned).task("task:o/r#1");
+        let attempt = assigned.id.clone();
+        h.submit(&serde_json::to_value(assigned).unwrap()).unwrap();
+        let done = Known::TaskState(event::TaskStateChanged {
+            state: event::TaskState::Completed,
+            reason: None,
+        });
+        let done = Envelope::new(agent(a), "s", done)
+            .task("task:o/r#1")
+            .re(&attempt);
+        h.submit(&serde_json::to_value(done).unwrap()).unwrap();
+        assert_eq!(h.given(chrono::Utc::now())["sent"][0]["outcome"], "done");
+        // An hour later the line has left; the report brings it back for its day.
+        let at = |h: &Hub, after| h.given(chrono::Utc::now() + after)["sent"].clone();
+        let id = h.state.given_work.keys().next().unwrap().clone();
+        let an_hour = chrono::Duration::hours(1);
+        h.state.given_work.get_mut(&id).unwrap().finished_at =
+            Some(chrono::Utc::now() - an_hour * 48);
+        assert_eq!(at(&h, chrono::Duration::zero()), json!([]));
+        h.submit(&tell(event::BOARD_ACTOR, "DONE", "Done, as asked."))
+            .unwrap();
+        let line = at(&h, ANSWER_SHOWN - an_hour)[0].clone();
+        assert_eq!(
+            (&line["outcome"], &line["answer"]),
+            (&json!("done"), &json!("Done, as asked."))
         );
-        h.submit(&serde_json::to_value(go).unwrap()).unwrap();
-        let taken = tell(&mut h, root, "DONE", "press:p2", "No need.");
-        assert!(matches!(taken, Err(Reject::Conflict(_))), "{taken:?}");
+        assert_eq!(at(&h, ANSWER_SHOWN), json!([]));
     }
 
     /// #1902: an answered ask waits no more: the row offers again, and a second ask is taken.
@@ -11572,6 +12144,85 @@ console.log("ok");
         ));
     }
 
+    /// #3126: a [`serve`] of a test, with a folder and a runtime of its own. `abort` on its task
+    /// reaches neither what it spawned nor its threads, and one that opened the log while the
+    /// folder went left a file in it. So the end is that of the runtime, and then of all that has
+    /// the log open.
+    struct OwnHub {
+        task: Option<tokio::task::JoinHandle<Result<()>>>,
+        runtime: Option<tokio::runtime::Runtime>,
+        dir: tempfile::TempDir,
+    }
+
+    impl OwnHub {
+        /// `hub_file`: whether it writes `hub` in its folder.
+        fn start(
+            dir: tempfile::TempDir,
+            listen: Vec<SocketAddr>,
+            hub_file: bool,
+            token: String,
+            phones: Option<crate::fleet_config::PhonesConfig>,
+        ) -> OwnHub {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let (db, file) = (dir.path().join("h.db"), dir.path().join("hub"));
+            let task = runtime.spawn(async move {
+                serve(
+                    &listen,
+                    &db,
+                    hub_file.then_some(file.as_path()),
+                    Tokens::new(token),
+                    Default::default(),
+                    "h".into(),
+                    "i".into(),
+                    phones,
+                )
+                .await
+            });
+            OwnHub {
+                task: Some(task),
+                runtime: Some(runtime),
+                dir,
+            }
+        }
+
+        /// What it returned, when it has ended.
+        async fn ended(&mut self) -> Option<String> {
+            let task = self.task.take_if(|t| t.is_finished())?;
+            Some(format!("{:?}", task.await))
+        }
+    }
+
+    impl Drop for OwnHub {
+        fn drop(&mut self) {
+            if let Some(runtime) = self.runtime.take() {
+                runtime.shutdown_background();
+            }
+            // SQLite takes a log out of WAL only when no other connection has it open.
+            let log = rusqlite::Connection::open(self.dir.path().join("h.db")).unwrap();
+            let alone = || {
+                log.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0))
+                    .is_ok_and(|mode| mode == "delete")
+            };
+            log.busy_timeout(Duration::ZERO).unwrap();
+            let since = std::time::Instant::now();
+            while !alone() {
+                if since.elapsed() > Duration::from_secs(20) {
+                    // A panic in a panic would hide the first.
+                    assert!(
+                        std::thread::panicking(),
+                        "the hub ended and keeps its log open"
+                    );
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_unbindable_address_beside_loopback_does_not_stop_the_hub() {
         let dir = tempfile::tempdir().unwrap();
@@ -11581,20 +12232,7 @@ console.log("ok");
             .iter()
             .map(|a| a.parse().unwrap())
             .collect();
-        let (db, hf) = (dir.path().join("h.db"), hub_file.clone());
-        let task = tokio::spawn(async move {
-            serve(
-                &addrs,
-                &db,
-                Some(&hf),
-                Tokens::new("t".into()),
-                Default::default(),
-                "h".into(),
-                "i".into(),
-                None,
-            )
-            .await
-        });
+        let mut hub = OwnHub::start(dir, addrs, true, "t".into(), None);
         for _ in 0..100 {
             if std::fs::read_to_string(&hub_file).is_ok_and(|s| s.ends_with('\n')) {
                 break;
@@ -11603,8 +12241,7 @@ console.log("ok");
         }
         let url = std::fs::read_to_string(&hub_file).unwrap();
         assert!(url.starts_with("http://127.0.0.1:"), "{url}");
-        assert!(!task.is_finished(), "hub exited: {:?}", task.await);
-        task.abort();
+        assert_eq!(hub.ended().await, None, "hub exited");
     }
 
     /// #2780: who has the file open while a hub starts reads the old address whole: the new one
@@ -11614,7 +12251,7 @@ console.log("ok");
         use std::io::Read;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let (db, file) = (dir.path().join("h.db"), dir.path().join("hub"));
+        let file = dir.path().join("hub");
         let old = "http://127.0.0.1:1\n";
         std::fs::write(&file, old).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -11622,20 +12259,8 @@ console.log("ok");
         std::fs::write(dir.path().join("hub.tmp"), "http://127.0.0.1:2 and more\n").unwrap();
         let mut reader = std::fs::File::open(&file).unwrap();
 
-        let at = file.clone();
-        let task = tokio::spawn(async move {
-            serve(
-                &["127.0.0.1:0".parse().unwrap()],
-                &db,
-                Some(&at),
-                Tokens::new("t".into()),
-                Default::default(),
-                "h".into(),
-                "i".into(),
-                None,
-            )
-            .await
-        });
+        let listen = vec!["127.0.0.1:0".parse().unwrap()];
+        let mut hub = OwnHub::start(dir, listen, true, "t".into(), None);
         let now = || std::fs::read_to_string(&file).unwrap();
         for _ in 0..500 {
             if now() != old && now().ends_with('\n') {
@@ -11644,8 +12269,7 @@ console.log("ok");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let new = now();
-        assert!(!task.is_finished(), "hub exited: {:?}", task.await);
-        task.abort();
+        assert_eq!(hub.ended().await, None, "hub exited");
         assert!(new != old && new.starts_with("http://127.0.0.1:"), "{new}");
         assert_eq!(new.lines().count(), 1, "{new}");
         let mut read = String::new();
@@ -11653,7 +12277,7 @@ console.log("ok");
         assert_eq!(read, old, "the open file was written over");
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
-        assert!(!dir.path().join("hub.tmp").exists());
+        assert!(!hub.dir.path().join("hub.tmp").exists());
     }
 
     #[test]
@@ -11741,6 +12365,21 @@ console.log("ok");
             "{link}"
         );
         assert!(link.ends_with("&name=desk"), "{link}");
+        // The squares the page draws (#3175): a square of them, with a finder in its first corner.
+        let qr: Vec<&str> = made["qr"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert!(
+            qr.len() >= 21 && qr.iter().all(|r| r.len() == qr.len()),
+            "{qr:?}"
+        );
+        assert!(
+            qr[0].starts_with("11111110") && qr[0].ends_with("01111111"),
+            "{qr:?}"
+        );
         let (_, listed) = ask("devices", Some("shared")).await;
         assert_eq!(listed["devices"][0]["name"], "pocket", "{listed}");
         assert!(listed["devices"][0].get("key").is_none(), "{listed}");
@@ -11782,35 +12421,19 @@ console.log("ok");
             address: None,
             name: None,
         });
-        let (db, hub_file) = (dir.path().join("h.db"), dir.path().join("hub"));
         // This hub's own, so that no other test's hub on the port is taken for it.
         let token = dir.path().display().to_string();
-        let tokens = Tokens::new(token.clone());
-        let task = tokio::spawn(async move {
-            serve(
-                &[board],
-                &db,
-                own_db.then_some(hub_file.as_path()),
-                tokens,
-                Default::default(),
-                "h".into(),
-                "i".into(),
-                phones,
-            )
-            .await
-        });
+        let mut hub = OwnHub::start(dir, vec![board], own_db, token.clone(), phones);
         let state = reqwest::Client::new()
             .get(format!("http://{board}/state"))
             .bearer_auth(token);
         for _ in 0..500 {
-            if task.is_finished() {
-                return Err(format!("{:?}", task.await));
+            if let Some(why) = hub.ended().await {
+                return Err(why);
             }
             let ours = state.try_clone().unwrap().send().await;
             if ours.is_ok_and(|r| r.status().is_success()) {
-                let opened = dir.path().join("phone-key").exists();
-                task.abort();
-                return Ok(opened);
+                return Ok(hub.dir.path().join("phone-key").exists());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -11988,6 +12611,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -12024,6 +12648,7 @@ console.log("ok");
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

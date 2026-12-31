@@ -761,6 +761,7 @@ impl Host {
         .await;
         let Some(issue) = issue else { return };
         let b = Known::BlockerRaised(BlockerRaised {
+            agent: None,
             what: format!(
                 "retire of {wt} not done: {}",
                 crate::cmdline::tail(&format!("{e:#}"))
@@ -1327,6 +1328,11 @@ impl Host {
             })
             .is_some_and(|m| cx.state.reviewer_record(m))
             || in_reviewed;
+        let own = crate::retire::script_of(cfg.as_ref(), Path::new(repo));
+        let of = slug.as_deref().unwrap_or_default();
+        let (script, unhooked) =
+            crate::retire::judged_by(own, &self.containers, cx.state, who.as_deref(), of, tree)
+                .await;
         let decide_cmd = format!("agent-fleet retire --worktree {t}");
         // The tree's owner's claude leftovers (#443): the profile its spawn record names.
         let transcripts = cfg.as_ref().map_or_else(Vec::new, |c| {
@@ -1341,7 +1347,8 @@ impl Host {
         });
         let plan = crate::retire::Plan {
             checkout: Path::new(repo),
-            script: crate::retire::script_of(cfg.as_ref(), Path::new(repo)),
+            script,
+            unhooked,
             base: &base,
             patches: &patches,
             decide_cmd: &decide_cmd,
@@ -1880,6 +1887,7 @@ impl Host {
         ) {
             return;
         }
+        self.containers.begin();
         let mut cx = self.dead_scan(&state).await;
         // A spawn's own tree is its own retire's, never an extra's.
         let spawned: HashSet<String> = state
@@ -5206,6 +5214,67 @@ mod tests {
             host.reap_extras(&mut rep, &attr, &BTreeSet::new(), dv)
                 .await;
             assert_eq!(wt.exists(), !spoil.is_empty(), "{spoil}: {rep:?}");
+        }
+    }
+
+    /// #2882: the sweep takes such a tree past the retire hook of the clone it stands in, which
+    /// refuses it; that hook still judges the clone's own pull requests.
+    #[tokio::test]
+    async fn the_sweep_does_not_ask_the_hook_of_the_clone_a_foreign_tree_stands_in() {
+        use crate::retire::{containers::tests as docker, reviewed::tests::elsewhere};
+        for (case, asked, goes) in [
+            ("reviewed elsewhere", false, true),
+            ("the clone's own pull request", true, false),
+            ("a running container", false, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+            host.dead_probe
+                .set(crate::sweep::holders_only_probe)
+                .unwrap();
+            let dv = "agent:h/s/dv";
+            let (co, wt) = repo_tree(&root, "review");
+            let slug = match case {
+                "the clone's own pull request" => "o/r",
+                _ => "other/lib",
+            };
+            let why = elsewhere(&root, &wt, slug);
+            crate::spawn::tests::refusing_hook(&co, &root);
+            let request = serde_json::json!({
+                "name": "rv", "agent": "agent:h/s/rv", "host": "h", "session": "s", "repo": "o/r",
+                "branch": "rv", "profile": "y", "brief": "b", "why": why,
+            });
+            let by = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let request = serde_json::from_value(request).unwrap();
+            let request = Envelope::new(by, "p", Known::SpawnRequested(request));
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&request.into_event())
+                .unwrap();
+            if case == "a running container" {
+                let line = docker::container("db-1", "running", &wt.to_string_lossy(), "");
+                docker::fake(&root, &[line]);
+            }
+            crate::sweep::mark(&wt.to_string_lossy(), dv);
+            let trees = BTreeSet::from([wt.to_string_lossy().into_owned()]);
+            let attr = crate::sweep::Attribution::from([(dv.to_string(), trees)]);
+            let mut rep = crate::sweep::Report::default();
+            host.reap_extras(&mut rep, &attr, &BTreeSet::new(), dv)
+                .await;
+            assert_eq!(root.join("hook-ran").exists(), asked, "{case}: {rep:?}");
+            assert_eq!(!wt.exists(), goes, "{case}: {rep:?}");
+            let said = format!("{rep:?}");
+            let says = match case {
+                "reviewed elsewhere" => "may remain",
+                "a running container" => "docker stop db-1",
+                _ => "no merged PR names this HEAD",
+            };
+            assert!(said.contains(says), "{case}: {said}");
         }
     }
 

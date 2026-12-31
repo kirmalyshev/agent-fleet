@@ -108,6 +108,26 @@ impl State {
         })
     }
 
+    /// A CHANGES, FIX or REVIEW told to `to`, by anybody: leads ask for changes under each. It
+    /// stands against each open pull request `to` said READY on, until it says READY again
+    /// (#3185). Which one was meant is not read, nor whether a REVIEW only said yes.
+    pub(super) fn note_changes_told(&mut self, to: &str, kind: &str, at: DateTime<Utc>) {
+        use crate::event::TellKind;
+        if !matches!(
+            TellKind::parse(kind),
+            TellKind::Changes | TellKind::Fix | TellKind::Review
+        ) {
+            return;
+        }
+        for pr in self.prs.values_mut() {
+            if let crate::pr_lifecycle::PrLifecycle::Open(open) = pr
+                && let Some(ready) = open.ready.as_mut().filter(|r| r.worker == to)
+            {
+                ready.told = Some(crate::pr_lifecycle::ToldSince::Changes(at));
+            }
+        }
+    }
+
     /// The open lifecycle of `<repo>#<pr>`, absent before its first lifecycle event and after
     /// `merge.done` ends it.
     pub fn open_pr(&self, repo: &str, pr: u64) -> Option<&crate::pr_lifecycle::OpenPr> {
@@ -812,6 +832,25 @@ impl State {
                 .iter()
                 .chain(&open.lead_authors)
                 .any(|author| self.chain(author).contains(&by))
+    }
+
+    /// What lifts `by`'s open CHANGES on `open` (the PR `key`), in words that name only what the
+    /// fold accepts: a writer who is gone gives no verdict any more (#2830).
+    pub fn how_lifted(&self, open: &crate::pr_lifecycle::OpenPr, by: &str, key: &str) -> String {
+        let ready = format!("runs `agent-fleet verdict {key} READY <sha>`");
+        let up = self.agents.contains_key(by) || self.is_root(by);
+        match (self.holds(open, by), up) {
+            (false, true) => format!("answer it, then {by} {ready}"),
+            (false, false) => format!(
+                "{by} is gone: start a new reviewer with `agent-fleet spawn <owner/repo> --reviews {key}`, or push a new head"
+            ),
+            (true, true) => {
+                format!("answer it, then {by} or the root {ready}; nobody else lifts it")
+            }
+            (true, false) => {
+                format!("{by} is gone: the root {ready}, or push a new head; nobody else lifts it")
+            }
+        }
     }
 
     /// The writers of `<repo>#<pr>`'s open CHANGES that are holds (`holds`) against `writer`:

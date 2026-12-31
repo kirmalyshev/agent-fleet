@@ -29,8 +29,6 @@ const pieces = (text: string, type: 'code' | 'supporting', whole = WHOLE) =>
   ));
 
 export const Words = ({children, whole}: {children: string; whole?: number}) => <Text type="code" wordBreak="break-word">{pieces(children, 'code', whole)}</Text>;
-/** `Dim`, for a line that carries names. */
-export const DimWords = ({children}: {children: string}) => <Text type="supporting" color="secondary" wordBreak="break-word">{pieces(children, 'supporting')}</Text>;
 export const Plain = ({children}: {children: ReactNode}) => <Text type="supporting" hasTabularNumbers>{children}</Text>;
 export const Dim = ({children}: {children: ReactNode}) => <Text type="supporting" color="secondary" wordBreak="break-word">{children}</Text>;
 

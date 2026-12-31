@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_fleet_phone::{
-    Failure, ForwardError, Forwarder, Hubs, PairError, PairLink, VaultError, platform_entry,
+    Failure, ForwardError, Forwarder, Hubs, PairError, PairLink, VaultError, Watch, platform_entry,
     platform_start_over,
 };
 use serde::Serialize;
@@ -44,7 +44,8 @@ const MAY_LOSE: &str = "This page did not answer. Unsent words on it may be lost
 /// A press on the strip is being looked into: the next one is not heard.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// How long a row of the list waits for its hub.
+/// How long a row of the list waits for its hub, each time it is asked: one that refuses is asked
+/// again before it is believed.
 const ANSWERS: Duration = Duration::from_secs(3);
 /// The clearing of the web view's data is not waited for by the system's own call: this long at
 /// least, and then until no launch cookie is left.
@@ -195,13 +196,14 @@ async fn pair(app: State<'_, App>, link: String, device: String) -> Result<HubVi
 }
 
 /// Whether the hub `id` answers, for its row in the list: `ok`, `refused`, or `away` when it has
-/// not answered in three seconds. The app's own connection: no web view, cookie or forwarder.
+/// not answered in three seconds. One refusal alone is not believed. The app's own connection: no
+/// web view, cookie or forwarder.
 #[tauri::command]
 async fn check(app: State<'_, App>, id: String) -> Result<&'static str, Trouble> {
     let hubs = hubs_of(&app)?;
-    let answer = match tokio::time::timeout(ANSWERS, hubs.probe(&id)).await {
-        Ok(Ok(Some(Ok(())))) => "ok",
-        Ok(Ok(Some(Err(agent_fleet_phone::Failure::Refused)))) => "refused",
+    let answer = match hubs.probe_within(&id, ANSWERS).await {
+        Ok(Some(Ok(()))) => "ok",
+        Ok(Some(Err(Failure::Refused))) => "refused",
         _ => "away",
     };
     // Nothing of a refused hub's kept board can be sent: it is not kept, nor asked about.
@@ -226,7 +228,7 @@ async fn back<R: Runtime>(
     app: State<'_, App>,
     id: String,
 ) -> Result<&'static str, Trouble> {
-    let turn = lock(&app.way).ask();
+    let turn = lock(&app.way).ask("the way back");
     let open = app.open.lock().await;
     let Some(open) = open.as_ref().filter(|open| open.id == id) else {
         return Ok("no");
@@ -241,7 +243,7 @@ async fn back<R: Runtime>(
     let gone = Url::parse(&at).ok().map(|at| window.navigate(at));
     if !matches!(gone, Some(Ok(()))) {
         let mut way = lock(&app.way);
-        way.leave(None);
+        way.leave(None, "a way back that did not load");
         return Err(Trouble::new("other", "the board did not open"));
     }
     show_hub(&window, open.name.as_deref());
@@ -249,10 +251,14 @@ async fn back<R: Runtime>(
     tauri::async_runtime::spawn(async move {
         let looked = hubs.probe(&id).await;
         if let Ok(Some(seen)) = &looked {
-            told(&format!("late: the hub was looked at: {seen:?}"));
+            told(&format!(
+                "late: visit {turn}, the hub was looked at: {seen:?}"
+            ));
         }
         match looked {
-            Ok(Some(Err(agent_fleet_phone::Failure::Refused))) => refused_late(&app, turn, &id),
+            Ok(Some(Err(agent_fleet_phone::Failure::Refused))) => {
+                refused_late(&app, turn, &id, "a late refusal")
+            }
             // Any other failure is "away", as on the hub's row: a hub on its way down takes the
             // connection and drops it, which reads as another hub's.
             Ok(Some(Err(_))) => away_late(&app, turn, &id, at).await,
@@ -263,14 +269,30 @@ async fn back<R: Runtime>(
 }
 
 /// The hub refuses the phone: off its board, whose every request is refused, to the app's page,
-/// which says it. Nothing of that board can be sent any more, so it is not kept.
-fn refused_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str) {
-    if go_home_if(app, &format!("open={id}"), Some((turn, None))) {
+/// which says it and tries again. Nothing of that board can be sent any more, so it is not kept.
+fn refused_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str, by: &'static str) {
+    if go_home_if(app, &format!("open={id}"), Some((turn, None)), by) {
         lock(&app.state::<App>().way).release();
-        told("late refusal: went to the app's page");
-    } else {
-        told("late refusal: that visit of the board is over");
+        told(&format!("{by}: went to the app's page"));
     }
+}
+
+/// Leaves the board of the hub `id` when the hub refuses one of its requests: its page would ask
+/// for a token, and the hub reads none from a phone. Only the visit in which the request began is
+/// left; the page itself has no part in it.
+fn watch_refusals<R: Runtime>(app: &AppHandle<R>, id: &str) -> Watch {
+    let (app, id) = (app.clone(), id.to_owned());
+    Box::new(move || {
+        let up = lock(&app.state::<App>().way).up();
+        let (app, id) = (app.clone(), id.clone());
+        Box::new(move || {
+            let Some(turn) = up else { return };
+            // Not on the forwarder's own task, which ends with the forwarder.
+            tauri::async_runtime::spawn(async move {
+                refused_late(&app, turn, &id, "a refused request");
+            });
+        })
+    })
 }
 
 /// The hub does not answer: off its board to the waiting screen, the board kept at `at`. Not over
@@ -295,15 +317,59 @@ async fn away_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str, at: Str
             }
             let state = app.state::<App>();
             if !lock(&state.way).still_up(turn) {
-                return told("late away: that visit of the board is over");
+                return told(&format!("late away: visit {turn} of the board is over"));
             }
             *lock(&state.unsent) = all;
         }
     }
-    if go_home_if(app, &format!("wait={id}"), Some((turn, Some(at)))) {
+    if go_home_if(
+        app,
+        &format!("wait={id}"),
+        Some((turn, Some(at))),
+        "a hub found away",
+    ) {
         told("late away: went to the waiting screen");
-    } else {
-        told("late away: that visit of the board is over");
+    }
+}
+
+/// A page came where the board should be. The forwarder's bare word that the hub is away is no
+/// board: to the waiting screen, whichever load brought it and whatever became of the look at the
+/// hub. The page is only asked; it can send the app nowhere.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+async fn away_if_bare<R: Runtime>(app: AppHandle<R>, at: String) {
+    let state = app.state::<App>();
+    let up = lock(&state.way).up();
+    let Some(turn) = up else {
+        return told("page: not looked at, no visit of the board is up");
+    };
+    let shown = lock(&state.shown).clone();
+    let Some(id) = shown else {
+        return told(&format!(
+            "page: visit {turn}, not looked at, no hub is shown"
+        ));
+    };
+    let Some(window) = app.get_webview_window(WINDOW) else {
+        return told(&format!("page: visit {turn}, not looked at, no window"));
+    };
+    // The two that count as away, as for the way back.
+    let words = [Failure::Unreachable, Failure::NotThisHub].map(|why| why.to_string());
+    let bare = format!(
+        "document.contentType === 'text/plain' && {words:?}.includes(document.body.textContent)"
+    );
+    let until = tokio::time::Instant::now() + SAYS;
+    let bare = answered(asks(&window, &bare), until).await;
+    told(&format!("page: visit {turn}, is it bare text: {bare:?}"));
+    if bare != Some(true) {
+        return;
+    }
+    if !lock(&state.way).still_up(turn) {
+        return told(&format!("page: visit {turn} of the board is over"));
+    }
+    // It holds no words, and cannot say what the board has in storage.
+    *lock(&state.unsent) = None;
+    let late = Some((turn, Some(at)));
+    if go_home_if(&app, &format!("wait={id}"), late, "a page that is no board") {
+        told("page: went to the waiting screen");
     }
 }
 
@@ -323,7 +389,7 @@ fn unsent(app: State<'_, App>) -> &'static str {
 /// The person went elsewhere: a board still being opened does not appear.
 #[tauri::command]
 fn cancel(app: State<'_, App>) {
-    lock(&app.way).cancel();
+    lock(&app.way).cancel("the app's page, which went elsewhere");
 }
 
 /// Drops the forwarder of the hub `id` (of any, for `None`), which holds that hub's key, and
@@ -333,7 +399,7 @@ async fn disconnect<R: Runtime>(
     app: &App,
     id: Option<&str>,
 ) -> Result<(), Trouble> {
-    lock(&app.way).cancel();
+    lock(&app.way).cancel("a hub forgotten, or a start over");
     let mut open = app.open.lock().await;
     if id.is_none_or(|id| open.as_ref().is_some_and(|o| o.id == id)) {
         lock(&app.way).release();
@@ -477,7 +543,8 @@ async fn open<R: Runtime>(
         .map(|hub| hub.name.unwrap_or(hub.address));
     let make = async {
         clear(&window).await?;
-        let forwarder = match hubs.forward(&id).await {
+        let watch = watch_refusals(window.app_handle(), &id);
+        let forwarder = match hubs.forward(&id, Some(watch)).await {
             Ok(Some(forwarder)) => forwarder,
             Ok(None) => return Err(none()),
             Err(ForwardError::Vault(e)) => return Err(e.into()),
@@ -789,14 +856,14 @@ fn strip_pressed() {
             // last look found it.
             if answered(there, until).await == Some(false) {
                 told("strip: the board is not there yet, to the list");
-                go_home(&app, "hubs");
+                go_home(&app, "hubs", "a press on the strip");
                 return;
             }
             *lock(&app.state::<App>().unsent) = answered(all, until).await;
             match answered(memory, until).await {
                 Some(false) => {
                     told("strip: to the list");
-                    go_home(&app, "hubs");
+                    go_home(&app, "hubs", "a press on the strip");
                     told("strip: went");
                 }
                 Some(true) => {
@@ -949,7 +1016,7 @@ fn ask_before_leaving<R: Runtime>(window: &WebviewWindow<R>, words: &'static str
 fn leave_board() {
     if let Some(app) = PRESSED.get() {
         let app = app.clone();
-        tauri::async_runtime::spawn(async move { go_home(&app, "hubs") });
+        tauri::async_runtime::spawn(async move { go_home(&app, "hubs", "a press on the strip") });
     }
 }
 
@@ -973,18 +1040,20 @@ pub extern "system" fn Java_io_github_kirmalyshev_agentfleet_phone_MainActivity_
 }
 
 /// Leaves the board for the app's page. `then` is the part after `#`.
-fn go_home<R: Runtime>(app: &AppHandle<R>, then: &str) {
-    go_home_if(app, then, None);
+fn go_home<R: Runtime>(app: &AppHandle<R>, then: &str, by: &'static str) {
+    go_home_if(app, then, None, by);
 }
 
 /// [`go_home`], for a late answer of the way back `late.0` only while its board is up; `false`:
-/// it is not, and nothing was done. `late.1` is where that way back went.
+/// nothing was done, and the log says why. `late.1` is where that way back went.
 fn go_home_if<R: Runtime>(
     app: &AppHandle<R>,
     then: &str,
     late: Option<(Turn, Option<String>)>,
+    by: &'static str,
 ) -> bool {
     let Some(window) = app.get_webview_window(WINDOW) else {
+        told(&format!("home: not gone, no window; asked by {by}"));
         return false;
     };
     let state = app.state::<App>();
@@ -994,6 +1063,9 @@ fn go_home_if<R: Runtime>(
         let mut way = lock(&state.way);
         if let Some((turn, went)) = late {
             if !way.still_up(turn) {
+                told(&format!(
+                    "home: not gone, visit {turn} of the board is over; asked by {by}"
+                ));
                 return false;
             }
             // A board that never loaded may leave another page's address here.
@@ -1004,7 +1076,7 @@ fn go_home_if<R: Runtime>(
                     .or(Some(went));
             }
         }
-        way.leave(at);
+        way.leave(at, by);
     }
     show_hub(&window, None);
     let home = lock(&state.home).clone();
@@ -1025,7 +1097,7 @@ async fn resumed<R: Runtime>(app: AppHandle<R>) {
     let on_board = lock(&state.way).board().is_some();
     if on_board && !open.forwarder.alive().await {
         *lock(&state.unsent) = None;
-        go_home(&app, &format!("open={}", open.id));
+        go_home(&app, &format!("open={}", open.id), "a lost port");
     }
 }
 
@@ -1093,10 +1165,17 @@ pub fn run() {
                         let state = window.state::<App>();
                         if load.event() == PageLoadEvent::Started && nav::is_app_page(load.url()) {
                             if lock(&state.way).board().is_some() {
-                                lock(&state.way).leave(None);
+                                lock(&state.way).leave(None, "a load of the app's page");
                                 *lock(&state.unsent) = None;
                             }
                             show_hub(&window, None);
+                        }
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        if load.event() == PageLoadEvent::Finished && !nav::is_app_page(load.url())
+                        {
+                            let app = window.app_handle().clone();
+                            let at = load.url().to_string();
+                            tauri::async_runtime::spawn(away_if_bare(app, at));
                         }
                     })
                     .build()?;

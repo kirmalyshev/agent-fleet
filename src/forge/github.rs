@@ -8,14 +8,26 @@ use std::process::Output;
 use std::time::Duration;
 
 mod answer;
+pub(super) mod changes;
+pub(super) mod issues;
 pub(super) mod orphans;
 pub(super) mod reads;
 pub(super) mod states;
 pub(super) mod writes;
 use answer::answer;
 
+#[cfg(test)]
+thread_local! {
+    /// This test names a repository of GitHub, and must not ask GitHub about it.
+    pub(crate) static NO_GH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The `gh` to run: what `AGENT_FLEET_GH` names, else `gh` from the PATH.
 pub fn bin() -> String {
+    #[cfg(test)]
+    if NO_GH.get() {
+        return "/no/gh/in/this/test".into();
+    }
     std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into())
 }
 
@@ -214,8 +226,40 @@ pub(super) async fn runs_started_by(
     serde_json::from_str(&text(bin, &args).await?).context("gh run list: bad JSON")
 }
 
-pub(super) async fn push_runs(bin: &str, repo: &str, commit: &str) -> Result<Vec<Value>> {
-    let path = format!("repos/{repo}/actions/runs?head_sha={commit}&event=push&per_page=100");
+pub(super) async fn clock_and_calls(
+    bin: &str,
+    repo: &str,
+) -> Result<(chrono::DateTime<chrono::Utc>, u64)> {
+    let out = text(bin, &["api", "-i", &format!("repos/{repo}")]).await?;
+    let header = |name: &str| {
+        let mut head = out.lines().take_while(|l| !l.trim().is_empty());
+        head.find_map(|l| {
+            let (key, value) = l.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    };
+    let date = header("date").context("GitHub gave no date")?;
+    let date = chrono::DateTime::parse_from_rfc2822(date)?;
+    let left = header("x-ratelimit-remaining").context("no count of calls")?;
+    Ok((date.with_timezone(&chrono::Utc), left.parse()?))
+}
+
+pub(super) async fn runs_that_are(bin: &str, repo: &str, status: &str) -> Result<Vec<Value>> {
+    runs(bin, repo, &format!("status={status}")).await
+}
+
+pub(super) async fn runs_on(bin: &str, repo: &str, branch: &str) -> Result<Vec<Value>> {
+    let branch = super::enc(branch).replace('/', "%2F");
+    runs(bin, repo, &format!("branch={branch}")).await
+}
+
+pub(super) async fn run_now(bin: &str, repo: &str, run: u64) -> Result<Value> {
+    let path = format!("repos/{repo}/actions/runs/{run}");
+    serde_json::from_str(&text(bin, &["api", &path]).await?).context("gh api: bad JSON")
+}
+
+async fn runs(bin: &str, repo: &str, of: &str) -> Result<Vec<Value>> {
+    let path = format!("repos/{repo}/actions/runs?{of}&per_page=100");
     let said: Value = serde_json::from_str(&text(bin, &["api", &path]).await?)?;
     let runs = said["workflow_runs"].as_array();
     Ok(runs.context("no list of runs")?.clone())
@@ -542,7 +586,8 @@ pub(super) fn open_heads_now(
     let max = max.to_string();
     let args = ["pr", "list", "-R", repo, "--state", "open", "--limit", &max];
     let mut c = command(bin, &args)?;
-    c.args(["--json", "number,headRefName,isCrossRepository"]);
+    let fields = "number,headRefName,isCrossRepository,headRefOid,reviewDecision";
+    c.args(["--json", fields]);
     let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
     if !out.status.success() {
         bail!(

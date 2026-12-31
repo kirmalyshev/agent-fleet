@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, Split};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use super::{OPT_FLEET, OPT_NAME, Tmux, agent_proc, key_name, scrubbed, still_under};
-use crate::mux::view::{DETACHED, Fit, Held, Output, base64};
+use crate::mux::view::{DETACHED, Fault, Fit, Held, Output, Proof, base64};
 
 /// Runs a control client until the hub's pipe closes, then ends it: it can outlive its closed
 /// pipes while output waits in it. A tmux client hands its stdin to the server, which makes it
@@ -95,12 +95,12 @@ impl Row {
 
 /// The pane's row, from the session's own list: tmux answers some `-t` at a gone pane with
 /// nothing, not an error. A row without the fleet's mark or the agent's name is refused.
-async fn row(tmux: &Tmux, pane: &str, name: &str) -> Result<Row, String> {
+async fn row(tmux: &Tmux, pane: &str, name: &str) -> Result<Row, Fault> {
     let target = tmux.target();
     let list = tmux
         .run(&["list-panes", "-s", "-t", &target, "-F", ROW_FMT])
         .await
-        .map_err(|_| "no such session on the fleet's tmux server".to_string())?;
+        .map_err(|e| Fault::of_check(&e, "tmux", "no such session on the fleet's tmux server"))?;
     let row = list
         .lines()
         .filter_map(Row::parse)
@@ -110,12 +110,10 @@ async fn row(tmux: &Tmux, pane: &str, name: &str) -> Result<Row, String> {
         return Err("the pane's program has exited".into());
     }
     if !row.fleet {
-        return Err(format!(
-            "its window is not the fleet's: it has no {OPT_FLEET} mark"
-        ));
+        return Err(format!("its window is not the fleet's: it has no {OPT_FLEET} mark").into());
     }
     if row.name != name {
-        return Err(format!("the pane's {OPT_NAME} is not this agent"));
+        return Err(format!("the pane's {OPT_NAME} is not this agent").into());
     }
     Ok(row)
 }
@@ -131,6 +129,9 @@ struct Can {
     /// refuses `send-keys` from a command whose client it takes to be a read-only one, which
     /// stopped all typing into the session while the view was open.
     client_flags: bool,
+    /// Pane options and a comparison in a format (tmux 3.0), with which the server itself types
+    /// a call only once ([`Mark`]).
+    marks: bool,
 }
 
 impl Can {
@@ -149,14 +150,84 @@ impl Can {
         Can {
             verbatim_paste: paste.is_some_and(|flags| flags.contains('S')),
             client_flags: usage("attach-session").contains("[-f flags]"),
+            marks: (usage("set-option").split(' '))
+                .find_map(|w| w.strip_prefix("[-"))
+                .is_some_and(|flags| flags.contains('p')),
         }
     }
 
     async fn ask(tmux: &Tmux) -> Result<Can, String> {
-        match tmux.run(&["list-commands"]).await {
-            Ok(commands) => Ok(Can::parse(&commands)),
-            Err(_) => Err("tmux could not be asked what it can do".into()),
+        let Ok(commands) = tmux.run(&["list-commands"]).await else {
+            return Err("tmux could not be asked what it can do".into());
+        };
+        let mut can = Can::parse(&commands);
+        let compared = tmux.run(&["display-message", "-p", "#{>=:2,1}"]).await;
+        can.marks &= compared.is_ok_and(|said| said.trim() == "1");
+        Ok(can)
+    }
+}
+
+/// The number of the last call this view typed, kept by the tmux server in an option of the pane
+/// under a name of the view's own (#2879). Set in the command that types, which types nothing
+/// when it is there already: a call whose answer was lost is made again without a guess.
+struct Mark {
+    tmux: Arc<Tmux>,
+    pane: String,
+    option: String,
+    call: AtomicU64,
+}
+
+impl Mark {
+    fn new(tmux: &Arc<Tmux>, pane: &str) -> Mark {
+        Mark {
+            tmux: tmux.clone(),
+            pane: pane.into(),
+            option: format!("@fleet_typed_{}", ulid::Ulid::new()),
+            call: AtomicU64::new(0),
         }
+    }
+
+    /// The tmux command `types`, unless this call was typed already: then `else_`.
+    fn once(&self, types: &[&str], else_: &[&str]) -> [String; 7] {
+        let (pane, option) = (&self.pane, &self.option);
+        // As long as any other: tmux compares them as text.
+        let n = format!("{:020}", self.call.load(Ordering::Relaxed));
+        [
+            "if-shell".into(),
+            "-F".into(),
+            "-t".into(),
+            pane.clone(),
+            format!("#{{>=:#{{{option}}},{n}}}"),
+            one_string(else_),
+            format!(
+                "{} ; {}",
+                one_string(types),
+                one_string(&["set-option", "-p", "-t", pane, option, &n])
+            ),
+        ]
+    }
+}
+
+/// `words` as one string that tmux reads back as the same words: it parses a command inside a
+/// command, where a bare `C-\` is another key.
+fn one_string(words: &[&str]) -> String {
+    let quoted = |w: &&str| format!("'{}'", w.replace('\'', r"'\''"));
+    words.iter().map(quoted).collect::<Vec<_>>().join(" ")
+}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        if *self.call.get_mut() == 0 {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (tmux, pane) = (self.tmux.clone(), std::mem::take(&mut self.pane));
+        let option = std::mem::take(&mut self.option);
+        runtime.spawn(async move {
+            let _ = (tmux.run(&["set-option", "-p", "-u", "-t", &pane, &option])).await;
+        });
     }
 }
 
@@ -169,11 +240,16 @@ pub(crate) struct View {
     pid: u32,
     /// What `server` can.
     can: Can,
+    mark: Arc<Mark>,
     /// The agent found in the pane, 0 before the first one: asked about first.
     agent: Arc<AtomicU32>,
 }
 
 impl View {
+    pub(crate) fn is_same(&self, other: &View) -> bool {
+        (self.server, self.pid, &self.pane) == (other.server, other.pid, &other.pane)
+    }
+
     pub(crate) async fn find(
         instance: &str,
         session: &str,
@@ -189,6 +265,7 @@ impl View {
         let row = row(&tmux, pane, name).await?;
         let can = Can::ask(&tmux).await?;
         Ok(View {
+            mark: Arc::new(Mark::new(&tmux, pane)),
             tmux,
             pane: pane.into(),
             name: name.into(),
@@ -199,7 +276,7 @@ impl View {
         })
     }
 
-    async fn row(&self) -> Result<Row, String> {
+    async fn row(&self) -> Result<Row, Fault> {
         let row = row(&self.tmux, &self.pane, &self.name).await?;
         if (row.server, row.pid) != (self.server, self.pid) {
             return Err("the pane was replaced".into());
@@ -207,7 +284,7 @@ impl View {
         Ok(row)
     }
 
-    pub(crate) async fn occupied(&self) -> Result<(), String> {
+    pub(crate) async fn occupied(&self) -> Result<(), Fault> {
         let row = self.row().await?;
         // Keys would run copy mode's commands, not reach the agent.
         if row.in_mode {
@@ -224,13 +301,13 @@ impl View {
         let table = table
             .ok()
             .and_then(Result::ok)
-            .ok_or("the processes cannot be read")?;
+            .ok_or_else(|| Fault::new(Proof::Unsure, "the processes cannot be read"))?;
         let (agent, _) = agent_proc(&table, row.pid).ok_or("the agent left the pane")?;
         self.agent.store(agent, Ordering::Relaxed);
         Ok(())
     }
 
-    pub(crate) async fn size(&self) -> Result<(u16, u16), String> {
+    pub(crate) async fn size(&self) -> Result<(u16, u16), Fault> {
         self.row().await.map(|r| r.pane)
     }
 
@@ -313,7 +390,7 @@ impl View {
 
     /// `text` into the pane byte for byte, through a paste buffer of this call's own: no
     /// command line holds it, and tmux reads nothing in it.
-    async fn send(&self, text: &str, bracketed: bool) -> Result<(), String> {
+    async fn send(&self, text: &str, bracketed: bool) -> Result<(), Fault> {
         static BUFFERS: AtomicU64 = AtomicU64::new(0);
         if text.is_empty() {
             return Ok(());
@@ -333,29 +410,58 @@ impl View {
         if self.can.verbatim_paste {
             paste.push("-S");
         }
-        if self.tmux.run_then(&load, &paste, Some(text)).await.is_err() {
+        let once;
+        let once: Vec<&str> = if self.can.marks {
+            once = (self.mark).once(&paste, &["delete-buffer", "-b", &buf]);
+            once.iter().map(String::as_str).collect()
+        } else {
+            paste
+        };
+        if let Err(e) = self.tmux.run_then(&load, &once, Some(text)).await {
             // What was typed must not stay in the server.
             let _ = self.tmux.run(&["delete-buffer", "-b", &buf]).await;
-            return Err("tmux did not take the input".into());
+            return Err(Fault::of_write(&e, "tmux"));
         }
         Ok(())
     }
 
-    pub(crate) async fn text(&self, text: &str) -> Result<(), String> {
+    /// What is typed from here on is another call; until then it is the same one, tried again.
+    /// Whether tmux types a call only once, however often it is tried.
+    pub(crate) fn new_call(&self) -> bool {
+        self.mark.call.fetch_add(1, Ordering::Relaxed);
+        self.can.marks
+    }
+
+    pub(crate) async fn text(&self, text: &str) -> Result<(), Fault> {
         self.send(text, false).await
     }
 
-    pub(crate) async fn paste(&self, text: &str) -> Result<(), String> {
+    pub(crate) async fn paste(&self, text: &str) -> Result<(), Fault> {
         self.send(text, true).await
     }
 
-    pub(crate) async fn key(&self, key: &str) -> Result<(), String> {
+    pub(crate) async fn key(&self, key: &str) -> Result<(), Fault> {
         let key = key_name(key).map_err(|_| "tmux has no such key")?;
+        let send = ["send-keys", "-t", &self.pane, &key];
+        let once;
+        let once: Vec<&str> = if self.can.marks {
+            once = self.mark.once(&send, &[]);
+            once.iter().map(String::as_str).collect()
+        } else {
+            send.to_vec()
+        };
         self.tmux
-            .run(&["send-keys", "-t", &self.pane, &key])
+            .run(&once)
             .await
             .map(|_| ())
-            .map_err(|_| "tmux did not take the input".into())
+            .map_err(|e| Fault::of_write(&e, "tmux"))
+    }
+
+    /// What the pane shows now, as plain text.
+    pub(crate) async fn screen(&self) -> anyhow::Result<String> {
+        self.tmux
+            .run(&["capture-pane", "-p", "-t", &self.pane])
+            .await
     }
 
     pub(crate) async fn history(&self, lines: u32) -> Result<String, String> {
@@ -525,21 +631,110 @@ fn frame(cols: u16, rows: u16, bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
     fn what_a_tmux_can_is_read_from_its_list_of_commands() {
         let newer = "attach-session (attach) [-dErx] [-c working-directory] [-f flags] [-t target-session]\n\
-                     paste-buffer (pasteb) [-dprS] [-s separator] [-b buffer-name] [-t target-pane]";
-        let can = |verbatim_paste, client_flags| Can {
+                     paste-buffer (pasteb) [-dprS] [-s separator] [-b buffer-name] [-t target-pane]\n\
+                     set-option (set) [-aFgopqsuUw] [-t target-pane] option [value]";
+        let can = |verbatim_paste, client_flags, marks| Can {
             verbatim_paste,
             client_flags,
+            marks,
         };
-        assert_eq!(Can::parse(newer), can(true, true));
+        assert_eq!(Can::parse(newer), can(true, true, true));
         let older = newer.replace("[-dprS]", "[-dpr]");
-        assert_eq!(Can::parse(&older), can(false, true));
-        let oldest = older.replace(" [-f flags]", "");
-        assert_eq!(Can::parse(&oldest), can(false, false));
+        assert_eq!(Can::parse(&older), can(false, true, true));
+        let oldest = (older.replace(" [-f flags]", "")).replace("[-aFgopqsuUw]", "[-aFgosquw]");
+        assert_eq!(Can::parse(&oldest), can(false, false, false));
+    }
+
+    /// Every key arrives as the same bytes from a command inside a command as from arguments.
+    #[tokio::test]
+    async fn a_key_typed_once_is_the_key_that_was_named() {
+        let has = std::process::Command::new("tmux").arg("-V").output();
+        if has.is_err() {
+            assert!(std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none());
+            eprintln!("tmux unavailable: skipped");
+            return;
+        }
+        let (dir, watch) = (
+            tempfile::tempdir().unwrap(),
+            crate::test_watch::Watch::new(),
+        );
+        watch.folder(dir.path());
+        let instance = format!("keys{}", std::process::id());
+        let tmux = Arc::new(Tmux::new(&instance, "s").unwrap());
+        watch.tmux_named(&tmux.socket);
+        let file = dir.path().join("got");
+        let reads = format!("stty raw -echo; echo ready; cat > '{}'", file.display());
+        let new = [
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-s",
+            "s",
+            &reads,
+        ];
+        let pane = tmux.run(&new).await.unwrap().trim().to_string();
+        let got = async |len: usize| {
+            for _ in 0..500 {
+                let got = std::fs::read(&file).unwrap_or_default();
+                if got.len() >= len {
+                    return got;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the pane did not get {len} bytes");
+        };
+        while !(tmux.run(&["capture-pane", "-p", "-t", &pane]).await)
+            .unwrap()
+            .contains("ready")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mark = Mark::new(&tmux, &pane);
+        let controls = (' '..='~').map(|c| format!("ctrl+{c}"));
+        let named = [
+            "enter",
+            "escape",
+            "tab",
+            "backspace",
+            "up",
+            "down",
+            "left",
+            "right",
+        ];
+        for key in controls.chain(named.map(String::from)) {
+            let name = key_name(&key).unwrap();
+            let send = ["send-keys", "-t", &pane, &name];
+            // An `x` ends each, so none is taken for the start of the next.
+            let end = ["send-keys", "-t", &pane, "x"];
+            let mut ways = Vec::new();
+            for once in [false, true] {
+                let before = got(0).await.len();
+                mark.call.fetch_add(1, Ordering::Relaxed);
+                let inner = mark.once(&send, &[]);
+                let inner: Vec<&str> = inner.iter().map(String::as_str).collect();
+                let how = if once { &inner[..] } else { &send[..] };
+                tmux.run_then(how, &end, None).await.unwrap();
+                let mut all = got(before + 1).await;
+                while !all.ends_with(b"x") || all.len() < before + 2 {
+                    all = got(all.len() + 1).await;
+                }
+                ways.push(all[before..].to_vec());
+            }
+            assert_eq!(ways[0], ways[1], "{key}");
+            if key == "ctrl+\\" {
+                assert_eq!(ways[1], b"\x1cx");
+            }
+        }
+        tmux.run(&["kill-server"]).await.unwrap();
     }
 
     #[test]

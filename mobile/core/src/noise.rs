@@ -17,11 +17,15 @@ const TAG: usize = 16;
 /// The longest handshake message the hub takes.
 pub(crate) const MAX_HANDSHAKE: usize = 512;
 /// For the connect and the handshake together. The hub gives the handshake 10 s.
-const PATIENCE: Duration = Duration::from_secs(10);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
+/// How often in a row a hub must refuse a paired phone before it is believed: the board stops at
+/// a refusal, and a kept board is dropped.
+pub(crate) const REFUSALS: usize = 4;
+pub(crate) const REFUSAL_PAUSE: Duration = Duration::from_millis(500);
 
 /// Why there is no connection. The hub closes without a word, so this is told from where it
-/// closed. A hub that is full or restarting can look like either refusal: try again before
-/// believing it.
+/// closed. A hub that is full or restarting can look like either refusal, and so can a handshake
+/// that a suspended app left: try again before believing it ([`dial_paired`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     /// Nothing answered in time.
@@ -65,6 +69,30 @@ pub(crate) fn keypair() -> Option<(Zeroizing<[u8; 32]>, [u8; 32])> {
     let secret = Zeroizing::new(pair.private);
     let private = Zeroizing::new(secret.as_slice().try_into().ok()?);
     Some((private, public))
+}
+
+/// A paired phone's connection, each try given `each`. Until the hub admits it, it has seen
+/// nothing of what the connection is for, so dialling again sends nothing twice. Not again once
+/// nobody `wants` it.
+pub(crate) async fn dial_paired(
+    peer: &Peer<'_>,
+    each: Duration,
+    wants: impl Fn() -> bool,
+) -> Result<Tunnel, Failure> {
+    let once = async || {
+        let done = tokio::time::timeout(each, dial(peer, &[])).await;
+        done.unwrap_or(Err(Failure::Unreachable))
+    };
+    for _ in 1..REFUSALS {
+        match once().await {
+            Err(Failure::Refused) => tokio::time::sleep(REFUSAL_PAUSE).await,
+            done => return done,
+        }
+        if !wants() {
+            return Err(Failure::Refused);
+        }
+    }
+    once().await
 }
 
 /// `payload` goes encrypted to the hub with the phone's key: nothing, or a code and a name.

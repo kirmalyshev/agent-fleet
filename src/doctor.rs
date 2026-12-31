@@ -901,6 +901,47 @@ pub struct SeatIdle {
     pub retirable: bool,
 }
 
+/// What a resting agent of `host` has committed counts as unpushed no more where the retire would
+/// call it saved (#3010): after a squash merge no remote ref holds the head of the pull request.
+/// `saved` is the retire's own proof, of an agent, its repository, its tree and that HEAD; no
+/// answer leaves the count. For what `doctor` says: a retire asks again.
+pub fn count_saved(
+    s: &mut State,
+    host: &str,
+    now: DateTime<Utc>,
+    saved: &dyn Fn(&State, &str, &str, &std::path::Path, &str) -> bool,
+) {
+    let resting = |a: &crate::state::Agent| {
+        a.host == host
+            && matches!(
+                a.state,
+                AgentState::Idle | AgentState::Done | AgentState::Blocked
+            )
+            && now - a.since >= SEAT_IDLE
+    };
+    let mut held = Vec::new();
+    for (id, a) in s.agents.iter().filter(|(_, a)| resting(a)) {
+        if let Some((key, w)) = crate::state::worktree_of(s, a)
+            && w.state.unpushed > 0
+            && let Some(sp) = s.spawn_of(id)
+            && saved(
+                s,
+                id,
+                &sp.request.repo,
+                std::path::Path::new(&w.state.path),
+                &w.state.head,
+            )
+        {
+            held.push(key.clone());
+        }
+    }
+    for key in held {
+        if let Some(w) = s.worktrees.get_mut(&key) {
+            w.state.unpushed = 0;
+        }
+    }
+}
+
 /// `seat` (#1177): the agents of a profile at its `cap` in `repo` that sit idle, done or held
 /// for `SEAT_IDLE` while work queues for a seat. A spawn for that profile is refused right now
 /// (`profile_load` at the cap), so each such agent is the seat the queued work lacks. The
@@ -916,7 +957,10 @@ pub fn seat_idle(
         .tasks
         .iter()
         .filter(|(_, t)| t.project == project && t.state() == crate::event::TaskState::Submitted)
-        .map(|(id, t)| format!("{id} ({})", t.title))
+        .map(|(id, t)| match t.own_title(id) {
+            Some(title) => format!("{id} ({title})"),
+            None => id.clone(),
+        })
         .collect();
     queued.extend(
         s.queued
@@ -956,7 +1000,7 @@ pub fn seat_idle(
                 .unwrap_or_default();
             let on = if let Some(h) = &held_on {
                 h.clone()
-            } else if let Some((r, _, _)) = resource_wait(s, a) {
+            } else if let Some((r, _, _)) = resource_wait(s, id, a) {
                 r
             } else if open_task {
                 "its open task".to_string()
@@ -1356,6 +1400,16 @@ impl Budget {
         left
     }
 
+    /// The end of a part of the time left, at most `most`, for a check that asks other machines.
+    pub fn share(&self, most: std::time::Duration) -> std::time::Instant {
+        self.until.min(std::time::Instant::now() + most)
+    }
+
+    /// `check` did not see all of it in its time.
+    pub fn left_out(&mut self, check: &'static str) {
+        self.skipped.push(check);
+    }
+
     /// `skipped`: what was not looked at, so a short list never reads as a clean one.
     pub fn finding(&self) -> Option<Finding> {
         (!self.skipped.is_empty()).then(|| {
@@ -1370,6 +1424,14 @@ impl Budget {
             )
         })
     }
+}
+
+/// `checkout-held`: a connected checkout the sweep could not pull for more than a day (#3062);
+/// `held` is `held_checkout::long_held`'s answer.
+pub fn held_checkout_findings(held: Vec<(String, String)>) -> Vec<Finding> {
+    held.into_iter()
+        .map(|(repo, said)| finding("checkout-held", repo, said))
+        .collect()
 }
 
 /// `fleet-toml`: a connected checkout whose `.agent-fleet/fleet.toml` has no local edit but
@@ -2313,6 +2375,11 @@ pub enum AgentHold<'a> {
     Dep { task: &'a str, dep: &'a str },
     /// Its own `agent-fleet wait`.
     Wait(&'a crate::state::Blocker),
+    /// Somebody above it keeps it at rest on purpose (`State::kept`, #2576).
+    Kept {
+        id: &'a str,
+        b: &'a crate::state::Blocker,
+    },
 }
 
 impl AgentHold<'_> {
@@ -2330,7 +2397,7 @@ impl AgentHold<'_> {
                 d
             }
             AgentHold::Dep { dep, .. } => format!("held: waits for {dep}"),
-            AgentHold::Wait(b) => match &b.unblocks_when {
+            AgentHold::Wait(b) | AgentHold::Kept { b, .. } => match &b.unblocks_when {
                 Some(w) => format!("held: {} · until {w}", b.what),
                 None => format!("held: {}", b.what),
             },
@@ -2340,14 +2407,16 @@ impl AgentHold<'_> {
     /// When it was set; a dependency records no such moment.
     pub fn since(&self) -> Option<DateTime<Utc>> {
         match self {
-            AgentHold::Blocker { b, .. } | AgentHold::Wait(b) => Some(b.since),
+            AgentHold::Blocker { b, .. } | AgentHold::Wait(b) | AgentHold::Kept { b, .. } => {
+                Some(b.since)
+            }
             AgentHold::Dep { .. } => None,
         }
     }
 }
 
 /// Every intentional hold on `id`: per open task of its, the open blockers and unfinished deps,
-/// then its own declared wait.
+/// then its own declared wait, then the word of a lead that keeps it.
 pub fn holds_of<'a>(s: &'a State, id: &'a str) -> impl Iterator<Item = AgentHold<'a>> {
     let tasks = s
         .tasks
@@ -2369,6 +2438,7 @@ pub fn holds_of<'a>(s: &'a State, id: &'a str) -> impl Iterator<Item = AgentHold
                 .chain(deps.map(|dep| AgentHold::Dep { task: tid, dep }))
         })
         .chain(s.wait_of(id).map(AgentHold::Wait))
+        .chain(s.kept(id).map(|(id, b)| AgentHold::Kept { id, b }))
 }
 
 /// The intentional hold on an agent: the first of [`holds_of`]. `None` when nothing holds it.
@@ -2401,19 +2471,18 @@ fn eta_str(d: Duration) -> String {
     }
 }
 
-/// The resource the agent's worktree holds or queues for, as `(detail, since, eta)`: `since`
+/// The resource the agent holds or queues for (`State::charges`), as `(detail, since, eta)`: `since`
 /// starts the wait's clock, `eta` the holder's stated one ("~21m" in its scope). A legitimate
 /// wait, never `hung` or `stalled`.
-pub fn resource_wait(s: &State, a: &Agent) -> Option<(String, DateTime<Utc>, Option<Duration>)> {
-    let (_, w) = worktree_of(s, a)?;
-    let inside = |h: &Hold| {
-        h.cwd
-            .as_deref()
-            .is_some_and(|c| c == w.state.path || c.starts_with(&format!("{}/", w.state.path)))
-    };
+pub fn resource_wait(
+    s: &State,
+    id: &str,
+    a: &Agent,
+) -> Option<(String, DateTime<Utc>, Option<Duration>)> {
+    let its = |h: &Hold| s.charges(id, a, h);
     for r in s.resources.values().filter(|r| r.host == a.host) {
         if let Some(h) = &r.holder
-            && inside(h)
+            && its(h)
         {
             let scope = h
                 .scope
@@ -2422,7 +2491,7 @@ pub fn resource_wait(s: &State, a: &Agent) -> Option<(String, DateTime<Utc>, Opt
                 .unwrap_or_default();
             return Some((format!("holds {}{scope}", r.resource), h.since, None));
         }
-        if let Some(wt) = r.waiting.iter().find(|w| inside(w)) {
+        if let Some(wt) = r.waiting.iter().find(|w| its(w)) {
             let holder = r.holder.as_ref();
             let eta = holder.and_then(|h| h.scope.as_deref()).and_then(eta_of);
             let behind = holder
@@ -2456,7 +2525,7 @@ pub fn parked(s: &State, id: &str, a: &Agent) -> Option<String> {
     if held(s, id).is_some() {
         return Some("held".into());
     }
-    let (what, _, _) = resource_wait(s, a)?;
+    let (what, _, _) = resource_wait(s, id, a)?;
     let r = what.strip_prefix("waiting for ")?;
     Some(
         r.split(" behind")
@@ -2552,7 +2621,7 @@ pub fn hung(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<String
         HUNG_UNPROVEN
     };
     // a worktree waiting on a resource is a legitimate wait, not a hang
-    if resource_wait(s, a).is_some() {
+    if resource_wait(s, id, a).is_some() {
         return None;
     }
     let u = a.usage.as_ref()?;
@@ -2945,7 +3014,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 "rotate",
                 id,
                 format!(
-                    "coordinator rotate failed {} ago: {}; the host asks the coordinator again after its next compaction or {} h, and a pane left at its shell needs a start by hand (the BLOCKED tell has the command)",
+                    "coordinator rotate failed {} ago: {}; the host asks the coordinator again after its next compaction or {} h, and where the old session is gone its host starts a new one by itself (the card says what stands in the way)",
                     ago(now, *at),
                     reason,
                     crate::rotate::RENUDGE.num_hours()
@@ -3027,7 +3096,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         }
         if let Some(h) = held(s, id) {
             out.push(finding("held", id, format!("{h}{}", told(s, id))));
-        } else if resource_wait(s, a).is_none()
+        } else if resource_wait(s, id, a).is_none()
             && let Some(detail) = stalled(a, now, STALLED)
         {
             out.push(finding(
@@ -4435,6 +4504,63 @@ mod tests {
                 ts: since,
                 behind: None,
             }),
+        }
+    }
+
+    /// #3010: after a squash merge no remote ref holds the head, and the retire takes the tree all
+    /// the same: `doctor` asks what the retire asks, and gives no other reason than it would.
+    #[test]
+    fn a_head_the_retire_calls_saved_is_not_unpushed_to_doctor() {
+        let (now, id) = (Utc::now(), "agent:h/s/a");
+        let rested = now - Duration::days(1);
+        let fleet = |state, since, dirty| {
+            let mut s = State::default();
+            s.agents
+                .insert(id.into(), agent(state, since, "/w/a", 0, 0));
+            s.worktrees
+                .insert("h:/w/a".into(), tree("/w/a", &[], 2, dirty, since));
+            let request = serde_json::from_value(serde_json::json!({
+                "name": "a", "agent": id, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "b", "profile": "p", "brief": "x", "why": "t",
+            }));
+            let sp =
+                crate::state::Spawn::requested(request.unwrap(), "x".into(), "p".into(), since);
+            s.spawns.insert("e1".into(), sp);
+            s
+        };
+        let stale = |s: &State| {
+            let found = findings(s, now);
+            let of = found.iter().find(|f| f.kind == "stale" && f.subject == id);
+            of.unwrap().detail.clone()
+        };
+        let mut s = fleet(AgentState::Idle, rested, 0);
+        assert!(stale(&s).contains("2 unpushed"), "{}", stale(&s));
+        let head = s.worktrees["h:/w/a"].state.head.clone();
+        count_saved(&mut s, "h", now, &|_, _, _, _, _| false);
+        assert!(stale(&s).contains("2 unpushed"), "no proof: {}", stale(&s));
+        count_saved(&mut s, "h", now, &|_, who, repo, at, sha| {
+            (who, repo, at, sha) == (id, "o/r", std::path::Path::new("/w/a"), head.as_str())
+        });
+        assert!(!stale(&s).contains("unpushed"), "{}", stale(&s));
+
+        // Uncommitted work is still said.
+        let mut s = fleet(AgentState::Idle, rested, 3);
+        count_saved(&mut s, "h", now, &|_, _, _, _, _| true);
+        let said = stale(&s);
+        assert!(
+            said.contains("3 uncommitted") && !said.contains("unpushed"),
+            "{said}"
+        );
+
+        // Nobody is asked about a tree of another machine, or of an agent that works or just did.
+        for (host, state, since) in [
+            ("other", AgentState::Idle, rested),
+            ("h", AgentState::Working, rested),
+            ("h", AgentState::Idle, now),
+        ] {
+            let mut s = fleet(state, since, 0);
+            count_saved(&mut s, host, now, &|_, _, _, _, _| panic!("asked"));
+            assert_eq!(s.worktrees["h:/w/a"].state.unpushed, 2);
         }
     }
 
@@ -7303,6 +7429,7 @@ mod tests {
         s.worktrees
             .insert(worktree_key("h", "/w/a"), tree("/w/a", &[], 0, 0, now));
         let at = |pid, cwd: &str, mins| Hold {
+            agent: None,
             pid,
             started: None,
             cwd: Some(cwd.into()),
@@ -7354,6 +7481,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let seat = |scope: &str, mins| Hold {
+            agent: None,
             pid: 3,
             started: None,
             cwd: Some("/w/b".into()),
@@ -7826,6 +7954,7 @@ mod tests {
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:p/1".into()),
                 what: "waits for the perf run".into(),
                 owner: None,
@@ -7884,6 +8013,7 @@ mod tests {
                 host: "h".into(),
                 resource: "sim".into(),
                 holder: Some(Hold {
+                    agent: None,
                     pid: 1,
                     started: None,
                     cwd: Some("/w/other".into()),
@@ -7891,6 +8021,7 @@ mod tests {
                     since: h(1),
                 }),
                 waiting: vec![Hold {
+                    agent: None,
                     pid: 2,
                     started: None,
                     cwd: Some("/w/a/x".into()),
@@ -7900,7 +8031,7 @@ mod tests {
             },
         );
         let q = s.agents.get("agent:h/s/q").unwrap();
-        let (detail, _, eta) = resource_wait(&s, q).unwrap();
+        let (detail, _, eta) = resource_wait(&s, "agent:h/s/q", q).unwrap();
         assert!(
             detail.contains("waiting for sim behind e2e, ~21m") || detail.contains("~21m"),
             "{detail}"
@@ -7922,6 +8053,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let w = |pid, scope: &str, mins| Hold {
+            agent: None,
             pid,
             started: None,
             cwd: Some("/w/b".into()),
@@ -8567,6 +8699,7 @@ profile = "devin"
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:r/1".into()),
                 what: "waits for the sim".into(),
                 owner: None,

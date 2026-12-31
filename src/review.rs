@@ -62,10 +62,10 @@ You are @@NAME@@, an independent reviewer: you review pull request @@SLUG@@#@@PR
 
 @@TREE@@
 
-1. `git rev-parse HEAD` must print @@SHA@@. If it prints anything else, post one PR comment saying `not reviewed: HEAD of the tree is <what it printed>, not @@SHA8@@` (no `REVIEW:` line), `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, and stop with your task left open: the host closes it and re-asks the review in a fresh worktree; the lead decides only what the re-ask cannot fix.
-2. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist).
-3. Review the commit, not the working files: `git diff <merge base> @@SHA@@` and `git show @@SHA@@:<path>`. Check correctness, tests, what the issue asks, the repository's rules. Build and run tests only while `git status --porcelain` prints nothing (they reuse the tree's own build output); otherwise say in your comment that they were not run because the tree had uncommitted changes.
-4. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
+1. `git rev-parse HEAD` should print @@SHA@@. If it prints another commit, the tree has moved: go on, and do what steps 2, 3 and 4 say of a moved tree. Stop only when the commit itself cannot be read (`git cat-file -e '@@SHA@@^{commit}'` fails): post one PR comment saying `not reviewed: HEAD of the tree is <what it printed>, not @@SHA8@@` (no `REVIEW:` line), `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, and stop with your task left open: the host closes it and re-asks the review in a fresh worktree; the lead decides only what the re-ask cannot fix.
+2. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist). In a moved tree read the rules at the commit too (`git show @@SHA@@:AGENTS.md`): the ones in the tree, also those your program loaded at its start, may be another commit's.
+3. Review the commit, not the working files: `git diff <base>...@@SHA@@`, and every file with `git show @@SHA@@:<path>`, never from the tree. Check correctness, tests, what the issue asks, the repository's rules. Build and run tests only while HEAD is @@SHA@@ and `git status --porcelain` prints nothing (they reuse the tree's own build output); with uncommitted changes, say in your comment that they were not run because of them. In a moved tree build and run nothing, check nothing out and stash nothing.
+4. Right before you post, run `git rev-parse HEAD` again: the tree can move during the review too, and tests you ran in it then do not count. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. If HEAD was another commit at either look, the comment also says that you read @@SHA@@, `the tree moved to <what it printed>: tests not run`, and how the checks stand at that commit (`gh api repos/@@SLUG@@/commits/@@SHA@@/check-runs`, and `/status` in place of `/check-runs`), or, where it has none, that nobody ran the tests. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
 5. Never write a `VERDICT`, never push, never merge: the lead decides.
 6. `agent-fleet task done @@TASK@@`, then `agent-fleet tell @@LEAD@@ DONE @@SLUG@@#@@PR@@ \"review at @@SHA8@@: <n> findings\"`, and stop.
 ";
@@ -1142,6 +1142,72 @@ pub fn route<'a>(
     })
 }
 
+/// `slug` as `repos` spells it, with the profile `rv` its config defines: what `route` asks.
+fn loaded_in<'a>(
+    repos: &'a BTreeMap<String, Repo>,
+    rv: &str,
+    slug: &str,
+) -> Option<(&'a str, RouteProfile)> {
+    let (r, x) = repos.iter().find(|(r, _)| r.eq_ignore_ascii_case(slug))?;
+    Some((r, x.cfg.profiles.get(rv)?.into()))
+}
+
+/// Where the tree of a reviewer that a lead asks for in another repository than the PR's belongs.
+#[derive(Debug, PartialEq)]
+pub enum Belongs {
+    /// Where it was asked for: the PR's own repository, or one the host does not serve or has not
+    /// reported yet.
+    Here,
+    /// In the PR's repository, as the host spells it: it can start a reviewer there.
+    ThePrs(String),
+    /// Where it was asked for, though the host serves the PR's repository: why that one starts no
+    /// reviewer.
+    HereSince(String),
+}
+
+/// Asked of `route`, as for a reviewer the host starts by itself (#2882). `asked`: the repository
+/// of the spawn, and its profile `rv` there. `checkouts`: this machine's, where the PR
+/// repository's fleet.toml is read: a host's report names no profiles.
+pub fn belongs(
+    s: &State,
+    host: &str,
+    (asked, rv, profile): (&str, &str, &crate::fleet_config::Profile),
+    pr_repo: &str,
+    checkouts: &BTreeMap<String, std::path::PathBuf>,
+    machine: Option<&Path>,
+) -> Belongs {
+    let same = |r: &&String| r.eq_ignore_ascii_case(pr_repo);
+    let served = s.hosts.get(host).and_then(|h| h.repos.iter().find(same));
+    let Some(served) = served.filter(|_| !asked.eq_ignore_ascii_case(pr_repo)) else {
+        return Belongs::Here;
+    };
+    let Some((slug, dir)) = checkouts.iter().find(|(r, _)| same(r)) else {
+        return Belongs::HereSince(format!(
+            "this machine has no checkout of {served}, so it is not known whether it can start a reviewer"
+        ));
+    };
+    let repos = match load(dir, machine) {
+        Ok((repo, _)) => BTreeMap::from([(slug.clone(), repo)]),
+        Err(e) => {
+            let why = format!("{e:#}").replace('\n', " ");
+            return Belongs::HereSince(format!("the fleet.toml of {served} does not load: {why}"));
+        }
+    };
+    let at = route(s, (host, asked), pr_repo, |k| {
+        if k.eq_ignore_ascii_case(asked) {
+            return Some((asked, profile.into()));
+        }
+        loaded_in(&repos, rv, k)
+    });
+    if at.is_some_and(|r| r.repo.eq_ignore_ascii_case(pr_repo)) {
+        return Belongs::ThePrs(served.clone());
+    }
+    Belongs::HereSince(match loaded_in(&repos, rv, pr_repo) {
+        None => format!("the fleet.toml of {served} has no review profile `{rv}`"),
+        Some(_) => format!("its profile `{rv}` is pinned to a host that does not serve {served}"),
+    })
+}
+
 fn want(
     s: &State,
     w: &WorkerFacts,
@@ -1157,13 +1223,8 @@ fn want(
     let Route {
         repo: spawn_repo,
         profile: prof,
-    } = route(s, (&w.host, &w.repo), slug, |k| {
-        repos
-            .iter()
-            .find(|(r, _)| r.eq_ignore_ascii_case(k))
-            .and_then(|(r, x)| Some((r.as_str(), x.cfg.profiles.get(rv)?.into())))
-    })
-    .expect("due() only wants a reviewer the worker repository's profile names");
+    } = route(s, (&w.host, &w.repo), slug, |k| loaded_in(repos, rv, k))
+        .expect("due() only wants a reviewer the worker repository's profile names");
     let sha8 = &sha[..sha.len().min(8)];
     let name = reviewer_name(s, &prof.prefix, worker, slug, pr, sha);
     if let Some(why) = name_problem(&name) {
@@ -2975,20 +3036,24 @@ mod tests {
             "a running review asks nothing"
         );
         let sha8 = &sha[..8];
-        apply(
-            &mut s,
-            ActorKind::Agent,
-            &first.request.agent,
-            Known::MsgSent(MsgSent {
-                to: "agent:h/s/lead".into(),
-                kind: "BLOCKED".into(),
-                reference: "o/r#12".into(),
-                text: format!("HEAD is 0123456789abcdef, not {sha8}: not reviewed"),
-                closes: Vec::new(),
-                group: None,
-                answer_by: None,
-            }),
-        );
+        // Older briefs order this text for every other HEAD, and today's for a commit that cannot be
+        // read: the words are the same.
+        let text = format!("HEAD is <what it printed>, not {sha8}: not reviewed");
+        assert!(first.request.brief.contains(&format!("\"{text}\"")));
+        let stop = Known::MsgSent(MsgSent {
+            to: "agent:h/s/lead".into(),
+            kind: "BLOCKED".into(),
+            reference: "o/r#12".into(),
+            text: text.replace("<what it printed>", "0123456789abcdef"),
+            closes: Vec::new(),
+            group: None,
+            answer_by: None,
+        });
+        let agent = &first.request.agent;
+        apply(&mut s, ActorKind::Agent, agent, stop.clone());
+        // One second reviewer, also where the first says it again.
+        apply(&mut s, ActorKind::Agent, agent, stop);
+        assert_eq!(oks(&s, &repos(TOML, None)).len(), 1);
         let retry = oks(&s, &repos(TOML, None)).remove(0);
         assert!(
             retry.request.name.ends_with("-r2"),
@@ -3831,6 +3896,58 @@ mod tests {
         );
     }
 
+    /// #2882: a lead's `spawn o/r --reviews other/repo#7` asks the same `route`: refused only
+    /// where the host serves the PR's repository and can start the reviewer there.
+    #[test]
+    fn a_reviewer_belongs_in_the_prs_repository_where_the_host_can_start_it_there() {
+        let mut s = State::default();
+        health(&mut s, "h", &["o/r", "Other/Repo"], &[]);
+        health(&mut s, "far", &["o/r"], &[]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".agent-fleet/fleet.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let here = BTreeMap::from([("other/repo".to_string(), dir.path().to_path_buf())]);
+        let cfg = FleetConfig::parse(TOML).unwrap();
+        let ask = |host: &str, asked: &str, here: &BTreeMap<_, _>| {
+            let rv = &cfg.profiles["sonnet"];
+            belongs(&s, host, (asked, "sonnet", rv), "other/repo", here, None)
+        };
+        let prs = Belongs::ThePrs("Other/Repo".into());
+        std::fs::write(&file, TOML).unwrap();
+        assert_eq!(ask("h", "o/r", &here), prs);
+        assert_eq!(ask("h", "OTHER/repo", &here), Belongs::Here, "the PR's own");
+        assert_eq!(ask("far", "o/r", &here), Belongs::Here, "not served there");
+        assert_eq!(ask("new", "o/r", &here), Belongs::Here, "no report yet");
+        let Belongs::HereSince(why) = ask("h", "o/r", &BTreeMap::new()) else {
+            panic!("refused without knowing that the command it names works");
+        };
+        assert!(
+            why.starts_with("this machine has no checkout of Other/Repo"),
+            "{why}"
+        );
+
+        let since = |toml: &str| {
+            std::fs::write(&file, toml).unwrap();
+            match ask("h", "o/r", &here) {
+                Belongs::HereSince(why) => why,
+                b => panic!("{b:?}"),
+            }
+        };
+        let why = since(&TOML.replace("sonnet", "haiku"));
+        assert_eq!(
+            why,
+            "the fleet.toml of Other/Repo has no review profile `sonnet`"
+        );
+        let why = since("session = [");
+        let head = "the fleet.toml of Other/Repo does not load: ";
+        assert!(why.starts_with(head) && !why.contains('\n'), "{why}");
+        let why = since(&TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"far\""));
+        assert!(
+            why.contains("pinned to a host that does not serve"),
+            "{why}"
+        );
+    }
+
     /// #623: the reviewer's profile is the PR repository's when this host has it loaded, else the
     /// worker's repository's. `merge` predicts from the same `route`; its test says the same.
     #[test]
@@ -4556,7 +4673,7 @@ mod tests {
             !b.contains("git checkout"),
             "no checkout in the author's tree: {b}"
         );
-        assert!(!b.contains("git fetch"), "{b}");
+        assert!(!b.contains("git fetch") && !b.contains("git stash"), "{b}");
         assert!(b.contains("Never write a `VERDICT`, never push, never merge"));
         assert!(b.contains("agent-fleet review-posted o/r#12"));
         let mismatch = &b[..b.find("2. ").unwrap()];
@@ -4568,6 +4685,49 @@ mod tests {
         assert!(b.contains("agent-fleet task done task:r/s-rv12-01234567"));
         assert!(b.contains("agent-fleet tell agent:h/s/lead DONE o/r#12"));
         assert!(!b.contains("@@"), "{b}");
+    }
+
+    /// #2830: a tree whose HEAD is another commit, at the start or once the review is done, ends no
+    /// review: the commit is read, nothing is run, and the comment says so.
+    #[test]
+    fn a_reviewer_whose_tree_moved_reads_the_commit_and_says_that_no_tests_ran() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let b = oks(&s, &repos(TOML, None)).remove(0).request.brief;
+        let step = |n: u32| {
+            let from = b.find(&format!("\n{n}. ")).unwrap() + 1;
+            let to = b[from..].find(&format!("\n{}. ", n + 1)).unwrap();
+            &b[from..from + to]
+        };
+        for (n, words) in [
+            (
+                1,
+                "the tree has moved: go on, and do what steps 2, 3 and 4 say",
+            ),
+            (1, "Stop only when the commit itself cannot be read"),
+            (1, &format!("git cat-file -e '{SHA}^{{commit}}'")),
+            (
+                2,
+                &format!(
+                    "In a moved tree read the rules at the commit too (`git show {SHA}:AGENTS.md`)"
+                ),
+            ),
+            (3, &format!("git diff <base>...{SHA}")),
+            (3, &format!("git show {SHA}:<path>`, never from the tree")),
+            (3, &format!("only while HEAD is {SHA} and")),
+            (
+                3,
+                "build and run nothing, check nothing out and stash nothing",
+            ),
+            (4, "Right before you post, run `git rev-parse HEAD` again"),
+            (4, &format!("that you read {SHA}")),
+            (4, "the tree moved to <what it printed>: tests not run"),
+            (4, &format!("repos/o/r/commits/{SHA}/check-runs")),
+            (4, "that nobody ran the tests"),
+        ] {
+            assert!(step(n).contains(words), "step {n}: {words}: {}", step(n));
+        }
+        assert!(!step(3).contains("BLOCKED") && !step(4).contains("BLOCKED"));
     }
 
     #[test]

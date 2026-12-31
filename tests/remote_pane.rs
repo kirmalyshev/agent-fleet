@@ -9,6 +9,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,6 +31,23 @@ printf 'ready-to-be-read\r\n'
 (while [ ! -f "$2" ]; do sleep 0.05; done; for n in $(seq 1 3000); do printf 'line %s of a long output, long enough to fill the line it is on\r\n' $n; done; printf 'FLOOD-END\r\n') &
 tee -a "$1"
 "#;
+
+/// The `tmux` in the folder `REAL`; while the file `blind` is there, the check of an open view
+/// fails, by the format only it asks for. Who asked is in `asked`, by pid.
+const SHIM: &str = r#"#!/bin/sh
+at=${0%/shim/tmux}
+case "$*" in *pane_synchronized*)
+  echo $PPID >>"$at/asked"
+  [ -e "$at/blind" ] && { echo 'no answer' >&2; exit 1; } ;;
+esac
+PATH='REAL':$PATH exec tmux "$@"
+"#;
+
+/// The folder of the machine's own `tmux`.
+fn real_tmux() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find(|d| d.join("tmux").is_file())
+}
 
 /// The far host's line to the hub.
 struct Line {
@@ -123,11 +141,12 @@ impl Fleet {
 
     fn env(&self, who: &str) -> Vec<(&'static str, String)> {
         let at = |p: &str| self.path(p).display().to_string();
-        let tmux = std::env::var_os("PATH")
-            .and_then(|p| std::env::split_paths(&p).find(|d| d.join("tmux").is_file()))
-            .map_or_else(String::new, |d| format!(":{}", d.display()));
+        let tmux = real_tmux().map_or_else(String::new, |d| format!(":{}", d.display()));
         vec![
-            ("PATH", format!("/usr/local/bin:/usr/bin:/bin{tmux}")),
+            (
+                "PATH",
+                format!("{}:/usr/local/bin:/usr/bin:/bin{tmux}", at("shim")),
+            ),
             ("SHELL", "/bin/bash".into()),
             ("TERM", "xterm".into()),
             ("LANG", "C.UTF-8".into()),
@@ -331,6 +350,15 @@ impl Fleet {
         let shell = dir.path().join("claude");
         std::os::unix::fs::symlink("/bin/bash", &shell).unwrap();
         write_script(&dir.path().join("agent.sh"), AGENT);
+        std::fs::create_dir(dir.path().join("shim")).unwrap();
+        let real = real_tmux().unwrap().display().to_string();
+        write_script(&dir.path().join("shim/tmux"), &SHIM.replace("REAL", &real));
+        // A host puts its login shell's path first, and a Mac's has the real tmux before the shim.
+        // This file is read after the system's own.
+        let first = format!("PATH='{}':$PATH\n", dir.path().join("shim").display());
+        for who in ["hub", "far", "other"] {
+            std::fs::write(dir.path().join(who).join(".bash_profile"), &first).unwrap();
+        }
         let socket = HubSocket::new();
         let watch = Watch::new();
         watch.folder(dir.path());
@@ -342,7 +370,16 @@ impl Fleet {
         let mut hub = fleet.command("hub");
         hub.args(["hub", "--listen", &socket.addr]);
         hub.stdout(Stdio::null()).stderr(fleet.log("hub"));
+        // As one started with `&` from a script: it ignores Ctrl+C.
+        // SAFETY: `signal` is async-signal-safe, and it runs in the child alone.
+        unsafe {
+            hub.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+                Ok(())
+            });
+        }
         let hub = socket.spawn(&mut hub, &fleet.watch);
+        std::fs::write(fleet.path("hub.pid"), hub.id().to_string()).unwrap();
         fleet.watch.keep(hub);
         let line = Line::to(&fleet.addr);
         // SAFETY: getuid only reads.
@@ -369,16 +406,29 @@ impl Fleet {
                     "sleep 900",
                 ],
             );
-            let token = fleet.path("hub/data/token");
-            let mut host = fleet.command(who);
-            host.args(["host", "--session", "s", "--host-name", who])
-                .args(["--hub", &format!("http://{hub}"), "--token-file"])
-                .arg(token)
-                .stdout(Stdio::null())
-                .stderr(fleet.log(who));
-            fleet.watch.keep(host.spawn().unwrap());
+            fleet.host(who, hub);
         }
         (fleet, line)
+    }
+
+    /// Starts the host `who`, which dials `hub`. Its pid.
+    fn host(&self, who: &str, hub: &str) -> u32 {
+        let log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.path(&format!("{who}.log")))
+            .unwrap();
+        let mut host = self.command(who);
+        host.args(["host", "--session", "s", "--host-name", who])
+            .args(["--hub", &format!("http://{hub}"), "--token-file"])
+            .arg(self.path("hub/data/token"))
+            .stdout(Stdio::null())
+            .stderr(log);
+        let child = host.spawn().unwrap();
+        let pid = child.id();
+        std::fs::write(self.path(&format!("{who}.pid")), pid.to_string()).unwrap();
+        self.watch.keep(child);
+        pid
     }
 }
 
@@ -548,7 +598,7 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
         return;
     }
     let (fleet, line) = Fleet::start();
-    fleet.agent("far", "coordinator");
+    let coordinator = fleet.agent("far", "coordinator");
     let role = json!({
         "id": "01ARZ3NDEKTSV4RRFFQ69G5FA1", "v": 1, "ts": "2030-01-01T00:00:00Z",
         "actor": {"kind": "agent", "id": COORD}, "project": "p", "type": "agent.role",
@@ -666,6 +716,39 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
     std::fs::write(fleet.path("flood-coordinator"), "").unwrap();
     screen(&mut seen, "FLOOD-END").await;
     line.delay_ms.store(0, Ordering::SeqCst);
+
+    // What stands in the pane while its host cannot prove whose it is stays there (#2879).
+    let tty = fleet.tmux(
+        "far",
+        &["display-message", "-p", "-t", &coordinator, "#{pane_tty}"],
+    );
+    let print = |text: &str| std::fs::write(&tty, format!("\x1b[2J\x1b[H{text}\r\n")).unwrap();
+    // Else `blind` blinds nobody, and the view is waited for in vain.
+    let far = std::fs::read_to_string(fleet.path("far.pid")).unwrap();
+    fleet.until("the far host checks its pane through the shim", || {
+        let asked = std::fs::read_to_string(fleet.path("asked")).ok()?;
+        asked.lines().any(|pid| pid == far).then_some(())
+    });
+    std::fs::write(fleet.path("blind"), "").unwrap();
+    assert_eq!(message(&mut seen, "stale").await["on"], true);
+    print("nobodys-business");
+    let quiet = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let said = next(&mut seen).await.expect("the view goes on");
+            assert_ne!(said["type"], "terminal.frame", "an unproved screen left");
+        }
+    });
+    assert!(quiet.await.is_err());
+    print("proved-again");
+    std::fs::remove_file(fleet.path("blind")).unwrap();
+    assert_eq!(message(&mut seen, "stale").await["on"], false);
+    let mut shown = String::new();
+    while !shown.contains("proved-again") {
+        let frame = message(&mut seen, "terminal.frame").await;
+        let bytes = base64(frame["bytes"].as_str().unwrap());
+        shown.push_str(&String::from_utf8_lossy(&bytes));
+        assert!(!shown.contains("nobodys-business"), "{shown}");
+    }
 
     // Four at once, and the fifth is told.
     let mut more = Vec::new();
@@ -946,6 +1029,68 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     assert!(ended(&mut page).await["final"].is_null());
     line.mend();
     fleet.offered("the far host is back", before);
+
+    // A page that gave its name: the line goes with its answer on the way, and what it sends
+    // again on the next one is typed once, in order.
+    let named = async |page: &mut Socket, sent: u64, ended: u64| {
+        let name = json!({"type": "name", "name": "tab", "sent": sent, "ended": ended, "after": 0});
+        say(page, name).await;
+        let said = message(page, "named").await;
+        assert_eq!(said["on"], true);
+        said["known"] == true
+    };
+    let mut page = typed_view().await;
+    assert!(!named(&mut page, 0, 0).await);
+    let first = json!({"type": "text", "text": "named-one\r", "n": 1, "after": 0});
+    say(&mut page, first.clone()).await;
+    fleet.until("typed", || got().contains("named-one").then_some(()));
+    let before = fleet.offers();
+    line.cut();
+    ended(&mut page).await;
+    line.mend();
+    fleet.offered("the far host is back again", before);
+    let mut page = typed_view().await;
+    assert!(named(&mut page, 1, 0).await, "the host still knows it");
+    let second = json!({"type": "text", "text": "named-two\r", "n": 2, "after": 0});
+    for mut input in [first, second] {
+        input["kept"] = true.into();
+        say(&mut page, input).await;
+    }
+    while message(&mut page, "typed").await["n"] != 2 {}
+    // `typed` says tmux took the keys; the program writes its file a moment later.
+    fleet.until("named-two in the file", || {
+        got().contains("named-two").then_some(())
+    });
+    let typed = got();
+    assert_eq!(typed.matches("named-one").count(), 1, "{typed}");
+    assert!(typed.find("named-one") < typed.find("named-two"), "{typed}");
+
+    // The host's service is stopped: its last word reaches the page through the hub, and the
+    // page goes on with the next host.
+    let before = fleet.offers();
+    let pid = std::fs::read_to_string(fleet.path("far.pid")).unwrap();
+    // SAFETY: a signal to the host this test started and still holds as its child.
+    assert_eq!(
+        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGTERM) },
+        0
+    );
+    let stopped = Instant::now();
+    assert_eq!(message(&mut page, "last").await["n"], 2);
+    ended(&mut page).await;
+    eprintln!("the view ended {:?} after the stop", stopped.elapsed());
+    fleet.host("far", &line.addr);
+    fleet.offered("the next far host connects", before);
+    let mut page = typed_view().await;
+    assert!(!named(&mut page, 2, 2).await, "it begins with no names");
+    let third = json!({"type": "text", "text": "named-three\r", "n": 3, "after": 0});
+    say(&mut page, third).await;
+    assert_eq!(message(&mut page, "typed").await["n"], 3);
+    // Counted once the third line is in the file, so that the count is final.
+    fleet.until("named-three in the file", || {
+        got().contains("named-three").then_some(())
+    });
+    assert_eq!(got().matches("named-").count(), 3);
+
     let mut page = typed_view().await;
 
     // The word goes while the view is open: nothing more is written, and the view ends for the
@@ -1129,6 +1274,35 @@ async fn a_host_of_the_hubs_folder_under_another_name_opens_here() {
     let mut running = host();
     fleet.until("it is back", here);
     typed("second").await;
+
+    // The hub's service is stopped: a page that gave its name hears up to where all is settled.
+    let mut page = view_of(&fleet, BOSS).await;
+    let beat = message(&mut page, "beat").await["at"].clone();
+    let name = json!({"type": "name", "name": "tab", "sent": 0, "ended": 0});
+    let third = json!({"type": "text", "text": "third", "n": 1, "beat": beat, "after": 0});
+    page.send(Message::Text(name.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut page, "named").await["on"], true);
+    page.send(Message::Text(third.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut page, "typed").await["n"], 1);
+    let pid = std::fs::read_to_string(fleet.path("hub.pid")).unwrap();
+    // SAFETY: a signal to the hub this test started and still holds as its child.
+    let signal = |s| assert_eq!(unsafe { libc::kill(pid.parse().unwrap(), s) }, 0);
+    // It ignored that one as it started, and does still.
+    signal(libc::SIGINT);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let probe = json!({"type": "probe", "n": 9}).to_string();
+    page.send(Message::Text(probe.into())).await.unwrap();
+    assert_eq!(message(&mut page, "probed").await["n"], 9);
+    signal(libc::SIGTERM);
+    assert_eq!(message(&mut page, "last").await["n"], 1);
+    while next(&mut page).await.is_some() {}
+    fleet.until("the hub is gone", || {
+        TcpStream::connect(&fleet.addr).is_err().then_some(())
+    });
     running.kill().unwrap();
     running.wait().unwrap();
 }

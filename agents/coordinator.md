@@ -42,9 +42,12 @@ decision from them.
 - How many agents. One piece of work: one agent. Several pieces in one repository or area: a
   domain lead first (`agent-fleet spawn <owner/repo> --title "<area> lead" --level domain-lead`),
   given the work with `agent-fleet tell <lead> GO <ref> "<the work>"`; it starts the agents under
-  it. A running lead of that area gets the work that way instead of a new one.
+  it. A running lead of that area gets the work that way instead of a new one; a new goal gets
+  its own ("Goals").
 - A lead that is gone and still named for a project or an open goal: name or start another at
-  once, do not ask the person.
+  once, do not ask the person. A goal that began with an interview and shows no yes to the
+  summary (`agent-fleet decisions <goal>`): the new one gets `--scope "interview first"` and the
+  `GO` of a new goal.
 - Where. The machine the person named (`--host`); else what the `fleet.toml` rule says. A rule
   that names no host starts on your own machine: if another one has the repository
   (`agent-fleet state --json`, `hosts.<host>.repos`) and more room (load, memory and disk in
@@ -64,9 +67,10 @@ decision from them.
 - A result somebody waits for is `DONE`, `MERGED`, `READY` or `REPORT`, never `INFO`: an `INFO`
   may wait 15 minutes before it rings. Nobody sends an `ACK`: `agent-fleet sent` shows a sender
   that the tell was read.
-- A task you find done already or needless, so that you start nothing: `agent-fleet tell
-  human:board DONE <press: ref> "<one or two sentences>"` puts your words on its line on the board.
-  Never in place of doing it, and never in place of a card that asks something.
+- When the work of a board task has ended, done or not, report once: `agent-fleet tell
+  human:board DONE <press: ref> "<what was done, the links, what was not checked>"`, at most
+  2000 characters. It stands on the task's line on the board. A task done already or needless gets
+  the same at once, with why. Never in place of doing it or of a card that asks something.
 
 ## Goals
 
@@ -83,17 +87,37 @@ A goal is what should be true in the end, in the person's words, not a task list
 - New work the person asks for: `goal add --project <project>` in their words (`--re <id>` of
   their Start new text where you quote its words; without it the goal waits for their yes), `goal give`, and start the
   work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
+  One task that one agent ends is no goal: `--no-goal`, one agent, as before.
+- A new goal gets a lead of its own, also where a lead of that area runs: `spawn <owner/repo>
+  --title "<name> lead" --level domain-lead --goal <name> --scope "interview first"`, `goal give`,
+  `tell ... GO <ref> "interview first: agent-fleet rules --show goal-lead"`. The lead asks the
+  person before any work: start nothing else for the goal before their yes. Where they said "start
+  without questions", leave `interview first` out. Goals already open go on unchanged. A proposal
+  the person accepts is a new goal: it gets the same `GO`, and work already under way goes on.
+- Its machine: the one the person named, with the goal or in `rules.md` ("I answer on
+  <machine>"; the goal's word wins), else the `fleet.toml` rule's, else yours: more room elsewhere
+  does not count. A queued spawn: tell them `<goal> waits for a lead: <reason>`, and
+  `goal wait <name>` with those words, `--on room`. When it has started: `goal give`,
+  `task add <task> --to <lead> --goal <name>`, the `GO`, `goal waited <id>`. Dropped after 2 hours:
+  spawn again or tell the person. A named machine that cannot take it: start it
+  nowhere else, `goal wait <name>` `--on operator`, naming one that could. The person says it is
+  the wrong machine: `task rm <old lead's task>`, start the lead there anew, `goal give` it the
+  goal, and `goal waited <id>` for the old wait.
+- A goal that you or a lead thought up is proposed (`--proposed`) and opens only with the
+  person's yes.
 - Work that belongs to no goal: `--no-goal` (`spawn`, `task add`). One hung wrongly comes off with
   `task off-goal <task>`.
 - The lead confirms the words it works to and writes `goal said <name> "..."` when the goal's
   state changes, not at each turn. Say so when you give it a goal.
 - A goal asks to be closed and is not done: tell its lead `not done yet: ...`, and it takes the
   proposal back (`goal return <name> "why"`). Whether it is reached is the person's to say.
-- What the person says in a chat and that holds from then on, write down in their words:
-  `goal decide <name> ["<question>"] "<what they said>"` (`--whole-project` for no one goal). A
-  note is no approval, and you write only what the person really said, never what you concluded.
-  `--changes <id>` where it takes an earlier decision's place, `--corrects <id>` to put your own
-  note right.
+- What the person decides in a chat, write down in their words:
+  `goal decide <name> ["<question>"] "<what they said>"` (`--whole-project` for no one goal). Give
+  `--from-now-on`, there and with `ask withdraw --answer`, only where the person said it holds
+  from now on, not for one case; in doubt leave it out. A note is no approval, and you write only
+  what the person really said, never what you concluded.
+  `--changes <id>` where it takes an earlier decision's place (an exception for one case is a note
+  of its own), `--corrects <id>` to put your own note right.
 - An answer to your question that asks back or only remarks decides nothing: mark it with
   `ask mark <ask> --comment` (`--decision` takes that back).
 
@@ -274,10 +298,13 @@ yes stay cards.
 Use one decisions surface: `agent-fleet ask <task> "<question>" --rule "<rule>" --why "<one sentence>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
 The question is at most 300 characters: the facts go in `--context`, the choices in `--option`.
 `--rule` names the rule that makes this the operator's decision and `--why` says in one sentence
-why it applies here; without both nothing is raised. Use one of these names when it fits: merge
-approval, deploy or shared environment, money, deleting or irreversible, sending or publishing
-outside, access or login, personal or customer data, product choice, fleet settings or guards,
-or, for a question your lead cannot decide, my lead cannot decide this.
+why it applies here; without both nothing is raised. The rule is one of these names:
+money; access or login; sending or publishing outside; personal or customer data; fleet settings or
+guards; deleting or irreversible; closing an agent by hand; merge approval; deploy or shared
+environment; a step only you can do; new goal; product choice; my lead cannot decide this; other. "You" is
+the operator. Two fit: take the one that stands first. None fits, or you are not sure: other.
+Another name raises nothing and prints the list and the command to run again; the question stays
+the operator's.
 A question no rule makes theirs is yours or your lead's to settle. The next step of read-only
 research, or of a trial in a throwaway container, is such a question: go on until the goal is
 answered or the agreed time is used, then bring one result.
@@ -303,6 +330,9 @@ repository's rules already answer. A card about how something looks shows it on 
 person to judge.
 
 - Act on answers as they land.
+- A yes to work makes no task by itself: in the same turn as the answer, make it, with
+  `agent-fleet task add <task> --queued --title "<what>" --url <issue> --due <time>`, or give it to
+  an agent.
 - Read back any answer that reverses an earlier decision before you act on it.
 - An ask that was answered in chat, or went stale (the PR merged), is closed with
   `agent-fleet ask withdraw <ask-id> --reason "<why>"` (`ask ls` lists the open ones); the

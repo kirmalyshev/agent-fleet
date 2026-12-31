@@ -107,21 +107,36 @@ pub(crate) async fn keep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         bail!("pid {pid}: where it runs is unreadable — whose process is this?");
     };
     let state = ctx.state().await?;
-    let trees: Vec<String> = state
-        .worktrees
-        .values()
-        .filter(|w| w.state.host == host)
+    let here = || state.worktrees.values().filter(|w| w.state.host == host);
+    let trees: Vec<String> = here().map(|w| scan::real(&w.state.path)).collect();
+    let mains: Vec<String> = here()
+        .filter(|w| scan::real(&w.state.path) == scan::real(&w.state.repo))
         .map(|w| scan::real(&w.state.path))
         .collect();
     let assigned: Vec<(String, Option<String>)> = state
-        .assigned_worktrees(&host)
+        .assigned_worktree_details(&host)
         .into_iter()
-        .map(|(a, t)| (a, t.map(|t| scan::real(&t))))
+        // A tree a reviewer borrows stays its author's (#582).
+        .filter(|a| !a.borrowed)
+        .map(|a| (a.agent, a.worktree.map(|t| scan::real(&t))))
         .collect();
     let me = ctx.me().await?;
     let known = |id: &str| state.agents.contains_key(id);
     kill::keep_parties(&me.id, &me.id, &known).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let tree_owner = kill::tree_owner(&assigned, &trees, &cwd);
+    // Its marks first, by the name that agent has now, then its folder (#3083).
+    let claim = {
+        let attrib = scan::Attrib::of(&state, &host, &procs, Vec::new(), scan::env_mark);
+        kill::Claim::of(&state, &me.id, attrib.whose(&procs, *pid))
+    };
+    let tree_owner = claim
+        .owner(&me.id)
+        .or_else(|| kill::tree_owner(&assigned, &trees, &mains, &cwd));
+    if tree_owner.is_none() && claim == kill::Claim::Unread {
+        eprintln!(
+            "pid {pid}: its environment cannot be read and its folder names no one agent: kept \
+             on your word"
+        );
+    }
     // --for resolves like tell's agent names, and only where it applies: a short name
     // names an up agent, a full id needs no lookup, an unknown name is refused.
     let for_agent = match (tree_owner.is_none(), for_agent) {
@@ -242,10 +257,7 @@ where
 
 /// Whether this command is a person's own (#2674); `Err` says why it is taken for an agent's.
 pub(crate) fn person() -> Result<(), String> {
-    use std::io::IsTerminal;
-    let table = crate::kill::names().map_err(|e| format!("the processes cannot be read: {e:#}"))?;
-    let terminal = std::io::stdin().is_terminal();
-    crate::kill::person(&table, std::process::id(), terminal).map_err(str::to_string)
+    crate::kill::person_here()
 }
 
 /// Whether the machine's fleet.toml lets agents retire by hand. Unread counts as not.
@@ -308,7 +320,7 @@ async fn gate(
     match by_agent_may(&state, by, agent, card, plain, now) {
         Ok(ask) => {
             // What it leaves open is named, or nobody would think of it again (#3010).
-            if ask.is_some() && !crate::work_ended::nobodys(&state, agent).is_empty() {
+            if ask.is_some() && !state.nobodys(agent).is_empty() {
                 eprintln!("{}: give it on", crate::idle::given_up(&state, agent));
             }
             Ok(ask)

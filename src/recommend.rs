@@ -50,6 +50,9 @@ pub enum Keep {
     OpenAsk,
     KeptProcess,
     Resource(String),
+    /// Another agent's job, or a gone one's, holds or queues for it in the agent's own tree: a
+    /// retire takes the tree, and stops a detached job there as a leftover (#3066).
+    JobInTree(String),
     /// A standing lead, or anyone who leads an agent that is up (#201, #288).
     Lead,
     /// Tasks its own exit released and nobody has claimed since it came back (#2215).
@@ -70,6 +73,7 @@ impl std::fmt::Display for Keep {
             Self::OpenAsk => write!(f, "an ask of its is open"),
             Self::KeptProcess => write!(f, "it owns a kept process"),
             Self::Resource(r) => write!(f, "holds or queues for {r}"),
+            Self::JobInTree(r) => write!(f, "another's job for {r} is in its tree"),
             Self::Lead => write!(f, "it is a lead"),
             Self::ReleasedByExit(n) => write!(f, "{n} unfinished task(s) its exit released"),
         }
@@ -150,16 +154,13 @@ pub fn keeps(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -
     if s.kepts().any(|k| k.agent == id) {
         keep.push(Keep::KeptProcess);
     }
-    if let Some(t) = tree {
-        for r in s.resources.values().filter(|r| r.host == a.host) {
-            let in_tree = |h: &crate::state::Hold| {
-                h.cwd
-                    .as_deref()
-                    .is_some_and(|c| c == t.path || c.starts_with(&format!("{}/", t.path)))
-            };
-            if r.holder.iter().chain(r.waiting.iter()).any(in_tree) {
-                keep.push(Keep::Resource(r.resource.clone()));
-            }
+    for r in s.resources.values().filter(|r| r.host == a.host) {
+        let seats = || r.holder.iter().chain(&r.waiting);
+        if seats().any(|h| s.charges(id, a, h)) {
+            keep.push(Keep::Resource(r.resource.clone()));
+        }
+        if seats().any(|h| s.others_seat_in_own_tree(id, a, h)) {
+            keep.push(Keep::JobInTree(r.resource.clone()));
         }
     }
     let level = s.roles.get(id).map(|r| r.level);
@@ -261,6 +262,124 @@ mod tests {
             },
         );
         s
+    }
+
+    /// #3066: a reviewer in its author's tree is not kept by the author's heavy job, nor said to
+    /// hold it, once the job's host names the author. With no name both are, as before.
+    #[test]
+    fn a_heavy_job_is_charged_to_the_agent_its_host_names() {
+        use crate::doctor::resource_wait;
+        use crate::state::{Hold, Resource};
+        let now = Utc::now();
+        let mut s = state(AgentState::Idle, 0, 0, true);
+        let rev = "agent:h/s/rev";
+        let there = s.agents[ID].clone();
+        s.agents.insert(rev.into(), there);
+        s.successors.insert("agent:h/s/before".into(), ID.into());
+        let seat = |by: Option<&str>, cwd: &str| Hold {
+            pid: 7,
+            started: None,
+            cwd: Some(cwd.into()),
+            scope: None,
+            since: now,
+            agent: by.map(Into::into),
+        };
+        // Who is kept, who is said to hold or wait, for a seat of `by` in `cwd`.
+        let charged = |by: Option<&str>, cwd: &str, waits: bool| {
+            let mut s = s.clone();
+            let (holder, waiting) = match waits {
+                true => (None, vec![seat(by, cwd)]),
+                false => (Some(seat(by, cwd)), vec![]),
+            };
+            let r = Resource {
+                host: "h".into(),
+                resource: "heavy".into(),
+                holder,
+                waiting,
+            };
+            s.resources.insert("h:heavy".into(), r);
+            [ID, rev].map(|id| {
+                let a = &s.agents[id];
+                let kept = keeps(&s, id, a, now)
+                    .iter()
+                    .any(|k| matches!(k, Keep::Resource(_)));
+                assert_eq!(kept, resource_wait(&s, id, a).is_some(), "{id}: one answer");
+                kept
+            })
+        };
+        for waits in [false, true] {
+            assert_eq!(charged(None, "/w/a/x", waits), [true, true], "as before");
+            assert_eq!(charged(Some(ID), "/w/a", waits), [true, false]);
+            assert_eq!(charged(Some(rev), "/w/a", waits), [false, true]);
+            assert_eq!(charged(Some(rev), "/elsewhere", waits), [false, true]);
+            let before = charged(Some("agent:h/s/before"), "/w/a", waits);
+            assert_eq!(
+                before,
+                [true, false],
+                "a predecessor's job is its successor's"
+            );
+            let gone = charged(Some("agent:h/s/gone"), "/w/a", waits);
+            assert_eq!(gone, [false, false], "nobody else is charged");
+            assert_eq!(charged(None, "/w/ab", waits), [false, false]);
+        }
+    }
+
+    /// #3066: another's job in an agent's own tree keeps the agent, for its retire would take the
+    /// tree. A reviewer that borrows the tree, or an agent in place, takes none and may go.
+    #[test]
+    fn a_job_of_another_in_its_own_tree_keeps_an_agent() {
+        use crate::state::{Hold, MADE, Resource};
+        let now = Utc::now();
+        // `by`'s job stands in `cwd`; `spawn` is what the request of ID's spawn adds.
+        let kept = |by: &str, cwd: &str, waits: bool, spawn: Option<serde_json::Value>| {
+            let mut s = state(AgentState::Idle, 0, 0, true);
+            if let Some(more) = spawn {
+                let mut req = serde_json::json!({
+                    "name": "a", "agent": ID, "host": "h", "session": "s", "repo": "o/r",
+                    "branch": "b", "profile": "p", "brief": "", "why": "t"
+                });
+                let more = more.as_object().unwrap().clone();
+                req.as_object_mut().unwrap().extend(more);
+                let req = serde_json::from_value(req).unwrap();
+                let sp = crate::state::Spawn::requested(req, "host:h".into(), "e".into(), now);
+                s.spawns.insert("e".into(), sp);
+            }
+            let seat = Hold {
+                pid: 7,
+                started: None,
+                cwd: Some(cwd.into()),
+                scope: None,
+                since: now,
+                agent: Some(by.into()),
+            };
+            let (holder, waiting) = match waits {
+                true => (None, vec![seat]),
+                false => (Some(seat), vec![]),
+            };
+            let r = Resource {
+                host: "h".into(),
+                resource: "heavy".into(),
+                holder,
+                waiting,
+            };
+            s.resources.insert("h:heavy".into(), r);
+            let all = keeps(&s, ID, &s.agents[ID], now);
+            assert!(!all.contains(&Keep::Resource("heavy".into())) || by == ID);
+            all.contains(&Keep::JobInTree("heavy".into()))
+        };
+        let gone = "agent:h/s/gone";
+        for waits in [false, true] {
+            assert!(kept(gone, "/w/a/x", waits, None));
+            assert!(kept(gone, "/w/a", waits, Some(serde_json::json!({}))));
+            assert!(!kept(ID, "/w/a", waits, None), "its own is charged to it");
+            assert!(!kept(gone, "/w/ab", waits, None), "beside its tree");
+            let borrows = serde_json::json!({
+                "worktree": "/w/a", "why": format!("x READY o/r#1 at {}; {MADE}", "a".repeat(40))
+            });
+            assert!(!kept(gone, "/w/a", waits, Some(borrows)), "a borrowed tree");
+            let in_place = serde_json::json!({ "in_place": true });
+            assert!(!kept(gone, "/w/a", waits, Some(in_place)), "in place");
+        }
     }
 
     /// #1444: no `READY` ever named it the implementer, and an open or draft PR of its
