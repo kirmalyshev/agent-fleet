@@ -1709,7 +1709,8 @@ pub(crate) enum GoalCmd {
         re: Option<String>,
         /// The person said it holds from now on, not for one case: it stands open under "What
         /// you told your leads". Without it the note is under "All notes". In doubt leave it out.
-        /// A note that corrects or changes such a one holds so without it.
+        /// Once given it stays with the note and with what corrects or changes it; only the
+        /// person takes it away, with "That is wrong".
         #[arg(long)]
         from_now_on: bool,
     },

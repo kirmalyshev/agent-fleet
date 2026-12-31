@@ -716,7 +716,14 @@ impl Hub {
         if matches!(e.body, Known::SaidKept(_)) {
             return self.keep_said(e);
         }
-        if let Some(id) = self.refuses_note(&e)? {
+        let mut retry = self.refuses_note(&e)?;
+        // The correction it was made into is held to the same rules.
+        if let Some(id) = &retry
+            && self.marks_by_correcting(&mut e, id)
+        {
+            retry = self.refuses_note(&e)?;
+        }
+        if let Some(id) = retry {
             return Ok(Accepted {
                 id,
                 duplicate: true,
@@ -1147,8 +1154,29 @@ impl Hub {
         }
         Ok(None)
     }
+
+    /// #2584: a note said again with `--from-now-on`, where the one that stands has no such mark,
+    /// is no retry: it is written as a correction of that note, so the mark is not dropped. Also
+    /// where the command named another to correct: that one the standing note already replaced.
+    fn marks_by_correcting(&self, e: &mut event::Envelope<Known>, retried: &str) -> bool {
+        let Known::DecisionNoted(d) = &mut e.body else {
+            return false;
+        };
+        let Ok(book) = self.book.read() else {
+            return false;
+        };
+        let holds = book.entries.get(retried).and_then(|e| e.holds);
+        if d.standing != Some(true) || holds == Some(true) {
+            return false;
+        }
+        d.corrects = Some(retried.into());
+        true
+    }
+
     /// #2584: a note that corrects or changes one that holds from now on holds so too, flag or
-    /// no flag: a forgotten one takes no standing word off the open list.
+    /// no flag: a forgotten one takes no standing word off the open list. And a correction of a
+    /// note that was never marked stays unmarked: a mended spelling takes nothing off that list,
+    /// while a change is a new word and keeps what its writer said of it.
     fn keeps_from_now_on(&self, e: &mut event::Envelope<Known>) {
         let Known::DecisionNoted(d) = &mut e.body else {
             return;
@@ -1156,12 +1184,16 @@ impl Hub {
         let Ok(book) = self.book.read() else {
             return;
         };
-        let held = |id: &Option<String>| {
-            let old = id.as_ref().and_then(|id| book.entries.get(id));
-            old.is_some_and(|e| e.holds == Some(true))
-        };
+        let old = |id: &Option<String>| id.as_ref().and_then(|id| book.entries.get(id));
+        let held = |id| old(id).is_some_and(|e| e.holds == Some(true));
         if held(&d.corrects) || held(&d.changes) {
             d.standing = Some(true);
+        } else if d.standing == Some(false)
+            && let Some(was) = old(&d.corrects)
+            && was.holds.is_none()
+            && (d.changes.is_none() || d.changes == was.changes)
+        {
+            d.standing = None;
         }
     }
 

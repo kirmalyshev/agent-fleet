@@ -1553,3 +1553,196 @@ fn a_note_that_takes_a_standing_ones_place_holds_from_now_on_too() {
     let (_, holds) = note("tonight only", false, Some(&once), None);
     assert_eq!(holds, Some(false), "one case stays one case");
 }
+
+/// #2584: a note said again to add the flag is written as a correction of the first, so the
+/// person's standing word is not answered "written down already" and dropped.
+#[test]
+fn a_note_said_again_with_the_flag_corrects_the_first() {
+    // The flag forgotten, and a note written before there was one.
+    for unmarked in [Some(false), None] {
+        let mut h = hub();
+        let state = h.state.clone();
+        lead_says(&mut h, created(false));
+        h.take_book(state, Default::default(), None).unwrap();
+        let mut note = |words: &str, standing, corrects: Option<&str>| {
+            let body = Known::DecisionNoted(crate::event::DecisionNoted {
+                words: words.into(),
+                question: None,
+                goal: Some("goal:a".into()),
+                said: "chat".into(),
+                corrects: corrects.map(Into::into),
+                changes: None,
+                standing,
+            });
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: LEAD.into(),
+            };
+            let e = Envelope::new(actor, "project:p", body);
+            let raw = serde_json::to_value(&e).unwrap();
+            h.submit_as(&raw, &crate::hub::Scope::Shared(Default::default()))
+                .unwrap()
+        };
+        let first = note("tabs", unmarked, None);
+        assert!(note("tabs", unmarked, None).duplicate, "a retry");
+        let marked = note("tabs", Some(true), None);
+        assert!(!marked.duplicate && marked.id != first.id);
+        // With the flag or without it, the marked one is a retry and keeps its mark.
+        for again in [Some(true), Some(false)] {
+            let got = note("tabs", again, None);
+            assert!(got.duplicate && got.id == marked.id, "{again:?}");
+        }
+        let board = serde_json::to_value(h.goals_board(Utc::now())).unwrap();
+        let open = board["noted"].as_array().unwrap();
+        assert_eq!(open.len(), 1, "{board}");
+        assert_eq!(open[0]["id"], marked.id.as_str());
+        assert_eq!(open[0]["standing"], true);
+        assert_eq!(board["notedAll"], 1);
+        let book = h.book.get().unwrap();
+        assert!(!book.holds(&first.id) && book.holds(&marked.id));
+    }
+    // Corrected without the flag, then the same command with it: it names the first one, and
+    // what it replaces is the note that stands now.
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    h.take_book(state, Default::default(), None).unwrap();
+    let mut note = |words: &str, standing, corrects: Option<&str>| {
+        let body = Known::DecisionNoted(crate::event::DecisionNoted {
+            words: words.into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: corrects.map(Into::into),
+            changes: None,
+            standing,
+        });
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: LEAD.into(),
+        };
+        let e = Envelope::new(actor, "project:p", body);
+        let raw = serde_json::to_value(&e).unwrap();
+        h.submit_as(&raw, &crate::hub::Scope::Shared(Default::default()))
+            .unwrap()
+    };
+    let a = note("spaces", Some(false), None);
+    let b = note("tabs", Some(false), Some(&a.id));
+    let c = note("tabs", Some(true), Some(&a.id));
+    assert!(!c.duplicate && c.id != b.id);
+    let board = serde_json::to_value(h.goals_board(Utc::now())).unwrap();
+    let open = board["noted"].as_array().unwrap();
+    assert_eq!(open.len(), 1, "{board}");
+    assert_eq!(open[0]["id"], c.id.as_str());
+    assert_eq!(board["notedAll"], 1);
+    let book = h.book.get().unwrap();
+    assert!(!book.holds(&a.id) && !book.holds(&b.id) && book.holds(&c.id));
+}
+
+/// #2584: what is written for every old note, way of writing on it, and flag.
+#[test]
+fn what_a_note_on_an_older_one_comes_to() {
+    const T: Option<bool> = Some(true);
+    const F: Option<bool> = Some(false);
+    const NONE: Option<bool> = None;
+    #[derive(Debug, Clone, Copy)]
+    enum Way {
+        Correction,
+        Change,
+        Retry,
+    }
+    use Way::*;
+    // The old note's mark, the way, then what stands without the flag and with it.
+    for (old, way, without, with) in [
+        (T, Correction, T, T),
+        (T, Change, T, T),
+        (T, Retry, T, T),
+        (F, Correction, F, T),
+        (F, Change, F, T),
+        (F, Retry, F, T),
+        (NONE, Correction, NONE, T),
+        (NONE, Change, F, T),
+        (NONE, Retry, NONE, T),
+    ] {
+        for (flag, expected) in [(false, without), (true, with)] {
+            let case = format!("{old:?} {way:?} flag {flag}");
+            let mut h = hub();
+            let state = h.state.clone();
+            lead_says(&mut h, created(false));
+            h.take_book(state, Default::default(), None).unwrap();
+            let mut note = |words: &str, standing, corrects, changes| {
+                let body = Known::DecisionNoted(crate::event::DecisionNoted {
+                    words: words.into(),
+                    question: None,
+                    goal: Some("goal:a".into()),
+                    said: "chat".into(),
+                    corrects,
+                    changes,
+                    standing,
+                });
+                let actor = crate::event::Actor {
+                    kind: crate::event::ActorKind::Agent,
+                    id: LEAD.into(),
+                };
+                let e = Envelope::new(actor, "project:p", body);
+                let raw = serde_json::to_value(&e).unwrap();
+                h.submit_as(&raw, &crate::hub::Scope::Shared(Default::default()))
+                    .unwrap()
+            };
+            let first = note("tabs", old, None, None).id;
+            let again = |note: &mut dyn FnMut(
+                &str,
+                Option<bool>,
+                Option<String>,
+                Option<String>,
+            ) -> crate::hub::Accepted| match way {
+                Correction => note("spaces", Some(flag), Some(first.clone()), None),
+                Change => note("spaces", Some(flag), None, Some(first.clone())),
+                Retry => note("tabs", Some(flag), None, None),
+            };
+            let got = again(&mut note);
+            // The same command once more writes nothing.
+            let twice = again(&mut note);
+            assert!(twice.duplicate && twice.id == got.id, "{case}");
+            // Only a retry that adds nothing is no new note.
+            let is_new = !matches!(way, Retry) || (flag && old != T);
+            assert_eq!(!got.duplicate, is_new, "{case}");
+            let book = h.book.get().unwrap();
+            assert!(book.holds(&got.id), "{case}");
+            assert_eq!(book.entries[&got.id].holds, expected, "{case}");
+        }
+    }
+}
+
+/// #2584: the flag does not bring back a note the person struck out.
+#[test]
+fn a_struck_note_said_again_with_the_flag_stays_struck() {
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    h.take_book(state, Default::default(), None).unwrap();
+    let body = |standing| {
+        Known::DecisionNoted(crate::event::DecisionNoted {
+            words: "tabs".into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: None,
+            changes: None,
+            standing,
+        })
+    };
+    let first = lead_says(&mut h, body(Some(false)));
+    press(&mut h, "p1", now(), json!({"do": "strike", "note": first})).unwrap();
+    let actor = crate::event::Actor {
+        kind: crate::event::ActorKind::Agent,
+        id: LEAD.into(),
+    };
+    let e = Envelope::new(actor, "project:p", body(Some(true)));
+    let raw = serde_json::to_value(&e).unwrap();
+    let why = h.submit_as(&raw, &crate::hub::Scope::Shared(Default::default()));
+    let why = format!("{:?}", why.unwrap_err());
+    assert!(why.contains("Undo is the way back"), "{why}");
+    let board = serde_json::to_value(h.goals_board(Utc::now())).unwrap();
+    assert_eq!(board["noted"].as_array().unwrap().len(), 0, "{board}");
+}

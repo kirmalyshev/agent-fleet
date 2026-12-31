@@ -71,6 +71,8 @@ async fn decide(
     };
     match written? {
         (true, id) => println!("written down already: {id}"),
+        // Also a note said again to add the flag: the hub wrote it as a correction.
+        (false, id) if from_now_on => println!("decision.noted {id}: it now holds from now on"),
         (false, id) => println!("decision.noted {id}"),
     }
     Ok(())
