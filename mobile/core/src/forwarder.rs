@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::hubs::Paired;
 use crate::link::hex;
-use crate::noise::{self, Failure};
+use crate::noise::{self, Failure, Tunnel};
 
 /// The longest request head read before the secret is seen.
 const MAX_HEAD: usize = 16 * 1024;
@@ -26,6 +26,10 @@ const HEAD_TIME: Duration = Duration::from_secs(5);
 /// Connections that have not shown the secret; a new one beyond them ends the oldest, so who only
 /// holds connections open keeps the web view out of none.
 const MAX_UNPROVEN: usize = 32;
+/// How often in a row the hub must refuse before the web view is told: the board stops at a 401,
+/// and one handshake cut short (a suspended app, a hub that restarts) looks like a refusal.
+const REFUSALS: usize = 4;
+const REFUSAL_PAUSE: Duration = Duration::from_millis(500);
 
 /// Stops listening, and ends every connection, when dropped.
 pub struct Forwarder {
@@ -249,7 +253,7 @@ async fn serve(mut client: TcpStream, door: Arc<Door>, evicted: oneshot::Receive
             let on = "<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=/#token=phone\">";
             answer(client, "200 OK", &set, "text/html", on).await;
         }
-        Verdict::Carry => match noise::dial(&door.hub.peer(), &[]).await {
+        Verdict::Carry => match dial(&door.hub).await {
             Ok(tunnel) => {
                 let _ = tunnel.carry(client, &head).await;
             }
@@ -263,6 +267,18 @@ async fn serve(mut client: TcpStream, door: Arc<Door>, evicted: oneshot::Receive
             }
         },
     }
+}
+
+/// A connection for one request, of which the hub has seen nothing until it is admitted: so
+/// dialling again sends nothing twice.
+async fn dial(hub: &Paired) -> Result<Tunnel, Failure> {
+    for _ in 1..REFUSALS {
+        match noise::dial(&hub.peer(), &[]).await {
+            Err(Failure::Refused) => tokio::time::sleep(REFUSAL_PAUSE).await,
+            done => return done,
+        }
+    }
+    noise::dial(&hub.peer(), &[]).await
 }
 
 async fn answer(mut client: TcpStream, status: &str, headers: &str, kind: &str, body: &str) {
