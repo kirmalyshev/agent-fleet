@@ -64,6 +64,15 @@ pub fn parse_ps(s: &str) -> HashMap<u32, Proc> {
         .collect()
 }
 
+/// The program a file's path names: the outermost app, else the file. `None` for a file called
+/// by a version, as Claude Code's is.
+pub fn name_of_path(path: &str) -> Option<String> {
+    let app = path.split('/').find_map(|part| part.strip_suffix(".app"));
+    let name = app.or_else(|| path.rsplit('/').next())?;
+    let version = name.starts_with(|c: char| c.is_ascii_digit());
+    (!name.is_empty() && !version).then(|| name.to_string())
+}
+
 /// `ps` lstart, `Sat Nov 15 21:31:45 2025` in the local zone, → Utc.
 pub fn parse_lstart(s: &str) -> Option<DateTime<Utc>> {
     chrono::NaiveDateTime::parse_from_str(s, "%a %b %d %H:%M:%S %Y")

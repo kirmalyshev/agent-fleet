@@ -1057,6 +1057,10 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
         say(&mut page, input).await;
     }
     while message(&mut page, "typed").await["n"] != 2 {}
+    // `typed` says tmux took the keys; the program writes its file a moment later.
+    fleet.until("named-two in the file", || {
+        got().contains("named-two").then_some(())
+    });
     let typed = got();
     assert_eq!(typed.matches("named-one").count(), 1, "{typed}");
     assert!(typed.find("named-one") < typed.find("named-two"), "{typed}");
@@ -1081,6 +1085,10 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     let third = json!({"type": "text", "text": "named-three\r", "n": 3, "after": 0});
     say(&mut page, third).await;
     assert_eq!(message(&mut page, "typed").await["n"], 3);
+    // Counted once the third line is in the file, so that the count is final.
+    fleet.until("named-three in the file", || {
+        got().contains("named-three").then_some(())
+    });
     assert_eq!(got().matches("named-").count(), 3);
 
     let mut page = typed_view().await;
