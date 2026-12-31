@@ -215,12 +215,16 @@ pub fn handoff_to(cfg: &FleetConfig, own: &str, to: Option<&str>, lead: bool) ->
 }
 
 /// The HANDOFF paragraph a takeover brief opens with. `checkout`: the successor's tree, when it
-/// is the repository's main checkout and no worktree of its own.
+/// is the repository's main checkout and no worktree of its own; empty where its path is not known.
 pub fn handoff_note(old: &str, extra: &str, checkout: Option<&str>) -> String {
     let held = match checkout {
         None => "this worktree already holds its work".to_string(),
         Some(path) => format!(
-            "you run where it did, in `{path}`: the repository's main checkout, not a fresh worktree on a branch of your own, whatever the brief says of one. Others use this checkout too; its work is there"
+            "you run where it did, in {}the repository's main checkout, not a fresh worktree on a branch of your own, whatever the brief says of one. Others use this checkout too; its work is there",
+            match path {
+                "" => String::new(),
+                path => format!("`{path}`: "),
+            }
         ),
     };
     let mut s = format!(
@@ -263,6 +267,49 @@ pub fn pinned_away<'a>(cfg: &'a FleetConfig, own: &str, to: &str, host: &str) ->
     (pin != host).then_some(pin)
 }
 
+/// Whether two profiles start their program with the same environment. Another one can point it
+/// to other settings (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), and so to other permissions.
+fn same_env(a: &crate::fleet_config::Profile, b: &crate::fleet_config::Profile) -> bool {
+    let names = |p: &crate::fleet_config::Profile| {
+        p.unset_env
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    a.env == b.env && a.env_file == b.env_file && names(a) == names(b)
+}
+
+/// #3075: at the first handover of an agent somebody started by hand, another profile than the
+/// one it was taken in with may ask a person less. That is a person's to choose. Its successor's
+/// record is a spawn's, so a later handover is like any other.
+fn may_change_profile(
+    cfg: &FleetConfig,
+    sp: &Spawn,
+    to: &str,
+    person: impl FnOnce() -> Result<(), String>,
+) -> Result<()> {
+    let own = sp.request.profile.as_str();
+    if !sp.adopted || own == to {
+        return Ok(());
+    }
+    let as_much = match (cfg.profiles.get(own), cfg.profiles.get(to)) {
+        (Some(a), Some(b)) if a.kind == b.kind && same_env(a, b) => {
+            crate::program::Program::of(&a.kind)
+                .is_some_and(|p| !p.asking.asks_less(&a.args, &b.args))
+        }
+        _ => false,
+    };
+    if as_much {
+        return Ok(());
+    }
+    person().map_err(|why| {
+        anyhow!(
+            "{} was started by hand and taken in with profile {own:?}, and {to:?} may ask a person less: only a person hands it over to that one ({why}). `--to {own}` goes",
+            short(&sp.request.agent)
+        )
+    })
+}
+
 /// The `spawn.requested` a handoff writes: the agent's repo, issue, branch and EXISTING
 /// worktree to a new agent of `to`, with `replaces` naming the agent to close.
 #[allow(clippy::too_many_arguments)] // ponytail: bundle into a struct if it grows again
@@ -280,6 +327,18 @@ pub fn handoff_request(
     let Some(p) = cfg.profiles.get(to) else {
         bail!("no profile {to:?} in fleet.toml");
     };
+    // The fleet neither closes a chat of T3 Code nor starts one in its place (#2193).
+    let pane = state.agents.get(&old.agent).and_then(|a| a.pane.as_deref());
+    if pane.is_some_and(crate::mux::taken_pane) {
+        bail!(
+            "{} is a chat of T3 Code, which the fleet does not close",
+            old.name
+        );
+    }
+    may_change_profile(cfg, sp, to, || match cfg!(test) {
+        true => Err("a test".into()),
+        false => crate::kill::person_here(),
+    })?;
     if let Some(pin) = pinned_away(cfg, &old.profile, to, &old.host) {
         bail!(
             "profile {to:?} is pinned to host {pin}; a handoff cannot move {}'s worktree from {}",
@@ -374,15 +433,28 @@ pub fn handoff_request(
     let worktree = sp
         .result()
         .and_then(|r| r.worktree.clone())
-        .or_else(|| old.worktree.clone())
-        .context("the agent has no worktree to hand over")?;
+        .or_else(|| old.worktree.clone());
+    // One taken in from the main checkout names no tree (#3075): its host starts the successor
+    // in its own checkout of the repository.
+    if worktree.is_none() && !(sp.adopted && old.in_place) {
+        bail!("the agent has no worktree to hand over");
+    }
     // The id's name: after a rename the record still has the old one.
     let known_as = crate::agent_id::short(&old.agent);
+    // One taken in from the main checkout, or on no branch, names none (#3075), and a host starts
+    // nothing on an empty one: its name, as for a spawn in place.
+    let branch = match sp.branch() {
+        "" => known_as,
+        branch => branch,
+    };
     // A linked worktree has a `.git` file; a main checkout has the folder.
-    let checkout = std::path::Path::new(&worktree)
-        .join(".git")
-        .is_dir()
-        .then_some(worktree.as_str());
+    let checkout = match &worktree {
+        None => Some(""),
+        Some(tree) => {
+            let main = Path::new(tree).join(".git").is_dir();
+            main.then_some(tree.as_str())
+        }
+    };
     let src = std::fs::read_to_string(cfg_dir.join(&cfg.brief))
         .with_context(|| format!("read {}", cfg_dir.join(&cfg.brief).display()))?;
     let src = crate::shipped::in_force(&cfg_dir.join(&cfg.brief), src);
@@ -414,7 +486,7 @@ pub fn handoff_request(
         ("SLUG", old.repo.as_str()),
         ("ISSUE", &old.issue.map_or(String::new(), |i| i.to_string())),
         ("TITLE", title),
-        ("BRANCH", sp.branch()),
+        ("BRANCH", branch),
         ("SCOPE", ""),
         ("HOST", old.host.as_str()),
         ("LEVEL", &level.to_string()),
@@ -461,12 +533,12 @@ pub fn handoff_request(
         session: cfg.session.clone(),
         repo: old.repo.clone(),
         issue: old.issue,
-        branch: sp.branch().to_string(),
+        branch: branch.to_string(),
         profile: to.to_string(),
         brief,
         level: Some(level),
         lead,
-        worktree: Some(worktree),
+        worktree,
         // Wire phase 1 (#640): write the old shape. An old peer refuses a spawn id here and
         // the new `handoff` field; the next release writes both.
         replaces: Some(old.agent.clone()),
@@ -656,6 +728,16 @@ pub fn handoff_tree(
     local: bool,
 ) -> Result<()> {
     let old = &sp.request;
+    // Taken in from the main checkout (#3075): there is no tree to look for, or to change.
+    if req.in_place && req.worktree.is_none() {
+        if *tree != Tree::Recorded {
+            bail!(
+                "{} works in the repository's main checkout: hand it over without `--worktree` or `--fresh`",
+                old.name
+            );
+        }
+        return Ok(());
+    }
     let recorded = req.worktree.clone().unwrap_or_default();
     let landed = sp.answered().unwrap_or(sp.since);
     let live = tree_live(state, &old.host, &recorded, local, landed);
@@ -762,7 +844,10 @@ impl Here<'_> {
     /// into the brief, and the host asks this at every pass, so GitHub is not asked for it.
     pub(crate) fn own_handover_refusal(&self, state: &State, agent: &str) -> Option<String> {
         let Some(sp) = state.spawn_of(agent) else {
-            return Some("it has no spawn record".into());
+            return Some(format!(
+                "it has no spawn record; its lead, the coordinator or a person gives it one with `agent-fleet take-in {} --profile <profile>`",
+                short(agent)
+            ));
         };
         let built = self.request(state, sp, &sp.request.profile, "", "");
         built.err().map(|e| format!("{e:#}"))
@@ -908,6 +993,117 @@ mod tests {
         assert_eq!(pinned_away(&pinned, "sonnet", "sonnet", "h"), None);
         assert_eq!(pinned_away(&pinned, "devin", "sonnet", "h"), Some("other"));
         assert_eq!(pinned_away(&pinned, "devin", "sonnet", "other"), None);
+    }
+
+    /// #3075: the first handover of a taken-in agent to another profile, by `--to` or by the
+    /// fallback, is a person's where that profile may ask less.
+    #[test]
+    fn a_first_handover_to_a_profile_that_asks_less_is_a_persons() {
+        let toml = r#"
+            session = "s"
+            brief = "b.md"
+            [profiles.careful]
+            kind = "claude"
+            args = ["--permission-mode", "acceptEdits"]
+            prefix = "c-"
+            fallback = "free"
+            [profiles.same]
+            kind = "claude"
+            args = ["--model", "opus", "--permission-mode", "acceptEdits"]
+            prefix = "m-"
+            [profiles.free]
+            kind = "claude"
+            args = ["--dangerously-skip-permissions"]
+            prefix = "f-"
+            [profiles.env]
+            kind = "claude"
+            args = ["--permission-mode", "acceptEdits"]
+            prefix = "e-"
+            env = { CLAUDE_CONFIG_DIR = "~/.claude-b" }
+            [profiles.file]
+            kind = "claude"
+            args = ["--permission-mode", "acceptEdits"]
+            prefix = "k-"
+            env_file = { KEY = "/k" }
+            [profiles.unset]
+            kind = "claude"
+            args = ["--permission-mode", "acceptEdits"]
+            prefix = "u-"
+            unset_env = ["CLAUDE_CONFIG_DIR"]
+            [profiles.other]
+            kind = "codex"
+            prefix = "o-"
+            [[rules]]
+            profile = "careful"
+        "#;
+        let c = cfg(toml).unwrap();
+        let mut r = req(Some("/w".into()));
+        r.profile = "careful".into();
+        let mut sp = spawn_of(r);
+        sp.adopted = true;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "x").unwrap();
+        let ask = |sp: &Spawn, to: Option<&str>| {
+            let to = handoff_to(&c, "careful", to, false).unwrap();
+            handoff_request(&State::default(), &c, dir.path(), sp, &to, "", "", None)
+        };
+        for (to, refused) in [
+            (Some("careful"), false),
+            (Some("same"), false),
+            (Some("free"), true),
+            (Some("other"), true),
+            (Some("env"), true),
+            (Some("file"), true),
+            (Some("unset"), true),
+            // The fallback, which is `free`.
+            (None, true),
+        ] {
+            let got = ask(&sp, to);
+            assert_eq!(got.is_err(), refused, "{to:?}: {got:?}");
+            if let Err(e) = got {
+                assert!(e.to_string().contains("only a person"), "{e:#}");
+            }
+        }
+        may_change_profile(&c, &sp, "free", || Ok(())).unwrap();
+        // Its successor's record is a spawn's.
+        sp.adopted = false;
+        ask(&sp, None).unwrap();
+    }
+
+    /// #3075: an agent taken in from the main checkout has no tree of its own to hand over, and
+    /// is told of none; a chat of T3 Code is not handed over at all.
+    #[test]
+    fn a_handover_from_the_main_checkout_names_no_tree_and_a_chat_is_refused() {
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "@@HANDOFF@@").unwrap();
+        let mut r = req(None);
+        r.in_place = true;
+        r.profile = "sonnet".into();
+        let mut sp = spawn_of(r);
+        let ask =
+            |s: &State, sp: &Spawn| handoff_request(s, &c, dir.path(), sp, "sonnet", "", "", None);
+        let mut s = State::default();
+        let why = ask(&s, &sp).unwrap_err().to_string();
+        assert!(why.contains("no worktree to hand over"), "{why}");
+        sp.adopted = true;
+        let mut out = ask(&s, &sp).unwrap();
+        assert_eq!((out.in_place, &out.worktree), (true, &None));
+        let mut none = sp.clone();
+        none.request.branch = String::new();
+        assert_eq!(ask(&s, &none).unwrap().branch, sp.request.name);
+        let said = "you run where it did, in the repository's main checkout, not a fresh worktree";
+        assert!(out.brief.contains(said), "{}", out.brief);
+        handoff_tree(&s, &sp, &mut out, &Tree::Recorded, true).unwrap();
+        for tree in [Tree::Fresh, Tree::At("/w".into())] {
+            let e = handoff_tree(&s, &sp, &mut out, &tree, true).unwrap_err();
+            assert!(e.to_string().contains("main checkout"), "{e:#}");
+        }
+        let mut chat = crate::spawn::tests::live_agent();
+        chat.pane = Some("t3chat-x".into());
+        s.agents.insert(sp.request.agent.clone(), chat);
+        let why = ask(&s, &sp).unwrap_err().to_string();
+        assert!(why.contains("a chat of T3 Code"), "{why}");
     }
 
     /// #545: the replacement still inherits open work the replaced agent owned when its own

@@ -242,10 +242,7 @@ where
 
 /// Whether this command is a person's own (#2674); `Err` says why it is taken for an agent's.
 pub(crate) fn person() -> Result<(), String> {
-    use std::io::IsTerminal;
-    let table = crate::kill::names().map_err(|e| format!("the processes cannot be read: {e:#}"))?;
-    let terminal = std::io::stdin().is_terminal();
-    crate::kill::person(&table, std::process::id(), terminal).map_err(str::to_string)
+    crate::kill::person_here()
 }
 
 /// Whether the machine's fleet.toml lets agents retire by hand. Unread counts as not.

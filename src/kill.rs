@@ -594,6 +594,15 @@ pub(crate) fn person(t: &Table, me: u32, terminal: bool) -> Result<(), &'static 
     Ok(())
 }
 
+/// Whether this very command is a person's own ([`person`]); `Err` says why it is taken for an
+/// agent's.
+pub(crate) fn person_here() -> Result<(), String> {
+    use std::io::IsTerminal;
+    let table = names().map_err(|e| format!("the processes cannot be read: {e:#}"))?;
+    let terminal = std::io::stdin().is_terminal();
+    person(&table, std::process::id(), terminal).map_err(str::to_string)
+}
+
 /// An agent: a known agent program, or whatever a pane's shell runs.
 fn is_agent(t: &Table, pid: u32) -> bool {
     agents().contains(&name(t, pid)) || parent(t, pid).is_some_and(|p| is_pane(t, p))
