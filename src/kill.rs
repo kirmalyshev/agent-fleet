@@ -697,8 +697,8 @@ pub fn daemon_hint(t: &Table, pid: u32) -> Option<&'static str> {
     )
 }
 
-/// A session multiplexer (`scan::mux_of`), whose sessions may be anybody's.
-fn mux_server(t: &Table, pid: u32) -> bool {
+/// A process of a session multiplexer (`scan::mux_of`), whose sessions may be anybody's.
+fn of_mux(t: &Table, pid: u32) -> bool {
     crate::scan::mux_of(name(t, pid)).is_some()
 }
 
@@ -708,7 +708,10 @@ fn mux_server(t: &Table, pid: u32) -> bool {
 /// own (`judge_in` proves whose), and the watch and the sweep never signal one either.
 pub fn never_killable(t: &Table, pid: u32) -> Option<String> {
     protected(t, 0, pid, &|_| false).or_else(|| {
-        mux_server(t, pid).then(|| "a multiplexer server: what runs in it may be a person's".into())
+        of_mux(t, pid).then(|| {
+            let role = crate::scan::mux_role(name(t, pid));
+            format!("a multiplexer {role}: what runs in it may be a person's")
+        })
     })
 }
 /// Why `pid` must never be signalled by `me`, if it must not. `test_daemon` exempts a provable
@@ -1022,14 +1025,16 @@ fn interactive(t: &Table, pid: u32, sessions: &[u32]) -> bool {
 
 /// Why `pid`, a multiplexer server, is not the caller's: anybody may have started it there, or
 /// work in it, so neither its folder nor a mark it carries says whose its sessions are. Only
-/// one proven a test's own (`Homes::proven`) is the caller's. `None`: it is, or `pid` is no server.
+/// one proven a test's own (`Homes::proven`) is the caller's. The same for a client, which a person
+/// may be at. `None`: it is, or `pid` is no multiplexer's.
 fn spared_server(t: &Table, pid: u32, homes: &Homes) -> Option<String> {
-    (mux_server(t, pid) && !homes.proven.contains(&pid)).then(|| {
+    (of_mux(t, pid) && !homes.proven.contains(&pid)).then(|| {
         format!(
-            "pid {pid} ({}) is a multiplexer server: what runs in it may be a person's. A test's \
+            "pid {pid} ({}) is a multiplexer {}: what runs in it may be a person's. A test's \
              own is ended here when its socket is in your scratch folder and nobody is attached; \
              any other by the stop command of what started it",
-            name(t, pid)
+            name(t, pid),
+            crate::scan::mux_role(name(t, pid))
         )
     })
 }
@@ -1037,12 +1042,13 @@ fn spared_server(t: &Table, pid: u32, homes: &Homes) -> Option<String> {
 /// Why `pid`, in a multiplexer server, is not the caller's: its folder says nothing of whose it
 /// is there, so it takes the caller's mark.
 fn in_multiplexer(t: &Table, pid: u32, homes: &Homes) -> Option<String> {
-    let server = ancestors(t, pid).into_iter().find(|&p| mux_server(t, p))?;
+    let server = ancestors(t, pid).into_iter().find(|&p| of_mux(t, p))?;
     (!homes.marked.contains(&pid)).then(|| {
         format!(
-            "pid {pid} ({}) is not provably yours: it runs in the multiplexer server {server} \
+            "pid {pid} ({}) is not provably yours: it runs in the multiplexer {} {server} \
              ({}) and carries no mark of yours",
             name(t, pid),
+            crate::scan::mux_role(name(t, server)),
             name(t, server)
         )
     })
@@ -2918,6 +2924,25 @@ mod tests {
                 ..marked
             };
             assert_eq!(judged(&proven, 700, false), Ok(()), "{name}");
+        }
+    }
+
+    /// A client is a multiplexer's process too, and as little the caller's; it is no server.
+    #[test]
+    fn a_multiplexer_client_is_spared_under_its_own_word() {
+        let at = |_: u32| Some("/w/mine/web".to_string());
+        let mut t = fleet();
+        t.insert(700, proc_named(1, "tmux: client"));
+        t.insert(701, proc_named(700, "vim"));
+        let judged = |pid| judge_in(&t, ME, pid, |_| false, &mine(), &at, &|_| false);
+        let whys = [
+            judged(700).unwrap_err(),
+            judged(701).unwrap_err(),
+            never_killable(&t, 700).unwrap(),
+        ];
+        for why in whys {
+            assert!(why.contains("multiplexer client"), "{why}");
+            assert!(!why.contains("multiplexer server"), "{why}");
         }
     }
 
