@@ -2991,7 +2991,20 @@ the host re-reads it each minute.
   process holds it; its git repositories must hold no unique work, as in a scratchpad, or it
   stays at any age. The proof reads only them, so a file or symlink beside them keeps the whole
   folder; an empty folder does not. A file named `keep` at its top holds it. Each kept one is
-  reported with why.
+  reported with why; the name of a file beside its repositories stands only in the host's own
+  report (`sweep-last.json`), not on the floor card and not in a `sweep.result`.
+  What goes is written down first (#3133): `removed-from-temp.jsonl` in the host's data dir, mode
+  0600, has a line `going` on disk before anything of the entry goes, with its path, size, last
+  write, why, the name it is moved to while it is deleted (`aside`), and for each clone and worktree
+  (100 at most, then how many more) the host and `owner/repo` of its remote, the commit at HEAD and
+  where that commit is besides: `branch <name>`, `no branch of the remote`, or `local merge of
+  <commits>`, which goes with the folder. A second line with the same `id` says `gone`; `partly`,
+  with the worktrees that went and where the rest lies; or `stayed`. One `going` alone: the host
+  stopped in between. An entry that cannot be written down stays. The file keeps 90 days, 5000
+  entries and 10 MB, both lines of an entry together. Nothing of it goes to the hub, and nothing
+  reads it to decide a removal. A worktree git has locked, or one from before the fleet, keeps the
+  whole folder, here and in an ended session's scratchpad: every worktree is asked about before the
+  first one goes (#3151).
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
   also retires a dead agent's own worktree — one a spawn record or the marker names, or (#903)
   a `worktree.state` record on this host, under herdr's worktree dir and not the main

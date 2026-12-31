@@ -220,6 +220,13 @@ pub(crate) async fn remove_unused_with(
     remove_unused_while(dir, probe, |_| Ok(())).await
 }
 
+/// Where `remove_unused_while` moves `dir` before it deletes it: what is left of a removal that
+/// failed half way, or that a crash cut, lies there.
+pub(crate) fn aside(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_str()?;
+    Some(dir.with_file_name(format!(".{name}.agent-fleet-removing")))
+}
+
 /// `remove_unused_with` that also asks `still` after each probe whether the dir may go: once under
 /// its name, and once moved aside, when nothing new can reach it by that name.
 pub(crate) async fn remove_unused_while(
@@ -249,11 +256,7 @@ pub(crate) async fn remove_unused_while(
             dir.display()
         ));
     }
-    let Some(name) = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|_| plain_path(dir))
-    else {
+    let Some(aside) = aside(dir).filter(|_| plain_path(dir)) else {
         return Err(format!("{} is not plain ASCII", dir.display()));
     };
     let sizes = crate::tmpdir::sizes(dir);
@@ -263,8 +266,8 @@ pub(crate) async fn remove_unused_while(
         return Ok(None);
     }
     still(dir)?;
-    // ponytail: a crash between the move and the removal leaves the dot-dir; nothing names it.
-    let aside = dir.with_file_name(format!(".{name}.agent-fleet-removing"));
+    // ponytail: a crash between the move and the removal leaves the dot-dir. Only the /tmp pass
+    // names it (`sweep::gone`), and no later sweep of `/tmp` takes it.
     match std::fs::rename(dir, &aside) {
         Ok(()) => {}
         // A concurrent retire or doctor removed it between the stat and the move: done.

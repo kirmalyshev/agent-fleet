@@ -42,6 +42,8 @@ pub struct Keep {
     /// For `Unreadable`: the proof itself, without what is written around it. One path is one ask
     /// however the sweep reached it.
     unreadable: Option<Box<str>>,
+    /// Its evidence names a person's file: `sent` leaves it out.
+    private: bool,
 }
 
 impl Keep {
@@ -53,6 +55,7 @@ impl Keep {
             fixed: None,
             failed: None,
             unreadable: None,
+            private: false,
         }
     }
 
@@ -179,6 +182,24 @@ impl Keep {
             text: format!("{}{EVIDENCE}{evidence}", self.text),
             fixed: Some(self.text.into()),
             ..self
+        }
+    }
+
+    /// `seen_now`, with evidence that stays on this machine (#3133): the name of a file that is
+    /// more likely a person's than an agent's.
+    pub fn seen_here(self, evidence: &str) -> Self {
+        Keep {
+            private: true,
+            ..self.seen_now(evidence)
+        }
+    }
+
+    /// The text for whoever is not on this machine.
+    pub fn sent(&self) -> &str {
+        if self.private {
+            self.reason()
+        } else {
+            &self.text
         }
     }
 

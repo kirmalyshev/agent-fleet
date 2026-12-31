@@ -22,6 +22,7 @@ pub(crate) use keep::{Class, Keep};
 mod copies;
 pub(crate) mod deletions;
 pub(crate) mod fetch_left;
+pub(crate) mod gone;
 pub(crate) mod handover;
 pub(crate) mod images;
 mod keep;
@@ -32,7 +33,7 @@ mod tmp;
 pub(crate) use crate::platform::in_memory;
 pub(crate) use scratchpad::kept_by_name;
 pub use scratchpad::sweep_scratchpads;
-pub use tmp::{memory_full, sweep_tmp, tmp_roots};
+pub use tmp::{Around, memory_full, sweep_tmp, tmp_roots};
 
 const FILE: &str = "agent-trees.json";
 /// The shortest gap between two sweeps that disk pressure triggers.
@@ -842,12 +843,21 @@ impl Report {
     }
 
     pub fn text(&self, why: &str) -> String {
+        self.written(why, |w| w.to_string())
+    }
+
+    /// `text` for the hub, whose log keeps it: without what `Keep::seen_here` names.
+    pub fn text_sent(&self, why: &str) -> String {
+        self.written(why, |w| w.sent().to_string())
+    }
+
+    fn written(&self, why: &str, said: impl Fn(&Keep) -> String) -> String {
         let mut t = self.headline(why);
         for r in &self.removed {
             t.push_str(&format!("\nremoved {r}"));
         }
         for (p, b, w) in &self.kept {
-            t.push_str(&format!("\nkept {p} ({}): {w}", size_said(p, *b)));
+            t.push_str(&format!("\nkept {p} ({}): {}", size_said(p, *b), said(w)));
         }
         for r in &self.ran {
             t.push_str(&format!("\nclean {r}"));
@@ -3804,6 +3814,7 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
     );
     let mut section = None;
     for (p, b, w) in k {
+        let said = w.sent();
         if section != Some(other(w)) {
             section = Some(other(w));
             t.push_str(if other(w) {
@@ -3813,9 +3824,9 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
             });
         }
         if *b == 0 {
-            t.push_str(&format!("\n{p} (size not measured): {w}"));
+            t.push_str(&format!("\n{p} (size not measured): {said}"));
         } else {
-            t.push_str(&format!("\n{p} ({}): {w}", size_said(p, *b)));
+            t.push_str(&format!("\n{p} ({}): {said}", size_said(p, *b)));
         }
     }
     Some(t)
