@@ -56,6 +56,10 @@ are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
   kept board is gone back to when it answers. The way back waits for no answer of the hub: a
   refusal or silence that comes late leaves the board then, and only while that same visit of the
   board is still up.
+- **A refused phone**: when the hub refuses a request of the board that is up, the app leaves it for
+  its own page, which says that the hub does not let this phone in and keeps trying. The board's
+  page would ask for a token, which the hub reads from no phone. That board is not kept, and
+  unsent words on it are lost.
 - **No board**: a page with nothing but the forwarder's word that the hub is away is left for the
   waiting screen, and the board kept, whichever load brought it.
 - **Back from the background**, a forwarder whose port the system took is replaced.

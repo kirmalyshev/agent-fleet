@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_fleet_phone::{
-    Failure, ForwardError, Forwarder, Hubs, PairError, PairLink, VaultError, platform_entry,
+    Failure, ForwardError, Forwarder, Hubs, PairError, PairLink, VaultError, Watch, platform_entry,
     platform_start_over,
 };
 use serde::Serialize;
@@ -256,7 +256,9 @@ async fn back<R: Runtime>(
             ));
         }
         match looked {
-            Ok(Some(Err(agent_fleet_phone::Failure::Refused))) => refused_late(&app, turn, &id),
+            Ok(Some(Err(agent_fleet_phone::Failure::Refused))) => {
+                refused_late(&app, turn, &id, "a late refusal")
+            }
             // Any other failure is "away", as on the hub's row: a hub on its way down takes the
             // connection and drops it, which reads as another hub's.
             Ok(Some(Err(_))) => away_late(&app, turn, &id, at).await,
@@ -267,17 +269,30 @@ async fn back<R: Runtime>(
 }
 
 /// The hub refuses the phone: off its board, whose every request is refused, to the app's page,
-/// which says it. Nothing of that board can be sent any more, so it is not kept.
-fn refused_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str) {
-    if go_home_if(
-        app,
-        &format!("open={id}"),
-        Some((turn, None)),
-        "a late refusal",
-    ) {
+/// which says it and tries again. Nothing of that board can be sent any more, so it is not kept.
+fn refused_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str, by: &'static str) {
+    if go_home_if(app, &format!("open={id}"), Some((turn, None)), by) {
         lock(&app.state::<App>().way).release();
-        told("late refusal: went to the app's page");
+        told(&format!("{by}: went to the app's page"));
     }
+}
+
+/// Leaves the board of the hub `id` when the hub refuses one of its requests: its page would ask
+/// for a token, and the hub reads none from a phone. Only the visit in which the request began is
+/// left; the page itself has no part in it.
+fn watch_refusals<R: Runtime>(app: &AppHandle<R>, id: &str) -> Watch {
+    let (app, id) = (app.clone(), id.to_owned());
+    Box::new(move || {
+        let up = lock(&app.state::<App>().way).up();
+        let (app, id) = (app.clone(), id.clone());
+        Box::new(move || {
+            let Some(turn) = up else { return };
+            // Not on the forwarder's own task, which ends with the forwarder.
+            tauri::async_runtime::spawn(async move {
+                refused_late(&app, turn, &id, "a refused request");
+            });
+        })
+    })
 }
 
 /// The hub does not answer: off its board to the waiting screen, the board kept at `at`. Not over
@@ -528,7 +543,8 @@ async fn open<R: Runtime>(
         .map(|hub| hub.name.unwrap_or(hub.address));
     let make = async {
         clear(&window).await?;
-        let forwarder = match hubs.forward(&id).await {
+        let watch = watch_refusals(window.app_handle(), &id);
+        let forwarder = match hubs.forward(&id, Some(watch)).await {
             Ok(Some(forwarder)) => forwarder,
             Ok(None) => return Err(none()),
             Err(ForwardError::Vault(e)) => return Err(e.into()),
