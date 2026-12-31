@@ -2839,6 +2839,25 @@ pub(crate) mod tests {
         assert_eq!(service_unit("11:pids:/user.slice/session-3.scope"), None);
     }
 
+    /// #3083: whether one is launchd's own asks for all of them, apps and the fleet's too.
+    #[test]
+    fn every_pid_launchd_names_is_read_and_a_text_without_its_jobs_is_none() {
+        use crate::platform::tools::{launchd_domain_pids, launchd_pids};
+        let list = "PID\tStatus\tLabel\n123\t0\tcom.example.srv\n-\t0\tcom.example.off\n\
+                    300\t0\tapplication.com.example.gui\n400\t0\tagent-fleet.host\n";
+        assert_eq!(launchd_pids(list), HashSet::from([123, 300, 400]));
+        let domain = "gui/501 = {\n\ttype = login\n\tservices = {\n\
+                      \t\t       0      - \tcom.example.off\n\
+                      \t\t     412      0 \tcom.example.srv\n\t}\n\n\
+                      \tendpoints = {\n\t\t 99 x\n\t}\n}\n";
+        assert_eq!(launchd_domain_pids(domain), Some(HashSet::from([412])));
+        assert_eq!(launchd_domain_pids("Could not find domain\n"), None);
+        assert_eq!(
+            launchd_domain_pids("gui/501 = {\n\tservices = {\n\t\t 4"),
+            None
+        );
+    }
+
     #[test]
     fn a_launchd_jobs_list_row_names_its_pid() {
         let list = "PID\tStatus\tLabel\n\

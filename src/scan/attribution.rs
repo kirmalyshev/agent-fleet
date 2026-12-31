@@ -73,9 +73,15 @@ pub fn marks_of_env(blob: &[u8]) -> Marks {
 }
 
 /// `pid`'s markers, or `None` when its environment cannot be read (another uid, a hardened
-/// or non-dumpable process, or it is gone): unknown, never "no marker".
+/// or non-dumpable process, a system's own program on macOS, or it is gone): unknown, never "no
+/// marker".
 pub fn env_mark(pid: u32) -> Option<Marks> {
-    crate::platform::environ(pid).map(|b| marks_of_env(&b))
+    let env = crate::platform::environ(pid)?;
+    // Nothing in it: held back, where the system does that (#3083).
+    if crate::platform::hides_environments() && env.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(marks_of_env(&env))
 }
 
 /// `key`'s value in `pid`'s environment, `None` when it is unset or the environment cannot
@@ -610,17 +616,67 @@ pub fn own_job(procs: &Procs, pid: u32, agent: &str, env: impl Fn(u32) -> Option
 
 /// #483: the host's check of a `proc.detached` record before it counts for ownership: the
 /// leader is alive with the recorded start, and where its environment reads it carries the
-/// job mark of the agent the record names (an unreadable environment is unknown, not a miss).
+/// job mark of the agent the record names. An unreadable environment is unknown, not a miss:
+/// `unread` answers for it.
 pub fn detached_confirmable(
     procs: &Procs,
     d: &crate::state::Detached,
     env: impl Fn(u32) -> Option<Marks>,
+    unread: impl FnOnce() -> bool,
 ) -> bool {
     procs
         .0
         .get(&d.pid)
         .is_some_and(|p| !p.zombie && p.started == Some(d.started))
-        && env(d.pid).is_none_or(|m| m.agent.as_deref() == Some(d.agent.as_str()))
+        && match env(d.pid) {
+            Some(m) => m.agent.as_deref() == Some(d.agent.as_str()),
+            None => unread(),
+        }
+}
+
+/// How long after its start a job's record may come in.
+const RECORDED_WITHIN: chrono::Duration = chrono::Duration::seconds(10);
+
+/// What the host itself sees of a recorded leader whose environment is hidden.
+#[derive(Debug, Clone)]
+pub struct Sight {
+    /// When the record came in on the hub's live stream, by this host's clock: the event's own
+    /// time is the writer's word.
+    pub arrived: Option<DateTime<Utc>>,
+    pub terminal: Option<bool>,
+    /// Every process the service manager started.
+    pub services: Option<HashSet<u32>>,
+    /// The login shells.
+    pub logins: Option<Vec<u32>>,
+}
+
+/// #3083: where the system hides the environment of its own programs, a record is an agent's
+/// word alone, and it could name a person's shell. It is confirmed only for what `run --detach`
+/// starts, as the host sees it: a leader of its own session, just started when the record came,
+/// with no terminal, no login shell, and no job of the service manager nor under one. What
+/// cannot be told is a no.
+pub fn seen_detached(procs: &Procs, d: &crate::state::Detached, seen: &Sight) -> bool {
+    begun_with_record(procs, d, seen.arrived)
+        && seen.terminal == Some(false)
+        && (seen.logins.as_ref()).is_some_and(|l| !l.contains(&d.pid))
+        && (seen.services.as_ref()).is_some_and(|s| !procs.under_any(d.pid, s))
+}
+
+/// The part of `seen_detached` that the process table answers, before any program is asked.
+pub fn begun_with_record(
+    procs: &Procs,
+    d: &crate::state::Detached,
+    arrived: Option<DateTime<Utc>>,
+) -> bool {
+    let fresh = arrived.is_some_and(|at| {
+        let age = at - d.started;
+        age >= chrono::Duration::zero() && age <= RECORDED_WITHIN
+    });
+    fresh
+        && d.sid == Some(d.pid)
+        && procs.0.get(&d.pid).is_some_and(|p| {
+            p.started == Some(d.started) && p.sid == Some(d.pid) && p.service.is_none()
+        })
 }
 
 /// Whether a job that `started` may be missing from a process table read at `read_at`: it
@@ -752,6 +808,197 @@ pub fn attributed(
 
 #[cfg(test)]
 mod tests {
+    /// #3083: where the environment is hidden, a record is confirmed only for what `run --detach`
+    /// starts, by what the host itself sees; each doubt alone is a no.
+    #[test]
+    fn a_hidden_leader_is_confirmed_only_by_what_the_host_sees() {
+        let now = Utc::now();
+        let d = crate::state::Detached {
+            host: "h".into(),
+            pid: 30,
+            agent: "agent:h/s/a".into(),
+            cmd: None,
+            started: now,
+            // The writer's word: nothing asks it.
+            since: now,
+            confirmed: false,
+            sid: Some(30),
+        };
+        let mut p = reparented(30, now);
+        p.started = Some(now);
+        p.sid = Some(30);
+        let good = Sight {
+            arrived: Some(now + chrono::Duration::seconds(2)),
+            terminal: Some(false),
+            services: Some(HashSet::from([77])),
+            logins: Some(vec![88]),
+        };
+        let table = |p: &Proc| Procs(HashMap::from([(30, p.clone())]));
+        assert!(seen_detached(&table(&p), &d, &good), "the real job");
+
+        let refused = |why: &str, change: &dyn Fn(&mut Sight)| {
+            let mut s = good.clone();
+            change(&mut s);
+            assert!(!seen_detached(&table(&p), &d, &s), "{why}");
+        };
+        let at = |secs| Some(now + chrono::Duration::seconds(secs));
+        refused("it ran a minute before its record", &|s| s.arrived = at(60));
+        refused("a record before its process", &|s| s.arrived = at(-1));
+        refused("no live arrival", &|s| s.arrived = None);
+        refused("a shell on a terminal", &|s| s.terminal = Some(true));
+        refused("terminal not told", &|s| s.terminal = None);
+        refused("a job of launchd", &|s| {
+            s.services = Some(HashSet::from([30]))
+        });
+        refused("launchd not read", &|s| s.services = None);
+        refused("a login shell", &|s| s.logins = Some(vec![30]));
+        refused("login shells not read", &|s| s.logins = None);
+
+        let other = |change: &dyn Fn(&mut Proc)| {
+            let mut p = p.clone();
+            change(&mut p);
+            seen_detached(&table(&p), &d, &good)
+        };
+        assert!(!other(&|p| p.started = None), "start not told");
+        assert!(!other(&|p| p.sid = Some(29)), "in another's session");
+        assert!(!other(&|p| p.sid = None), "session not told");
+        assert!(!other(&|p| p.service = Some("com.example.x".into())));
+        let mut under = table(&p);
+        under.0.get_mut(&30).unwrap().ppid = 77;
+        under.0.insert(77, reparented(77, now));
+        assert!(!seen_detached(&under, &d, &good), "under a launchd job");
+        let mut unsaid = d.clone();
+        unsaid.sid = None;
+        assert!(
+            !seen_detached(&table(&p), &unsaid, &good),
+            "no session on record"
+        );
+    }
+
+    /// Starts `run` with `args`, which writes the pid to look at into the file `$1`, and waits
+    /// for it.
+    fn pid_of(dir: &std::path::Path, run: &str, args: &[&str]) -> (std::process::Child, u32) {
+        let file = dir.join("pid");
+        let mut child = std::process::Command::new(run)
+            .args(args)
+            .arg(&file)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let said = (0..3000).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let said = std::fs::read_to_string(&file).ok()?;
+            said.strip_suffix('\n')?.parse().ok()
+        });
+        let Some(pid) = said else {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("no pid from {run}");
+        };
+        (child, pid)
+    }
+
+    /// The record an agent writes for `pid`, and what this host sees when it comes in now.
+    fn recorded(pid: u32) -> (Procs, crate::state::Detached, Sight) {
+        let procs = Procs::read();
+        let p = &procs.0[&pid];
+        let started = p.started.unwrap();
+        let d = crate::state::Detached {
+            host: "h".into(),
+            pid,
+            agent: "agent:h/s/a".into(),
+            cmd: None,
+            started,
+            since: started,
+            confirmed: false,
+            sid: Some(pid),
+        };
+        let seen = Sight {
+            arrived: Some(started + chrono::Duration::seconds(1)),
+            terminal: crate::platform::has_terminal(pid),
+            services: crate::platform::service_pids(),
+            logins: crate::kill::login_shells().ok(),
+        };
+        (procs, d, seen)
+    }
+
+    /// What `run --detach` leaves: its own session, its parent gone, the job mark set.
+    const DETACHED: &str = "exit if fork; POSIX::setsid(); $ENV{AGENT_FLEET_JOB} = 'agent:h/s/a'; \
+                            exec '/bin/sh', '-c', 'echo $$ > \"$0\"; sleep 60; :', $ARGV[0]";
+
+    /// A process a test started and the leader of a session below it: both end with the test,
+    /// also where an assert fails.
+    struct Started {
+        child: std::process::Child,
+        leader: u32,
+    }
+
+    impl Drop for Started {
+        fn drop(&mut self) {
+            // SAFETY: started by this test, the leader of a session of its own.
+            unsafe { libc::kill(-(self.leader as i32), libc::SIGKILL) };
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// #3083, with real processes, where the system can hide the environment of its own programs:
+    /// a Mac does so only with System Integrity Protection on, and GitHub's may have it off. The
+    /// mark reads there; what the host sees itself has to hold in both cases.
+    #[test]
+    fn a_real_detached_system_shell_is_its_agents_and_one_on_a_terminal_is_not() {
+        if !crate::platform::hides_environments() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (child, job) = pid_of(dir.path(), "/usr/bin/perl", &["-MPOSIX", "-e", DETACHED]);
+        let _job = Started { child, leader: job };
+        let said = std::process::Command::new("/usr/bin/csrutil")
+            .arg("status")
+            .output()
+            .map(|o| [o.stdout, o.stderr].concat())
+            .unwrap_or_else(|e| e.to_string().into_bytes());
+        let said = String::from_utf8_lossy(&said).trim().to_string();
+        let mark = env_mark(job).map(|m| m.agent);
+        // Not by `eprintln!`, whose words a green test keeps to itself.
+        let line = format!("csrutil status: {said:?}; the mark of /bin/sh: {mark:?}\n");
+        std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+        let want = if said.ends_with("status: enabled.") {
+            None
+        } else if said.ends_with("status: disabled.") {
+            Some(Some("agent:h/s/a".to_string()))
+        } else {
+            panic!("neither on nor off: {line}");
+        };
+        assert_eq!(mark, want, "{line}");
+        let (procs, d, seen) = recorded(job);
+        assert_eq!(procs.0[&job].sid, Some(job));
+        assert!(seen_detached(&procs, &d, &seen), "{seen:?}");
+        let sessions = BTreeMap::from([(
+            format!("h:{job}"),
+            crate::state::JobSession {
+                agent: d.agent.clone(),
+                started: d.started,
+            },
+        )]);
+        let own = |who| own_session_job(&procs, job, who, "h", &sessions, &[]);
+        assert!(own("agent:h/s/a"));
+        assert!(!own("agent:h/s/b"), "the other lead's");
+
+        let dir = tempfile::tempdir().unwrap();
+        let line = "echo $$ > \"$0\"; sleep 60; :";
+        let args = ["-q", "/dev/null", "/bin/sh", "-c", line];
+        let (child, shell) = pid_of(dir.path(), "/usr/bin/script", &args);
+        let _shell = Started {
+            child,
+            leader: shell,
+        };
+        let (procs, d, seen) = recorded(shell);
+        assert_eq!(seen.terminal, Some(true));
+        assert!(!seen_detached(&procs, &d, &seen), "{seen:?}");
+    }
+
     /// #483: a record is confirmable only for a live leader with its start and, where the
     /// environment reads, its agent's job mark.
     #[test]
@@ -778,7 +1025,7 @@ mod tests {
                 pane: None,
             })
         };
-        let ok = |t: &Procs, m: Option<Marks>| detached_confirmable(t, &d, |_| m.clone());
+        let ok = |t: &Procs, m: Option<Marks>| detached_confirmable(t, &d, |_| m.clone(), || true);
         assert!(ok(&live(Some(now)), mark(Some("agent:h/s/a"))));
         assert!(ok(&live(Some(now)), None), "unreadable env is unknown");
         assert!(!ok(&live(Some(now)), mark(Some("agent:h/s/b"))));
