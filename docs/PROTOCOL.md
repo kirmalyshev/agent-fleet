@@ -3757,12 +3757,19 @@ Once a minute the root coordinator's host looks for implementers that nothing ke
 nobody (#2576; the rule in words: GUIDE, "Agents at rest beside free work"). With no root
 coordinator up each host does it for the leads on it. It sends `ADVICE` tells: `ref` `idle:<lead>`
 to the lead and, 30 minutes later when it has started nothing, to the coordinator; `ref` `idle:all`
-to the coordinator, over all leads. No event or `State` field is added.
+to the coordinator, over all leads; `ref` `rest:<lead>` to the lead of an implementer that has rested
+for 12 hours beside its open pull request (#3185), to the coordinator when that lead is not up. No
+event or `State` field is added.
 
 - `idle_work.json` in the data dir holds what was said, and for each account the readings of its
   longest quota window over the last day with the hours agents worked on it, when the pass ran and
   the room on the machines, read every 10 minutes as `agent-fleet room` says it. It is written before
   a tell goes out.
+- `rest:<lead>` goes once for an agent and its pull request, and is forgotten when that is no longer
+  open (`let_go` in the file). Its words are those of `idle::cleanup_missing`, which judges the
+  lead's `retire`, or the reason of the last refused cleanup. It asks neither the forge nor for room,
+  quota or free work. An older host drops `let_go` from the file, so after a roll back and forward
+  each such agent is named once more.
 - `issues.json` holds the open issues and pull requests of the repositories it asks. Each is asked
   every 5 minutes for what was touched since the last answer, with that answer's `ETag`: an
   unchanged one is a `304` and costs none of the hour's calls. With fewer than 500 calls left it asks
