@@ -176,7 +176,7 @@ fn a_person_at_a_terminal_is_asked_where_the_project_is_kept() {
     shows("Its address on that server");
     type_("");
     // The last question, with its default.
-    shows("who says yes to merging it");
+    shows("Who says yes to merging a change");
     type_("");
     shows("\nended-0");
     let said = screen();
