@@ -6,6 +6,8 @@ pub(crate) mod chat;
 pub(crate) mod coordinator;
 pub(crate) mod coordinator_move;
 pub(crate) mod ctx;
+pub(crate) mod due;
+pub(crate) mod ended;
 pub(crate) mod found;
 pub(crate) mod gate;
 pub(crate) mod goals;
@@ -544,7 +546,12 @@ pub(crate) enum Cmd {
     /// `agent-fleet` command there other than `hub`/`host` is no daemon. An agent program on a
     /// tmux server of your own (socket and its working directory in your scratch, the server
     /// started by you, nobody attached, no fleet agent's conversation) is your trial and may be
-    /// ended. A refusal kills nothing and is logged.
+    /// ended; one whose conversation cannot be told is refused. Look first which conversation runs
+    /// in its pane; only when it is none of the fleet's, and only as the one who started that tmux
+    /// server: `tmux -S <full path of its socket> kill-server`, never without `-S`; otherwise ask
+    /// your lead. A multiplexer server (tmux, screen and their like) is spared, and so is what runs
+    /// in one without your mark: only a test server of your own, its socket in your scratch and
+    /// nobody attached, may be ended. A refusal kills nothing and is logged.
     Kill {
         #[arg(required = true)]
         pids: Vec<u32>,
@@ -886,7 +893,8 @@ pub(crate) enum Cmd {
     },
     /// Hand an agent's issue, branch and existing worktree to a new agent of `--to`
     /// (default: its profile's fallback; a domain lead whose profile has none keeps its own),
-    /// then close the replaced agent's pane and workspace. `--dry-run` only says what it would do.
+    /// then close the replaced agent's pane and workspace, not while its prompt line holds unsent
+    /// text. `--dry-run` only says what it would do.
     Handoff {
         /// The agent: a name or full id with a spawn record.
         agent: String,
@@ -1568,8 +1576,9 @@ pub(crate) enum RepoCmd {
         /// `owner/repo` [default: every connected one, and the checkout you stand in].
         repo: Option<String>,
     },
-    /// Have one of your agents analyse how a repository cleans up and propose changes to its own
-    /// tools: it is asked to build only what the owner accepts, in a draft pull request. `--print` and `--write` give you their starting points instead.
+    /// Have one of your agents set a repository up for the fleet: it finds how the project is
+    /// prepared, tested and cleaned, and has the fleet use those commands, in one pull request for
+    /// you to look at. `--print` and `--write` give you the starting points instead.
     #[command(group(clap::ArgGroup::new("what").args(["print", "write"])))]
     Sample {
         /// `owner/repo` [default: the checkout you stand in].
@@ -1864,6 +1873,20 @@ pub(crate) enum TaskCmd {
         /// taken off it.
         #[arg(long, conflicts_with = "goal")]
         no_goal: bool,
+        /// When it is due, ahead and with its zone: 2026-03-02T03:00Z. From then its owner is
+        /// rung once a day while it stays open; with no owner, its lead.
+        #[arg(long, value_name = "TIME")]
+        due: Option<String>,
+    },
+    /// Say when an open task is due, or with --clear that it no longer is. Its owner, who made
+    /// it, a lead above either or the coordinator; a person at a shell cannot yet.
+    Due {
+        task: String,
+        /// Ahead and with its zone: 2026-03-02T03:00Z.
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        when: Option<String>,
+        #[arg(long)]
+        clear: bool,
     },
     /// Take an open task off the goal it hangs on; it is not cancelled. Its owner, who made it,
     /// a lead above either, the coordinator or the person.
@@ -1892,11 +1915,37 @@ pub(crate) enum TaskCmd {
         #[arg(long, conflicts_with_all = ["title", "source"])]
         remove: bool,
     },
-    /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
+    /// Finish a task: completed, or with --failed failed. Frees it for a new claim. While its
+    /// issue stays open and no open pull request names it, say what is left with one of --all,
+    /// --rest and --given-up, now or once the task has ended.
     Done {
         task: String,
         #[arg(long)]
         failed: bool,
+        /// Nothing is left: closes the issue too, unless another open task or pull request
+        /// names it.
+        #[arg(long, conflicts_with_all = ["failed", "rest", "given_up"])]
+        all: bool,
+        /// Why no change of code belongs to it (a trial, a question).
+        #[arg(long, value_name = "WHY", requires = "all",
+            conflicts_with_all = ["failed", "rest", "given_up"])]
+        no_code: Option<String>,
+        /// What is left: it becomes a task of its own on the same issue, with no owner. Say
+        /// when with --due or --after.
+        #[arg(long, value_name = "WHAT", conflicts_with_all = ["failed", "given_up"])]
+        rest: Option<String>,
+        /// When the rest is due, ahead and with its zone: 2026-03-02T03:00Z.
+        #[arg(long, value_name = "TIME", requires = "rest",
+            conflicts_with_all = ["failed", "all", "no_code", "given_up"])]
+        due: Option<String>,
+        /// A task the rest waits on; repeat for several.
+        #[arg(long, value_name = "TASK", requires = "rest",
+            conflicts_with_all = ["failed", "all", "no_code", "given_up"])]
+        after: Vec<String>,
+        /// It will not be done: closes the issue as not planned. The task's lead or the
+        /// coordinator. The reason stays in the fleet, not on the issue.
+        #[arg(long, value_name = "WHY", conflicts_with = "failed")]
+        given_up: Option<String>,
     },
     /// Cancel a task, with --release only give it up, or with --orphaned cancel every open
     /// task whose owner is gone or which is ownerless past submitted.
@@ -2585,6 +2634,10 @@ mod tests {
             "stats --tokens --to 2026-01-01T00:00:00Z",
             "repo add /co --no-forge --url u",
             "repo add /co --no-forge --required-job j",
+            "task done t --all --due 2026-03-02T03:00Z",
+            "task done t --given-up w --after t2",
+            "task done t --failed --no-code w",
+            "task done t --failed --all",
         ] {
             let words = std::iter::once("agent-fleet").chain(line.split(' '));
             assert!(Cli::try_parse_from(words).is_err(), "{line}");

@@ -203,6 +203,7 @@ fn again(ask: &Ask, owner: &str, now: DateTime<Utc>) -> event::Envelope<Known> {
         addressee: None,
         passes: Vec::new(),
         merge_yes: None,
+        builds: None,
     });
     let actor = event::Actor {
         kind: event::ActorKind::Agent,

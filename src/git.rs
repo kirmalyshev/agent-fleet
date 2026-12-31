@@ -185,6 +185,9 @@ async fn fetch_bounded(dir: &Path) {
         &[
             "-c",
             "core.hooksPath=/dev/null",
+            // Its upkeep would be in the checkout at the look: `upkeep` starts it later (#3159).
+            "-c",
+            "maintenance.auto=false",
             "fetch",
             "--quiet",
             "origin",
@@ -195,6 +198,30 @@ async fn fetch_bounded(dir: &Path) {
         .stdin(std::process::Stdio::null());
     // A fetch that fails leaves what was fetched before to say it.
     let _ = crate::kill::limited(cmd, CATCH_UP_FETCH).await;
+}
+
+/// Starts the upkeep a fetch starts at its end, and neither waits for it nor ends it. It does
+/// nothing where none is due, or where another holds its lock.
+async fn upkeep(dir: &Path) {
+    // As a fetch: the checkout's own setting can turn it off.
+    let off = ["config", "--type=bool", "--get", "maintenance.auto"];
+    if answer(dir, &off).await.as_deref() == Ok("false") {
+        return;
+    }
+    let run = ["maintenance", "run", "--auto", "--quiet"];
+    let off = ["-c", "core.hooksPath=/dev/null"];
+    // No `--detach`: an older git has none. Nothing waits here either way.
+    let mut cmd = command_async(dir, &[&off[..], &run].concat());
+    scrub_git_env(&mut cmd);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        // Its own group: what ends the host's does not end it half way.
+        .process_group(0);
+    if let Ok(mut child) = cmd.spawn() {
+        tokio::spawn(async move { child.wait().await });
+    }
 }
 
 /// The kinds of what holds a checkout behind (`held_checkout`): each has its own way out.
@@ -263,6 +290,21 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Option<(Cause, String)>>,
 {
+    let mut fetched = Vec::new();
+    let got = pull(dir, busy, &mut fetched).await;
+    // After the look, whichever way it ended (#3159).
+    for at in &fetched {
+        upkeep(at).await;
+    }
+    got
+}
+
+/// `catch_up` up to its upkeep. `fetched`: the folders it fetched in.
+async fn pull<F, Fut>(dir: &Path, busy: F, fetched: &mut Vec<std::path::PathBuf>) -> CaughtUp
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Option<(Cause, String)>>,
+{
     // No hook or monitor of the checkout runs: the config is not the fleet's.
     let ask = |args: &'static [&'static str]| async move {
         let off = [
@@ -277,6 +319,7 @@ where
         return CaughtUp::Unknown;
     };
     fetch_bounded(dir).await;
+    fetched.push(dir.to_path_buf());
     let count = |r: Result<String, String>| r.ok().and_then(|n| n.parse::<u64>().ok());
     match count(ask(&["rev-list", "--count", "HEAD..origin/HEAD"]).await) {
         Some(0) => return CaughtUp::Not,
@@ -377,6 +420,7 @@ where
         let has = ["cat-file", "-e", commit.as_str()];
         if answer(&at, &has).await.is_err() {
             fetch_bounded(&at).await;
+            fetched.push(at.clone());
             if answer(&at, &has).await.is_err() {
                 return held(
                     Cause::Pull,

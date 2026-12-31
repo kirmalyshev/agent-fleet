@@ -1,6 +1,6 @@
 //! #2367: the HIGH LOAD warning. While a heavy job runs, a machine that stays overloaded for a
-//! minute, with memory short or far overloaded, is told to the job's owner and the root
-//! coordinator, once per job, with the job's processes. Nothing is stopped.
+//! minute, with memory short or far overloaded, is told to the job's owner, once per job, with
+//! the job's processes. Nothing is stopped. The machine itself is `machine_watch`'s.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -13,7 +13,7 @@ use crate::host::Host;
 use crate::scan::Procs;
 
 /// The 1-minute load per core over which the machine is overloaded, when memory is short too.
-const LOAD_PER_CORE: f64 = 3.0;
+pub(crate) const LOAD_PER_CORE: f64 = 3.0;
 /// The load per core that warns by itself, whatever the memory.
 const LOAD_ALONE_PER_CORE: f64 = 8.0;
 /// How long it must hold.
@@ -139,17 +139,22 @@ fn owner<'a>(cwd: &str, homes: &'a [(String, String)]) -> Option<&'a str> {
         .map(|(agent, _)| agent.as_str())
 }
 
+/// The job's command line without the arguments.
+pub(crate) fn command(job: &Job) -> String {
+    let scope = job.scope.as_deref().map(crate::short_cmd::ShortCmd::of);
+    format!("`{}`", scope.as_ref().map_or("?", |s| s.as_str()))
+}
+
 /// The job as the message names it, which goes into the log: its command line without the
 /// arguments, and its folder only outside `home` (#2663).
 fn said(job: &Job, owner: Option<&str>, home: Option<&Path>) -> String {
-    let scope = job.scope.as_deref().map(crate::short_cmd::ShortCmd::of);
     let folder = (job.cwd.as_deref())
         .filter(|c| !home.is_some_and(|h| Path::new(c).starts_with(h)))
         .map(|c| format!("in {c}, "))
         .unwrap_or_default();
     format!(
-        "`{}` (pid {}, {folder}of {})",
-        scope.as_ref().map_or("?", |s| s.as_str()),
+        "{} (pid {}, {folder}of {})",
+        command(job),
         job.pid,
         owner.unwrap_or("no agent the fleet knows")
     )
@@ -177,6 +182,15 @@ fn tree(procs: &Procs, root: u32) -> String {
         out.push(format!("and {} more", pids.len() - NAMED));
     }
     out.join("; ")
+}
+
+/// Who hears of a job: its owner. The coordinator hears of the machine itself
+/// (`machine_watch`), and of a job only where it is nobody's or its own.
+fn receivers(owner: Option<&str>, coordinator: Option<&str>) -> Vec<String> {
+    vec![match owner {
+        Some(a) if coordinator != Some(a) => a.to_string(),
+        _ => crate::event::COORDINATOR.to_string(),
+    }]
 }
 
 /// The host's loop of this watch, its own: a look runs when the machine is overloaded, and must
@@ -243,9 +257,7 @@ async fn serve(host: &Arc<Host>, root: &Path, watch: &mut Watch) {
             let real = crate::scan::real(c);
             owner(&real, &homes).map(str::to_string)
         });
-        let mut to = vec![crate::event::COORDINATOR.to_string()];
-        let root_agent = view.state.coordinator();
-        to.extend(owner.clone().filter(|a| root_agent != Some(a.as_str())));
+        let to = receivers(owner.as_deref(), view.state.coordinator());
         let to = watch.untold(job, to);
         let text = format!(
             "HIGH LOAD on {}: for a minute while this heavy job runs, {}. Measured: load {:.1} a \
@@ -415,6 +427,14 @@ mod tests {
         assert!(w.look(true, &jobs, at(70)).is_empty());
         w.look(true, &[], at(100));
         assert!(w.look(true, &jobs, at(140)).is_empty());
+    }
+
+    #[test]
+    fn a_job_is_told_to_its_owner_and_to_the_coordinator_only_where_there_is_none() {
+        assert_eq!(receivers(Some("a"), Some("root")), ["a"]);
+        assert_eq!(receivers(Some("a"), None), ["a"]);
+        assert_eq!(receivers(Some("root"), Some("root")), ["coordinator"]);
+        assert_eq!(receivers(None, Some("root")), ["coordinator"]);
     }
 
     #[test]

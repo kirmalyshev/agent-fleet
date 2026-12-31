@@ -66,7 +66,8 @@ What a script started is ended by its own stop command. To end one agent: \
 agent-fleet retire <agent>. The real server needs a person: ask your lead.";
 const HERDR_REFUSAL: &str = "agent-fleet: this stops herdr, with every agent in it. A throwaway \
 herdr of your own, started with the same HOME: env -i HOME=\"$TMPDIR/h\" PATH=\"$PATH\" herdr \
-server stop. To end one agent: agent-fleet retire <agent>. The real one needs a person: ask \
+server stop. Start one with AGENT_FLEET_JOB=<your agent id> after env -i too: what it leaves then \
+says whose it is. To end one agent: agent-fleet retire <agent>. The real one needs a person: ask \
 your lead.";
 const UNIT_REFUSAL: &str = "agent-fleet: this stops a unit or a login that agents run in, and \
 every agent in it. status and show are free. To end one agent: agent-fleet retire <agent>. \

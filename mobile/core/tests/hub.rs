@@ -210,7 +210,7 @@ async fn a_phone_pairs_with_two_hubs_and_reads_their_boards() {
     assert_eq!(phone.list().unwrap(), [first.clone(), second.clone()]);
     for hub in [&first, &second] {
         assert_eq!(phone.probe(&hub.id).await, Ok(Some(Ok(()))));
-        let forwarder = phone.forward(&hub.id).await.unwrap().unwrap();
+        let forwarder = phone.forward(&hub.id, None).await.unwrap().unwrap();
         let page = through(&forwarder, "/");
         assert!(page.starts_with("HTTP/1.1 200"), "{page:.300}");
         let board = through(&forwarder, "/board");
@@ -248,7 +248,7 @@ async fn a_used_code_a_removed_phone_and_a_stopped_hub_are_each_refused() {
     hub.restart();
     assert_eq!(phone.probe(&paired.id).await, Ok(Some(Ok(()))));
 
-    let forwarder = phone.forward(&paired.id).await.unwrap().unwrap();
+    let forwarder = phone.forward(&paired.id, None).await.unwrap().unwrap();
     hub.remove("pocket");
     assert_eq!(
         phone.probe(&paired.id).await,
