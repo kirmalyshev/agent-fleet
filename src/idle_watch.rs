@@ -207,8 +207,12 @@ fn connected(data_dir: &Path, config: Option<&Path>) -> anyhow::Result<BTreeSet<
 }
 
 /// The largest memory of each agent in the last day, as `agent-fleet room` reads it; nothing
-/// when the hub does not answer, and `room` then assumes a size.
+/// when the hub does not answer, and `room` then assumes a size. With no machine that ever
+/// reported there is no room to work out, so the log is not read.
 async fn peaks(host: &Host, s: &State, now: DateTime<Utc>) -> BTreeMap<String, u64> {
+    if s.hosts.is_empty() {
+        return BTreeMap::new();
+    }
     let since = now - Duration::hours(24);
     let events = host
         .client
@@ -403,6 +407,28 @@ mod tests {
             told[0].1.contains("its READY for o/r#1 has its yes"),
             "{told:?}"
         );
+    }
+
+    /// The pass asks for the room again as long as none is known: that must not read a day of the
+    /// log each minute while no machine has reported.
+    #[tokio::test]
+    async fn the_log_is_read_for_the_room_only_with_a_machine_that_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = fleet(dir.path()).await;
+        let sample = json!({"id": crate::event::new_id(), "v": 1, "ts": Utc::now(),
+            "actor": {"kind": "host", "id": "host:h"}, "project": "r", "type": "agent.usage",
+            "data": {"agent": W, "rss_kb": 2048}});
+        let sample: crate::event::Envelope<crate::event::Known> =
+            serde_json::from_value(sample).unwrap();
+        host.client.write(&sample).await.unwrap();
+        let now = Utc::now() + Duration::seconds(5);
+        let mut s = State::default();
+        assert_eq!(peaks(&host, &s, now).await, BTreeMap::new());
+        let h = json!({"disk_free": 1, "disk_total": 2, "agents": 1, "ts": now});
+        s.hosts
+            .insert("h".into(), serde_json::from_value(h).unwrap());
+        let read = peaks(&host, &s, now).await;
+        assert_eq!(read, BTreeMap::from([(W.to_string(), 2 << 20)]));
     }
 
     /// What closed since the look, or what the forge does not answer for now, is not named, and

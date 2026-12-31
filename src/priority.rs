@@ -73,19 +73,26 @@ const PER_PROJECT: usize = 1_000_000;
 
 /// Where `project` stands among the placed ones (`project.ordered`); the others stand after
 /// them, together, and so go by their goals and by age.
-fn project_at(s: &State, project: &str) -> usize {
+pub(crate) fn project_at(s: &State, project: &str) -> usize {
     let at = s.project_order.iter().position(|p| p.id == project);
     at.unwrap_or(s.project_order.len())
 }
 
-/// Each open task of a goal: its place over the whole hub, and its goal's number there.
-/// Projects first, then the order of goals and of their tasks.
-pub fn places(s: &State) -> BTreeMap<&str, (usize, usize)> {
+/// The goals and their open tasks as the queues take them: projects first, then the order of
+/// goals and of their tasks.
+pub(crate) fn goals_in_queue(s: &State) -> Vec<(&str, Vec<&str>)> {
     let mut goals = s.in_order();
     // Stable: inside a project the goals keep their order.
     let of = |goal: &str| s.goals.get(goal).map_or("", |g| g.project.as_str());
     goals.sort_by_key(|(goal, _)| project_at(s, of(goal)));
     goals
+}
+
+/// Each open task of a goal: its place over the whole hub, and its goal's number there.
+/// Projects first, then the order of goals and of their tasks.
+pub fn places(s: &State) -> BTreeMap<&str, (usize, usize)> {
+    let of = |goal: &str| s.goals.get(goal).map_or("", |g| g.project.as_str());
+    goals_in_queue(s)
         .into_iter()
         .enumerate()
         .flat_map(|(n, (goal, tasks))| {
