@@ -485,7 +485,8 @@ fn the_words_of_an_issue_reach_no_ring_and_no_line_of_doctor() {
     // One the fleet named itself keeps its title.
     let own = json!({"title": "our own words"});
     put(&mut s, 50, LEAD, "task.created", Some("task:r/own"), own);
-    let numbered = json!({"title": ORDER, "url": "https://github.com/o/r/issues/8"});
+    // Its number alone, then each link alone, says whose words these may be.
+    let numbered = json!({"title": ORDER});
     put(&mut s, 50, LEAD, "task.created", Some("task:r/8"), numbered);
     let linked = [
         ("named", "https://github.com/o/r/issues/9#issuecomment-1"),
