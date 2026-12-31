@@ -218,7 +218,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `goal.understood` | goal — the person's yes to that summary | re = the `goal.summed_up` | human |
 |  | `goal.stage` | goal, stage (`design` `architecture` `breakdown` `work`), why? — by the goal's lead; a step back says why |  | agent |
 |  | `goal.paused` | goal, why, ends, until? — by the person, the coordinator or the goal's lead; `until` only reminds |  | agent, human |
-|  | `goal.resumed` | goal — by the person, or who paused it |  | agent, human |
+|  | `goal.resumed` | goal — by the person, or who paused it; what a lead paused also by the goal's lead, a new one too |  | agent, human |
 |  | `goal.no_questions` | start — the person's "Start without questions" at a Start new text |  | human |
 |  | `goal.ordered` | goal, before? — the goal stands before that one, or with none last of the placed goals ([Goals](#goals)). By the coordinator or the person; the hub refuses (409) anyone else and a move the order cannot take |  | agent, human |
 |  | `goal.checked` | goal, version, words? (at most 500) — the project lead named for the goal's project finds a `proposed` goal fit for the person's yes. Only of the version that stands, once; kept on that version, so new words take it away and the person's yes does not. It opens nothing. `agent-fleet goal check <goal> <version> ["<what was seen>"]` writes it, off in this release, and refuses all of the same. |  | agent |
@@ -674,11 +674,11 @@ and `task add --goal` and `spawn --goal` refuse before they write anything:
 - `task.goal` that puts a task on it, unless it is the one task of the goal's lead (before a lead
   is named, of the lead about to be);
 - `task.assigned` of a task on it to anyone but that lead;
-- `spawn.requested` (not a handoff) and `spawn.queued` by a lead that has no open task but on
-  such a goal.
+- `spawn.requested` (not a handoff) by a lead that has no open task but on such a goal.
 
-A pause, like the wait for the yes, stops new work, not what was begun or already asked for: a
-spawn queued before it was allowed then, and its retry starts.
+A pause, like the wait for the yes, stops new work, not what runs: a `spawn.requested` already
+in the log goes on. A spawn that waits in the queue is refused when its retry runs meanwhile: the
+entry is dropped with a tell, and is to be asked again afterwards.
 
 A host's and the hub's own events pass. A lead of a goal with stages sends its `spawn.requested`
 at once or not at all, never through the spool.

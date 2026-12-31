@@ -221,7 +221,7 @@ pub(crate) async fn send_request(
         return ctx.write(request).await;
     }
     ctx.client()?.write_exclusive(&request).await?;
-    println!("{} {}", request.body.type_name(), request.id);
+    println!("spawn.requested {}", request.id);
     Ok(request.id)
 }
 
@@ -518,9 +518,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         _ => None,
     };
     if let Some(d) = decided.as_ref().ok().or(unlimited.as_ref()) {
-        // A goal whose stage holds new work (#3035) starts nobody, but its own lead. Asked before
-        // the queue, so nothing held is queued; a retry was asked for before, and passes.
-        if let (Some(g), None) = (&work_goal, &queued) {
+        // A goal whose stage holds new work (#3035) starts nobody, but its own lead, and a lead
+        // with nothing but such a goal starts nobody at all: asked before the first write, the
+        // queue's too.
+        if let Ok(me) = &me
+            && let Some(why) = state.refuses_start_by(&me.id)
+        {
+            bail!(why);
+        }
+        if let Some(g) = &work_goal {
             let name = name.clone().unwrap_or_else(|| {
                 let prefix = &cfg.profiles[&d.profile].prefix;
                 default_name(d.level, prefix, issue_n, reviews.as_ref(), &issue.title)
@@ -610,8 +616,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 dir,
                 reason: reason.clone(),
             });
-            let queue = Envelope::new(me, state::task_project(&repo), body);
-            let id = send_request(ctx, &state, queue).await?;
+            let id = ctx
+                .write(Envelope::new(me, state::task_project(&repo), body))
+                .await?;
             let place = ctx
                 .client()?
                 .state()

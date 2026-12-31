@@ -792,6 +792,7 @@ impl State {
             if let Some(s) = &mut g.said {
                 swap(&mut s.by);
             }
+            g.course.renamed(&swap);
         }
         for t in self.tasks.values_mut() {
             if let Some(by) = &mut t.created_by {

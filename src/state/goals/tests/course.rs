@@ -144,6 +144,7 @@ fn states() -> Vec<(&'static str, Course)> {
     let paused = |who: &str| Course::Paused {
         at: Step::Design { since },
         by: who.into(),
+        by_lead: who != PERSON && who != ROOT,
         why: "w".into(),
         ends: "e".into(),
         until: None,
@@ -180,6 +181,8 @@ fn states() -> Vec<(&'static str, Course)> {
         ("work", at(Step::Work { since })),
         ("paused by the person", paused(PERSON)),
         ("paused by the lead", paused(LEAD)),
+        ("paused by an earlier lead", paused("agent:h/s/earlier")),
+        ("paused by the coordinator", paused(ROOT)),
     ]
 }
 
@@ -307,6 +310,8 @@ fn the_course_table_lists_every_legal_move_and_no_other() {
     add(PAUSABLE, "pause", "person, root, lead");
     add("paused by the person", "resume", "person");
     add("paused by the lead", "resume", "person, lead");
+    add("paused by an earlier lead", "resume", "person, lead");
+    add("paused by the coordinator", "resume", "person, root");
     assert_eq!(
         taken.difference(&legal).collect::<Vec<_>>(),
         Vec::<&String>::new(),
@@ -656,27 +661,56 @@ fn a_paused_goal_says_so_and_a_long_start_is_not_kept() {
     assert!(l.s.no_questions.is_empty());
 }
 
-/// A spawn queued before the pause was allowed then: its retry passes; a new one does not.
+/// Both ways of renaming take a stage along: the swap of the whole state, which reads it back,
+/// and the hand moves of an adoption.
 #[test]
-fn a_spawn_queued_before_a_pause_is_retried_during_it() {
-    let mut l = understood_goal();
-    l.task(T, ROOT);
-    l.assign(T, LEAD);
-    l.set_goal(ROOT, T, Some(G));
-    let queued = Known::SpawnQueued(SpawnQueued {
-        target: "o/r".into(),
-        args: vec!["o/r".into()],
-        host: "h".into(),
-        dir: "d".into(),
-        reason: "full".into(),
+fn a_rename_keeps_the_answers_and_who_paused() {
+    let mut l = placed();
+    let health = serde_json::json!({
+        "host": "h", "disk_free": 0, "disk_total": 0, "agents": 0, "renames": true,
     });
-    let entry = l.by(LEAD, queued.clone());
-    l.by(PERSON, paused());
-    let start = || Known::SpawnRequested(Box::new(spawn(None)));
-    let retry = l.event(LEAD, start(), None, Some(&entry));
-    assert_eq!(l.s.refuses_locked(&retry), None);
-    for body in [start(), queued] {
-        let e = l.event(LEAD, body, None, None);
-        assert!(l.s.refuses_locked(&e).is_some(), "{e:?}");
+    let health = Known::HostHealth(serde_json::from_value(health).unwrap());
+    l.by("host:h", health);
+    let r = l.by(LEAD, asked());
+    l.re(
+        LEAD,
+        answers(vec![picked(1, &["this"])], false, None, "pane"),
+        &r,
+    );
+    l.by(LEAD, paused());
+    let mut old = LEAD.to_string();
+    for (new, rule) in [
+        ("agent:h/s/renamed", "rename"),
+        ("agent:h/s/adopted", "adopt"),
+    ] {
+        let body = Known::AgentRenamed(AgentRenamed {
+            agent: new.into(),
+            pane: "w1".into(),
+            from: Some(old.clone()),
+            rule: rule.into(),
+            prev: None,
+        });
+        l.by(if rule == "rename" { LEAD } else { "host:h" }, body);
+        let Course::Paused { at, by, .. } = l.course() else {
+            panic!("{rule}: {:?}", l.course());
+        };
+        assert_eq!(by, new, "{rule}");
+        let Step::Interview { round: Some(round) } = at else {
+            panic!("{rule}: {at:?}");
+        };
+        assert_eq!(round.answers[0].by, new, "{rule}");
+        old = new.to_string();
     }
+    l.by(&old, resumed());
+    assert!(matches!(l.course(), Course::Active { .. }));
+}
+
+#[test]
+fn a_new_lead_resumes_what_the_old_one_paused() {
+    let mut l = placed();
+    l.by(LEAD, paused());
+    l.by(PERSON, given(OTHER));
+    l.refused(WORKER, resumed(), None, None);
+    l.by(OTHER, resumed());
+    assert!(matches!(l.course(), Course::Active { .. }));
 }

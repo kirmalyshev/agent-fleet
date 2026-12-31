@@ -25,6 +25,9 @@ pub enum Course {
         /// The stage it left and comes back to.
         at: Step,
         by: String,
+        /// A lead of the goal paused it: its lead, also a new one, may resume.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_lead: bool,
         why: String,
         ends: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -412,13 +415,19 @@ impl Course {
                 Self::Paused {
                     at: at.clone(),
                     by: m.actor.to_string(),
+                    by_lead: m.by.lead && !m.by.root,
                     why: why.to_string(),
                     ends: ends.to_string(),
                     until,
                 }
             }
-            (Self::Paused { at, by, .. }, E::Resume) => {
-                if !(m.by.person || m.actor == by) {
+            (
+                Self::Paused {
+                    at, by, by_lead, ..
+                },
+                E::Resume,
+            ) => {
+                if !(m.by.person || m.actor == by || *by_lead && m.by.lead) {
                     return Err(NOT_YOU);
                 }
                 Self::Active { at: at.clone() }
@@ -431,6 +440,21 @@ impl Course {
             },
             (Self::Paused { .. }, _) => return Err("the goal is paused; resume it first"),
         })
+    }
+
+    /// An agent moved to another name: what it paused and answered is the new name's.
+    pub(super) fn renamed(&mut self, swap: &dyn Fn(&mut String)) {
+        let at = match self {
+            Self::None => return,
+            Self::Active { at } => at,
+            Self::Paused { at, by, .. } => {
+                swap(by);
+                at
+            }
+        };
+        if let Step::Interview { round: Some(round) } = at {
+            round.answers.iter_mut().for_each(|g| swap(&mut g.by));
+        }
     }
 
     /// The goal ended: a pause and what waited for somebody are gone. A reopening finds the
@@ -617,22 +641,13 @@ impl State {
             }
             // A lead with nothing but a locked goal starts nobody, on that goal or beside it.
             // Its own handoff passes.
-            Known::SpawnRequested(r) if r.replaces.is_none() => {
-                // The retry of a spawn queued before: allowed then, and refused then if not.
-                let entry = e.re.as_ref().and_then(|re| self.queued.get(re));
-                if entry.is_some_and(|q| q.phase.open() && q.by == e.actor.id) {
-                    return None;
-                }
-                self.refuses_start_by(&e.actor.id)
-            }
-            // Queued is asked for: it is refused now, as its retry will not be.
-            Known::SpawnQueued(_) => self.refuses_start_by(&e.actor.id),
+            Known::SpawnRequested(r) if r.replaces.is_none() => self.refuses_start_by(&e.actor.id),
             _ => None,
         }
     }
 
     /// Why `agent`, a lead with nothing but a locked goal, starts nobody.
-    fn refuses_start_by(&self, agent: &str) -> Option<String> {
+    pub(crate) fn refuses_start_by(&self, agent: &str) -> Option<String> {
         let led = |goal: &str| {
             let g = self.goals.get(goal);
             g.is_some_and(|g| g.answers.lead() == Some(agent))

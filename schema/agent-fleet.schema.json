@@ -9966,6 +9966,10 @@
                 "by": {
                   "type": "string"
                 },
+                "by_lead": {
+                  "description": "A lead of the goal paused it: its lead, also a new one, may resume.",
+                  "type": "boolean"
+                },
                 "ends": {
                   "type": "string"
                 },
@@ -16191,14 +16195,11 @@
           "description": "The open round. The closed ones and their answers are read from the log.",
           "properties": {
             "answers": {
-              "additionalProperties": false,
-              "description": "By question number; a later answer replaces an earlier one until the round closes.",
-              "patternProperties": {
-                "^\\d+$": {
-                  "$ref": "#/$defs/Given"
-                }
+              "description": "In the order of the questions, one for each that has one; a later answer replaces an\nearlier one until the round closes. A list: a map keyed by number does not read back\nfrom inside the tagged enums above.",
+              "items": {
+                "$ref": "#/$defs/Given"
               },
-              "type": "object"
+              "type": "array"
             },
             "id": {
               "description": "The `goal.round_asked`.",
