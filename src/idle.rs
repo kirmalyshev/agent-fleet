@@ -1160,11 +1160,26 @@ fn freed_work(s: &State, prefix: &str, now: DateTime<Utc>) -> Vec<FreedWork> {
         if now - at > FREED_WITHIN {
             continue;
         }
+        // A pull request that waited for a release must not be merged because that one failed.
+        let undone: Vec<String> = (deps.iter())
+            .filter_map(|(_, d)| match d.state() {
+                TaskState::Failed => Some(format!("{} (failed)", d.title)),
+                TaskState::Canceled => Some(format!("{} (canceled)", d.title)),
+                _ => None,
+            })
+            .collect();
+        let undone = match undone.is_empty() {
+            true => String::new(),
+            false => format!(
+                " Look first, this ended and was NOT done: {}.",
+                undone.join(", ")
+            ),
+        };
         let planned = t.created_by.as_deref().map(|by| s.current(by));
         let to = (t.lead.as_deref().map(|l| s.current(l)).into_iter())
             .chain(planned.filter(|by| s.lead_or_root(by)))
             .chain(s.coordinator())
-            .find(|to| s.agents.contains_key(*to) && !s.outside_tree(to));
+            .find(|to| s.agents.contains_key(to) && !s.outside_tree(to));
         let Some(to) = to.filter(|to| to.starts_with(prefix)) else {
             continue;
         };
@@ -1176,7 +1191,7 @@ fn freed_work(s: &State, prefix: &str, now: DateTime<Utc>) -> Vec<FreedWork> {
             kind: TellKind::Unblocked.wire().into(),
             reference: tid.clone(),
             text: format!(
-                "the pull request {repo}#{pr} waits for nothing any more; the last was: {what}. \
+                "the pull request {repo}#{pr} waits for nothing any more; the last was: {what}.{undone} \
                  Nobody holds the task: agent-fleet task add {tid} --to <agent>"
             ),
             closes: Vec::new(),
@@ -1276,29 +1291,36 @@ pub(crate) async fn tell_unblocked(host: &Host, state: &State, told: &mut Unbloc
     let mut news = unblocked(state, &prefix);
     news.retain(|(id, _)| !told.said.contains(id));
     let now = Utc::now();
-    for work in freed_work(state, &prefix, now) {
-        let asked = told.asked.get(&work.id);
-        if told.said.contains(&work.id) || asked.is_some_and(|at| now - *at < PR_LOOK_AGAIN) {
-            continue;
-        }
-        // One that was merged or closed meanwhile is no work; the state may not know it yet.
-        let (open, repo) = (host.open_heads.lock().unwrap().clone(), work.repo.clone());
-        match tokio::task::spawn_blocking(move || open(&repo)).await {
-            Ok(Ok(prs)) if prs.iter().any(|p| p.number == work.pr) => {
-                // Somebody may have taken it while GitHub was asked.
-                let still = host.view().is_ok_and(|v| {
-                    let again = freed_work(&v.state, &prefix, now);
-                    again.iter().any(|w| w.id == work.id)
-                });
-                if still {
-                    news.push((work.id, work.msg));
+    let mut free = freed_work(state, &prefix, now);
+    free.retain(|w| {
+        let asked = told.asked.get(&w.id);
+        !told.said.contains(&w.id) && asked.is_none_or(|at| now - *at >= PR_LOOK_AGAIN)
+    });
+    // One question to GitHub a pass, for the longest unasked: this loop starts agents too.
+    let next = free.iter().min_by_key(|w| told.asked.get(&w.id));
+    if let Some(repo) = next.map(|w| w.repo.clone()) {
+        free.retain(|w| w.repo == repo);
+        let open = host.open_heads.lock().unwrap().clone();
+        let listed = tokio::task::spawn_blocking(move || open(&repo)).await;
+        // Somebody may have taken one while GitHub was asked.
+        let still: HashSet<String> = (host.view().into_iter())
+            .flat_map(|v| freed_work(&v.state, &prefix, now))
+            .map(|w| w.id)
+            .collect();
+        for work in free {
+            match &listed {
+                Ok(Ok(prs)) if prs.iter().any(|p| p.number == work.pr) => {
+                    if still.contains(&work.id) {
+                        news.push((work.id, work.msg));
+                    }
                 }
-            }
-            Ok(Ok(_)) => {
-                told.said.insert(work.id);
-            }
-            _ => {
-                told.asked.insert(work.id, now);
+                // Merged or closed meanwhile is no work; the state may not know it yet.
+                Ok(Ok(_)) => {
+                    told.said.insert(work.id);
+                }
+                _ => {
+                    told.asked.insert(work.id, now);
+                }
             }
         }
     }
@@ -4688,6 +4710,22 @@ mod tests {
         assert!(work.msg.text.contains("o/r#7") && work.msg.text.contains(TASK));
         assert!(freed_work(&s, "agent:other/s/", Utc::now()).is_empty());
 
+        assert!(!work.msg.text.contains("NOT done"), "{}", work.msg.text);
+        for (how, word) in [
+            (TaskState::Failed, "failed"),
+            (TaskState::Canceled, "canceled"),
+        ] {
+            let mut bad = s.clone();
+            let since = bad.tasks["task:r/rel"].since;
+            let task = crate::state::task_for_test("r", "the release", how, None, since);
+            bad.tasks.insert("task:r/rel".into(), task);
+            let text = freed_work(&bad, prefix, Utc::now()).remove(0).msg.text;
+            assert!(
+                text.contains(&format!("NOT done: the release ({word})")),
+                "{text}"
+            );
+        }
+
         // Set anew and resolved again: another end, another ring.
         let again = blocked(50, TASK);
         s.apply(&again);
@@ -4782,6 +4820,59 @@ mod tests {
             let got = msgs(&host);
             let news = got.iter().filter(|m| m.kind == "UNBLOCKED" && m.to == LEAD);
             assert_eq!(news.count(), rings, "{answer:?}: {got:?}");
+        }
+    }
+
+    /// The loop that tells also starts agents: a pass asks GitHub at most once, answer or none.
+    #[tokio::test]
+    async fn two_free_pull_requests_of_two_repositories_cost_one_question_a_pass() {
+        use crate::release_wait::tests::{LEAD, ev, log};
+        for answers in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let _co = checkout(dir.path());
+            let (host, _stub) = run(dir.path(), &[]).await;
+            let up = serde_json::json!({
+                "agent": LEAD, "host": "h", "state": "idle", "pane": "p"
+            });
+            let mut events = vec![ev(0, "host:h", None, "agent.up", up)];
+            events.extend(log(&"a".repeat(40)).into_iter().take(3));
+            for (n, repo) in ["o/r", "o/other"].iter().enumerate() {
+                let task = format!("task:r/{n}-later");
+                let url = format!("https://github.com/{repo}/pull/7");
+                let made = serde_json::json!({ "title": "last steps", "url": url });
+                events.push(ev(5, LEAD, Some(&task), "task.created", made));
+                events.push(crate::release_wait::tests::blocked(6, &task));
+                let empty = serde_json::json!({});
+                let mut end = ev(7, LEAD, Some(&task), "blocker.resolved", empty);
+                end.re = events.last().map(|e| e.id.clone());
+                events.push(end);
+            }
+            for e in &events {
+                host.replica.lock().unwrap().append(e).unwrap();
+            }
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            *host.open_heads.lock().unwrap() = Arc::new(move |repo: &str| {
+                seen.lock().unwrap().push(repo.to_string());
+                anyhow::ensure!(answers, "gh is down");
+                Ok(vec![crate::worktree::OpenHead {
+                    number: 7,
+                    branch: "feat".into(),
+                    fork: false,
+                    sha: None,
+                    review: None,
+                }])
+            });
+            let s = host.view().unwrap().state.clone();
+            let mut told = UnblockedTold::default();
+            for pass in 1..=3 {
+                tell_unblocked(&host, &s, &mut told).await;
+                assert_eq!(asked.lock().unwrap().len(), pass.min(2), "pass {pass}");
+                let news = msgs(&host).iter().filter(|m| m.kind == "UNBLOCKED").count();
+                assert_eq!(news, if answers { pass.min(2) } else { 0 });
+            }
+            let asked = asked.lock().unwrap();
+            assert_ne!(asked[0], asked[1]);
         }
     }
 

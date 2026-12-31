@@ -133,7 +133,7 @@ fn said_ready(s: &State, id: &str, key: &str, open: &OpenPr) -> Result<String, S
         Some(ToldSince::Nothing) => {}
         Some(ToldSince::Changes(at)) => {
             return Err(format!(
-                "a CHANGES or FIX was told to it at {}, after its READY; {again}",
+                "a CHANGES, FIX or REVIEW was told to it at {}, after its READY; {again}",
                 at.format("%-d %b %H:%MZ")
             ));
         }
@@ -375,13 +375,14 @@ pub(crate) mod tests {
     fn a_ready_that_does_not_stand_keeps_it() {
         let other = "f".repeat(40);
         let told = |kind| tell(40, LEAD, ID, kind, "one more thing");
-        let by_a_peer = tell(40, "agent:h/s/peer", ID, "CHANGES", "look at this");
+        let peer = |kind| tell(40, "agent:h/s/peer", ID, kind, "look at this");
         for (more, says) in [
             (verdict(40, SHA), "CHANGES stand"),
             (verdict(40, &other), "CHANGES stand"),
-            (told("CHANGES"), "a CHANGES or FIX was told"),
-            (told("FIX"), "a CHANGES or FIX was told"),
-            (by_a_peer, "a CHANGES or FIX was told"),
+            (told("CHANGES"), "a CHANGES, FIX or REVIEW was told"),
+            (told("FIX"), "a CHANGES, FIX or REVIEW was told"),
+            (peer("CHANGES"), "a CHANGES, FIX or REVIEW was told"),
+            (peer("REVIEW"), "a CHANGES, FIX or REVIEW was told"),
             (check("open", SHA, "fail", ""), "a check is red"),
             (
                 check("open", SHA, "pass", "changes_requested"),

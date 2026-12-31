@@ -2646,6 +2646,7 @@ A task nobody holds whose link is a pull request (#3185) is told of too, blocker
 nothing holds it any more, one `UNBLOCKED` goes to its lead, or if that one is not up to the lead
 that planned it, or to the coordinator. The host of that receiver lists the open pull requests right
 before it, and tells nothing of one that ended; without an answer it asks again after 10 minutes.
+It asks for one repository a pass. A task before it that failed or was canceled is named as not done.
 The event id is built from the task and the newest end, so a blocker set and resolved again is told
 again. An end older than 24 hours is not told: after an update that folds the log anew each old task
 would bring its own.
@@ -4424,7 +4425,7 @@ with no card and for the cleanup by itself, when all four are proved (`src/relea
 1. The worktree is clean and on the branch of the pull request, and its head is the head GitHub
    names. That another branch of the remote has the commit is not enough.
 2. The agent's newest `READY` names that very head in full, and no `CHANGES` stands: no verdict at
-   that head or after the `READY`, none told to it since (`CHANGES` or `FIX`, by anybody, about
+   that head or after the `READY`, none told to it since (`CHANGES`, `FIX` or `REVIEW`, by anybody, about
    anything), no review on GitHub that asks for changes, and no check known to be red there.
 3. An open task nobody holds has the pull request as its link and an open blocker or an open task
    before it. A number or "waits for" in a title does not count. This task may be the one the agent
@@ -4437,7 +4438,7 @@ git, a state from before the field) keep the agent; the refusal names each condi
 and the command that meets it. The host asks all of it again right before the pane closes. The
 branch and the pull request are not touched, and `retire.result` says which pull request stays open
 at which head, which task takes it up, what it waits for and who asked. The state keeps on the
-`READY` when its author was last told `CHANGES` or `FIX` (`told`).
+`READY` when its author was last told `CHANGES`, `FIX` or `REVIEW` (`told`).
 
 An unread `INFO` of its own direct lead, or of the one that lead followed, holds no `retire` that
 this lead asks for. A status line of a host (`HELD`, `IDLE`, `SLOW`, `RATE_LIMIT`, `INFO`, `FYI`,

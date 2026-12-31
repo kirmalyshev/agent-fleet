@@ -181,7 +181,7 @@ pub struct Ready {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<String>,
     pub at: DateTime<Utc>,
-    /// Whether its author was told CHANGES or FIX since (#3185). `None`: not known, as in a
+    /// Whether its author was told CHANGES, FIX or REVIEW since (#3185). `None`: not known, as in a
     /// state from before the field and for a READY that is counted only later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told: Option<ToldSince>,

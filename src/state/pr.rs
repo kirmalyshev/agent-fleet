@@ -108,11 +108,15 @@ impl State {
         })
     }
 
-    /// A CHANGES or FIX told to `to`, by anybody: it stands against each open pull request `to`
-    /// said READY on, until it says READY again (#3185). Which one was meant is not read.
+    /// A CHANGES, FIX or REVIEW told to `to`, by anybody: leads ask for changes under each. It
+    /// stands against each open pull request `to` said READY on, until it says READY again
+    /// (#3185). Which one was meant is not read, nor whether a REVIEW only said yes.
     pub(super) fn note_changes_told(&mut self, to: &str, kind: &str, at: DateTime<Utc>) {
         use crate::event::TellKind;
-        if !matches!(TellKind::parse(kind), TellKind::Changes | TellKind::Fix) {
+        if !matches!(
+            TellKind::parse(kind),
+            TellKind::Changes | TellKind::Fix | TellKind::Review
+        ) {
             return;
         }
         for pr in self.prs.values_mut() {

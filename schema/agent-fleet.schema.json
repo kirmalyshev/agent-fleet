@@ -15071,7 +15071,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Whether its author was told CHANGES or FIX since (#3185). `None`: not known, as in a\nstate from before the field and for a READY that is counted only later."
+              "description": "Whether its author was told CHANGES, FIX or REVIEW since (#3185). `None`: not known, as in a\nstate from before the field and for a READY that is counted only later."
             },
             "worker": {
               "type": "string"
