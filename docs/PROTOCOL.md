@@ -2332,7 +2332,7 @@ left running and named in the output; a repository's own `retire` script may sti
 `fleet-since.json`; never where that says anything else. An hourly look takes every such tree that all
 proofs of the idle-tree rule let go but its age, less those answered on the card above. `context` has a
 line `- <name>: <path>` for each, as many as half an event holds; `options` are
-`Keep — you are not asked again` and `Delete — these <n> only`. The host keeps it in `old-trees.json`
+`Keep — you are not asked about them again` (`about it` for one) and `Delete — these <n> only`. The host keeps it in `old-trees.json`
 in its data directory (states and table: `Card` in `src/old_trees.rs`), written before the card is sent,
 with each tree's path, where that led, its time of making, tip, and the project's own cleanup script
 (`retire::caller_script`, with a hash of the file it names) when it has one: that one removes the tree,
@@ -2353,6 +2353,28 @@ on this card: an agent's `retire` is refused as without it. A changed answer cou
 withdrawn card, or an answer the state no longer holds, ends it. When something stayed, or a removal ended that way, the root
 coordinator gets an `OWNERLESS` tell, `ref` the card. A file that cannot be read is no yes and raises no
 card. An older host does not read the file: it puts these trees on its own card again and removes none.
+
+**Since when a project is connected** (#2968) is in `repos-since.json` beside `fleet-since.json`, one for all
+instances (states and table: `When` in `src/connected_since.rs`): each project's git folder, name,
+checkouts, since when, and whether it was asked about. A worktree made in a project before that time is
+treated as one from before the fleet. A project is away once no instance's `[repos]` or noted flags have it;
+a checkout that does not resolve is still there. One that is connected and does not stand in the list
+counts as connected this moment, and one a host cannot note (the file cannot be written, or the clock is
+behind the time in `fleet-since.json`) is not its to act on yet; without the file, and
+for a project nobody connected, all goes by `fleet-since.json`. A program that started in the folder of a
+project before it was connected is not stopped; in a tree with a birth record it goes by
+`fleet-since.json` alone, and where its folder is deleted and git has no record of it, the latest
+connection counts. An older host does not know the file.
+
+A project connected later has a card of its own, by the same rules, for the trees made in it before that:
+cause `ownerless@<host>/<project>/before-fleet`, at the earliest 3 days after it was connected, also where
+`fleet-since.json` says `existing`. No tree is on two cards, and no project has a second one: that it was
+asked about is written before the card is, and never taken back. The card is in
+`old-trees/<hash of the git folder>.json` beside `repos-since.json`, with the data directory of the
+instance that raised it, which alone follows it, and with the project's name at that time, which the
+cause keeps. On a "Delete" for a project taken away since, every tree stays and the card is done:
+connecting it again removes nothing. An older host does not know the file: it does nothing on
+a "Delete" there, and removes an old tree of the project by the rules for new ones.
 
 A person's yes to one scratch folder of a gone agent is carried out the same way (#2797):
 `retire --worktree <folder> --give-up --host <host> --card <id>`, always through the hub. The

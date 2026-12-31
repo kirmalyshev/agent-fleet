@@ -82,8 +82,9 @@ pub(super) fn say_later(data: &Path, kind: MuxKind, program: Option<&str>, said_
 /// leads, and in `setup --guide` for the agent. The rules:
 /// `worktree::idle_tree`, `sweep::sweep_orphans`, `scan::unheld_strays`.
 pub(super) const CLEANS: &str = "\
-The fleet cleans up your project by itself. What was here before the fleet
-stays until you say yes. What comes later:
+The fleet cleans up your project by itself. What was here before the fleet,
+or in a project before you connect it, stays until you say yes. What comes
+later:
   - Worktrees with no commit or checkout for 3 days are deleted, ignored files
     (.env) too, once the rest is pushed. Temporary ones and those of ended
     agents go sooner; an agent's uncommitted changes are saved first.
@@ -100,7 +101,8 @@ pub(super) fn cleans() -> String {
 }
 
 fn cleans_of(line: &crate::since::Line) -> String {
-    let promise = ". What was here before the fleet\nstays until you say yes. What comes later:";
+    let promise = ". What was here before the fleet,\nor in a project before you connect it, \
+                   stays until you say yes. What comes\nlater:";
     match line {
         crate::since::Line::Existing => CLEANS.replace(promise, ":"),
         _ => CLEANS.to_string(),
@@ -514,7 +516,8 @@ mod tests {
         assert_eq!(cleans_of(&Line::NoFile), CLEANS);
         let old = cleans_of(&Line::Existing);
         assert!(old.starts_with("The fleet cleans up your project by itself:\n  - Worktrees"));
-        assert_eq!(old.lines().count() + 1, CLEANS.lines().count());
+        let rules = |said: &str| said[said.find("\n  - ").unwrap()..].to_owned();
+        assert_eq!(rules(&old), rules(CLEANS));
     }
 
     /// The list in the section of docs/GUIDE.md that [`CLEANS`] leads to.

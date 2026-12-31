@@ -765,6 +765,42 @@ mod tests {
         }
     }
 
+    /// #3151: the same for one from before its project was connected, read first or second.
+    #[tokio::test]
+    async fn a_worktree_from_before_its_project_keeps_the_others_of_its_folder() {
+        let mut read = std::collections::BTreeSet::new();
+        for old in ["one", "two"] {
+            let (_tmp, at, data, uid) = root_and_data();
+            let repos = tempfile::tempdir().unwrap();
+            let (later, other) = (repos.path().join("later"), repos.path().join("other"));
+            clone_at(&later);
+            clone_at(&other);
+            let x = at.join("x");
+            for name in ["one", "two"] {
+                let repo = if name == old { &later } else { &other };
+                tree_at(repo, &x.join(name));
+            }
+            age(&at);
+            let mut found = Found::new(uid);
+            walk(&x, &mut found).unwrap();
+            read.insert(found.trees.iter().position(|t| t.ends_with(old)));
+            {
+                let _list = crate::connected_since::tests::connected(&later, 1);
+                let rep = run_in(&data, &at, uid, &[], idle(), no_pr).await;
+                let both = x.join("one").exists() && x.join("two").exists();
+                assert!(both && rep.removed.is_empty(), "{rep:?}");
+                assert_eq!(why(&rep, &x), Phrase::BeforeProject.text());
+                assert_eq!(rep.kept[0].2.class(), crate::sweep::Class::Quiet);
+                assert!(gone::tests::lines(&data).is_empty());
+            }
+            // Connected before they were made, both go.
+            let _list = crate::connected_since::tests::connected(&later, -1);
+            let rep = run_in(&data, &at, uid, &[], idle(), no_pr).await;
+            assert!(!x.exists(), "{rep:?}");
+        }
+        assert_eq!(read.len(), 2, "the old one was read first and second");
+    }
+
     /// A refusal known beforehand takes nothing of the entry.
     #[tokio::test]
     async fn one_locked_worktree_keeps_the_others_of_its_folder() {
