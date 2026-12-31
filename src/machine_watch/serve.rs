@@ -237,7 +237,6 @@ pub(crate) async fn watch_loop(host: Arc<Host>) {
         if watch.of(What::Memory) == super::Episode::Calm {
             early = None;
         }
-        host.disk_rung(watch.has_told(What::Disk));
         if watch.states() != before {
             let saved = watch.save_later();
             let at = dir.clone();
@@ -254,6 +253,7 @@ async fn who(
     look: &Look,
 ) -> Option<String> {
     let view = host.view().ok()?;
+    let (now, freeing) = (look.at, host.freeing());
     let (name, root) = (host.cfg.host.clone(), host.cfg.heavy_root.clone());
     let free = look.memory_free.unwrap_or(0);
     let in_use = look.memory_total.saturating_sub(free) + look.swap_used;
@@ -264,11 +264,8 @@ async fn who(
             }
             What::Load => ring::by_load(&view.state, &name) + &jobs(root.as_deref()),
             What::Disk => {
-                let of = view.state.hosts.get(&name).map(|h| h.disk_breakdown(5));
-                match of.filter(|b| !b.is_empty()) {
-                    Some(b) => format!(" Biggest of the fleet's folders: {}.", b.join(", ")),
-                    None => String::new(),
-                }
+                let disk = view.state.hosts.get(&name).and_then(|h| h.disk.as_ref());
+                ring::by_disk(disk, now) + &ring::freed(freeing)
             }
         })
         .await
@@ -302,11 +299,16 @@ async fn serve(
         News::Over => "INFO",
         _ => TellKind::HighLoad.wire(),
     };
+    // As the words above had it; a sweep that ends meanwhile sends its card.
+    let done = what == What::Disk && news != News::Over && biggest.contains(ring::NOTHING_MORE);
     let mut sent = false;
     for to in receivers(state, &host.cfg.host) {
         sent |= host
             .tell_ref(to, kind, &format!("machine:{}", what.name()), text.clone())
             .await;
+    }
+    if sent && done {
+        host.disk_rung();
     }
     watch.told(what, news, sent);
 }

@@ -460,15 +460,19 @@ struct SweepJob {
     free_before: Vec<(PathBuf, u64, u64)>,
 }
 
-/// What the sweep and the machine watch (#3161) know of each other's word on a full disk: of one
-/// shortage only one of them tells the coordinator.
+/// What the sweep and the machine watch (#3161) know of each other's word on a full disk: that
+/// nothing more can be freed is told once, by the sweep's card or by the ring.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Freeing {
     /// Since when this host frees space on the worktrees' disk, without having had room since.
     pub began: Option<chrono::DateTime<Utc>>,
-    /// When the sweep told that nothing is left to free there.
+    /// What it freed since then.
+    pub freed: u64,
+    /// When it last found nothing more that it may delete, the disk still short.
+    pub done: Option<chrono::DateTime<Utc>>,
+    /// When the sweep's card said so.
     pub said: Option<chrono::DateTime<Utc>>,
-    /// The machine watch told of this shortage.
+    /// A ring said so.
     pub rung: bool,
 }
 
@@ -478,7 +482,7 @@ impl Freeing {
         if short {
             self.began.get_or_insert(now);
         } else {
-            (self.began, self.said) = (None, None);
+            *self = Self::default();
         }
     }
 }
@@ -488,8 +492,9 @@ impl Host {
         *self.freeing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn disk_rung(&self, rung: bool) {
-        self.freeing.lock().unwrap_or_else(|e| e.into_inner()).rung = rung;
+    /// The machine watch told that nothing more can be freed.
+    pub(crate) fn disk_rung(&self) {
+        self.freeing.lock().unwrap_or_else(|e| e.into_inner()).rung = true;
     }
 
     /// The one card of filesystems that are `still` short (#577): the key it was sent under.
@@ -507,7 +512,11 @@ impl Host {
             .collect();
         let day = Utc::now().format("%Y-%m-%d");
         let key = format!("floor card {day} {}", roots.join(" "));
-        // The watch rang for this disk already: what was kept stands in `sweep-last.json`.
+        let here = roots.iter().any(|r| self.only_watched_disk(&[r]));
+        if here {
+            self.freeing.lock().unwrap_or_else(|e| e.into_inner()).done = Some(Utc::now());
+        }
+        // A ring said it of this disk already: what was kept stands in `sweep-last.json`.
         if told.contains(&key) || self.freeing().rung && self.only_watched_disk(&roots) {
             return None;
         }
@@ -515,7 +524,7 @@ impl Host {
         if !self.tell(to, "BLOCKED", card).await {
             return None;
         }
-        if roots.iter().any(|r| self.only_watched_disk(&[r])) {
+        if here {
             self.freeing.lock().unwrap_or_else(|e| e.into_inner()).said = Some(Utc::now());
         }
         Some(key)
@@ -1533,6 +1542,7 @@ impl Host {
             // Still under the floor with nothing regenerable left (#577): one decision card,
             // never a question per path; once a day per short filesystem.
             if floor {
+                self.freeing.lock().unwrap_or_else(|e| e.into_inner()).freed += rep.freed;
                 let still = crate::sweep::short_filesystems(
                     &job.roots,
                     crate::sweep::floor_line(),
@@ -2408,6 +2418,35 @@ mod tests {
         assert_eq!(spool.matches("\"disk.freed\"").count(), 2, "{spool}");
     }
 
+    /// #3161: the loop reads this very machine and notes what it read, with no heavy queue set up.
+    #[tokio::test]
+    async fn the_machine_watch_looks_at_once_and_with_no_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        assert!(host.cfg.heavy_root.is_none());
+        let watch = tokio::spawn(crate::machine_watch::watch_loop(host.clone()));
+        let notes = dir.path().join("machine-watch.log");
+        let mut line = String::new();
+        for _ in 0..300 {
+            line = std::fs::read_to_string(&notes).unwrap_or_default();
+            if !line.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!watch.is_finished());
+        watch.abort();
+        let numbers: Vec<f64> = line
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        assert_eq!(numbers.len(), 7, "{line}");
+        assert!(
+            numbers[1] > 0.0 && numbers[4] > 0.0,
+            "memory and disk: {line}"
+        );
+    }
+
     /// #3161: with no hub and no coordinator the ring is kept, and the leads of this machine
     /// have theirs beside it.
     #[tokio::test]
@@ -2430,7 +2469,7 @@ mod tests {
     }
 
     /// #3161, #577: of one full disk the coordinator hears from the machine watch or from the
-    /// sweep, never from both; another disk's card is not held back.
+    /// sweep that nothing more can be freed, never from both; another disk's card is not held back.
     #[tokio::test]
     async fn a_full_disk_is_told_by_the_sweep_or_by_the_machine_watch() {
         fn two_disks(p: &Path) -> Option<(u64, u64, u64)> {
@@ -2460,13 +2499,15 @@ mod tests {
         );
         let nothing = HashSet::new();
 
-        host.disk_rung(true);
+        host.disk_rung();
         assert_eq!(host.tell_floor(&here, &[], &nothing).await, None);
-        assert_eq!((cards(), host.freeing().said), (0, None), "the watch rang");
+        assert_eq!((cards(), host.freeing().said), (0, None), "a ring said it");
+        assert!(host.freeing().done.is_some());
         assert!(host.tell_floor(&there, &[], &nothing).await.is_some());
         assert_eq!((cards(), host.freeing().said), (1, None), "another disk");
 
-        host.disk_rung(false);
+        // A ring that could not say it yet: the card goes out after it.
+        *host.freeing.lock().unwrap() = Freeing::default();
         let key = host.tell_floor(&here, &[], &nothing).await.unwrap();
         assert_eq!(cards(), 2);
         assert!(host.freeing().said.is_some(), "so the watch stays silent");
@@ -2483,7 +2524,7 @@ mod tests {
             "the first sweep counts"
         );
         f.sweep(false, Utc::now());
-        assert_eq!((f.began, f.said), (None, None));
+        assert_eq!((f.began, f.said, f.done, f.rung), (None, None, None, false));
     }
 
     #[tokio::test]

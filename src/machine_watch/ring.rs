@@ -3,7 +3,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use chrono::{DateTime, Utc};
+
 use super::{GB, GIB, Look, News, What};
+use crate::event::DiskReport;
+use crate::host::Freeing;
 use crate::platform::MemoryWord;
 use crate::scan::{Attrib, Procs, Whose};
 use crate::state::State;
@@ -138,6 +142,64 @@ pub(super) fn by_load(state: &State, host: &str) -> String {
     )
 }
 
+/// What fills the disk, by kind: the folders' own names can be private.
+pub(super) fn by_disk(disk: Option<&DiskReport>, now: DateTime<Utc>) -> String {
+    let Some(disk) = disk.filter(|d| !d.breakdown.is_empty()) else {
+        return String::new();
+    };
+    let mut kinds: BTreeMap<&str, u64> = BTreeMap::new();
+    for entry in &disk.breakdown {
+        *kinds.entry(&entry.root).or_default() += entry.bytes;
+    }
+    let mut kinds: Vec<_> = kinds.into_iter().collect();
+    kinds.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    let named: Vec<String> = kinds
+        .iter()
+        .map(|(kind, bytes)| format!("{kind} {:.1} GB", *bytes as f64 / GB as f64))
+        .collect();
+    let old = disk
+        .breakdown_at
+        .map(|at| (now - at).num_hours())
+        .filter(|h| *h >= 1)
+        .map(|h| format!(", measured {h} h ago"))
+        .unwrap_or_default();
+    format!(
+        " What fills it{old}: {}; `agent-fleet doctor` names the folders.",
+        named.join(", ")
+    )
+}
+
+/// In every sentence that the host can free nothing more.
+pub(super) const NOTHING_MORE: &str = "it may delete";
+
+/// What the host itself did about a full disk: nobody is to be asked for what it can do.
+pub(super) fn freed(f: Freeing) -> String {
+    let at = |t: DateTime<Utc>| t.format("%H:%M UTC").to_string();
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / GB as f64);
+    match (f.done, f.began) {
+        (Some(done), _) if f.freed == 0 => {
+            format!(
+                " The host looked at {} and found nothing {NOTHING_MORE}.",
+                at(done)
+            )
+        }
+        (Some(done), _) => format!(
+            " The host freed {} and at {} found nothing more {NOTHING_MORE}.",
+            gb(f.freed),
+            at(done)
+        ),
+        (None, Some(began)) if f.freed == 0 => {
+            format!(" The host has been freeing space since {}.", at(began))
+        }
+        (None, Some(began)) => format!(
+            " The host has been freeing space since {}, {} up to now.",
+            at(began),
+            gb(f.freed)
+        ),
+        (None, None) => String::new(),
+    }
+}
+
 fn numbers(l: &Look) -> String {
     let mut out = Vec::new();
     out.push(match l.memory_free {
@@ -180,6 +242,10 @@ pub(super) fn said(
     let numbers = numbers(look);
     let state = match news {
         News::Over => {
+            let hours = match what {
+                What::Disk => "three hours",
+                _ => "an hour",
+            };
             let rest = match open {
                 [] => "New agents and heavy work may start there again.".to_string(),
                 open => {
@@ -191,7 +257,7 @@ pub(super) fn said(
                 }
             };
             return format!(
-                "MACHINE OK on {host}: {thing} has been well for an hour. Now: {numbers}. {rest}"
+                "MACHINE OK on {host}: {thing} has been well for {hours}. Now: {numbers}. {rest}"
             );
         }
         News::Short => "MACHINE SHORT",
@@ -199,7 +265,9 @@ pub(super) fn said(
     };
     let is = match (news, what) {
         (_, What::Load) => "has been over 3 a core for a quarter of an hour",
+        (News::Critical, What::Disk) => "is nearly full",
         (News::Critical, _) => "is nearly gone",
+        (_, What::Disk) => "is getting full",
         _ => "is getting short",
     };
     format!(

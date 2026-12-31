@@ -65,8 +65,10 @@ const LOAD_WELL: f64 = 2.0;
 const TREND: i64 = 30;
 const TREND_LEAST: i64 = 20;
 const AHEAD: f64 = 20.0;
-/// All must be well for this many minutes before an episode is over.
+/// All must be well for this many minutes before an episode is over. A disk that fills and is
+/// freed all day is one shortage: with an hour, a day of the replay had five.
 const OVER: i64 = 60;
+const DISK_OVER: i64 = 180;
 /// No look for this many minutes: the machine slept or the host was stopped. Waits begin anew.
 const AWAY: i64 = 5;
 /// What was told, in the host's data dir: a restart rings nothing twice and forgets no end. An
@@ -147,6 +149,13 @@ pub(crate) enum What {
 }
 
 impl What {
+    fn over(self) -> i64 {
+        match self {
+            What::Disk => DISK_OVER,
+            What::Memory | What::Load => OVER,
+        }
+    }
+
     pub(super) fn name(self) -> &'static str {
         match self {
             What::Memory => "memory",
@@ -254,7 +263,7 @@ impl Episode {
 
     /// One look at what `signs` say. The move to `Calm` of an episode that was told waits for
     /// its message ([`Watch::told`]).
-    fn step(&mut self, signs: Signs, now: DateTime<Utc>) -> Option<News> {
+    fn step(&mut self, signs: Signs, over: i64, now: DateTime<Utc>) -> Option<News> {
         if signs.any {
             self.go(Episode::Building);
         } else if *self == Episode::Building {
@@ -268,13 +277,13 @@ impl Episode {
         } else if signs.well {
             self.go(Episode::Easing { since: now, told });
         } else if let Episode::Easing { since, .. } = self {
-            // Neither short nor well: the hour begins again.
+            // Neither short nor well: the wait begins again.
             *since = now;
         }
         match *self {
             Episode::Critical { told } if told < Told::Critical => Some(News::Critical),
             Episode::Short { told } if told < Told::Short => Some(News::Short),
-            Episode::Easing { since, told } if now - since >= Duration::minutes(OVER) => {
+            Episode::Easing { since, told } if now - since >= Duration::minutes(over) => {
                 if told > Told::Nothing {
                     return Some(News::Over);
                 }
@@ -430,7 +439,7 @@ impl Watch {
             (What::Disk, self.disk_signs(&look, freeing)),
             (What::Load, self.load_signs(&look)),
         ] {
-            let news = self.at(what).step(signs, now);
+            let news = self.at(what).step(signs, what.over(), now);
             if what == What::Disk && said && news == Some(News::Short) {
                 self.at(what).tell(Told::Short);
                 continue;

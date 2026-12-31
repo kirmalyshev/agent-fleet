@@ -1584,7 +1584,7 @@ The host looks at its machine every 30 seconds, on macOS and Linux, with no sett
 agent and no heavy job runs. It tells the coordinator before the limit is reached; while no
 coordinator is up it tells the leads on that machine too.
 
-| | It rings when | It is over when, for an hour |
+| | It rings when | It is over when, for an hour (disk: three) |
 |---|---|---|
 | Memory with swap | the system itself says so for 5 minutes (macOS: its pressure level is a warning and a second sign is there; Linux: programs waited for memory over 10% of the last minute); or swap is over 30% of the memory with under 25% free, for 10 minutes; or under 20% is free and the last half hour leads to 5% within 20 minutes | over 15% is free, the swap is under 22% or 30% is free, and the system says nothing |
 | Memory, critical | for a minute: macOS says critical, or under 10% is free | |
@@ -1596,8 +1596,9 @@ Of more than 40 GB of memory these shares are taken as of 40 GB. On a small disk
 most 2, 5, 10 and 15% of it. One shortage is one message, one more if it becomes critical, and one
 when it is over (`MACHINE SHORT`, `MACHINE CRITICAL`, `MACHINE OK`). It has the numbers and the five
 biggest programs by name, also those that are not the fleet's, and how much of them is; a process that
-could be read only in part is counted as such. A full disk is told of once: by this message, or by
-the sweep's own `DECIDE disk floor`, whichever comes first. The host stops nothing for it.
+could be read only in part is counted as such. For a full disk it has what fills it by kind, and what
+the host freed itself; that nothing more can be freed is told once, by this message or by the sweep's
+own `DECIDE disk floor`. The host stops nothing for it.
 
 What was told stands in `machine-watch.json` in the host's data folder, so a restart rings nothing
 twice. `machine-watch.log` beside it has one line of numbers every 5 minutes, for two weeks at most

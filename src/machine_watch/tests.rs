@@ -185,7 +185,7 @@ fn small_machines_and_those_with_no_swap_ring_and_end() {
         };
         let fifth = |m| with(m, 200);
         assert_eq!(run(&mut Watch::default(), 0, 200, fifth), [], "{disk}");
-        let news = run(&mut Watch::default(), 0, 200, |m| match m {
+        let news = run(&mut Watch::default(), 0, 300, |m| match m {
             10..=50 => Look {
                 disk_free: Some(total / 2000),
                 ..fifth(m)
@@ -194,7 +194,7 @@ fn small_machines_and_those_with_no_swap_ring_and_end() {
         });
         let want = [
             (10, What::Disk, News::Critical),
-            (111, What::Disk, News::Over),
+            (231, What::Disk, News::Over),
         ];
         assert_eq!(news, want, "{disk}");
     }
@@ -268,7 +268,7 @@ fn a_short_disk_rings_only_when_the_hosts_own_sweep_did_not_help() {
         assert_eq!(look(&mut w, min, f), [], "{min}");
     }
     assert_eq!(look(&mut w, 13, began), [(What::Disk, News::Short)]);
-    assert!(w.has_told(What::Disk), "so the sweep keeps its own message");
+    assert!(w.has_told(What::Disk));
 
     // The sweep spoke first: no ring, and still one word when it is over.
     let mut w = Watch::default();
@@ -280,7 +280,7 @@ fn a_short_disk_rings_only_when_the_hosts_own_sweep_did_not_help() {
         let f = if min < 8 { began } else { spoke };
         assert_eq!(look(&mut w, min, f), [], "{min}");
     }
-    assert_eq!(run(&mut w, 60, 200, calm), [(120, What::Disk, News::Over)]);
+    assert_eq!(run(&mut w, 60, 300, calm), [(240, What::Disk, News::Over)]);
 
     // Nearly full: no wait.
     let news = run(&mut Watch::default(), 0, 20, full(GB));
@@ -460,6 +460,63 @@ fn a_message_has_the_numbers_the_biggest_and_what_to_do() {
     let text = said("h", What::Disk, News::Over, &calm(0), "", &[What::Memory]);
     assert!(text.contains("Still short there: memory"), "{text}");
     assert!(!text.contains("may start"), "{text}");
+}
+
+/// A full disk: its own words, kinds and no folder, and what the host did itself.
+#[test]
+fn a_full_disk_is_said_by_kind_with_what_the_host_freed() {
+    use super::ring::{by_disk, freed};
+    let entry = |root: &str, gb: u64| serde_json::json!({"root": root, "path": "/home/u/private", "bytes": gb * GB});
+    let disk = serde_json::json!({
+        "sampled_at": at(0), "breakdown_at": at(0),
+        "breakdown": [entry("worktrees", 20), entry("cache", 93), entry("worktrees", 28)],
+    });
+    let disk: crate::event::DiskReport = serde_json::from_value(disk).unwrap();
+    let kinds = by_disk(Some(&disk), at(10));
+    assert!(
+        kinds.contains("What fills it: cache 93.0 GB, worktrees 48.0 GB;"),
+        "{kinds}"
+    );
+    assert!(!kinds.contains("private"), "{kinds}");
+    assert!(by_disk(Some(&disk), at(200)).contains("measured 3 h ago"));
+    assert_eq!(by_disk(None, at(0)), "");
+
+    let f = Freeing {
+        began: Some(at(0)),
+        ..Freeing::default()
+    };
+    assert!(freed(f).contains("has been freeing space since"));
+    let done = Freeing {
+        done: Some(at(5)),
+        ..f
+    };
+    assert!(
+        freed(done).contains("found nothing it may delete"),
+        "{}",
+        freed(done)
+    );
+    let some = Freeing {
+        freed: 12 * GB,
+        ..done
+    };
+    assert!(
+        freed(some).contains("freed 12.0 GB and at"),
+        "{}",
+        freed(some)
+    );
+    assert!(freed(some).contains("found nothing more it may delete"));
+    let text = said(
+        "h",
+        What::Disk,
+        News::Critical,
+        &full(GB)(0),
+        &freed(some),
+        &[],
+    );
+    assert!(
+        text.starts_with("MACHINE CRITICAL on h: disk is nearly full"),
+        "{text}"
+    );
 }
 
 /// The message goes into the log: a program's name, never what it was started with.
