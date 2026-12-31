@@ -26,6 +26,7 @@ mod order;
 pub(super) mod press;
 pub(super) mod proposals;
 pub(super) mod rules;
+mod stands;
 
 #[derive(Serialize)]
 pub(super) struct GoalsBoard {
@@ -36,6 +37,7 @@ pub(super) struct GoalsBoard {
     /// "In order": a page that gets none talks to an older hub.
     #[serde(rename = "inOrder")]
     in_order: order::InOrder,
+    sums: stands::Sums,
     #[serde(rename = "byLead")]
     by_lead: Vec<ByLead>,
     leads: Vec<String>,
@@ -121,6 +123,9 @@ struct Row {
     #[serde(skip_serializing_if = "Option::is_none")]
     waits: Option<Waits>,
     tasks: RowTasks,
+    way: stands::Way,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    holds: Option<stands::Holds>,
     moved: DateTime<Utc>,
     #[serde(rename = "stillDays", skip_serializing_if = "Option::is_none")]
     still_days: Option<i64>,
@@ -354,7 +359,11 @@ impl<'a> Index<'a> {
             _ if matches!(g.asked(), Asked::Waiting(_)) => Some("change"),
             _ => None,
         };
-        let mark = if n > 0 {
+        let holds = stands::holds(self.state, id, now);
+        // Only a proposed goal stands nowhere, and keeps the mark of its questions and tasks.
+        let mark = if let Some(h) = &holds {
+            h.mark
+        } else if n > 0 {
             "asking"
         } else if in_work > 0 {
             "working"
@@ -390,6 +399,8 @@ impl<'a> Index<'a> {
             not_looked,
             waits: (n > 0 || proposed).then_some(Waits { n, ask }),
             tasks,
+            way: stands::way(self.state, self.rows(id).map(|(_, task, _)| task), now),
+            holds,
             moved: g.moved,
             still_days: marks.does_not_move.then(|| (now - g.moved).num_days()),
             not_a_goal: None,
@@ -555,6 +566,7 @@ pub(super) fn board(
     let order = state.projects_standing(&names);
     GoalsBoard {
         order,
+        sums: stands::Sums::count(rows.iter().filter_map(|r| r.holds.as_ref())),
         in_order: order::in_order(state, now),
         decisions_failed: None,
         by_lead: by_lead(state, &rows, now),

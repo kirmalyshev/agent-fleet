@@ -712,3 +712,81 @@ fn a_lead_handed_over_without_its_name_is_not_gone_and_its_successor_is_named() 
     assert_eq!(gone(&l).keys().collect::<Vec<_>>(), [NEW]);
     assert_eq!(gone(&l)[NEW].len(), 2);
 }
+
+/// #2576: every row has its bar and its one line, and the line over the lists counts each once.
+#[test]
+fn a_row_says_how_far_its_goal_is_and_why_it_stands() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(LEAD, "goal:b", "B", false);
+    l.goal(ROOT, "goal:c", "C", true);
+    l.task("task:p/1", Some("goal:a"));
+    let wait = Known::GoalWaitAdded(GoalWaitAdded {
+        goal: "goal:b".into(),
+        what: "Say which bank".into(),
+        on: "operator".into(),
+        pr: None,
+        since: None,
+    });
+    l.say(LEAD, wait, None);
+    let b = l.board();
+    let row = |id: &str| {
+        let rows = b["rows"].as_array().unwrap();
+        let found = rows.iter().find(|r| r["id"] == id);
+        found.unwrap_or_else(|| panic!("{id}: {rows:?}")).clone()
+    };
+    let a = row("goal:a");
+    assert_eq!(a["way"]["todo"], 1, "{a}");
+    assert_eq!(a["holds"]["line"], "stuck");
+    assert_eq!(a["mark"], "idle");
+    assert_eq!(row("goal:b")["mark"], "asking");
+    assert_eq!(a["holds"]["text"], "Nobody works on it");
+    let waits = row("goal:b")["holds"].clone();
+    assert_eq!(waits["line"], "operator");
+    assert_eq!(waits["text"], "Waits for you");
+    assert_eq!(waits["rest"], "Say which bank");
+    assert!(waits["since"].is_string());
+    // A proposed goal stands nowhere yet.
+    assert!(row("goal:c").get("holds").is_none());
+    assert_eq!(
+        b["sums"],
+        json!({"goals": 2, "moving": 0, "waiting": 1, "stuck": 1})
+    );
+    // "In order" takes both from the row of the same id.
+    assert!(b["inOrder"]["goals"][0].get("holds").is_none());
+}
+
+/// Nobody works, and a lead that holds a task was at it a moment ago: the row says when, never
+/// that it works, and names it "its lead" only where it leads this goal. The line over the lists
+/// counts it where its mark says.
+#[test]
+fn a_row_whose_lead_was_at_work_a_while_ago_says_who_and_when() {
+    for (holder, says) in [
+        (LEAD, "Its lead was at work 12 min ago"),
+        (IDLE, "idle was at work 12 min ago"),
+    ] {
+        let mut l = Log::new();
+        l.goal(LEAD, "goal:a", "A", false);
+        l.owned("task:p/1", "goal:a", holder);
+        for state in [AgentState::Working, AgentState::Done] {
+            let turn = Known::AgentState(AgentStateChanged {
+                agent: holder.into(),
+                state,
+                session: None,
+                bg_job: None,
+            });
+            l.say("host:h", turn, None);
+        }
+        l.at += Duration::minutes(12);
+        let b = l.board();
+        let row = &b["rows"][0];
+        assert_eq!(row["holds"]["text"], says, "{row}");
+        assert!(row["holds"].get("since").is_none());
+        assert_eq!(row["holds"]["line"], "moves");
+        assert_eq!(row["mark"], "working");
+        assert_eq!(
+            b["sums"],
+            json!({"goals": 1, "moving": 1, "waiting": 0, "stuck": 0})
+        );
+    }
+}

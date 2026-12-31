@@ -30,6 +30,22 @@ const row = (slug: string, project: string, text: string, done: number, all: num
 });
 const lead = (name: string) => ({agent: agent(name)});
 
+/** The bar and the line the hub works out for a row; a proposed goal has no line. */
+function stand(r: GoalRow): GoalRow {
+  const {done, all, blocked} = r.tasks;
+  const working = Math.min(2, all - done - blocked);
+  const way = {done, working, yours: 0, held: blocked, todo: all - done - blocked - working};
+  if (r.waits?.ask === 'accept') return {...r, way};
+  const holds: GoalRow['holds'] = r.waits?.n
+    ? {line: 'operator', text: r.waits.ask ? 'Waits for you' : 'Waits for your answer', since: ago(2 * H), rest: r.waits.ask === 'close' ? 'Close it?' : r.waits.ask === 'change' ? 'Change it?' : 'What should the order button say?'}
+    : r.stillDays
+      ? {line: 'stuck', text: `Has not moved for ${r.stillDays} days: its agent waits for a review`}
+      : !r.lead
+        ? {line: 'stuck', text: 'Nobody leads it, and nobody works on it', since: ago(35)}
+        : {line: 'moves', text: '3 finished since yesterday'};
+  return {...r, way, holds};
+}
+
 export function goalsBoard(): GoalsBoard {
   const rows = [
     row('one-page-checkout', 'storefront', WORDS, 9, 14, 50, {mark: 'asking', lead: lead('checkout-lead'), behind: {works: 2, current: 3}, waits: {n: 2}, tasks: {done: 9, all: 14, blocked: 1}}),
@@ -46,11 +62,13 @@ export function goalsBoard(): GoalsBoard {
     row('typo-search', 'search', 'A customer finds a product even with a typing mistake, also_with_a_very_long_word_that_has_nowhere_to_break_at_all_and_more.', 6, 9, 35, {mark: 'asking', lead: lead('search-lead'), waits: {n: 1}}),
     row('app-in-stores', 'shop-app', 'The app is in both app stores.', 12, 19, H, {mark: 'asking', lead: lead('store-app-lead'), waits: {n: 1, ask: 'change'}}),
     row('basket-moves', 'shop-app', 'Nobody loses their basket when they change phones.', 2, 5, 2 * D, {lead: lead('store-app-lead')}),
-  ];
+  ].map(stand);
   const of = (name: string) => rows.filter(r => r.lead && !r.lead.goneSince && r.lead.agent === agent(name)).map(r => r.id);
   const group = (name: string) => ({lead: lead(name), goals: of(name)});
+  const lines = (line: string) => rows.filter(r => r.holds?.line === line).length;
   return {
     rows,
+    sums: {goals: lines('moves') + lines('operator') + lines('stuck'), moving: lines('moves'), waiting: lines('operator'), stuck: lines('stuck')},
     projects: [
       {name: 'storefront', decisions: {open: 2, made: 13}, noGoal: {open: 5, working: 2}, reached: 2},
       {name: 'search', decisions: {open: 1, made: 1}, noGoal: {open: 1, working: 0}, reached: 0},

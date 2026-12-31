@@ -51,7 +51,7 @@ for (const options of WIDTHS) {
   test(`by project and by lead at ${width} px: every goal, its lead and what is wrong`, () =>
     open('#tab=goals&token=good', options, async tab => {
       await widen(tab);
-      await tab.getByText('5 things wait for you, 1 goal does not move, 2 have no lead, 2 new goals.').waitFor();
+      await tab.getByText('12 goals: 6 move, 4 wait for you, 2 stuck.').waitFor();
       for (const words of [WORDS, 'has not confirmed your last change yet', 'Nobody yet', 'Gone for 6h', 'Start it?']) await tab.getByText(words).first().waitFor();
       assert.equal(await tab.getByText('not checked against your change', {exact: false}).count(), 0);
       await fits(tab);
@@ -512,13 +512,13 @@ test('Back gives the row the focus; coming to Goals from another tab takes none'
     await tab.getByRole('link', {name: /^Tree\b/}).click();
     await tab.getByRole('heading', {level: 1, name: 'Tree'}).waitFor();
     await tab.getByRole('link', {name: /^Goals\b/}).click();
-    await tab.getByText('5 things wait for you').waitFor();
+    await tab.getByText('12 goals: 6 move, 4 wait for you, 2 stuck.').waitFor();
     assert.notEqual(await tab.evaluate(() => document.activeElement?.getAttribute('href')), `#goals/${CHECKOUT}`);
   }));
 
 test('a goal the hub does not have says so', () =>
   open('#tab=goals&token=good', COMPUTER, async tab => {
-    await tab.getByText('5 things wait for you').waitFor();
+    await tab.getByText('12 goals: 6 move, 4 wait for you, 2 stuck.').waitFor();
     await tab.evaluate(() => void (location.hash = 'goals/goal:not-there'));
     await tab.getByRole('heading', {name: 'There is no such goal'}).waitFor();
   }, /404/));
@@ -576,7 +576,7 @@ test('the Goals file is asked for when a goal can be shown, and a failure says s
     await tab.getByText('Goals did not load. Trying again.').waitFor();
     isDown = false;
     await tab.clock.runFor(4000);
-    await tab.getByText('5 things wait for you').waitFor();
+    await tab.getByText('12 goals: 6 move, 4 wait for you, 2 stuck.').waitFor();
   }, /500/);
 });
 
@@ -648,7 +648,7 @@ for (const options of WIDTHS) {
       assert.equal(await tab.getByText('Gone for', {exact: false}).count(), 0);
       await tab.getByText('Start it?', {exact: false}).first().waitFor();
       const asking = tab.locator('tr, li').filter({hasText: 'A gift can be sent'}).first();
-      assert.match((await asking.textContent())!, width === 390 ? /1 wait for you · Start it\?|1 waits for you · Start it\?/ : /1 · Start it\?/);
+      assert.match((await asking.textContent())!, /1 waits for you · Start it\?/);
       await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
       await tab.getByText('Gone: nobody answers for this goal').waitFor();
       await fits(tab);
@@ -1076,10 +1076,10 @@ test('at 1200 px “Last moved” is in sight, and a goal without a lead has the
   open('#tab=goals&token=good', {viewport: {width: 1200, height: 800}}, async tab => {
     await tab.getByRole('columnheader', {name: 'Last moved'}).first().waitFor();
     assert.equal(await tab.getByRole('columnheader', {name: 'Blocked'}).count(), 0);
-    await tab.getByText('2 blocked').waitFor();
+    await tab.getByRole('img', {name: 'Tasks: 38 done, 2 with an agent, 2 held, 22 not begun'}).waitFor();
     const header = (await tab.getByRole('columnheader', {name: 'Last moved'}).first().boundingBox())!;
     assert.ok(header.x + header.width <= 1200, `cut off: ${header.x + header.width}`);
-    assert.equal(await tab.getByText('Has not moved for 6 days').count(), 0, 'the table says it');
+    await tab.getByText('Has not moved for 6 days: its agent waits for a review').waitFor();
     await fits(tab);
     await tab.getByRole('button', {name: 'Give to another'}).first().waitFor();
     await tab.getByRole('button', {name: 'Give to a lead'}).first().click();
@@ -1105,13 +1105,13 @@ test('the give window says who gets the goal, and a lead that has it already clo
     await window.waitFor({state: 'hidden'});
   }, /409/));
 
-test('narrower than the table, what does not move is said under the goal', () =>
+test('narrower than the table, what does not move is said under the goal too', () =>
   open('#tab=goals&token=good', {viewport: {width: 1000, height: 800}}, async tab => {
     await tab.getByText('Has not moved for 6 days').waitFor();
     await fits(tab);
   }));
 
-test('at 390 px the list is as before: in words, with no button', () =>
+test('at 390 px the list says the same in words, with no button', () =>
   open('#tab=goals&token=good', PHONE, async tab => {
     await tab.getByText('Has not moved for 6 days').waitFor();
     assert.equal(await tab.getByRole('button', {name: /^Give to/}).count(), 0);
