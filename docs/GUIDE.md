@@ -2448,9 +2448,10 @@ Before it a tick that was on until taken off marked every answer, "avoidable" al
 touched it. When the answer came
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
-does not close another agent's card that has a command, comes from a host, or is about a merge, a
-deploy, money, deleting, sending outside, access or a login, personal or customer data, the fleet's
-settings or guards, or names no rule the fleet knows: such a card waits for your press on the board.
+does not close another agent's card that has a command, comes from a host, or is about a new
+goal, a merge, a deploy, money, deleting, sending outside, access or a login, personal or
+customer data, the fleet's settings or guards, or names no rule the fleet knows: such a card waits
+for your press on the board.
 What was decided before is found with `agent-fleet decisions <words>`, and `ask` shows it to an
 agent before it raises a question: a repeated question, or a second card within an hour on an
 issue already answered, is refused unless the agent says what changed (`--new-fact`, shown on the card). When
@@ -2488,6 +2489,19 @@ Enter pressed in the terminal while a file uploads waits for the file's path, wi
 after it behind it. Escape, Ctrl+C or removing the file takes that Enter back (such an Escape or
 Ctrl+C does that alone: the program does not get it), and an upload that
 fails sends none.
+
+A new goal begins with questions to you. The coordinator gives it a lead of its own, and before any
+work that lead interviews you in rounds, in its own window: in its program's choice form where it
+has one, where you can also write an answer of your own, else as a numbered list you type to. Write
+that answer in the form's own field, not in the board's message field. Each question has a
+recommendation first. The goal's page and your Inbox say how many questions wait, in which window
+and on which machine. Say "I answer on <machine>" with the goal, or keep it as a line in your
+rules, and the lead starts there. When nothing is open you get one card with what the goal means,
+when it is reached, the form of the solution, what is not wanted and the open risks: **Yes, that
+is it** or **Not yet**. The yes counts only as a press on that card. For a small goal, say "start
+without questions". Goals already open go on as before. The program does not enforce any of this
+yet: the agents' texts ask them to. The method is that of `grilling` in [mattpocock/skills](https://github.com/mattpocock/skills) (MIT), in our own
+words.
 
 **Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
 asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
