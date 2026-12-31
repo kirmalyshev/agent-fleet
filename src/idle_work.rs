@@ -37,6 +37,8 @@ const AGAIN: Duration = Duration::hours(4);
 /// The line over all leads: this many agents, each at rest for this long.
 const MANY: usize = 3;
 pub(crate) const LONG: Duration = Duration::minutes(60);
+/// What this pass named is left out elsewhere for so long.
+const NAMED_FOR: Duration = Duration::days(1);
 /// A ring names this many pieces of work.
 const NAMED: usize = 3;
 
@@ -400,6 +402,17 @@ pub struct Ledger {
     /// By agent: the open pull request beside which its lead heard that it rests (`let_go`).
     #[serde(default)]
     let_go: BTreeMap<String, String>,
+    /// When a line or a ring of this pass last named a pull request (`owner/repo#n`) or a piece
+    /// of work (its task), for a day: another look leaves it out then.
+    #[serde(default)]
+    named: BTreeMap<String, DateTime<Utc>>,
+}
+
+impl Ledger {
+    /// Whether this pass told somebody of `what` in the last day.
+    pub fn named_lately(&self, what: &str, now: DateTime<Utc>) -> bool {
+        self.named.get(what).is_some_and(|at| now - *at < NAMED_FOR)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -435,6 +448,7 @@ pub fn due(s: &State, seen: &Seen, mut ledger: Ledger, now: DateTime<Utc>) -> (V
             ledger.started.insert(lead.clone(), at);
         }
     }
+    ledger.named.retain(|_, at| now - *at < NAMED_FOR);
     let Ledger { leads, started, .. } = &mut ledger;
     started.retain(|lead, _| s.agents.may_be_remembered(lead, now));
     leads.retain(|lead, rung| {
@@ -529,6 +543,7 @@ pub fn due(s: &State, seen: &Seen, mut ledger: Ledger, now: DateTime<Utc>) -> (V
             text,
         });
     }
+    (ledger.named).extend(taken.into_iter().map(|task| (task, now)));
     // Over all leads: each may have one at work and still leave many standing.
     let long: Vec<&Stands> = (teams.values())
         .flat_map(|t| &t.stands)
@@ -556,6 +571,7 @@ pub fn due(s: &State, seen: &Seen, mut ledger: Ledger, now: DateTime<Utc>) -> (V
         return (rings, ledger);
     }
     work.truncate(NAMED);
+    (ledger.named).extend(work.iter().map(|p| (p.task.clone(), now)));
     let works: usize = teams.values().map(|t| t.works).sum();
     ledger.all = Some(now);
     // One voice: what this line says of a lead is not said again beside it. A lead whose agents

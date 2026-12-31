@@ -18,6 +18,8 @@ const EVERY: Duration = Duration::minutes(5);
 const LEAVE: i64 = 500;
 /// Pages of a first read: 2,000 open issues and pull requests.
 const PAGES: usize = 20;
+/// How long the end of a pull request is kept.
+const ENDED_KEPT: Duration = Duration::days(30);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Issue {
@@ -50,12 +52,40 @@ pub struct Repo {
     /// By open pull request: the issues it says it is about.
     #[serde(default)]
     pulls: BTreeMap<u64, BTreeSet<u64>>,
+    /// The pull requests that ended since `noted`, for `ENDED_KEPT`.
+    #[serde(default)]
+    ended: BTreeMap<u64, EndedPull>,
+    /// Since when each end of a pull request is noted: what ended before is not known.
+    #[serde(default)]
+    pub noted: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EndedPull {
+    about: BTreeSet<u64>,
+    pub at: DateTime<Utc>,
+    pub merged: bool,
 }
 
 impl Repo {
     /// Whether an open pull request is about issue `n`.
     pub fn has_pull(&self, n: u64) -> bool {
         self.pulls.values().any(|about| about.contains(&n))
+    }
+
+    /// Whether the pull request `n` is open.
+    pub fn is_open_pull(&self, n: u64) -> bool {
+        self.pulls.contains_key(&n)
+    }
+
+    /// The pull requests about issue `n` that ended.
+    pub fn ended(&self, n: u64) -> impl Iterator<Item = &EndedPull> {
+        self.ended.values().filter(move |p| p.about.contains(&n))
+    }
+
+    /// Whether it was read a moment ago, so that what is not in it is not there.
+    pub fn is_fresh(&self, now: DateTime<Utc>) -> bool {
+        self.refused.is_none() && self.read.is_some_and(|at| now - at < EVERY * 3)
     }
 
     fn take(&mut self, name: &str, items: &[Value]) {
@@ -65,10 +95,16 @@ impl Repo {
             };
             self.open.remove(&n);
             self.pulls.remove(&n);
+            self.ended.remove(&n);
+            let text = |k: &str| v[k].as_str().unwrap_or_default();
             if v["state"].as_str() != Some("open") {
+                if let (Some(pull), Ok(at)) = (v.get("pull_request"), text("closed_at").parse()) {
+                    let about = crate::forge::issues_named(v, name);
+                    let merged = pull["merged_at"].is_string();
+                    self.ended.insert(n, EndedPull { about, at, merged });
+                }
                 continue;
             }
-            let text = |k: &str| v[k].as_str().unwrap_or_default();
             if v.get("pull_request").is_some() {
                 self.pulls.insert(n, crate::forge::issues_named(v, name));
             } else if let (Ok(created), Ok(touched)) =
@@ -187,6 +223,9 @@ async fn read(gh: &str, name: &str, r: &mut Repo, now: DateTime<Utc>) -> Option<
         fresh.mark = None;
     }
     fresh.read = Some(now);
+    // A first read lists what is open alone, so ends are known from here on.
+    fresh.noted = fresh.noted.or(Some(now));
+    fresh.ended.retain(|_, p| now - p.at < ENDED_KEPT);
     fresh.refused = None;
     *r = fresh;
     wait
@@ -226,6 +265,18 @@ mod tests {
         );
         assert_eq!(r.open.keys().copied().collect::<Vec<_>>(), [2]);
         assert!(!r.has_pull(2));
+        // How a pull request ended, until it is opened again.
+        let ended = |r: &Repo| r.ended(2).map(|p| p.merged).collect::<Vec<_>>();
+        let mut over = item(3, "closed", Some("Refs #2"));
+        over["closed_at"] = json!("2026-12-31T07:00:00Z");
+        for (merged_at, merged) in [(json!(null), false), (json!("2026-12-31T07:00:00Z"), true)] {
+            over["pull_request"] = json!({ "merged_at": merged_at });
+            r.take("o/r", &[over.clone()]);
+            assert_eq!(ended(&r), [merged]);
+            assert_eq!(r.ended(1).count(), 0);
+        }
+        r.take("o/r", &[item(3, "open", Some("Refs #2"))]);
+        assert!(ended(&r).is_empty() && r.is_open_pull(3));
     }
 
     /// 403, 404 and no answer: what was known stays, and it is said as not read.

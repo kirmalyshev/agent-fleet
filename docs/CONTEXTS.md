@@ -22,6 +22,7 @@ the others ask it and do not write it again. The file list is the
 | Lead load | what waits on a lead, when a reply settles it, when a lead is over its limits | `state/load.rs` in the fold, `lead_advice.rs` |
 | Where a goal stands | the one reason a goal moves or does not, for the goals page (#2576, #2918) | `goal_stands::goal_stands`; why an agent rests it asks of `idle_work::rest`, what waits for the operator is counted as `goal_waits_for_operator` counts it |
 | Agents at rest | why an agent that does not work rests, which work has no agent, and when a lead or the coordinator is told of both (#2576) | `idle_work::rest`, `idle_work::Work`; what the quota carries `quota_pace::Pace`; the open issues `issue_list::List` |
+| Work that did not reach its end | whether a piece of work somebody began got to main, and when its lead and the coordinator are told that it did not (#3172); a derived answer, never stored | `work_path::Facts::stage`; how a pull request ended `issue_list::List`; what a task waits for `State::why_blocked` |
 | Order of the queues | who goes next of what waits, for the heavy queue, the spawn queue, a batch merge and offers | `priority::key`, `priority::places` (the order of goals and tasks itself: `State::in_order`) |
 | Phones | who may connect as a phone: the hub's key, the paired devices, the open code | `Phones::admit`, `is_paired` (`hub/phones/store.rs`) |
 | Platform | how one operating system answers; not every question stands there yet (`tests/platform_names.txt` counts the rest) | the functions of `platform.rs`, `FACTS` |

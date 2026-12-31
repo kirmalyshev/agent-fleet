@@ -3435,6 +3435,28 @@ only tasks are counted and the line ends in `(issues not read)`.
 repositories has nobody. A task nobody has moved for 14 days is offered to nobody: `doctor` counts
 those as `old-tasks`, to give or close.
 
+### Work that did not reach its end
+
+A task can end while a part of its issue is not done, and nobody notices. The coordinator's host looks
+for that once a minute and tells the lead a day later, by number:
+
+- the task ended, its issue is open, and `task done` was given no word of what is left;
+- it ended with `--all`, and no merged pull request about its issue is known, or the issue is still open;
+- it ended with a rest, and no task has that rest;
+- a pull request has been READY for 12 hours and is not merged. The line says what its task waits for,
+  in the task's words, or that nothing is on record.
+
+It is silent while an open task, pull request or question to you has the work. The lead answers with
+one command: `agent-fleet task done <task>` with `--all`, `--no-code "<why>"`, `--rest "<what>" --due
+<time>` or `--given-up "<why>"`. For a pull request that waits on purpose, say so on its task:
+`agent-fleet block <task> "<what it waits for>"`.
+
+Each piece is said once to the lead and, if it still stands a day later, once to the coordinator. A
+lead gets at most one such message a day. `agent-fleet doctor` shows the list as `work-path`.
+
+The look ends at main. Work that is merged and in no release, or released and not yet on a machine,
+is not named. For now it covers agent-fleet's own repository only.
+
 ## Glossary
 
 | Term | Meaning |
