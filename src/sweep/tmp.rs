@@ -1,7 +1,8 @@
 //! #1477: what ended agents left directly under `/tmp` and `$TMPDIR`. On Linux `/tmp` is often
-//! a tmpfs, so these sit in memory. An entry of this user's that is plainly an agent's goes once
-//! nothing in it was written for `IDLE` and no process holds it; a git repository in it is judged as a scratchpad's is
-//! (#1402), so unique work keeps it at any age.
+//! a tmpfs, so these sit in memory. A person's files lie there too, and no name tells them apart
+//! (#3132): only a folder of git clones and worktrees goes, once nothing in it was written for
+//! `IDLE` and no process holds it. Each is judged as a scratchpad's is (#1402), so unique work
+//! keeps it at any age; so does anything that lies beside them.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,9 @@ use super::scratchpad::{Found, KEEP, lends, prove, remove_trees, walk};
 use super::{Keep, Phrase, PrHead, Prober, Report};
 
 const IDLE: Duration = Duration::from_secs(4 * 24 * 3600);
+
+const BESIDE: &str = "holds files beside its clones and worktrees";
+const CHANGED: &str = "changed since the proof";
 
 /// The temp dirs the pass looks in, canonical.
 pub fn tmp_roots() -> Vec<PathBuf> {
@@ -48,32 +52,33 @@ fn roots_in(is_apps: bool, tmpdir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Whether an entry is plainly an agent's: it holds a git clone or worktree, its name carries
-/// an issue or PR number or the fleet's mark, or a file of the fleet's is in it.
-fn agent_work(path: &Path, found: &Found) -> bool {
-    let marked = |p: &Path| {
-        p.file_name()
-            .is_some_and(|n| n.to_string_lossy().contains(crate::scan::SPAWN_MARK))
-    };
-    let numbered = path.file_name().is_some_and(|n| {
-        let n = n.to_string_lossy().to_ascii_lowercase();
-        n.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| {
-            let digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
-            ["pr", "rv", "issue"]
-                .iter()
-                .any(|p| t.strip_prefix(p).is_some_and(digits))
-                || (digits(t) && (3..=5).contains(&t.len()))
-        })
-    });
-    !found.clones.is_empty()
-        || !found.trees.is_empty()
-        || marked(path)
-        || numbered
-        || std::fs::read_dir(path)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|e| marked(&e.path()))
+/// The first thing under `top` that lies in none of the clones and worktrees of `found`, which are
+/// all a proof reads, named from `top`. A symlink counts; an empty folder does not, as nothing is
+/// lost with it. `top` may be the folder that was walked, moved aside.
+fn beside(top: &Path, found: &Found) -> std::io::Result<Option<PathBuf>> {
+    fn first(top: &Path, dir: &Path, read: &[&Path]) -> std::io::Result<Option<PathBuf>> {
+        if read.contains(&dir) {
+            return Ok(None);
+        }
+        let entries: Result<Vec<_>, _> = std::fs::read_dir(top.join(dir))?.collect();
+        let mut entries = entries?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let at = dir.join(e.file_name());
+            if !e.file_type()?.is_dir() {
+                return Ok(Some(at));
+            }
+            if let Some(at) = first(top, &at, read)? {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
+    }
+    let repos = found.clones.iter().chain(&found.trees);
+    let read: Vec<&Path> = repos
+        .filter_map(|r| r.strip_prefix(&found.top).ok())
+        .collect();
+    first(top, Path::new(""), &read)
 }
 
 /// Whether a filesystem holding one of `roots` is in memory and over half full: disk pressure,
@@ -154,7 +159,7 @@ pub async fn sweep_tmp(
             rep.keep(path.display().to_string(), size.held, why);
             continue;
         }
-        match remove(&path, is_dir, uid, others, probe, pr_head).await {
+        match remove(&path, uid, others, probe, pr_head).await {
             Ok(()) => {
                 if rep.took(&path, bytes) {
                     rep.measured += size.measured();
@@ -194,7 +199,7 @@ async fn judge(
     if !old(found) {
         return Some(Keep::plain("written in the last 4 days"));
     }
-    if !agent_work(path, found) {
+    if found.clones.is_empty() && found.trees.is_empty() {
         return Some(Keep::plain("nothing marks it as an agent's work"));
     }
     match probe(path).await {
@@ -205,38 +210,25 @@ async fn judge(
     if is_dir && let Some(why) = lends(path, clones) {
         return Some(why);
     }
-    prove(path, found, first, pr_head)
-        .await
-        .err()
-        .map(|(_, why)| why)
+    // Unique work is said before what lies beside it: it is what a person must hear of.
+    if let Err((_, why)) = prove(path, found, first, pr_head).await {
+        return Some(why);
+    }
+    match beside(path, found) {
+        Err(e) => Some(Keep::unproven(e)),
+        Ok(Some(at)) => Some(Keep::plain(BESIDE).seen_now(&at.display().to_string())),
+        Ok(None) => None,
+    }
 }
 
 /// Remove `path`, proven by `judge`. The PR lookups take time: it is walked and proven again.
 async fn remove(
     path: &Path,
-    is_dir: bool,
     uid: u32,
     checkouts: &[PathBuf],
     probe: Prober,
     pr_head: PrHead,
 ) -> Result<(), Keep> {
-    let failed = |e: std::io::Error| Keep::plain(format!("remove failed: {e}"));
-    if !is_dir {
-        // The same guards a folder has: a name lsof can show, and both proofs read again.
-        if !crate::cache::plain_path(path) {
-            return Err(Keep::unproven("not plain ASCII"));
-        }
-        if !probe(path).await.map_err(Keep::plain)?.holders.is_empty() {
-            return Err(Keep::plain("in use"));
-        }
-        let meta = std::fs::symlink_metadata(path).map_err(failed)?;
-        let mut again = Found::new(uid);
-        again.newest = meta.modified().ok();
-        if !meta.is_file() || meta.uid() != uid || !old(&again) {
-            return Err(Keep::plain("changed since the proof"));
-        }
-        return std::fs::remove_file(path).map_err(failed);
-    }
     let mut again = Found::new(uid);
     if walk(path, &mut again).is_err()
         || again.foreign
@@ -249,8 +241,9 @@ async fn remove(
         )
         .await
         .is_err()
+        || !matches!(beside(path, &again), Ok(None))
     {
-        return Err(Keep::plain("changed since the proof"));
+        return Err(Keep::plain(CHANGED));
     }
     // Worktrees first, through git, so no repository elsewhere keeps a dead registration.
     remove_trees(&again.trees, pr_head, &mut Report::default())
@@ -259,9 +252,15 @@ async fn remove(
     if !path.exists() {
         return Ok(());
     }
-    match crate::cache::remove_unused_with(path, probe).await {
+    // Asked before the folder is moved aside and again after: nothing new can reach it then.
+    let still = |p: &Path| match beside(p, &again) {
+        Ok(None) => Ok(()),
+        _ => Err(CHANGED.to_string()),
+    };
+    match crate::cache::remove_unused_while(path, probe, still).await {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(Keep::plain("in use")),
+        Err(e) if e == CHANGED => Err(Keep::plain(CHANGED)),
         Err(e) => Err(Keep::unproven(e)),
     }
 }
@@ -311,6 +310,11 @@ mod tests {
         if meta.is_dir() || meta.is_file() {
             let t = SystemTime::now() - IDLE * 2;
             std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+        } else if meta.is_symlink() {
+            // Its own time, not that of what it names.
+            let mut touch = std::process::Command::new("touch");
+            let at = touch.args(["-h", "-t", "202001010000"]).arg(p).status();
+            assert!(at.unwrap().success());
         }
     }
 
@@ -367,64 +371,178 @@ mod tests {
         );
     }
 
+    /// A linked worktree at `tree` of the clone `repo`, clean and with nothing of its own.
+    fn tree_at(repo: &Path, tree: &Path) {
+        let tree = tree.to_str().unwrap();
+        sh(repo, &["worktree", "add", "-q", "--detach", tree, "HEAD"]);
+    }
+
+    fn why(rep: &Report, path: &Path) -> String {
+        let path = path.display().to_string();
+        let kept = rep.kept.iter().find(|k| k.0 == path);
+        kept.map(|k| k.2.to_string()).unwrap_or_default()
+    }
+
+    /// #3132: a name proves nothing, the fleet's own neither, on an entry or inside one.
     #[tokio::test]
-    async fn old_clean_clones_files_and_folders_go_unique_work_stays() {
+    async fn no_name_makes_an_entry_an_agents() {
         let (_tmp, root, uid) = root();
+        let files = [
+            "report-2024.pdf",
+            "pr12.diff",
+            "issue12-notes.md",
+            "agent-fleet-notes.md",
+            "taxes-2024/return.pdf",
+            // The user id, as other programs name their folders.
+            "app-501/state",
+            "holiday/agent-fleet-notes.md",
+            "holiday/.agent-fleet/x",
+            "unknown",
+        ];
+        for f in files {
+            std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            std::fs::write(root.join(f), "x").unwrap();
+        }
+        age(&root);
+        let rep = run(&root, uid, &[], idle()).await;
+        let gone: Vec<_> = files.iter().filter(|f| !root.join(f).exists()).collect();
+        assert!(gone.is_empty(), "went: {gone:?}");
+        assert!(rep.removed.is_empty(), "{rep:?}");
+        for entry in ["report-2024.pdf", "taxes-2024", "holiday"] {
+            let said = why(&rep, &root.join(entry));
+            assert_eq!(said, "nothing marks it as an agent's work", "{entry}");
+        }
+    }
+
+    /// #3132: the proof reads clones and worktrees, so only they may go: whatever lies beside
+    /// them keeps the folder whole.
+    #[tokio::test]
+    async fn a_folder_with_anything_beside_its_clones_stays_whole() {
+        let (_tmp, root, uid) = root();
+        let repo = tempfile::tempdir().unwrap();
+        clone_at(repo.path());
+        clone_at(&root.join("beside/clone"));
+        std::fs::write(root.join("beside/report.docx"), "x").unwrap();
+        clone_at(&root.join("deep/clone"));
+        std::fs::create_dir_all(root.join("deep/a/b")).unwrap();
+        std::fs::write(root.join("deep/a/b/letter.txt"), "x").unwrap();
+        clone_at(&root.join("link/clone"));
+        std::os::unix::fs::symlink("/elsewhere", root.join("link/to")).unwrap();
+        std::fs::create_dir(root.join("tree")).unwrap();
+        tree_at(repo.path(), &root.join("tree/wt"));
+        std::fs::write(root.join("tree/notes.md"), "x").unwrap();
+        age(&root);
+        let rep = run(&root, uid, &[], idle()).await;
+        let gone: Vec<_> = ["beside", "deep", "link", "tree"]
+            .into_iter()
+            .filter(|e| !root.join(e).exists())
+            .collect();
+        assert!(gone.is_empty(), "went: {gone:?}");
+        for (entry, inside, seen) in [
+            ("beside", "clone/.git", "report.docx"),
+            ("deep", "clone/.git", "a/b/letter.txt"),
+            ("link", "clone/.git", "to"),
+            ("tree", "wt/.git", "notes.md"),
+        ] {
+            let at = root.join(entry);
+            assert!(at.join(inside).exists(), "{entry}: {rep:?}");
+            assert!(at.join(seen).symlink_metadata().is_ok(), "{entry}: {rep:?}");
+            assert_eq!(why(&rep, &at), format!("{BESIDE}. Seen now: {seen}"));
+        }
+        assert!(rep.removed.is_empty(), "{rep:?}");
+        let code = crate::sweep::kept_code(&rep.kept[0].2);
+        assert_eq!(code, "holds_files_beside_its_clones_and_worktrees");
+    }
+
+    #[tokio::test]
+    async fn proven_clones_and_worktrees_go_unique_work_stays() {
+        let (_tmp, root, uid) = root();
+        let repo = tempfile::tempdir().unwrap();
+        clone_at(repo.path());
         clone_at(&root.join("clean"));
+        tree_at(repo.path(), &root.join("wt"));
+        // Folders that hold nothing do not keep one.
+        clone_at(&root.join("both/clone"));
+        tree_at(repo.path(), &root.join("both/wt"));
+        std::fs::create_dir_all(root.join("both/empty/deeper")).unwrap();
         clone_at(&root.join("dirty"));
         std::fs::write(root.join("dirty/f"), "x").unwrap();
-        clone_at(&root.join("unpushed"));
-        sh(
-            &root.join("unpushed"),
-            &["commit", "-q", "--allow-empty", "-m", "local"],
-        );
-        std::fs::create_dir(root.join("logs-1477")).unwrap();
-        std::fs::write(root.join("logs-1477/a"), "x").unwrap();
-        std::fs::write(root.join("pr12.diff"), "x").unwrap();
-        std::fs::create_dir_all(root.join("out/.agent-fleet")).unwrap();
-        std::fs::write(root.join("unknown"), "x").unwrap();
+        // Unique work is what a person must hear of, before a file beside it.
+        clone_at(&root.join("unpushed/clone"));
+        std::fs::write(root.join("unpushed/f"), "x").unwrap();
+        let args = ["commit", "-q", "--allow-empty", "-m", "local"];
+        sh(&root.join("unpushed/clone"), &args);
         age(&root);
-        std::fs::write(root.join("new"), "x").unwrap();
+        clone_at(&root.join("new"));
 
         let rep = run(&root, uid, &[], idle()).await;
-        for gone in ["clean", "logs-1477", "pr12.diff", "out"] {
+        for gone in ["clean", "wt", "both"] {
             assert!(!root.join(gone).exists(), "{gone}: {rep:?}");
         }
-        for stays in ["dirty", "unpushed", "unknown", "new"] {
+        for stays in ["dirty", "unpushed", "new"] {
             assert!(root.join(stays).exists(), "{stays}: {rep:?}");
         }
-        let why = |name: &str| {
-            let path = root.join(name).display().to_string();
-            rep.kept.iter().find(|k| k.0 == path).unwrap().2.clone()
-        };
+        let why = |name: &str| why(&rep, &root.join(name));
         assert_eq!(why("dirty"), "dirty. Seen now: 1 untracked file: f");
         assert_eq!(why("unpushed"), Phrase::Unpushed.text());
         assert_eq!(why("new"), "written in the last 4 days");
-        assert_eq!(why("unknown"), "nothing marks it as an agent's work");
     }
 
-    /// A file is proven again right before it goes: written or opened meanwhile, it stays.
+    /// A clone in another: what lies beside the inner one lies in the outer, whose own proof
+    /// reads it.
     #[tokio::test]
-    async fn a_file_is_read_and_probed_again_before_it_goes() {
-        fn written(
-            p: &Path,
-        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + '_>> {
+    async fn a_file_beside_a_clone_nested_in_another_keeps_both() {
+        let (_tmp, root, uid) = root();
+        for (name, ignored) in [("plain", false), ("ignored", true)] {
+            let outer = root.join(name);
+            clone_at(&outer);
+            if ignored {
+                std::fs::write(outer.join(".git/info/exclude"), "sub/\n").unwrap();
+            }
+            clone_at(&outer.join("sub/inner"));
+            std::fs::write(outer.join("sub/report.docx"), "x").unwrap();
+        }
+        age(&root);
+        let rep = run(&root, uid, &[], idle()).await;
+        for name in ["plain", "ignored"] {
+            let outer = root.join(name);
+            assert!(outer.join("sub/report.docx").exists(), "{rep:?}");
+            assert!(outer.join("sub/inner/.git").exists(), "{rep:?}");
+        }
+    }
+
+    /// A folder is proven again right before it goes: written, opened or given a file
+    /// meanwhile, it stays.
+    #[tokio::test]
+    async fn a_folder_is_read_and_probed_again_before_it_goes() {
+        type Asked<'a> = std::pin::Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + 'a>>;
+        fn written(p: &Path) -> Asked<'_> {
             Box::pin(async move {
-                let file = std::fs::File::open(p).unwrap();
-                file.set_modified(SystemTime::now()).unwrap();
+                let dir = std::fs::File::open(p).unwrap();
+                dir.set_modified(SystemTime::now()).unwrap();
                 Ok(Probe::default())
             })
         }
-        fn opened(
-            p: &Path,
-        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + '_>> {
+        /// A file that looks old comes when the pass asks for the `N`th time who holds the folder:
+        /// at 2 it has its name still, at 3 it is moved aside.
+        fn given_a_file<const N: usize>(p: &Path) -> Asked<'_> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static ASKED: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+            Box::pin(async move {
+                if ASKED[N].fetch_add(1, Ordering::SeqCst) + 1 == N {
+                    std::fs::write(p.join("late.txt"), "x").unwrap();
+                    age(p);
+                }
+                Ok(Probe::default())
+            })
+        }
+        fn opened(_: &Path) -> Asked<'_> {
             use std::sync::atomic::{AtomicUsize, Ordering};
             static ASKED: AtomicUsize = AtomicUsize::new(0);
             let holders = match ASKED.fetch_add(1, Ordering::SeqCst) {
                 0 => vec![],
                 _ => vec![1],
             };
-            let _ = p;
             Box::pin(async {
                 Ok(Probe {
                     holders,
@@ -433,41 +551,40 @@ mod tests {
             })
         }
         let (_tmp, root, uid) = root();
-        std::fs::write(root.join("pr1"), "x").unwrap();
-        for (probe, why) in [
-            (written as Prober, "changed since the proof"),
-            (opened as Prober, "in use"),
+        clone_at(&root.join("a/clone"));
+        for (probe, said, comes) in [
+            (written as Prober, "changed since the proof", false),
+            (opened as Prober, "in use", false),
+            (given_a_file::<2> as Prober, "changed since the proof", true),
+            (given_a_file::<3> as Prober, "changed since the proof", true),
         ] {
             age(&root);
             let rep = run(&root, uid, &[], probe).await;
-            assert!(root.join("pr1").exists(), "{rep:?}");
-            assert_eq!(rep.kept[0].2, why, "{rep:?}");
+            assert!(root.join("a/clone/.git").exists(), "{rep:?}");
+            assert_eq!(why(&rep, &root.join("a")), said, "{rep:?}");
+            let late = root.join("a/late.txt");
+            let came = late.exists();
+            assert_eq!(came, comes, "{rep:?}");
+            if came {
+                std::fs::remove_file(late).unwrap();
+            }
         }
-    }
-
-    #[tokio::test]
-    async fn a_file_lsof_cannot_name_stays() {
-        let (_tmp, root, uid) = root();
-        let file = root.join("pr1-\u{e9}");
-        std::fs::write(&file, "x").unwrap();
-        age(&root);
-        let rep = run(&root, uid, &[], idle()).await;
-        assert!(file.exists(), "{rep:?}");
-        assert_eq!(rep.kept[0].2, "unproven: not plain ASCII");
     }
 
     #[tokio::test]
     async fn what_a_process_holds_or_a_person_keeps_stays() {
         let (_tmp, root, uid) = root();
-        std::fs::create_dir(root.join("a-1477")).unwrap();
+        let at = root.join("a");
+        clone_at(&at.join("clone"));
         age(&root);
         let rep = run(&root, uid, &[], held()).await;
-        assert!(root.join("a-1477").exists(), "{rep:?}");
-        assert_eq!(rep.kept[0].2, "in use");
-        std::fs::write(root.join("a-1477").join(KEEP), "").unwrap();
+        assert!(at.exists(), "{rep:?}");
+        assert_eq!(why(&rep, &at), "in use");
+        std::fs::write(at.join(KEEP), "").unwrap();
         age(&root);
-        run(&root, uid, &[], idle()).await;
-        assert!(root.join("a-1477").exists());
+        let rep = run(&root, uid, &[], idle()).await;
+        assert!(at.exists());
+        assert_eq!(why(&rep, &at), Phrase::KeptByName.text());
     }
 
     #[tokio::test]
@@ -477,7 +594,7 @@ mod tests {
         let _a = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
         let _b = std::os::unix::net::UnixListener::bind(root.join("s/sock")).unwrap();
         std::fs::create_dir_all(root.join("fleet/data")).unwrap();
-        std::fs::write(root.join("pr1"), "x").unwrap();
+        clone_at(&root.join("clone"));
         age(&root);
         let protected = [root.join("fleet/data")];
         let rep = run(&root, uid + 1, &protected, idle()).await;
@@ -486,7 +603,7 @@ mod tests {
         for stays in ["sock", "s/sock", "fleet/data"] {
             assert!(root.join(stays).exists(), "{stays}: {rep:?}");
         }
-        assert!(!root.join("pr1").exists(), "{rep:?}");
+        assert!(!root.join("clone").exists(), "{rep:?}");
     }
 
     /// Other apps' files in macOS's `$TMPDIR` are never looked at.
@@ -514,18 +631,14 @@ mod tests {
     async fn what_was_in_tmp_before_the_fleet_stays() {
         let (_tmp, root, uid) = root();
         clone_at(&root.join("clean"));
-        std::fs::write(root.join("pr12.diff"), "x").unwrap();
         age(&root);
         for line in crate::since::tests::sparing() {
             let _line = crate::since::tests::pretend(line);
             run(&root, uid, &[], idle()).await;
-            assert!(root.join("clean").exists() && root.join("pr12.diff").exists());
+            assert!(root.join("clean").exists());
         }
         let _line = crate::since::tests::fleet_of_ten_days();
         let rep = run(&root, uid, &[], idle()).await;
-        assert!(
-            !root.join("clean").exists() && !root.join("pr12.diff").exists(),
-            "{rep:?}"
-        );
+        assert!(!root.join("clean").exists(), "{rep:?}");
     }
 }
