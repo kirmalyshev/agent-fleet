@@ -137,7 +137,8 @@ pub struct State {
     pub hub: Option<HubRuns>,
     /// The switch over a goal's stages ([`crate::writers::STAGES_ON`]) is off in the build that
     /// folded this state, the hub's where the hub answers it: a goal's stages hold nobody and are
-    /// read as none ([`State::course_of`]). No event carries it.
+    /// read as none ([`State::course_of`]). The fold reads it too: with it on, a stage's
+    /// `goal.wait_added` opens no wait. No event carries it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stages_off: bool,
     pub hosts: BTreeMap<String, Host>,

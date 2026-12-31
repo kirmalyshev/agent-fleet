@@ -4333,4 +4333,14 @@ fn with_the_stages_off_goal_resume_is_written() {
     assert!(!paused(&fleet), "{}", fleet.state()["goals"]["goal:a"]);
     let (ok, err) = run(&["goal", "pause", "a", "--why", "w", "--ends", "e"]);
     assert!(!ok && err.contains("does not write"), "{err}");
+    let round = fleet.home.path().join("round.json");
+    let asked = r#"{"round":1,"questions":[]}"#;
+    std::fs::write(&round, asked).unwrap();
+    for args in [
+        &["goal", "stage", "a", "design"][..],
+        &["goal", "ask", "a", "--file", round.to_str().unwrap()],
+    ] {
+        let (ok, err) = run(args);
+        assert!(!ok && err.contains("does not write"), "{args:?}: {err}");
+    }
 }
