@@ -5754,10 +5754,22 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    runs (`actions/runs?status=in_progress` and `queued`) of the heads of watched open PRs and of the default branch are
    read. A step in progress for its `timeout-minutes` and 2 minutes more, by the `Date` of GitHub's answer, and still so
    60 seconds later, has no runner. The limit is that of the workflow file at the run's commit (kept in `ci-files.json`
-   beside the machine's `fleet.toml`), and for a PR that of the default branch when it is longer; a matrix, an
-   expression, a called workflow or two steps of one name have none known, and are not judged. One `CHECKS` for each
-   run, job and attempt goes to the agent on the PR's branch and its lead, else to the root and the leads. Nothing is
-   ended or started again, and with fewer than 500 REST requests left this hour there is no look.
+   beside the machine's `fleet.toml`), and for a PR that of the default branch when it is longer; an expression, a called
+   workflow or two steps of one name with other limits have none known, and are not judged. One `CHECKS` for each
+   run, job and attempt goes to the agent on the PR's branch and its lead, else to the root and the leads. With fewer than
+   500 REST requests left this hour there is no look.
+   Such a job is started again once for each job name and head, where the base has a `gate` and the run is the default
+   branch's or of a PR on the branch of an agent of the fleet, on its first attempt, the newest of its workflow there,
+   with one lost job, whose step is no action of the repository (`uses: ./...`). `ci-lost.json`, beside `ci-files.json`,
+   has each one's stage, written before GitHub is asked: `waits` (another job works or waits), `ending` (the run was
+   cancelled: only once that job alone is left, read again right before), `started`, `left`. No tick waits for a run's
+   end: a later one, before it reads the red ones, starts the job of a run that is over by then, unless that step has a
+   result, the attempt is a newer one, somebody else cancelled the run, or the PR has another head. On the default branch
+   another failed job keeps it from that. A newer run of the workflow by then is told once, without the command to do
+   it by hand. Of two fleets on one repository the later one sees a newer attempt, or a run somebody else cancelled,
+   and leaves it. A run not over after 20 minutes, a refusal of GitHub (but of a second cancel, as it ends the run
+   already) or a file that cannot be read leaves it to a person, and says so. Of a job this told of, the tell of #2713
+   above says only a start.
    The job `build-macos` only sums `mac-unit` and `mac-rest`, on Linux (#2916): it counts as a Mac job here and in
    a mend, and where a part is lost and none failed for itself it is lost with them and not counted.
    A failed job, by name, stands until the job of that

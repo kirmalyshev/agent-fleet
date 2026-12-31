@@ -209,6 +209,16 @@ pub async fn runs_that_are(gh: &str, repo: &str, status: &str) -> Result<Vec<ser
     github::runs_that_are(gh, repo, status).await
 }
 
+/// The newest 100 CI runs on `branch`.
+pub async fn runs_on(gh: &str, repo: &str, branch: &str) -> Result<Vec<serde_json::Value>> {
+    github::runs_on(gh, repo, branch).await
+}
+
+/// CI run `run` as it is now, with its `status` and `run_attempt`.
+pub async fn run_now(gh: &str, repo: &str, run: u64) -> Result<serde_json::Value> {
+    github::run_now(gh, repo, run).await
+}
+
 /// The jobs of CI run `run`: `jobs`, at most 100 of them, and `total_count`.
 pub async fn run_jobs(gh: &str, repo: &str, run: u64) -> Result<serde_json::Value> {
     github::run_jobs(gh, repo, run).await

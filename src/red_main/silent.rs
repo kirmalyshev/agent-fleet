@@ -2,7 +2,7 @@
 //! job up, up to the job's own limit later. A step's `timeout-minutes` is enforced by the runner,
 //! so a step still in progress past it, and [`MARGIN`] more, has no runner any more.
 //!
-//! Only told, once for each job and attempt. Two looks [`APART`] must agree, by GitHub's clock. A
+//! Told once for each job and attempt; what the fleet then does is in [`again`]. Two looks [`APART`] must agree, by GitHub's clock. A
 //! job with a result is never looked at, so a red test is none of this. What the workflow file
 //! does not say plainly has no known limit, and nothing is said of it.
 
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures_util::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{AT_ONCE, Cache, checks, filters, listed, recipients, text, told};
@@ -18,6 +19,8 @@ use crate::event::MsgSent;
 use crate::forge;
 use crate::prs::OpenPr;
 use crate::state::State;
+
+pub mod again;
 
 /// Past a step's limit: the time a runner has to end the step and to say so.
 const MARGIN: chrono::Duration = chrono::Duration::minutes(2);
@@ -27,16 +30,22 @@ pub const APART: Duration = Duration::from_secs(60);
 const FEW: u64 = 500;
 
 /// Whose checks a run is.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Of {
-    Pr { number: u64, branch: String },
+    Pr {
+        number: u64,
+        branch: String,
+        base: String,
+    },
     Branch(String),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Silent {
     repo: String,
     of: Of,
+    head: String,
     run: u64,
     attempt: u64,
     job: String,
@@ -45,6 +54,8 @@ pub struct Silent {
     number: u64,
     since: DateTime<Utc>,
     minutes: i64,
+    /// The step is an action of the repository, where nobody has seen its limit kept.
+    is_action: bool,
     /// The other jobs of the run that work or wait for a machine.
     others: Vec<String>,
 }
@@ -66,12 +77,22 @@ impl Silent {
         )
     }
 
-    fn says(&self) -> String {
+    /// The tell, with what comes `then`.
+    fn says(&self, then: &str) -> String {
+        format!(
+            "{}: step `{}` stands since {} UTC and its own limit is {} min. It says nothing about the commit. {then}",
+            self.mark(),
+            self.step,
+            self.since.format("%H:%M"),
+            self.minutes,
+        )
+    }
+
+    /// What a person or an agent does, as the fleet does not, for the reason `why`.
+    fn by_hand(&self, why: &str) -> String {
         let (run, repo) = (self.run, &self.repo);
-        let then = match self.others.as_slice() {
-            [] => format!(
-                "no other job of the run works: end it with `gh run cancel {run} -R {repo}`"
-            ),
+        let end = match self.others.as_slice() {
+            [] => format!("end the run with `gh run cancel {run} -R {repo}`"),
             // Ending a run ends its healthy jobs too.
             others => format!(
                 "`{}` still works or waits: let it end, then `gh run cancel {run} -R {repo}`",
@@ -79,12 +100,33 @@ impl Silent {
             ),
         };
         format!(
-            "{}: step `{}` stands since {} UTC and its own limit is {} min. It says nothing about the commit. The fleet does not start it again: {then}, and once the run is over please start it again: `gh run rerun {run} --failed -R {repo}`",
-            self.mark(),
-            self.step,
-            self.since.format("%H:%M"),
-            self.minutes,
+            "The fleet does not start it again ({why}). Unless the run is over, {end}. Then please start it again: `gh run rerun {run} --failed -R {repo}`"
         )
+    }
+
+    /// Whether `job` is still in the step it was lost in.
+    fn stands_in(&self, job: &Value) -> bool {
+        let steps = job["steps"].as_array().into_iter().flatten();
+        let mut open = steps.filter(|s| s["status"] == "in_progress");
+        job["status"] == "in_progress" && open.any(|s| s["number"] == self.number)
+    }
+
+    /// Who is told: for a pull request the agent on its branch and that one's lead; for the
+    /// default branch, or where no agent has the branch, whoever hears of a red.
+    fn to(&self, s: &State) -> Vec<String> {
+        let mut to: Vec<String> = Vec::new();
+        if let Of::Pr { branch, .. } = &self.of
+            && let Some((id, _)) = crate::tick::on_branch(s, &self.repo, branch)
+        {
+            to.push(id.clone());
+            let lead = crate::state::lead_of_agent(s, id).filter(|l| s.agents.contains_key(l));
+            to.extend(lead.or_else(|| s.coordinator().map(String::from)));
+            to.dedup();
+        }
+        if to.is_empty() {
+            to.extend(recipients(s, &self.repo).into_iter().map(String::from));
+        }
+        to
     }
 
     fn reference(&self) -> String {
@@ -130,6 +172,7 @@ async fn live_runs(gh: &str, repo: &str, prs: &[OpenPr]) -> anyhow::Result<Vec<(
             Some(pr) => Some(Of::Pr {
                 number: pr.number,
                 branch: pr.branch.clone(),
+                base: pr.base.clone(),
             }),
             None if is_pulled(run) => None,
             None => (main.as_deref() == Some(branch)).then(|| Of::Branch(branch.to_string())),
@@ -162,6 +205,7 @@ fn running(repo: &str, of: &Of, run: &Value, jobs: &[Value], now: DateTime<Utc>)
         let found = Silent {
             repo: repo.to_string(),
             of: of.clone(),
+            head: text(run, "head_sha").to_string(),
             run: run["id"].as_u64().unwrap_or_default(),
             attempt: j["run_attempt"].as_u64().unwrap_or(1),
             job: text(j, "name").to_string(),
@@ -170,6 +214,7 @@ fn running(repo: &str, of: &Of, run: &Value, jobs: &[Value], now: DateTime<Utc>)
             number,
             since: since.with_timezone(&Utc),
             minutes: 0,
+            is_action: false,
             others: others.map(|o| text(o, "name").to_string()).collect(),
         };
         // Unless its limit is at least a minute it has none, so most steps need no file.
@@ -192,7 +237,8 @@ async fn limited(
     let file = cache
         .file(gh, &found.repo, path, text(run, "head_sha"))
         .await?;
-    found.minutes = filters::limit(&file, &found.job, &found.step)?;
+    let limit = filters::limit(&file, &found.job, &found.step)?;
+    (found.minutes, found.is_action) = (limit.minutes, limit.is_action);
     if !found.is_past(now) {
         return None;
     }
@@ -204,7 +250,7 @@ async fn limited(
         };
         let base = forge::file(via, &found.repo, path, "").await.ok()?;
         let base = base.and_then(|f| filters::limit(&f, &found.job, &found.step));
-        found.minutes = found.minutes.max(base.unwrap_or_default());
+        found.minutes = found.minutes.max(base.map_or(0, |l| l.minutes));
     }
     found.is_past(now).then_some(found)
 }
@@ -268,6 +314,7 @@ pub async fn look(
         let same = now.into_iter().find(|n| n.is_same_step(&was))?;
         Some(Silent {
             minutes: was.minutes,
+            is_action: was.is_action,
             ..same
         })
     });
@@ -275,24 +322,27 @@ pub async fn look(
     again.into_iter().flatten().collect()
 }
 
-/// The tells for `found`: for a pull request to the agent on its branch and that one's lead, for
-/// the default branch, or where no agent has the branch, to whoever hears of a red.
-pub fn rings(s: &State, found: &[Silent], spooled: &[MsgSent]) -> Vec<MsgSent> {
+/// Whether the ring told anyone of this job of `run` on the branch `reference` names.
+pub(super) fn was_told(
+    s: &State,
+    spooled: &[MsgSent],
+    reference: &str,
+    (run, job): (u64, &str),
+) -> bool {
+    let (job, lost) = (
+        format!("run {run} job `{job}` (attempt "),
+        " has lost its machine",
+    );
+    let to = s.agents.keys();
+    to.into_iter()
+        .any(|to| told(s, spooled, to, reference, &[&job, lost]))
+}
+
+/// The tells for `found`, each with what comes then.
+pub fn rings(s: &State, found: &[(Silent, String)], spooled: &[MsgSent]) -> Vec<MsgSent> {
     let mut out = Vec::new();
-    for f in found {
-        let (reference, mark) = (f.reference(), f.mark());
-        let mut to: Vec<String> = Vec::new();
-        if let Of::Pr { branch, .. } = &f.of
-            && let Some((id, _)) = crate::tick::on_branch(s, &f.repo, branch)
-        {
-            to.push(id.clone());
-            let lead = crate::state::lead_of_agent(s, id).filter(|l| s.agents.contains_key(l));
-            to.extend(lead.or_else(|| s.coordinator().map(String::from)));
-            to.dedup();
-        }
-        if to.is_empty() {
-            to.extend(recipients(s, &f.repo).into_iter().map(String::from));
-        }
+    for (f, then) in found {
+        let (reference, mark, to) = (f.reference(), f.mark(), f.to(s));
         // Told to anyone means done, also when the lead changed since.
         if to
             .iter()
@@ -300,19 +350,19 @@ pub fn rings(s: &State, found: &[Silent], spooled: &[MsgSent]) -> Vec<MsgSent> {
         {
             continue;
         }
-        out.extend(to.iter().map(|to| checks(to, &reference, f.says())));
+        out.extend(to.iter().map(|to| checks(to, &reference, f.says(then))));
     }
     out
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use serde_json::json;
 
     use super::*;
 
-    const HEAD: &str = "8d83e945";
-    const FILE: &str = "\
+    pub(in crate::red_main) const HEAD: &str = "8d83e945";
+    pub(in crate::red_main) const FILE: &str = "\
 name: Rust
 jobs:
   mac-rest:
@@ -331,11 +381,11 @@ jobs:
 
     /// A `gh` whose answers are files and which logs each call. `later-<run>` is what a run's jobs
     /// are from the second question on.
-    struct Gh(tempfile::TempDir);
+    pub(in crate::red_main) struct Gh(pub(in crate::red_main) tempfile::TempDir);
 
     impl Gh {
         /// It is `at` o'clock at GitHub, and run 7 of pull request 3153 goes on.
-        fn new(at: &str) -> Gh {
+        pub(in crate::red_main) fn new(at: &str) -> Gh {
             let gh = Gh(tempfile::tempdir().unwrap());
             gh.at(at, 4000);
             let run = json!({"id": 7, "event": "pull_request", "head_branch": "names", "head_sha": HEAD,
@@ -344,6 +394,7 @@ jobs:
             gh.put("queued", r#"{"workflow_runs":[]}"#);
             gh.put("file", FILE);
             gh.put("base", FILE);
+            gh.put("toml", "[merge]\ngate = \"true\"\n");
             let dir = gh.0.path().display().to_string();
             crate::write_script(
                 &gh.0.path().join("gh"),
@@ -353,6 +404,10 @@ cd '{dir}'
 echo "$*" >>log
 case "$*" in
   "api -i rate_limit") cat clock ;;
+  *"-X POST"*) test ! -e refuse ;;
+  *contents/.agent-fleet/fleet.toml*) cat toml ;;
+  *"runs?branch="*) cat runs ;;
+  "api repos/o/r/actions/runs/7") cat run ;;
   *"runs?status=in_progress"*) cat in_progress ;;
   *"runs?status=queued"*) cat queued ;;
   *actions/runs/*/jobs*)
@@ -368,11 +423,11 @@ esac
             gh
         }
 
-        fn put(&self, name: &str, text: &str) {
+        pub(in crate::red_main) fn put(&self, name: &str, text: &str) {
             std::fs::write(self.0.path().join(name), text).unwrap();
         }
 
-        fn at(&self, at: &str, left: u64) {
+        pub(in crate::red_main) fn at(&self, at: &str, left: u64) {
             let _ = std::fs::remove_file(self.0.path().join("asked"));
             self.put(
                 "clock",
@@ -382,22 +437,22 @@ esac
             );
         }
 
-        fn jobs(&self, name: &str, jobs: &[Value]) {
+        pub(in crate::red_main) fn jobs(&self, name: &str, jobs: &[Value]) {
             self.put(
                 name,
                 &json!({"total_count": jobs.len(), "jobs": jobs}).to_string(),
             );
         }
 
-        async fn look(&self) -> Vec<Silent> {
+        pub(in crate::red_main) async fn look(&self) -> Vec<Silent> {
             let pr = json!({"number": 3153, "title": "t", "headRefName": "names", "isDraft": true,
-                            "url": "u", "headRefOid": HEAD});
+                            "url": "u", "baseRefName": "main", "headRefOid": HEAD});
             let prs = [serde_json::from_value(pr).unwrap()];
             let bin = self.0.path().join("gh").display().to_string();
             look(&bin, &[("o/r", &prs)], &Cache::default(), Duration::ZERO).await
         }
 
-        fn calls(&self, of: &str) -> usize {
+        pub(in crate::red_main) fn calls(&self, of: &str) -> usize {
             let log = std::fs::read_to_string(self.0.path().join("log")).unwrap_or_default();
             log.lines().filter(|l| l.contains(of)).count()
         }
@@ -408,12 +463,12 @@ esac
                "started_at": at.map(|at| format!("2026-12-31T{at}Z"))})
     }
 
-    fn job(id: u64, name: &str, status: &str, steps: &[Value]) -> Value {
+    pub(in crate::red_main) fn job(id: u64, name: &str, status: &str, steps: &[Value]) -> Value {
         json!({"id": id, "name": name, "status": status, "run_attempt": 1, "steps": steps})
     }
 
     /// `mac-rest` in the step `name` since `at`, as GitHub showed it (#3153).
-    fn rest(name: &str, at: &str) -> Value {
+    pub(in crate::red_main) fn rest(name: &str, at: &str) -> Value {
         let steps = [
             step(1, "Set up job", "completed", Some("07:53:59")),
             step(2, "Run actions/checkout@v4", "completed", Some("07:54:01")),
@@ -423,7 +478,7 @@ esac
         job(51, "mac-rest", "in_progress", &steps)
     }
 
-    const LINT: &str = "Lint AGENTS.md rules";
+    pub(in crate::red_main) const LINT: &str = "Lint AGENTS.md rules";
 
     #[tokio::test]
     async fn the_lost_machine_of_3153_is_noticed_five_minutes_in_and_not_earlier() {
@@ -447,8 +502,8 @@ esac
         let found = gh.look().await;
         assert_eq!(found.len(), 1);
         assert_eq!(
-            found[0].says(),
-            "run 7 job `mac-rest` (attempt 1) has lost its machine: step `Lint AGENTS.md rules` stands since 07:54 UTC and its own limit is 3 min. It says nothing about the commit. The fleet does not start it again: `mac-unit` still works or waits: let it end, then `gh run cancel 7 -R o/r`, and once the run is over please start it again: `gh run rerun 7 --failed -R o/r`"
+            found[0].says(&found[0].by_hand("no gate")),
+            "run 7 job `mac-rest` (attempt 1) has lost its machine: step `Lint AGENTS.md rules` stands since 07:54 UTC and its own limit is 3 min. It says nothing about the commit. The fleet does not start it again (no gate). Unless the run is over, `mac-unit` still works or waits: let it end, then `gh run cancel 7 -R o/r`. Then please start it again: `gh run rerun 7 --failed -R o/r`"
         );
         assert_eq!(found[0].reference(), "o/r#3153");
         // Alone, it need not wait for anybody.
@@ -460,11 +515,7 @@ esac
             ],
         );
         gh.at("08:22:00", 4000);
-        assert!(
-            gh.look().await[0]
-                .says()
-                .contains("no other job of the run works")
-        );
+        assert_eq!(gh.look().await[0].others, [""; 0]);
         assert_eq!(gh.calls("POST"), 0);
     }
 
@@ -531,7 +582,7 @@ esac
     }
 
     /// An agent `w` on branch `names` of `o/r`, spawned for `lead`, and the coordinator `root`.
-    fn fleet() -> State {
+    pub(in crate::red_main) fn fleet() -> State {
         use crate::event::{Actor, ActorKind, Envelope, Known};
         let mut s = State::default();
         let mut fold = |kind, id: &str, body| {
@@ -590,8 +641,11 @@ esac
     async fn the_author_and_its_lead_are_told_once_for_each_attempt() {
         let gh = Gh::new("08:10:00");
         gh.jobs("jobs", &[rest(LINT, "07:54:16")]);
-        let mut found = gh.look().await;
+        let mut found = gh.look().await.remove(0);
         let s = fleet();
+        let rings = |s: &State, f: &Silent, spooled: &[MsgSent]| {
+            rings(s, &[(f.clone(), "then".into())], spooled)
+        };
         let to = |m: &[MsgSent]| m.iter().map(|m| m.to.clone()).collect::<Vec<_>>();
         let sent = rings(&s, &found, &[]);
         assert_eq!(to(&sent), ["agent:h/s/w", "agent:h/s/lead"]);
@@ -606,15 +660,16 @@ esac
         kept.apply(&crate::event::Envelope::new(by, "r", body).into_event());
         assert_eq!(rings(&kept, &found, &[]), []);
         // Lost again after a new start: a tell of its own.
-        found[0].attempt = 2;
+        found.attempt = 2;
         assert_eq!(rings(&kept, &found, &[]).len(), 2);
         // With no agent on the branch, and for the default branch: who hears of a red.
-        found[0].of = Of::Pr {
+        found.of = Of::Pr {
             number: 9,
             branch: "nobody".into(),
+            base: "main".into(),
         };
         assert_eq!(to(&rings(&s, &found, &[])), ["agent:h/s/root"]);
-        found[0].of = Of::Branch("main".into());
+        found.of = Of::Branch("main".into());
         assert_eq!(to(&rings(&s, &found, &[])), ["agent:h/s/root"]);
     }
 }
