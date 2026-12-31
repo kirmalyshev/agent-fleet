@@ -66,7 +66,7 @@ struct Up {
 enum Holds {
     Agent(Option<String>),
     Shell,
-    /// There is no such pane.
+    /// There is no such pane. That alone says nothing of the program that was in it.
     Gone,
     Unknown(String),
 }
@@ -114,6 +114,24 @@ fn aged(handover: &str, since: DateTime<Utc>, now: DateTime<Utc>) -> String {
     )
 }
 
+/// Why what was started in the closed pane `pane` may still run, if it may: one of `programs` was
+/// started in it, or began after `since` and cannot be asked.
+fn outlived(
+    (pane, session): (&str, &str),
+    since: DateTime<Utc>,
+    programs: impl IntoIterator<Item = u32>,
+    environ: impl Fn(u32) -> Option<Vec<u8>>,
+    started: impl Fn(u32) -> Option<DateTime<Utc>>,
+) -> Option<String> {
+    programs.into_iter().find_map(|pid| match environ(pid) {
+        Some(env) => ended::of_herdr_pane(&env, pane, session)
+            .then(|| format!("process {pid} was started there and still runs")),
+        None => started(pid)
+            .is_some_and(|at| at > since)
+            .then(|| format!("process {pid} does not tell where it was started")),
+    })
+}
+
 impl Host {
     async fn vacancy_move(&self, dir: &Path, step: Move) -> Option<Rotation> {
         match rotate::update_rotation(dir, &step).await {
@@ -134,8 +152,20 @@ impl Host {
                 Holds::Agent(got["agent"]["name"].as_str().map(str::to_string))
             }
             Ok(_) => Holds::Shell,
-            Err(e) if format!("{e:#}").contains("agent_not_found") => Holds::Shell,
+            Err(e) if mux_gone(&e, &["agent_not_found"]) => self.pane_without_agent(pane).await,
             Err(e) if mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => Holds::Gone,
+            Err(e) => Holds::Unknown(format!("{e:#}")),
+        }
+    }
+
+    /// herdr says `agent_not_found` of a shell, of a pane that is closed, and by its old id of one
+    /// that was moved to another workspace. `pane.get` follows a moved one and names its program.
+    async fn pane_without_agent(&self, pane: &str) -> Holds {
+        match herdr_call(&self.cfg.mux, "pane.get", json!({ "pane_id": pane })).await {
+            Ok(got) if got["pane"]["agent"].is_string() => Holds::Agent(None),
+            Ok(got) if got["pane"].is_object() => Holds::Shell,
+            Ok(_) => Holds::Unknown("herdr does not describe the pane".into()),
+            Err(e) if mux_gone(&e, &["pane_not_found"]) => Holds::Gone,
             Err(e) => Holds::Unknown(format!("{e:#}")),
         }
     }
@@ -369,8 +399,18 @@ impl Host {
             }
         }
         if let Some(old) = &v.old {
-            match ended::ask(old, true) {
+            // Nobody sees a closed pane back at its shell: the process itself is asked for then.
+            match ended::ask(old, !gone) {
                 Answer::Ended => {}
+                Answer::Still { pane: true, .. } => {
+                    return Found::Stands(
+                        UNPROVED,
+                        format!(
+                            "its pane {} is closed, and the old session's process {} still runs",
+                            v.pane, old.pid
+                        ),
+                    );
+                }
                 Answer::Unknown(why) => {
                     return Found::Stands(
                         UNPROVED,
@@ -420,7 +460,7 @@ impl Host {
             return Found::Go;
         }
         if let Some(made) = &v.made
-            && let Err(why) = self.vacancy_clear(session, made).await
+            && let Err(why) = self.vacancy_clear(session, made, v.since).await
         {
             return Found::Stands("it cannot be told whether the last try runs", why);
         }
@@ -430,10 +470,30 @@ impl Host {
         }
     }
 
-    /// Closes the workspace a try made, once nothing runs in it. Why it stays, else.
-    async fn vacancy_clear(&self, session: &str, made: &Made) -> Result<(), String> {
+    /// Closes the workspace a try made since `since`, once nothing runs in it. Why it stays, else.
+    async fn vacancy_clear(
+        &self,
+        session: &str,
+        made: &Made,
+        since: DateTime<Utc>,
+    ) -> Result<(), String> {
         let label = COORDINATOR;
         match self.pane_holds(&made.pane).await {
+            // Its program may have outlived it. Only herdr's panes are told by a variable that
+            // no later pane has.
+            Holds::Gone if self.cfg.mux.is_herdr() => {
+                let table = crate::kill::names().map_err(|e| format!("{e:#}"))?;
+                let programs = table.keys().copied();
+                let programs = programs.filter(|&pid| crate::kill::is_agent_program(&table, pid));
+                let at = (made.pane.as_str(), self.cfg.session.as_str());
+                let (environ, started) = (crate::platform::environ, crate::platform::started_exact);
+                if let Some(why) = outlived(at, since, programs, environ, started) {
+                    return Err(format!(
+                        "the workspace \"{label}\" ({}) of the last try is closed, and {why}",
+                        made.workspace
+                    ));
+                }
+            }
             Holds::Gone => {}
             Holds::Agent(_) => {
                 return Err(format!(
@@ -534,7 +594,7 @@ impl Host {
         if let Some(Rotation::Vacant { vacancy, .. }) = self.vacancy_move(dir, fail).await
             && let Some(made) = &vacancy.made
         {
-            let clear = self.vacancy_clear(session, made);
+            let clear = self.vacancy_clear(session, made, vacancy.since);
             if let Ok(Err(why)) = tokio::time::timeout(LOOK_LIMIT, clear).await {
                 eprintln!("agent-fleet host: {why}");
             }
@@ -757,7 +817,7 @@ impl Host {
 pub(super) mod tests {
     use super::*;
     use crate::event::{Actor, ActorKind, Body, Envelope};
-    use crate::host::tests::{FakeHerdr, FakeStart, coordinator_role, fake_host_cfg};
+    use crate::host::tests::{FakeHerdr, FakePane, FakeStart, coordinator_role, fake_host_cfg};
     use crate::rotate::{read_rotation, rotation_path, update_rotation};
 
     const DEAD_PID: u32 = 999_999_999;
@@ -1215,18 +1275,134 @@ pub(super) mod tests {
         assert!(matches!(rig.now().await, Rotation::Done { attempt: 3, .. }));
     }
 
+    impl Rig {
+        /// As a try leaves it that could not prove its workspace `n9` empty.
+        fn left_a_workspace(&self) {
+            let path = rotation_path(&self.cfg);
+            let mut file: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            file["vacant"]["vacancy"]["made"] = json!({ "pane": "n9:p1", "workspace": "n9" });
+            std::fs::write(&path, file.to_string()).unwrap();
+        }
+    }
+
+    /// #3264: the workspace is closed and the answer never comes: the next look sees that.
+    #[tokio::test]
+    async fn a_close_that_is_never_answered_does_not_end_the_tries() {
+        let rig = Rig::vacant(false).await;
+        *rig.fake.start.lock().unwrap() = FakeStart::Fails;
+        *rig.fake.unanswered.lock().unwrap() = Some("workspace.close");
+        rig.pass().await;
+        assert_eq!((rig.vacancy().await.made.is_some(), rig.rooms()), (true, 0));
+        *rig.fake.unanswered.lock().unwrap() = None;
+        *rig.fake.start.lock().unwrap() = FakeStart::Works;
+        rig.hurry();
+        rig.pass().await;
+        assert!(matches!(rig.now().await, Rotation::Done { attempt: 3, .. }));
+        assert_eq!(rig.starts(), 2);
+    }
+
+    /// The card sends a person to it, and they close it. What was started in it may have outlived
+    /// it: then no second one is started, until that is gone too.
+    #[tokio::test]
+    async fn a_closed_workspace_of_the_last_try_is_no_end_unless_its_program_runs_on() {
+        let rig = Rig::vacant(false).await;
+        rig.left_a_workspace();
+        let session = rig.host.cfg.session.clone();
+        let env = [
+            ("HERDR_PANE_ID", "n9:p1"),
+            ("HERDR_SESSION", session.as_str()),
+        ];
+        let at = rig.dir.path().join("claude-of-the-try");
+        std::fs::create_dir(&at).unwrap();
+        let program = crate::platform::running::Running::copy(&at.join("claude"), &env);
+        rig.pass().await;
+        let why = rig.vacancy().await.reason;
+        assert!(why.contains("is closed, and process"), "{why}");
+        assert_eq!(rig.starts(), 0);
+        drop(program);
+        rig.pass().await;
+        assert!(matches!(rig.now().await, Rotation::Done { .. }));
+        assert_eq!(rig.starts(), 1);
+    }
+
+    #[test]
+    fn what_outlived_a_closed_pane_is_told_by_its_environment() {
+        let now = Utc::now();
+        let before = now - TimeDelta::hours(1);
+        let env = |pane: &str, session: &str| {
+            Some(format!("A=b\0HERDR_PANE_ID={pane}\0HERDR_SESSION={session}\0").into_bytes())
+        };
+        let ask = |env: Option<Vec<u8>>, started: Option<DateTime<Utc>>| {
+            let since = now - TimeDelta::minutes(10);
+            outlived(("n9:p1", "s"), since, [7], |_| env.clone(), |_| started).is_some()
+        };
+        assert!(ask(env("n9:p1", "s"), Some(now)));
+        assert!(!ask(env("n9:p2", "s"), Some(now)), "another pane");
+        assert!(!ask(env("n9:p1", "t"), Some(now)), "another server's");
+        assert!(ask(None, Some(now)), "it may be the one");
+        assert!(!ask(None, Some(before)), "older than the vacancy");
+        assert!(!ask(None, None), "it is gone");
+    }
+
+    /// The old coordinator's pane is closed: its marks say whether it ended.
+    #[tokio::test]
+    async fn a_closed_pane_of_the_old_one_stops_the_start_only_without_proof_of_its_end() {
+        let rig = Rig::vacant(false).await;
+        rig.fake.shut.lock().unwrap().push("w:1".into());
+        let path = rotation_path(&rig.cfg);
+        let file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let old_is = |old: serde_json::Value| {
+            let mut file = file.clone();
+            file["vacant"]["vacancy"]["old"] = old;
+            std::fs::write(&path, file.to_string()).unwrap();
+        };
+        old_is(serde_json::Value::Null);
+        rig.pass().await;
+        let why = rig.vacancy().await.reason;
+        assert!(why.contains("whether the old session ended is not known"));
+        // It outlived its pane.
+        let mut alive = old_session(rig.dir.path());
+        alive.pid = std::process::id();
+        alive.started = crate::platform::started_exact(alive.pid).unwrap();
+        old_is(serde_json::to_value(&alive).unwrap());
+        rig.pass().await;
+        let why = rig.vacancy().await.reason;
+        assert!(why.contains("the old session's process"), "{why}");
+        assert_eq!(rig.starts(), 0);
+        old_is(serde_json::to_value(old_session(rig.dir.path())).unwrap());
+        rig.pass().await;
+        assert!(matches!(rig.now().await, Rotation::Done { .. }));
+        assert_eq!(rig.starts(), 1);
+    }
+
+    /// Only herdr's own word for a closed pane is one, and a moved pane is none.
+    #[tokio::test]
+    async fn what_herdr_says_of_a_pane_without_an_agent() {
+        let rig = Rig::vacant(false).await;
+        let says = async |pane_get: Option<FakePane>| {
+            *rig.fake.pane_get.lock().unwrap() = pane_get;
+            rig.host.pane_holds("n9:p1").await
+        };
+        assert!(matches!(says(None).await, Holds::Gone));
+        let words = "x: pane_not_found";
+        let other = says(Some(Err(words))).await;
+        assert!(matches!(other, Holds::Unknown(_)), "text is not the code");
+        let shell = says(Some(Ok(json!({ "pane": { "pane_id": "n9:p1" } })))).await;
+        assert!(matches!(shell, Holds::Shell));
+        let moved = json!({ "pane": { "pane_id": "n10:p1", "agent": "claude" } });
+        assert!(matches!(says(Some(Ok(moved))).await, Holds::Agent(None)));
+        assert!(matches!(says(Some(Ok(json!({})))).await, Holds::Unknown(_)));
+    }
+
     /// Condition 2: herdr said no and a program came up all the same.
     #[tokio::test]
     async fn no_second_one_beside_a_start_that_is_not_clear() {
         let rig = Rig::vacant(false).await;
         *rig.fake.start.lock().unwrap() = FakeStart::Fails;
         rig.pass().await;
-        // As a try leaves it that could not prove its workspace empty.
-        let path = rotation_path(&rig.cfg);
-        let mut file: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        file["vacant"]["vacancy"]["made"] = json!({ "pane": "n9:p1", "workspace": "n9" });
-        std::fs::write(&path, file.to_string()).unwrap();
+        rig.left_a_workspace();
         rig.fake.rooms.lock().unwrap().insert("n9:p1".into(), true);
         rig.hurry();
         rig.pass().await;
