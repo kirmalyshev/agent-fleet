@@ -243,12 +243,20 @@ impl Drop for Port {
     }
 }
 
-/// `number`, unless a test holds it or a program listens there. The locks are files in `locks`.
+/// `number`, unless a test holds it or a program listens there. `None` also for a moment after
+/// somebody here looked: a program that another thread starts just then has a copy of the listener
+/// closed here, until it runs. Who asks for one port by its number has to wait for it.
 pub fn hold_port(locks: &Path, number: u16) -> Option<Port> {
+    let free = |_: &Port| std::net::TcpListener::bind(("127.0.0.1", number)).is_ok();
+    lock_port(locks, number).filter(free)
+}
+
+/// `number`, unless a test holds it. The locks are files in `locks`.
+pub fn lock_port(locks: &Path, number: u16) -> Option<Port> {
     std::fs::create_dir_all(locks).unwrap();
     let file = locks.join(number.to_string());
     let opened = open_lock(&file);
-    hold_opened(file, opened, number)
+    lock_opened(file, opened, number)
 }
 
 pub fn open_lock(file: &Path) -> std::fs::File {
@@ -256,8 +264,8 @@ pub fn open_lock(file: &Path) -> std::fs::File {
     open.create(true).append(true).open(file).unwrap()
 }
 
-/// `hold_port` once `file` is open as `opened`.
-pub fn hold_opened(file: PathBuf, opened: std::fs::File, number: u16) -> Option<Port> {
+/// `lock_port` once `file` is open as `opened`.
+pub fn lock_opened(file: PathBuf, opened: std::fs::File, number: u16) -> Option<Port> {
     use std::os::unix::fs::MetadataExt as _;
     opened.try_lock().ok()?;
     // Whoever held it may have removed the file since it was opened: that lock keeps nobody out,
@@ -266,13 +274,11 @@ pub fn hold_opened(file: PathBuf, opened: std::fs::File, number: u16) -> Option<
     if !std::fs::metadata(&file).is_ok_and(|m| m.ino() == inode) {
         return None;
     }
-    let port = Port {
+    Some(Port {
         number,
         file,
         _held: opened,
-    };
-    let free = std::net::TcpListener::bind(("127.0.0.1", number)).is_ok();
-    free.then_some(port)
+    })
 }
 
 /// A port for the hub that the system gives to nobody by itself (it hands out 32768 and up): one
