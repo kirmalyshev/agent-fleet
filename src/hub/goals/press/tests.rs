@@ -1712,20 +1712,15 @@ fn what_a_note_on_an_older_one_comes_to() {
                     .unwrap()
             };
             let first = note("tabs", old, None, None).id;
-            let again = |note: &mut dyn FnMut(
-                &str,
-                Option<bool>,
-                Option<String>,
-                Option<String>,
-            ) -> crate::hub::Accepted| match way {
-                Correction => note("spaces", Some(flag), Some(first.clone()), None),
-                Change => note("spaces", Some(flag), None, Some(first.clone())),
-                Retry => note("tabs", Some(flag), None, None),
-                RetryNamed => note("tabs", Some(flag), None, Some(first.clone())),
+            let (words, corrects, changes) = match way {
+                Correction => ("spaces", Some(first.clone()), None),
+                Change => ("spaces", None, Some(first.clone())),
+                Retry => ("tabs", None, None),
+                RetryNamed => ("tabs", None, Some(first.clone())),
             };
-            let got = again(&mut note);
+            let got = note(words, Some(flag), corrects.clone(), changes.clone());
             // The same command once more writes nothing.
-            let twice = again(&mut note);
+            let twice = note(words, Some(flag), corrects, changes);
             assert!(twice.duplicate && twice.id == got.id, "{case}");
             // Only a retry that adds nothing is no new note.
             let is_new = !matches!(way, Retry | RetryNamed) || (flag && old != T);
