@@ -1657,7 +1657,10 @@ fn the_goal_page_carries_the_goals_stages() {
     let page = |h: &Hub| serde_json::to_value(h.goal_page("goal:a", now()).unwrap()).unwrap();
     assert!(page(&h).get("course").is_none());
     assert_eq!(page(&h)["stages"], true);
+    assert!(!page(&h)["behind"].is_null(), "the lead has not confirmed");
     let stages = json!({"do": "stages", "goal": "goal:a", "act": "interview"});
     press(&mut h, "p1", now(), stages).unwrap();
     assert_eq!(page(&h)["course"]["at"]["stage"], "placed");
+    // Before the yes the interview is the confirming: nothing says the lead has not.
+    assert!(page(&h)["behind"].is_null(), "{}", page(&h)["behind"]);
 }

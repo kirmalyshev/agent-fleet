@@ -27,7 +27,10 @@ const interview: Course = {
 };
 const summary: Course = {state: 'active', at: {stage: 'summary', id: 'S1', means: 'Anyone can send a gift.', reached_when: 'A gift arrives.', form: 'One field.', not_wanted: 'No new page.', risks: 'No returns.'}};
 
-beforeEach(() => void (page = goalPage()));
+beforeEach(() => {
+  page = goalPage();
+  delete board.given;
+});
 
 for (const options of [PHONE, COMPUTER]) {
   const {width} = options.viewport;
@@ -109,4 +112,40 @@ test('before the lead has asked, the page says that nothing starts yet', () => {
     await tab.getByText('Nothing new starts before your yes.', {exact: false}).waitFor();
     await fits(tab);
   });
+});
+
+for (const options of [PHONE, COMPUTER]) {
+  test(`Start new at ${options.viewport.width} px sends a goal that begins with no questions`, () => {
+    board.given = {stages: true, coordinator: 'agent:h/s/root', sent: []};
+    // The Inbox: a phone has no Start new on a goal's page.
+    return at('inbox', options, async tab => {
+      const bodies: {text: string; without_questions?: boolean}[] = [];
+      await tab.route('**/board/task', route => {
+        bodies.push(route.request().postDataJSON());
+        return route.fulfill({json: {id: 'T1', duplicate: false}});
+      });
+      await tab.getByRole('button', {name: 'Start new'}).first().click();
+      await tab.getByText('A goal begins with questions to you.').waitFor();
+      const skip = tab.getByRole('button', {name: 'Start without questions'});
+      assert.equal(await skip.isDisabled(), true);
+      await tab.getByRole('dialog').getByRole('textbox').fill('The basket shows the delivery price.');
+      await skip.click();
+      await until(tab, () => bodies.length === 1);
+      assert.equal(bodies[0]!.without_questions, true);
+      await tab.getByRole('dialog').waitFor({state: 'detached'});
+    });
+  });
+}
+
+test('the coordinator is called that, and a paused goal says why it has no task', () => {
+  page = {...goalPage(), tasks: [], course: {state: 'paused', at: {stage: 'placed'}, by: 'coordinator', why: 'the bank', ends: 'its word'}};
+  return at(goal, COMPUTER, async tab => {
+    await tab.getByText('Paused by the coordinator: the bank').waitFor();
+    await tab.getByText('Paused: no new tasks.').waitFor();
+  });
+});
+
+test('a goal with no task says before the yes when tasks come', () => {
+  page = {...goalPage(), tasks: [], course: summary};
+  return at(goal, COMPUTER, async tab => void (await tab.getByText('Tasks come after your yes.').waitFor()));
 });

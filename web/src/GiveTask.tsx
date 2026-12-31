@@ -146,13 +146,14 @@ export function GiveTask({
     (onSent ?? saySent)();
   }, [isTaken, onSent, saySent]);
 
-  const send = () => {
+  const give = (withoutQuestions: boolean) => {
     if (!canSend) return;
     // The same text after a failure is the same press: the hub may have taken it.
     const press = mine?.phase === 'failed' && mine.answer === text ? mine.press : pressId();
     pressed.current = press;
-    answers.press({ask: NEW_TASK, press, answer: text, approve: false});
+    answers.press({ask: NEW_TASK, press, answer: text, approve: false, ...(withoutQuestions && {withoutQuestions})});
   };
+  const send = () => give(false);
   const isFailed = mine?.phase === 'failed' && mine.answer === text;
   if (!hasField && !isFailed) return null;
 
@@ -189,8 +190,11 @@ export function GiveTask({
   );
   const helper = (
     <Text type="supporting" color="secondary">
-      The coordinator splits it up and starts the agents.
+      {given.stages ? 'A goal begins with questions to you.' : 'The coordinator splits it up and starts the agents.'}
     </Text>
+  );
+  const skip = given.stages && (
+    <Button label="Start without questions" variant="secondary" size={isMobile ? 'lg' : 'md'} isDisabled={!canSend} onClick={() => give(true)} style={{width: '100%'}} />
   );
   const examples = !draft && (
     <div ref={appear}>
@@ -232,6 +236,7 @@ export function GiveTask({
         {titleRow?.(isMobile ? <ChatSendButton isDisabled={!canSend} onSend={send} style={{minWidth: 44, minHeight: 44}} /> : null)}
         <VStack ref={scrolls} gap={3} style={{padding: '8px 20px 16px', ...(isMobile && {minHeight: 0, overflowY: 'auto'})}}>
           {composer}
+          {skip}
           {examples}
           {notes}
         </VStack>
@@ -247,6 +252,7 @@ export function GiveTask({
             {ASKS}
           </Heading>
           {composer}
+          {skip}
           {helper}
           {examples}
         </VStack>

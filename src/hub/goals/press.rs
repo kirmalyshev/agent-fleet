@@ -498,17 +498,27 @@ impl Hub {
         Ok(answer)
     }
 
+    /// "Start without questions": the goal made from the Start new text `start` begins with none.
+    pub(in crate::hub) fn no_questions(
+        &mut self,
+        start: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), Reject> {
+        let body = Known::GoalNoQuestions(GoalNoQuestions {
+            start: start.to_string(),
+        });
+        let e = checked(event("default", now, body, None))?;
+        if let Some(why) = self.state.refuses_stages(self.stages_on, &e) {
+            return Err(Reject::Conflict(why));
+        }
+        self.append_all(vec![e])?;
+        Ok(())
+    }
+
     fn press_once(&mut self, p: &GoalPress, now: DateTime<Utc>) -> Result<Value, Refused> {
         match &p.action {
             Action::NoQuestions { start } => {
-                let body = Known::GoalNoQuestions(GoalNoQuestions {
-                    start: start.clone(),
-                });
-                let e = checked(event("default", now, body, None))?;
-                if let Some(why) = self.state.refuses_stages(self.stages_on, &e) {
-                    return Err(Reject::Conflict(why).into());
-                }
-                self.append_all(vec![e])?;
+                self.no_questions(start, now)?;
                 return Ok(answer(now, false));
             }
             Action::Link {

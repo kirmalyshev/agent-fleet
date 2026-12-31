@@ -434,6 +434,14 @@ impl Course {
         }
     }
 
+    /// Whether the person has still to say yes to what the goal means, paused or not.
+    pub(crate) fn before_yes(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Active { at } | Self::Paused { at, .. } => at.passed().is_none(),
+        }
+    }
+
     /// The transition table. `Err`: refused, and why. Every move needs an open goal: that is the
     /// caller's to check.
     pub fn next(&self, e: CourseEvent, m: Move) -> Result<Course, &'static str> {

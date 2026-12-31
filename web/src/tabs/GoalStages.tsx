@@ -194,7 +194,7 @@ export function GoalStages({goal, token}: {goal: GoalPage; token: string}) {
     return (
       <Card>
         <VStack gap={2}>
-          <Heading level={2} wordBreak="break-word">{`Paused by ${course.by.startsWith('human:') ? 'you' : short(course.by)}: ${course.why}`}</Heading>
+          <Heading level={2} wordBreak="break-word">{`Paused by ${course.by.startsWith('human:') ? 'you' : course.by === 'coordinator' ? 'the coordinator' : short(course.by)}: ${course.why}`}</Heading>
           <Words><Text>{`Ends: ${course.ends}`}</Text></Words>
           <Dim>New work stops. What runs goes on.</Dim>
           <Failed press={press} />
