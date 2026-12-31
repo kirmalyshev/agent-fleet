@@ -599,14 +599,11 @@ async fn run_spawn(
     // In place: the host's own checkout is the "existing worktree"; nothing is created, so a
     // failure or a retire only ever closes the pane. A handoff of one names that checkout in
     // `worktree`, so the replacement does not follow a changed repo mapping elsewhere.
-    let existing = r
-        .worktree
-        .clone()
-        .map(|w| crate::scan::real(&w))
-        .or_else(|| {
-            r.in_place
-                .then(|| crate::scan::real(&checkout.to_string_lossy()))
-        });
+    let existing = match r.place() {
+        StartPlace::Tree(w) => Some(crate::scan::real(w)),
+        StartPlace::Checkout => Some(crate::scan::real(&checkout.to_string_lossy())),
+        StartPlace::New => None,
+    };
     // A test's spawn never reads the operator's own agent configs.
     let home = if cfg!(test) {
         crate::tmpdir::base()

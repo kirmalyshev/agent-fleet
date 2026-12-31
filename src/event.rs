@@ -2947,6 +2947,27 @@ pub struct SpawnRequested {
     pub role: Option<String>,
 }
 
+/// Where a requested agent starts, see [`SpawnRequested::place`].
+pub enum StartPlace<'a> {
+    /// In this existing tree.
+    Tree(&'a str),
+    /// In the host's own checkout of the repository.
+    Checkout,
+    /// In a worktree the host makes for it.
+    New,
+}
+
+impl SpawnRequested {
+    /// Asked by the host that starts it and by `handoff --dry-run`, so both say the same (#3075).
+    pub fn place(&self) -> StartPlace<'_> {
+        match &self.worktree {
+            Some(tree) => StartPlace::Tree(tree),
+            None if self.in_place => StartPlace::Checkout,
+            None => StartPlace::New,
+        }
+    }
+}
+
 /// Where an expected task duration came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]

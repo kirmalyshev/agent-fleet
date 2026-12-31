@@ -735,7 +735,10 @@ impl Host {
                     herdr_call(&self.cfg.mux, "agent.rename", params).await?;
                     // ponytail: the label is cosmetic, so a failed relabel is logged, not
                     // retried; retry it on its own if labels are seen to stay stale.
-                    if let Err(e) = self.relabel_workspace(&pane, old_name, name).await {
+                    // The workspace of one taken in is a person's: a succession leaves its
+                    // label (#3075).
+                    let theirs = crate::state::is_prev_of(new, old) && state.adopted(new);
+                    if !theirs && let Err(e) = self.relabel_workspace(&pane, old_name, name).await {
                         eprintln!("agent-fleet host: relabel the workspace of {pane}: {e:#}");
                     }
                     anyhow::Ok(())
