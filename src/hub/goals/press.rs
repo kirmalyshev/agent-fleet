@@ -504,7 +504,7 @@ impl Hub {
                 let body = Known::GoalNoQuestions(GoalNoQuestions {
                     start: start.clone(),
                 });
-                let e = checked(event(&"default", now, body, None))?;
+                let e = checked(event("default", now, body, None))?;
                 if let Some(why) = self.state.refuses_stages(self.stages_on, &e) {
                     return Err(Reject::Conflict(why).into());
                 }
@@ -932,10 +932,6 @@ impl Hub {
             if let Some(why) = trial.refuses_stages(self.stages_on, &e) {
                 return Err(Reject::Conflict(why).into());
             }
-            let follows = match self.stages_on {
-                true => trial.stage_follows(&e),
-                false => Vec::new(),
-            };
             let of = |state: &State| {
                 let task = e.task.as_ref().and_then(|t| state.tasks.get(t));
                 let goal = match &e.body {
@@ -953,10 +949,6 @@ impl Hub {
                 return Err(conflict(no));
             }
             written.push(e);
-            for f in follows {
-                trial.apply(&f);
-                written.push(f);
-            }
         }
         if written.is_empty() {
             return Err(conflict(no));

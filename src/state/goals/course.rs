@@ -9,6 +9,27 @@ use crate::event::{
     WorkflowMode,
 };
 
+/// The event and its goal, where the hub may owe something of its own after it.
+fn followed(e: &Event) -> Option<(&Known, &String)> {
+    let crate::event::Body::Known(k) = &e.body else {
+        return None;
+    };
+    let goal = match k {
+        Known::GoalCreated(d) => &d.goal,
+        Known::GoalAccepted(d) => &d.goal,
+        Known::GoalRoundAsked(d) => &d.goal,
+        Known::GoalRoundAnswered(d) => &d.goal,
+        Known::GoalWorkflow(d) => &d.goal,
+        _ => return None,
+    };
+    Some((k, goal))
+}
+
+/// Whether `State::stage_follows` has to look at `e`.
+pub fn stage_followed(e: &Event) -> bool {
+    followed(e).is_some()
+}
+
 /// The words of the wait a round stands for, before its number.
 const ROUND_WAIT: &str = "Questions on the board: round ";
 
@@ -663,16 +684,8 @@ impl State {
     /// begins with its interview, and a round that waits for answers is a wait on the person,
     /// which every older page and terminal shows.
     pub(crate) fn stage_follows(&self, e: &Event) -> Vec<Event> {
-        let crate::event::Body::Known(k) = &e.body else {
+        let Some((k, goal)) = followed(e) else {
             return Vec::new();
-        };
-        let goal = match k {
-            Known::GoalCreated(d) => &d.goal,
-            Known::GoalAccepted(d) => &d.goal,
-            Known::GoalRoundAsked(d) => &d.goal,
-            Known::GoalRoundAnswered(d) => &d.goal,
-            Known::GoalWorkflow(d) => &d.goal,
-            _ => return Vec::new(),
         };
         let mut after = self.clone();
         after.apply(e);

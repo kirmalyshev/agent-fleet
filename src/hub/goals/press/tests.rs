@@ -539,6 +539,24 @@ fn the_hub_writes_a_goals_stages_and_the_person_answers_by_press() {
     assert!(waits(&h).is_empty(), "a skip ends the round's wait");
 }
 
+/// A goal the hub writes itself, not from a submitted event (a proposal started, a new goal for
+/// a sent text), begins with its interview too.
+#[test]
+fn a_goal_the_hub_writes_itself_begins_with_its_interview() {
+    let mut h = hub();
+    h.stages_on = true;
+    let actor = crate::event::Actor {
+        kind: crate::event::ActorKind::Human,
+        id: "human:board".into(),
+    };
+    let e = Envelope::new(actor, "project:p", created(false)).into_event();
+    let id = e.id.clone();
+    assert_eq!(h.append_all(vec![e]).unwrap().id, id);
+    let written = serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    // No lead yet: it waits for one, and its interview begins with the lead.
+    assert_eq!(written["at"]["stage"], "placed");
+}
+
 /// "Start without questions" at a Start new text is kept by the text. With the switch off the
 /// press is refused.
 #[test]

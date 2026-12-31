@@ -964,21 +964,6 @@ impl Hub {
                 });
             }
         }
-        // A goal's stages (#3035): what the hub writes of its own goes in the same commit.
-        if self.stages_on {
-            let first = e.clone().into_event();
-            let follows = self.state.stage_follows(&first);
-            if !follows.is_empty() {
-                let id = first.id.clone();
-                let mut events = vec![first];
-                events.extend(follows);
-                self.append_all(events)?;
-                return Ok(Accepted {
-                    id,
-                    duplicate: false,
-                });
-            }
-        }
         // A PR that ends takes the goals' waits on it along, in the same transaction.
         if let Known::PrState(d) = &e.body
             && !self
@@ -1055,6 +1040,9 @@ impl Hub {
     }
 
     fn append(&mut self, e: event::Event) -> Result<Accepted, Reject> {
+        if self.stages_on && crate::state::stage_followed(&e) {
+            return self.append_all(vec![e]);
+        }
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
         if self.store.append(&e).map_err(internal)? {
             self.events += 1;
@@ -1974,15 +1962,41 @@ impl Hub {
 
     /// Appends `events` in one transaction and folds them: the log has all of them or none.
     fn append_all(&mut self, events: Vec<event::Event>) -> Result<Accepted, Reject> {
+        let asked = events.last().map(|e| e.id.clone());
+        let events = self.with_stage_follows(events);
         self.store
             .bulk(&events)
             .map_err(|e| Reject::Internal(e.to_string()))?;
         self.events += events.len() as u64;
         let mut last = Err(Reject::Internal("no event to write".into()));
         for e in events {
-            last = self.applied(e);
+            let asked = asked.as_ref() == Some(&e.id);
+            let accepted = self.applied(e);
+            if asked || accepted.is_err() {
+                last = accepted;
+            }
         }
         last
+    }
+
+    /// `events` with what the hub writes of its own for a goal's stages (#3035), each after the
+    /// one that causes it and in the same commit: every path that appends comes through here.
+    fn with_stage_follows(&self, events: Vec<event::Event>) -> Vec<event::Event> {
+        if !self.stages_on || !events.iter().any(crate::state::stage_followed) {
+            return events;
+        }
+        let mut after = self.state.clone();
+        let mut out = Vec::new();
+        for e in events {
+            let follows = after.stage_follows(&e);
+            after.apply(&e);
+            out.push(e);
+            for f in follows {
+                after.apply(&f);
+                out.push(f);
+            }
+        }
+        out
     }
 
     /// Saves the operator's answer without sending it (#1269): `send_due` sends it `HOLD` later,
