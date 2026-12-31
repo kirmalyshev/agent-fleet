@@ -57,6 +57,8 @@ pub enum Keep {
     Lead,
     /// Tasks its own exit released and nobody has claimed since it came back (#2215).
     ReleasedByExit(usize),
+    /// Somebody above it keeps it at rest on purpose, until then (`State::kept`, #2576).
+    AtRest(DateTime<Utc>),
 }
 
 impl std::fmt::Display for Keep {
@@ -76,6 +78,7 @@ impl std::fmt::Display for Keep {
             Self::JobInTree(r) => write!(f, "another's job for {r} is in its tree"),
             Self::Lead => write!(f, "it is a lead"),
             Self::ReleasedByExit(n) => write!(f, "{n} unfinished task(s) its exit released"),
+            Self::AtRest(t) => write!(f, "kept at rest until {}", t.format("%Y-%m-%dT%H:%MZ")),
         }
     }
 }
@@ -167,6 +170,9 @@ pub fn keeps(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -
     if matches!(level, Some(Level::DomainLead | Level::RootCoordinator)) || !s.led_by(id).is_empty()
     {
         keep.push(Keep::Lead);
+    }
+    if let Some((_, b)) = s.kept(id, now) {
+        keep.push(Keep::AtRest(b.quiet_until()));
     }
     keep
 }

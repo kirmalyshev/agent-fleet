@@ -915,7 +915,12 @@ pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
     } else {
         // The wait is one way of three to be held; say what stays, so it is not a surprise.
         let mut none = true;
-        for line in crate::doctor::holds_of(&s, &me.id).filter_map(|h| still_held(&h)) {
+        // The agent works, as it runs this: its lead's word is asked apart from what holds it now.
+        let now = Utc::now();
+        let kept = (s.kept(&me.id, now)).map(|(id, b)| crate::doctor::AgentHold::Kept { id, b });
+        let holds = crate::doctor::holds_of(&s, &me.id, now)
+            .filter(|h| !matches!(h, crate::doctor::AgentHold::Kept { .. }));
+        for line in holds.chain(kept).filter_map(|h| still_held(&h)) {
             println!("{line}");
             none = false;
         }

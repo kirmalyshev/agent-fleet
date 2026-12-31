@@ -9,6 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_id::short;
+use crate::doctor::AgentHold;
 use crate::event::{AgentState, ForgeTitle, Level};
 use crate::issue_list::List;
 use crate::lead_advice::{Lead, OLD};
@@ -50,7 +51,8 @@ pub enum Why {
     Limit,
     /// A question of its own, or its program's, is open.
     Asked,
-    /// A blocker, a dependency or a declared wait, in its words.
+    /// A blocker, a dependency, a declared wait or the word of its lead that it rests, in its
+    /// words. The last of these comes after what the agent has to answer.
     Held(String),
     OwnJob,
     /// CHANGES stand on its pull request, or a tell asked for some after its READY.
@@ -155,8 +157,11 @@ pub fn rest(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rest> {
     if !matches!(a.state, AgentState::Idle | AgentState::Done) {
         return say(Why::Asked, idle);
     }
-    if let Some(h) = crate::doctor::holds_of(s, id).next() {
-        return say(Why::Held(h.text()), h.since());
+    let (kept, held): (Vec<_>, Vec<_>) =
+        crate::doctor::holds_of(s, id, now).partition(|h| matches!(h, AgentHold::Kept { .. }));
+    let held_by = |h: &AgentHold| say(Why::Held(h.text()), h.since());
+    if let Some(h) = held.first() {
+        return held_by(h);
     }
     if a.bg_job && now - a.since < OWN_JOB {
         return say(Why::OwnJob, idle);
@@ -168,6 +173,10 @@ pub fn rest(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rest> {
     let (ready, unjudged) = (!prs.ready.is_empty(), prs.unjudged);
     if crate::idle::told_unanswered(s, id, a) && now - a.since < TOLD {
         return say(Why::Told, s.told.get(id).copied());
+    }
+    // It explains the rest alone: what the agent has to answer comes first.
+    if let Some(h) = kept.first() {
+        return held_by(h);
     }
     if unjudged.is_some() {
         return say(Why::InReview, unjudged);

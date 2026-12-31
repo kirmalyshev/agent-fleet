@@ -650,6 +650,11 @@ impl Blocker {
     pub(crate) fn quiet_until(&self) -> DateTime<Utc> {
         self.wake_at.unwrap_or(self.since + KEPT_FOR)
     }
+
+    /// `quiet_until` as it is typed and read, the form of a due time.
+    pub(crate) fn rests_until(&self) -> impl std::fmt::Display {
+        self.quiet_until().format("%Y-%m-%dT%H:%MZ")
+    }
 }
 
 /// How long after a declared wait the agent may still be seen working before the wait counts as
@@ -988,19 +993,39 @@ impl State {
 
     /// The word of a lead above `id`, or of a person, that it rests on purpose (#2576), with the
     /// blocker's id. Unlike the agent's own wait it outlasts a turn: it ends when it is resolved,
-    /// when the agent is given a task after it, or with the agent.
-    pub(crate) fn kept(&self, id: &str) -> Option<(&str, &Blocker)> {
+    /// at its time, when the agent is given a task after it, or with the agent. The latest word
+    /// decides, then its time: an older one that names a later time does not come back.
+    pub(crate) fn kept(&self, id: &str, now: DateTime<Utc>) -> Option<(&str, &Blocker)> {
         self.agents.get(id)?;
-        let given = (self.tasks.values())
-            .filter(|t| t.owner() == Some(id) && !t.state().is_terminal())
-            .filter_map(|t| t.assigned_at())
-            .max();
+        let given = self.last_given(id);
         self.blockers
             .iter()
             .filter(|(_, b)| b.agent.as_deref() == Some(id))
             .filter(|(_, b)| given.is_none_or(|g| g <= b.since))
             .max_by_key(|(_, b)| b.since)
+            .filter(|(_, b)| now < b.quiet_until())
             .map(|(k, b)| (k.as_str(), b))
+    }
+
+    /// When `id` was last given an open task it holds.
+    fn last_given(&self, id: &str) -> Option<DateTime<Utc>> {
+        (self.tasks.values())
+            .filter(|t| t.owner() == Some(id) && !t.state().is_terminal())
+            .filter_map(|t| t.assigned_at())
+            .max()
+    }
+
+    /// Whether a word of `ts` that `agent` rests is news: none newer stands, and no task was
+    /// given to it since. An agent has one word, so the older ones go: whatever ends the new one
+    /// brings none of them back.
+    fn takes_rest(&mut self, agent: &str, ts: DateTime<Utc>) -> bool {
+        let of = |b: &Blocker| b.agent.as_deref() == Some(agent);
+        let newer = self.blockers.values().any(|b| of(b) && b.since > ts);
+        if newer || self.last_given(agent).is_some_and(|given| given > ts) {
+            return false;
+        }
+        self.blockers.retain(|_, b| !of(b));
+        true
     }
 
     /// Whether `actor` may keep `agent` at rest: a person, or somebody above it.
@@ -1056,7 +1081,7 @@ impl State {
                     .iter()
                     .any(|d| self.tasks.get(d).is_none_or(|d| !d.state().is_terminal()));
                 let waits =
-                    owner.is_some_and(|o| self.wait_of(o).is_some() || self.kept(o).is_some());
+                    owner.is_some_and(|o| self.wait_of(o).is_some() || self.kept(o, now).is_some());
                 !(asked || led || blocked || dep || waits)
             })
             .collect();
@@ -1830,6 +1855,12 @@ impl State {
                         if d.lead.is_some() {
                             t.lead = d.lead.clone();
                         }
+                        // A task ends the word that its new owner rests, also once it is done.
+                        if t.owner() == Some(&d.agent) && t.assigned_at() == Some(ts) {
+                            self.blockers.retain(|_, b| {
+                                b.agent.as_deref() != Some(&d.agent) || b.since >= ts
+                            });
+                        }
                     }
                 }
             }
@@ -1924,6 +1955,11 @@ impl State {
                 if (d.agent.as_deref())
                     .is_some_and(|a| e.task.is_some() || !self.may_rest(&e.actor, a)) => {}
             Known::BlockerRaised(d) => {
+                if let Some(agent) = &d.agent
+                    && !self.takes_rest(agent, ts)
+                {
+                    return;
+                }
                 self.blockers.insert(
                     e.id.clone(),
                     Blocker {
@@ -3525,7 +3561,7 @@ mod tests {
             event(m, by, "blocker.raised", data)
         };
         let with = |more: Vec<Event>| State::fold(&[log.clone(), more].concat());
-        let kept = |s: &State| s.kept(worker).map(|(id, _)| id.to_string());
+        let kept = |s: &State| s.kept(worker, at(60)).map(|(id, _)| id.to_string());
 
         assert_eq!(kept(&with(vec![keep(10, lead)])).as_deref(), Some("e010"));
         assert_eq!(
@@ -3539,8 +3575,8 @@ mod tests {
         let s = with(vec![keep(10, lead)]);
         assert!(s.wait_of(lead).is_none(), "it is no wait of the lead's own");
         assert!(s.wait_of(worker).is_none());
-        let text = crate::doctor::held(&s, worker).unwrap();
-        assert_eq!(text, "held: kept for a trial");
+        let text = crate::doctor::held(&s, worker, at(60)).unwrap();
+        assert_eq!(text, "held: kept for a trial · until 1970-01-08T00:10Z");
 
         // It outlasts a turn, and ends with a task given after it, an unblock or a retire.
         let state = |m: i64, to: &str| {
@@ -3560,7 +3596,19 @@ mod tests {
             serde_json::json!({"agent": worker}),
         );
         given.task = Some("task:p/1".into());
-        assert_eq!(kept(&with(vec![keep(10, lead), given])), None);
+        assert_eq!(kept(&with(vec![keep(10, lead), given.clone()])), None);
+        let mut done = event(
+            30,
+            worker,
+            "task.state",
+            serde_json::json!({"state": "completed"}),
+        );
+        done.task = Some("task:p/1".into());
+        let s = with(vec![keep(10, lead), given.clone(), done]);
+        assert!(s.tasks["task:p/1"].state().is_terminal());
+        assert_eq!(kept(&s), None, "it does not come back with the task's end");
+        let s = with(vec![given, keep(10, lead)]);
+        assert!(s.blockers.is_empty(), "a word that came late is no news");
         let mut ended = event(20, lead, "blocker.resolved", serde_json::json!({}));
         ended.re = Some("e010".into());
         assert_eq!(kept(&with(vec![keep(10, lead), ended])), None);
@@ -3572,9 +3620,62 @@ mod tests {
         );
         let s = with(vec![keep(10, lead), down]);
         assert!(
-            crate::doctor::held(&s, worker).is_none(),
+            crate::doctor::held(&s, worker, at(60)).is_none(),
             "it keeps no tree of an agent that is gone"
         );
+
+        // An agent has one word: nothing that ends the later one brings the earlier back.
+        let until = |m: i64, wake: i64| {
+            let data = serde_json::json!({"agent": worker, "what": "w", "wake_at": at(wake)});
+            event(m, lead, "blocker.raised", data)
+        };
+        let s = with(vec![until(10, 500), until(20, 100)]);
+        let word = |s: &State, m: i64| s.kept(worker, at(m)).map(|(id, _)| id.to_string());
+        assert_eq!(word(&s, 99).as_deref(), Some("e020"));
+        assert_eq!(word(&s, 100), None, "its time is over");
+        let mut ended = event(30, lead, "blocker.resolved", serde_json::json!({}));
+        ended.re = Some("e020".into());
+        let s = with(vec![until(10, 500), until(20, 100), ended]);
+        assert_eq!(word(&s, 40), None);
+        let s = with(vec![until(20, 100), until(10, 500)]);
+        assert_eq!(word(&s, 99).as_deref(), Some("e020"), "the older came late");
+        assert_eq!(word(&s, 100), None);
+        // A state that holds both, of a binary from before that rule: the latest decides alone.
+        let mut both = with(vec![until(10, 500)]);
+        let old = both.blockers.clone();
+        both = with(vec![until(20, 100)]);
+        both.blockers.extend(old);
+        assert_eq!(word(&both, 99).as_deref(), Some("e020"));
+        assert_eq!(word(&both, 100), None);
+        // One that names no time ends after 7 days, for every reader.
+        let s = with(vec![keep(10, lead)]);
+        let week = 7 * 24 * 60 + 10;
+        assert!(word(&s, week - 1).is_some() && word(&s, week).is_none());
+        assert!(crate::doctor::held(&s, worker, at(week)).is_none());
+
+        // A task the root may act on waits while its owner is kept, and is news after it.
+        let root = "agent:h/s/root";
+        let root_role = serde_json::json!({"agent": root, "level": "root-coordinator"});
+        let up = serde_json::json!({"agent": root, "host": "h", "state": "idle"});
+        let lone = serde_json::json!({"agent": worker, "level": "implementer", "lead": root});
+        let mut mine = event(
+            9,
+            root,
+            "task.assigned",
+            serde_json::json!({"agent": worker}),
+        );
+        mine.task = Some("task:p/2".into());
+        let mut kept = until(20, 100);
+        (kept.actor.id, kept.id) = (root.into(), "e020".into());
+        let s = with(vec![
+            event(7, "host:h", "agent.up", up),
+            event(7, "human:p", "agent.role", root_role),
+            event(8, "human:p", "agent.role", lone),
+            mine,
+            kept,
+        ]);
+        let work = |m: i64| s.coordinator_work_ids(at(m)).len();
+        assert_eq!((work(99), work(100)), (0, 1));
     }
 
     #[test]

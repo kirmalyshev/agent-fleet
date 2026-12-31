@@ -397,7 +397,7 @@ pub fn ps_in(
                 (n, old) => format!("{n} ({})", old.map_or(String::new(), |o| ago(now, o))),
             },
             crate::broadcast::repo_of(s, id, checkouts).unwrap_or_else(|| "none".into()),
-            crate::doctor::parked(s, id, a).unwrap_or_default(),
+            crate::doctor::parked(s, id, a, now).unwrap_or_default(),
             if task.is_empty() { "-" } else { &task }
         );
     }
@@ -425,7 +425,7 @@ pub fn ps_in(
         }
     }
     // Seats per profile: busy, parked on an external wait, idle (#1177).
-    let seats = crate::doctor::seat_counts(s);
+    let seats = crate::doctor::seat_counts(s, now);
     if !seats.is_empty() {
         let _ = writeln!(
             out,
