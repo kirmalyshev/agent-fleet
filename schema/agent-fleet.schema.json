@@ -10828,6 +10828,14 @@
             "project": {
               "type": "string"
             },
+            "resumed": {
+              "description": "When its last pause ended: a queued spawn's time to wait counts from there.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "said": {
               "anyOf": [
                 {

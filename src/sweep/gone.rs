@@ -1,6 +1,7 @@
 //! #3133: what the `/tmp` pass removed, by name, in the host's data dir. The line that says an
 //! entry goes is on disk before the entry goes, and what cannot be written down stays. A file name
-//! can be private: nothing of this file goes to the hub. Nothing reads it to decide a removal.
+//! can be private: nothing of this file goes to the hub. One thing reads it to decide a removal:
+//! `rest`, for what is left of one that stopped half way (#3152).
 
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, Write as _};
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use super::rest::{self, Folder};
 use super::scratchpad::Found;
 
 /// The file, one JSON object a line, for its owner only.
@@ -59,7 +61,12 @@ enum State<'a> {
         repos: &'a [Repo],
         /// Repositories beyond the `REPOS` named.
         more_repos: usize,
+        /// The folder itself, which the move keeps.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        folder: Option<Folder>,
     },
+    /// Every proof held and the list of what is in it is on disk: the delete starts.
+    Deleting,
     Gone,
     Partly {
         /// The worktrees that are gone.
@@ -91,6 +98,37 @@ pub(super) struct Going {
     file: PathBuf,
     id: String,
     path: PathBuf,
+    folder: Option<Folder>,
+    /// The list of what is in it is on disk (`rest`).
+    listed: bool,
+    /// The `deleting` line is on disk: what is left of it is a rest.
+    deleting: bool,
+}
+
+impl crate::cache::Record for Going {
+    fn moved(&mut self, aside: &Path) {
+        let Some(folder) = self.folder else { return };
+        match rest::write(self.data_dir(), &self.id, folder, aside, rest::BOUNDS) {
+            Ok(()) => self.listed = true,
+            Err(e) => eprintln!(
+                "agent-fleet host: {}: no list of it, a rest of it would stay: {e}",
+                self.path.display()
+            ),
+        }
+    }
+
+    fn proven(&mut self, aside: &Path) {
+        let Some(folder) = self.folder.filter(|_| self.listed) else {
+            return;
+        };
+        if !rest::still_covered(self.data_dir(), &self.id, folder, aside) {
+            return;
+        }
+        match self.write(State::Deleting) {
+            Ok(()) => self.deleting = true,
+            Err(e) => eprintln!("agent-fleet host: {FILE}: {}: {e}", self.path.display()),
+        }
+    }
 }
 
 fn stamp(t: DateTime<Utc>) -> String {
@@ -109,6 +147,9 @@ pub(super) fn begin(
         file: data_dir.join(FILE),
         id: ulid::Ulid::new().to_string(),
         path: path.to_path_buf(),
+        folder: Folder::at(path),
+        listed: false,
+        deleting: false,
     };
     going.write(State::Going {
         aside: crate::cache::aside(path).map(|p| p.display().to_string()),
@@ -118,6 +159,7 @@ pub(super) fn begin(
               4 days, open in no process",
         repos,
         more_repos: (found.clones.len() + found.trees.len()).saturating_sub(repos.len()),
+        folder: going.folder,
     })?;
     // The file's own name too, the first time.
     std::fs::File::open(data_dir)?.sync_all()?;
@@ -125,8 +167,28 @@ pub(super) fn begin(
 }
 
 impl Going {
+    /// The removal of a rest, to write how its retry ended.
+    pub(super) fn of(data_dir: &Path, rest: &rest::Rest) -> Going {
+        Going {
+            file: data_dir.join(FILE),
+            id: rest.id.clone(),
+            path: rest.path.clone(),
+            folder: None,
+            listed: true,
+            deleting: true,
+        }
+    }
+
+    fn data_dir(&self) -> &Path {
+        self.file.parent().unwrap_or(Path::new("."))
+    }
+
     /// Writes how it ended. Best effort: a beginning with no end says that nobody knows.
     pub(super) fn end(self, end: End) {
+        // Only what a later pass may finish keeps its list.
+        if !(self.deleting && matches!(end, End::Partly { .. })) {
+            rest::drop_list(self.data_dir(), &self.id);
+        }
         let state = match end {
             End::Gone => State::Gone,
             End::Partly { went, left, why } => State::Partly {
@@ -181,6 +243,7 @@ pub(crate) fn prune(data_dir: &Path, now: DateTime<Utc>) {
     {
         eprintln!("agent-fleet host: {FILE}: not shortened: {e}");
     }
+    rest::tidy(data_dir);
 }
 
 fn prune_to(

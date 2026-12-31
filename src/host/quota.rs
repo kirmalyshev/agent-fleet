@@ -172,15 +172,20 @@ impl Host {
     /// never shows the failure, so the host says it again; a repeat folds to nothing. The
     /// record's `Rotating` names the agent, so a role move never misattributes it.
     async fn republish_unheard_failure(&self, local: &crate::rotate::Rotation) {
-        let crate::rotate::Rotation::Failed {
-            attempt,
-            session,
-            reason,
-            at_shell,
-            ..
-        } = local
-        else {
-            return;
+        let (attempt, session, reason, at_shell) = match local {
+            crate::rotate::Rotation::Failed {
+                attempt,
+                session,
+                reason,
+                at_shell,
+                ..
+            } => (attempt, session, reason, at_shell),
+            crate::rotate::Rotation::Vacant {
+                attempt,
+                session,
+                vacancy,
+            } => (attempt, session, &vacancy.reason, &true),
+            _ => return,
         };
         let Ok(view) = self.view() else {
             return;
@@ -221,10 +226,16 @@ impl Host {
     /// (`rotate::due`): its claude context snapshot reached the machine fleet.toml's
     /// `[coordinator] rotate_at_tokens`, or it was compacted 3 times this incarnation and its turn
     /// is over (#458). Never while a rotation is in flight.
-    pub(super) async fn rotate_once(&self, cfg_warned: &mut bool) {
+    /// And, before that, the look at a rotation that left no coordinator, and its card.
+    pub(super) async fn rotate_once(self: &Arc<Self>, cfg_warned: &mut bool) {
         let Some(dir) = self.cfg.config_dir.as_deref() else {
             return;
         };
+        self.rotate_look(dir, cfg_warned).await;
+        self.vacancy_card(dir).await;
+    }
+
+    async fn rotate_look(self: &Arc<Self>, dir: &Path, cfg_warned: &mut bool) {
         let threshold = match crate::fleet_config::coordinator_rotate_at_tokens(dir) {
             Ok(t) => t,
             Err(err) => {
@@ -243,6 +254,18 @@ impl Host {
             }
         };
         self.republish_unheard_failure(&local).await;
+        let vacant = match &local {
+            crate::rotate::Rotation::Vacant { .. }
+            | crate::rotate::Rotation::Rotating { again: Some(_), .. } => true,
+            // Of a program from before `Vacant`; with a coordinator up here it is over.
+            crate::rotate::Rotation::Failed { at_shell: true, .. } => self
+                .view()
+                .is_ok_and(|v| self.local_coordinator_session(&v).is_none()),
+            _ => false,
+        };
+        if vacant {
+            return self.vacancy_look(dir, local).await;
+        }
         if let crate::rotate::Rotation::Rotating {
             attempt,
             pid,
@@ -1015,6 +1038,115 @@ mod tests {
         )
     }
 
+    /// #3163 as it happened: the old session left its pane, another session wrote under the
+    /// pane's name, the rotation gave up, and that session was gone within the minute.
+    #[tokio::test]
+    async fn a_coordinator_is_started_once_what_stood_in_its_way_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+        let records = dir.path().join("claude");
+        std::fs::create_dir_all(records.join("sessions")).unwrap();
+        let mut other = std::process::Command::new("sh")
+            .args(["-c", "read _"])
+            .env("CLAUDE_CONFIG_DIR", &records)
+            .env("AGENT_FLEET_AGENT", "test-coordinator")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // macOS may hide the environment of a system program: then no name can be read.
+        if crate::platform::environ(other.id()).is_none() {
+            other.kill().unwrap();
+            other.wait().unwrap();
+            return;
+        }
+        std::fs::write(
+            records.join(format!("sessions/{}.json", other.id())),
+            json!({ "pid": other.id(), "sessionId": "other",
+                "startedAt": Utc::now().timestamp_millis() })
+            .to_string(),
+        )
+        .unwrap();
+        let (host, fake, _) = fake_host_cfg(
+            dir.path(),
+            "idle",
+            "claude",
+            ("> ", true),
+            Some(cfgdir.clone()),
+        )
+        .await;
+        host.pretend_hub(true);
+        fake.shell_pids
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), DEAD_PID.into());
+        let root = "agent:h/s/a";
+        let add = |e: Envelope<Known>| host.replica.lock().unwrap().append(&e.into_event());
+        add(coordinator_role(root)).unwrap();
+        let session = host.view().unwrap().state.session_of(root).unwrap();
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Start {
+                session: session.clone(),
+                attempt: 1,
+                agent: root.into(),
+                pid: std::process::id(),
+                pid_started: crate::rotate::process_started(std::process::id()),
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let old = crate::ended::Held {
+            kind: "claude".into(),
+            pid: DEAD_PID,
+            started: Utc::now(),
+            session: "old".into(),
+            folder: records.clone(),
+            folder_set: Some(records.display().to_string()),
+            program: dir.path().join("claude-program"),
+            sees_shells: true,
+            marks: [(
+                "AGENT_FLEET_AGENT".to_string(),
+                "test-coordinator".to_string(),
+            )]
+            .into(),
+        };
+        crate::ended::unproved::add(dir.path(), &old).unwrap();
+        crate::rotate::fail_rotation(&cfgdir, 1, &session, "may still run".into(), true)
+            .await
+            .unwrap();
+        *fake.left.lock().unwrap() = true;
+        add(down_of(root, &session)).unwrap();
+        let cards = || {
+            let s = host.view().unwrap().state.clone();
+            s.asks.values().filter(|a| a.open().is_some()).count()
+        };
+        let attempt = || async {
+            let now = crate::rotate::read_rotation(&cfgdir).await.unwrap();
+            now.last_attempt()
+        };
+
+        for _ in 0..3 {
+            host.rotate_once(&mut false).await;
+        }
+        assert_eq!(attempt().await, 1, "never a second one beside it");
+        let carded = cards();
+
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        assert_eq!(
+            crate::seat::may_start_coordinator(dir.path()),
+            crate::seat::MayStart::Yes,
+            "nothing stands in the way any more"
+        );
+        host.rotate_once(&mut false).await;
+        assert_eq!((carded, attempt().await), (1, 2), "(cards, attempts)");
+    }
+
     /// The recovery that proves a dead finish child did its work: a fresh local incarnation
     /// after `OldGone` completes the attempt instead of publishing a false failure.
     #[tokio::test]
@@ -1520,7 +1652,7 @@ mod tests {
         assert!(
             matches!(
                 crate::rotate::read_rotation(&cfgdir).await.unwrap(),
-                crate::rotate::Rotation::Failed { attempt: 1, .. }
+                crate::rotate::Rotation::Vacant { attempt: 1, .. }
             ),
             "at a proved shell the seat is empty: the failure is real"
         );
@@ -1536,14 +1668,14 @@ mod tests {
                     Body::Known(Known::MsgSent(m))
                         if m.kind == "BLOCKED"
                             && m.to == COORDINATOR
-                            && m.text.contains("agent-fleet coordinator claude --pane w:1")
+                            && m.text.contains(crate::rotate::LOOKS_AGAIN)
                 )),
-            "the coordinator copy carries the start command and waits for the next holder"
+            "the coordinator copy says who starts one and waits for the next holder"
         );
     }
 
     #[tokio::test]
-    async fn a_dead_finish_before_the_old_one_is_proved_gone_says_to_look_first() {
+    async fn a_dead_finish_before_the_old_one_is_proved_gone_gives_no_start_command() {
         let dir = tempfile::tempdir().unwrap();
         let cfgdir = dir.path().join("cfg");
         std::fs::create_dir_all(&cfgdir).unwrap();
@@ -1615,7 +1747,7 @@ mod tests {
         assert!(!said.is_empty(), "the failure is told");
         for text in said {
             assert!(
-                text.contains("look first with: claude agents; end what is left"),
+                text.contains(crate::rotate::LOOKS_AGAIN) && !text.contains("coordinator claude"),
                 "{text}"
             );
         }
@@ -1699,7 +1831,7 @@ mod tests {
         assert!(
             matches!(
                 crate::rotate::read_rotation(&cfgdir).await.unwrap(),
-                crate::rotate::Rotation::Failed { attempt: 1, .. }
+                crate::rotate::Rotation::Vacant { attempt: 1, .. }
             ),
             "past the grace a dead child is recovered even though the pane is unreadable"
         );

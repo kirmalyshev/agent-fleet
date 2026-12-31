@@ -32,7 +32,7 @@ const FEW: u64 = 500;
 /// Whose checks a run is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Of {
+pub(super) enum Of {
     Pr {
         number: u64,
         branch: String,
@@ -69,12 +69,8 @@ impl Silent {
         (self.id, self.number, self.since) == (other.id, other.number, other.since)
     }
 
-    /// What finds the tell again: it is sent once for each job and attempt.
     fn mark(&self) -> String {
-        format!(
-            "run {} job `{}` (attempt {}) has lost its machine",
-            self.run, self.job, self.attempt
-        )
+        mark(self.run, &self.job, self.attempt)
     }
 
     /// The tell, with what comes `then`.
@@ -111,12 +107,22 @@ impl Silent {
         job["status"] == "in_progress" && open.any(|s| s["number"] == self.number)
     }
 
+    fn to(&self, s: &State) -> Vec<String> {
+        self.of.to(s, &self.repo)
+    }
+
+    fn reference(&self) -> String {
+        self.of.reference(&self.repo)
+    }
+}
+
+impl Of {
     /// Who is told: for a pull request the agent on its branch and that one's lead; for the
     /// default branch, or where no agent has the branch, whoever hears of a red.
-    fn to(&self, s: &State) -> Vec<String> {
+    pub(super) fn to(&self, s: &State, repo: &str) -> Vec<String> {
         let mut to: Vec<String> = Vec::new();
-        if let Of::Pr { branch, .. } = &self.of
-            && let Some((id, _)) = crate::tick::on_branch(s, &self.repo, branch)
+        if let Of::Pr { branch, .. } = self
+            && let Some((id, _)) = crate::tick::on_branch(s, repo, branch)
         {
             to.push(id.clone());
             let lead = crate::state::lead_of_agent(s, id).filter(|l| s.agents.contains_key(l));
@@ -124,32 +130,71 @@ impl Silent {
             to.dedup();
         }
         if to.is_empty() {
-            to.extend(recipients(s, &self.repo).into_iter().map(String::from));
+            to.extend(recipients(s, repo).into_iter().map(String::from));
         }
         to
     }
 
-    fn reference(&self) -> String {
-        match &self.of {
-            Of::Pr { number, .. } => format!("{}#{number}", self.repo),
-            Of::Branch(branch) => format!("{}@{branch}", self.repo),
+    pub(super) fn reference(&self, repo: &str) -> String {
+        match self {
+            Of::Pr { number, .. } => format!("{repo}#{number}"),
+            Of::Branch(branch) => format!("{repo}@{branch}"),
         }
     }
 }
 
+/// An unfinished run of an open pull request's head or the default branch, with all its jobs.
+pub(super) struct Live {
+    pub repo: String,
+    pub of: Of,
+    pub run: Value,
+    pub jobs: Vec<Value>,
+}
+
+/// What one look saw.
+pub struct Seen {
+    pub lost: Vec<Silent>,
+    pub(super) live: Vec<Live>,
+    /// The repositories of which not every unfinished run was read.
+    pub(super) unread: Vec<String>,
+    /// By GitHub's clock.
+    pub(super) at: DateTime<Utc>,
+}
+
+/// Whether GitHub's error is about the one repository that was asked for (gone, or no access), and
+/// not a refusal for the limit, which counts for all, or no answer.
+fn is_of_repo(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    let own = ["http 403", "http 404", "http 410", "http 451"];
+    !error.contains("rate limit") && own.iter().any(|code| error.contains(code))
+}
+
 /// How far GitHub's clock is ahead of this machine's; `None` for no look: few calls are left, or
-/// GitHub did not say.
-async fn clock(gh: &str, repo: &str) -> Option<chrono::Duration> {
-    let (there, left) = forge::clock_and_calls(gh, repo)
-        .await
-        .inspect_err(|e| eprintln!("agent-fleet: tick: no look for lost machines: {e:#}"))
-        .ok()?;
-    let here = Utc::now();
-    if left < FEW {
-        eprintln!("agent-fleet: tick: no look for lost machines: {left} calls left at GitHub");
-        return None;
+/// GitHub did not say. The first of `repos` that can be read answers for all.
+async fn clock(gh: &str, repos: &[(&str, &[OpenPr])]) -> Option<chrono::Duration> {
+    for (repo, _) in repos {
+        let (there, left) = match forge::clock_and_calls(gh, repo).await {
+            Ok(said) => said,
+            Err(e) => {
+                let e = format!("{e:#}");
+                if is_of_repo(&e) {
+                    eprintln!(
+                        "agent-fleet: tick: {repo} cannot be read, so the next is asked: {e}"
+                    );
+                    continue;
+                }
+                eprintln!("agent-fleet: tick: no look for lost machines: {e}");
+                return None;
+            }
+        };
+        let here = Utc::now();
+        if left < FEW {
+            eprintln!("agent-fleet: tick: no look for lost machines: {left} calls left at GitHub");
+            return None;
+        }
+        return Some(there - here);
     }
-    Some(there - here)
+    None
 }
 
 /// The unfinished runs of `repo` that check a listed pull request's head or the default branch.
@@ -255,57 +300,74 @@ async fn limited(
     found.is_past(now).then_some(found)
 }
 
-/// One repository's first look: what is past its limit, with its run.
+/// One repository's first look: what is past its limit, with its run; and all that goes on, with
+/// whether every run was read.
 async fn first(
     (gh, cache): (&str, &Cache),
     repo: &str,
     prs: &[OpenPr],
     ahead: chrono::Duration,
-) -> anyhow::Result<Vec<(Value, Silent)>> {
+) -> anyhow::Result<(Vec<(Value, Silent)>, Vec<Live>, bool)> {
     let runs = live_runs(gh, repo, prs).await?;
-    let asks: Vec<_> = runs
-        .iter()
-        .map(|(of, run)| async move {
-            let id = run["id"].as_u64()?;
-            let jobs = forge::run_jobs(gh, repo, id).await.ok()?;
-            Some(running(repo, of, run, listed(&jobs)?, Utc::now() + ahead))
+    let asks = runs.into_iter().map(|(of, run)| async move {
+        let id = run["id"].as_u64()?;
+        let jobs = forge::run_jobs(gh, repo, id).await.ok()?;
+        let jobs = listed(&jobs)?.to_vec();
+        Some(Live {
+            repo: repo.to_string(),
+            of,
+            run,
+            jobs,
         })
-        .collect();
-    let found: Vec<_> = stream::iter(asks).buffered(AT_ONCE).collect().await;
+    });
+    let asks: Vec<_> = asks.collect();
+    let read: Vec<_> = stream::iter(asks).buffered(AT_ONCE).collect().await;
+    let is_whole = read.iter().all(Option::is_some);
+    let live: Vec<Live> = read.into_iter().flatten().collect();
     let mut out = Vec::new();
-    for ((_, run), found) in runs.iter().zip(found) {
-        for f in found.into_iter().flatten() {
-            if let Some(f) = limited((gh, cache), run, f, Utc::now() + ahead).await {
-                out.push((run.clone(), f));
+    for l in &live {
+        for f in running(repo, &l.of, &l.run, &l.jobs, Utc::now() + ahead) {
+            if let Some(f) = limited((gh, cache), &l.run, f, Utc::now() + ahead).await {
+                out.push((l.run.clone(), f));
             }
         }
     }
-    Ok(out)
+    Ok((out, live, is_whole))
 }
 
-/// The jobs of `repos` whose machine is gone, after two looks `apart`.
+/// The jobs of `repos` whose machine is gone, after two looks `apart`, and all that was read;
+/// `None` for no look.
 pub async fn look(
     gh: &str,
     repos: &[(&str, &[OpenPr])],
     cache: &Cache,
     apart: Duration,
-) -> Vec<Silent> {
-    let Some((repo, _)) = repos.first() else {
-        return Vec::new();
-    };
-    let Some(ahead) = clock(gh, repo).await else {
-        return Vec::new();
-    };
+) -> Option<Seen> {
+    let ahead = clock(gh, repos).await?;
     let looks = repos.iter().map(|(repo, prs)| async move {
         let found = first((gh, cache), repo, prs, ahead).await;
         found.unwrap_or_else(|e| {
             eprintln!("agent-fleet: tick: running jobs of {repo} unknown: {e:#}");
-            Vec::new()
+            (Vec::new(), Vec::new(), false)
         })
     });
-    let found: Vec<_> = futures_util::future::join_all(looks).await.concat();
+    let looks = futures_util::future::join_all(looks).await;
+    let mut seen = Seen {
+        lost: Vec::new(),
+        live: Vec::new(),
+        unread: Vec::new(),
+        at: Utc::now() + ahead,
+    };
+    let mut found = Vec::new();
+    for ((repo, _), (past, live, is_whole)) in repos.iter().zip(looks) {
+        found.extend(past);
+        seen.live.extend(live);
+        if !is_whole {
+            seen.unread.push(repo.to_string());
+        }
+    }
     if found.is_empty() {
-        return Vec::new();
+        return Some(seen);
     }
     tokio::time::sleep(apart).await;
     let again = found.into_iter().map(|(run, was)| async move {
@@ -319,7 +381,13 @@ pub async fn look(
         })
     });
     let again = futures_util::future::join_all(again).await;
-    again.into_iter().flatten().collect()
+    seen.lost = again.into_iter().flatten().collect();
+    Some(seen)
+}
+
+/// What finds the tell again: it is sent once for each job and attempt.
+pub(super) fn mark(run: u64, job: &str, attempt: u64) -> String {
+    format!("run {run} job `{job}` (attempt {attempt}) has lost its machine")
 }
 
 /// Whether the ring told anyone of this job of `run` on the branch `reference` names.
@@ -403,7 +471,11 @@ jobs:
 cd '{dir}'
 echo "$*" >>log
 case "$*" in
-  "api -i repos/o/r") test ! -e limited && cat clock ;;
+  *repos/o/gone*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  *repos/o/closed*) echo 'gh: Resource not accessible (HTTP 403)' >&2; exit 1 ;;
+  "api -i repos/o/r")
+    test ! -e limited || {{ echo 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' >&2; exit 1; }}
+    cat clock ;;
   *rate_limit*) echo '{{"resources":{{"core":{{"remaining":4590}}}}}}' ;;
   *"-X POST"*) test ! -e refuse ;;
   *contents/.agent-fleet/fleet.toml*) cat toml ;;
@@ -450,7 +522,8 @@ esac
                             "url": "u", "baseRefName": "main", "headRefOid": HEAD});
             let prs = [serde_json::from_value(pr).unwrap()];
             let bin = self.0.path().join("gh").display().to_string();
-            look(&bin, &[("o/r", &prs)], &Cache::default(), Duration::ZERO).await
+            let seen = look(&bin, &[("o/r", &prs)], &Cache::default(), Duration::ZERO).await;
+            seen.map_or(Vec::new(), |s| s.lost)
         }
 
         pub(in crate::red_main) fn calls(&self, of: &str) -> usize {
@@ -588,6 +661,41 @@ esac
     }
 
     #[tokio::test]
+    async fn a_repository_that_cannot_be_read_keeps_no_other_from_its_look() {
+        let gh = Gh::new("08:10:00");
+        gh.jobs("jobs", &[rest(LINT, "07:54:16")]);
+        let bin = gh.0.path().join("gh").display().to_string();
+        let pr = json!({"number": 3153, "title": "t", "headRefName": "names", "isDraft": true,
+                        "url": "u", "baseRefName": "main", "headRefOid": HEAD});
+        let prs = [serde_json::from_value(pr).unwrap()];
+        let look = async |repos: &[&str]| {
+            let repos: Vec<_> = repos.iter().map(|r| (*r, &prs[..])).collect();
+            look(&bin, &repos, &Cache::default(), Duration::ZERO).await
+        };
+        let seen = look(&["o/gone", "o/closed", "o/r"]).await.unwrap();
+        assert_eq!(seen.lost.len(), 1);
+        assert_eq!(seen.unread, ["o/gone", "o/closed"]);
+        assert!(look(&["o/gone"]).await.is_none());
+        // The limit is one for the account: nobody else is asked.
+        gh.put("limited", "");
+        let asked = gh.calls("api -i");
+        assert!(look(&["o/r", "o/gone"]).await.is_none());
+        assert_eq!(gh.calls("api -i"), asked + 1);
+        for (error, is_its_own) in [
+            (
+                "gh: You have exceeded a secondary rate limit (HTTP 403)",
+                false,
+            ),
+            ("gh: too many requests (HTTP 429)", false),
+            ("gh: Bad gateway (HTTP 502)", false),
+            ("error connecting to api.github.com", false),
+            ("gh: Not Found (HTTP 404)", true),
+        ] {
+            assert_eq!(is_of_repo(error), is_its_own, "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn few_calls_and_few_left_means_none() {
         let gh = Gh::new("08:10:00");
         gh.jobs("jobs", &[rest(LINT, "07:54:16")]);
@@ -687,9 +795,20 @@ esac
         let body = crate::event::Known::MsgSent(sent[0].clone());
         kept.apply(&crate::event::Envelope::new(by, "r", body).into_event());
         assert_eq!(rings(&kept, &found, &[]), []);
+        let slow = format!(
+            "{}: 40 min",
+            super::super::usual::slow_mark(found.run, &found.job, 1)
+        );
+        let slow = [checks("agent:h/s/w", "o/r#3153", slow)];
+        assert_eq!(
+            rings(&s, &found, &slow),
+            sent,
+            "a guess holds back no proof"
+        );
         // Lost again after a new start: a tell of its own.
         found.attempt = 2;
         assert_eq!(rings(&kept, &found, &[]).len(), 2);
+        assert_eq!(rings(&s, &found, &slow).len(), 2);
         // With no agent on the branch, and for the default branch: who hears of a red.
         found.of = Of::Pr {
             number: 9,

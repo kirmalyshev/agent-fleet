@@ -64,14 +64,8 @@ pub fn told_elsewhere(
         .collect();
     changes.into_iter().partition(|c| {
         let line = render_changes(std::slice::from_ref(c));
-        let values = if matches!(c, Change::Changed { .. }) {
-            2
-        } else {
-            1
-        };
-        let whole = !line.contains('…')
-            || (c.key().starts_with("pr.") && line.matches(" title=").count() >= values);
-        !whole || !lines.contains(line.as_str())
+        // A cut line may differ past the cut. A PR's never is cut.
+        line.contains('…') || !lines.contains(line.as_str())
     })
 }
 
@@ -98,12 +92,7 @@ pub fn absorbed(before: &Snapshot, told: &[Change]) -> Snapshot {
 /// not yet known: they would all be news the moment it is. `now` takes them in too, or they
 /// would be news as gone until it is.
 pub fn first_baseline(now: &mut Snapshot, unheld: Snapshot) -> Snapshot {
-    let broken = |value: &str| {
-        // The health before the title: a title may say anything.
-        value.split_once(" title=").is_some_and(|(head, _)| {
-            head.ends_with(" health=failing") || head.ends_with(" health=conflict")
-        })
-    };
+    let broken = |value: &str| value == "health=failing" || value == "health=conflict";
     let mut out = unheld;
     out.entries.extend(now.entries.clone());
     out.entries.retain(|key, value| {
@@ -285,7 +274,7 @@ mod tests {
                 4 => "conflict",
                 _ => "unowned",
             };
-            let value = format!("branch=b{n} health={health} title= health=failing");
+            let value = format!("health={health}");
             now.entries.insert(format!("pr.o/r#{n:02}"), value);
         }
         now.entries.insert("host.a".into(), "pressure=-".into());
@@ -385,12 +374,11 @@ mod tests {
         };
         let (tell, _) = told_elsewhere(&mail("host:a", 4), vec![other], "host:b", now, 2 * EVERY);
         assert_eq!(tell.len(), 1);
-        // A PR's long title is cut in the line, and it is still the same news; a probe's cut
-        // output may differ past the cut.
-        let long = |key: &str, value: &str| Change::Changed {
-            key: key.into(),
-            old: format!("{value}green title={}", "t".repeat(200)),
-            new: format!("{value}failing title={}", "t".repeat(200)),
+        // A probe's cut output may differ past the cut.
+        let long = Change::Changed {
+            key: "probe.x".into(),
+            old: format!("green {}", "t".repeat(200)),
+            new: format!("failing {}", "t".repeat(200)),
         };
         let repeat = |c: Change| {
             let mut s = mail("host:a", 4);
@@ -399,8 +387,7 @@ mod tests {
                 .1
                 .len()
         };
-        assert_eq!(repeat(long("pr.o/r#1", "branch=b health=")), 1);
-        assert_eq!(repeat(long("probe.x", "branch=b health=")), 0);
+        assert_eq!(repeat(long), 0);
 
         let base = absorbed(&Snapshot::default(), std::slice::from_ref(&change));
         assert_eq!(base.entries["pr.o/r#1"], "red");

@@ -103,6 +103,10 @@ fn booted() -> Option<i64> {
     parse_btime(&text("/proc/stat")?)
 }
 
+pub fn booted_at() -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(booted()?, 0)
+}
+
 fn boot_id() -> Option<String> {
     let id = text("/proc/sys/kernel/random/boot_id")?.trim().to_string();
     (!id.is_empty()).then_some(id)
