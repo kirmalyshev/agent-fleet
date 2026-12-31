@@ -175,16 +175,19 @@ async fn may(gh: &str, s: &State, dir: &Path, job: &Silent) -> Result<(), String
     }
 }
 
-/// Whether no newer run of the same workflow is on the branch: a job started again in an older
-/// one could push the newer one out of the queue.
-async fn is_newest(gh: &str, job: &Silent) -> Result<bool> {
+/// Why the job is not started when a newer run of the same workflow is on the branch: in the older
+/// one it could push the newer one out of the queue. So no command to do it by hand either.
+async fn newer(gh: &str, job: &Silent) -> Result<Option<String>> {
     let (Of::Branch(branch) | Of::Pr { branch, .. }) = &job.of;
     let runs = forge::runs_on(gh, &job.repo, branch).await?;
     let id = |r: &Value| r["id"].as_u64().unwrap_or_default();
     let ours = runs.iter().find(|r| id(r) == job.run);
     let ours = ours.context("the run is not listed")?;
     let same = |r: &&Value| ["workflow_id", "event"].iter().all(|k| r[k] == ours[k]);
-    Ok(runs.iter().filter(same).all(|r| id(r) <= job.run))
+    let newest = runs.iter().filter(same).map(id).max();
+    Ok(newest
+        .filter(|n| *n > job.run)
+        .map(|n| format!("It is not started again: run {n} of the same workflow is newer")))
 }
 
 /// What is done about each of `found`, as its tell says it; nothing for one that is over by now.
@@ -238,9 +241,9 @@ async fn one(
     if let Err(why) = may(gh, s, dir, f).await {
         return Some(f.by_hand(&why));
     }
-    match is_newest(gh, f).await {
-        Ok(true) => {}
-        Ok(false) => return Some(f.by_hand("a newer run of the workflow is there")),
+    match newer(gh, f).await {
+        Ok(None) => {}
+        Ok(why) => return why,
         Err(e) => return Some(f.by_hand(&format!("its runs are not known: {e:#}"))),
     }
     // Once more, right before: a job may have begun, and the step may have ended.
@@ -265,15 +268,18 @@ async fn one(
             Err(e) => f.by_hand(&format!("it cannot be written down: {e:#}")),
         });
     }
+    let is_asked = book.of(f).is_some_and(|e| e.stage == Stage::Ending);
     if let Err(e) = book.step(f, Move::End) {
         return Some(f.by_hand(&format!("it cannot be written down: {e:#}")));
     }
     match forge::cancel_run(gh, &f.repo, f.run).await {
-        Ok(()) => Some("No other job of the run works, so the fleet has ended it, and starts this job again, once, as soon as GitHub says the run is over".into()),
-        Err(e) => {
+        // Asked a tick ago too, and GitHub may refuse what it is doing already: `go_on` starts
+        // the job, or gives up after `ENDS`.
+        Err(e) if !is_asked => {
             let _ = book.step(f, Move::Leave);
             Some(f.by_hand(&format!("the run could not be ended: {e:#}")))
         }
+        _ => Some("No other job of the run works, so the fleet has ended it, and starts this job again, once, as soon as GitHub says the run is over".into()),
     }
 }
 
@@ -300,7 +306,7 @@ pub async fn go_on(
             Ok(Next::Leave(why)) => {
                 let _ = book.step(f, Move::Leave);
                 match why {
-                    Some(why) => f.by_hand(&why),
+                    Some(why) => why,
                     None => continue,
                 }
             }
@@ -349,7 +355,8 @@ enum Next {
     /// The run goes on, or is not known to be over.
     Not,
     Start,
-    /// With what a person is told, if anything.
+    /// With what is told. `None` only where somebody else has the job already, or its result is
+    /// told as any other is: elsewhere the ring's promise would end in silence.
     Leave(Option<String>),
     /// The pull request ended or has a new head.
     Drop,
@@ -369,9 +376,8 @@ async fn over(
     }
     if run["status"] != "completed" {
         let is_stuck = e.stage == Stage::Ending && Utc::now() - e.at > ENDS;
-        let why = || Some("GitHub has not ended the run".to_string());
         return Ok(if is_stuck {
-            Next::Leave(why())
+            Next::Leave(Some(f.by_hand("GitHub has not ended the run")))
         } else {
             Next::Not
         });
@@ -398,20 +404,25 @@ async fn over(
         Stage::Waits => mine["conclusion"] == "failure",
         _ => matches!(mine["conclusion"].as_str(), Some("cancelled" | "failure")),
     };
-    if has_result || !ended {
+    if has_result {
+        return Ok(Next::Leave(None));
+    }
+    // Before the cancelled ones: the newer run may be what cancelled this one.
+    if let Some(why) = newer(gh, f).await? {
+        return Ok(Next::Leave(Some(why)));
+    }
+    if !ended {
         return Ok(Next::Leave(None));
     }
     // On the default branch a new attempt would hide the other job's red while it runs.
     let is_red = |j: &Value| j["id"] != f.id && j["conclusion"] == "failure";
     if matches!(f.of, Of::Branch(_)) && jobs.iter().any(|j| is_red(j) && !is_sum(text(j, "name"))) {
-        return Ok(Next::Leave(Some("another job of the run is red".into())));
-    }
-    if !is_newest(gh, f).await? {
-        return Ok(Next::Leave(None));
+        let why = f.by_hand("another job of the run is red");
+        return Ok(Next::Leave(Some(why)));
     }
     Ok(match may(gh, s, dir, f).await {
         Ok(()) => Next::Start,
-        Err(why) => Next::Leave(Some(why)),
+        Err(why) => Next::Leave(Some(f.by_hand(&why))),
     })
 }
 
@@ -588,7 +599,10 @@ mod tests {
             assert!(said[0].contains(why), "{said:?}");
         }
         gh.put("runs", &runs(&[9, 7]));
-        assert!(acts(&gh, &s, vec![f.clone()]).await[0].contains("a newer run"));
+        assert_eq!(
+            acts(&gh, &s, vec![f.clone()]).await,
+            ["It is not started again: run 9 of the same workflow is newer"]
+        );
         gh.put("runs", &runs(&[7]));
         gh.put("toml", "");
         assert!(acts(&gh, &s, vec![f.clone()]).await[0].contains("no merge gate"));
@@ -639,6 +653,116 @@ mod tests {
         acts(&gh, &s, found).await;
         goes_on(&gh, &s, HEAD).await;
         assert_eq!(gh.calls("POST"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_cancel_that_is_refused_changes_nothing() {
+        let s = fleet();
+        let gh = lost(&[rest(LINT, "07:54:16")]);
+        let found = gh.look().await;
+        let first = acts(&gh, &s, found.clone()).await;
+        let begun = book(&gh).entries;
+        // The next tick: GitHub still ends the run, and refuses to be asked again.
+        gh.put("refuse", "");
+        assert_eq!(
+            acts(&gh, &s, found).await,
+            first,
+            "no other word, so no second tell"
+        );
+        assert_eq!(gh.calls("/cancel"), 2);
+        assert_eq!(book(&gh).entries, begun, "nor a new time");
+        std::fs::remove_file(gh.0.path().join("refuse")).unwrap();
+        gh.put("run", &run("completed", 1));
+        gh.jobs("jobs", &[ended("cancelled", Value::Null)]);
+        goes_on(&gh, &s, HEAD).await;
+        assert_eq!(gh.calls("/rerun"), 1);
+        assert_eq!(stage(&gh), [Stage::Started]);
+    }
+
+    #[tokio::test]
+    async fn a_newer_run_by_then_is_told_once_without_the_command() {
+        let s = fleet();
+        for (of, conclusion, to) in [
+            (None, "cancelled", vec!["agent:h/s/w", "agent:h/s/lead"]),
+            (Some(Of::Branch("main".into())), "failure", vec![]),
+        ] {
+            let gh = lost(&[
+                rest(LINT, "07:54:16"),
+                job(52, "mac-unit", "in_progress", &[]),
+            ]);
+            let mut f = gh.look().await.remove(0);
+            f.of = of.unwrap_or(f.of);
+            let said = acts(&gh, &s, vec![f.clone()]).await;
+            assert!(said[0].contains("when `mac-unit` is through"), "{said:?}");
+            gh.put("runs", &runs(&[9, 7]));
+            gh.put("run", &run("completed", 1));
+            gh.jobs("jobs", &[ended(conclusion, Value::Null)]);
+            let sent = goes_on(&gh, &s, HEAD).await;
+            assert!(!sent.is_empty());
+            if !to.is_empty() {
+                assert_eq!(sent.iter().map(|m| &*m.to).collect::<Vec<_>>(), to);
+            }
+            for m in &sent {
+                assert_eq!(
+                    m.text,
+                    "run 7 job `mac-rest`, whose machine was lost: It is not started again: run 9 of the same workflow is newer"
+                );
+            }
+            assert_eq!(goes_on(&gh, &s, HEAD).await, []);
+            assert_eq!((stage(&gh), gh.calls("POST")), (vec![Stage::Left], 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_not_over_after_twenty_minutes_is_left_to_a_person() {
+        let s = fleet();
+        let gh = lost(&[rest(LINT, "07:54:16")]);
+        let f = gh.look().await.remove(0);
+        for (stage_now, minutes, told) in
+            [(Move::End, 19, 0), (Move::Wait, 60, 0), (Move::End, 21, 2)]
+        {
+            gh.put("ci-lost.json", "[]");
+            let mut b = book(&gh);
+            b.step(&f, stage_now).unwrap();
+            let mut entries = b.entries.clone();
+            entries[0].at -= chrono::Duration::minutes(minutes);
+            b.write(entries).unwrap();
+            let sent = goes_on(&gh, &s, HEAD).await;
+            assert_eq!(sent.len(), told, "{stage_now:?} {minutes}");
+            if told > 0 {
+                assert!(sent[0].text.contains("GitHub has not ended the run"));
+                assert_eq!(stage(&gh), [Stage::Left]);
+            }
+        }
+        assert_eq!(gh.calls("POST"), 0);
+    }
+
+    /// Each has its own record, and only GitHub tells them of each other.
+    #[tokio::test]
+    async fn of_two_fleets_on_one_repository_one_starts_the_job() {
+        let s = fleet();
+        for second_asked in [false, true] {
+            let gh = lost(&[rest(LINT, "07:54:16")]);
+            let mut f = gh.look().await.remove(0);
+            f.of = Of::Branch("main".into());
+            let theirs = tempfile::tempdir().unwrap();
+            let theirs = || Book::load(theirs.path().join("ci-lost.json")).unwrap();
+            acts(&gh, &s, vec![f.clone()]).await;
+            let on = if second_asked { Move::End } else { Move::Wait };
+            theirs().step(&f, on).unwrap();
+            gh.put("run", &run("completed", 1));
+            gh.jobs("jobs", &[ended("cancelled", Value::Null)]);
+            // One that only waited sees a run that somebody else cancelled.
+            if !second_asked {
+                let sent = go_on(&bin(&gh), &s, gh.0.path(), &mut theirs(), &[("o/r", &[])]).await;
+                assert_eq!((sent, gh.calls("/rerun")), (vec![], 0));
+            }
+            goes_on(&gh, &s, HEAD).await;
+            // One that asked too, and comes later, sees the new attempt.
+            gh.put("run", &run("in_progress", 2));
+            let sent = go_on(&bin(&gh), &s, gh.0.path(), &mut theirs(), &[("o/r", &[])]).await;
+            assert_eq!((sent, gh.calls("/rerun")), (vec![], 1));
+        }
     }
 
     #[tokio::test]

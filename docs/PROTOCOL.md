@@ -5741,8 +5741,11 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    cancelled: only once that job alone is left, read again right before), `started`, `left`. No tick waits for a run's
    end: a later one, before it reads the red ones, starts the job of a run that is over by then, unless that step has a
    result, the attempt is a newer one, somebody else cancelled the run, or the PR has another head. On the default branch
-   another failed job keeps it from that. A run not over after 20 minutes, a refusal of GitHub or a file that cannot be
-   read leaves it to a person, and says so. Of a job this told of, the tell of #2713 above says only a start.
+   another failed job keeps it from that. A newer run of the workflow by then is told once, without the command to do
+   it by hand. Of two fleets on one repository the later one sees a newer attempt, or a run somebody else cancelled,
+   and leaves it. A run not over after 20 minutes, a refusal of GitHub (but of a second cancel, as it ends the run
+   already) or a file that cannot be read leaves it to a person, and says so. Of a job this told of, the tell of #2713
+   above says only a start.
    The job `build-macos` only sums `mac-unit` and `mac-rest`, on Linux (#2916): it counts as a Mac job here and in
    a mend, and where a part is lost and none failed for itself it is lost with them and not counted.
    A failed job, by name, stands until the job of that
