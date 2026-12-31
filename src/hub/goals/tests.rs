@@ -719,7 +719,7 @@ fn a_row_says_how_far_its_goal_is_and_why_it_stands() {
     let mut l = Log::new();
     l.goal(LEAD, "goal:a", "A", false);
     l.goal(LEAD, "goal:b", "B", false);
-    l.goal(LEAD, "goal:c", "C", true);
+    l.goal(ROOT, "goal:c", "C", true);
     l.task("task:p/1", Some("goal:a"));
     let wait = Known::GoalWaitAdded(GoalWaitAdded {
         goal: "goal:b".into(),
@@ -732,7 +732,8 @@ fn a_row_says_how_far_its_goal_is_and_why_it_stands() {
     let b = l.board();
     let row = |id: &str| {
         let rows = b["rows"].as_array().unwrap();
-        rows.iter().find(|r| r["id"] == id).unwrap().clone()
+        let found = rows.iter().find(|r| r["id"] == id);
+        found.unwrap_or_else(|| panic!("{id}: {rows:?}")).clone()
     };
     let a = row("goal:a");
     assert_eq!(a["way"]["todo"], 1, "{a}");
