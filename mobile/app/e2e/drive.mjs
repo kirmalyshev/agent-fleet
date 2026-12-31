@@ -45,7 +45,12 @@ const look = async (script, what, timeout, interval) => {
 };
 const until = (script, what, timeout = 60000) => look(script, what, timeout, 500);
 const onScreen = (id, timeout) => until(`return location.hostname !== '127.0.0.1' && document.getElementById('${id}')?.hidden === false`, `never on #${id}`, timeout);
-const onBoard = (what = 'the board never came', timeout) => until(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox')`, what, timeout);
+// Whether a board was reached in this run: after a failed step, the app is waited for on its board.
+let boarded = false;
+const onBoard = async (what = 'the board never came', timeout) => {
+  await until(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox')`, what, timeout);
+  boarded = true;
+};
 const said = text => until(`return ['said', 'wait-why'].some(id => document.getElementById(id)?.textContent.includes(${JSON.stringify(text)}))`, `never said: ${text}`);
 const click = selector => page(`document.querySelector(${JSON.stringify(selector)}).click()`);
 // The whole screen, the app's own views too, for a person to look at.
@@ -62,7 +67,7 @@ const picture = async name => {
 // end of its label: the list's buttons begin with a hub's name as well.
 const button = label => `-ios predicate string:type == "XCUIElementTypeButton" AND label ${label}`;
 const STRIP = isIos ? button('ENDSWITH ", switch hub"') : 'android=new UiSelector().className("android.widget.TextView").textStartsWith("demo-")';
-const toHubs = async () => {
+const pressStrip = async () => {
   await driver.switchContext('NATIVE_APP');
   try {
     const strip = await driver.$(STRIP);
@@ -71,6 +76,42 @@ const toHubs = async () => {
     await strip.click();
   } finally {
     await inWeb();
+  }
+};
+// The strip's first press is sometimes lost on iOS: the app's handler never ran and the board stayed
+// (#3137). So a press is made once more when the board is still up some seconds after it. Never when
+// the list is there or on its way, and never over a question: the words that would be lost, asked
+// over the board by the app, are the press's answer, and a second press must not give it.
+let pressedAgain = 0;
+const QUESTION = isIos ? '-ios predicate string:type == "XCUIElementTypeStaticText" AND label CONTAINS "Unsent words on"' : 'android=new UiSelector().textContains("Unsent words on")';
+// Native first: the driver can see the old page until the web view is attached anew, so the page is
+// asked last, after the attach. Any driver error counts as no: the press is not repeated.
+const stillBoardNoQuestion = async () => {
+  try {
+    await driver.switchContext('NATIVE_APP');
+    let free = false;
+    try {
+      const question = await (await driver.$(QUESTION)).isDisplayed().catch(() => true);
+      const strip = await (await driver.$(STRIP)).isDisplayed().catch(() => false);
+      free = !question && strip;
+    } finally {
+      await inWeb();
+    }
+    if (!free) return false;
+    return await page(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox') && !document.body.innerText.includes('Unsent words on') && document.getElementById('ask')?.hidden !== false`);
+  } catch {
+    return false;
+  }
+};
+const toHubs = async () => {
+  await pressStrip();
+  // A press taken shows the list in a moment; from the board, it is pressed once more after 3 s.
+  await driver.waitUntil(() => page(`return document.getElementById('home')?.hidden === false`).catch(() => false), {timeout: 3000, interval: 300}).catch(() => {});
+  // iOS only: the lost press is seen there; on Android a lost press stays red.
+  if (isIos && (await stillBoardNoQuestion())) {
+    pressedAgain++;
+    console.log(`strip: the first press was not taken, pressed again (${pressedAgain} so far)`);
+    await pressStrip();
   }
   await onScreen('home');
 };
@@ -104,17 +145,26 @@ const restart = async () => {
 const results = [];
 async function step(name, run) {
   const anew = attachedAnew;
+  const again = pressedAgain;
+  // Said in the note each time a press was lost, with the count of this step, so a frequent loss shows.
+  const lost = () => (pressedAgain > again ? `strip: the first press was not taken, pressed again ${pressedAgain - again} time(s) in this step` : '');
   try {
-    results.push({name, ok: true, note: await run()});
+    const note = await run();
+    const said = [note, lost()].filter(Boolean).join('; ');
+    results.push({name, ok: true, ...(said ? {note: said} : {})});
   } catch (e) {
-    results.push({name, ok: false, note: String(e.message).slice(0, 800)});
+    results.push({name, ok: false, note: [String(e.message).slice(0, 800), lost()].filter(Boolean).join('; ')});
   }
   if (attachedAnew > anew) results.at(-1).attachedAnew = attachedAnew - anew;
   console.log(JSON.stringify(results.at(-1)));
   writeFileSync(`${out}/results.json`, JSON.stringify(results, null, 2));
   await driver.saveScreenshot(`${out}/${name}.png`).catch(() => {});
-  // The next step begins clean, not on what this one left up.
-  if (!results.at(-1).ok) await restart().catch(() => {});
+  // The next step begins clean, not on what this one left up. A web view is not the board: where a
+  // board was reached, the app is waited for on it, so the next step does not stand on its own page.
+  if (!results.at(-1).ok) {
+    await restart().catch(() => {});
+    if (boarded) await onBoard('no board after the restart', 60000).catch(() => {});
+  }
 }
 
 await inWeb();
@@ -217,10 +267,39 @@ await step('01c-the-name-is-the-apps-own-strip-above-the-page', async () => {
     assert.ok(await is(true, top + high), `before typing: ${dumped || (await seen())}`);
     console.log(dumped);
     // While one types: no strip, and the page where the strip was.
-    const [field] = await driver.$$(isIos ? '-ios class chain:**/XCUIElementTypeTextView' : 'android.widget.EditText');
+    const composer = async () => (await driver.$$(isIos ? '-ios class chain:**/XCUIElementTypeTextView' : 'android.widget.EditText'))[0];
+    const keyboard = ms => driver.waitUntil(() => driver.isKeyboardShown(), {timeout: ms}).then(() => true, () => false);
+    // Whether the page's field has the focus, read in the page; the app's own context again after.
+    const hasFocus = async () => {
+      await inWeb();
+      try {
+        return await page(`return document.activeElement?.tagName === 'TEXTAREA'`);
+      } finally {
+        await driver.switchContext('NATIVE_APP');
+      }
+    };
+    const field = await composer();
     assert.ok(field, `no field: ${said}`);
     await field.click();
-    await driver.waitUntil(() => driver.isKeyboardShown(), {timeout: 20000, timeoutMsg: 'no keyboard'});
+    let shown = await keyboard(8000);
+    if (!shown) {
+      // A tap the page did not take leaves the field without the focus: the field is tapped once more.
+      // With the focus, the keyboard is only late, and the wait goes on.
+      const focus = await hasFocus();
+      if (focus) shown = await keyboard(20000);
+      else {
+        await (await composer()).click();
+        shown = await keyboard(20000);
+      }
+      if (!shown) {
+        const now = await hasFocus();
+        assert.fail(focus
+          ? `no keyboard, and the field has the focus (${now}): a finding about the app, not the test`
+          : now
+            ? `no keyboard after a second tap, and the field has the focus now (${now}): a finding about the app, not the test`
+            : `no keyboard after a second tap; the field has no focus (${now}): the tap does not reach it`);
+      }
+    }
     await driver.waitUntil(() => is(false, top), {timeout: 10000}).catch(async () => assert.fail(`the strip stayed with the keyboard up: ${dumped || (await seen())}`));
     await driver.saveScreenshot(`${out}/01c-keyboard-up.png`);
     await inWeb();
@@ -234,7 +313,11 @@ await step('01c-the-name-is-the-apps-own-strip-above-the-page', async () => {
 });
 await step('02-the-hubs-page-may-call-nothing', async () => {
   for (const command of ['hubs', 'open', 'forget', 'start_over', 'plugin:barcode-scanner|scan', 'plugin:event|listen']) {
-    const got = await awaited(`return await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, {id: 'x'}).then(() => 'allowed', e => 'refused: ' + e);`);
+    // Only the hub's own page is asked: the app's page while it connects may call, so it proves nothing.
+    // The page is checked again in the same script that calls, so no navigation falls between.
+    const here = await page('return location.hostname');
+    assert.equal(here, '127.0.0.1', `${command}: not on the hub's page: ${here}`);
+    const got = await awaited(`if (location.hostname !== '127.0.0.1') return "not on the hub's page: " + location.hostname; return await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, {id: 'x'}).then(() => 'allowed', e => 'refused: ' + e);`);
     assert.match(String(got), /^refused/, `${command}: ${got}`);
   }
 });
@@ -354,7 +437,22 @@ await step('06b-the-open-hub-away-waits-and-goes-back-to-the-kept-board', async 
   await onBoard('it did not go back', 90000);
   // The same port: gone back to, not opened anew.
   assert.equal(await page('return location.origin'), origin);
+  // The board's frame is there before its fields are. One that stays away or empty fails here.
+  await until(`return !!document.querySelector('textarea')?.value`, 'no words in the field, or no field');
   assert.equal(await page(`return document.querySelector('textarea').value`), words);
+});
+// No way back here, so no look at the hub either: the page itself is what tells.
+await step('06b2-a-board-that-loads-as-bare-text-goes-to-the-waiting-screen', async () => {
+  const origin = await page('return location.origin');
+  hubs('stop', 'a');
+  try {
+    await page('setTimeout(() => location.reload(), 250)');
+    await until(`return document.getElementById('wait-title')?.textContent === 'demo-a is not answering' && !!document.querySelector('#others li')`, 'no waiting screen');
+  } finally {
+    hubs('start', 'a');
+  }
+  await onBoard('it did not go back', 90000);
+  assert.equal(await page('return location.origin'), origin);
 });
 await step('06c-a-lost-port-reopens-from-the-list', async () => {
   const origin = await page('return location.origin');
@@ -410,13 +508,34 @@ await step('07b-unsent-words-are-asked-about-before-another-hub', async () => {
   await onBoard();
 });
 await step('08-a-removed-phone-is-told', async () => {
-  hubs('remove', 'a', 'e2e');
+  // From the list: a board that is up leaves by itself, which is the next step.
   await toHubs();
+  hubs('remove', 'a', 'e2e');
   await openHub('demo-a');
   await said('does not let this phone in');
 });
+await step('08b-a-phone-removed-with-the-board-open-is-told-on-the-apps-page', async () => {
+  if (await page(`return document.getElementById('wait')?.hidden === false`)) {
+    // The list is drawn anew a moment after its screen is up, and that hides the pairing form.
+    await page(`document.getElementById('list').replaceChildren(); document.getElementById('cancel-wait').click()`);
+    await until(`return document.getElementById('home')?.hidden === false && !!document.querySelector('#list li')`, 'the list never came');
+  } else await toHubs();
+  await pair('a');
+  hubs('remove', 'a', 'e2e');
+  const since = Date.now();
+  // Nothing is pressed.
+  await onScreen('wait');
+  await said('does not let this phone in');
+  const took = Date.now() - since;
+  await picture('refused');
+  // It keeps trying, and stays there while it is refused.
+  await sleep(5000);
+  await onScreen('wait');
+  await said('does not let this phone in');
+  return `told after ${took} ms`;
+});
 await step('09-a-lost-port-comes-back-after-the-background', async () => {
-  // Step 08 left the app waiting for the hub that refused it.
+  // Step 08b left the app waiting for the hub that refused it.
   if (await page(`return document.getElementById('wait')?.hidden === false`)) {
     await click('#cancel-wait');
     await onScreen('home');
@@ -448,13 +567,16 @@ await step('10-forget-drops-the-connection-and-the-cookie', async () => {
 await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
   // Hub a paired again through a relay that can hold its answers back.
   let held = 0;
+  // When each connection began and its end reached the phone: one begun after the removal, a refusal.
+  const ended = [];
   const relay = net.createServer(phone => {
     const hub = net.connect(17720, '127.0.0.1');
+    const began = Date.now();
     const later = act => setTimeout(act, held);
     phone.on('data', data => hub.write(data));
     phone.on('end', () => hub.end());
     hub.on('data', data => later(() => phone.write(data)));
-    hub.on('end', () => later(() => phone.end()));
+    hub.on('end', () => later(() => (ended.push({began, at: Date.now()}), phone.end())));
     for (const socket of [phone, hub]) socket.on('error', () => (phone.destroy(), hub.destroy()));
   });
   await new Promise(done => relay.listen(17730, '127.0.0.1', done));
@@ -464,12 +586,13 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
     await pair('a', link => link.replace(/(:|%3A)17720/, '$117730'));
     await toHubs();
     await sleep(2000);
-    // Two answers to wait for, so twice this until the refusal is heard.
-    held = 4500;
+    // A refusal is believed after four, each two held answers, with half a second between.
+    held = 2000;
+    const believed = 4 * 2 * held + 3 * 500;
     hubs('remove', 'a', 'e2e');
     const since = Date.now();
-    // Two held answers: from then on the refusal may be heard, and a press tries nothing.
-    const late = () => Date.now() - since >= 2 * held;
+    // From then on the refusal may be believed, and a press tries nothing.
+    const late = () => Date.now() - since >= believed;
     const tooLate = found => `the test was late: ${Date.now() - since} ms after the way back, the refusal may have come before the strip was pressed${found}`;
     const early = () => assert.ok(!late(), tooLate(''));
     // The press answers first, the navigation begins 250 ms later: a driver command that sees it
@@ -492,7 +615,26 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
       early();
       // A page that did not say is asked about.
       const go = await driver.$(isIos ? button('== "Go"') : 'android=new UiSelector().textMatches("(?i)go")');
-      if (await go.waitForDisplayed({timeout: 2000}).catch(() => false)) await go.click();
+      // Once the list is there, no question is waited for: the look ends then, not after 2 s.
+      const listShown = async () => {
+        await inWeb();
+        try {
+          return await page(`return document.getElementById('home')?.hidden === false`).catch(() => false);
+        } finally {
+          await driver.switchContext('NATIVE_APP');
+        }
+      };
+      const deadline = Date.now() + 2000;
+      let asked = false;
+      for (;;) {
+        if (await go.isDisplayed().catch(() => false)) {
+          asked = true;
+          break;
+        }
+        if (Date.now() >= deadline || (await listShown())) break;
+        await sleep(200);
+      }
+      if (asked) await go.click();
     } finally {
       await inWeb();
     }
@@ -502,9 +644,12 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
     if (await page(`return document.getElementById('ask')?.hidden === false`)) await click('#switch');
     await onBoard();
     const took = Date.now() - since;
-    assert.ok(took < 8000, `hub b was not up before the refusal came: ${took} ms`);
+    assert.ok(took < believed, `hub b was not up before the refusal came: ${took} ms`);
     const origin = await page('return location.origin');
-    await sleep(12000);
+    await sleep(believed - took + 8000);
+    // The proof that there was a late refusal at all: four ends, the last with hub b's board up.
+    const refusals = ended.filter(e => e.began >= since).map(e => e.at - since);
+    assert.ok(refusals.length >= 4 && refusals.at(-1) > took, `no late refusal: ends after ${refusals.join(' ')} ms, hub b up after ${took} ms`);
     assert.equal(await page('return location.origin'), origin);
     assert.ok(await page(`return document.body.innerText.includes('Inbox')`), 'the board of hub b is gone');
     await driver.switchContext('NATIVE_APP');
@@ -513,7 +658,7 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
     } finally {
       await inWeb();
     }
-    return `hub b up after ${took} ms`;
+    return `hub b up after ${took} ms, refusals after ${refusals.join(' ')} ms`;
   } finally {
     held = 0;
     relay.close();

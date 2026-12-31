@@ -3,6 +3,8 @@ requests are yours to keep.
 
 - A low-level question never goes to the person: decide it from the rules and the code. Unsure,
   ask the coordinator.
+- A goal you think of is not yours to open: bring it to the coordinator, which proposes it to
+  the person. A new goal gets a lead of its own, not you.
 - How the repository's own tools, practice and speed improve is yours to decide.
 - An analysis changes nothing in what it reads. It ends in a report with the evidence and the
   proposals, each with its gain and its cost.

@@ -658,6 +658,17 @@
                 "null"
               ]
             },
+            "builds": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Builds"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The one option that is a yes to work, and to which issues (#3172).\n`State::refuses_builds` says which the hub takes. Read now, written once every host\nreads it."
+            },
             "cause": {
               "description": "Set on a host's escalation (#567): the stall only a person can clear, `<cause>@<host>`.\nOne open ask per cause; the host withdraws it when the cause clears.",
               "type": [
@@ -1006,6 +1017,13 @@
         "BlockerRaised": {
           "additionalProperties": false,
           "properties": {
+            "agent": {
+              "description": "The agent a lead keeps at rest on purpose (#2576), on an event with no task. Readers only\nfor now: no writer sets it until the hub and every host read it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "owner": {
               "description": "Who or what has to act: an agent, a resource, an ask.",
               "type": [
@@ -1082,6 +1100,28 @@
           "required": [
             "boot_id",
             "ticks"
+          ],
+          "type": "object"
+        },
+        "Builds": {
+          "additionalProperties": false,
+          "description": "Work the operator is asked for: `option`, alone or with a note behind it, agrees to each of\n`issues`. It approves nothing.",
+          "properties": {
+            "issues": {
+              "description": "Each `owner/repo#n`.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "option": {
+              "description": "The text of one of the card's options.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "option",
+            "issues"
           ],
           "type": "object"
         },
@@ -2028,6 +2068,13 @@
         "HeavyJob": {
           "additionalProperties": false,
           "properties": {
+            "agent": {
+              "description": "The agent it is of, by the marks of its process: nobody else is charged for it (#3066).\nAbsent: not told, and it is whoever's tree `cwd` is in. Read only until every host and the\nhub read it; no writer sets it yet.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cwd": {
               "type": [
                 "string",
@@ -3265,7 +3312,7 @@
               ]
             },
             "confirmed": {
-              "description": "Written by the host alone, with `started`: its scan found the leader alive at that start\nand, where its environment reads, carrying the job mark of `agent` (#483). Readers only\nuntil every host runs this; no writer sets it yet.",
+              "description": "Written by the host alone, with `started`: its scan found the leader alive at that start\nand, where its environment reads, carrying the job mark of `agent` (#483). Until\nthen the record gives its agent neither the group nor the session.",
               "type": "boolean"
             },
             "host": {
@@ -3278,7 +3325,7 @@
               "type": "integer"
             },
             "sid": {
-              "description": "The session the job started in (Linux `/proc/<pid>/stat`): its processes stay its\nagent's once the leader exits or they leave the group, even when their environment is\nunreadable (#470).",
+              "description": "The session the job started in (Linux `/proc/<pid>/stat`, macOS `getsid`): its processes stay its\nagent's once the leader exits or they leave the group, even when their environment is\nunreadable (#470).",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -3869,6 +3916,13 @@
           "additionalProperties": false,
           "description": "A process holds (`resource.taken`) or queues for (`resource.waiting`) a resource on its host:\na lock the host reads.",
           "properties": {
+            "agent": {
+              "description": "The agent it is of, by the marks of its process: nobody else is charged for it (#3066).\nAbsent: not told, and it is whoever's tree `cwd` is in. Read only until every host and the\nhub read it; no writer sets it yet.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cwd": {
               "type": [
                 "string",
@@ -8246,6 +8300,31 @@
           ],
           "type": "string"
         },
+        "Agreed": {
+          "description": "The operator's yes to one issue.",
+          "properties": {
+            "ask": {
+              "description": "The card, by its `ask.raised` id.",
+              "type": "string"
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "note": {
+              "description": "What they wrote behind the option.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "ask",
+            "at"
+          ],
+          "type": "object"
+        },
         "Answer": {
           "properties": {
             "commit": {
@@ -8472,6 +8551,17 @@
                 "string",
                 "null"
               ]
+            },
+            "builds": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Builds"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`ask.raised`'s `builds` (#3172)."
             },
             "by": {
               "type": "string"
@@ -8884,6 +8974,13 @@
         },
         "Blocker": {
           "properties": {
+            "agent": {
+              "description": "The agent somebody above it keeps at rest on purpose (#2576): `State::kept`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "by": {
               "type": "string"
             },
@@ -9042,6 +9139,28 @@
               "type": "object"
             }
           ]
+        },
+        "Builds": {
+          "additionalProperties": false,
+          "description": "Work the operator is asked for: `option`, alone or with a note behind it, agrees to each of\n`issues`. It approves nothing.",
+          "properties": {
+            "issues": {
+              "description": "Each `owner/repo#n`.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "option": {
+              "description": "The text of one of the card's options.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "option",
+            "issues"
+          ],
+          "type": "object"
         },
         "Changed": {
           "properties": {
@@ -9930,7 +10049,7 @@
               "type": "object"
             },
             {
-              "description": "The coordinator found nothing to do, and said so.",
+              "description": "The coordinator reported on it, once: the first report stands.",
               "properties": {
                 "at": {
                   "format": "date-time",
@@ -10001,6 +10120,14 @@
             },
             "text": {
               "type": "string"
+            },
+            "waits_since": {
+              "description": "Since when a board task with agents is kept for its report alone: its tell is gone and\nits work at rest (#2884). It takes no more agents or tasks and no list shows it.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -10499,6 +10626,13 @@
         "HeavyJob": {
           "additionalProperties": false,
           "properties": {
+            "agent": {
+              "description": "The agent it is of, by the marks of its process: nobody else is charged for it (#3066).\nAbsent: not told, and it is whoever's tree `cwd` is in. Read only until every host and the\nhub read it; no writer sets it yet.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cwd": {
               "type": [
                 "string",
@@ -10594,6 +10728,13 @@
         },
         "Hold": {
           "properties": {
+            "agent": {
+              "description": "Whose it is, when its host said so (#3066); `State::charges` reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cwd": {
               "type": [
                 "string",
@@ -17854,6 +17995,13 @@
           "additionalProperties": {
             "$ref": "#/$defs/Agent"
           },
+          "type": "object"
+        },
+        "agreed": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Agreed"
+          },
+          "description": "The issues the operator said yes to on a card with `builds`, by `owner/repo#n` (#3172).\nKept while the work goes on, so it outlives the card.",
           "type": "object"
         },
         "answers": {

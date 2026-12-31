@@ -30,7 +30,9 @@ export type Gone = {to?: string | null; finished?: boolean};
 /** `holder`: who has the answer now, the asker or the lead or root it was handed on to (#1350). */
 /** `send_back`: the hub offers to send it back, to who then decides (#2881); `goal` and `rules`
  *  (the project with a Rules screen) are its links. An older hub sends none of the three. */
-export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null; send_back?: string | null; goal?: {id: string; text: string} | null; rules?: string | null};
+export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null; send_back?: string | null; goal?: {id: string; text: string} | null; rules?: string | null;
+  /** Not from the hub's board: the page's copy of a card an open change keeps (#3114). */
+  isKept?: true};
 
 /** Why the operator is asked (#1741): the rule and the sentence, or `null` with neither. */
 export function whyYou({rule, why}: Ask): {rule?: string; why?: string} | null {

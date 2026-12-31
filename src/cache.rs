@@ -217,6 +217,23 @@ pub(crate) async fn remove_unused_with(
     dir: &Path,
     probe: impl AsyncFn(&Path) -> Result<crate::scan::Probe, String>,
 ) -> Result<Option<Freed>, String> {
+    remove_unused_while(dir, probe, |_| Ok(())).await
+}
+
+/// Where `remove_unused_while` moves `dir` before it deletes it: what is left of a removal that
+/// failed half way, or that a crash cut, lies there.
+pub(crate) fn aside(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_str()?;
+    Some(dir.with_file_name(format!(".{name}.agent-fleet-removing")))
+}
+
+/// `remove_unused_with` that also asks `still` after each probe whether the dir may go: once under
+/// its name, and once moved aside, when nothing new can reach it by that name.
+pub(crate) async fn remove_unused_while(
+    dir: &Path,
+    probe: impl AsyncFn(&Path) -> Result<crate::scan::Probe, String>,
+    still: impl Fn(&Path) -> Result<(), String>,
+) -> Result<Option<Freed>, String> {
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -239,11 +256,7 @@ pub(crate) async fn remove_unused_with(
             dir.display()
         ));
     }
-    let Some(name) = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|_| plain_path(dir))
-    else {
+    let Some(aside) = aside(dir).filter(|_| plain_path(dir)) else {
         return Err(format!("{} is not plain ASCII", dir.display()));
     };
     let sizes = crate::tmpdir::sizes(dir);
@@ -252,8 +265,9 @@ pub(crate) async fn remove_unused_with(
     if !first.holders.is_empty() {
         return Ok(None);
     }
-    // ponytail: a crash between the move and the removal leaves the dot-dir; nothing names it.
-    let aside = dir.with_file_name(format!(".{name}.agent-fleet-removing"));
+    still(dir)?;
+    // ponytail: a crash between the move and the removal leaves the dot-dir. Only the /tmp pass
+    // names it (`sweep::gone`), and no later sweep of `/tmp` takes it.
     match std::fs::rename(dir, &aside) {
         Ok(()) => {}
         // A concurrent retire or doctor removed it between the stat and the move: done.
@@ -276,7 +290,8 @@ pub(crate) async fn remove_unused_with(
             )
         })
     };
-    match probe(&aside).await {
+    let second = probe(&aside).await;
+    match second.and_then(|p| still(&aside).map(|()| p)) {
         Ok(second) if second.holders.is_empty() => {
             let mut unseen = first.unseen;
             unseen.extend(second.unseen);

@@ -9,8 +9,9 @@ use std::process::Command;
 use chrono::{DateTime, Utc};
 
 use super::tools::{
-    launchd_units, lsof_cwd, lsof_stdin, output, output_within, parse_lstart, parse_pmset,
-    parse_ps, parse_swapusage, parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
+    launchd_domain_pids, launchd_pids, launchd_units, lsof_cwd, lsof_stdin, output, output_within,
+    parse_lstart, parse_pmset, parse_ps, parse_swapusage, parse_vm_stat, pressure_is_high, ps_argv,
+    ps_argvs,
 };
 use super::{BootStart, Facts, Glance, Held, Memory, Proc, Services};
 
@@ -119,6 +120,12 @@ pub fn processes() -> HashMap<u32, Proc> {
             p.service = Some(unit);
         }
     }
+    // `ps` has no session here. One that cannot be told is none.
+    for (&pid, p) in &mut all {
+        // SAFETY: getsid only looks the number up.
+        let sid = unsafe { libc::getsid(pid as i32) };
+        p.sid = u32::try_from(sid).ok().filter(|&s| s > 0);
+    }
     all
 }
 
@@ -141,8 +148,8 @@ pub fn started_beside_files(pid: u32) -> Option<DateTime<Utc>> {
     started_exact(pid)
 }
 
-/// Only for a process of the same user: `ps` may read any.
-pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
+/// What the kernel says of `pid`. Only for a process of the same user: `ps` may read any.
+fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     // SAFETY: `proc_pidinfo` writes at most `want` bytes into `info`, plain integers.
     unsafe {
         let mut info: libc::proc_bsdinfo = std::mem::zeroed();
@@ -154,14 +161,17 @@ pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
             &mut info as *mut _ as *mut libc::c_void,
             want,
         );
-        if got != want {
-            return None;
-        }
-        DateTime::from_timestamp(
-            info.pbi_start_tvsec as i64,
-            (info.pbi_start_tvusec as u32).saturating_mul(1_000),
-        )
+        (got == want).then_some(info)
     }
+}
+
+/// Only for a process of the same user, as [`bsd_info`].
+pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
+    let info = bsd_info(pid)?;
+    DateTime::from_timestamp(
+        info.pbi_start_tvsec as i64,
+        (info.pbi_start_tvusec as u32).saturating_mul(1_000),
+    )
 }
 
 pub fn memory_pressed() -> bool {
@@ -177,8 +187,27 @@ pub fn boot_start(_: u32) -> Option<BootStart> {
     None
 }
 
-pub fn glance(_: u32) -> Option<Glance> {
-    None
+/// The name is argv[0]'s, as `ps` gives it: the kernel's own is that of the file behind a link,
+/// and Claude Code's is called by its version.
+pub fn glance(pid: u32) -> Option<Glance> {
+    let info = bsd_info(pid)?;
+    let zombie = info.pbi_status == libc::SZOMB;
+    // One that has exited has no arguments left.
+    let name = match args_and_environ(pid) {
+        Some((argc, rest)) if argc > 0 => {
+            let argv0 = rest.split(|&b| b == 0).next()?;
+            let argv0 = String::from_utf8_lossy(argv0);
+            let base = argv0.rsplit('/').next()?;
+            base.trim_start_matches('-').to_string()
+        }
+        _ if zombie => String::new(),
+        _ => return None,
+    };
+    Some(Glance {
+        name,
+        zombie,
+        ppid: info.pbi_ppid,
+    })
 }
 
 pub fn argv(pid: u32) -> Vec<String> {
@@ -215,6 +244,39 @@ pub fn owner(_: u32) -> Option<u32> {
     None
 }
 
+/// Those of the system's own programs, `/bin/sh` among them, and only with System Integrity
+/// Protection on: what `environ` gives is then empty.
+pub fn hides_environments() -> bool {
+    true
+}
+
+/// `PROC_FLAG_CONTROLT` of `sys/proc_info.h`: it has a controlling terminal.
+const CONTROLT: u32 = 0x80;
+
+/// Only for a process of the same user, as [`bsd_info`].
+pub fn has_terminal(pid: u32) -> Option<bool> {
+    let info = bsd_info(pid)?;
+    Some(info.pbi_flags & CONTROLT != 0 || !matches!(info.e_tdev, 0 | u32::MAX))
+}
+
+pub fn on_terminal(pid: u32) -> Option<bool> {
+    has_terminal(pid)
+}
+
+/// launchd keeps its jobs by domain, and `list` shows those of one.
+pub fn service_pids() -> Option<HashSet<u32>> {
+    let mut all = launchd_pids(&output("launchctl", &["list"])?);
+    // SAFETY: getuid has no precondition and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    for domain in [format!("gui/{uid}"), format!("user/{uid}"), "system".into()] {
+        all.extend(launchd_domain_pids(&output(
+            "launchctl",
+            &["print", &domain],
+        )?)?);
+    }
+    Some(all)
+}
+
 pub(crate) fn listening(_: u32) -> Option<Vec<super::Listening>> {
     None
 }
@@ -223,9 +285,9 @@ pub(crate) fn mount_namespace(_: u32) -> Option<String> {
     None
 }
 
-/// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
-/// `argc` argv strings, then the environment to the blob's end.
-pub fn environ(pid: u32) -> Option<Vec<u8>> {
+/// `kern.procargs2` of `pid`: `argc`, the exec path (NUL padded), the `argc` argv strings, then
+/// the environment to the blob's end. Gives `argc` and what stands after the path.
+fn args_and_environ(pid: u32) -> Option<(usize, Vec<u8>)> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
     let mut size = 0usize;
     // SAFETY: sysctl with a null oldp only sizes the buffer; the second call fills it.
@@ -263,6 +325,12 @@ pub fn environ(pid: u32) -> Option<Vec<u8>> {
     while rest.first() == Some(&0) {
         rest = &rest[1..];
     }
+    Some((argc, rest.to_vec()))
+}
+
+pub fn environ(pid: u32) -> Option<Vec<u8>> {
+    let (argc, all) = args_and_environ(pid)?;
+    let mut rest = &all[..];
     for _ in 0..argc {
         let e = rest.iter().position(|&b| b == 0)? + 1;
         rest = &rest[e..];
@@ -511,5 +579,91 @@ mod tests {
     fn a_base_priority_is_read_only_of_a_process_that_is_there() {
         assert!(super::base_priority(std::process::id()).is_some());
         assert_eq!(super::base_priority(u32::MAX), None);
+    }
+
+    /// #3083: the kernel's flag by itself, as `has_terminal` has a second proof beside it.
+    #[test]
+    fn the_flag_of_a_terminal_is_set_only_on_a_process_that_has_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let mut on = std::process::Command::new("/usr/bin/script")
+            .args(["-q", "/dev/null", "/bin/sh", "-c"])
+            .args(["echo $$ > \"$0\"; sleep 60; :".as_ref(), file.as_os_str()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut off = std::process::Command::new("/usr/bin/perl");
+        off.args(["-MPOSIX", "-e", "POSIX::setsid(); sleep 60"]);
+        let mut off = off.spawn().unwrap();
+        let flag = |pid: u32| super::bsd_info(pid).map(|i| i.pbi_flags & super::CONTROLT != 0);
+        // SAFETY: getsid only looks the number up.
+        let own = |pid: u32| unsafe { libc::getsid(pid as i32) } == pid as i32;
+        let shell = (0..3000).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let said = std::fs::read_to_string(&file).ok()?;
+            let pid = said.strip_suffix('\n')?.parse::<u32>().ok()?;
+            own(off.id()).then_some(pid)
+        });
+        let got = shell.map(|pid| (flag(pid), flag(off.id())));
+        if let Some(pid) = shell {
+            // SAFETY: the shell started above, the leader of a session of its own.
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        }
+        for child in [&mut on, &mut off] {
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+        assert_eq!(
+            got,
+            Some((Some(true), Some(false))),
+            "on a terminal, without one"
+        );
+    }
+
+    /// #3083: a job of launchd is told from one of an agent by launchd's own word, so that word
+    /// has to name every one. Only on GitHub's Mac: it adds a job, and removes that one.
+    #[test]
+    fn launchd_names_every_job_it_runs() {
+        if std::env::var_os("GITHUB_ACTIONS").is_none() {
+            return;
+        }
+        let label = format!("test.fleet-3083.{}", std::process::id());
+        let ctl = |args: &[&str]| super::output("launchctl", args);
+        ctl(&["submit", "-l", &label, "--", "/bin/sh", "-c", "sleep 60; :"]).unwrap();
+        let ours = || {
+            let list = ctl(&["list"])?;
+            let row = list.lines().find(|l| l.ends_with(&label))?;
+            row.split('\t').next()?.parse::<u32>().ok()
+        };
+        let began = std::time::Instant::now();
+        let pid = loop {
+            match ours() {
+                Some(pid) => break Some(pid),
+                None if began.elapsed().as_secs() > 60 => break None,
+                None => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        };
+        // Before the list, so that one started in between is not missed.
+        let all = super::processes();
+        let named = super::service_pids();
+        ctl(&["remove", &label]);
+        let named = named.expect("each domain of launchd answers");
+        assert!(named.contains(&pid.expect("the job runs")));
+        // The system's own programs under pid 1: nobody else starts them. The services inside
+        // an app or a framework (`.xpc`), and an app's extensions (`.appex`: widgets, intents,
+        // voices), are named to that app alone.
+        let missing: Vec<_> = (all.iter())
+            .filter(|(pid, p)| p.ppid == 1 && !p.zombie && !named.contains(pid))
+            .filter(|(pid, _)| super::bsd_info(**pid).is_some())
+            .filter_map(|(pid, _)| super::program_path(*pid))
+            .filter(|p| p.starts_with("/System") || p.starts_with("/usr/libexec"))
+            .filter(|p| {
+                ![".xpc/", ".appex/"]
+                    .iter()
+                    .any(|s| p.to_string_lossy().contains(s))
+            })
+            .collect();
+        assert!(missing.is_empty(), "not named: {missing:?}");
     }
 }

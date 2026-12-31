@@ -383,7 +383,7 @@ pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Caus
     {
         return Cause::simple(StuckCause::Permission, "a permission or trust prompt waits");
     }
-    if let Some((detail, _, _)) = crate::doctor::resource_wait(s, a) {
+    if let Some((detail, _, _)) = crate::doctor::resource_wait(s, id, a) {
         return Cause {
             kind: StuckCause::Resource,
             detail,
@@ -766,7 +766,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             if told {
                 None
             } else {
-                let (_, since, eta) = crate::doctor::resource_wait(s, a)?;
+                let (_, since, eta) = crate::doctor::resource_wait(s, id, a)?;
                 // the wait is overdue once it beats 2× the holder's stated ETA or 60 min
                 let waited = now - since;
                 if waited > Duration::minutes(60) || eta.is_some_and(|e| waited > e * 2) {
@@ -2866,9 +2866,131 @@ pub(crate) mod tests {
             panic!("one line for each refused lead, none for the rung one: {said:?}");
         };
         assert_eq!(unspawned, bare);
-        assert_eq!(no_record, "it has no spawn record");
+        let way = "it has no spawn record; its lead, the coordinator or a person gives it one with `agent-fleet take-in ";
+        assert!(no_record.starts_with(way), "{no_record}");
         assert_eq!(lead, "agent:h/s/a");
         assert!(why.contains("no profile \"gone\""), "{why}");
+    }
+
+    /// #3075: a lead somebody started by hand, past its limit, is only a line of `doctor`. Once it
+    /// is taken in it is rung, for a handover it may do itself, and that line is gone.
+    #[tokio::test]
+    async fn a_taken_in_lead_past_its_limit_is_rung_and_doctor_says_nothing_of_it() {
+        for linked in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            std::fs::write(co.join(".agent-fleet/b.md"), "go").unwrap();
+            // Its profile's fallback asks a person less: a handover to that one is a person's.
+            let file = co.join(".agent-fleet/fleet.toml");
+            let own = std::fs::read_to_string(&file).unwrap();
+            let free = "[profiles.free]\nkind = \"claude\"\nprefix = \"f-\"\nargs = [\"--dangerously-skip-permissions\"]\n";
+            let toml = own.replace(
+                "[profiles.sonnet]",
+                &format!("{free}[profiles.sonnet]\nfallback = \"free\""),
+            );
+            std::fs::write(&file, toml).unwrap();
+            let tree = dir.path().join("tree");
+            let git = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&co)
+                .args(["worktree", "add", "-q", "-b", "work"])
+                .arg(&tree)
+                .status();
+            assert!(git.unwrap().success());
+            let tree = crate::scan::real(tree.to_str().unwrap());
+            let machine = dir.path().join("machine");
+            std::fs::create_dir(&machine).unwrap();
+            let repos = format!("[repos]\n\"o/r\" = {:?}\n", co.display().to_string());
+            std::fs::write(machine.join("fleet.toml"), repos).unwrap();
+            let (mut host, _stub) = run(dir.path(), &[]).await;
+            Arc::get_mut(&mut host).unwrap().cfg.config_dir = Some(machine.clone());
+
+            let (lead, hand) = ("agent:h/s/top", "agent:h/s/hand");
+            let mut s = State::default();
+            let fold = |s: &mut State, body| {
+                let by = crate::event::Actor {
+                    kind: crate::event::ActorKind::Agent,
+                    id: lead.into(),
+                };
+                let e = Envelope::new(by, "p", body).into_event();
+                assert_eq!(s.refuses_adoption(&e), None);
+                s.apply(&e);
+            };
+            for (agent, over) in [(lead, None), (hand, Some(lead))] {
+                let up = Known::AgentUp(crate::event::AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some(format!("w:{agent}")),
+                });
+                fold(&mut s, up);
+                let role = Known::AgentRole(crate::event::AgentRole {
+                    agent: agent.into(),
+                    level: Some(crate::event::Level::DomainLead),
+                    lead: over.map(str::to_string),
+                    domain: None,
+                });
+                fold(&mut s, role);
+            }
+            let size = crate::state::ContextSize {
+                tokens: 600_000,
+                session: Some("cs".into()),
+                at: Utc::now(),
+            };
+            s.context.insert(hand.into(), size);
+            let rung = || -> Vec<_> {
+                let msgs = crate::spawn::tests::msgs(&host).into_iter();
+                msgs.filter(|m| m.kind == "ROTATE").collect()
+            };
+            let refused = |s: &State| {
+                crate::rotate::refused_rotations(s, "h", dir.path(), &machine, Utc::now())
+            };
+
+            stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+            assert!(rung().is_empty(), "{:?}", rung());
+            let said = refused(&s);
+            assert!(
+                matches!(said.as_slice(), [(who, _)] if who == hand),
+                "{said:?}"
+            );
+
+            let adopted = Known::AgentAdopted(crate::event::AgentAdopted {
+                agent: hand.into(),
+                repo: "o/r".into(),
+                profile: "sonnet".into(),
+                worktree: linked.then(|| tree.clone()),
+                branch: linked.then(|| "work".into()),
+                lead: None,
+            });
+            fold(&mut s, adopted);
+            assert!(s.adopted(hand));
+            stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+            let rung = rung();
+            let [ask] = rung.as_slice() else {
+                panic!("one ring: {rung:?}");
+            };
+            assert_eq!(ask.to, hand);
+            let own = "agent-fleet handoff hand --to sonnet ";
+            assert!(ask.text.contains(own), "{}", ask.text);
+            assert_eq!(refused(&s), []);
+
+            // What that command asks for, and what the profile's fallback would need.
+            let checkouts = [("o/r".to_string(), co.clone())].into();
+            let here = crate::handoff::Here {
+                host: "h",
+                session: "s",
+                checkouts: &checkouts,
+                config_dir: Some(&machine),
+            };
+            let sp = s.spawn_of(hand).unwrap();
+            let asked = here.request(&s, sp, "sonnet", "", "").unwrap();
+            assert_eq!(asked.in_place, !linked);
+            assert_eq!(asked.worktree, linked.then(|| tree.clone()));
+            assert_eq!(asked.branch, if linked { "work" } else { "hand" });
+            let free = here.request(&s, sp, "free", "", "").unwrap_err();
+            assert!(free.to_string().contains("only a person"), "{free:#}");
+        }
     }
 
     #[tokio::test]
@@ -4493,6 +4615,7 @@ profile = "work"
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:p/1".into()),
                 what: "ships with the next release".into(),
                 owner: None,
@@ -4553,6 +4676,7 @@ profile = "work"
                 host: "h".into(),
                 resource: "sim".into(),
                 holder: Some(crate::state::Hold {
+                    agent: None,
                     pid: 1,
                     started: None,
                     cwd: Some("/w/other".into()),
@@ -4560,6 +4684,7 @@ profile = "work"
                     since: now - Duration::minutes(30),
                 }),
                 waiting: vec![crate::state::Hold {
+                    agent: None,
                     pid: 2,
                     started: None,
                     cwd: Some("/w/a".into()),
@@ -4996,6 +5121,7 @@ profile = "work"
                         host: "h".into(),
                         resource: "sim".into(),
                         holder: Some(crate::state::Hold {
+                            agent: None,
                             pid: 9,
                             started: None,
                             cwd: Some("/w/a".into()),
@@ -5005,7 +5131,10 @@ profile = "work"
                         waiting: vec![],
                     },
                 );
-                assert!(crate::doctor::resource_wait(&s, &s.agents["agent:h/s/a"]).is_some());
+                assert!(
+                    crate::doctor::resource_wait(&s, "agent:h/s/a", &s.agents["agent:h/s/a"])
+                        .is_some()
+                );
             }
             stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
             let kinds: Vec<String> = msgs(&host).into_iter().map(|m| m.kind).collect();
@@ -5642,6 +5771,7 @@ profile = "work"
                 host: "h".into(),
                 resource: "sim".into(),
                 holder: Some(crate::state::Hold {
+                    agent: None,
                     pid: 9,
                     started: None,
                     cwd: Some("/w/b".into()),
@@ -5649,6 +5779,7 @@ profile = "work"
                     since: now,
                 }),
                 waiting: vec![crate::state::Hold {
+                    agent: None,
                     pid: 11,
                     started: None,
                     cwd: Some("/w/a".into()),

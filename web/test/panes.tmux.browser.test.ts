@@ -2,18 +2,28 @@
 // default one), and a real browser. Skipped without `AGENT_FLEET_BIN`, a built `agent-fleet`.
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
-import {chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {connect, createServer} from 'node:net';
 import type {AddressInfo, Socket} from 'node:net';
 import {hostname, tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {chromium} from 'playwright';
+import {chromium, type Page} from 'playwright';
 
 const bin = process.env.AGENT_FLEET_BIN;
-const instance = `web${process.pid}`;
+const instance = `w${process.pid}`;
 const socket = `agent-fleet-${instance}`;
-const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socket, '-f', '/dev/null', ...args], {encoding: 'utf8'}).trim();
+/** The test's own folder, with the server's socket in it: a server that a stopped run leaves in an agent's
+ * scratch can be ended by that agent (#3082). */
+let room = '';
+const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socket, '-f', '/dev/null', ...args], {encoding: 'utf8', env: {...process.env, TMUX_TMPDIR: room}}).trim();
+
+/** A new folder for `room`: in the temp folder, or in `/tmp` where the socket's path would be too long for a Mac. */
+function newRoom() {
+  const temp = realpathSync(tmpdir());
+  const fits = Buffer.byteLength(join(temp, 'pt-XXXXXX', `tmux-${process.getuid!()}`, socket)) <= 103;
+  return mkdtempSync(join(fits ? temp : '/tmp', 'pt-'));
+}
 
 /** A `bash` named `claude`, so the process tree shows an agent. At its start, and again when `$2` appears,
  * it asks its terminal what a real program may ask, and for mouse and focus reports. It writes what it
@@ -35,16 +45,17 @@ const freePort = () =>
     });
   });
 
-async function until(what: string, done: () => boolean | Promise<boolean>) {
+/** Waits until `done`; `what` may be told when it is not, as the failure is said then. */
+async function until(what: string | (() => string | Promise<string>), done: () => boolean | Promise<boolean>) {
   for (const end = Date.now() + 15000; Date.now() < end; await new Promise(next => setTimeout(next, 50))) if (await done()) return;
-  assert.fail(`never: ${what}`);
+  assert.fail(`never: ${typeof what === 'string' ? what : await what()}`);
 }
 
-type Pane = {port: number; base: string; dir: string; got: string; pane: string; leadPane: string; leadGot: string; read: () => string; leadRead: () => string; answers: string; leadAnswers: string};
+type Pane = {port: number; base: string; dir: string; got: string; pane: string; leadPane: string; leadGot: string; read: () => string; leadRead: () => string; answers: string; leadAnswers: string; restart: () => Promise<void>; replace: () => Promise<void>};
 
 /** A hub of its own on a tmux server of its own, with a coordinator and a lead that write down what they read. */
 async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'panes-tmux-'));
+  const dir = (room = newRoom());
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const got = join(dir, 'got');
@@ -73,11 +84,21 @@ async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {
 
     // The message field is off on a computer unless the fleet sets it (#2093).
     if (hasField) writeFileSync(join(dir, 'fleet.toml'), '[hub]\npane_message_field = true\n');
-    hub = spawn(bin!, ['--instance', instance, '--token-file', join(dir, 'token'), 'hub', '--listen', `127.0.0.1:${port}`], {
-      env: {PATH: process.env.PATH, HOME: dir, AGENT_FLEET_HOME: join(dir, 'fleet'), AGENT_FLEET_CONFIG_DIR: dir},
-      stdio: 'ignore',
-    });
-    await until('the hub answers', () => fetch(`${base}/board`, {headers: {authorization: 'Bearer good'}}).then(r => r.ok, () => false));
+    const start = () => {
+      hub = spawn(bin!, ['--instance', instance, '--token-file', join(dir, 'token'), 'hub', '--listen', `127.0.0.1:${port}`], {
+        env: {PATH: process.env.PATH, HOME: dir, AGENT_FLEET_HOME: join(dir, 'fleet'), AGENT_FLEET_CONFIG_DIR: dir, TMUX_TMPDIR: dir},
+        stdio: 'ignore',
+      });
+      return until('the hub answers', () => fetch(`${base}/board`, {headers: {authorization: 'Bearer good'}}).then(r => r.ok, () => false));
+    };
+    await start();
+    /** Ends in order, as by its service, and the next one on the same log. */
+    const restart = async () => {
+      const ended = new Promise(done => hub!.once('exit', done));
+      hub!.kill('SIGTERM');
+      await ended;
+      await start();
+    };
     const host = hostname();
     const agent = `agent:${host}/s/coordinator`;
     const post = async (n: number, kind: string, id: string, type: string, data: object) => {
@@ -91,7 +112,12 @@ async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {
     await post(2, 'host', `host:${host}`, 'agent.up', {agent: lead, host, kind: 'claude', state: 'idle', pane: leadPane});
     await post(3, 'agent', lead, 'agent.role', {agent: lead, level: 'domain-lead'});
 
-    await run({port, base, dir, got, pane, leadPane, leadGot, read, leadRead, answers, leadAnswers});
+    /** Another agent under the coordinator's name, in its pane. */
+    const replace = async () => {
+      await post(4, 'host', `host:${host}`, 'agent.down', {agent});
+      await post(5, 'host', `host:${host}`, 'agent.up', {agent, host, kind: 'claude', state: 'idle', pane});
+    };
+    await run({port, base, dir, got, pane, leadPane, leadGot, read, leadRead, answers, leadAnswers, restart, replace});
   } finally {
     hub?.kill();
     try {
@@ -99,7 +125,6 @@ async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {
     } catch {
       // It never started.
     }
-    rmSync(join(process.env.TMUX_TMPDIR ?? '/tmp', `tmux-${process.getuid!()}`, socket), {force: true});
     rmSync(dir, {recursive: true, force: true});
   }
 }
@@ -192,8 +217,10 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
  * byte passes either way on the WebSockets open now, and none of them is closed. New ones pass.
  */
 async function silentProxy(to: number) {
+  let isDown = false;
   const open: {isSilent: boolean; isSocket: boolean; ends: Socket[]}[] = [];
   const server = createServer(from => {
+    if (isDown) return void from.destroy();
     const hub = connect(to, '127.0.0.1');
     const pair = {isSilent: false, isSocket: false, ends: [from, hub]};
     open.push(pair);
@@ -211,6 +238,9 @@ async function silentProxy(to: number) {
   return {
     base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     silence: () => open.filter(pair => pair.isSocket).forEach(pair => void (pair.isSilent = true)),
+    /** Nothing gets through while it is. */
+    down: (is: boolean) => void (isDown = is),
+    cut: () => open.filter(pair => pair.isSocket).forEach(pair => pair.ends.forEach(end => end.destroy())),
     close: () => {
       open.forEach(pair => pair.ends.forEach(end => end.destroy()));
       server.close();
@@ -218,42 +248,101 @@ async function silentProxy(to: number) {
   };
 }
 
-test('what is typed into a pane over a network gone silent is said to be unsent, and is not sent again', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
-  withPane(async ({port, read, answers}) => {
-    const proxy = await silentProxy(port);
-    const browser = await chromium.launch();
-    try {
-      const page = await (await browser.newContext({viewport: {width: 1440, height: 900}})).newPage();
-      await page.goto(`${proxy.base}/#tab=panes&token=good`);
-      const screen = page.locator('[data-pane] .xterm-rows');
-      await screen.getByText('ready').waitFor();
-      // This hub's fleet.toml says nothing of the message field: a computer has none (#2093).
-      assert.equal(await page.getByRole('textbox', {name: 'Message to the agent'}).count(), 0);
-      await page.locator('[data-pane]').click();
-      await page.keyboard.type('before');
-      await until('it was typed', () => read().endsWith('before'));
+/** The words of `words` (see the test) that are not in `text`, for a failure to name them. */
+function missingWords(text: string) {
+  const missing = Array.from({length: 120}, (_, i) => String(i).padStart(4, '0') + ' ').filter(word => !text.includes(word));
+  return `${120 - missing.length} of 120 words in, missing ${missing.length ? missing.slice(0, 8).join('|') + (missing.length > 8 ? '...' : '') : 'none'}`;
+}
+/** A page of the pane behind a proxy, ready to be typed into. */
+async function behindProxy({port, read}: Pane, run: (page: Page, proxy: Awaited<ReturnType<typeof silentProxy>>) => Promise<void>) {
+  const proxy = await silentProxy(port);
+  const browser = await chromium.launch();
+  try {
+    const page = await (await browser.newContext({viewport: {width: 1440, height: 900}})).newPage();
+    await page.goto(`${proxy.base}/#tab=panes&token=good`);
+    await page.locator('[data-pane] .xterm-rows').getByText('ready').waitFor();
+    // This hub's fleet.toml says nothing of the message field: a computer has none (#2093).
+    assert.equal(await page.getByRole('textbox', {name: 'Message to the agent'}).count(), 0);
+    await page.locator('[data-pane]').click();
+    await page.keyboard.type('before');
+    await until('it was typed', () => read().endsWith('before'));
+    await run(page, proxy);
+  } finally {
+    await browser.close();
+    proxy.close();
+  }
+}
 
+test('what is typed into a pane over a network gone silent arrives over the next socket, once', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
+  withPane(it =>
+    behindProxy(it, async (page, proxy) => {
       proxy.silence();
       await page.keyboard.type('lost words');
       await page.keyboard.press('Enter');
-      const said = page.getByText('Not confirmed as sent');
-      const wasSaid = await said.waitFor({timeout: 10_000}).then(() => true, () => false);
-      assert.ok(
-        wasSaid,
-        `10 s after the network went silent the page says ${JSON.stringify(await page.getByText(/Typing goes to|Watching|Connect|Reconnect/).allTextContents())}, ` +
-          `its History button is ${(await page.getByRole('button', {name: 'History'}).isEnabled()) ? 'enabled' : 'disabled'}, ` +
-          `the pane read ${JSON.stringify(read().slice(answers.length))}, and nothing says that "lost words" did not arrive`,
-      );
-      assert.match((await said.textContent())!, /lost words\[Enter\]/);
-      // A new socket, a whole new screen, and it takes typing: what was lost is not among it.
-      await page.getByText('Typing goes to this pane').waitFor();
-      await screen.getByText('before').waitFor();
-      await page.locator('[data-pane]').click();
+      await until('it arrived', () => it.read().endsWith('lost words\r'));
       await page.keyboard.type('after');
-      await until('it was typed', () => read().endsWith('after'));
-      assert.equal(read().slice(answers.length), 'beforeafter');
-    } finally {
-      await browser.close();
-      proxy.close();
-    }
-  }));
+      await until('it was typed', () => it.read().endsWith('after'));
+      assert.equal(it.read().slice(it.answers.length), 'beforelost words\rafter');
+      assert.equal(await page.locator('[data-unsent]').count(), 0);
+    }),
+  ));
+
+test('what is typed while the line is cut and the agent is replaced goes to nobody, and is named', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
+  withPane(it =>
+    behindProxy(it, async (page, proxy) => {
+      proxy.down(true);
+      proxy.cut();
+      await page.getByText('Connection lost. Reconnecting.').waitFor();
+      await page.keyboard.type('for the old one');
+      await it.replace();
+      proxy.down(false);
+      // It stays under the terminal of the one that came.
+      await page.waitForResponse(reply => new URL(reply.url()).pathname === '/board/panes', {timeout: 15_000});
+      await page.getByText('Typing goes to this pane').or(page.getByText('Watching.')).waitFor({timeout: 15_000});
+      await page.locator('[data-unsent]').getByText('Not confirmed as sent: for the old one.').waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.type('new');
+      await until('it was typed', () => it.read().endsWith('new'));
+      assert.equal(it.read().slice(it.answers.length), 'beforenew');
+    }),
+  ));
+
+test('600 keys typed while the line is cut, goes silent and the hub is restarted arrive whole, in order, once', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
+  withPane(it =>
+    behindProxy(it, async (page, proxy) => {
+      const words = Array.from({length: 120}, (_, i) => `${String(i).padStart(4, '0')} `).join('');
+      let isTyped = false;
+      // The keys the page has taken, counted in the page, for a failure to say how far the typing was.
+      await page.evaluate(() => {
+        const w = window as Window & {typed?: number};
+        w.typed = 0;
+        addEventListener('keydown', () => void (w.typed = (w.typed ?? 0) + 1), true);
+      });
+      const typedSoFar = () => page.evaluate(() => (window as Window & {typed?: number}).typed ?? 0);
+      const startedAt = it.read().length;
+      const typing = page.keyboard.type(words, {delay: 15}).then(() => (isTyped = true));
+      const breaks = [['cut', proxy.cut], ['silence', proxy.silence], ['restart', it.restart]] as const;
+      const order: string[] = [];
+      let broken = 0;
+      // What a failed wait says: the same for the wait after a break and for the wait for the last keys.
+      const status = async () => `${it.read().length - startedAt} characters arrived since the typing began, ${await typedSoFar()} keys typed so far, typing ${isTyped ? 'ended' : 'going on'}; breaks in order: ${order.join(' ')}; ${missingWords(it.read().slice(startedAt))}; named as unsent on the page: ${JSON.stringify(await page.locator('[data-unsent]').allTextContents())}; the pane holds ${JSON.stringify(it.read().slice(-40))}`;
+      while (!isTyped) {
+        const [name, doBreak] = breaks[broken++ % breaks.length];
+        order.push(name);
+        await doBreak();
+        // To where keys arrive again: a hub that ends while the line is silent cannot say its last
+        // word, and what has no answer is named then, not typed.
+        await new Promise(next => setTimeout(next, 100));
+        const arrived = it.read().length;
+        // Only while keys are still to come: once all are typed, nothing is waited for.
+        await until(async () => `keys arrive again: ${await status()}`, () => isTyped || it.read().length > arrived);
+        await new Promise(next => setTimeout(next, 300));
+      }
+      await typing;
+      assert.ok(broken >= breaks.length, `${broken} breaks`);
+      await until(async () => `the last one arrived: ${await status()}`, () => it.read().endsWith(words.slice(-5)));
+      // What each run keeps, printed after the last keys are in: the order of the breaks, the pane's text and the unsent words.
+      console.log(`breaks: ${order.join(' ')}; pane: ${JSON.stringify(it.read().slice(it.answers.length))}; unsent: ${JSON.stringify(await page.locator('[data-unsent]').allTextContents())}`);
+      assert.deepEqual([it.read().slice(it.answers.length), await page.locator('[data-unsent]').allTextContents()], [`before${words}`, []]);
+    }),
+  ));

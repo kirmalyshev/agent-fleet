@@ -133,6 +133,12 @@ impl Peer {
     pub fn still_paired(&self) -> bool {
         self.phones.is_paired(&self.key)
     }
+
+    /// Another for each phone, and the same after a restart. Not its key.
+    pub(super) fn mark(&self) -> String {
+        use blake2::{Blake2s256, Digest};
+        store::hex(&Blake2s256::digest(self.key)[..8])
+    }
 }
 
 impl PartialEq for Peer {

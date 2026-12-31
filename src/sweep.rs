@@ -22,6 +22,7 @@ pub(crate) use keep::{Class, Keep};
 mod copies;
 pub(crate) mod deletions;
 pub(crate) mod fetch_left;
+pub(crate) mod gone;
 pub(crate) mod handover;
 pub(crate) mod images;
 mod keep;
@@ -32,7 +33,7 @@ mod tmp;
 pub(crate) use crate::platform::in_memory;
 pub(crate) use scratchpad::kept_by_name;
 pub use scratchpad::sweep_scratchpads;
-pub use tmp::{memory_full, sweep_tmp, tmp_roots};
+pub use tmp::{Around, memory_full, sweep_tmp, tmp_roots};
 
 const FILE: &str = "agent-trees.json";
 /// The shortest gap between two sweeps that disk pressure triggers.
@@ -157,13 +158,20 @@ pub(crate) use crate::scan::made_at;
 pub(crate) use crate::scan::{made_long_ago, made_then};
 
 /// Why the fleet by itself leaves the worktree at `tree` alone (#2968): it was here before the
-/// fleet, or nobody can tell. One the fleet or its agent made is known by its birth record,
-/// whatever its times say; a bare mark proves nothing, as an agent may claim a person's tree.
+/// fleet or before its project was connected, or nobody can tell. One the fleet or its agent made
+/// is known by its birth record, whatever its times say; a bare mark proves nothing, as an agent
+/// may claim a person's tree.
 pub(crate) fn before_fleet(tree: &str) -> Option<Keep> {
-    let line = crate::since::here();
-    let old = line.older(crate::scan::first_made(tree).map(Into::into))
-        && crate::born::read(tree).is_none();
-    old.then(|| Keep::quiet(Phrase::BeforeFleet.text()))
+    let made = crate::scan::first_made(tree).map(Into::into);
+    let at = || crate::connected_since::folder(Path::new(tree));
+    let why = if crate::since::here().older(made) {
+        Phrase::BeforeFleet
+    } else if (crate::connected_since::here().age(at().as_deref())).older(made) {
+        Phrase::BeforeProject
+    } else {
+        return None;
+    };
+    (crate::born::read(tree).is_none()).then(|| Keep::quiet(why.text()))
 }
 
 /// The same for a folder or file that is no linked worktree, by its birth: a program may give
@@ -842,12 +850,21 @@ impl Report {
     }
 
     pub fn text(&self, why: &str) -> String {
+        self.written(why, |w| w.to_string())
+    }
+
+    /// `text` for the hub, whose log keeps it: without what `Keep::seen_here` names.
+    pub fn text_sent(&self, why: &str) -> String {
+        self.written(why, |w| w.sent().to_string())
+    }
+
+    fn written(&self, why: &str, said: impl Fn(&Keep) -> String) -> String {
         let mut t = self.headline(why);
         for r in &self.removed {
             t.push_str(&format!("\nremoved {r}"));
         }
         for (p, b, w) in &self.kept {
-            t.push_str(&format!("\nkept {p} ({}): {w}", size_said(p, *b)));
+            t.push_str(&format!("\nkept {p} ({}): {}", size_said(p, *b), said(w)));
         }
         for r in &self.ran {
             t.push_str(&format!("\nclean {r}"));
@@ -898,6 +915,7 @@ pub(crate) enum Phrase {
     FreshLeftovers,
     KeptByName,
     BeforeFleet,
+    BeforeProject,
     NotConnected,
 }
 
@@ -927,6 +945,7 @@ impl Phrase {
             Self::FreshLeftovers => "files git cannot judge, written under 24 h ago",
             Self::KeptByName => "a person keeps it: it holds a `keep`",
             Self::BeforeFleet => "from before the fleet, or of unknown age",
+            Self::BeforeProject => "from before its project was connected, or of unknown age",
             Self::NotConnected => "its repository is not connected",
         }
     }
@@ -3804,6 +3823,7 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
     );
     let mut section = None;
     for (p, b, w) in k {
+        let said = w.sent();
         if section != Some(other(w)) {
             section = Some(other(w));
             t.push_str(if other(w) {
@@ -3813,9 +3833,9 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
             });
         }
         if *b == 0 {
-            t.push_str(&format!("\n{p} (size not measured): {w}"));
+            t.push_str(&format!("\n{p} (size not measured): {said}"));
         } else {
-            t.push_str(&format!("\n{p} ({}): {w}", size_said(p, *b)));
+            t.push_str(&format!("\n{p} ({}): {said}", size_said(p, *b)));
         }
     }
     Some(t)

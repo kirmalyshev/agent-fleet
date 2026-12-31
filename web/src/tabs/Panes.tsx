@@ -177,7 +177,7 @@ function Shown({slot, token, split, about, below, isPhone, hasField, stateAt, co
           </>
         ) : (
           <div style={{flex: 1, minHeight: 0}}>
-            <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} remote={seat.remote ? seat.host : undefined} split={split} about={about} below={below} isPhone={isPhone} hasField={hasField} isBlocked={seat.state === 'blocked'} stateAt={stateAt} composerSlot={composerSlot} />
+            <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} life={seat.life} token={token} remote={seat.remote ? seat.host : undefined} split={split} about={about} below={below} isPhone={isPhone} hasField={hasField} isBlocked={seat.state === 'blocked'} stateAt={stateAt} composerSlot={composerSlot} />
           </div>
         )}
       </VStack>
@@ -400,7 +400,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
           </StackItem>
           <TitleStart />
         </HStack>
-        <EmptyState headingLevel={2} title="Nobody to show" description="No coordinator or lead is up. Start one: agent-fleet coordinator claude" />
+        <EmptyState headingLevel={2} title="No agent to show" />
       </VStack>
     );
   }

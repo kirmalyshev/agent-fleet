@@ -569,8 +569,7 @@ pub(super) fn board(
     }
 }
 
-/// Every project with a goal row, a task with no goal or a goal that ended, in the order
-/// of its first row; the ones with no row after them, by name.
+/// What [`State::projects_shown`] names, with the counts of each.
 fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
     let mut all: BTreeMap<&str, Project> = BTreeMap::new();
     fn entry<'a, 'b>(all: &'b mut BTreeMap<&'a str, Project>, name: &'a str) -> &'b mut Project {
@@ -615,15 +614,10 @@ fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
         no_goal.working += usize::from(state.task_row(id, task) == Some(TaskRow::InWork));
     }
     let mut out = Vec::new();
-    for row in rows {
-        if out.iter().all(|p: &Project| p.name != row.project) {
-            entry(&mut all, &row.project);
-            out.extend(all.remove(row.project.as_str()));
-        }
+    for name in state.projects_shown(rows.iter().map(|r| r.project.as_str())) {
+        entry(&mut all, name);
+        out.extend(all.remove(name));
     }
-    // A project whose only news is an open question has nothing to show under it here.
-    let shown = |p: &Project| p.no_goal.open > 0 || p.reached + p.dropped + p.proposals > 0;
-    out.extend(all.into_values().filter(shown));
     if let Some(book) = book {
         let made = decisions::made(state, book);
         for project in &mut out {
@@ -871,7 +865,15 @@ fn steps(state: &State, g: &Goal, now: DateTime<Utc>) -> Vec<Step> {
         at: g.versions.iter().find_map(|v| v.accepted_at),
         ..step("yes", yes)
     };
-    out.extend([said, step("open", open), step("close", close)]);
+    let closed_at = match g.phase() {
+        GoalPhase::Reached { at, .. } => Some(*at),
+        _ => None,
+    };
+    let closing = Step {
+        at: closed_at,
+        ..step("close", close)
+    };
+    out.extend([said, step("open", open), closing]);
     out
 }
 
@@ -947,6 +949,9 @@ struct Link {
     reference: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pr: Option<Pull>,
+    /// The task's id, where the page has to find it among its tasks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1024,6 +1029,7 @@ struct PageBehind {
 #[derive(Serialize)]
 struct PageSaid {
     text: String,
+    by: String,
     at: DateTime<Utc>,
 }
 
@@ -1112,6 +1118,7 @@ fn link(state: &State, task: &Task) -> Link {
         url: task.url.clone(),
         reference: task.url.as_deref().and_then(reference),
         pr: open_pull(state, task),
+        task: None,
     }
 }
 
@@ -1226,7 +1233,10 @@ pub(super) fn page(
         let task = ask.task.as_ref().and_then(|t| state.tasks.get(t))?;
         (state.goal_of(task) == Some(id)).then(|| PageAsk {
             id: ask_id.clone(),
-            holds: Some(link(state, task)),
+            holds: Some(Link {
+                task: ask.task.clone(),
+                ..link(state, task)
+            }),
         })
     });
     let closing = match g.phase() {
@@ -1319,6 +1329,7 @@ pub(super) fn page(
         behind,
         said: g.said.as_ref().map(|s| PageSaid {
             text: s.text.clone(),
+            by: s.by.clone(),
             at: s.at,
         }),
         counts,

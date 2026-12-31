@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::cleared::Cleared;
+use crate::held_checkout::{Look, Record, holds};
 use crate::sweep::Keep;
 
 /// The expensive disk-use breakdown (`dust`, never du) is refreshed at most this often.
@@ -548,19 +549,6 @@ impl Sweeps {
             }
         }
     }
-}
-
-/// Why the checkout at `root` is not to be touched: a process of `procs` works in it. Unread
-/// cwds (`None`) prove nothing runs there, so they hold it too.
-fn busy_in(procs: Option<&scan::Procs>, root: &str) -> Option<String> {
-    let Some(procs) = procs else {
-        return Some("what runs in it cannot be read".to_string());
-    };
-    procs.0.iter().find_map(|(&pid, p)| {
-        let cwd = scan::real(p.cwd.as_deref()?);
-        (pid != std::process::id() && scan::inside(&cwd, root))
-            .then(|| format!("process {pid} ({}) works in it", p.name))
-    })
 }
 
 impl Host {
@@ -1112,7 +1100,10 @@ impl Host {
                 done.reap_reports.push(rep.text(&why_retired));
             }
         }
+        // The due sweep's report, as an asker gets it.
+        let mut due = None;
         if let Some(why) = job.why {
+            crate::sweep::gone::prune(&self.cfg.data_dir, Utc::now());
             // Ended sessions' scratchpads go first (#1402): the largest thing under the floor,
             // and what they free may spare the caches below.
             let mut pads = crate::sweep::Report::default();
@@ -1132,9 +1123,12 @@ impl Host {
                 let uid = unsafe { libc::getuid() };
                 crate::sweep::sweep_tmp(
                     &crate::sweep::tmp_roots(),
-                    uid,
-                    &protected,
-                    &repos,
+                    &crate::sweep::Around {
+                        uid,
+                        protected: &protected,
+                        others: &repos,
+                        data_dir: &self.cfg.data_dir,
+                    },
                     probe,
                     crate::sweep::real_pr_head,
                     &mut pads,
@@ -1493,6 +1487,7 @@ impl Host {
                 }
             }
             done.report = Some(full.text(why));
+            due = Some(full.text_sent(why));
             done.kept = full.kept.clone();
             done.unreadable = Some(
                 full.kept
@@ -1519,7 +1514,7 @@ impl Host {
         if !job.asked.is_empty() {
             let after = crate::sweep::free_by_fs(&job.roots, self.fs);
             let mut answer = done.reap_report.clone().unwrap_or_default();
-            if let Some(due) = &done.report {
+            if let Some(due) = &due {
                 if !answer.is_empty() {
                     answer.push('\n');
                 }
@@ -1671,41 +1666,36 @@ impl Host {
     /// behind is told to the repository's lead once a head.
     async fn catch_up(&self, repo: &str, dir: &Path) {
         let root = scan::real(&dir.to_string_lossy());
-        // Read when asked, right before the merge: an agent may start during the fetches.
-        let busy = || async { busy_in(scan::table_wait().await.as_ref(), &root) };
-        let (head, why) = match crate::git::catch_up(dir, busy).await {
-            crate::git::CaughtUp::Not => return,
+        let mut record = Record::load(&self.cfg.data_dir);
+        // Two looks: before the fetch, and right before the merge, as an agent may start during
+        // the fetches. A shell is idle only when both say so.
+        let before = Look::now(&root).await;
+        let busy = || async { holds(before.as_ref(), Look::now(&root).await.as_ref()) };
+        let (cause, why) = match crate::git::catch_up(dir, busy).await {
+            crate::git::CaughtUp::Not => return record.free(&root),
+            // It may be held as before: what is recorded stands.
+            crate::git::CaughtUp::Unknown => return,
             crate::git::CaughtUp::Moved { from, to } => {
                 eprintln!("agent-fleet host: {repo}: fast-forwarded {root} from {from} to {to}");
-                return;
+                return record.free(&root);
             }
-            crate::git::CaughtUp::Held { head, why } => (head, why),
+            crate::git::CaughtUp::Held { cause, why } => (cause, why),
         };
-        let file = self.cfg.data_dir.join("checkouts-held.json");
-        let mut told: std::collections::BTreeMap<String, String> = std::fs::read(&file)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        if told.get(&root) == Some(&head) {
+        let Some(who_clears) = record.held(&root, cause, &why, Utc::now()) else {
             return;
-        }
+        };
         let lead = self.view().ok().and_then(|v| {
             v.state
                 .repo_lead(crate::state::task_project(repo), Utc::now())
         });
         let text = format!(
             "{repo}: the checkout {root} on host {} is behind its default branch and was not \
-             pulled: {why}. Until it is, scripts merged since run nowhere there.",
+             pulled: {why}. Until it is, scripts merged since run nowhere there. {who_clears}",
             self.cfg.host
         );
         let to = lead.unwrap_or_else(|| crate::event::COORDINATOR.into());
         if self.tell(to, "INFO", text).await {
-            told.insert(root, head);
-            if let Ok(json) = serde_json::to_vec(&told)
-                && let Err(e) = std::fs::write(&file, json)
-            {
-                eprintln!("agent-fleet host: {}: {e}", file.display());
-            }
+            record.told(&root, cause, Utc::now());
         }
     }
 
@@ -1836,6 +1826,7 @@ impl Host {
                                 addressee: None,
                                 passes: vec![],
                                 merge_yes: None,
+                                builds: None,
                                 note_options: vec![],
                                 not_urgent: true,
                                 rule: Some("only a person decides to add a cleanup".into()),
@@ -1887,6 +1878,10 @@ mod tests {
         std::fs::write(origin.join(".agent-fleet/a"), "a").unwrap();
         push_one(&origin);
         git_in(root, &["clone", "-q", "origin", "co"]);
+        // No upkeep: with git 2.56 what a fetch starts in the background can still be in the checkout
+        // at the look right before the merge (#3158). The host has that fault too (#3159), and no
+        // test on this checkout shows it.
+        git_in(&co, &["config", "maintenance.auto", "false"]);
         crate::write_script(&origin.join(".agent-fleet/clean.sh"), "#!/bin/sh\n");
         push_one(&origin);
         (origin, co)
@@ -1930,9 +1925,9 @@ mod tests {
     }
 
     /// #2011: a process working in the checkout holds it, and the coordinator is told, with no
-    /// lead, once per head.
+    /// lead, once a cause (#3062).
     #[tokio::test]
-    async fn a_held_checkout_is_told_once_a_head() {
+    async fn a_held_checkout_is_told_once_a_cause() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (host, _fake, _) = fake_host_cfg(&root, "idle", "claude", ("", false), None).await;
@@ -1960,7 +1955,8 @@ mod tests {
         assert_eq!(first[0].0, crate::event::COORDINATOR);
         assert!(first[0].1.contains("works in it"), "{}", first[0].1);
         assert!(!co.join(".agent-fleet/clean.sh").exists(), "not pulled");
-        // With a lead of the repository up, a new head is told to it.
+        assert!(first[0].1.contains("Whoever runs it"), "{}", first[0].1);
+        // With a lead of the repository up, another cause is told to it, and a new head is not.
         const LEAD: &str = "agent:h/s/r-lead";
         let up = Known::AgentUp(crate::event::AgentUp {
             agent: LEAD.into(),
@@ -1982,13 +1978,77 @@ mod tests {
         std::fs::write(origin.join("new"), "n").unwrap();
         push_one(&origin);
         host.catch_up("o/r", &co).await;
+        assert_eq!(told().len(), 1, "a new head is no new cause");
+        std::fs::write(co.join("mine"), "m").unwrap();
+        host.catch_up("o/r", &co).await;
         let second = told();
         assert_eq!(second.len(), 2, "{second:?}");
         assert!(second.iter().any(|(to, _)| to == LEAD), "{second:?}");
         inside.kill().unwrap();
         inside.wait().unwrap();
-        let unread = busy_in(None, "/w").unwrap();
-        assert!(unread.contains("cannot be read"), "{unread}");
+        // git fails to answer: the hold and its time stand.
+        let record = || std::fs::read_to_string(host.cfg.data_dir.join("checkouts-held.json"));
+        let before = record().unwrap();
+        assert!(before.contains("since"), "{before}");
+        git_in(&co, &["remote", "set-url", "origin", "/nowhere"]);
+        git_in(&co, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        host.catch_up("o/r", &co).await;
+        assert_eq!(record().unwrap(), before);
+    }
+
+    /// #3062: a shell somebody left open does not hold the pull, one that runs something does.
+    #[tokio::test]
+    async fn a_checkout_with_only_an_idle_shell_in_it_is_pulled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = fake_host_cfg(&root, "idle", "claude", ("", false), None).await;
+        let (_origin, co) = behind_checkout(&root);
+        let moved = || co.join(".agent-fleet/clean.sh").exists();
+        let mut pty = crate::platform::pty::Pty::open();
+        let mut shell = std::process::Command::new("bash")
+            .current_dir(&co)
+            .env("HOME", &root)
+            .stdin(pty.side())
+            .stdout(pty.side())
+            .stderr(pty.side())
+            .spawn()
+            .unwrap();
+        let (pid, ran) = (shell.id(), root.join("ran"));
+        let children = || {
+            let procs = scan::table().unwrap();
+            procs.0.values().filter(|p| p.ppid == pid).count()
+        };
+        pty.type_in(&format!("sleep 60 & touch '{}'\n", ran.display()));
+        for _ in 0..500 {
+            if ran.exists() && children() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        host.catch_up("o/r", &co).await;
+        let pulled_over_a_child = moved();
+        pty.type_in("kill %1; wait\n");
+        // At rest: two looks agree, as `catch_up` asks. Its prompt is drawn after its child is gone.
+        let at = scan::real(&co.to_string_lossy());
+        let mut before = Look::now(&at).await;
+        let mut held = None;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = Look::now(&at).await;
+            held = holds(before.as_ref(), now.as_ref());
+            if held.is_none() {
+                break;
+            }
+            before = now;
+        }
+        host.catch_up("o/r", &co).await;
+        let pulled = moved();
+        let record = std::fs::read_to_string(host.cfg.data_dir.join("checkouts-held.json"));
+        shell.kill().unwrap();
+        shell.wait().unwrap();
+        assert!(!pulled_over_a_child, "a shell with a child holds it");
+        assert_eq!(held, None, "the shell came to no rest");
+        assert!(pulled, "an idle shell does not: {record:?}");
     }
 
     /// #2011: the processes are read after the fetch, so one that started during it holds the
@@ -2476,6 +2536,109 @@ mod tests {
                 .await;
         }
         assert_eq!(schedule.offer("cleanup:fails:o/r@h"), Some(Offer::Suspect));
+    }
+
+    #[tokio::test]
+    async fn a_retire_and_left_without_clean_is_told_on_the_second_bad_day() {
+        use crate::cleanup_watch::{Clean, Left, Offer};
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        crate::write_script(
+            &repo.join(".agent-fleet").join("retire.sh"),
+            "#!/bin/sh\nexit 0\n",
+        );
+        crate::write_script(
+            &repo.join(".agent-fleet").join("left.sh"),
+            "#!/bin/sh\necho '- db_of_a_gone_tree'\n",
+        );
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "maintenance.auto", "false"],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "c"],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        }
+        let cause = "cleanup:leftovers:o/r@h";
+        let mut schedule = crate::sweep::Schedule::default();
+        let state = State::default();
+        async fn day(
+            host: &crate::host::Host,
+            repo: &Path,
+            state: &State,
+            schedule: &mut crate::sweep::Schedule,
+        ) {
+            let done = host
+                .run_repo_cleans(
+                    vec![("o/r".to_string(), repo.to_path_buf())],
+                    "daily",
+                    HashSet::new(),
+                    BTreeSet::from(["o/r".to_string()]),
+                    BTreeSet::new(),
+                )
+                .await;
+            assert!(done.ran, "a finished run keeps its claim");
+            let seen = done.seen.clone();
+            assert_eq!(seen[0].clean, Clean::None, "{:?}", done.report);
+            assert!(seen[0].has_retire, "a retire script is there");
+            assert_eq!(
+                seen[0].left,
+                Left::Listed(vec!["- db_of_a_gone_tree".into()])
+            );
+            host.offer_cleanups(state, schedule, seen).await;
+        }
+        day(&host, &repo, &state, &mut schedule).await;
+        assert_eq!(schedule.offer(cause), Some(Offer::Suspect));
+        let cards = |host: &crate::host::Host| -> Vec<(String, String, String)> {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    crate::event::Body::Known(Known::AskRaised(a)) => Some((
+                        a.cause.clone()?,
+                        a.question.clone(),
+                        a.context.clone().unwrap_or_default(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(cards(&host).is_empty(), "one bad day is not news");
+        day(&host, &repo, &state, &mut schedule).await;
+        assert_eq!(schedule.offer(cause), Some(Offer::Asked { good: 0 }));
+        let raised = cards(&host);
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert_eq!(raised[0].0, cause);
+        assert!(
+            raised[0]
+                .1
+                .starts_with("o/r on h: things stay there that belong to no worktree."),
+            "{}",
+            raised[0].1
+        );
+        assert!(
+            raised[0].2.contains("left: - db_of_a_gone_tree"),
+            "the card names what stays: {}",
+            raised[0].2
+        );
     }
 
     #[tokio::test]

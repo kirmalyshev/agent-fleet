@@ -31,6 +31,7 @@ mod client;
 mod cmdline;
 mod comeback;
 mod connected;
+mod connected_since;
 mod context_snapshot;
 mod daemon_log;
 mod decide;
@@ -50,6 +51,7 @@ mod git;
 mod handoff;
 mod heavy;
 mod held;
+mod held_checkout;
 mod hidden;
 mod hog;
 mod host;
@@ -78,9 +80,12 @@ mod orphanpr;
 #[cfg(test)]
 mod page_source;
 mod pane;
+mod pane_failures;
 mod pane_input;
+mod pane_keeper;
 mod pane_setup;
 mod pane_shell;
+mod pane_writer;
 mod peers;
 mod per_pr;
 mod platform;
@@ -796,6 +801,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // Not in `serve`: tests call it in-process, and this sets the process PATH (#634).
             host::init_path().await;
             let host = ctx.host_name();
+            pane_keeper::end_with_a_last_word();
             hub::serve(
                 listen,
                 &db,
@@ -873,6 +879,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // Before the host hides itself: after that it cannot set its own score (#2216).
             limits::leave("host", &ctx.paths.dir);
             hostseal::adopt();
+            pane_keeper::end_with_a_last_word();
             log_to_file("host", &ctx);
             let config_dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {
@@ -1043,7 +1050,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     let mut repos =
                         worktree::repos(registered, &s, &host, here.clone(), repo.as_deref())?;
                     if clean {
-                        let list = Ok(cli::ctx::connected(&ctx.cli.instance)?);
+                        let list = Ok(connected::list(&ctx.cli.instance)?);
                         let ground = connected::Ground::new(list, Default::default());
                         // A person may clean the one they are in; an agent only stands in it.
                         let here = here.filter(|_| cli::teardown::person().is_ok());
@@ -1581,6 +1588,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // agent still owns was never recorded as killable (#449).
             let mut state = state;
             state.context = rotate::context_sizes(&state, &ctx.host_name(), &ctx.paths.dir, now);
+            if time.allows(retire::MERGED_HEADS) {
+                retire::count_saved_here(&mut state, &ctx.host_name(), now, &mut time);
+            }
             let heavy = crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| setup::heavy_limits(&d))
                 .transpose()?
@@ -1805,6 +1815,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     Utc::now(),
                 );
                 f.extend(doctor::stale_fleet_toml_findings(&c));
+                let held = held_checkout::long_held(&ctx.paths.dir, &c, Utc::now()).await;
+                f.extend(doctor::held_checkout_findings(held));
                 f.extend(merge::rules::held_rule_findings(&c, &d));
                 let installed = std::env::var_os("BUN_INSTALL")
                     .map(std::path::PathBuf::from)
@@ -1878,6 +1890,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 false => Ok(Vec::new()),
             };
             f.extend(doctor::ownerless_findings(&state, &host, &others));
+            f.extend(connected::findings(&ctx.cli.instance, &ctx.paths.dir));
             f.extend(leftovers::old::findings(&state, &host, &ctx.paths.dir));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
@@ -2042,6 +2055,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,
+        Cmd::TakeIn { .. } => cli::take_in::run(&ctx).await?,
         Cmd::HandOver { .. } => return cli::handover::run(&ctx).await,
         Cmd::Run {
             heavy,
@@ -2464,6 +2478,23 @@ fn ps(pid: u32, columns: &str) -> String {
         .output()
         .expect("ps runs");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Waits until a child just started is seen under `name`: on a Mac `spawn` can return before the
+/// new program's arguments are in place.
+#[cfg(test)]
+#[track_caller]
+fn wait_named(pid: u32, name: &str) {
+    let began = std::time::Instant::now();
+    loop {
+        let seen = crate::platform::glance(pid).map(|g| g.name);
+        if seen.as_deref() == Some(name) {
+            return;
+        }
+        let waited = began.elapsed();
+        assert!(waited.as_secs() < 60, "{pid} is {seen:?}, not {name}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Waits until a killed process is [`gone`]. A loaded machine can take seconds to give it the

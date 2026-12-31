@@ -35,7 +35,7 @@ test('the worktrees: grouped by repository, quiet ones fold, processes of a dele
   assert.deepEqual(repo.shown.map(r => r.key), ['w1', 'w4']);
   assert.deepEqual(repo.quiet.map(r => r.key), ['w2', 'w3']);
   assert.deepEqual([gone.shown[0].branch, gone.shown[0].host, gone.shown[0].worktree], ['worktree deleted', 'mini', undefined]);
-  assert.deepEqual(repo.shown[0].agents, ['checkout-implementer-with-a-very-long-name', 'payments-reviewer']);
+  assert.deepEqual(repo.shown[0].agents.map(id => id.split('/').pop()), ['checkout-implementer-with-a-very-long-name', 'payments-reviewer']);
   assert.deepEqual(repo.shown[0].tasks.map(t => [t.name, t.state]), [['acme/storefront#418', 'working']]);
   assert.deepEqual(repo.shown[1].tasks, []);
   assert.deepEqual(worktreeRows(fleet(), 'old-seasonal').map(g => g.quiet.map(r => r.key)), [['w3']]);
@@ -72,5 +72,5 @@ test('worktrees whose agents all stand under one lead fold under it, in the tree
   assert.equal(team.findings, data.findings.filter(f => ['w1', busy, idle].includes(f.subject)).length);
   assert.ok(team.findings > 0);
   const row = worktreeRows(data, '')[0].shown.find(r => r.key === 'w1')!;
-  assert.deepEqual([row.agents, row.members.length], [['checkout-lead'], 2]);
+  assert.deepEqual([row.agents.map(id => id.split('/').pop()), row.members.length], [['checkout-lead'], 2]);
 });

@@ -43,6 +43,9 @@ pub struct Ask {
     /// `ask.raised`'s `merge_yes` (#2898).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_yes: Option<crate::event::MergeYes>,
+    /// `ask.raised`'s `builds` (#3172).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builds: Option<crate::event::Builds>,
     /// How far the reminders of the one it waits on are (#1750, #2823).
     #[serde(flatten, default, with = "reminder_wire")]
     #[schemars(with = "reminder_wire::Wire")]
@@ -1476,6 +1479,44 @@ impl State {
         self.successors.get(id).map_or(id, String::as_str).into()
     }
 
+    /// Who has the work of the agent a process was started by: it outlives a rename and a
+    /// handover, and keeps the id it was started with (#3083).
+    pub fn now_named(&self, id: &str) -> String {
+        match self.agents.contains_key(id) {
+            true => id.into(),
+            false => self.running_now(id),
+        }
+    }
+
+    /// Whether a seat in a queue of `a`'s host is `id`'s (#3066): the one agent its host named
+    /// for it, else everybody whose tree it runs in. A reviewer in its author's tree is not
+    /// charged for the author's job.
+    pub fn charges(&self, id: &str, a: &Agent, seat: &Hold) -> bool {
+        match &seat.agent {
+            Some(by) => self.now_named(by) == id,
+            None => self.runs_in_tree_of(a, seat),
+        }
+    }
+
+    /// Whether a seat of another agent, or of one that is gone, is in the tree a retire of `id`
+    /// would take: the tree is not to go from under it (#3066). A reviewer that borrows its
+    /// author's tree, and an agent in place, leave theirs standing.
+    pub fn others_seat_in_own_tree(&self, id: &str, a: &Agent, seat: &Hold) -> bool {
+        let stays = |sp: &Spawn| sp.request.in_place || borrowed(self, sp);
+        !self.charges(id, a, seat)
+            && self.runs_in_tree_of(a, seat)
+            && !find_spawn(self, id).is_some_and(stays)
+    }
+
+    fn runs_in_tree_of(&self, a: &Agent, seat: &Hold) -> bool {
+        seat.cwd.as_deref().is_some_and(|c| {
+            worktree_of(self, a).is_some_and(|(_, w)| {
+                c.strip_prefix(w.state.path.as_str())
+                    .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            })
+        })
+    }
+
     /// Whether answering `ask` unblocks work: a host's escalation (a stall only a person can
     /// clear), or its task is in the `blocked_by` of another task that is still open.
     pub fn ask_blocks(&self, ask: &Ask) -> bool {
@@ -1599,6 +1640,7 @@ impl State {
                         addressee: d.addressee.clone(),
                         passes: d.passes.clone(),
                         merge_yes: d.merge_yes.clone(),
+                        builds: d.builds.clone(),
                         reminder: Reminder::default(),
                         since: ts,
                     }),
@@ -1624,6 +1666,7 @@ impl State {
                         a.event = Some(e.id.clone());
                     }
                     *ask = next;
+                    self.note_agreed(re, ts);
                 }
             }
             // The first claim counts; one of an answer that is not kept changes nothing.
@@ -1772,6 +1815,7 @@ mod tests {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -2368,6 +2412,7 @@ mod tests {
                     addressee: to.map(Into::into),
                     passes,
                     merge_yes: None,
+                    builds: None,
                     ..raised("q")
                 }),
             )
@@ -2907,6 +2952,7 @@ mod tests {
     fn blockers_asks_msgs_open_and_close() {
         let mut s = State::default();
         let b = agent_ev(Known::BlockerRaised(BlockerRaised {
+            agent: None,
             what: "sim".into(),
             owner: None,
             unblocks_when: None,
@@ -2920,6 +2966,7 @@ mod tests {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -2983,6 +3030,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

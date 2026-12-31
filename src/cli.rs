@@ -24,6 +24,7 @@ pub(crate) mod remote_board;
 pub(crate) mod rules;
 pub(crate) mod said;
 pub(crate) mod spawns;
+pub(crate) mod take_in;
 pub(crate) mod tasks;
 pub(crate) mod teardown;
 pub(crate) mod tells;
@@ -543,7 +544,9 @@ pub(crate) enum Cmd {
     /// `agent-fleet` command there other than `hub`/`host` is no daemon. An agent program on a
     /// tmux server of your own (socket and its working directory in your scratch, the server
     /// started by you, nobody attached, no fleet agent's conversation) is your trial and may be
-    /// ended. A refusal kills nothing and is logged.
+    /// ended. A multiplexer server (tmux, screen and their like) is spared, and so is what runs
+    /// in one without your mark: only a test server of your own, its socket in your scratch and
+    /// nobody attached, may be ended. A refusal kills nothing and is logged.
     Kill {
         #[arg(required = true)]
         pids: Vec<u32>,
@@ -669,8 +672,9 @@ pub(crate) enum Cmd {
         task: Option<String>,
         /// At most 300 characters; put the facts in --context and the choices in --option.
         question: Option<String>,
-        /// The rule by which this is the operator's decision, e.g. "merge approval"; the card
-        /// shows it and the record groups on it. Required to raise an ask.
+        /// The rule by which this is the operator's decision, e.g. "merge approval": a name of a
+        /// fixed list, which `ask` prints when it is missing or another ("other" when none fits).
+        /// The card shows it and the record groups on it. Required to raise an ask.
         #[arg(long)]
         rule: Option<String>,
         /// One sentence: why the rule applies here. Required to raise an ask.
@@ -799,7 +803,8 @@ pub(crate) enum Cmd {
         title: Option<String>,
         /// Start the reviewer of this PR, `<owner/repo>#<pr>`, and name it (`agent-fleet
         /// reviewer`): a lead or the root only. TARGET is then a repository, the profile defaults
-        /// to `reviewer`, and the agent gets its own new worktree and branch.
+        /// to `reviewer`, and the agent gets its own new worktree and branch. TARGET is the PR's
+        /// own repository; another one is refused where the host can start the reviewer there.
         #[arg(long, value_name = "PR", conflicts_with_all = ["branch", "in_place"])]
         reviews: Option<String>,
         /// Extra context for the rules and the `@@SCOPE@@` token.
@@ -883,7 +888,8 @@ pub(crate) enum Cmd {
     },
     /// Hand an agent's issue, branch and existing worktree to a new agent of `--to`
     /// (default: its profile's fallback; a domain lead whose profile has none keeps its own),
-    /// then close the replaced agent's pane and workspace. `--dry-run` only says what it would do.
+    /// then close the replaced agent's pane and workspace, not while its prompt line holds unsent
+    /// text. `--dry-run` only says what it would do.
     Handoff {
         /// The agent: a name or full id with a spawn record.
         agent: String,
@@ -1001,12 +1007,31 @@ pub(crate) enum Cmd {
     },
     /// Re-register a live herdr pane as the named agent the hub lost (its name was dropped when
     /// it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another
-    /// agent holds and a name already up in another pane.
+    /// agent holds and a name already up in another pane. For an agent that is up and has no
+    /// spawn record: `take-in`.
     Adopt {
         /// The herdr pane id, e.g. `w1:p1`.
         pane: String,
         /// The agent's name.
         name: String,
+    },
+    /// Give an agent somebody started by hand the record a spawn would have left, so that it can
+    /// hand itself over like any other. Its lead, a lead above it, the coordinator or a person runs
+    /// it, never the agent itself, on the agent's machine, and so agrees that a later handover
+    /// closes its pane. It prints how the agent was started and how the profile starts its
+    /// successor; where that one may ask a person less, by its arguments or its environment, only a
+    /// person takes it in. The fleet still never closes it by itself. For a pane whose name was
+    /// lost: `adopt`.
+    TakeIn {
+        /// The agent, by its short name or full id.
+        agent: String,
+        /// The profile of its repository's fleet.toml that it counts as and its successor starts
+        /// with.
+        #[arg(long)]
+        profile: String,
+        /// Its lead, when its role names none.
+        #[arg(long)]
+        lead: Option<String>,
     },
     /// Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its
     /// answer, and removes nothing on the claim. Only an agent may claim, for itself.

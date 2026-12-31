@@ -70,7 +70,7 @@ impl Looks {
         } else {
             host
         };
-        if !endpoint.trim().starts_with("unix://") {
+        if !of_this_machine(&endpoint) {
             return Ok(Vec::new());
         }
         // One removed between the two commands fails the second: both are asked again.
@@ -136,6 +136,28 @@ fn program() -> Option<String> {
     return tests::DOCKER.with_borrow(Clone::clone);
     #[cfg(not(test))]
     Some("docker".into())
+}
+
+/// Whether the docker at `endpoint` may be this machine's: a socket, or an address that leads back
+/// here. One behind a tunnel looks the same and is asked too: that keeps a tree, and loses none.
+fn of_this_machine(endpoint: &str) -> bool {
+    let Some((scheme, rest)) = endpoint.trim().split_once("://") else {
+        return true;
+    };
+    if scheme == "unix" {
+        return true;
+    }
+    let at = rest.split('/').next().unwrap_or_default();
+    let at = at.rsplit_once('@').map_or(at, |(_, host)| host);
+    let host = match at.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => at.split(':').next().unwrap_or_default(),
+    };
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.to_canonical().is_loopback() || ip.is_unspecified(),
+        // Docker reads an address without a host as this machine's.
+        Err(_) => host.is_empty() || host.eq_ignore_ascii_case("localhost"),
+    }
 }
 
 /// Docker's own socket with no command to ask it by: a service's PATH may lack the command.
@@ -349,6 +371,34 @@ pub(crate) mod tests {
             "[ \"$1\" = context ] && echo ssh://box && exit 0\nexit 1",
         );
         assert!(Looks::default().look(dir.path()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_docker_at_a_loopback_address_is_this_machines_and_keeps_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().to_str().unwrap();
+        for (at, ours) in [
+            ("tcp://127.0.0.1:2375", true),
+            ("tcp://127.0.1.1:2375", true),
+            ("tcp://localhost:2375", true),
+            ("tcp://LOCALHOST", true),
+            ("tcp://[::1]:2376", true),
+            ("tcp://[::ffff:127.0.0.1]:2376", true),
+            ("tcp://0.0.0.0:2375", true),
+            ("tcp://:2375", true),
+            ("ssh://me@localhost", true),
+            ("tcp://10.0.0.7:2375", false),
+            ("tcp://[fd00::7]:2375", false),
+            ("ssh://me@box:22", false),
+            ("tcp://localhost.example.org:2375", false),
+        ] {
+            fake(dir.path(), &[container("db-1", "running", wt, "")]);
+            let bin = dir.path().join("docker");
+            let body = std::fs::read_to_string(&bin).unwrap();
+            crate::write_script(&bin, &body.replace("unix:///var/run/docker.sock", at));
+            let got = Looks::default().look(dir.path()).await;
+            assert_eq!(got.is_err(), ours, "{at}: {got:?}");
+        }
     }
 
     /// The limit is the pass's: the trees after the first hear at once that docker is silent.

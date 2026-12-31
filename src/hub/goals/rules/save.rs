@@ -603,12 +603,12 @@ fn record(
     // A row taken back is not in force until the merge: the way that is open is said, to the
     // one the press tells and to every other lead of the repository.
     let back = matches!(change, Change::Decide(_, Who::Person));
-    let open = match back {
-        true => format!(
-            " From now on ask them about it; until {url} is merged, with --rule \"my lead \
-             cannot decide this\"."
+    let open = match change {
+        Change::Decide(row, Who::Person) => format!(
+            " From now on ask them about it; until {url} is merged, with --rule \"{}\".",
+            crate::decide::until_in_force(row)
         ),
-        false => String::new(),
+        _ => String::new(),
     };
     let text = format!(
         "The person opened {url} with Save on the board's Rules page: {}.{open}{} Their yes to \
@@ -887,6 +887,7 @@ fn pressed(
         addressee: None,
         passes: Vec::new(),
         merge_yes: None,
+        builds: None,
     };
     let mut raised = envelope(host, Known::AskRaised(raised));
     // Keep mine has no pull request: a task with no issue, which a question must name.

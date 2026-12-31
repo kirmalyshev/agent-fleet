@@ -80,6 +80,22 @@ pub fn argv(pid: u32) -> Vec<String> {
     ps_argv(pid)
 }
 
+pub fn hides_environments() -> bool {
+    false
+}
+
+pub fn has_terminal(_: u32) -> Option<bool> {
+    None
+}
+
+pub fn on_terminal(_: u32) -> Option<bool> {
+    None
+}
+
+pub fn service_pids() -> Option<std::collections::HashSet<u32>> {
+    None
+}
+
 pub fn argvs(pids: &[u32]) -> Vec<(u32, Vec<String>)> {
     ps_argvs(pids)
 }

@@ -1260,6 +1260,7 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                     addressee: None,
                     passes: vec![],
                     merge_yes: None,
+                    builds: None,
                     note_options: vec![],
                     not_urgent: false,
                     rule: Some("only a person can clear it".into()),
@@ -2078,6 +2079,7 @@ mod tests {
             "blk",
             mins,
             Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "device unlock".into(),
                 owner: Some("human".into()),
                 unblocks_when: None,
@@ -2172,6 +2174,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2478,6 +2481,7 @@ mod tests {
             2,
             "r",
             Known::BlockerRaised(crate::event::BlockerRaised {
+                agent: None,
                 what: "the disk nobody owns".into(),
                 owner: None,
                 unblocks_when: None,
@@ -2514,6 +2518,7 @@ mod tests {
             2,
             "r",
             Known::BlockerRaised(crate::event::BlockerRaised {
+                agent: None,
                 what: "the build finishing".into(),
                 owner: None,
                 unblocks_when: None,
@@ -2553,6 +2558,7 @@ mod tests {
             2,
             "r",
             Known::BlockerRaised(crate::event::BlockerRaised {
+                agent: None,
                 what: "the product decision".into(),
                 owner: Some(ROOT.into()),
                 unblocks_when: None,
@@ -2842,6 +2848,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -3605,6 +3612,7 @@ mod tests {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -3840,7 +3848,7 @@ mod tests {
         assert!(!s.ask_blocks(s.asks["c3"].ask()));
         // And the one about the worktrees from before the fleet. A host of an older version knows
         // only how the cause begins.
-        let ask = crate::leftovers::old::card("h", &[]);
+        let ask = crate::leftovers::old::card(&crate::old_trees::About::Start, "h", &[]);
         assert!(ask.cause.as_ref().unwrap().starts_with("ownerless@"));
         let mut card = log.last().unwrap().clone();
         card.id = "c4".into();

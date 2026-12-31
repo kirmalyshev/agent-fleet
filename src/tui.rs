@@ -37,6 +37,7 @@ mod help;
 mod inbox;
 mod question;
 mod rows;
+mod rules;
 mod text;
 mod top;
 
@@ -46,6 +47,7 @@ use going::*;
 use help::*;
 use inbox::*;
 use rows::*;
+use rules::*;
 use text::*;
 use top::*;
 
@@ -56,6 +58,10 @@ pub trait Fleet {
     /// Per-project flow; empty where the instance cannot say.
     async fn flow(&self) -> Result<BTreeMap<String, ProjectFlow>> {
         Ok(BTreeMap::new())
+    }
+    /// What the board's Rules screen is given for one project.
+    async fn rules(&self, _project: &str) -> Result<serde_json::Value> {
+        anyhow::bail!("the hub did not answer")
     }
     /// An ownership write on `task`, sent with `attempt`: the one the operator decided on, read
     /// from the screen's snapshot, so a newer claim made since refuses it.
@@ -103,6 +109,7 @@ enum Tab {
     Goals,
     Agents,
     Tasks,
+    Rules,
     Worktrees,
     Resources,
     Flow,
@@ -112,11 +119,12 @@ enum Tab {
 }
 
 /// Every list, in the order of `Tab`.
-const TABS: [(Tab, &str); 10] = [
+const TABS: [(Tab, &str); 11] = [
     (Tab::Inbox, "Inbox"),
     (Tab::Goals, "Goals"),
     (Tab::Agents, "Agents"),
     (Tab::Tasks, "Tasks"),
+    (Tab::Rules, "Rules"),
     (Tab::Worktrees, "Worktrees"),
     (Tab::Resources, "Resources"),
     (Tab::Flow, "Flow"),
@@ -133,7 +141,7 @@ struct Page {
     lists: &'static [Tab],
 }
 
-const PAGES: [Page; 6] = [
+const PAGES: [Page; 7] = [
     Page {
         number: '1',
         name: "Inbox",
@@ -153,6 +161,11 @@ const PAGES: [Page; 6] = [
         number: '4',
         name: "Tasks",
         lists: &[Tab::Tasks],
+    },
+    Page {
+        number: '5',
+        name: "Rules",
+        lists: &[Tab::Rules],
     },
     Page {
         number: '6',
@@ -384,7 +397,7 @@ struct App {
     drafts: BTreeMap<String, question::Words>,
     /// The screen as last drawn, once it was: columns and rows.
     screen: std::cell::Cell<Option<(u16, u16)>>,
-    tables: [TableState; 10],
+    tables: [TableState; TABS.len()],
     state: State,
     /// Read off `state` at each refresh.
     goals: Goals,
@@ -412,6 +425,8 @@ struct App {
     /// The instance on screen's per-project flow (#568), read when the Flow tab is shown, at most every `FLOW_REFRESH`: it folds
     /// the log, so it is not read with the state.
     flow: BTreeMap<String, ProjectFlow>,
+    /// Who decides what in each project, asked while the Rules tab is shown.
+    rules: RulesRead,
     /// The removal running; one at a time.
     removal: Option<Removal>,
 }
@@ -494,6 +509,7 @@ impl App {
             on: 0,
             instances: Vec::new(),
             flow: BTreeMap::new(),
+            rules: RulesRead::default(),
             removal: None,
         }
     }
@@ -534,6 +550,7 @@ impl App {
         self.known = false;
         self.found.clear();
         self.flow.clear();
+        self.rules = RulesRead::default();
         self.warn = None;
         self.tables = Default::default();
         self.loaded = None;
@@ -563,6 +580,7 @@ impl App {
             Tab::Tasks => (tasks_shown(self).into_iter())
                 .map(|(id, _)| id.clone())
                 .collect(),
+            Tab::Rules => projects_listed(self).to_vec(),
             Tab::Findings => (self.found.iter())
                 .map(|f| format!("{} {}", f.kind, f.subject))
                 .collect(),
@@ -710,6 +728,7 @@ async fn main_loop<F: Fleet>(
     let mut flowing = None;
     let mut removing = None;
     let mut answering = None;
+    let mut asking = Vec::new();
     let mut flow_at: Option<(usize, Instant)> = None;
     loop {
         // The futures below are only polled. tokio gives this task a budget of reads and refills
@@ -733,6 +752,21 @@ async fn main_loop<F: Fleet>(
             }
             flowing = None;
         }
+        for project in to_ask(&mut app) {
+            let (on, name) = (app.on, project.clone());
+            let fleet = &fleets[on];
+            let read = async move { fleet.rules(&name).await };
+            asking.push((on, project, Box::pin(read)));
+        }
+        asking.retain_mut(|(on, project, read)| {
+            let Some(got) = read.now_or_never() else {
+                return true;
+            };
+            if *on == app.on {
+                took(&mut app, project, got);
+            }
+            false
+        });
         while let Ok(done) = app.rx.try_recv() {
             finished(&mut app, done);
         }
@@ -957,7 +991,10 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
         KeyCode::Up | KeyCode::Char('k') => app.select(-1),
         KeyCode::PageDown => app.select(10),
         KeyCode::PageUp => app.select(-10),
-        KeyCode::Char('r') => app.loaded = None,
+        KeyCode::Char('r') => {
+            app.loaded = None;
+            app.rules.again();
+        }
         KeyCode::Right | KeyCode::Char('l') => app.turn(app.tab.further(1)),
         KeyCode::Left | KeyCode::Char('h') => app.turn(app.tab.further(PAGES.len() - 1)),
         KeyCode::Tab => app.turn(app.tab.beside(1)),
@@ -979,6 +1016,7 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
         KeyCode::Enter if matches!(app.tab, Tab::Agents | Tab::Tasks) => {
             going(app, 'p', fleet).await
         }
+        KeyCode::Enter if app.tab == Tab::Rules => open_rules(app),
         KeyCode::Enter if app.tab == Tab::Goals => {
             if let Some(goal) = app.chosen() {
                 app.go(Tab::Inbox, None, Some(goal));
@@ -1443,6 +1481,7 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
         Tab::Agents => agents(app, now, area.width),
         Tab::Worktrees => worktrees(app, now),
         Tab::Tasks => tasks(app, now, area.width),
+        Tab::Rules => rules(app, area.width),
         Tab::Findings => found(app, &fleet.host(), fleet.instance(), area.width),
         Tab::Resources => resources(app, now, area.width),
         Tab::Machines => machines(app, now, area.width),
@@ -1459,9 +1498,9 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
     }
     let titled = usize::from(header.iter().any(|h| !h.is_empty()));
     let left = (area.height).saturating_sub((top.len() + low.len()) as u16);
-    // The Inbox gives the question all that its list does not need, and half at the least.
+    // These give what is below all that the list does not need, and half at the least.
     let list = match app.tab {
-        Tab::Inbox => ((rows.len().max(1) + titled + 1) as u16).min(left / 2),
+        Tab::Inbox | Tab::Rules => ((rows.len().max(1) + titled + 1) as u16).min(left / 2),
         _ => left - (left / 3).max(7).min(left / 2),
     };
     let [head, table, detail, bottom] = Layout::vertical([
@@ -1501,7 +1540,8 @@ fn draw_tabs(f: &mut Frame, app: &App, on: &str, fleet: &impl Fleet, now: DateTi
         .reversed()
         .bold();
     if empty {
-        f.render_widget(Paragraph::new(nothing(app)), table);
+        let said = no_rules(app).unwrap_or_else(|| nothing(app).to_string());
+        f.render_widget(Paragraph::new(said).wrap(Wrap { trim: true }), table);
     } else {
         let mut t = Table::new(rows, widths);
         if titled > 0 {

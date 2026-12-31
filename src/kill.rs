@@ -594,6 +594,15 @@ pub(crate) fn person(t: &Table, me: u32, terminal: bool) -> Result<(), &'static 
     Ok(())
 }
 
+/// Whether this very command is a person's own ([`person`]); `Err` says why it is taken for an
+/// agent's.
+pub(crate) fn person_here() -> Result<(), String> {
+    use std::io::IsTerminal;
+    let table = names().map_err(|e| format!("the processes cannot be read: {e:#}"))?;
+    let terminal = std::io::stdin().is_terminal();
+    person(&table, std::process::id(), terminal).map_err(str::to_string)
+}
+
 /// An agent: a known agent program, or whatever a pane's shell runs.
 fn is_agent(t: &Table, pid: u32) -> bool {
     agents().contains(&name(t, pid)) || parent(t, pid).is_some_and(|p| is_pane(t, p))
@@ -688,12 +697,19 @@ pub fn daemon_hint(t: &Table, pid: u32) -> Option<&'static str> {
     )
 }
 
+/// A session multiplexer (`scan::mux_of`), whose sessions may be anybody's.
+fn mux_server(t: &Table, pid: u32) -> bool {
+    crate::scan::mux_of(name(t, pid)).is_some()
+}
+
 /// Why no caller may ever signal `pid`: an agent, a pane, a multiplexer or daemon, or anything
 /// above one. What the watch reports hung must pass this, or its own `kill` line is refused.
 /// Every `agent-fleet` process counts a daemon here: a test daemon is only the named caller's
 /// own (`judge_in` proves whose), and the watch and the sweep never signal one either.
 pub fn never_killable(t: &Table, pid: u32) -> Option<String> {
-    protected(t, 0, pid, &|_| false)
+    protected(t, 0, pid, &|_| false).or_else(|| {
+        mux_server(t, pid).then(|| "a multiplexer server: what runs in it may be a person's".into())
+    })
 }
 /// Why `pid` must never be signalled by `me`, if it must not. `test_daemon` exempts a provable
 /// test daemon from the daemon refusal; the judge's ownership rules still decide whose it is.
@@ -830,9 +846,56 @@ pub struct Homes {
     /// `run --detach` groups' members, and everything under either — its detached jobs
     /// wherever they reparented, and the leftovers of a tree it killed (#143).
     pub marked: std::collections::HashSet<u32>,
+    /// Those of `marked` in a tree proven a test's own (`standin`): the one way a multiplexer
+    /// server is the caller's.
+    pub proven: std::collections::HashSet<u32>,
     /// The caller's declared role: a domain-lead or the root-coordinator may kill a proven
     /// orphan whose cwd is in no worktree recorded for another agent, as `keep` already allows.
     pub level: Option<crate::event::Level>,
+    /// Every tree the fleet knows here, and those of them that are main checkouts.
+    pub trees: Vec<String>,
+    pub mains: Vec<String>,
+    /// Whose each named pid is by its marks (#3083). One that is missing counts as unmarked.
+    pub claims: std::collections::HashMap<u32, Claim>,
+}
+
+/// Whose a process is by its marks (`Attrib::whose`), as the caller of `kill` sees it. A mark
+/// refuses or names; it gives no right that its folder does not give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claim {
+    Mine,
+    /// Another agent, which is up.
+    Other(String),
+    /// An agent that is gone and handed its work to nobody.
+    Gone,
+    Unmarked,
+    Unread,
+}
+
+impl Claim {
+    /// `whose` for the agent `me`, by the name the marked agent has now: a predecessor's job is
+    /// its successor's, after a rename and after a handover. `keep` and `kill` both ask this.
+    pub fn of(s: &crate::state::State, me: &str, whose: crate::scan::Whose) -> Self {
+        use crate::scan::Whose;
+        match whose {
+            Whose::Nobody => Self::Unmarked,
+            Whose::Unread => Self::Unread,
+            Whose::Agent(id) => match s.now_named(&id) {
+                id if id == me => Self::Mine,
+                id if s.agents.contains_key(&id) => Self::Other(id),
+                _ => Self::Gone,
+            },
+        }
+    }
+
+    /// The agent that is up and owns it by its marks.
+    pub fn owner(&self, me: &str) -> Option<String> {
+        match self {
+            Self::Mine => Some(me.into()),
+            Self::Other(id) => Some(id.clone()),
+            Self::Gone | Self::Unmarked | Self::Unread => None,
+        }
+    }
 }
 
 /// Whether `pid`, started at `started`, is a leftover of a tree `agent` itself killed (#143): the
@@ -948,13 +1011,41 @@ pub fn named_trees(
 }
 
 /// Whether `pid` is, or runs under, a person's session: a login shell (`-bash`, `-zsh`: what
-/// sshd or a terminal starts for someone who logs in) or a `tmux`/`screen` server. An agent's
+/// sshd or a terminal starts for someone who logs in). An agent's
 /// remote job is `ssh host cmd`, a non-login shell; a held tree never makes a person's shell,
 /// or what they run in it, the agent's.
 fn interactive(t: &Table, pid: u32, sessions: &[u32]) -> bool {
     std::iter::once(pid)
         .chain(ancestors(t, pid))
-        .any(|p| sessions.contains(&p) || matches!(name(t, p), "tmux" | "screen"))
+        .any(|p| sessions.contains(&p))
+}
+
+/// Why `pid`, a multiplexer server, is not the caller's: anybody may have started it there, or
+/// work in it, so neither its folder nor a mark it carries says whose its sessions are. Only
+/// one proven a test's own (`Homes::proven`) is the caller's. `None`: it is, or `pid` is no server.
+fn spared_server(t: &Table, pid: u32, homes: &Homes) -> Option<String> {
+    (mux_server(t, pid) && !homes.proven.contains(&pid)).then(|| {
+        format!(
+            "pid {pid} ({}) is a multiplexer server: what runs in it may be a person's. A test's \
+             own is ended here when its socket is in your scratch folder and nobody is attached; \
+             any other by the stop command of what started it",
+            name(t, pid)
+        )
+    })
+}
+
+/// Why `pid`, in a multiplexer server, is not the caller's: its folder says nothing of whose it
+/// is there, so it takes the caller's mark.
+fn in_multiplexer(t: &Table, pid: u32, homes: &Homes) -> Option<String> {
+    let server = ancestors(t, pid).into_iter().find(|&p| mux_server(t, p))?;
+    (!homes.marked.contains(&pid)).then(|| {
+        format!(
+            "pid {pid} ({}) is not provably yours: it runs in the multiplexer server {server} \
+             ({}) and carries no mark of yours",
+            name(t, pid),
+            name(t, server)
+        )
+    })
 }
 
 /// The held tree (`Homes::held`) a cwd lies in, the deepest; None when it lies in none, or
@@ -986,7 +1077,7 @@ fn home_in<'a>(cwd: &str, worktrees: &'a [String]) -> Option<&'a String> {
 /// checkout is never the caller's root except when its `--in-place` spawn recorded that checkout
 /// as its home; otherwise its processes may be the human's (as in `doctor::killable`). The same
 /// rule holds in `others`: a hand-started agent first seen in a main checkout claims nothing
-/// there, so a lead can still kill a proven orphan in it (#358); a live `--in-place` agent still
+/// there, so it takes no orphan from another agent (#358); a live `--in-place` agent still
 /// protects its checkout. Another agent's assigned path that no fleet-known tree holds yet
 /// counts in `others`, as `tree_owner` already rules for `keep`.
 pub fn homes(
@@ -999,8 +1090,12 @@ pub fn homes(
     Homes {
         held: Vec::new(),
         sessions: Vec::new(),
+        proven: Default::default(),
         marked: std::collections::HashSet::new(),
         level: None,
+        trees: worktrees.to_vec(),
+        mains: mains.to_vec(),
+        claims: std::collections::HashMap::new(),
         mine: agents
             .iter()
             .find(|(id, _, _)| id == me)
@@ -1042,23 +1137,28 @@ pub fn homes_real(
 }
 
 /// Which agent a path belongs to: the one whose worktree is the deepest to contain it.
-/// `assigned` are (agent id, recorded path) on this host as `State::assigned_worktrees`
+/// `assigned` are (agent id, recorded path) on this host as `State::assigned_worktree_details`
 /// reports them — a spawn's worktree root or a hand-started agent's first-seen cwd —
-/// resolved to a tree through `worktrees`, the fleet-known roots, when one holds it.
+/// resolved to a tree through `worktrees`, the fleet-known roots, when one holds it. Nobody's
+/// when two agents have that tree, and in a main checkout (`mains`): a person works there too
+/// (#3083).
 pub fn tree_owner(
     assigned: &[(String, Option<String>)],
     worktrees: &[String],
+    mains: &[String],
     at: &str,
 ) -> Option<String> {
-    assigned
+    let holding: Vec<(&str, &String)> = assigned
         .iter()
         .filter_map(|(id, w)| {
             let w = w.as_deref()?;
             let root = home_in(w, worktrees).map_or(w, String::as_str);
-            inside(at, root).then_some((root.len(), id))
+            inside(at, root).then_some((root, id))
         })
-        .max_by_key(|(n, _)| *n)
-        .map(|(_, id)| id.clone())
+        .collect();
+    let (root, id) = *holding.iter().max_by_key(|(root, _)| root.len())?;
+    let shared = holding.iter().any(|(r, i)| *r == root && *i != id);
+    (!shared && !mains.iter().any(|m| m == root)).then(|| id.clone())
 }
 
 /// A keep's writer and owner must be agents the hub knows (`known`: up in this instance),
@@ -1103,7 +1203,7 @@ pub fn keep_owner(
         Some(owner) => {
             if let Some(named) = for_agent {
                 return Err(format!(
-                    "--for {named} names an owner only for a process no worktree owns; \
+                    "--for {named} names an owner only for a process that is no agent's; \
                      pid {pid} belongs to {owner}"
                 ));
             }
@@ -1143,6 +1243,32 @@ fn orphan_in_worktree(
     test: bool,
 ) -> std::result::Result<(), String> {
     let at = cwd(proof);
+    // Where agents share a tree, or a person works too, the folder proves nothing.
+    let tree = at.as_deref().and_then(|at| home_in(at, &homes.trees));
+    let doubt = tree.and_then(|w| {
+        if homes.mains.contains(w) {
+            Some(format!(
+                "in the main checkout {w} it may be a person's or another agent's"
+            ))
+        } else {
+            (homes.mine.as_ref() == Some(w) && homes.others.contains(w))
+                .then(|| format!("another agent has the worktree {w} too"))
+        }
+    });
+    if let Some(doubt) = doubt {
+        let why = match homes.claims.get(&pid) {
+            Some(Claim::Mine | Claim::Gone | Claim::Other(_)) => None,
+            Some(Claim::Unread) => Some("its environment cannot be read"),
+            Some(Claim::Unmarked) | None => Some("it carries no agent's mark"),
+        };
+        if let Some(why) = why {
+            return Err(format!(
+                "pid {pid} ({}) is not provably yours: {why}, and {doubt}. A person can end it, or \
+                 an agent once the watch has reported it hung",
+                name(t, pid)
+            ));
+        }
+    }
     let relation = if proof == pid {
         "it is an orphan".to_string()
     } else {
@@ -1242,9 +1368,19 @@ pub fn judge_in(
             name(t, a)
         )),
         None if shell.is_some_and(|sh| ancestors(t, pid).contains(&sh)) => Ok(()),
+        None if let Some(why) = spared_server(t, pid, homes) => Err(why),
         // A doctor proof takes any caller's orphan in an unowned tree — a test daemon
         // still needs a worktree the caller owns (orphan_in_worktree decides).
         None if proved(false) && !test_daemon(pid) => Ok(()),
+        None if !homes.marked.contains(&pid)
+            && let Some(Claim::Other(a)) = homes.claims.get(&pid) =>
+        {
+            Err(format!(
+                "pid {pid} ({}) belongs to {a} by its mark; only it may end it",
+                name(t, pid)
+            ))
+        }
+        None if let Some(why) = in_multiplexer(t, pid, homes) => Err(why),
         None if !interactive(t, pid, &homes.sessions)
             && (held_in(homes, cwd(pid).as_deref()).is_some() || homes.marked.contains(&pid)) =>
         {
@@ -1271,6 +1407,33 @@ mod tests {
     use super::hook::agent_start;
     use super::*;
     use crate::event::Level;
+
+    /// Before each key typed on the board a pane's agent is looked at this way: with no answer
+    /// the whole process list is read in its place, as every Mac did (#3059).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn one_process_is_named_as_the_whole_list_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // As an agent program's own link: the file behind it has another name.
+        let link = dir.path().join("claude");
+        std::os::unix::fs::symlink("/bin/bash", &link).unwrap();
+        // It waits on its stdin, which closes with the test.
+        let mut child = std::process::Command::new(&link)
+            .args(["-c", "read -r line"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        crate::wait_named(child.id(), "claude");
+        let got = crate::platform::glance(child.id());
+        let listed = names().map(|mut all| all.remove(&child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (got, listed) = (got.unwrap(), listed.unwrap().unwrap());
+        assert_eq!((got.name.as_str(), got.zombie), ("claude", false));
+        assert_eq!(got.ppid, std::process::id());
+        assert_eq!((listed.name, listed.ppid), (got.name, got.ppid));
+        assert_eq!(crate::platform::glance(child.id()), None, "gone");
+    }
 
     /// #2456: a path counts by whole parts in one of the two spellings, a link turned since
     /// proves nothing, and a registered instance's data dir is no test's in either.
@@ -2148,6 +2311,7 @@ mod tests {
             sessions: vec![],
             marked: Default::default(),
             level: None,
+            ..Homes::default()
         }
     }
 
@@ -2206,7 +2370,11 @@ mod tests {
                 held: vec![],
                 sessions: vec![],
                 marked: Default::default(),
+                proven: Default::default(),
                 level: None,
+                trees: wts.clone(),
+                mains: vec![],
+                claims: Default::default(),
             },
             "the longest recorded worktree holds the cwd"
         );
@@ -2254,7 +2422,7 @@ mod tests {
             a("agent:h/s/c", None),
             a("agent:h/s/d", Some("/other")),
         ];
-        let owner = |at: &str| tree_owner(&assigned, &trees, at);
+        let owner = |at: &str| tree_owner(&assigned, &trees, &[], at);
         assert_eq!(owner("/w/mine").as_deref(), Some("agent:h/s/a"));
         assert_eq!(
             owner("/w/mine/sub/dir").as_deref(),
@@ -2266,17 +2434,179 @@ mod tests {
         assert_eq!(owner("/w/mine2"), None, "a prefix is not inside");
         // a hand-started agent's first-seen cwd resolves to the tree that holds it
         let assigned = vec![a("agent:h/s/a", Some("/w/mine/web"))];
-        let owner = |at: &str| tree_owner(&assigned, &trees, at);
+        let owner = |at: &str| tree_owner(&assigned, &trees, &[], at);
         assert_eq!(owner("/w/mine").as_deref(), Some("agent:h/s/a"));
         assert_eq!(owner("/w/mine/srv").as_deref(), Some("agent:h/s/a"));
         // and when no known tree holds it, the recorded path still attributes
         assert_eq!(owner("/w/mine/web/x").as_deref(), Some("agent:h/s/a"));
         let assigned = vec![a("agent:h/s/a", Some("/elsewhere/run"))];
         assert_eq!(
-            tree_owner(&assigned, &trees, "/elsewhere/run/x").as_deref(),
+            tree_owner(&assigned, &trees, &[], "/elsewhere/run/x").as_deref(),
             Some("agent:h/s/a")
         );
-        assert_eq!(tree_owner(&assigned, &trees, "/elsewhere"), None);
+        assert_eq!(tree_owner(&assigned, &trees, &[], "/elsewhere"), None);
+    }
+
+    /// #3083: a tree two agents have names nobody, whichever id sorts last, and a main checkout
+    /// nobody even with one.
+    #[test]
+    fn a_shared_tree_and_a_main_checkout_name_nobody() {
+        let a = |id: &str, t: &str| (id.to_string(), Some(t.to_string()));
+        let trees: Vec<String> = ["/r", "/r/.wt/x", "/w"].map(String::from).into();
+        let mains = vec!["/r".to_string()];
+        let owner = |assigned: &[(String, Option<String>)], at: &str| {
+            tree_owner(assigned, &trees, &mains, at)
+        };
+        for (one, two) in [("a:1", "a:2"), ("a:2", "a:1")] {
+            assert_eq!(owner(&[a(one, "/w"), a(two, "/w/sub")], "/w/x"), None);
+        }
+        assert_eq!(owner(&[a("a:1", "/w")], "/w/x").as_deref(), Some("a:1"));
+        assert_eq!(owner(&[a("a:1", "/r")], "/r/x"), None, "a main checkout");
+        let nested = [a("a:1", "/r"), a("a:2", "/r/.wt/x")];
+        assert_eq!(owner(&nested, "/r/.wt/x/src").as_deref(), Some("a:2"));
+    }
+
+    /// #3083: whose a mark is, for the agent that asks: `keep` and `kill` both take it from here.
+    #[test]
+    fn a_claim_is_by_the_name_the_marked_agent_has_now() {
+        use crate::scan::Whose;
+        let mut s = crate::state::State::default();
+        let (me, other) = ("agent:h/s/me", "agent:h/s/other");
+        for id in [me, other] {
+            let host = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let up = crate::event::Known::AgentUp(crate::event::AgentUp {
+                agent: id.into(),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: None,
+            });
+            s.apply(&crate::event::Envelope::new(host, "s", up).into_event());
+        }
+        s.successors.insert("agent:h/s/before".into(), me.into());
+        s.renamed.insert("agent:h/s/old-name".into(), me.into());
+        let of = |who: &str, id: &str| Claim::of(&s, who, Whose::Agent(id.into()));
+        // Each case: the mark, its claim for me and for the other lead, and the owner of a keep.
+        for (mark, mine, theirs, owner) in [
+            (me, Claim::Mine, Claim::Other(me.into()), Some(me)),
+            (other, Claim::Other(other.into()), Claim::Mine, Some(other)),
+            (
+                "agent:h/s/before",
+                Claim::Mine,
+                Claim::Other(me.into()),
+                Some(me),
+            ),
+            (
+                "agent:h/s/old-name",
+                Claim::Mine,
+                Claim::Other(me.into()),
+                Some(me),
+            ),
+            ("agent:h/s/gone", Claim::Gone, Claim::Gone, None),
+        ] {
+            assert_eq!(of(me, mark), mine, "{mark}");
+            assert_eq!(of(other, mark), theirs, "{mark}");
+            assert_eq!(of(me, mark).owner(me).as_deref(), owner, "{mark}");
+            assert_eq!(of(other, mark).owner(other).as_deref(), owner, "{mark}");
+        }
+        for (whose, claim) in [
+            (Whose::Nobody, Claim::Unmarked),
+            (Whose::Unread, Claim::Unread),
+        ] {
+            let got = Claim::of(&s, me, whose);
+            assert_eq!(got.owner(me), None);
+            assert_eq!(got, claim);
+        }
+    }
+
+    /// #3083: two leads at home in one main checkout. A mark says whose an orphan there is;
+    /// with none, or one that cannot be read, no agent ends it, a lead neither, also when one
+    /// agent alone lives there.
+    #[test]
+    fn an_orphan_in_a_main_checkout_is_ended_only_by_its_mark() {
+        let wts: Vec<String> = ["/r", "/w/one"].map(String::from).into();
+        let mains = vec!["/r".to_string()];
+        let mut t = fleet();
+        for pid in [700, 701] {
+            t.insert(
+                pid,
+                Proc {
+                    ppid: 1,
+                    name: "sh".into(),
+                    args: None,
+                    service: None,
+                },
+            );
+        }
+        let cwd = |p: u32| Some(if p == 700 { "/r/gate" } else { "/w/one" }.to_string());
+        let at_home = |id: &str| (id.to_string(), Some("/r".to_string()), true);
+        for agents in [vec!["a:1", "a:2"], vec!["a:2", "a:1"], vec!["a:1"]] {
+            let agents: Vec<_> = agents.into_iter().map(at_home).collect();
+            for level in [None, Some(Level::DomainLead), Some(Level::RootCoordinator)] {
+                let go = |claim: Option<Claim>| {
+                    let mut h = homes("a:1", &agents, &wts, &mains);
+                    h.level = level;
+                    h.claims.extend(claim.map(|c| (700, c)));
+                    judge_in(&t, ME, 700, |_| false, &h, &cwd, &|_| false)
+                };
+                assert_eq!(go(Some(Claim::Mine)), Ok(()));
+                assert_eq!(go(Some(Claim::Gone)), Ok(()), "a gone agent's leftover");
+                let other = go(Some(Claim::Other("a:2".into()))).unwrap_err();
+                assert!(other.contains("belongs to a:2 by its mark"), "{other}");
+                for none in [None, Some(Claim::Unmarked)] {
+                    let why = go(none).unwrap_err();
+                    assert!(why.contains("carries no agent's mark"), "{why}");
+                    assert!(why.contains("A person can end it"), "{why}");
+                }
+                let unread = go(Some(Claim::Unread)).unwrap_err();
+                assert!(unread.contains("cannot be read"), "{unread}");
+            }
+        }
+        // The same in a linked worktree that two agents have, in either order.
+        for agents in [["a:1", "a:2"], ["a:2", "a:1"]] {
+            let agents = agents.map(|id| (id.to_string(), Some("/w/one".to_string()), false));
+            let go = |agents: &[_], claim| {
+                let mut h = homes("a:1", agents, &wts, &mains);
+                h.claims.insert(701, claim);
+                judge_in(&t, ME, 701, |_| false, &h, &cwd, &|_| false)
+            };
+            assert_eq!(go(&agents, Claim::Mine), Ok(()));
+            assert_eq!(go(&agents, Claim::Gone), Ok(()));
+            assert!(go(&agents, Claim::Other("a:2".into())).is_err());
+            for claim in [Claim::Unmarked, Claim::Unread] {
+                let why = go(&agents, claim).unwrap_err();
+                assert!(
+                    why.contains("another agent has the worktree /w/one too"),
+                    "{why}"
+                );
+                assert!(!why.contains("main checkout"), "{why}");
+            }
+            // Held by its record or name too: the other agent's tree still wins.
+            let mut h = homes("a:1", &agents, &wts, &mains);
+            h.held = vec!["/w/one".into()];
+            assert!(judge_in(&t, ME, 701, |_| false, &h, &cwd, &|_| false).is_err());
+        }
+        // A mark gives no right by itself: a caller at home elsewhere, and no lead.
+        let mut h = homes(
+            "a:3",
+            &[("a:3".into(), Some("/w/one".into()), false)],
+            &wts,
+            &mains,
+        );
+        h.claims.insert(700, Claim::Mine);
+        assert!(judge_in(&t, ME, 700, |_| false, &h, &cwd, &|_| false).is_err());
+        // In a linked worktree the folder stands, but for what another agent marked.
+        let one = |claim| {
+            let mut h = h.clone();
+            h.claims.insert(701, claim);
+            judge_in(&t, ME, 701, |_| false, &h, &cwd, &|_| false)
+        };
+        assert_eq!(one(Claim::Unmarked), Ok(()));
+        assert_eq!(one(Claim::Unread), Ok(()));
+        assert!(one(Claim::Other("a:1".into())).is_err());
     }
 
     #[test]
@@ -2336,7 +2666,7 @@ mod tests {
         };
         let go = |pid, me| judge_in(&t, ME, pid, |_| false, &h(me), &cwd, &|_| false);
         let main = go(700, "a:main").unwrap_err();
-        assert!(main.contains("records no worktree for you"), "{main}");
+        assert!(main.contains("in the main checkout /r"), "{main}");
         assert!(go(700, "a:hand").is_err(), "not in the caller's worktree");
         assert_eq!(go(701, "a:hand"), Ok(()), "a linked worktree still works");
     }
@@ -2378,7 +2708,14 @@ mod tests {
             _ => None,
         };
         let go = |pid, me| judge_in(&t, ME, pid, |_| false, &h(me), &cwd, &|_| false);
-        assert_eq!(go(700, "a:in-place"), Ok(()));
+        // Its home, yet a person works there too: only what carries its mark (#3083).
+        assert!(go(700, "a:in-place").is_err());
+        let mut own = h("a:in-place");
+        own.claims.insert(700, Claim::Mine);
+        assert_eq!(
+            judge_in(&t, ME, 700, |_| false, &own, &cwd, &|_| false),
+            Ok(())
+        );
         let other = go(701, "a:in-place").unwrap_err();
         assert!(other.contains("recorded for another agent"), "{other}");
     }
@@ -2407,7 +2744,7 @@ mod tests {
             "a hand-started agent first seen in a linked worktree still claims it"
         );
 
-        // A lead kills a proven orphan in the main checkout a hand-started agent was first seen in.
+        // There a lead ends what a gone agent left, by its mark, and nothing unmarked (#3083).
         let mut t = fleet();
         t.insert(
             700,
@@ -2421,6 +2758,8 @@ mod tests {
         let cwd = |_: u32| Some("/repo/demo/backend".to_string());
         let mut h = homes("a:lead", &[ag("a:hand", "/repo/web", false)], &wts, &mains);
         h.level = Some(Level::RootCoordinator);
+        assert!(judge_in(&t, ME, 700, |_| false, &h, &cwd, &|_| false).is_err());
+        h.claims.insert(700, Claim::Gone);
         assert_eq!(
             judge_in(&t, ME, 700, |_| false, &h, &cwd, &|_| false),
             Ok(())
@@ -2530,6 +2869,58 @@ mod tests {
         }
     }
 
+    /// A multiplexer server standing in a tree is nobody's leftover, by each of its names and
+    /// each way a folder makes an orphan the caller's: a tree it holds, its own worktree, and
+    /// for a lead a tree nobody has. Nor is what runs in one.
+    #[test]
+    fn a_multiplexer_server_is_spared_wherever_it_stands() {
+        let at = |_: u32| Some("/w/mine/web".to_string());
+        let ways = [
+            Homes {
+                held: vec!["/w/mine".into()],
+                ..Homes::default()
+            },
+            mine(),
+            Homes {
+                level: Some(Level::DomainLead),
+                ..Homes::default()
+            },
+        ];
+        for name in ["tmux", "tmux: server", "screen", "SCREEN", "zellij"] {
+            let mut t = fleet();
+            t.insert(700, proc_named(1, name));
+            t.insert(701, proc_named(700, "vim"));
+            t.insert(702, proc_named(1, "make"));
+            for (way, homes) in ways.iter().enumerate() {
+                let judged = |pid| judge_in(&t, ME, pid, |_| false, homes, &at, &|_| false);
+                assert_eq!(judged(702), Ok(()), "{way}: any other orphan there");
+                let why = judged(700).expect_err(&format!("{name}, way {way}"));
+                assert!(why.contains("is a multiplexer server"), "{why}");
+                let why = judged(701).expect_err(&format!("in {name}, way {way}"));
+                assert!(why.contains("runs in the multiplexer server 700"), "{why}");
+            }
+            // Neither a mark nor a report of the watch or doctor makes a server the caller's.
+            let marked = Homes {
+                marked: [700, 701].into(),
+                ..mine()
+            };
+            let judged = |homes: &Homes, pid, proof| {
+                judge_in(&t, ME, pid, |_| proof, homes, &at, &|_| false)
+            };
+            for proof in [false, true] {
+                assert!(judged(&marked, 700, proof).is_err(), "{name}: {proof}");
+                assert_eq!(judged(&marked, 701, proof), Ok(()), "its own by its mark");
+            }
+            assert!(never_killable(&t, 700).is_some(), "{name}");
+            // A test's own, proven whole (`standin`).
+            let proven = Homes {
+                proven: [700].into(),
+                ..marked
+            };
+            assert_eq!(judged(&proven, 700, false), Ok(()), "{name}");
+        }
+    }
+
     fn proc_named(ppid: u32, name: &str) -> Proc {
         Proc {
             ppid,
@@ -2606,8 +2997,7 @@ mod tests {
             others: vec![],
             held: vec!["/wt/repo/dv-1-check".into()],
             sessions: vec![51],
-            marked: Default::default(),
-            level: None,
+            ..Homes::default()
         };
         assert_eq!(
             judge_in(&t, 22, 32, |_| false, &homes, &cwd, &|_| false),

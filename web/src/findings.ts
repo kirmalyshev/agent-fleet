@@ -86,6 +86,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   path: ["the host's owner", "The `agent-fleet` on this host's PATH is not the one it runs; the detail says which."],
   "fleet-rules": ["the repository's lead, or you for this machine's file", "Something in fleet.toml does not hold as it is written; the detail says what and why. Nothing is stopped."],
   "merge-mode": ["the repository's lead, or you for this machine's file", "A repository does not say who merges, or says it with a word this program does not know; the detail names it. An unknown word is read as \"ask\"."],
+  "checkout-held": ["whoever the detail names", "A repository's checkout on this machine is behind its default branch for more than a day and is not pulled, so scripts merged since do not run there. The detail says what holds it and who can clear it."],
   "fleet-toml": ["the repository's lead", "This checkout's fleet.toml lags the default branch, and the host reads the checkout: pull it."],
   hooks: ["the machine's owner", "A hook agent-fleet needs is missing; the detail names the file and the line to add."],
   rotate: ["the coordinator, then you", "The coordinator's swap to a fresh session failed; the host asks again after its next compaction. If its pane was left at the shell, it needs a start by hand: the BLOCKED tell has the command.", true],
@@ -110,6 +111,14 @@ export function findingPlain(kind: string): Plain {
   const words = Object.hasOwn(FINDING_PLAIN, kind) ? FINDING_PLAIN[kind] : undefined;
   if (!words) return {who: null, next: 'No rule for this kind yet; see the detail.', you: false};
   return {who: words[0], next: words[1], you: !!words[2]};
+}
+
+/** A kind's words in two: `line`, the first sentence and who does what, and `rest`, every
+ * sentence after it. */
+export function findingParts(kind: string): {line: string; rest: string} {
+  const {who, next} = findingPlain(kind);
+  const first = /^.*?\.(?=\s|$)/.exec(next)?.[0] ?? next;
+  return {line: who ? `${first} Handled by ${who}.` : first, rest: next.slice(first.length).trim()};
 }
 
 /** The plain words cut at their backticks: every odd part is code. */

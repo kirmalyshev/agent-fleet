@@ -5,6 +5,7 @@ mod going;
 mod inbox;
 mod merge_yes;
 mod open_long;
+mod rules;
 use crate::state::Agent;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -325,6 +326,7 @@ fn a_rule_row_puts_expiry_in_for_and_explains_itself() {
     };
     let hold = |pid: u32, cwd: &str, mins: i64, waiting: bool| {
         let h = ResourceHold {
+            agent: None,
             host: "h".into(),
             resource: "sim".into(),
             pid,
@@ -359,7 +361,7 @@ fn a_rule_row_puts_expiry_in_for_and_explains_itself() {
     .map(ev)
     .collect();
     let state = State::fold(&events);
-    let mut tables: [TableState; 10] = Default::default();
+    let mut tables: [TableState; TABS.len()] = Default::default();
     tables[Tab::Resources as usize].select(Some(1));
     let mut app = App {
         tab: Tab::Resources,
@@ -455,6 +457,7 @@ fn fleet_state() -> State {
         ),
         ev(
             Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "CI".into(),
                 owner: None,
                 unblocks_when: None,
@@ -478,6 +481,7 @@ fn fleet_state() -> State {
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

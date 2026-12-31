@@ -107,7 +107,7 @@ impl Line {
         }
     }
 
-    fn time(&self) -> Option<DateTime<Utc>> {
+    pub(crate) fn time(&self) -> Option<DateTime<Utc>> {
         match self {
             Line::SetUp { time } | Line::Since { time } | Line::TakenAway { time } => Some(*time),
             _ => None,
@@ -235,7 +235,7 @@ impl Unwritten {
     }
 }
 
-fn first_day() -> DateTime<Utc> {
+pub(crate) fn first_day() -> DateTime<Utc> {
     FIRST_DAY.parse().expect("a date")
 }
 
@@ -351,7 +351,7 @@ fn host_ran(base: &Path, data_dir: &Path) -> Result<bool, Unwritten> {
 
 /// Whether what runs on `data_dir` writes nothing in `base`: its folder is thrown away and `base`
 /// is not (`scratch_host`). Neither needs to be there yet.
-fn passes_by(data_dir: &Path, base: &Path) -> bool {
+pub(crate) fn passes_by(data_dir: &Path, base: &Path) -> bool {
     let thrown = |dir: &Path| {
         let there = dir.ancestors().find(|d| d.canonicalize().is_ok());
         there.is_some_and(|d| disposable(d).is_some())

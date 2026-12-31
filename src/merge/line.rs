@@ -222,7 +222,7 @@ fn said(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::{AsRawFd as _, BorrowedFd};
     use std::sync::Mutex;
 
     use rustix::fs::{FlockOperation, flock};
@@ -386,7 +386,12 @@ mod tests {
     #[test]
     fn a_look_takes_nobody_for_the_waiter() {
         let r = Rig::new();
-        killed(r.stands(5, &asked(90, "a")));
+        let first = r.stands(5, &asked(90, "a"));
+        // What another test's child has from its fork to its exec: here over the first look.
+        // SAFETY: the ticket has the descriptor open.
+        let held = unsafe { BorrowedFd::borrow_raw(first._held.as_raw_fd()) };
+        let mut copy = Some(held.try_clone_to_owned().unwrap());
+        killed(first);
         let second = r.stands(6, &asked(60, "b"));
         let dead = std::fs::read_dir(folder(&r.lock))
             .unwrap()
@@ -397,8 +402,10 @@ mod tests {
         let look = File::open(&dead).unwrap();
         let gone = (0..500).any(|_| {
             std::thread::sleep(Duration::from_millis(10));
-            flock(&look, FlockOperation::NonBlockingLockShared).unwrap();
-            second.ahead().unwrap().is_empty()
+            let looks = flock(&look, FlockOperation::NonBlockingLockShared).is_ok();
+            let gone = looks && second.ahead().unwrap().is_empty();
+            drop(copy.take());
+            gone
         });
         assert!(gone, "a look was taken for the waiter");
     }

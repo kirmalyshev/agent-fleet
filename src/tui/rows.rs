@@ -64,7 +64,7 @@ pub(super) fn tasks_shown(app: &App) -> Vec<(&String, &crate::state::Task)> {
 }
 
 /// From this width on a table shows its further columns.
-const WIDE: u16 = 120;
+pub(super) const WIDE: u16 = 120;
 
 /// The room of the last column beside `columns`, the space between them and the row's mark.
 pub(super) fn left_of(width: u16, columns: &[u16]) -> usize {
@@ -87,6 +87,7 @@ fn held_up(s: &State, id: &str, a: &crate::state::Agent) -> Vec<Line<'static>> {
         let asked = (s.asks.values().filter_map(|q| q.open())).filter(|q| q.by == id);
         l.extend(asked.map(|q| format!("Waits for an answer: {}", q.question)));
         l.extend(s.wait_of(id).map(|b| format!("Waits for: {}", b.what)));
+        l.extend(s.kept(id).map(|(_, b)| format!("Kept at rest: {}", b.what)));
     }
     l.iter().map(|t| Line::styled(flat(t), waits())).collect()
 }
