@@ -3798,7 +3798,7 @@ the host's own process, 8 minutes at most. It types nothing into the old pane, w
 words may stand: it makes a workspace of its own in `[coordinator] cwd`, else in the folder of the
 start record, else where the old pane's shell stands,
 asks everything once more, and starts the session there with the rotation's prompt and the
-handover, whose age is said. It is done only when the record has a new session of the coordinator;
+handover, whose age is said. It is done only when the record has had a new session of the coordinator for half a minute;
 the time does not run while the hub is away, and a program that is gone before it is a failed try. A start by hand
 is seen by its start record, written before the program starts: it holds the host's own for 5
 minutes, and the command gives way to a try that has begun. A try that fails, panics or outlives its host goes back to `Vacant`

@@ -29,6 +29,9 @@ const TRY_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 8 * 6
 const BY_HAND: TimeDelta = TimeDelta::minutes(5);
 /// Between two looks at whether the new one is on the record.
 const RECORD_POLL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
+/// How long the new one must stay on the record: one that is refused its sign-in or an option may
+/// be there for some seconds.
+const STAYS: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
 /// The longest one look takes.
 const LOOK_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 45 });
 /// What herdr is given to see the new program.
@@ -446,7 +449,7 @@ impl Host {
                 ));
             }
             Holds::Shell => {
-                let quiet = shell_alone(&self.cfg.mux, &made.pane).await == Some(true)
+                let quiet = self.only_shell(&made.pane).await
                     && matches!(ended::capture(&self.cfg.mux, &made.pane).await, Ok(None));
                 if !quiet {
                     return Err(format!(
@@ -454,10 +457,9 @@ impl Host {
                         made.workspace
                     ));
                 }
-                let asked = json!({ "workspace_id": made.workspace });
-                if let Err(e) = herdr_call(&self.cfg.mux, "workspace.close", asked).await {
-                    return Err(format!("close the workspace {}: {e:#}", made.workspace));
-                }
+                self.close_made(made)
+                    .await
+                    .map_err(|e| format!("close the workspace {}: {e:#}", made.workspace))?;
             }
         }
         let Some(dir) = self.cfg.config_dir.as_deref() else {
@@ -476,6 +478,20 @@ impl Host {
             Some(_) => Ok(()),
             None => Err("the end of the last try could not be written down".into()),
         }
+    }
+
+    /// On herdr the workspace. Elsewhere its one pane: in Orca a workspace is the whole folder,
+    /// with a person's terminals, and closing it closes nothing.
+    async fn close_made(&self, made: &Made) -> Result<()> {
+        let mux = &self.cfg.mux;
+        match mux.is_herdr() {
+            true => {
+                let asked = json!({ "workspace_id": made.workspace });
+                herdr_call(mux, "workspace.close", asked).await?
+            }
+            false => herdr_call(mux, "pane.close", json!({ "pane_id": made.pane })).await?,
+        };
+        Ok(())
     }
 
     async fn vacancy_try(&self, dir: &Path, attempt: u32, session: &str, v: &Vacancy) {
@@ -536,14 +552,17 @@ impl Host {
         pane: &str,
         mut left: Duration,
     ) -> Result<()> {
+        let mut seen: Option<tokio::time::Instant> = None;
         loop {
-            let view = self.view()?;
-            if !roots(&view.state, Some((&v.agent, session))).is_empty() {
-                return Ok(());
+            // First: the record may hold it for a while after its end.
+            if self.program_gone(pane).await {
+                bail!("the new session ended soon after its start");
             }
-            let gone = matches!(self.pane_holds(pane).await, Holds::Gone);
-            if gone || program_missing(&self.cfg.mux, pane).await {
-                bail!("the new session ended before it was on the fleet's record");
+            let view = self.view()?;
+            if roots(&view.state, Some((&v.agent, session))).is_empty() {
+                seen = None;
+            } else if seen.get_or_insert_with(tokio::time::Instant::now).elapsed() >= STAYS {
+                return Ok(());
             }
             if left.is_zero() {
                 bail!("the new session did not come on the fleet's record in time");
@@ -553,6 +572,38 @@ impl Host {
                 left = left.saturating_sub(RECORD_POLL);
             }
         }
+    }
+
+    /// Whether nothing runs in `pane` but its shell. Not every multiplexer names what is in front
+    /// (tmux): then no process may be under the shell. Cannot tell is no.
+    async fn only_shell(&self, pane: &str) -> bool {
+        let mux = &self.cfg.mux;
+        if !matches!(self.pane_holds(pane).await, Holds::Shell) {
+            return false;
+        }
+        match shell_alone(mux, pane).await {
+            Some(alone) => alone,
+            None => match ended::shell_of(mux, pane).await {
+                Ok(Some(shell)) => {
+                    let all = crate::platform::processes();
+                    all.contains_key(&shell) && !all.values().any(|p| p.ppid == shell)
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Whether the program started in `pane` has ended: three looks in a row.
+    async fn program_gone(&self, pane: &str) -> bool {
+        for look in 0..3 {
+            if look > 0 {
+                tokio::time::sleep(crate::pane_shell::LOOK_WAIT).await;
+            }
+            if !matches!(self.pane_holds(pane).await, Holds::Gone) && !self.only_shell(pane).await {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether a person started one a moment ago: the command notes it before it starts it. The
@@ -601,7 +652,13 @@ impl Host {
             }),
         };
         if let Err(e) = rotate::update_rotation(dir, &made).await {
-            self.comeback_close(Some(workspace)).await;
+            let made = Made { pane, workspace };
+            if let Err(e) = self.close_made(&made).await {
+                eprintln!(
+                    "agent-fleet host: close the workspace {}: {e:#}",
+                    made.workspace
+                );
+            }
             return Err(e);
         }
         crate::pane_setup::pane_ready(mux, &pane, &ready.name)
@@ -806,10 +863,14 @@ pub(super) mod tests {
         }
 
         pub fn down(&self) {
+            self.down_of(&self.session);
+        }
+
+        fn down_of(&self, session: &str) {
             self.add(Known::AgentDown(crate::event::AgentDown {
                 agent: ROOT.into(),
                 reason: Some("agent left the pane".into()),
-                session: Some(self.session.clone()),
+                session: Some(session.into()),
             }));
         }
 
@@ -929,12 +990,33 @@ pub(super) mod tests {
         *rig.fake.start.lock().unwrap() = FakeStart::Fleeting;
         rig.pass().await;
         let v = rig.vacancy().await;
-        assert!(v.reason.contains("ended before it was on"), "{}", v.reason);
+        assert!(
+            v.reason.contains("ended soon after its start"),
+            "{}",
+            v.reason
+        );
         assert_eq!((v.tries, rig.starts(), rig.rooms()), (1, 1, 0));
         *rig.fake.start.lock().unwrap() = FakeStart::Works;
         rig.hurry();
         rig.pass().await;
         assert!(matches!(rig.now().await, Rotation::Done { attempt: 3, .. }));
+    }
+
+    /// The same with the program on the record for a moment.
+    #[tokio::test]
+    async fn one_that_is_on_the_record_for_a_moment_does_not_end_the_vacancy() {
+        let rig = Rig::vacant(false).await;
+        *rig.unrecorded.lock().unwrap() = true;
+        rig.host.rotate_once(&mut false).await;
+        while rig.starts() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let up = rig.root_up(ROOT, "h", "n1:p1");
+        tokio::time::sleep(STAYS / 2).await;
+        rig.fake.rooms.lock().unwrap().insert("n1:p1".into(), false);
+        rig.down_of(&up);
+        rig.tried().await;
+        assert_eq!((rig.vacancy().await.tries, rig.rooms()), (1, 0));
     }
 
     /// It runs and says nothing, at a question perhaps: no second one beside it.

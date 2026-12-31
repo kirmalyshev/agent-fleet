@@ -416,6 +416,10 @@ impl Host {
         agent: &str,
         record: &Record,
     ) -> Result<(String, String), String> {
+        // Only herdr lists them; the return was never tried on the others.
+        if !self.cfg.mux.is_herdr() {
+            return Err("the multiplexer does not list its workspaces".into());
+        }
         let name = crate::agent_id::short(agent);
         let (pane, workspace) = self.fresh_workspace(name, &record.folder).await?;
         if let Err(e) = crate::pane_setup::pane_ready(&self.cfg.mux, &pane, name).await {
@@ -457,8 +461,14 @@ impl Host {
         if !Path::new(folder).is_dir() {
             return Err(format!("its folder {folder} is gone"));
         }
-        let open = herdr_call(&self.cfg.mux, "workspace.list", json!({})).await;
-        let open = open.ok().and_then(|l| l["workspaces"].as_array().cloned());
+        // tmux, Orca and T3 Code list none, and open a new terminal at each call.
+        let open = match self.cfg.mux.is_herdr() {
+            true => {
+                let open = herdr_call(&self.cfg.mux, "workspace.list", json!({})).await;
+                open.ok().and_then(|l| l["workspaces"].as_array().cloned())
+            }
+            false => Some(Vec::new()),
+        };
         let Some(open) = open else {
             return Err("the multiplexer does not list its workspaces".into());
         };
@@ -480,7 +490,7 @@ impl Host {
         Ok((pane.to_string(), workspace.to_string()))
     }
 
-    pub(in crate::host) async fn comeback_close(&self, workspace: Option<String>) {
+    async fn comeback_close(&self, workspace: Option<String>) {
         if let Some(workspace) = workspace {
             let asked = json!({ "workspace_id": workspace });
             if let Err(e) = herdr_call(&self.cfg.mux, "workspace.close", asked).await {
