@@ -2879,6 +2879,7 @@ mod tests {
         let open = OpenPr {
             implementer: Some(WORKER.into()),
             ready: Some(Ready {
+                told: None,
                 sha: "a".repeat(40),
                 worker: WORKER.into(),
                 profile: None,

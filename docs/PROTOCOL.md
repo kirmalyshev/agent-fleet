@@ -2642,6 +2642,14 @@ built from the waiting assignment and the events that ended the others, so the l
 once, also from a restarted host. Its lead gets no `IDLE` ring for it until `stale_min` after the
 last of them ended. A free-text blocker (`block`) is not covered.
 
+A task nobody holds whose link is a pull request (#3185) is told of too, blockers included: once
+nothing holds it any more, one `UNBLOCKED` goes to its lead, or if that one is not up to the lead
+that planned it, or to the coordinator. The host of that receiver lists the open pull requests right
+before it, and tells nothing of one that ended; without an answer it asks again after 10 minutes.
+The event id is built from the task and the newest end, so a blocker set and resolved again is told
+again. An end older than 24 hours is not told: after an update that folds the log anew each old task
+would bring its own.
+
 ## Idle agents
 
 What keeps an agent from being retired is one list (`recommend::keeps`, #1221): it works; an
@@ -4409,6 +4417,28 @@ By itself the cleanup also leaves such an agent when a lead above it, or the coo
 The state keeps both facts per agent (`given_back`, `lead_work`) until its life ends, and a given
 back task until the agent has it again.
 
+**An open pull request that only waits** (#3185) keeps its agent no longer, for a lead's `retire`
+with no card and for the cleanup by itself, when all four are proved (`src/release_wait.rs`,
+`src/retire/open_pr.rs`):
+
+1. The worktree is clean and on the branch of the pull request, and its head is the head GitHub
+   names. That another branch of the remote has the commit is not enough.
+2. The agent's newest `READY` names that very head in full, and no `CHANGES` stands: no verdict at
+   that head or after the `READY`, none told to it since (`CHANGES` or `FIX`, by anybody, about
+   anything), no review on GitHub that asks for changes, and no check known to be red there.
+3. An open task nobody holds has the pull request as its link and an open blocker or an open task
+   before it. A number or "waits for" in a title does not count. This task may be the one the agent
+   gave back; any other one it gave back that nobody has keeps it.
+4. No unread message, no question from it or to it without an answer, no other open task. What else
+   keeps an agent keeps this one too.
+
+Two open pull requests, a fork's, a borrowed tree, and every answer that is missing (GitHub, a head,
+git, a state from before the field) keep the agent; the refusal names each condition that is missing
+and the command that meets it. The host asks all of it again right before the pane closes. The
+branch and the pull request are not touched, and `retire.result` says which pull request stays open
+at which head, which task takes it up, what it waits for and who asked. The state keeps on the
+`READY` when its author was last told `CHANGES` or `FIX` (`told`).
+
 An unread `INFO` of its own direct lead, or of the one that lead followed, holds no `retire` that
 this lead asks for. A status line of a host (`HELD`, `IDLE`, `SLOW`, `RATE_LIMIT`, `INFO`, `FYI`,
 `UNMANAGED`, `UNREAD`) holds neither that nor the cleanup by itself, nor the `review.recorded` retire
@@ -4483,7 +4513,8 @@ merged PR in the same repo; anything else is reported. Under `[watch_prs]` `ours
 closed; `--apply` tells the root coordinator of each orphan it does not close, again on a later run once the earlier
 tell is delivered; a tell still pending is not repeated. The default `guarded` is
 `AGENTS.md`, `CLAUDE.md`, `README.md`, `docs/`, `schema/`; setting it replaces that list. A PR whose
-file list hits `gh`'s cap of 100 counts as guarded. Nothing is closed while a live agent's
+file list hits `gh`'s cap of 100 counts as guarded. One that an open task has as its link is reported and never
+closed (#3185). Nothing is closed while a live agent's
 branch is unknown; a repo or row `gh` cannot read is an `orphan-pr` error line, and so is a
 fleet.toml `doctor` cannot read (no fleet.toml, or no checkout, means the check is off). With `[orphan_pr] apply = true` (default off) the host's watch loop runs the same step every 30 minutes
 from the fleet.toml of each spawn checkout the host knows (`[repos]` and `--repo`) (never its working directory: a service starts it in `/`), on its own task with a 5-minute limit: it closes the superseded PRs and tells the root

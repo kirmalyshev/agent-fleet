@@ -1212,6 +1212,7 @@ mod tests {
         let reviewer = "agent:h/s/s-rv7-01234567";
         let open = OpenPr {
             ready: Some(Ready {
+                told: None,
                 sha: sha.clone(),
                 worker: "agent:h/s/dv-7".into(),
                 profile: Some("devin".into()),
@@ -1254,6 +1255,7 @@ mod tests {
         .unwrap();
         let open = OpenPr {
             ready: Some(Ready {
+                told: None,
                 sha: sha.clone(),
                 worker: "agent:h/s/dv-7".into(),
                 profile: Some("devin".into()),
@@ -1279,6 +1281,7 @@ mod tests {
         let sha = "01234567".repeat(5);
         let open = OpenPr {
             ready: Some(Ready {
+                told: None,
                 sha,
                 worker: "agent:h/s/dv-7".into(),
                 profile: Some("devin".into()),
@@ -1327,6 +1330,7 @@ mod tests {
         let now = chrono::Utc::now();
         let open = OpenPr {
             ready: Some(Ready {
+                told: None,
                 sha: ready_sha.clone(),
                 worker: "agent:h/s/dv-7".into(),
                 profile: Some("devin".into()),

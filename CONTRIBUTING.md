@@ -286,6 +286,7 @@ installers goes there.
 | `src/adopt.rs` | `adopt`: re-register a live herdr pane as a named agent (pure plan check; the host's tick that registers it). |
 | `src/idle.rs` | `[idle]`: rings a lead about an idle, held or hand-started agent; retires a finished one. The host's `idle`, `still_waiting` and `tell_unblocked` passes. |
 | `src/work_ended.rs` | What ends the work of an agent for the cleanup and its lead's `retire`: a task, its own merged PR, or a task that is another's now |
+| `src/release_wait.rs` | #3185: whether an agent may go while its own pull request stays open, as far as the state shows it, and which open tasks link a pull request. |
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. The host's `slow` pass. |
 | `src/ci_time.rs` | #2012: the coordinator tick reads how long each all-green head's checks took into its `pr.state`, with the required names kept a day in `ci-required.json`, and owes the CI lead the tell when they got slower. |
 | `src/chores.rs` | `[chores]`: nudges for a stuck agent, the spawn queue, the sweep command. |
@@ -376,6 +377,7 @@ installers goes there.
 | `src/retire/mux_left.rs` | #2567: the tmux server a retired agent left in its scratch, with what its panes run: ended only when every part is proved, else named. |
 | `src/retire/bare.rs` | The bare panes a retire closes: each listed with its proof, which is asked again right before its close (#2864). |
 | `src/retire/kept.rs` | What only a tree's reflog holds, written to a bundle before the retire takes the tree (#1891), and what a noted bundle still holds. |
+| `src/retire/open_pr.rs` | #3185: the host's half of `src/release_wait.rs`: the worktree, and GitHub's word on the open pull request. |
 | `src/retire/reviewed.rs` | #2882: whether the repository of a reviewed pull request holds a tree's commit, asked of its remote at that moment: one proof for retire, sweep, give-up and their questions. |
 | `src/retire/containers.rs` | #2882: the containers of a tree whose clone's retire hook does not run: a running one with a folder of it mounted keeps the tree, any other is named; none is touched. One limit for a pass (`Looks`). |
 | `src/retire/serve.rs` | The host's side: each `retire.requested` run and answered once, with its durable journal, and `trees.requested` asked of and answered by the other hosts. |

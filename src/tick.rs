@@ -1296,6 +1296,7 @@ mod tests {
             PrLifecycle::Open(Box::new(OpenPr {
                 implementer: Some("agent:h/s/c-1".into()),
                 ready: Some(Ready {
+                    told: None,
                     sha: ready.into(),
                     worker: "agent:h/s/c-1".into(),
                     profile: None,
