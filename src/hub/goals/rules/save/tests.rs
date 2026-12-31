@@ -74,6 +74,7 @@ impl Fleet {
 struct Fake {
     pulls: RefCell<Vec<(String, Pull)>>,
     down: Cell<bool>,
+    bodies: RefCell<Vec<String>>,
 }
 
 impl Server for Fake {
@@ -100,6 +101,7 @@ impl Server for Fake {
         }
         assert_eq!(base, "main");
         assert!(body.starts_with("Everybody who runs agent-fleet"), "{body}");
+        self.bodies.borrow_mut().push(body.to_string());
         let number = self.pulls.borrow().len() as u64 + 7;
         let pull = Pull {
             number,
@@ -140,6 +142,9 @@ fn a_press_pushes_one_line_and_a_second_one_names_the_same_pull_request() {
         "{other}"
     );
     assert_eq!(server.pulls.borrow().len(), 1);
+    // Every version that reads the mode follows it.
+    let body = server.bodies.borrow()[0].clone();
+    assert!(!body.contains("does not follow"), "{body}");
 }
 
 #[test]
@@ -420,6 +425,10 @@ fn a_rows_save_pushes_its_one_key_and_the_press_is_its_yes() {
     let (pull, head) = press(change, &mut unopened).unwrap();
     let branch = "agent-fleet/decide-user_sees";
     assert_eq!(f.origin(&["rev-parse", branch]).trim(), head);
+    let not_followed = "A version that is not newer than 0.1.17 reads the line and does not \
+                        follow it";
+    let body = server.bodies.borrow()[0].clone();
+    assert!(body.contains(not_followed), "{body}");
     let was = f.origin(&["show", &format!("main:{FILE}")]);
     assert_eq!(
         f.origin(&["show", &format!("{branch}:{FILE}")]),
