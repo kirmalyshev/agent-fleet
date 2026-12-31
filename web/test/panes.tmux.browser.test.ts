@@ -248,12 +248,12 @@ async function silentProxy(to: number) {
   };
 }
 
-/** A page of the pane behind a proxy, ready to be typed into. */
 /** The words of `words` (see the test) that are not in `text`, for a failure to name them. */
 function missingWords(text: string) {
   const missing = Array.from({length: 120}, (_, i) => String(i).padStart(4, '0') + ' ').filter(word => !text.includes(word));
   return `${120 - missing.length} of 120 words in, missing ${missing.length ? missing.slice(0, 8).join('|') + (missing.length > 8 ? '...' : '') : 'none'}`;
 }
+/** A page of the pane behind a proxy, ready to be typed into. */
 async function behindProxy({port, read}: Pane, run: (page: Page, proxy: Awaited<ReturnType<typeof silentProxy>>) => Promise<void>) {
   const proxy = await silentProxy(port);
   const browser = await chromium.launch();
@@ -324,6 +324,8 @@ test('600 keys typed while the line is cut, goes silent and the hub is restarted
       const breaks = [['cut', proxy.cut], ['silence', proxy.silence], ['restart', it.restart]] as const;
       const order: string[] = [];
       let broken = 0;
+      // What a failed wait says: the same for the wait after a break and for the wait for the last keys.
+      const status = async () => `${it.read().length - startedAt} characters arrived since the typing began, ${await typedSoFar()} keys typed so far, typing ${isTyped ? 'ended' : 'going on'}; breaks in order: ${order.join(' ')}; ${missingWords(it.read().slice(startedAt))}; named as unsent on the page: ${JSON.stringify(await page.locator('[data-unsent]').allTextContents())}; the pane holds ${JSON.stringify(it.read().slice(-40))}`;
       while (!isTyped) {
         const [name, doBreak] = breaks[broken++ % breaks.length];
         order.push(name);
@@ -333,14 +335,14 @@ test('600 keys typed while the line is cut, goes silent and the hub is restarted
         await new Promise(next => setTimeout(next, 100));
         const arrived = it.read().length;
         // Only while keys are still to come: once all are typed, nothing is waited for.
-        await until(async () => `keys arrive again: ${it.read().length - startedAt} characters arrived since the typing began, ${await typedSoFar()} keys typed so far, typing ${isTyped ? 'ended' : 'going on'}; ${missingWords(it.read().slice(startedAt))}; named as unsent on the page: ${JSON.stringify(await page.locator('[data-unsent]').allTextContents())}; the pane holds ${JSON.stringify(it.read().slice(-40))}`, () => isTyped || it.read().length > arrived);
+        await until(async () => `keys arrive again: ${await status()}`, () => isTyped || it.read().length > arrived);
         await new Promise(next => setTimeout(next, 300));
       }
       await typing;
-      // What each run keeps: the order of the breaks, what the pane got, and what the page names as unsent.
-      console.log(`breaks: ${order.join(' ')}; pane: ${JSON.stringify(it.read().slice(it.answers.length))}; unsent: ${JSON.stringify(await page.locator('[data-unsent]').allTextContents())}`);
       assert.ok(broken >= breaks.length, `${broken} breaks`);
-      await until('the last one arrived', () => it.read().endsWith(words.slice(-5)));
+      await until(async () => `the last one arrived: ${await status()}`, () => it.read().endsWith(words.slice(-5)));
+      // What each run keeps, printed after the last keys are in: the order of the breaks, the pane's text and the unsent words.
+      console.log(`breaks: ${order.join(' ')}; pane: ${JSON.stringify(it.read().slice(it.answers.length))}; unsent: ${JSON.stringify(await page.locator('[data-unsent]').allTextContents())}`);
       assert.deepEqual([it.read().slice(it.answers.length), await page.locator('[data-unsent]').allTextContents()], [`before${words}`, []]);
     }),
   ));
