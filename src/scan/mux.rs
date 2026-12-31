@@ -19,6 +19,16 @@ pub(crate) fn mux_of(name: &str) -> Option<&'static str> {
     MUXES.iter().copied().find(|m| base.eq_ignore_ascii_case(m))
 }
 
+/// What the multiplexer process `name` is. Only tmux says that one is a client, and on Linux
+/// alone; any other counts as the server.
+pub(crate) fn mux_role(name: &str) -> &'static str {
+    if name.ends_with(": client") {
+        "client"
+    } else {
+        "server"
+    }
+}
+
 /// A multiplexer by its name or, where that says nothing, by its argv0.
 pub(crate) fn mux_named(p: &Proc) -> bool {
     let argv0 = p.args.as_deref().and_then(|a| a.split_whitespace().next());
