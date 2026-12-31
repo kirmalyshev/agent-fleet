@@ -823,7 +823,7 @@ impl Hub {
                 ..
             } => {
                 let d = GoalRoundAnswered {
-                    goal: id,
+                    goal: id.clone(),
                     answers: answers.clone(),
                     rest_as_recommended: *rest,
                     not_yet: None,
