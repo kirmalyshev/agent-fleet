@@ -104,7 +104,8 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
     if (composed(draft, files) && !isUploading(files)) actions.send(item);
   };
   return (
-    <Card padding={4}>
+    // Not `data-card`: no key of the Inbox's cards is for this one. It only says whose field is in it.
+    <Card padding={4} data-answering={ask.id}>
       <VStack gap={2}>
         {head}
         {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}

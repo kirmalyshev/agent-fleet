@@ -759,9 +759,10 @@ pub const ONE_CARD_KEPT: chrono::Duration = chrono::Duration::days(30);
 /// answered card at least this long, so there is one clock (#1350).
 pub const UNDO_TIME: chrono::Duration = chrono::Duration::seconds(5);
 
-/// How long `/board` still sends a card after its Undo time and its taking (#3114). The page hides
-/// it sooner (`isOver`, `web/src/inbox.ts`), and that stays the visible rule: the hub's time must
-/// stay longer than the page's, or a card leaves under a person who still sees it.
+/// How long `/board` still sends a card after its Undo time and its taking (#3114). The Inbox hides
+/// it sooner (`isOver`, `web/src/inbox.ts`), and that stays the visible rule, so this time must stay
+/// longer. A card still on screen can leave at this time all the same: a Change opened with nothing
+/// typed, and the answered cards a goal's page shows, which have no time limit of their own.
 pub const LONG_OVER: chrono::Duration = chrono::Duration::minutes(10);
 
 /// One Inbox row: a question from a lead or the root coordinator, open or answered.

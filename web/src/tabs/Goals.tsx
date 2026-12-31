@@ -432,7 +432,7 @@ function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf}: {goal: Go
   const cards = isMobile ? [] : [...listed.current].filter(id => board.inbox?.some(i => i.id === id));
   for (const {id, holds} of isMobile ? goal.asks : []) {
     const item = board.inbox?.find(i => i.id === id);
-    if (!item || item.answer) continue;
+    if (!item || item.answer || item.isKept) continue;
     rows.push(
       <ListItem
         key={id}

@@ -27,7 +27,7 @@ export function commands(board: Board | null, views: Views, nextMode: 'light' | 
   if (!board) return [...tabs, ...actions, ...talks];
   const tasks = board.state.tasks as Record<string, {title?: string; phase?: {kind: string}; state?: string}>;
   const questions = (board.inbox ?? [])
-    .filter(item => !item.answer)
+    .filter(item => !item.answer && !item.isKept)
     .map((item): Command => ({id: `question:${item.id}`, label: codeParts(headingOf(item.id, item.ask, tasks)).join(''), detail: item.ask.by.split('/').pop(), group: 'Questions', go: {kind: 'question', id: item.id}}));
   const agents = Object.keys(board.state.agents).map((id): Command => {
     const name = id.split('/').pop()!;

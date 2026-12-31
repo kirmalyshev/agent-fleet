@@ -174,15 +174,21 @@ const isUnsent = (card: Card, mine?: Answer) => (!!mine && UNDER_WAY.has(mine.ph
 
 /** An emptied field keeps its copy while the person is still in the card: clearing the words to type
  *  them anew must not close it under the caret. It makes no copy of a card with nothing typed. */
-const isKeptFor = (id: string, card: Card, mine?: Answer) =>
-  isUnsent(card, mine) || (!!card.was && !!card.isChanging && globalThis.document?.activeElement?.closest<HTMLElement>('[data-card]')?.dataset.card === id);
+const isKeptFor = (id: string, card: Card, mine?: Answer) => isUnsent(card, mine) || (!!card.was && !!card.isChanging && focusedCard() === id);
+/** The id of the card the focus is in; on a goal's page an open field's card says it otherwise. */
+function focusedCard() {
+  const host = globalThis.document?.activeElement?.closest<HTMLElement>('[data-card], [data-answering]');
+  return host?.dataset.card ?? host?.dataset.answering;
+}
 
-/** The answered cards of the hub's board as last read. */
+/** The cards of the hub's board as last read. */
 let listed = new Map<string, Was>();
-/** Each card with an unsent change has the newest copy of it, and no other card has one. */
+/** Each card with an unsent change or press has the newest copy of it, and no other card has one. A
+ *  press on an option leaves a card nothing else, so the presses are asked too. */
 function withCopies(cards: Kept['cards']): Kept['cards'] {
   let next: Record<string, Card> | undefined;
-  for (const [id, card] of Object.entries(cards)) {
+  for (const id of new Set([...Object.keys(cards), ...Object.keys(answers.get())])) {
+    const card = cards[id] ?? {};
     // Another tab's: its press may be unknown here, so only that tab removes the copy.
     if (theirs.has(id)) continue;
     const was = isKeptFor(id, card, answers.get()[id]) ? (listed.get(id) ?? card.was) : undefined;
@@ -194,19 +200,22 @@ function withCopies(cards: Kept['cards']): Kept['cards'] {
   return next ?? cards;
 }
 function boardRead({inbox = [], images = {}}: Board) {
-  // A copy says what was answered. A pending answer is the hub's alone: kept, it would be on its way for good.
-  listed = new Map(inbox.filter(item => item.answer).map(({pending: _, ...item}) => [item.id, {item, pictures: images[item.id]}]));
-  dropCopies();
+  // Open ones too: a first answer can fail here while it is answered elsewhere and long over before
+  // the next read. A pending answer is the hub's alone: kept, it would be on its way for good.
+  listed = new Map(inbox.map(({pending: _, ...item}) => [item.id, {item, pictures: images[item.id]}]));
+  redoCopies();
 }
+// A press is copied as it is made: the next board may list its card no more.
+answers.subscribe(redoCopies);
 /** Writes the copies anew where what keeps one has changed without a word typed. */
-function dropCopies() {
+function redoCopies() {
   if (withCopies(kept.cards) !== kept.cards) set(kept);
 }
 // The person left a card: asked a moment later, when the focus is where it went.
-globalThis.window?.addEventListener('focusout', () => setTimeout(dropCopies));
+globalThis.window?.addEventListener('focusout', () => setTimeout(redoCopies));
 
-/** `board` with the cards it no longer lists whose change is unsent, each where the hub had it (by
- *  id). They are answered, so nothing counts them as open. */
+/** `board` with the cards it no longer lists whose change or press is unsent, each where the hub had
+ *  it (by id). Each says `isKept`, and nothing counts one as open. */
 function withUnsent(board: Board, gone: Was[]): Board {
   if (!gone.length) return board;
   const inbox = [...(board.inbox ?? [])];
