@@ -2493,20 +2493,28 @@ mod tests {
     #[tokio::test]
     async fn the_machine_watch_looks_at_once_and_with_no_setting() {
         let dir = tempfile::tempdir().unwrap();
+        // A look saves its states last, on a thread that `abort` does not stop, and only when one
+        // changed. Out of this one every look goes, whatever it reads, so the save shows that the
+        // look is over and nothing writes any more once the folder is gone.
+        let saved = dir.path().join("machine-watch.json");
+        let since = Utc::now() - chrono::Duration::days(1);
+        let easing = json!({"disk": {"easing": {"since": since, "told": "nothing"}}}).to_string();
+        std::fs::write(&saved, &easing).unwrap();
         let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
         assert!(host.cfg.heavy_root.is_none());
         let watch = tokio::spawn(crate::machine_watch::watch_loop(host.clone()));
-        let notes = dir.path().join("machine-watch.log");
-        let mut line = String::new();
+        let mut over = false;
         for _ in 0..300 {
-            line = std::fs::read_to_string(&notes).unwrap_or_default();
-            if !line.is_empty() {
+            over = std::fs::read_to_string(&saved).unwrap() != easing;
+            if over {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        assert!(over, "no look came to its end");
         assert!(!watch.is_finished());
         watch.abort();
+        let line = std::fs::read_to_string(dir.path().join("machine-watch.log")).unwrap();
         let numbers: Vec<f64> = line
             .split_whitespace()
             .map(|n| n.parse().unwrap())
