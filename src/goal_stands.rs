@@ -473,12 +473,7 @@ fn leads(s: &State, agent: &str) -> bool {
     s.coordinator() == Some(agent)
         || s.is_lead_role(agent)
         || (s.goals.values())
-            .filter(|g| {
-                !matches!(
-                    g.phase(),
-                    GoalPhase::Reached { .. } | GoalPhase::Dropped { .. }
-                )
-            })
+            .filter(|g| !g.phase().ended())
             .any(|g| of(g).as_deref() == Some(agent))
 }
 
@@ -763,7 +758,6 @@ mod tests {
         assert!(asked(why(&s)), "{:?}", why(&s));
     }
 
-    /// The pull request of `A`, with its READY and the verdict of minute 4.
     /// `agent` between two turns, with nothing to do outside the goal.
     fn of(agent: &str, told: bool) -> Why {
         let agent = agent.into();
@@ -841,6 +835,7 @@ mod tests {
         assert_eq!(other(ended), Bar::Held);
     }
 
+    /// The pull request of `A`, with its READY and the verdict of minute 4.
     fn handed(s: &mut State) {
         let sha = "a".repeat(40);
         let ready = json!({"sha": sha, "worker": A, "at": at(3)});
