@@ -217,6 +217,16 @@ pub(crate) async fn remove_unused_with(
     dir: &Path,
     probe: impl AsyncFn(&Path) -> Result<crate::scan::Probe, String>,
 ) -> Result<Option<Freed>, String> {
+    remove_unused_while(dir, probe, |_| Ok(())).await
+}
+
+/// `remove_unused_with` that also asks `still` after each probe whether the dir may go: once under
+/// its name, and once moved aside, when nothing new can reach it by that name.
+pub(crate) async fn remove_unused_while(
+    dir: &Path,
+    probe: impl AsyncFn(&Path) -> Result<crate::scan::Probe, String>,
+    still: impl Fn(&Path) -> Result<(), String>,
+) -> Result<Option<Freed>, String> {
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -252,6 +262,7 @@ pub(crate) async fn remove_unused_with(
     if !first.holders.is_empty() {
         return Ok(None);
     }
+    still(dir)?;
     // ponytail: a crash between the move and the removal leaves the dot-dir; nothing names it.
     let aside = dir.with_file_name(format!(".{name}.agent-fleet-removing"));
     match std::fs::rename(dir, &aside) {
@@ -276,7 +287,8 @@ pub(crate) async fn remove_unused_with(
             )
         })
     };
-    match probe(&aside).await {
+    let second = probe(&aside).await;
+    match second.and_then(|p| still(&aside).map(|()| p)) {
         Ok(second) if second.holders.is_empty() => {
             let mut unseen = first.unseen;
             unseen.extend(second.unseen);
