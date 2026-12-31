@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 
+use crate::doctor::AgentHold;
 use crate::idle_work::{Rest, Why as RestWhy, rest};
+use crate::pr_lifecycle::{PrLifecycle, VerdictState};
+use crate::quiet::QUIET_BEFORE_RETIRE;
 use crate::state::{Asked, GoalPhase, OPERATOR, State, Task, TaskRow};
 
 /// What of a goal waits for the operator.
@@ -27,8 +30,11 @@ pub enum Why {
     /// Something waits for the operator, also when other work goes on. `n` in all, the same count
     /// as `goal_waits_for_operator`; `what` and `id` are of the oldest.
     Operator { what: What, id: String, n: usize },
-    /// Agents work that hold an open task of it which nothing blocks.
+    /// Agents work on it: all that each of them could work on is of this goal.
     Moves { agents: usize },
+    /// Only an agent works that has tasks outside this goal too, `tasks` in all. The state does not
+    /// know which of them it works on, so this is no proof that the goal moves.
+    Shared { agent: String, tasks: usize },
     /// It waits on somebody outside, in the words of its oldest `goal.wait_added`.
     Outside { wait: String, n: usize },
     /// Who holds a task of it rests with a reason; of several, who has rested longest.
@@ -39,7 +45,9 @@ pub enum Why {
     },
     /// A task of it is blocked, or failed.
     Blocked { task: String },
-    /// Open work that no agent does. `last`: who holds it and has ended or could take more.
+    /// Its work is handed in and has its verdict: it waits for the merge of `pr`.
+    HandedIn { task: String, pr: String },
+    /// Open work that no agent does. `last`: who had it last.
     Nobody { task: String, last: Option<String> },
     /// It has no open task.
     NoTask,
@@ -74,17 +82,30 @@ pub enum TaskWhy {
     },
     /// Blocked or failed, also when its holder works on something else.
     Blocked,
-    /// Its holder works, since then.
+    /// Its holder works, and this is the only open task it could work on. `since`: when it got it.
     Works {
         agent: String,
         since: DateTime<Utc>,
+    },
+    /// Its holder works, on this or on another of its `tasks` open ones. `one_goal`: all of them are
+    /// of one goal.
+    Shared {
+        agent: String,
+        since: DateTime<Utc>,
+        tasks: usize,
+        one_goal: bool,
     },
     /// Its holder rests with a reason. `RestWhy::OwesTask`: the state knows none.
     Agent {
         agent: String,
         rest: Rest,
     },
-    /// No agent does it. `last`: who holds it and has ended or could take more.
+    /// Handed in, with a verdict that lets it merge, since then.
+    HandedIn {
+        pr: String,
+        since: DateTime<Utc>,
+    },
+    /// No agent does it. `last`: who had it last; `None`: nobody ever had it.
     Nobody {
         last: Option<String>,
         since: DateTime<Utc>,
@@ -95,9 +116,10 @@ pub enum TaskWhy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bar {
     Done,
-    /// An agent has it, also one that waits for a review.
+    /// An agent has it, or has handed it in.
     Agent,
     Operator,
+    /// It stands: blocked, with no reason known, or left by who had it.
     Held,
     NotBegun,
 }
@@ -107,10 +129,13 @@ impl TaskWhy {
         match self {
             TaskWhy::Done => Bar::Done,
             TaskWhy::Operator { .. } => Bar::Operator,
-            TaskWhy::Blocked => Bar::Held,
-            TaskWhy::Agent { rest, .. } if matches!(rest.why, RestWhy::Held(_)) => Bar::Held,
-            TaskWhy::Works { .. } | TaskWhy::Agent { .. } => Bar::Agent,
-            TaskWhy::Nobody { .. } => Bar::NotBegun,
+            TaskWhy::Agent { rest, .. } => match rest.why {
+                RestWhy::Held(_) | RestWhy::OwesTask => Bar::Held,
+                _ => Bar::Agent,
+            },
+            TaskWhy::Blocked | TaskWhy::Nobody { last: Some(_), .. } => Bar::Held,
+            TaskWhy::Works { .. } | TaskWhy::Shared { .. } | TaskWhy::HandedIn { .. } => Bar::Agent,
+            TaskWhy::Nobody { last: None, .. } => Bar::NotBegun,
         }
     }
 }
@@ -143,12 +168,32 @@ pub fn goal_stands(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> 
     let works: BTreeMap<_, _> = (tasks.iter())
         .filter_map(|(.., w)| match w {
             TaskWhy::Works { agent, since } => Some((agent, *since)),
+            TaskWhy::Shared {
+                agent,
+                since,
+                one_goal: true,
+                ..
+            } => Some((agent, *since)),
             _ => None,
         })
         .collect();
     if let Some(since) = works.values().min() {
         let agents = works.len();
         return say(Why::Moves { agents }, Some(*since));
+    }
+
+    let shared = tasks.iter().filter_map(|(.., w)| match w {
+        TaskWhy::Shared {
+            agent,
+            since,
+            tasks,
+            ..
+        } => Some((*since, agent, *tasks)),
+        _ => None,
+    });
+    if let Some((since, agent, tasks)) = shared.min() {
+        let agent = agent.clone();
+        return say(Why::Shared { agent, tasks }, Some(since));
     }
 
     let outside = g.waits.values().filter(|w| w.on != OPERATOR);
@@ -178,6 +223,14 @@ pub fn goal_stands(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> 
         let task = id.to_string();
         return say(Why::Blocked { task }, since);
     }
+    let handed = tasks.iter().filter_map(|(id, _, w)| match w {
+        TaskWhy::HandedIn { pr, since } => Some((*since, *id, pr)),
+        _ => None,
+    });
+    if let Some((since, id, pr)) = handed.min() {
+        let (task, pr) = (id.to_string(), pr.clone());
+        return say(Why::HandedIn { task, pr }, Some(since));
+    }
     // A task that had an agent before one that never had.
     let nobody = tasks.iter().filter_map(|(id, t, w)| match w {
         TaskWhy::Nobody { last, since } => Some((last.is_none(), t.since, *id, last, *since)),
@@ -204,28 +257,109 @@ pub fn task_stands(s: &State, id: &str, now: DateTime<Utc>) -> Option<TaskWhy> {
         return Some(TaskWhy::Operator { ask: ask.clone() });
     }
     let owner = t.owner().map(|o| s.running_now(o));
-    let rests = owner.as_ref().and_then(|o| rest(s, o, now));
     if row == TaskRow::Blocked {
-        // Its holder's own words for what holds it, where there are some.
-        return Some(match (owner, rests) {
-            (Some(agent), Some(rest)) if matches!(rest.why, RestWhy::Held(_)) => {
-                TaskWhy::Agent { agent, rest }
-            }
-            _ => TaskWhy::Blocked,
-        });
+        return Some(TaskWhy::Blocked);
     }
-    let since = rests.as_ref().and_then(|r| r.since).unwrap_or(t.since);
-    Some(match (owner, rests) {
-        // Who has ended or could take more does nothing for it.
-        (Some(agent), Some(rest)) if !rest.why.unexplained() && rest.why != RestWhy::Ended => {
-            TaskWhy::Agent { agent, rest }
+    let rests = owner.as_ref().and_then(|o| rests(s, o, now));
+    let last = || t.owner_or_last_owner().map(|o| s.running_now(o));
+    let since = t.assigned_at().unwrap_or(t.since);
+    let nobody = |since| {
+        let last = last();
+        Some(TaskWhy::Nobody { last, since })
+    };
+    let Some(agent) = owner else {
+        return nobody(t.since);
+    };
+    // What it could work on: which of several is not known.
+    let could: Vec<&Task> = (s.tasks.iter())
+        .filter(|(_, o)| o.owner().is_some_and(|o| s.running_now(o) == agent))
+        .filter(|(id, o)| s.task_row(id, o) == Some(TaskRow::InWork))
+        .map(|(_, o)| o)
+        .collect();
+    let tasks = could.len();
+    let explained = |r: &Rest| {
+        let unexplained = r.why.unexplained() || r.why == RestWhy::Ended;
+        !unexplained && r.why != RestWhy::OwesTask
+    };
+    let stopped = match &rests {
+        Some(r) => !explained(r),
+        None => !s.agents.contains_key(&agent),
+    };
+    // A pull request names its agent and no task: it is this one's when there is no other, or when
+    // the task is the pull request itself.
+    if stopped && let Some((pr, since)) = handed_in(s, &agent, &|pr| tasks == 1 || is_of(id, pr)) {
+        return Some(TaskWhy::HandedIn { pr, since });
+    }
+    match rests {
+        // A turn ended a moment ago: the next one may come.
+        Some(r) if !explained(&r) && r.since.is_some_and(|at| now - at < QUIET_BEFORE_RETIRE) => {}
+        Some(r) if r.why.unexplained() || r.why == RestWhy::Ended => {
+            return nobody(r.since.unwrap_or(since));
         }
-        (Some(agent), None) if s.agents.contains_key(&agent) => {
-            let since = s.agents[&agent].since;
-            TaskWhy::Works { agent, since }
-        }
-        (last, _) => TaskWhy::Nobody { last, since },
+        Some(rest) => return Some(TaskWhy::Agent { agent, rest }),
+        None if !s.agents.contains_key(&agent) => return nobody(since),
+        None => {}
+    }
+    Some(match tasks {
+        1 => TaskWhy::Works { agent, since },
+        _ => TaskWhy::Shared {
+            agent,
+            since,
+            tasks,
+            one_goal: could.iter().all(|o| s.goal_of(o) == s.goal_of(t)),
+        },
     })
+}
+
+/// Why `agent` rests, as far as it holds for each of its tasks: what blocks one of them says
+/// nothing of the others, and a job of its own that runs is work.
+fn rests(s: &State, agent: &str, now: DateTime<Utc>) -> Option<Rest> {
+    let r = rest(s, agent, now)?;
+    match r.why {
+        RestWhy::OwnJob => None,
+        RestWhy::Held(_) => {
+            let held = crate::doctor::holds_of(s, agent)
+                .find(|h| matches!(h, AgentHold::Wait(_) | AgentHold::Kept { .. }));
+            Some(match held {
+                Some(h) => Rest {
+                    why: RestWhy::Held(h.text()),
+                    since: h.since(),
+                },
+                None => Rest {
+                    why: RestWhy::OwesTask,
+                    since: s.agents.get(agent).map(|a| a.since),
+                },
+            })
+        }
+        _ => Some(r),
+    }
+}
+
+/// Whether `task` is the one of `pr`, `owner/repo#n`.
+fn is_of(task: &str, pr: &str) -> bool {
+    let n = pr
+        .rsplit_once('#')
+        .and_then(|(r, n)| Some((r, n.parse().ok()?)));
+    n.is_some_and(|(repo, n)| crate::state::task_id(repo, n) == task)
+}
+
+/// The pull request of `agent`, one of `these`, that has its READY verdict and is still open: the
+/// oldest.
+fn handed_in(
+    s: &State,
+    agent: &str,
+    these: &dyn Fn(&str) -> bool,
+) -> Option<(String, DateTime<Utc>)> {
+    let open = s.prs.iter().filter_map(|(name, p)| match p {
+        PrLifecycle::Open(o) if o.implementer.as_deref() == Some(agent) => Some((name, o)),
+        _ => None,
+    });
+    let open = open.filter(|(name, _)| these(name));
+    open.filter_map(|(name, o)| match &o.verdict {
+        VerdictState::Ready { at, .. } => Some((name.clone(), *at)),
+        _ => None,
+    })
+    .min_by_key(|(_, at)| *at)
 }
 
 /// What of `goal` waits for the operator: since when, what, and its id.
@@ -257,6 +391,7 @@ fn for_operator(s: &State, goal: &str) -> Vec<(DateTime<Utc>, What, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pr_lifecycle::OpenPr;
     use chrono::{Duration, TimeZone};
     use serde_json::{Value, json};
 
@@ -345,7 +480,7 @@ mod tests {
         up(&mut s, A, "working", 0);
         task(&mut s, 2, Some(A));
         assert_eq!(why(&s), Why::Moves { agents: 1 });
-        assert_eq!(since(&s), Some(at(0)));
+        assert_eq!(since(&s), Some(at(2)), "since it has the task");
         let wait = |on: &str, min: i64| json!({"what": "w", "on": on, "since": at(min)});
         let closing = json!({"state": "closing", "id": "c1", "version": 1, "by": LEAD,
             "at": at(40), "reached": []});
@@ -412,17 +547,12 @@ mod tests {
         let to = json!({"agent": A});
         put(&mut s, 3, LEAD, "task.assigned", Some(&t), to);
         assert_eq!(both(&s), (Bar::Agent, Line::Moves));
-        up(&mut s, A, "idle", 70);
-        assert_eq!(both(&s), (Bar::Agent, Line::Stuck), "it has an agent still");
+        up(&mut s, A, "idle", 20);
+        assert_eq!(both(&s), (Bar::Held, Line::Stuck), "3 h, no reason known");
+        up(&mut s, A, "working", 72);
 
         let block = json!({"what": "the bank has not approved it"});
         put(&mut s, 71, A, "blocker.raised", Some(&t), block);
-        assert_eq!(both(&s), (Bar::Held, Line::Stuck));
-        let Why::Agent { rest, .. } = why(&s) else {
-            panic!("{:?}", why(&s));
-        };
-        assert!(matches!(&rest, RestWhy::Held(w) if w.contains("the bank has not approved it")));
-        up(&mut s, A, "working", 72);
         assert_eq!(
             both(&s),
             (Bar::Held, Line::Stuck),
@@ -442,18 +572,33 @@ mod tests {
         assert_eq!(task_stands(&s, &gone, at(200)), None);
     }
 
-    /// A holder that has handed its work in and could take more does nothing for the goal.
+    /// A turn that ended is no stop: only after 5 minutes does an agent with no reason stand.
     #[test]
-    fn a_task_whose_holder_is_free_reads_as_nobodys() {
+    fn a_pause_between_two_turns_does_not_stop_the_goal_and_a_question_does_at_once() {
         let mut s = fleet();
-        up(&mut s, A, "idle", 60);
+        up(&mut s, A, "idle", 199);
         let t = task(&mut s, 2, Some(A));
+        assert_eq!(
+            (why(&s), bar(&s, &t)),
+            (Why::Moves { agents: 1 }, Bar::Agent)
+        );
+        up(&mut s, A, "idle", 194);
+        assert_eq!((why(&s).line(), bar(&s, &t)), (Line::Stuck, Bar::Held));
+        up(&mut s, A, "idle", 199);
+        let q = json!({"question": "which one?", "addressee": LEAD});
+        put(&mut s, 199, A, "ask.raised", None, q);
+        let asked = |w: Why| matches!(w, Why::Agent { rest, .. } if rest == RestWhy::Asked);
+        assert!(asked(why(&s)), "{:?}", why(&s));
+    }
+
+    /// The pull request of `A`, with its READY and the verdict of minute 4.
+    fn handed(s: &mut State) {
         let sha = "a".repeat(40);
         let ready = json!({"sha": sha, "worker": A, "at": at(3)});
-        let pr = crate::pr_lifecycle::OpenPr {
+        let pr = OpenPr {
             implementer: Some(A.into()),
             ready: Some(serde_json::from_value(ready).unwrap()),
-            verdict: crate::pr_lifecycle::VerdictState::Ready {
+            verdict: VerdictState::Ready {
                 sha,
                 by: LEAD.into(),
                 at: at(4),
@@ -461,10 +606,49 @@ mod tests {
             },
             ..Default::default()
         };
-        let open = crate::pr_lifecycle::PrLifecycle::Open(Box::new(pr));
-        s.prs.insert("o/r#1".into(), open);
+        s.prs
+            .insert("o/r#1".into(), PrLifecycle::Open(Box::new(pr)));
+    }
+
+    /// Work that is handed in waits for its merge, also when its agent is gone; what somebody left
+    /// is no work that never began.
+    #[test]
+    fn work_that_is_handed_in_or_left_is_not_one_that_nobody_began() {
+        let mut s = fleet();
+        up(&mut s, A, "idle", 60);
+        let t = task(&mut s, 2, Some(A));
+        handed(&mut s);
+        let (pr, task) = ("o/r#1".to_string(), t.clone());
+        let handed_in = Why::HandedIn { task, pr };
+        assert_eq!((why(&s), since(&s)), (handed_in.clone(), Some(at(4))));
+        assert_eq!(bar(&s, &t), Bar::Agent);
+        s.agents.remove(A);
+        assert_eq!(why(&s), handed_in);
+
+        s.prs.clear();
         let last = Some(A.to_string());
-        assert_eq!(why(&s), Why::Nobody { task: t, last });
-        assert_eq!(since(&s), Some(at(60)));
+        let task = t.clone();
+        assert_eq!(why(&s), Why::Nobody { task, last });
+        assert_eq!(bar(&s, &t), Bar::Held);
+    }
+
+    /// Of an agent with several tasks the state does not know which it works on.
+    #[test]
+    fn a_holder_of_several_tasks_moves_a_goal_only_when_all_are_of_it() {
+        let mut s = fleet();
+        up(&mut s, A, "working", 60);
+        let (t, second) = (task(&mut s, 2, Some(A)), task(&mut s, 3, Some(A)));
+        assert_eq!(why(&s), Why::Moves { agents: 1 });
+        s.tasks.get_mut(&second).unwrap().goal = None;
+        let agent = A.to_string();
+        assert_eq!(why(&s), Why::Shared { agent, tasks: 2 });
+        assert_eq!(bar(&s, &t), Bar::Agent);
+        // What blocks one of its tasks says nothing of the other.
+        let block = json!({"what": "the bank has not approved it"});
+        put(&mut s, 71, A, "blocker.raised", Some(&second), block);
+        assert_eq!(why(&s), Why::Moves { agents: 1 }, "the other is blocked");
+        up(&mut s, A, "idle", 80);
+        let none_known = |w: Why| matches!(w, Why::Agent { rest, .. } if rest == RestWhy::OwesTask);
+        assert!(none_known(why(&s)), "{:?}", why(&s));
     }
 }
