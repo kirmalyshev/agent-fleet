@@ -2474,6 +2474,23 @@ fn ps(pid: u32, columns: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// Waits until a child just started is seen under `name`: on a Mac `spawn` can return before the
+/// new program's arguments are in place.
+#[cfg(test)]
+#[track_caller]
+fn wait_named(pid: u32, name: &str) {
+    let began = std::time::Instant::now();
+    loop {
+        let seen = crate::platform::glance(pid).map(|g| g.name);
+        if seen.as_deref() == Some(name) {
+            return;
+        }
+        let waited = began.elapsed();
+        assert!(waited.as_secs() < 60, "{pid} is {seen:?}, not {name}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Waits until a killed process is [`gone`]. A loaded machine can take seconds to give it the
 /// processor it needs to end (#2432).
 #[cfg(test)]

@@ -1281,6 +1281,33 @@ mod tests {
     use super::*;
     use crate::event::Level;
 
+    /// Before each key typed on the board a pane's agent is looked at this way: with no answer
+    /// the whole process list is read in its place, as every Mac did (#3059).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn one_process_is_named_as_the_whole_list_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // As an agent program's own link: the file behind it has another name.
+        let link = dir.path().join("claude");
+        std::os::unix::fs::symlink("/bin/bash", &link).unwrap();
+        // It waits on its stdin, which closes with the test.
+        let mut child = std::process::Command::new(&link)
+            .args(["-c", "read -r line"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        crate::wait_named(child.id(), "claude");
+        let got = crate::platform::glance(child.id());
+        let listed = names().map(|mut all| all.remove(&child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (got, listed) = (got.unwrap(), listed.unwrap().unwrap());
+        assert_eq!((got.name.as_str(), got.zombie), ("claude", false));
+        assert_eq!(got.ppid, std::process::id());
+        assert_eq!((listed.name, listed.ppid), (got.name, got.ppid));
+        assert_eq!(crate::platform::glance(child.id()), None, "gone");
+    }
+
     /// #2456: a path counts by whole parts in one of the two spellings, a link turned since
     /// proves nothing, and a registered instance's data dir is no test's in either.
     #[test]

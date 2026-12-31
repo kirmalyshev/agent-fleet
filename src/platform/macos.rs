@@ -141,8 +141,8 @@ pub fn started_beside_files(pid: u32) -> Option<DateTime<Utc>> {
     started_exact(pid)
 }
 
-/// Only for a process of the same user: `ps` may read any.
-pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
+/// What the kernel says of `pid`. Only for a process of the same user: `ps` may read any.
+fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     // SAFETY: `proc_pidinfo` writes at most `want` bytes into `info`, plain integers.
     unsafe {
         let mut info: libc::proc_bsdinfo = std::mem::zeroed();
@@ -154,14 +154,17 @@ pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
             &mut info as *mut _ as *mut libc::c_void,
             want,
         );
-        if got != want {
-            return None;
-        }
-        DateTime::from_timestamp(
-            info.pbi_start_tvsec as i64,
-            (info.pbi_start_tvusec as u32).saturating_mul(1_000),
-        )
+        (got == want).then_some(info)
     }
+}
+
+/// Only for a process of the same user, as [`bsd_info`].
+pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
+    let info = bsd_info(pid)?;
+    DateTime::from_timestamp(
+        info.pbi_start_tvsec as i64,
+        (info.pbi_start_tvusec as u32).saturating_mul(1_000),
+    )
 }
 
 pub fn memory_pressed() -> bool {
@@ -177,8 +180,27 @@ pub fn boot_start(_: u32) -> Option<BootStart> {
     None
 }
 
-pub fn glance(_: u32) -> Option<Glance> {
-    None
+/// The name is argv[0]'s, as `ps` gives it: the kernel's own is that of the file behind a link,
+/// and Claude Code's is called by its version.
+pub fn glance(pid: u32) -> Option<Glance> {
+    let info = bsd_info(pid)?;
+    let zombie = info.pbi_status == libc::SZOMB;
+    // One that has exited has no arguments left.
+    let name = match args_and_environ(pid) {
+        Some((argc, rest)) if argc > 0 => {
+            let argv0 = rest.split(|&b| b == 0).next()?;
+            let argv0 = String::from_utf8_lossy(argv0);
+            let base = argv0.rsplit('/').next()?;
+            base.trim_start_matches('-').to_string()
+        }
+        _ if zombie => String::new(),
+        _ => return None,
+    };
+    Some(Glance {
+        name,
+        zombie,
+        ppid: info.pbi_ppid,
+    })
 }
 
 pub fn argv(pid: u32) -> Vec<String> {
@@ -223,9 +245,9 @@ pub(crate) fn mount_namespace(_: u32) -> Option<String> {
     None
 }
 
-/// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
-/// `argc` argv strings, then the environment to the blob's end.
-pub fn environ(pid: u32) -> Option<Vec<u8>> {
+/// `kern.procargs2` of `pid`: `argc`, the exec path (NUL padded), the `argc` argv strings, then
+/// the environment to the blob's end. Gives `argc` and what stands after the path.
+fn args_and_environ(pid: u32) -> Option<(usize, Vec<u8>)> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
     let mut size = 0usize;
     // SAFETY: sysctl with a null oldp only sizes the buffer; the second call fills it.
@@ -263,6 +285,12 @@ pub fn environ(pid: u32) -> Option<Vec<u8>> {
     while rest.first() == Some(&0) {
         rest = &rest[1..];
     }
+    Some((argc, rest.to_vec()))
+}
+
+pub fn environ(pid: u32) -> Option<Vec<u8>> {
+    let (argc, all) = args_and_environ(pid)?;
+    let mut rest = &all[..];
     for _ in 0..argc {
         let e = rest.iter().position(|&b| b == 0)? + 1;
         rest = &rest[e..];
