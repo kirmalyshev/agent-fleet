@@ -39,6 +39,7 @@ mod app;
 mod book;
 mod chats;
 mod commit;
+mod delta;
 mod files;
 mod fonts;
 mod goals;
@@ -93,6 +94,8 @@ pub struct Hub {
     runs: Option<crate::state::HubRuns>,
     /// The newest `/board` body of each mode: without all tasks, and with.
     board_cache: [Option<Built>; 2],
+    /// What changed on the board of each mode, for those who ask with `since`.
+    board_deltas: [Arc<Mutex<delta::Deltas>>; 2],
     /// The `/board` requests kept until the board is another one.
     waiters: wait::Waiters,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
@@ -414,6 +417,7 @@ impl Hub {
             board_start: ulid::Ulid::new().to_string(),
             runs: None,
             board_cache: [None, None],
+            board_deltas: Default::default(),
             committer: None,
             progress: Default::default(),
             waiters: wait::Waiters::default(),
@@ -3340,6 +3344,8 @@ struct Built {
 struct Board {
     etag: String,
     body: Bytes,
+    /// When it was built.
+    at: Instant,
     /// `None`: it is the board of now. Otherwise it was built before the last change, and the
     /// next build is due then.
     due: Option<Instant>,
@@ -3388,6 +3394,7 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
             return Ok(Board {
                 etag: built.etag.clone(),
                 body: built.body.clone(),
+                at: built.at,
                 due: due.filter(|_| !is_current),
             });
         }
@@ -3400,22 +3407,25 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
     body.extend_from_slice(&spliced);
     let etag = content_etag(&body);
     let body = Bytes::from(body);
+    let at = Instant::now();
     hub.board_cache[usize::from(all)] = Some(Built {
         key,
         etag: etag.clone(),
         body: body.clone(),
-        at: Instant::now(),
+        at,
     });
     Ok(Board {
         etag,
         body,
+        at,
         due: None,
     })
 }
 
 /// What the board shows: the state its views render, `doctor`'s findings, and which worktree
 /// each agent is in. `?wait=<seconds>` with the board's `ETag` is answered when there is another
-/// board, or with `304` when the time is over.
+/// board, or with `304` when the time is over. `?since=<ETag>` is answered with what changed since
+/// that board, where the hub can tell and it is less.
 async fn get_board(
     AxState(hub): AxState<Shared>,
     Query(q): Query<BoardQuery>,
@@ -3434,7 +3444,20 @@ async fn get_board(
             Err(r) => return reject(r),
         };
         if !if_none_match(&headers, &board.etag) {
-            break (board.etag, board.body);
+            break match &q.since {
+                Some(since) => {
+                    let deltas = hub.lock().unwrap().board_deltas[usize::from(all)].clone();
+                    let newest = delta::Newest {
+                        at: board.at,
+                        etag: board.etag,
+                        body: board.body,
+                    };
+                    let is_whole = q.whole.as_deref() == Some("1");
+                    // Off the hub's lock: nobody but those who ask so waits for it.
+                    deltas.lock().unwrap().answer(newest, since, is_whole)
+                }
+                None => (board.etag, board.body),
+            };
         }
         let Some((_, changes)) = kept.as_mut() else {
             return not_modified(&board.etag, holds);
@@ -3517,6 +3540,10 @@ fn content_etag(body: &[u8]) -> String {
 struct BoardQuery {
     all: Option<String>,
     wait: Option<u64>,
+    /// The `ETag` of the board the asker holds; empty: none yet, and it will ask for changes.
+    since: Option<String>,
+    /// `1`, with `since`: the changes and the whole board, both of one build, to compare.
+    whole: Option<String>,
 }
 
 pub(crate) const FNV_START: u64 = 0xcbf29ce484222325;
@@ -7404,7 +7431,7 @@ mod tests {
         }
     }
 
-    fn write_task(h: &mut Hub, task: &str, terminal_age: Option<chrono::Duration>) {
+    pub(super) fn write_task(h: &mut Hub, task: &str, terminal_age: Option<chrono::Duration>) {
         let now = chrono::Utc::now();
         let mut created = Envelope::new(
             agent("agent:h/s/a"),
@@ -7670,7 +7697,7 @@ mod tests {
     }
 
     /// A board server whose hub the test can still write to.
-    async fn kept_board_server() -> (Shared, String) {
+    pub(super) async fn kept_board_server() -> (Shared, String) {
         let shared: Shared = Arc::new(Mutex::new(hub()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
