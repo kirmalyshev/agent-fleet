@@ -179,7 +179,7 @@ fn kept_in_mind(s: &State, repo: &str, pr: u64) -> Result<(String, String), Stri
             );
             continue;
         }
-        match s.why_blocked(id, t).filter(|on| !on.trim().is_empty()) {
+        match s.why_blocked_said(id, t).filter(|on| !on.trim().is_empty()) {
             Some(on) => return Ok((id.clone(), on)),
             None => {
                 why = format!(

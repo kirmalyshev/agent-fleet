@@ -586,10 +586,10 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> SlowConfig) -
         if let Some((reason, on_root)) = waiting(s, owner, id, t) {
             if on_root {
                 waits.push(format!(
-                    "{} ({}): {} — {reason}",
+                    "{} ({}){} — {reason}",
                     task_name(id),
                     crate::agent_id::short(owner),
-                    t.title
+                    t.own_title(id).map_or(String::new(), |x| format!(": {x}"))
                 ));
             }
             continue;
@@ -615,12 +615,12 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> SlowConfig) -
         per.entry(lead).or_default().push((
             ratio,
             format!(
-                "{} {} of {} expected ({}): {}",
+                "{} {} of {} expected ({}){}",
                 task_name(id),
                 crate::ui::ago(now, at),
                 crate::ui::ago(now, now - Duration::seconds(expect as i64)),
                 crate::agent_id::short(owner),
-                t.title
+                t.own_title(id).map_or(String::new(), |x| format!(": {x}"))
             ),
         ));
     }

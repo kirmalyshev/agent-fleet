@@ -141,8 +141,15 @@ fn card(f: &Facts) -> AskRaised {
 
 impl Host {
     fn seen(&self) -> Seen {
-        let text = std::fs::read_to_string(self.cfg.data_dir.join(FILE)).unwrap_or_default();
-        serde_json::from_str(&text).unwrap_or_default()
+        let read = std::fs::read(self.cfg.data_dir.join(FILE));
+        let why = match read.map(|b| serde_json::from_slice(&b)) {
+            Ok(Ok(seen)) => return seen,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Seen::default(),
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => e.to_string(),
+        };
+        eprintln!("agent-fleet host: {FILE}: {why}: taken as empty");
+        Seen::default()
     }
 
     fn set_seen(&self, now: &Seen) {
@@ -375,9 +382,11 @@ mod tests {
     #[tokio::test]
     async fn a_coordinator_gone_in_another_way_gives_one_card_after_five_minutes() {
         let rig = Rig::up().await;
-        *rig.fake.left.lock().unwrap() = true;
         rig.pass().await;
         assert_eq!(rig.cards().1, 0, "one is up");
+        // Not before that pass: the host's own first look at the pane may come late, and would
+        // rightly write that the agent left.
+        *rig.fake.left.lock().unwrap() = true;
         rig.down();
         rig.pass().await;
         assert_eq!(rig.cards().1, 0, "a restart passes through this");
@@ -408,6 +417,15 @@ mod tests {
         rig.pass().await;
         assert_eq!(rig.cards().0.len(), 0);
         assert!(rig.host.seen().gone.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_broken_file_of_what_was_seen_is_written_anew() {
+        let rig = Rig::up().await;
+        std::fs::write(rig.host.cfg.data_dir.join(FILE), "{").unwrap();
+        assert!(rig.host.seen() == Seen::default());
+        rig.pass().await;
+        assert_eq!(rig.host.seen().session, rig.session);
     }
 
     #[test]

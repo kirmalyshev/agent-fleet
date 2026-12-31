@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, Utc};
 
-use super::{Lead, Status, for_work, leads, load, name};
+use super::{FITS, Lead, Status, for_work, leads, load, name};
 use crate::event::{Level, TaskState};
 use crate::fleet_config::LeadLimits;
 use crate::presence::Life;
@@ -25,7 +25,8 @@ pub struct Offer {
     pub lead: String,
     pub free_for: Duration,
     pub task: String,
-    pub title: String,
+    /// The title the offer may quote (`Task::own_title`).
+    pub said: Option<String>,
     /// Why this task, in words: its goal, what of the lead's it matches.
     pub why: String,
     /// The number of its goal in the order of goals (#2576), when it is next there.
@@ -39,10 +40,11 @@ impl Offer {
             name(&self.lead),
             super::span(self.free_for)
         );
-        let (task, title, why) = (&self.task, &self.title, &self.why);
+        let (task, why) = (&self.task, &self.why);
+        let title = (self.said.as_ref()).map_or(String::new(), |t| format!(" \"{t}\""));
         let what = match self.goal_no {
-            Some(n) => format!(". Next in the order: {task} \"{title}\", goal {n} ({why})"),
-            None => format!(", and nobody holds {task} \"{title}\" ({why})"),
+            Some(n) => format!(". Next in the order: {task}{title}, goal {n} ({why})"),
+            None => format!(", and nobody holds {task}{title} ({why})"),
         };
         format!(
             "{free}{what}. Will you give it? `agent-fleet task add {task} --to {}`",
@@ -159,10 +161,10 @@ pub(crate) fn unheld_now(s: &State, now: DateTime<Utc>) -> Vec<(&str, &Task)> {
 pub(crate) struct Ranked {
     pub task: String,
     pub title: String,
+    /// The title a message may quote.
+    pub said: Option<String>,
     /// `None`: only its date speaks for it.
     pub why: Option<String>,
-    /// The part of `why` that has nothing of the title: its goal.
-    pub on_goal: Option<String>,
     goal_no: Option<usize>,
 }
 
@@ -204,13 +206,21 @@ pub(crate) fn ranked(s: &State, l: &Lead, tasks: &[(&str, &Task)]) -> Vec<Ranked
                 moved(t),
             );
             let on_goal = goal.map(|g| format!("on goal \"{}\"", g.words.text));
-            let mut why: Vec<String> = on_goal.clone().into_iter().collect();
-            why.extend(fit.map(|f| f.2));
+            let said = t.own_title(id).map(str::to_string);
+            // What matched a stranger's title is that title's words, so it is not told.
+            let why = match (&said, fit) {
+                (Some(_), fit) => {
+                    let mut why: Vec<String> = on_goal.into_iter().collect();
+                    why.extend(fit.map(|f| f.2));
+                    (!why.is_empty()).then(|| why.join("; "))
+                }
+                (None, fit) => on_goal.or_else(|| fit.map(|_| FITS.to_string())),
+            };
             let one = Ranked {
                 task: id.to_string(),
                 title: t.title.clone(),
-                why: (!why.is_empty()).then(|| why.join("; ")),
-                on_goal,
+                said,
+                why,
                 goal_no: place.map(|p| p.1),
             };
             (key, one)
@@ -243,14 +253,14 @@ pub fn offers(
         let Some(first) = ranked(s, &l, &tasks).into_iter().next() else {
             continue;
         };
-        let (task, title, goal_no) = (first.task, first.title, first.goal_no);
+        let (task, said, goal_no) = (first.task, first.said, first.goal_no);
         let why = (first.why).unwrap_or_else(|| "the newest in its repositories".into());
         tasks.retain(|(id, _)| *id != task);
         offers.push(Offer {
             free_for: now - free_since(s, &l.id, now),
             lead: l.id,
             task,
-            title,
+            said,
             why,
             goal_no,
         });
