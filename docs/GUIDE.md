@@ -916,6 +916,8 @@ that machine in `removed-from-temp.jsonl` in the host's data dir. It keeps 90 da
 the size, and for each git clone or worktree its repository and commit, so that you can fetch it
 again. For example `grep try-17 ~/.local/share/agent-fleet/removed-from-temp.jsonl`. `gone` means
 all of it went; `partly` names what went and where the rest is. This file is not sent to the hub.
+A rest that a removal left half deleted is removed by a later pass, unless something in it is new or
+changed since; then it stays and is named.
 The answer to `agent-fleet sweep` is: it lists by path what that sweep removed and kept, and the
 hub's log keeps it.
 

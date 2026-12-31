@@ -9,13 +9,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::scratchpad::{Found, KEEP, lends, prove, refused, remove_trees, walk};
-use super::{Keep, Phrase, PrHead, Prober, Report, gone};
+use super::{Keep, Phrase, PrHead, Prober, Report, gone, rest};
 
 const IDLE: Duration = Duration::from_secs(4 * 24 * 3600);
 
 const BESIDE: &str = "holds files beside its clones and worktrees";
 const CHANGED: &str = "changed since the proof";
 const UNWRITTEN: &str = "its removal could not be written down";
+const HALF: &str = "a removal stopped half way here, and the rest is not finished";
 
 /// What the pass is given besides the entries.
 pub struct Around<'a> {
@@ -143,7 +144,16 @@ pub async fn sweep_tmp(
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let walked: Vec<_> = entries
+    // #3152: what is left of an earlier removal is finished, not judged anew.
+    let rests = rest::open(around.data_dir);
+    let mut others_of = Vec::new();
+    for (path, meta) in entries {
+        match rests.iter().find(|r| r.aside == path && r.is_there()) {
+            Some(rest) => finish(rest, around.data_dir, probe, rep).await,
+            None => others_of.push((path, meta)),
+        }
+    }
+    let walked: Vec<_> = others_of
         .into_iter()
         .map(|(path, meta)| {
             let mut found = Found::new(uid);
@@ -175,16 +185,7 @@ pub async fn sweep_tmp(
             continue;
         }
         match remove(&path, bytes, around, probe, pr_head).await {
-            Ok(()) => {
-                if rep.took(&path, bytes) {
-                    rep.measured += size.measured();
-                    rep.cleared.add(None, crate::cleared::TEMPORARY, bytes);
-                }
-                let at = path.display().to_string();
-                eprintln!("agent-fleet host: removed {at} ({bytes} bytes)");
-                rep.removed
-                    .push(format!("{at} ({})", super::size_said(&at, bytes)));
-            }
+            Ok(()) => took(rep, &path, &size),
             Err(stopped) => {
                 let Stopped { why, went, left } = *stopped;
                 // Counted here only: a folder that went whole held its worktrees.
@@ -194,6 +195,34 @@ pub async fn sweep_tmp(
             }
         }
     }
+}
+
+/// Counts and says what went.
+fn took(rep: &mut Report, path: &Path, size: &crate::tmpdir::Sizes) {
+    let bytes = size.disk;
+    if rep.took(path, bytes) {
+        rep.measured += size.measured();
+        rep.cleared.add(None, crate::cleared::TEMPORARY, bytes);
+    }
+    let at = path.display().to_string();
+    eprintln!("agent-fleet host: removed {at} ({bytes} bytes)");
+    rep.removed
+        .push(format!("{at} ({})", super::size_said(&at, bytes)));
+}
+
+/// Deletes `rest`, or says why it stays.
+async fn finish(rest: &rest::Rest, data_dir: &Path, probe: Prober, rep: &mut Report) {
+    let size = super::measured_sizes(&rest.aside).await;
+    let why = match rest.delete(data_dir, probe).await {
+        Ok(true) => {
+            gone::Going::of(data_dir, rest).end(gone::End::Gone);
+            return took(rep, &rest.aside, &size);
+        }
+        Ok(false) => Keep::plain("in use"),
+        Err(e) => Keep::plain(HALF).seen_now(&e),
+    };
+    let held = super::measured_sizes(&rest.aside).await.held;
+    rep.keep(rest.aside.display().to_string(), held, why);
 }
 
 fn old(found: &Found) -> bool {
@@ -294,7 +323,7 @@ async fn remove(
     if walk(path, &mut last).is_err() || !last.same_as(&again) {
         return Err(whole(Keep::plain(CHANGED)));
     }
-    let going = gone::begin(around.data_dir, path, &again, bytes, &repos)
+    let mut going = gone::begin(around.data_dir, path, &again, bytes, &repos)
         .map_err(|e| whole(Keep::plain(UNWRITTEN).seen_now(&e.to_string())))?;
     // Worktrees first, through git, so no repository elsewhere keeps a dead registration.
     let mut went = Report::default();
@@ -308,7 +337,7 @@ async fn remove(
                 Ok(None) => Ok(()),
                 _ => Err(CHANGED.to_string()),
             };
-            match crate::cache::remove_unused_while(path, probe, still).await {
+            match crate::cache::remove_unused_while(path, probe, still, &mut going).await {
                 Ok(Some(_)) => None,
                 Ok(None) => Some(Keep::plain("in use")),
                 Err(e) if e == CHANGED => Some(Keep::plain(CHANGED)),
@@ -741,7 +770,7 @@ mod tests {
         assert!(!x.exists(), "{rep:?}");
         assert_eq!(rep.freed + rep.memory, before, "{rep:?}");
         assert_eq!(rep.removed.len(), 1, "{rep:?}");
-        assert_eq!(gone::tests::lines(&data)[1]["state"], "gone");
+        assert_eq!(gone::tests::lines(&data)[2]["state"], "gone");
     }
 
     /// #3151: a worktree from before the fleet keeps its folder, and nothing "failed".
@@ -880,8 +909,172 @@ mod tests {
         assert_eq!(rep.kept[0].0, aside, "{rep:?}");
         let lines = gone::tests::lines(&data);
         assert_eq!(lines[0]["aside"], aside);
-        assert_eq!(lines[1]["state"], "partly");
-        assert_eq!(lines[1]["left"], aside);
+        assert_eq!(lines[1]["state"], "deleting");
+        assert_eq!(lines[2]["state"], "partly");
+        assert_eq!(lines[2]["left"], aside);
+        // #3152: the next pass finishes it.
+        let rep = run_in(&data, &at, uid, &[], idle(), no_pr).await;
+        assert!(!Path::new(&aside).exists(), "{rep:?}");
+        assert_eq!(rep.removed.len(), 1, "{rep:?}");
+        assert_eq!(gone::tests::lines(&data)[3]["state"], "gone");
+        assert_eq!(std::fs::read_dir(data.join("removing")).unwrap().count(), 0);
+    }
+
+    /// The removal of `at/x` as `remove` does it, cut off by a stop in the delete: its clone is
+    /// broken and what is left lies aside. `between` acts after the list and before the proof,
+    /// and `proven` says whether the proof was reached.
+    fn cut(at: &Path, data: &Path, uid: u32, between: fn(&Path), proven: bool) -> PathBuf {
+        use crate::cache::Record as _;
+        let x = at.join("x");
+        clone_at(&x.join("clone"));
+        std::fs::write(x.join("clone/f"), "one").unwrap();
+        age(&x);
+        let mut found = Found::new(uid);
+        walk(&x, &mut found).unwrap();
+        let mut going = gone::begin(data, &x, &found, 1, &[]).unwrap();
+        let aside = crate::cache::aside(&x).unwrap();
+        std::fs::rename(&x, &aside).unwrap();
+        going.moved(&aside);
+        between(&aside);
+        if proven {
+            going.proven(&aside);
+        }
+        std::fs::remove_file(aside.join("clone/.git/HEAD")).unwrap();
+        aside
+    }
+
+    /// Past the step of the clock that stamps files.
+    fn a_moment() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn a_rest_with_a_broken_clone_goes() {
+        let (_tmp, at, data, uid) = root_and_data();
+        let aside = cut(&at, &data, uid, |_| {}, true);
+        let rep = run_in(&data, &at, uid, &[], idle(), no_pr).await;
+        assert!(!aside.exists(), "{rep:?}");
+        assert_eq!(rep.removed.len(), 1, "{rep:?}");
+        assert_eq!(gone::tests::lines(&data)[2]["state"], "gone");
+    }
+
+    #[tokio::test]
+    async fn a_rest_with_anything_new_in_it_stays_whole() {
+        let changes: [(&str, fn(&Path, &Path)); 6] = [
+            ("added", |rest, _| {
+                std::fs::write(rest.join("new"), "x").unwrap()
+            }),
+            ("edited", |rest, _| {
+                std::fs::write(rest.join("clone/f"), "two").unwrap()
+            }),
+            ("made anew", |rest, _| {
+                std::fs::remove_file(rest.join("clone/f")).unwrap();
+                std::fs::write(rest.join("clone/f"), "one").unwrap();
+            }),
+            ("a file moved in", |rest, out| {
+                std::fs::rename(out.join("file"), rest.join("clone/g")).unwrap();
+            }),
+            ("an old folder moved in", |rest, out| {
+                std::fs::rename(out.join("folder"), rest.join("folder")).unwrap();
+            }),
+            ("kept by a person", |rest, _| {
+                std::fs::write(rest.join(KEEP), "").unwrap()
+            }),
+        ];
+        for (case, change) in changes {
+            let (tmp, at, data, uid) = root_and_data();
+            let out = tmp.path().join("out");
+            std::fs::create_dir_all(out.join("folder")).unwrap();
+            std::fs::write(out.join("file"), "x").unwrap();
+            age(&out);
+            let aside = cut(&at, &data, uid, |_| {}, true);
+            a_moment();
+            change(&aside, &out);
+            let rep = run_in(&data, &at, uid, &[], idle(), no_pr).await;
+            assert!(aside.join("clone/.git").exists(), "{case}: {rep:?}");
+            assert!(why(&rep, &aside).starts_with(HALF), "{case}: {rep:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_not_proven_a_rest_is_not_taken() {
+        type Spoil = fn(&Path, &Path);
+        let file: [(&str, Spoil); 4] = [
+            ("another folder under the name", |rest, data| {
+                std::fs::rename(rest, data.join("kept")).unwrap();
+                std::fs::create_dir(rest).unwrap();
+            }),
+            ("a torn line", |_, data| {
+                use std::io::Write as _;
+                let file = data.join(gone::FILE);
+                let mut f = std::fs::File::options().append(true).open(file).unwrap();
+                f.write_all(b"{\"id\":").unwrap();
+            }),
+            ("a file others may write", |_, data| {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::Permissions::from_mode(0o620);
+                std::fs::set_permissions(data.join(gone::FILE), mode).unwrap();
+            }),
+            ("a list cut short", |_, data| {
+                let list = std::fs::read_dir(data.join("removing")).unwrap().next();
+                let list = list.unwrap().unwrap().path();
+                let text = std::fs::read(&list).unwrap();
+                std::fs::write(list, &text[..text.len() - 1]).unwrap();
+            }),
+        ];
+        for (case, spoil) in file {
+            let (_tmp, at, data, uid) = root_and_data();
+            let aside = cut(&at, &data, uid, |_| {}, true);
+            spoil(&aside, &data);
+            let rep = run_in(&data, &at, uid, &[], idle(), no_pr).await;
+            assert!(aside.exists(), "{case}: {rep:?}");
+            assert!(rep.removed.is_empty(), "{case}: {rep:?}");
+        }
+        // No `deleting`: never proven, or something came between the list and the proof.
+        let new: fn(&Path) = |rest| std::fs::write(rest.join("new"), "x").unwrap();
+        for (between, proven) in [((|_: &Path| {}) as fn(&Path), false), (new, true)] {
+            let (_tmp, at, data, uid) = root_and_data();
+            let aside = cut(&at, &data, uid, between, proven);
+            assert!(rest::open(&data).is_empty(), "{proven}");
+            let rep = run_in(&data, &at, uid, &[], idle(), no_pr).await;
+            assert!(aside.exists(), "{rep:?}");
+        }
+        let (_tmp, at, data, uid) = root_and_data();
+        let aside = cut(&at, &data, uid, |_| {}, true);
+        let rep = run_in(&data, &at, uid, &[], held(), no_pr).await;
+        assert_eq!(why(&rep, &aside), "in use", "{rep:?}");
+        assert!(aside.join("clone/f").exists());
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_could_not_be_moved_back_is_no_rest() {
+        use std::os::unix::fs::PermissionsExt as _;
+        /// Held once it is aside, and its parent takes nothing back.
+        fn held_aside(p: &Path) -> Probed<'_> {
+            let aside = p.file_name().unwrap().to_str().unwrap().starts_with('.');
+            if aside {
+                let locked = std::fs::Permissions::from_mode(0o555);
+                std::fs::set_permissions(p.parent().unwrap(), locked).unwrap();
+            }
+            let holders = if aside { vec![1] } else { vec![] };
+            Box::pin(async {
+                Ok(Probe {
+                    holders,
+                    unseen: vec![],
+                })
+            })
+        }
+        let (_tmp, at, data, uid) = root_and_data();
+        if uid == 0 {
+            return;
+        }
+        clone_at(&at.join("x"));
+        age(&at);
+        let rep = run_in(&data, &at, uid, &[], held_aside, no_pr).await;
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(at.join(".x.agent-fleet-removing/.git").exists(), "{rep:?}");
+        assert!(rest::open(&data).is_empty());
+        assert_eq!(std::fs::read_dir(data.join("removing")).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -913,7 +1106,8 @@ mod tests {
         assert!(!x.exists(), "{rep:?}");
         assert_eq!(rep.removed.len(), 1, "{rep:?}");
         let lines = gone::tests::lines(&data);
-        assert_eq!(lines[1]["state"], "gone");
+        assert_eq!(lines[1]["state"], "deleting");
+        assert_eq!(lines[2]["state"], "gone");
         let of = |at: &str| {
             let repos = lines[0]["repos"].as_array().unwrap();
             repos.iter().find(|r| r["at"] == at).unwrap().clone()

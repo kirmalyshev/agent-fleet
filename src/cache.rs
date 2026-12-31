@@ -217,8 +217,18 @@ pub(crate) async fn remove_unused_with(
     dir: &Path,
     probe: impl AsyncFn(&Path) -> Result<crate::scan::Probe, String>,
 ) -> Result<Option<Freed>, String> {
-    remove_unused_while(dir, probe, |_| Ok(())).await
+    remove_unused_while(dir, probe, |_| Ok(()), &mut ()).await
 }
+
+/// What a caller writes down as a dir is removed (#3152). Neither step can stop the removal.
+pub(crate) trait Record {
+    /// The dir is moved aside, and not yet proven a second time.
+    fn moved(&mut self, _aside: &Path) {}
+    /// Every proof held: the delete starts now.
+    fn proven(&mut self, _aside: &Path) {}
+}
+
+impl Record for () {}
 
 /// Where `remove_unused_while` moves `dir` before it deletes it: what is left of a removal that
 /// failed half way, or that a crash cut, lies there.
@@ -233,6 +243,7 @@ pub(crate) async fn remove_unused_while(
     dir: &Path,
     probe: impl AsyncFn(&Path) -> Result<crate::scan::Probe, String>,
     still: impl Fn(&Path) -> Result<(), String>,
+    record: &mut impl Record,
 ) -> Result<Option<Freed>, String> {
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(m) => m,
@@ -266,8 +277,8 @@ pub(crate) async fn remove_unused_while(
         return Ok(None);
     }
     still(dir)?;
-    // ponytail: a crash between the move and the removal leaves the dot-dir. Only the /tmp pass
-    // names it (`sweep::gone`), and no later sweep of `/tmp` takes it.
+    // ponytail: a crash in the removal leaves the dot-dir. The /tmp pass takes it from what it
+    // wrote down (`sweep::rest`); elsewhere it goes by its name or stays.
     match std::fs::rename(dir, &aside) {
         Ok(()) => {}
         // A concurrent retire or doctor removed it between the stat and the move: done.
@@ -290,6 +301,7 @@ pub(crate) async fn remove_unused_while(
             )
         })
     };
+    record.moved(&aside);
     let second = probe(&aside).await;
     match second.and_then(|p| still(&aside).map(|()| p)) {
         Ok(second) if second.holders.is_empty() => {
@@ -297,6 +309,7 @@ pub(crate) async fn remove_unused_while(
             unseen.extend(second.unseen);
             unseen.sort_unstable();
             unseen.dedup();
+            record.proven(&aside);
             crate::tmpdir::remove(&aside)
                 .map(|()| {
                     Some(Freed {

@@ -3033,8 +3033,18 @@ the host re-reads it each minute.
   <commits>`, which goes with the folder. A second line with the same `id` says `gone`; `partly`,
   with the worktrees that went and where the rest lies; or `stayed`. One `going` alone: the host
   stopped in between. An entry that cannot be written down stays. The file keeps 90 days, 5000
-  entries and 10 MB, both lines of an entry together. Nothing of it goes to the hub, and nothing
-  reads it to decide a removal. A worktree git has locked, or one from before the fleet, keeps the
+  entries and 10 MB, both lines of an entry together. Nothing of it goes to the hub.
+  The rest of a removal that stopped half way is finished by a later pass (#3152), from this file
+  alone, never from the name. `going` also has the folder itself (`folder`: device, inode, birth
+  time). Once the folder is moved aside, and before its last proof, every entry under it is listed
+  in `removing/<id>` in the data dir (path, inode, and for all but folders the change time); after
+  that proof, and while the list still covers it, a line `deleting` is written. A rest is a
+  removal with `deleting` and no `gone` or `stayed`, whose aside folder has that device, inode and
+  birth time and no entry, on another device or beside the list; it is deleted once no process
+  holds it. Anything new or changed keeps all of it, and it is named. One line nobody can read, or
+  a file others may write, proves no rest. A list holds 200,000 entries and 24 MB, all lists 64 MB;
+  over that, and without a birth time, none is written and a rest stays. A list goes when its
+  removal ends, or when the file drops its lines. A worktree git has locked, or one from before the fleet, keeps the
   whole folder, here and in an ended session's scratchpad: every worktree is asked about before the
   first one goes (#3151).
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
