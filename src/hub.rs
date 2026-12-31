@@ -95,6 +95,11 @@ pub struct Hub {
     board_start: String,
     /// What `look_at_own_host` last found: served beside the state, never stored.
     runs: Option<crate::state::HubRuns>,
+    /// What the host on this machine read of the work and the quota, and in which minute the hub
+    /// took it from the host's files (#2576).
+    rest_read: (u64, Option<crate::idle_work::page::Read>),
+    /// Behind a lock of its own: a board is built from a hub nobody changes.
+    rest_next: Mutex<crate::idle_work::page::Ranked>,
     /// The newest `/board` body of each mode: without all tasks, and with.
     board_cache: [Option<Built>; 2],
     /// What changed on the board of each mode, for those who ask with `since`.
@@ -424,6 +429,8 @@ impl Hub {
             events,
             board_start: ulid::Ulid::new().to_string(),
             runs: None,
+            rest_read: (0, None),
+            rest_next: Default::default(),
             board_cache: [None, None],
             board_deltas: Default::default(),
             differs: Default::default(),
@@ -725,12 +732,20 @@ impl Hub {
         if matches!(e.body, Known::SaidKept(_)) {
             return self.keep_said(e);
         }
-        if let Some(id) = self.refuses_note(&e)? {
+        let mut retry = self.refuses_note(&e)?;
+        // The correction it was made into is held to the same rules.
+        if let Some(id) = &retry
+            && self.marks_by_correcting(&mut e, id)?
+        {
+            retry = self.refuses_note(&e)?;
+        }
+        if let Some(id) = retry {
             return Ok(Accepted {
                 id,
                 duplicate: true,
             });
         }
+        self.keeps_from_now_on(&mut e);
         let raw_event = e.clone().into_event();
         if let Some(why) = self
             .state
@@ -1161,6 +1176,68 @@ impl Hub {
         }
         Ok(None)
     }
+
+    /// #2584: a note said again with `--from-now-on`, where the one that stands has no such mark,
+    /// is no retry: it is written as a correction of that note, so the mark is not dropped. Also
+    /// where the command named a note to correct or change that no longer holds, or that note
+    /// itself. Where the one named to correct still holds beside it, nothing is written: marking
+    /// the other would leave both standing.
+    fn marks_by_correcting(
+        &self,
+        e: &mut event::Envelope<Known>,
+        retried: &str,
+    ) -> Result<bool, Reject> {
+        let Known::DecisionNoted(d) = &mut e.body else {
+            return Ok(false);
+        };
+        let book = self.book.read_or_retry().map_err(Reject::Conflict)?;
+        if d.standing != Some(true) {
+            return Ok(false);
+        }
+        if let Some(other) = &d.corrects
+            && other != retried
+            && book.holds(other)
+        {
+            return Err(Reject::Conflict(format!(
+                "{retried} already says these words and {other} still stands, so nothing is \
+                 written: word it so that it replaces {other}, or leave out --corrects to mark \
+                 {retried}"
+            )));
+        }
+        if book.entries.get(retried).and_then(|e| e.holds) == Some(true) {
+            return Ok(false);
+        }
+        if d.changes.as_deref() == Some(retried) {
+            d.changes = None;
+        }
+        d.corrects = Some(retried.into());
+        Ok(true)
+    }
+
+    /// #2584: a note that corrects or changes one that holds from now on holds so too, flag or
+    /// no flag: a forgotten one takes no standing word off the open list. And a correction of a
+    /// note that was never marked stays unmarked: a mended spelling takes nothing off that list,
+    /// while a change is a new word and keeps what its writer said of it.
+    fn keeps_from_now_on(&self, e: &mut event::Envelope<Known>) {
+        let Known::DecisionNoted(d) = &mut e.body else {
+            return;
+        };
+        let Ok(book) = self.book.read() else {
+            return;
+        };
+        let old = |id: &Option<String>| id.as_ref().and_then(|id| book.entries.get(id));
+        let held = |id| old(id).is_some_and(|e| e.holds == Some(true));
+        if held(&d.corrects) || held(&d.changes) {
+            d.standing = Some(true);
+        } else if d.standing == Some(false)
+            && let Some(was) = old(&d.corrects)
+            && was.holds.is_none()
+            && (d.changes.is_none() || d.changes == was.changes)
+        {
+            d.standing = None;
+        }
+    }
+
     /// The board's human channel: the operator answers an open Inbox question, or changes an
     /// answer already given — the asker gets a fresh `msg.sent` that says it replaces the old
     /// one. Appends the doorbell to the asker and `ask.answered` naming it in one transaction,
@@ -3417,7 +3494,16 @@ struct Board {
 /// The board as it is now. With `every`, a body built less than that ago stands for now, so kept
 /// requests build no more often.
 fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Board, Reject> {
-    let scan_dirs = hub.lock().unwrap().open_inbox_image_dirs();
+    let now = chrono::Utc::now();
+    let minute = now.timestamp() as u64 / 60;
+    let (scan_dirs, rest_files) = {
+        let hub = hub.lock().unwrap();
+        let due = hub.rest_read.0 != minute;
+        let files = due.then(|| hub.local.data.clone()).flatten();
+        (hub.open_inbox_image_dirs(), files)
+    };
+    // The host's files are read as the images are: with nobody waiting for the hub meanwhile.
+    let rest = rest_files.map(|d| crate::idle_watch::kept_for_board(&d, now));
     let scanned: BTreeMap<String, Vec<String>> = scan_dirs
         .into_iter()
         .filter_map(|(id, dir)| {
@@ -3425,9 +3511,11 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
             (!names.is_empty()).then_some((id, names))
         })
         .collect();
-    let now = chrono::Utc::now();
-    let minute = now.timestamp() as u64 / 60;
     let mut hub = hub.lock().unwrap();
+    // Two requests may have read them in one minute, or one may come late: the newer stays.
+    if let Some(rest) = rest.filter(|_| hub.rest_read.0 < minute) {
+        hub.rest_read = (minute, rest);
+    }
     let open: BTreeSet<String> = hub
         .state
         .inbox()
@@ -3739,6 +3827,13 @@ fn board_json(
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"heavy\":", &crate::broadcast::queues(s))?;
+    let rest = crate::idle_work::page::page(
+        s,
+        hub.rest_read.1.as_ref(),
+        &mut hub.rest_next.lock().unwrap(),
+        now,
+    );
+    put(&mut body, b",\"rest\":", &rest)?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
     put(&mut body, b",\"goals\":", &hub.goals_board(now))?;

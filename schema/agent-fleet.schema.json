@@ -10440,6 +10440,27 @@
           "description": "A title as a forge gives it: a stranger's words, on a public repository. It is cleaned and\ncut where it is read, and it has no `Display`: the board's page is the one reader, so it can\nreach no ring, brief or prompt by being formatted into one.",
           "type": "string"
         },
+        "Freed": {
+          "description": "A `blocker.resolved` of a task, and what had held it.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            },
+            "what": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "at",
+            "what"
+          ],
+          "type": "object"
+        },
         "GateRun": {
           "description": "A gate run, keyed in `State.gates` by its `gate.started` event id.",
           "oneOf": [
@@ -15049,6 +15070,17 @@
             "sha": {
               "type": "string"
             },
+            "told": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ToldSince"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whether its author was told CHANGES, FIX or REVIEW since (#3185). `None`: not known, as in a\nstate from before the field and for a READY that is counted only later."
+            },
             "worker": {
               "type": "string"
             }
@@ -17277,6 +17309,17 @@
               ],
               "description": "The expected open time the current task carries; an assignment without one leaves it unchanged."
             },
+            "freed": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Freed"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The end of its newest blocker (#3185): `None` too in a state from before the field."
+            },
             "goal": {
               "anyOf": [
                 {
@@ -17778,6 +17821,31 @@
             }
           },
           "type": "object"
+        },
+        "ToldSince": {
+          "description": "What tells asked of the author after a READY: a tell writes no verdict.",
+          "oneOf": [
+            {
+              "enum": [
+                "nothing"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The newest one.",
+              "properties": {
+                "changes": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "changes"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "TreeAreas": {
           "description": "What one report's tree changes.",

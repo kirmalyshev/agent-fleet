@@ -614,6 +614,18 @@ names it; [the protocol](PROTOCOL.md) has the full order. A build from before th
 a fleet.toml with this table: add the lines only once the hub and every host run a version that
 knows them, and remove them before you roll a machine back.
 
+An agent whose pull request is open and only waits, for a release for example, may go too: when all
+of its work is pushed to it, its `READY` stands at that head, and an open task nobody holds links
+the pull request and says what it waits for:
+
+```sh
+agent-fleet task add 7-release --queued --url https://github.com/owner/repo/pull/7 --title "merge after the release"
+agent-fleet block 7-release "every host runs 0.1.16"
+```
+
+A `retire` that is refused names what is missing. The pull request and its branch stay as they are.
+Once nothing holds the task any more, its lead is told `UNBLOCKED` and gives it to somebody.
+
 Try a route without starting anything: `agent-fleet spawn owner/repo#123 --dry-run`. The
 keys are explained in [docs/fleet.example.toml](fleet.example.toml).
 
@@ -2557,7 +2569,10 @@ answer is marked as a question that should not have come (`avoidable` in `agent-
 no other answer says anything about that, so nothing adds to the "needed" count since #2881.
 Before it a tick that was on until taken off marked every answer, "avoidable" also when nobody
 touched it. When the answer came
-in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
+in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. With
+`--from-now-on` (also on `goal decide`) it is marked as holding from now on, and only such notes,
+and those written before the mark, stand open under **What you told your leads** on the Goals
+page; the rest are under **All notes**. A note that corrects or changes a marked one is marked too. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a new
 goal, a merge, a deploy, money, deleting, sending outside, access or a login, personal or
@@ -3367,7 +3382,7 @@ what the first ring leaves alone: a lead with one agent at work and others at re
 
 **Who could take more.** An implementer that nothing keeps: no limit of its account, no open
 question, blocker, dependency or declared wait, no background job of its own in the last hour, no
-`CHANGES` to answer, no READY that waits for a verdict, nothing its lead told it in the last 30
+`CHANGES` to answer (as a verdict, or as a tell after its READY), no READY that waits for a verdict, nothing its lead told it in the last 30
 minutes, and no open task without a READY. Waiting for the merge keeps nobody.
 
 **Which work.** Tasks nobody holds, in [the order of goals and tasks](PROTOCOL.md#the-one-order).
@@ -3376,6 +3391,10 @@ nobody, that no open pull request names (`Closes`, `Fixes`, `Refs`) and that som
 14 days: what matches the lead's areas first, then the newest, which the ring marks `by date alone`.
 Only repositories in which a lead had an agent's worktree within 7 days count.
 
+On a public repository anybody may open an issue, so a ring and `doctor` name one by its number
+and never by its title: not the title, and not which of its words fit a lead (`it fits what this
+lead works on`). A task of an issue is named by its number too, and so is one with a link.
+
 **To keep a piece from being named**, park it: `agent-fleet task add <task> --queued`, then
 `agent-fleet block <task> "<why>" --until "<when>"`. A word in a tell is not read.
 
@@ -3383,6 +3402,15 @@ Only repositories in which a lead had an agent's worktree within 7 days count.
 the ring still comes and says so: no new agent now, and a free one takes the next piece only in
 place of other work. From 90% used it is silent, unless another account has room, which it then
 names. What is not known is said as not known.
+
+**On the board.** The Agents page says in each row why an agent at rest rests: what it waits for,
+that it is free, that it is finished (its context is full, or its work is over), or that no reason is
+known: it holds a task and nothing explains its rest. A lead with nothing to wait for stays `idle`.
+The line on top counts every agent once and says how many tasks nobody has, open issues among them.
+It opens to who is free, the next pieces of work and, when the quota stops a new agent, until when it
+lasts. The issues, the quota's pace and the room are files of the coordinator's host, so the board has
+them only when the hub runs on that machine and the host's pass is under 30 minutes old. Without them
+only tasks are counted and the line ends in `(issues not read)`.
 
 `agent-fleet doctor` shows the same as `idle-work`, a repository whose issues could not be read as
 `issues-unread`, and as `free-lead` a lead that has been free for 30 minutes while a task in its

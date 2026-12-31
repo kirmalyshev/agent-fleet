@@ -1671,17 +1671,28 @@ impl ForgeTitle {
     pub fn for_page(&self) -> &str {
         &self.0
     }
+
+    /// The words, only to rank work by: no word of them may come out again.
+    /// `tests/forge_title.rs` holds its callers.
+    pub fn for_ranking(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A title as it is kept and listed: no hidden character, no more than `TITLE_MOST`.
+pub(crate) fn clean_title(words: &str) -> String {
+    let kept = words
+        .chars()
+        .filter_map(|c| match crate::state::is_hidden_char(c) {
+            false => Some(c),
+            true => c.is_whitespace().then_some(' '),
+        });
+    kept.take(TITLE_MOST).collect()
 }
 
 impl From<String> for ForgeTitle {
     fn from(said: String) -> Self {
-        let kept = said
-            .chars()
-            .filter_map(|c| match crate::state::is_hidden_char(c) {
-                false => Some(c),
-                true => c.is_whitespace().then_some(' '),
-            });
-        Self(kept.take(TITLE_MOST).collect())
+        Self(clean_title(&said))
     }
 }
 

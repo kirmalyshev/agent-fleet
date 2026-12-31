@@ -2771,6 +2771,9 @@ impl State {
                     self.move_reminder(ask, &ReminderMove::Carried { tell: &e.id });
                 }
                 let to = self.recipient(&d.to).unwrap_or(&d.to).to_string();
+                if e.actor.id != to {
+                    self.note_changes_told(&to, &d.kind, ts);
+                }
                 if matches!(e.actor.kind, ActorKind::Agent | ActorKind::Human)
                     && e.actor.id != to
                     && self.agents.contains_key(&to)

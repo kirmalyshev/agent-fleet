@@ -9,10 +9,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_id::short;
-use crate::event::{AgentState, Level};
+use crate::event::{AgentState, ForgeTitle, Level};
 use crate::issue_list::List;
 use crate::lead_advice::{Lead, OLD};
-use crate::pr_lifecycle::{PrLifecycle, VerdictState};
+use crate::pr_lifecycle::{PrLifecycle, ToldSince, VerdictState};
 use crate::quota_pace::Pace;
 use crate::state::State;
 
@@ -48,7 +48,7 @@ pub enum Why {
     /// A blocker, a dependency or a declared wait, in its words.
     Held(String),
     OwnJob,
-    /// CHANGES stand on its pull request.
+    /// CHANGES stand on its pull request, or a tell asked for some after its READY.
     ReviewToAnswer,
     /// Its READY waits for a verdict.
     InReview,
@@ -118,6 +118,13 @@ pub fn rest(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rest> {
         }
         if let Some(r) = &pr.ready {
             ready = true;
+            // A tell writes no verdict (#3185). A report or a READY verdict since answers it.
+            if let Some(ToldSince::Changes(at)) = r.told
+                && s.reports.get(id).is_none_or(|said| said.since < at)
+                && !matches!(&pr.verdict, VerdictState::Ready { at: judged, .. } if *judged >= at)
+            {
+                return say(Why::ReviewToAnswer, Some(at));
+            }
             if pr.verdict == VerdictState::None {
                 unjudged = Some(r.at);
             }
@@ -147,8 +154,11 @@ pub struct Piece {
     pub task: String,
     /// What a person calls it: `owner/name#n`, or the task.
     pub name: String,
-    pub title: String,
-    /// Why this one; `None` where only its date speaks for it.
+    /// For the board alone: of an issue it is a stranger's words.
+    pub title: ForgeTitle,
+    /// The title a ring may quote: that of a task somebody in the fleet named.
+    pub said: Option<String>,
+    /// Why this one, with no word of an issue's title; `None` where only its date speaks for it.
     pub why: Option<String>,
 }
 
@@ -202,6 +212,12 @@ impl<'a> Work<'a> {
         self.tasks.len() + self.issues.len()
     }
 
+    /// Whether `task`, or the issue it would be of, still has nobody.
+    fn has(&self, task: &str) -> bool {
+        let issue = |(repo, n): &(&str, u64)| crate::state::task_id(repo, *n) == task;
+        self.tasks.iter().any(|(id, _)| *id == task) || self.issues.iter().any(issue)
+    }
+
     /// The pieces in `l`'s repositories, the one to give first: tasks as they are offered to a
     /// free lead, then issues, what matches the lead first, then the newest.
     pub fn of(&self, l: &Lead) -> Vec<Piece> {
@@ -214,7 +230,8 @@ impl<'a> Work<'a> {
                     None => o.why,
                 },
                 task: o.task,
-                title: o.title,
+                said: o.said,
+                title: o.title.into(),
             })
             .collect();
         let mut issues: Vec<_> = (self.issues.iter())
@@ -222,7 +239,9 @@ impl<'a> Work<'a> {
             .filter_map(|(repo, n)| Some((*repo, *n, self.list.repos[*repo].open.get(n)?)))
             .map(|(repo, n, i)| {
                 let one = std::slice::from_ref(l);
-                let fit = crate::lead_advice::for_work(self.s, one, Some(repo), &i.title).pop();
+                let mut fit =
+                    crate::lead_advice::for_work(self.s, one, Some(repo), i.title.for_ranking());
+                let fit = fit.pop();
                 (fit, i.created, repo, n, &i.title)
             })
             .collect();
@@ -234,7 +253,8 @@ impl<'a> Work<'a> {
             task: crate::state::task_id(repo, n),
             name: format!("{repo}#{n}"),
             title: title.clone(),
-            why: fit.map(|f| f.why.join("; ")),
+            said: None,
+            why: fit.map(|_| crate::lead_advice::FITS.to_string()),
         }));
         out
     }
@@ -525,7 +545,8 @@ fn piece_text(p: &Piece) -> String {
         true => String::new(),
         false => format!(", as {}", p.task),
     };
-    format!("{}{task} \"{}\" ({why})", p.name, p.title)
+    let said = (p.said.as_ref()).map_or(String::new(), |t| format!(" \"{t}\""));
+    format!("{}{task}{said} ({why})", p.name)
 }
 
 /// The accounts the agents run on, as `State.quotas` keys them.
@@ -583,5 +604,6 @@ pub fn repos(s: &State, connected: &BTreeSet<String>, now: DateTime<Utc>) -> BTr
         .collect()
 }
 
+pub mod page;
 #[cfg(test)]
 mod tests;

@@ -66,6 +66,8 @@ export type Note = {
   task?: {id: string; title?: string; url?: string};
   /** The strike that stands, which "Undo" names. */
   struck?: string;
+  /** Holds from now on; `false`: said of one case; absent: not said. */
+  standing?: boolean;
   canUndo: boolean;
 };
 /** `GET /board/goals/notes`. */
