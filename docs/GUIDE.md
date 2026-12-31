@@ -687,8 +687,9 @@ the fleet neither removes the one nor stops the other by itself.
 - Build output and caches go as before, also in an old worktree: they can be made again.
 
 No agent is asked about such a worktree, and none can remove it with the fleet's commands, also when
-an agent took it over. You are asked about them on one card, once, 3 days after the fleet began here at
-the earliest:
+an agent took it over. You are asked about them once: on one card for the projects connected from the
+start, 3 days after the fleet began here at the earliest, and on one card for each project you connect
+later, 3 days after that. For each card:
 
 - It names every old worktree that nobody has used for 3 days, with all its commits pushed, no
   uncommitted work, no program in it and no lock on it. The board shows the first three by name; "and N more" opens
@@ -700,7 +701,7 @@ the earliest:
 - **A project with a cleanup script of its own** (`retire` in `fleet.toml`, `.agent-fleet/retire.sh` or
   `.agent-fleet/hook`): that script removes the worktree and may remove more, such as the branch. The card
   names the project. When the script is another one by the time you answer, the worktree stays.
-- **Keep**, or no answer: nothing goes, and you are not asked again.
+- **Keep**, or no answer: nothing goes, and you are not asked about them again.
 - **An answer in your own words deletes nothing**, also "Delete" typed by hand: only the option itself
   does. The coordinator gets your words with the paths, and tells you so. The card
   stays in the Inbox for 30 days, where you can change the answer to the option.
@@ -714,14 +715,17 @@ the earliest:
 You remove one yourself with `git worktree remove <path>`: git keeps one with uncommitted work, but
 deletes the files it ignores, such as `.env`. `agent-fleet dev clean` leaves old ones and names them.
 The card and your answer are in `old-trees.json` in the host's data folder. When that file cannot be
-read nothing goes and nobody asks again; `doctor` names it.
+read nothing goes and nobody asks again; `doctor` names it. The card of a project you connected later
+has a file of its own, in `old-trees/` beside `fleet-since.json`; one that cannot be read stops that
+project alone.
 
 **Since when a project is connected** is in `repos-since.json`, beside `fleet-since.json` and for every
 instance. What was in a project before you connected it counts as from before the fleet: its worktrees,
 and a program that started in its folder. A project you disconnect and connect again counts from the
-second time; one on a disk that is not mounted keeps its time. While that file cannot be read the fleet
-deletes no worktree it has no record of making and stops no program by itself, an agent's neither;
-`doctor` says so, and `agent-fleet setup` begins it anew, with all that is there then counted as older.
+second time, and is not asked about twice; one on a disk that is not mounted keeps its time. While that
+file cannot be read the fleet deletes no worktree it has no record of making, asks about none and stops
+no program by itself, an agent's neither; `doctor` says so, and `agent-fleet setup` begins it anew, with
+all that is there then counted as older.
 
 **A fleet from before this rule** (its `doctor` line reads "no record of when the fleet started
 here") does not know what was there before it. There nothing is protected by its age: the 3 days hold
@@ -1010,9 +1014,11 @@ roots; each reports the count and bytes freed.
 
 - What was on the computer before the fleet stays until the person says yes: worktrees, by when they
   were made, and running programs, by when they started. After 3 days one card asks, once, about the
-  old worktrees nobody used; programs are left alone. The rules below are for what comes later. A
-  fleet from before there was this rule does not know what was there before it: there the 3 days hold
-  for every worktree, and `agent-fleet doctor` says "no record of when the fleet started here".
+  old worktrees nobody used; programs are left alone. What was in a project before it was connected
+  counts the same, with a card of its own for each project connected later. The rules below are for
+  what comes later. A fleet from before there was this rule does not know what was there before it:
+  there the 3 days hold for every worktree, and `agent-fleet doctor` says "no record of when the
+  fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
   3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
   program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,

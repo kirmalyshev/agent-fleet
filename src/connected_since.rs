@@ -169,8 +169,8 @@ impl List {
         match self {
             List::Unknown(why) => Some(format!(
                 "{why}. The fleet cannot tell what was in a project before it was connected, so \
-                 it deletes no worktree it has no record of making and stops no program by itself. \
-                 Run `agent-fleet setup`"
+                 it deletes no worktree it has no record of making, asks about none and stops no \
+                 program by itself. Run `agent-fleet setup`"
             )),
             _ => None,
         }
@@ -197,6 +197,9 @@ impl Age {
 }
 
 pub(crate) fn file(data_dir: &Path) -> PathBuf {
+    #[cfg(test)]
+    return tests::file().unwrap_or_else(|| data_dir.join(FILE));
+    #[cfg(not(test))]
     since::base(data_dir).join(FILE)
 }
 
@@ -393,6 +396,29 @@ pub(crate) fn note(
     update(file, |now| with(now, listed, clock(), asked))
 }
 
+/// Before a card is written: `true` for the one who may ask about these projects, once ever.
+/// With no file there is nothing to mark, and one card on the computer.
+pub(crate) fn ask(file: &Path, folders: &BTreeSet<String>) -> Result<bool, String> {
+    let mine = std::cell::Cell::new(false);
+    let list = update(file, |now| {
+        let List::Known(all) = now else { return None };
+        let mut all = all.clone();
+        let mut new = false;
+        for f in folders {
+            if let Some(p) = all.get_mut(f) {
+                new |= !std::mem::replace(&mut p.asked, true);
+            }
+        }
+        mine.set(new);
+        Some(all)
+    })?;
+    match list {
+        List::Unknown(why) => Err(why),
+        List::NoFile => Ok(true),
+        List::Known(_) => Ok(mine.get()),
+    }
+}
+
 /// `setup` where nobody can read the file: it is put aside, and all that is connected counts as
 /// connected now and asked about, so nothing old goes and nobody is asked twice. Until the new one
 /// is there the torn one stays: no file would say that all was there from the start.
@@ -416,6 +442,7 @@ pub(crate) mod tests {
     use chrono::TimeDelta;
 
     thread_local! {
+        static AT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
         static KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static LISTED: std::cell::RefCell<Option<Vec<Checkout>>> =
             const { std::cell::RefCell::new(Some(Vec::new())) };
@@ -439,9 +466,19 @@ pub(crate) mod tests {
         pretend(List::Known(Projects::new()))
     }
 
+    pub(super) fn file() -> Option<PathBuf> {
+        AT.with_borrow(Option::clone)
+    }
+
+    /// The list is `file`, read anew each time, for every data folder.
+    pub(crate) fn pretend_file(file: PathBuf) -> Pretend {
+        AT.set(Some(file));
+        Pretend
+    }
+
     /// No test reads the real file. Without a word of the test there is none.
     pub(super) fn pretended() -> List {
-        LIST.with_borrow(List::clone)
+        file().map_or_else(|| LIST.with_borrow(List::clone), |file| read(&file))
     }
 
     pub(crate) struct Pretend;
@@ -449,6 +486,7 @@ pub(crate) mod tests {
     impl Drop for Pretend {
         fn drop(&mut self) {
             LIST.set(List::NoFile);
+            AT.set(None);
             KEPT.set(false);
             LISTED.set(Some(Vec::new()));
         }
@@ -705,6 +743,30 @@ pub(crate) mod tests {
         assert_eq!(
             List::Known([start, old, new].into()).age(None),
             Age::Since(time)
+        );
+    }
+
+    #[test]
+    fn a_project_is_asked_about_once_whatever_becomes_of_it() {
+        let (_d, dir, file) = place();
+        let a = repo(&dir, "a");
+        let all = [named("acme/a", &a)];
+        let it = BTreeSet::from([key(&folder(&a).unwrap())]);
+        note(&file, &dir, &[], false).unwrap();
+        note(&file, &dir, &all, false).unwrap();
+        assert_eq!(ask(&file, &it), Ok(true));
+        assert_eq!(ask(&file, &it), Ok(false), "the other instance");
+        note(&file, &dir, &[], false).unwrap();
+        let back = note(&file, &dir, &all, false).unwrap();
+        assert!(back.later().all(|(_, p, _)| p.asked));
+        assert_eq!(ask(&file, &it), Ok(false));
+        // Where a card was made before there was this file.
+        std::fs::remove_file(&file).unwrap();
+        let first = note(&file, &dir, &all, true).unwrap();
+        assert!(
+            first
+                .all()
+                .all(|(_, p)| p.asked && p.when == When::FromStart)
         );
     }
 }
