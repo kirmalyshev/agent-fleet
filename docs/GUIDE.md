@@ -2650,14 +2650,14 @@ prompt says so and keeps your text.
 Over the lists one line counts the goals that move, wait for you and are stuck. Each goal has a bar,
 a part a task (past 20 a block a kind): done, with an agent, for you or held, not begun; and one
 line under its words says why it moves or does not, the first that fits of: what waits for you, who
-works, whom outside it waits for, why its agent rests, what blocks it, work handed in that waits for
-the merge, an agent with several tasks, work that nobody does. The mark beside the goal says the
-same: it turns only while the goal moves, is a red triangle where it is held, a circle where it
-stands for another reason. The line leads to the goal, where you answer. So does **Start it?** of a
-proposed goal. A project's **Decisions** and, where its Rules screen answers, **Rules** stand beside
-its name. By project, a goal whose lead is gone or missing has **Give to another** or **Give to a
-lead**, the window of the goal's page. The row then names the new lead, or says when the coordinator
-was asked for one.
+works, when its lead was last at work, whom outside it waits for, why its agent rests, what blocks
+it, work handed in that waits for the merge, an agent with several tasks, work that nobody does. The
+mark beside the goal says the same: it turns only while the goal moves, is a red triangle where it
+is held, a circle where it stands for another reason. The line leads to the goal, where you answer.
+So does **Start it?** of a proposed goal. A project's **Decisions** and, where its Rules screen
+answers, **Rules** stand beside its name. By project, a goal whose lead is gone or missing has
+**Give to another** or **Give to a lead**, the window of the goal's page. The row then names the new
+lead, or says when the coordinator was asked for one.
 
 **In order** lists the goals as the queues take them: the projects you put in order first, then the
 order of goals. Under a goal, its tasks under way and blocked are one line that opens, and the list

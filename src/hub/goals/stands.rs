@@ -116,6 +116,11 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
                 (done, _) => format!("{done} finished since yesterday"),
             }
         }
+        // Never that it works: nobody does, for less than an hour.
+        Why::Between { .. } => {
+            let ago = since.take().map_or(0, |at| (now - at).num_minutes());
+            format!("Its lead was at work {} min ago", ago.max(1))
+        }
         Why::Outside { wait, .. } => format!("Held: {wait}"),
         Why::Agent {
             agent, rest: why, ..
@@ -243,6 +248,10 @@ mod tests {
         let (what, id) = (What::Question, "q".into());
         assert_eq!(mark(&Why::Operator { what, id, n: 1 }), "asking");
         assert_eq!(mark(&Why::Moves { agents: 1 }), "working");
+        for (moves, says) in [(true, "working"), (false, "idle")] {
+            let lead = "a".into();
+            assert_eq!(mark(&Why::Between { lead, moves }), says);
+        }
         assert_eq!(mark(&shared(true)), "working");
         assert_eq!(mark(&shared(false)), "idle");
         let wait = "the bank".into();

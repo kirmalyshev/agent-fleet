@@ -755,3 +755,35 @@ fn a_row_says_how_far_its_goal_is_and_why_it_stands() {
     // "In order" takes both from the row of the same id.
     assert!(b["inOrder"]["goals"][0].get("holds").is_none());
 }
+
+/// Nobody works, and the lead was at it a moment ago: the row says when, never that it works, and
+/// the line over the lists counts it where its mark says.
+#[test]
+fn a_row_whose_lead_was_at_work_a_while_ago_says_when() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.owned("task:p/1", "goal:a", IDLE);
+    for state in [AgentState::Working, AgentState::Done] {
+        let turn = Known::AgentState(AgentStateChanged {
+            agent: IDLE.into(),
+            state,
+            session: None,
+            bg_job: None,
+        });
+        l.say("host:h", turn, None);
+    }
+    l.at += Duration::minutes(12);
+    let b = l.board();
+    let row = &b["rows"][0];
+    assert_eq!(
+        row["holds"]["text"], "Its lead was at work 12 min ago",
+        "{row}"
+    );
+    assert!(row["holds"].get("since").is_none());
+    assert_eq!(row["holds"]["line"], "moves");
+    assert_eq!(row["mark"], "working");
+    assert_eq!(
+        b["sums"],
+        json!({"goals": 1, "moving": 1, "waiting": 0, "stuck": 0})
+    );
+}
