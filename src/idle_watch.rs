@@ -175,7 +175,8 @@ mod tests {
 
     const ROOT: &str = "agent:h/s/root";
     const LEAD: &str = "agent:h/s/lead";
-    const A: &str = "agent:h/s/a";
+    /// Not `a`: that one runs in the stand-in's own pane.
+    const W: &str = "agent:h/s/w";
 
     /// A `gh` that lists issue 7 of `o/r`; once `file` is there, the issue is closed.
     fn gh(dir: &Path) -> String {
@@ -215,24 +216,28 @@ mod tests {
         for (agent, level, lead) in [
             (ROOT, "root-coordinator", None),
             (LEAD, "domain-lead", Some(ROOT)),
-            (A, "implementer", Some(LEAD)),
+            (W, "implementer", Some(LEAD)),
         ] {
             let up = json!({"agent": agent, "host": "h", "state": "idle"});
             put("host:h", "agent.up", None, up);
             let role = json!({"agent": agent, "level": level, "lead": lead});
             put("host:h", "agent.role", None, role);
         }
-        let spawn = json!({"name": "a", "agent": A, "host": "h", "session": "s", "repo": "o/r",
-            "branch": "a", "profile": "claude", "brief": "b", "lead": LEAD, "why": "w"});
+        let spawn = json!({"name": "w", "agent": W, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "w", "profile": "claude", "brief": "b", "lead": LEAD, "why": "w"});
         put(LEAD, "spawn.requested", None, spawn);
         let sha = "a".repeat(40);
         let ready = json!({"to": LEAD, "kind": "READY", "ref": "o/r#1", "text": sha});
-        put(A, "msg.sent", None, ready);
-        let tree = json!({"host": "h", "path": "/w/a", "repo": "/src/r", "branch": "a",
+        put(W, "msg.sent", None, ready);
+        let tree = json!({"host": "h", "path": "/w/w", "repo": "/src/r", "branch": "w",
             "head": sha, "unpushed": 0, "dirty": 0, "dirty_submodules": 0,
             "files": ["src/x.rs"], "last_commit": at, "in_main": false, "herdr": true});
         put("host:h", "worktree.state", None, tree);
         for e in &log {
+            let known: crate::event::Envelope<crate::event::Known> =
+                serde_json::from_value(serde_json::to_value(e).unwrap()).unwrap();
+            // The hub refuses a tell to an agent it does not know.
+            host.client.write(&known).await.unwrap();
             host.replica.lock().unwrap().append(e).unwrap();
         }
         host

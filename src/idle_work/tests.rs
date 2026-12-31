@@ -226,7 +226,7 @@ fn agents_that_stand_beside_working_ones_are_one_line_to_the_coordinator() {
         "a-free has rested",
         "b-full has rested",
         "b-free has rested",
-        "how full its context is is not known",
+        "the size of its context is not known",
         "o/r#48",
     ] {
         assert!(text.contains(part), "{part}: {text}");

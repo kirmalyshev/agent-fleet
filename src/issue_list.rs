@@ -248,18 +248,23 @@ mod tests {
         crate::write_script(
             &gh,
             "#!/bin/sh\ncase \"$*\" in\n*o/gone*) printf 'HTTP/2.0 404 Not Found\\n\\n{}'; exit 1;;\n\
+             *o/shut*) printf 'HTTP/2.0 403 Forbidden\\n\\n{}'; exit 1;;\n\
+             *o/dead*) echo 'no network' >&2; exit 1;;\n\
              *) printf 'HTTP/2.0 200 OK\\nEtag: \"a\"\\n\\n[{\"number\":7,\"state\":\"open\",\"title\":\"t\",\"assignees\":[],\"created_at\":\"2026-12-30T10:00:00Z\",\"updated_at\":\"2026-12-31T06:00:00Z\"}]';;\nesac\n",
         );
         let mut l = List::default();
-        let repos = BTreeSet::from(["o/gone".to_string(), "o/r".to_string()]);
+        let repos = BTreeSet::from(["o/dead", "o/gone", "o/r", "o/shut"].map(String::from));
         l.refresh(gh.to_str().unwrap(), &repos, false).await;
         assert!(l.repos["o/r"].open.contains_key(&7));
         let said: Vec<_> = l.unread().collect();
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert_eq!(said[0].0, "o/gone");
-        assert_eq!(
-            said[0].1,
-            "its open issues are never read: the forge answers 404"
-        );
+        let names: Vec<_> = said.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["o/dead", "o/gone", "o/shut"], "{said:?}");
+        for (of, why) in said
+            .iter()
+            .zip(["", "the forge answers 404", "the forge answers 403"])
+        {
+            let start = format!("its open issues are never read: {why}");
+            assert!(of.1.starts_with(&start), "{of:?}");
+        }
     }
 }

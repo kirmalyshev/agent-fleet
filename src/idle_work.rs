@@ -255,7 +255,7 @@ impl Stands {
         let context = match (self.full, self.tokens) {
             (true, _) => "its context is full: its next piece goes to a fresh agent".to_string(),
             (false, Some(t)) => format!("{}k tokens", t / 1000),
-            (false, None) => "how full its context is is not known".to_string(),
+            (false, None) => "the size of its context is not known".to_string(),
         };
         format!("{} has rested since {since} ({context})", short(&self.id))
     }
