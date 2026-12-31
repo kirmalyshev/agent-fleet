@@ -39,6 +39,8 @@ pub struct Keep {
     fixed: Option<Box<str>>,
     /// `stable` once a removal failed on it.
     failed: Option<Box<str>>,
+    /// It lies loose in a temp folder and nothing says whose it is: many small ones are one line.
+    loose: bool,
     /// For `Unreadable`: the proof itself, without what is written around it. One path is one ask
     /// however the sweep reached it.
     unreadable: Option<Box<str>>,
@@ -54,9 +56,22 @@ impl Keep {
             stable: None,
             fixed: None,
             failed: None,
+            loose: false,
             unreadable: None,
             private: false,
         }
+    }
+
+    /// The same reason, of an entry lying loose in a temp folder.
+    pub(crate) fn loose(self) -> Self {
+        Keep {
+            loose: true,
+            ..self
+        }
+    }
+
+    pub(super) fn is_loose(&self) -> bool {
+        self.loose
     }
 
     pub fn quiet(text: impl Into<String>) -> Self {
@@ -234,6 +249,11 @@ impl Keep {
 
     /// The same reason found inside something, or by a step that `prefix` names.
     pub fn within(self, prefix: &str) -> Self {
+        // `stable` goes, and with it the only short form two joined reasons have.
+        let short = match self.private {
+            true => Some(self.reason().into()),
+            false => self.fixed,
+        };
         Keep {
             // What is expected of the thing itself is news of a step that failed on it.
             class: match self.class {
@@ -242,7 +262,7 @@ impl Keep {
             },
             text: format!("{prefix}{}", self.text),
             stable: None,
-            fixed: self.fixed.map(|f| format!("{prefix}{f}").into()),
+            fixed: short.map(|f: Box<str>| format!("{prefix}{f}").into()),
             failed: None,
             ..self
         }
@@ -343,6 +363,14 @@ mod tests {
             (here().then("; left"), "files beside"),
             (here().remove_failed(), "remove failed: files beside"),
             (here().saved_in("/p"), "files beside"),
+            (
+                here().and(other()).within("in /w: "),
+                "in /w: files beside; dirty",
+            ),
+            (
+                here().and(other()).remove_failed(),
+                "remove failed: files beside; dirty",
+            ),
         ] {
             assert!(keep.to_string().contains("plan.docx"), "{keep}");
             assert_eq!(keep.sent(), sent);
