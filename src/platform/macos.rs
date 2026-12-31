@@ -396,15 +396,55 @@ pub fn services(pids: &[u32]) -> Services {
     units
 }
 
+/// The kernel's own calls: a machine that is short may not start a program. The programs that
+/// say the same stand in where a call fails.
 pub fn memory() -> Memory {
-    let used = output("vm_stat", &[]).and_then(|s| parse_vm_stat(&s));
-    let swap = output("sysctl", &["-n", "vm.swapusage"]).and_then(|s| parse_swapusage(&s));
+    let used = memory_in_use().or_else(|| parse_vm_stat(&output("vm_stat", &[])?));
+    let swap =
+        swap_in_use().or_else(|| parse_swapusage(&output("sysctl", &["-n", "vm.swapusage"])?));
     let (swap_used, swap_total) = swap.unwrap_or((0, 0));
     Memory {
         used: used.unwrap_or(0),
         total: sysctl_u64("hw.memsize").unwrap_or(0),
         swap_used,
         swap_total,
+    }
+}
+
+/// What `parse_vm_stat` sums: active, wired and what the compressor holds.
+// `libc` points to a crate of its own for the Mach calls; the one here is all that is needed.
+#[allow(deprecated)]
+fn memory_in_use() -> Option<u64> {
+    // A port each call would be one more to give back.
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    // SAFETY: the kernel writes at most `count` words into `stats`, plain integers; sysconf only
+    // reads configuration.
+    let (stats, page) = unsafe {
+        let host = *HOST.get_or_init(|| libc::mach_host_self());
+        let mut stats: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        let at = std::ptr::from_mut(&mut stats).cast();
+        if libc::host_statistics64(host, libc::HOST_VM_INFO64, at, &mut count) != 0 {
+            return None;
+        }
+        (stats, libc::sysconf(libc::_SC_PAGESIZE))
+    };
+    let pages = u64::from(stats.active_count)
+        + u64::from(stats.wire_count)
+        + u64::from(stats.compressor_page_count);
+    Some(pages * u64::try_from(page).ok()?)
+}
+
+/// Used and total bytes of swap.
+fn swap_in_use() -> Option<(u64, u64)> {
+    // SAFETY: the kernel writes at most `len` bytes into `swap`, plain integers.
+    unsafe {
+        let mut swap: libc::xsw_usage = std::mem::zeroed();
+        let mut len = std::mem::size_of_val(&swap);
+        let at = std::ptr::from_mut(&mut swap).cast();
+        let name = c"vm.swapusage".as_ptr();
+        (libc::sysctlbyname(name, at, &mut len, std::ptr::null_mut(), 0) == 0)
+            .then_some((swap.xsu_used, swap.xsu_total))
     }
 }
 
@@ -576,6 +616,22 @@ pub fn power() -> Option<crate::platform::Power> {
 
 #[cfg(test)]
 mod tests {
+    /// #3161: the calls stand for the programs, so both say the same but for what changes between.
+    #[test]
+    fn the_calls_and_the_programs_give_the_same_memory_and_swap() {
+        use super::*;
+        let total = sysctl_u64("hw.memsize").unwrap();
+        let near = |a: u64, b: u64| a.abs_diff(b) <= total / 10;
+        let called = memory_in_use().unwrap();
+        let said = parse_vm_stat(&output("vm_stat", &[]).unwrap()).unwrap();
+        assert!(near(called, said), "{called} {said} of {total}");
+        let called = swap_in_use().unwrap();
+        let said = parse_swapusage(&output("sysctl", &["-n", "vm.swapusage"]).unwrap()).unwrap();
+        assert!(near(called.0, said.0), "{called:?} {said:?}");
+        assert!(near(called.1, said.1), "{called:?} {said:?}");
+        assert_eq!(program_name(1).as_deref(), Some("launchd"));
+    }
+
     /// A level that cannot be read says nothing, so a name the system refused would go unseen.
     #[test]
     fn this_mac_says_its_memory_pressure_level() {
