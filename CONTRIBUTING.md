@@ -243,6 +243,7 @@ installers goes there.
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
 | `src/scan/leftbehind.rs` | What a gone agent left running: its origin from the environment, scratch or a remembered worktree, and whether the fleet may stop it. |
 | `src/scan/worktrees.rs` | The git worktrees on this machine: discovery, the spawn mark, each tree's state. |
+| `src/scan/mux.rs` | Session multiplexers: which process is one, by every name it takes, and the socket a tmux process talks on. |
 | `src/scan/locks.rs` | Lock directories (`host --lock`): holder and waiter seats, their diff, a dead owner's orphans. |
 | `src/held.rs` | A run held by host load (#246): the `held` scope marker on a lock seat, the 5 min threshold, and the coordinator tell text naming the busiest worktrees. |
 | `src/cmdline.rs` | Command lines: a word quoted for a shell, a line cut for a notice, the end of an output (`tail`), a word found in a text, the path of this program to start it again, the commit it was built from. |

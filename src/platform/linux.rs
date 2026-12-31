@@ -243,6 +243,14 @@ pub fn has_terminal(_: u32) -> Option<bool> {
     None
 }
 
+/// Whether `pid` has a controlling terminal, as `stat` says.
+pub fn on_terminal(pid: u32) -> Option<bool> {
+    // The name, in brackets, may hold anything: the fields count from its end.
+    let stat = of(pid, "stat")?;
+    let tty = stat.rsplit_once(')')?.1.split_whitespace().nth(4)?;
+    Some(tty != "0")
+}
+
 /// Asked only where environments are hidden.
 pub fn service_pids() -> Option<std::collections::HashSet<u32>> {
     None
