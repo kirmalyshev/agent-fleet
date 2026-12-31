@@ -36,8 +36,6 @@ const MANY: usize = 3;
 pub(crate) const LONG: Duration = Duration::minutes(60);
 /// A ring names this many pieces of work.
 const NAMED: usize = 3;
-/// Why an issue is named before others: not which of its words fit, they are a stranger's.
-const FITS: &str = "it fits what this lead works on";
 
 /// Why an agent that does not work rests: the first that fits, in this order. Worked out from
 /// the state, never stored.
@@ -164,13 +162,6 @@ pub struct Piece {
     pub why: Option<String>,
 }
 
-/// Whether the title of task `id` may be a forge's words: then it is named by its number too. Any
-/// link counts: `state::record_of` knows those of GitHub alone, and none with a word behind the
-/// number.
-fn from_issue(id: &str, t: &crate::state::Task) -> bool {
-    t.url.is_some() || crate::state::issue_of(id).is_some()
-}
-
 /// What the pass over the red gates found a moment ago, which the state may not say yet.
 #[derive(Debug, Clone, Default)]
 pub struct Gates {
@@ -232,23 +223,15 @@ impl<'a> Work<'a> {
     pub fn of(&self, l: &Lead) -> Vec<Piece> {
         let mut out: Vec<Piece> = crate::lead_advice::ranked(self.s, l, &self.tasks)
             .into_iter()
-            .map(|o| {
-                let task = self.s.tasks.get(&o.task);
-                let strange = task.is_none_or(|t| from_issue(&o.task, t));
-                let why = match strange {
-                    false => o.why,
-                    true => o.on_goal.or(o.why.map(|_| FITS.to_string())),
-                };
-                Piece {
-                    name: o.task.clone(),
-                    why: match self.gates.green.get(&o.task) {
-                        Some(sha) => Some(format!("the gate is already green again at {sha}")),
-                        None => why,
-                    },
-                    task: o.task,
-                    said: (!strange).then(|| o.title.clone()),
-                    title: o.title.into(),
-                }
+            .map(|o| Piece {
+                name: o.task.clone(),
+                why: match self.gates.green.get(&o.task) {
+                    Some(sha) => Some(format!("the gate is already green again at {sha}")),
+                    None => o.why,
+                },
+                task: o.task,
+                said: o.said,
+                title: o.title.into(),
             })
             .collect();
         let mut issues: Vec<_> = (self.issues.iter())
@@ -271,7 +254,7 @@ impl<'a> Work<'a> {
             name: format!("{repo}#{n}"),
             title: title.clone(),
             said: None,
-            why: fit.map(|_| FITS.to_string()),
+            why: fit.map(|_| crate::lead_advice::FITS.to_string()),
         }));
         out
     }

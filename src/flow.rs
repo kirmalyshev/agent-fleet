@@ -169,7 +169,7 @@ fn title(state: &State, agent: &str) -> Option<String> {
         held.next().filter(|_| held.next().is_none())
     };
     (spawned.or_else(only))
-        .map(|t| t.title.clone())
+        .map(|t| crate::event::clean_title(&t.title))
         .filter(|t| !t.trim().is_empty())
 }
 

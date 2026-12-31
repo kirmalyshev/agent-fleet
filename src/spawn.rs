@@ -4168,6 +4168,24 @@ profile = "devin"
         assert!(handoff_moves(&s, &r).tasks.is_empty());
     }
 
+    #[tokio::test]
+    async fn a_briefs_title_from_the_log_is_cleaned_and_cut() {
+        let (_, r, _) = earlier_orphan_state(3600);
+        let own = title_task_id(&r.repo, &r.name);
+        let long = format!("a\u{202e}b{}", "x".repeat(300));
+        let mut s = State::default();
+        let task = crate::state::task_for_test(
+            "r",
+            &long,
+            crate::event::TaskState::Working,
+            Some(r.agent.clone()),
+            Utc::now(),
+        );
+        s.tasks.insert(own, task);
+        let got = task_title(&s, &spawn_of(r)).await;
+        assert_eq!(got, format!("ab{}", "x".repeat(198)));
+    }
+
     /// #722: a `--title` agent has no issue to read a title from; its handoff's brief takes the
     /// title of its own task, and a replacement's next handoff that of the task it took over.
     #[tokio::test]

@@ -1014,9 +1014,10 @@ impl Hub {
             return Err(conflict("the task is under no goal"));
         };
         self.refuses_held(&told)?;
+        let named = (t.own_title(task)).map_or(task.to_string(), |x| format!("\"{x}\""));
         let said = match goal {
-            Some(_) => format!("put \"{}\" under it", t.title),
-            None => format!("took \"{}\" off it", t.title),
+            Some(_) => format!("put {named} under it"),
+            None => format!("took {named} off it"),
         };
         let events = vec![hang(&t.project, task, goal, now)];
         let no = "no open goal to put it under";

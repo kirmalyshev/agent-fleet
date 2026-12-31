@@ -258,8 +258,8 @@ pub fn prs(
             out += &format!(
                 "  {} {:<28} {on:<20} {}\n",
                 cell(Some(pr), 14, colour),
-                pr.branch,
-                pr.title
+                crate::event::clean_title(&pr.branch),
+                crate::event::clean_title(&pr.title)
             );
         }
     }

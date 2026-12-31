@@ -14,6 +14,9 @@ use crate::state::{CARD, LeadPhase, NoLead, State, Wait};
 
 mod offers;
 pub use offers::{OLD, Offers, offers};
+
+/// Why work of a stranger's title is named before other work: not which of its words fit.
+pub(crate) const FITS: &str = "it fits what this lead works on";
 pub(crate) use offers::{ranked, unheld_now};
 
 /// The window the waited hours are summed over.
@@ -423,19 +426,20 @@ fn hours_of(s: &State, lead: &str, who: &str, now: DateTime<Utc>) -> f64 {
     waited.num_seconds() as f64 / 3600.0
 }
 
-/// The open tasks of `lead` and of its reports as `(waited hours, title)`, the most waited first.
-fn open_tasks(s: &State, lead: &str, now: DateTime<Utc>) -> Vec<(f64, String)> {
+/// The open tasks of `lead` and of its reports as `(waited hours, title, name in a message)`,
+/// the most waited first.
+fn open_tasks(s: &State, lead: &str, now: DateTime<Utc>) -> Vec<(f64, String, String)> {
     let team = reports(s, lead);
-    let mut out: Vec<(f64, String)> = s
+    let mut out: Vec<(f64, String, String)> = s
         .tasks
-        .values()
-        .filter(|t| {
+        .iter()
+        .filter(|(_, t)| {
             !t.state().is_terminal()
                 && (t.lead.as_deref() == Some(lead) || t.owner().is_some_and(|o| team.contains(&o)))
         })
-        .map(|t| {
+        .map(|(id, t)| {
             let hours = t.owner().map_or(0.0, |o| hours_of(s, lead, o, now));
-            (hours, t.title.clone())
+            (hours, t.title.clone(), t.said(id).to_string())
         })
         .collect();
     out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -538,11 +542,19 @@ pub fn advice(
                 if !tasks.is_empty() {
                     lines.push("Open tasks, by agent-hours waited in 4h:".into());
                 }
-                for (hours, title) in tasks.iter().take(TASKS_LISTED) {
+                for (hours, _, title) in tasks.iter().take(TASKS_LISTED) {
                     lines.push(format!("  {hours:.1}h {title}"));
                 }
                 if tasks.len() > TASKS_LISTED {
                     lines.push(format!("  and {} more", tasks.len() - TASKS_LISTED));
+                }
+                // A task named by its id alone says nothing of what it is about.
+                if tasks
+                    .iter()
+                    .take(TASKS_LISTED)
+                    .any(|(_, t, said)| t != said)
+                {
+                    lines.push(crate::state::WHERE_TO_LOOK.into());
                 }
             }
             Advice {

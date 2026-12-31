@@ -1,5 +1,6 @@
 use super::*;
 use crate::event::Event;
+use crate::lead_advice::FITS;
 use crate::pr_lifecycle::{OpenPr, Ready, ToldSince};
 use chrono::TimeZone;
 use serde_json::{Value, json};

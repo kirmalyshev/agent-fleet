@@ -5316,8 +5316,14 @@ pass herdr's rule — a lowercase letter first, then only lowercase letters, dig
 instead of failing at the host's `agent.start` (#338). A handoff (CLI, quota or stuck) checks
 its new name the same way; without an issue that name is the new profile's prefix plus the old
 name less the old profile's prefix (`dv-x` to `s-` is `s-x`). A domain lead spawned
-without `--name` is named for its job (#1356): the title's words, with an issue too, and no profile
-prefix.
+without `--name` is named for its job (#1356): the title's words, and no profile prefix. One
+started on an issue gets the profile's prefix and the issue's number, as any other agent: an
+issue's title is a stranger's words.
+
+A task of an issue, or with a link, may have such a title (#2573). A message of the fleet (a
+tell, a ring, a card, a finding) names it by its id; the board, `task ls`, `task show`,
+`priority` and `flow` keep the title, cleaned and cut, as pages do, and so does the brief of the
+agent working on the issue.
 
 `spawn --expect 30m` (also `s`, `h` or `d`) fixes how long the task is expected to stay open. The
 request stores it as `expect: {seconds, source}`; without the flag the CLI reads the profile's p90
