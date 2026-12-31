@@ -211,6 +211,15 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `goal.returned` | goal, words? — "not yet", by the person or the proposal's writer | re = the `goal.close_proposed` | agent, human |
 |  | `goal.closed` | goal, outcome (`reached` `dropped`), why? | re? = the `goal.close_proposed` | agent, human |
 |  | `goal.reopened` | goal — the person opens an ended goal again | re = the `goal.closed` it undoes | human |
+|  | `goal.workflow` | goal, mode (`interview` `none`), words? — the goal takes its [stages](#a-goals-stages), or skips them; `words` quote the person where the coordinator skips |  | agent, human, hub |
+|  | `goal.round_asked` | goal, round, questions[]: q (1, 2, ...), title (100), text (1000), options[] (0 to 6, 500 each), recommended[] (with options, each one of them), several?, facts? (500) — 1 to 12 questions, the event under 64 KiB; by the goal's lead |  | agent |
+|  | `goal.round_answered` | goal, answers[]? (q, and `as_recommended` or picked[] and words), rest_as_recommended?, not_yet?, via (`board` `phone` `terminal` `pane`) — by the person; the lead with `via` `pane` | re = the `goal.round_asked`, or with `not_yet` the `goal.summed_up` | agent, human |
+|  | `goal.summed_up` | goal, means, reached_when, form, not_wanted, risks (1000 each) — by the goal's lead, with no round open |  | agent |
+|  | `goal.understood` | goal — the person's yes to that summary | re = the `goal.summed_up` | human |
+|  | `goal.stage` | goal, stage (`design` `architecture` `breakdown` `work`), why? — by the goal's lead; a step back says why |  | agent |
+|  | `goal.paused` | goal, why, ends, until? — by the person, the coordinator or the goal's lead; `until` only reminds |  | agent, human |
+|  | `goal.resumed` | goal — by the person, or who paused it |  | agent, human |
+|  | `goal.no_questions` | start — the person's "Start without questions" at a Start new text |  | human |
 |  | `goal.ordered` | goal, before? — the goal stands before that one, or with none last of the placed goals ([Goals](#goals)). By the coordinator or the person; the hub refuses (409) anyone else and a move the order cannot take |  | agent, human |
 |  | `goal.checked` | goal, version, words? (at most 500) — the project lead named for the goal's project finds a `proposed` goal fit for the person's yes. Only of the version that stands, once; kept on that version, so new words take it away and the person's yes does not. It opens nothing. `agent-fleet goal check <goal> <version> ["<what was seen>"]` writes it, off in this release, and refuses all of the same. |  | agent |
 |  | `goal.linked` | goal, url (`http://` or `https://`, at most 500), title? (at most 100), role? (`source`: where it came from; `related`, the value when absent), removed? — a link added (the same url again takes the new title and role), or taken away; at most 20 are kept. `agent-fleet goal link <goal> <url> [--title <t>] [--source] [--remove]` writes it for any agent, off in this release; it refuses a goal there is none of, another address, a 21st link and taking away a link that is not there (#2823). |  | agent, human |
@@ -648,6 +657,25 @@ the lead in a tell.
 A goal that ends leaves its open tasks as work with no goal; a reopening brings them back. A goal
 moves (`moved`) when a task is put under it, taken, finished or blocked, a question of its task is
 asked or answered, a PR of a worker on it opens, merges or closes, and when it is made or reopened.
+
+### A goal's stages
+
+A goal may take stages before its work: an interview with the person, a summary, the person's yes.
+A goal with no `goal.workflow` has none and works as before. The stage is `course` on the goal in
+`/state`, a value beside its phase; an older program skips it. Every move needs an open goal; the
+table is `Course::next` (`src/state/goals/course.rs`). This release reads these events and writes
+none of them: the hub refuses (409) each while `STAGES_ON` is off.
+
+Before the person's yes, and while paused, nothing new starts on the goal. The hub refuses (409),
+and `task add --goal` and `spawn --goal` refuse before they write anything:
+
+- `task.goal` that puts a task on it, unless it is the one task of the goal's lead (before a lead
+  is named, of the lead about to be);
+- `task.assigned` of a task on it to anyone but that lead;
+- `spawn.requested` (not a handoff) by a lead that has no open task but on such a goal.
+
+A host's and the hub's own events pass. A lead of a goal with stages sends its `spawn.requested`
+at once or not at all, never through the spool.
 
 ## Decisions
 

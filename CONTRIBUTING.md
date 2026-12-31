@@ -133,6 +133,7 @@ installers goes there.
 | `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports; and limits: the reset a limit line names (`retry_in`), when a limit stop lifts (`reset_of`), whether a limit holds an agent (`limited`). |
 | `src/state/gates.rs` | The reducer's release gate runs (#1167): one state per run, its transition table and its lanes. |
 | `src/state/goals.rs` | The reducer's goals (#2130): the tables of a goal's phase, its lead and an asked change, its versions, who may change the words, `task.goal` and `task.looked`, and what other contexts tell goals (`goals_hear`). |
+| `src/state/goals/course.rs` | A goal's stages (#3035): the table from the interview to the work, a round of questions, and what may not start before the person's yes (`State::goal_locked`). |
 | `src/state/goals/marks.rs` | What is worked out about goals: a task's place in the numbers, what waits for the person, tasks not looked at, and the marks (nobody, gone, does not move, a lead with no goal). |
 | `src/state/goals/order.rs` | The order of goals and of a goal's tasks (#2576): the moves, what the person placed, what leaves an order. |
 | `src/state/decisions.rs` | The decisions of a log (#2130), a `Book` folded beside `State` and not kept in it: answered questions and notes, their two tables, and which decision holds. |

@@ -445,6 +445,23 @@ fn a_task_is_put_under_a_goal_and_taken_off() {
     assert_eq!(under(&h, "task:p/1"), None);
 }
 
+#[test]
+fn a_press_puts_no_task_on_a_goal_that_waits_for_the_persons_yes() {
+    let mut h = hub();
+    lead_says(&mut h, created(false));
+    let interview = Known::GoalWorkflow(crate::event::GoalWorkflow {
+        goal: "goal:a".into(),
+        mode: crate::event::WorkflowMode::Interview,
+        words: None,
+    });
+    the_person_says(&mut h, interview);
+    task(&mut h, "task:p/1");
+    let put = json!({"do": "task", "task": "task:p/1", "goal": "goal:a"});
+    let no = why(press(&mut h, "p1", now(), put));
+    assert!(no.contains("has not confirmed"), "{no}");
+    assert_eq!(under(&h, "task:p/1"), None);
+}
+
 /// A Start new text with `tasks` given for it.
 fn sent(h: &mut Hub, tasks: &[&str]) {
     let work = json!({ "text": "A", "since": now(), "agents": {

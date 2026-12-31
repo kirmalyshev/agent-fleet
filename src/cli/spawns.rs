@@ -209,6 +209,22 @@ fn spawn_request(
     }
 }
 
+/// Sends a spawn's request. A goal's stage can refuse the one of a goal's lead (#3035), so that
+/// one is sent or refused at once: a refused line of the spool makes a host fold its whole log
+/// again.
+pub(crate) async fn send_request(
+    ctx: &Ctx,
+    state: &State,
+    request: Envelope<Known>,
+) -> Result<String> {
+    if !state.leads_staged_goal(&request.actor.id) {
+        return ctx.write(request).await;
+    }
+    ctx.client()?.write_exclusive(&request).await?;
+    println!("spawn.requested {}", request.id);
+    Ok(request.id)
+}
+
 /// What `unqueue` says once its drop is written, by what the entry did.
 fn unqueue_report(s: &State, id: &str, target: &str) -> Result<String> {
     match s.queued.get(id).map(|q| &q.phase) {
@@ -715,6 +731,13 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 .filter(|_| !*no_goal)
                 .and_then(|a| super::goals::inherited(&state, &a.id))
         });
+    // A goal whose stage holds new work (#3035) starts nobody, but its own lead.
+    let leads = matches!(d.level, Level::DomainLead | Level::ImplementationLead);
+    if let Some(g) = &work_goal
+        && let Some(why) = state.refuses_holding(g, &task, leads.then_some(agent.as_str()), leads)
+    {
+        bail!(why);
+    }
     // Who may not take the task off its goal hears it before anything is started.
     if *no_goal
         && state.tasks.contains_key(&task)
@@ -849,7 +872,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         .then(|| finished_by(&state, &task))
         .flatten();
     let request = spawn_request(me.clone(), &ctx.cli.project, req, queued.as_deref());
-    let id = ctx.write(request).await?;
+    let id = send_request(ctx, &state, request).await?;
     // A kind that was given is kept also when the advice did not come in time: the kind alone.
     let assessed = match &advice {
         Some(a) => Some(a.kept(kind.clone())),
