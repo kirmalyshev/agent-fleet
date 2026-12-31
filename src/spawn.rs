@@ -7181,6 +7181,7 @@ profile = "devin"
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:p/1".into()),
                 what: "waits on purpose".into(),
                 owner: None,

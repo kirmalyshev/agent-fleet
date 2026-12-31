@@ -269,6 +269,7 @@ async fn an_agent_says_what_holds_it_up() {
             (None, "the night\nbuild"),
         ] {
             let raised = Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: what.into(),
                 owner: None,
                 unblocks_when: None,
