@@ -306,7 +306,8 @@ test('600 keys typed while the line is cut, goes silent and the hub is restarted
         // word, and what has no answer is named then, not typed.
         await new Promise(next => setTimeout(next, 100));
         const arrived = it.read().length;
-        await until('keys arrive again', () => it.read().length > arrived);
+        // Only while keys are still to come: once all are typed, nothing is waited for.
+        await until('keys arrive again', () => isTyped || it.read().length > arrived);
         await new Promise(next => setTimeout(next, 300));
       }
       await typing;
