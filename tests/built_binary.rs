@@ -1287,7 +1287,6 @@ fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
     );
 }
 
-/// #3035: a lead with nothing but a goal that waits for the person's yes starts nobody, and
 /// #3035: a release whose switch over a goal's stages is off holds nobody, also on a log that has
 /// them: a lead whose only goal waits for the person's yes is not refused for it.
 #[test]
@@ -4284,4 +4283,54 @@ fn the_guard_of_an_antigravity_that_asks_nothing_refuses_more() {
     for line in ["rm -rf sub", "rm -rf \"$TMPDIR/x\"", "git status"] {
         assert_eq!(hook(line, true), "", "{line}");
     }
+}
+
+/// #3035: rolled back to a release with the stages off, the lead who paused a goal still resumes
+/// it by the command; no other command of the stages writes.
+#[test]
+fn with_the_stages_off_goal_resume_is_written() {
+    let (board, lead) = ("human:board", "agent:h/s/lead");
+    let fleet = ReviewHub::start_by(&[
+        (
+            board,
+            "goal.created",
+            r#"{"goal":"goal:a","project":"s","text":"A"}"#,
+        ),
+        (
+            board,
+            "goal.given",
+            r#"{"goal":"goal:a","lead":"agent:h/s/lead"}"#,
+        ),
+        (
+            board,
+            "goal.workflow",
+            r#"{"goal":"goal:a","mode":"interview"}"#,
+        ),
+        (
+            lead,
+            "goal.paused",
+            r#"{"goal":"goal:a","why":"w","ends":"e"}"#,
+        ),
+    ]);
+    let run = |args: &[&str]| {
+        let out = fleet
+            .cli()
+            .args(["--as", lead])
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), err)
+    };
+    let paused = |fleet: &ReviewHub| {
+        fleet.state()["goals"]["goal:a"]
+            .to_string()
+            .contains("paused")
+    };
+    assert!(paused(&fleet));
+    let (ok, err) = run(&["goal", "resume", "a"]);
+    assert!(ok, "{err}");
+    assert!(!paused(&fleet), "{}", fleet.state()["goals"]["goal:a"]);
+    let (ok, err) = run(&["goal", "pause", "a", "--why", "w", "--ends", "e"]);
+    assert!(!ok && err.contains("does not write"), "{err}");
 }

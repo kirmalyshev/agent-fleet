@@ -913,3 +913,26 @@ fn with_the_switch_off_only_what_ends_a_hold_is_written() {
         assert!(why.contains("does not write"), "{why}");
     }
 }
+
+/// A goal paused at its summary and resumed with the switch off comes forward with no wait, as the
+/// hub writes none while off; one pause and resume with the switch on brings it back.
+#[test]
+fn a_pause_and_resume_with_the_switch_on_brings_a_stages_wait_back() {
+    let mut l = placed();
+    let followed = |l: &mut Log, actor: &str, body: Known| {
+        let e = l.event(actor, body, None, None);
+        let follows = l.s.stage_follows(&e);
+        l.apply(&e);
+        follows.iter().for_each(|f| l.apply(f));
+    };
+    followed(&mut l, LEAD, summed_up());
+    assert_eq!(l.goal().waits.len(), 1);
+    followed(&mut l, PERSON, paused());
+    assert!(l.goal().waits.is_empty());
+    // With the switch off the resume is written with nothing beside it.
+    l.by(PERSON, resumed());
+    assert!(l.goal().waits.is_empty());
+    followed(&mut l, PERSON, paused());
+    followed(&mut l, PERSON, resumed());
+    assert_eq!(l.goal().waits.len(), 1);
+}

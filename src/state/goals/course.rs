@@ -626,7 +626,6 @@ impl State {
         Some(step.map(|_| ()).map_err(|why| format!("{goal}: {why}")))
     }
 
-    /// Why nothing new may start on `goal`, if nothing may (#3035).
     /// The stages of `g` as every reader but the table takes them: none with the switch off
     /// ([`State::stages_off`]), and as they were again with it on.
     pub(crate) fn course_of<'a>(&self, g: &'a Goal) -> &'a Course {
@@ -634,6 +633,7 @@ impl State {
         if self.stages_off { NONE } else { &g.course }
     }
 
+    /// Why nothing new may start on `goal`, if nothing may (#3035).
     pub(crate) fn goal_locked(&self, goal: &str) -> Option<String> {
         let g = self.goals.get(goal)?;
         let course = self.course_of(g);
