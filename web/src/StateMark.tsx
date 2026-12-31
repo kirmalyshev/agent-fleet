@@ -38,7 +38,8 @@ export function AgentState({state, word = state}: {state: string; word?: string}
   return (
     <HStack gap={1.5} vAlign="center">
       <StateMark state={markOf(state)} label={state} />
-      <Text type="supporting" color="secondary">{word}</Text>
+      {/* A blocker's words can be long: two lines of them, all under the pointer. */}
+      <Text type="supporting" color="secondary" maxLines={2}>{word}</Text>
     </HStack>
   );
 }

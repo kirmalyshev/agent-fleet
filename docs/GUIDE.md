@@ -3394,6 +3394,15 @@ the ring still comes and says so: no new agent now, and a free one takes the nex
 place of other work. From 90% used it is silent, unless another account has room, which it then
 names. What is not known is said as not known.
 
+**On the board.** The Agents page says in each row why an agent at rest rests: what it waits for,
+that it is free, that it is finished (its context is full, or its work is over), or that no reason is
+known: it holds a task and nothing explains its rest. A lead with nothing to wait for stays `idle`.
+The line on top counts every agent once and says how many tasks nobody has, open issues among them.
+It opens to who is free, the next pieces of work and, when the quota stops a new agent, until when it
+lasts. The issues, the quota's pace and the room are files of the coordinator's host, so the board has
+them only when the hub runs on that machine and the host's pass is under 30 minutes old. Without them
+only tasks are counted and the line ends in `(issues not read)`.
+
 `agent-fleet doctor` shows the same as `idle-work`, a repository whose issues could not be read as
 `issues-unread`, and as `free-lead` a lead that has been free for 30 minutes while a task in its
 repositories has nobody. A task nobody has moved for 14 days is offered to nobody: `doctor` counts

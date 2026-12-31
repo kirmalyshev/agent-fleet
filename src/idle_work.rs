@@ -33,7 +33,7 @@ const THEN_ROOT: Duration = Duration::minutes(30);
 const AGAIN: Duration = Duration::hours(4);
 /// The line over all leads: this many agents, each at rest for this long.
 const MANY: usize = 3;
-const LONG: Duration = Duration::minutes(60);
+pub(crate) const LONG: Duration = Duration::minutes(60);
 /// A ring names this many pieces of work.
 const NAMED: usize = 3;
 
@@ -210,6 +210,12 @@ impl<'a> Work<'a> {
 
     pub fn len(&self) -> usize {
         self.tasks.len() + self.issues.len()
+    }
+
+    /// Whether `task`, or the issue it would be of, still has nobody.
+    fn has(&self, task: &str) -> bool {
+        let issue = |(repo, n): &(&str, u64)| crate::state::task_id(repo, *n) == task;
+        self.tasks.iter().any(|(id, _)| *id == task) || self.issues.iter().any(issue)
     }
 
     /// The pieces in `l`'s repositories, the one to give first: tasks as they are offered to a
@@ -598,5 +604,6 @@ pub fn repos(s: &State, connected: &BTreeSet<String>, now: DateTime<Utc>) -> BTr
         .collect()
 }
 
+pub mod page;
 #[cfg(test)]
 mod tests;
