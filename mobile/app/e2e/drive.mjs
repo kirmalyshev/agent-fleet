@@ -84,21 +84,31 @@ const pressStrip = async () => {
 // over the board by the app, are the press's answer, and a second press must not give it.
 let pressedAgain = 0;
 const QUESTION = isIos ? '-ios predicate string:type == "XCUIElementTypeStaticText" AND label CONTAINS "Unsent words on"' : 'android=new UiSelector().textContains("Unsent words on")';
+// Native first: the driver can see the old page until the web view is attached anew, so the page is
+// asked last, after the attach. Any driver error counts as no: the press is not repeated.
 const stillBoardNoQuestion = async () => {
-  const onBoardNow = await page(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox') && !document.body.innerText.includes('Unsent words on') && document.getElementById('ask')?.hidden !== false`).catch(() => false);
-  if (!onBoardNow) return false;
-  await driver.switchContext('NATIVE_APP');
   try {
-    return !(await (await driver.$(QUESTION)).isDisplayed().catch(() => false));
-  } finally {
-    await inWeb();
+    await driver.switchContext('NATIVE_APP');
+    let free = false;
+    try {
+      const question = await (await driver.$(QUESTION)).isDisplayed().catch(() => true);
+      const strip = await (await driver.$(STRIP)).isDisplayed().catch(() => false);
+      free = !question && strip;
+    } finally {
+      await inWeb();
+    }
+    if (!free) return false;
+    return await page(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox') && !document.body.innerText.includes('Unsent words on') && document.getElementById('ask')?.hidden !== false`);
+  } catch {
+    return false;
   }
 };
 const toHubs = async () => {
   await pressStrip();
   // A press taken shows the list in a moment; from the board, it is pressed once more after 3 s.
   await driver.waitUntil(() => page(`return document.getElementById('home')?.hidden === false`).catch(() => false), {timeout: 3000, interval: 300}).catch(() => {});
-  if (await stillBoardNoQuestion()) {
+  // iOS only: the lost press is seen there; on Android a lost press stays red.
+  if (isIos && (await stillBoardNoQuestion())) {
     pressedAgain++;
     console.log(`strip: the first press was not taken, pressed again (${pressedAgain} so far)`);
     await pressStrip();
@@ -140,7 +150,8 @@ async function step(name, run) {
   const lost = () => (pressedAgain > again ? `strip: the first press was not taken, pressed again ${pressedAgain - again} time(s) in this step` : '');
   try {
     const note = await run();
-    results.push({name, ok: true, note: [note, lost()].filter(Boolean).join('; ')});
+    const said = [note, lost()].filter(Boolean).join('; ');
+    results.push({name, ok: true, ...(said ? {note: said} : {})});
   } catch (e) {
     results.push({name, ok: false, note: [String(e.message).slice(0, 800), lost()].filter(Boolean).join('; ')});
   }
