@@ -306,6 +306,8 @@ the operator's.
 A question no rule makes theirs is yours or your lead's to settle. The next step of read-only
 research, or of a trial in a throwaway container, is such a question: go on until the goal is
 answered or the agreed time is used, then bring one result.
+A merge card marks its yes with `--merge-yes "<that option>"` and one `--head` per merge (the form:
+`agent-fleet ask --help`), or a press on the board approves no merge.
 A command for the operator goes into `--run "<command>"` (repeatable), never into the question;
 the question says what it does in plain words.
 In `--context`, write one item per line with `- `, the link inside its item, and the consequence on
