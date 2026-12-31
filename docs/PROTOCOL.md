@@ -5748,6 +5748,14 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    replica, never the merge) re-runs it if the run is on its first attempt and it is the only lost one, and tells
    the root and the leads once. On a later attempt it is said as never tested; with several lost, or a refused
    re-run, with the command. GitHub's attempt number keeps a restart or a second host from re-running it again.
+   A machine is seen to be gone before GitHub says so (#3173): last in a tick, after every other tell, the unfinished
+   runs (`actions/runs?status=in_progress` and `queued`) of the heads of watched open PRs and of the default branch are
+   read. A step in progress for its `timeout-minutes` and 2 minutes more, by the `Date` of GitHub's answer, and still so
+   60 seconds later, has no runner. The limit is that of the workflow file at the run's commit (kept in `ci-files.json`
+   beside the machine's `fleet.toml`), and for a PR that of the default branch when it is longer; a matrix, an
+   expression, a called workflow or two steps of one name have none known, and are not judged. One `CHECKS` for each
+   run, job and attempt goes to the agent on the PR's branch and its lead, else to the root and the leads. Nothing is
+   ended or started again, and with fewer than 500 REST requests left this hour there is no look.
    The job `build-macos` only sums `mac-unit` and `mac-rest`, on Linux (#2916): it counts as a Mac job here and in
    a mend, and where a part is lost and none failed for itself it is lost with them and not counted.
    A failed job, by name, stands until the job of that
