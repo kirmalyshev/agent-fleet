@@ -84,6 +84,8 @@ pub struct Hub {
     db: Option<PathBuf>,
     /// The presses of the goals page the hub remembers (#2191).
     goal_presses: goals::press::Presses,
+    /// `writers::STAGES_ON`; a test turns it on.
+    stages_on: bool,
     /// Completed picture uploads since start; with the names' hash, part of `/board`'s ETag.
     images_version: u64,
     /// The events in the log: counted when it opened and at each append, so that no request
@@ -415,6 +417,7 @@ impl Hub {
             phones: None,
             fetchers: Default::default(),
             goal_presses: Default::default(),
+            stages_on: crate::writers::STAGES_ON,
             peers: Default::default(),
             book: Default::default(),
             images_version: 0,
@@ -652,16 +655,6 @@ impl Hub {
         self.state.refuses_order(e)
     }
 
-    /// A goal's stages (#3035): their events, with the release's switch (`on`) and the table,
-    /// and what a stage that is not passed yet refuses.
-    fn refuses_stages(&self, on: bool, e: &event::Event) -> Option<String> {
-        match self.state.refuses_course(e) {
-            Some(_) if !on => Some("this release does not write a goal's stages yet".into()),
-            Some(why) => why.err(),
-            None => self.state.refuses_locked(e),
-        }
-    }
-
     /// `submit_seen` with no search made: the log is read here where it is needed.
     #[cfg(test)]
     pub fn submit_as(&mut self, raw: &Value, scope: &Scope) -> Result<Accepted, Reject> {
@@ -718,7 +711,10 @@ impl Hub {
         if let Some(why) = self.state.refuses_goal(&e.body) {
             return Err(Reject::Conflict(why));
         }
-        if let Some(why) = self.refuses_stages(crate::writers::STAGES_ON, &e.clone().into_event()) {
+        if let Some(why) = self
+            .state
+            .refuses_stages(self.stages_on, &e.clone().into_event())
+        {
             return Err(Reject::Conflict(why));
         }
         if let Some(why) = self.refuses_order(crate::writers::WRITERS_ON, &e.clone().into_event()) {
@@ -1052,6 +1048,9 @@ impl Hub {
     }
 
     fn append(&mut self, e: event::Event) -> Result<Accepted, Reject> {
+        if self.stages_on && crate::state::stage_followed(&e) {
+            return self.append_all(vec![e]);
+        }
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
         if self.store.append(&e).map_err(internal)? {
             self.events += 1;
@@ -2033,15 +2032,41 @@ impl Hub {
 
     /// Appends `events` in one transaction and folds them: the log has all of them or none.
     fn append_all(&mut self, events: Vec<event::Event>) -> Result<Accepted, Reject> {
+        let asked = events.last().map(|e| e.id.clone());
+        let events = self.with_stage_follows(events);
         self.store
             .bulk(&events)
             .map_err(|e| Reject::Internal(e.to_string()))?;
         self.events += events.len() as u64;
         let mut last = Err(Reject::Internal("no event to write".into()));
         for e in events {
-            last = self.applied(e);
+            let asked = asked.as_ref() == Some(&e.id);
+            let accepted = self.applied(e);
+            if asked || accepted.is_err() {
+                last = accepted;
+            }
         }
         last
+    }
+
+    /// `events` with what the hub writes of its own for a goal's stages (#3035), each after the
+    /// one that causes it and in the same commit: every path that appends comes through here.
+    fn with_stage_follows(&self, events: Vec<event::Event>) -> Vec<event::Event> {
+        if !self.stages_on || !events.iter().any(crate::state::stage_followed) {
+            return events;
+        }
+        let mut after = self.state.clone();
+        let mut out = Vec::new();
+        for e in events {
+            let follows = after.stage_follows(&e);
+            after.apply(&e);
+            out.push(e);
+            for f in follows {
+                after.apply(&f);
+                out.push(f);
+            }
+        }
+        out
     }
 
     /// Saves the operator's answer without sending it (#1269): `send_due` sends it `HOLD` later,
@@ -9495,7 +9520,7 @@ console.log("ok");
                 serde_json::from_value(serde_json::json!({"type": name, "data": data})).unwrap();
             let e = Envelope::new(agent("agent:h/s/x"), "p", k).re("y");
             let raw = serde_json::to_value(&e).unwrap();
-            let why = h.refuses_stages(false, &e.into_event());
+            let why = h.state.refuses_stages(false, &e.into_event());
             assert!(why.is_some_and(|w| w.contains("does not write")), "{name}");
             // And through the door every writer comes by, unless the writer's kind stops it
             // first.
@@ -12253,6 +12278,21 @@ console.log("ok");
             "{link}"
         );
         assert!(link.ends_with("&name=desk"), "{link}");
+        // The squares the page draws (#3175): a square of them, with a finder in its first corner.
+        let qr: Vec<&str> = made["qr"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert!(
+            qr.len() >= 21 && qr.iter().all(|r| r.len() == qr.len()),
+            "{qr:?}"
+        );
+        assert!(
+            qr[0].starts_with("11111110") && qr[0].ends_with("01111111"),
+            "{qr:?}"
+        );
         let (_, listed) = ask("devices", Some("shared")).await;
         assert_eq!(listed["devices"][0]["name"], "pocket", "{listed}");
         assert!(listed["devices"][0].get("key").is_none(), "{listed}");

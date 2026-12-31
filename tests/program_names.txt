@@ -10,7 +10,7 @@ host/quota 1
 lean 2
 mux/t3code 1
 quota 1
-setup 3
+setup 2
 signal 1
 spawn 2
 standin 2
