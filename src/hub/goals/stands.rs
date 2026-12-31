@@ -117,9 +117,12 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
             }
         }
         // Never that it works: nobody does, for less than an hour.
-        Why::Between { .. } => {
+        // Whoever holds a task and leads anything: "its lead" only where it leads this goal.
+        Why::Between { lead, .. } => {
             let ago = since.take().map_or(0, |at| (now - at).num_minutes());
-            format!("Its lead was at work {} min ago", ago.max(1))
+            let own = super::lead_of(state, g, now).is_some_and(|l| l.agent == *lead);
+            let who = if own { "Its lead" } else { short(lead) };
+            format!("{who} was at work {} min ago", ago.max(1))
         }
         Why::Outside { wait, .. } => format!("Held: {wait}"),
         Why::Agent {

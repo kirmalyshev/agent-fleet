@@ -2650,7 +2650,7 @@ prompt says so and keeps your text.
 Over the lists one line counts the goals that move, wait for you and are stuck. Each goal has a bar,
 a part a task (past 20 a block a kind): done, with an agent, for you or held, not begun; and one
 line under its words says why it moves or does not, the first that fits of: what waits for you, who
-works, when its lead was last at work, whom outside it waits for, why its agent rests, what blocks
+works, when a lead with a task of it was last at work, whom outside it waits for, why its agent rests, what blocks
 it, work handed in that waits for the merge, an agent with several tasks, work that nobody does. The
 mark beside the goal says the same: it turns only while the goal moves, is a red triangle where it
 is held, a circle where it stands for another reason. The line leads to the goal, where you answer.
