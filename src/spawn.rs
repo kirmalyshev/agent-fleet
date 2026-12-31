@@ -599,14 +599,11 @@ async fn run_spawn(
     // In place: the host's own checkout is the "existing worktree"; nothing is created, so a
     // failure or a retire only ever closes the pane. A handoff of one names that checkout in
     // `worktree`, so the replacement does not follow a changed repo mapping elsewhere.
-    let existing = r
-        .worktree
-        .clone()
-        .map(|w| crate::scan::real(&w))
-        .or_else(|| {
-            r.in_place
-                .then(|| crate::scan::real(&checkout.to_string_lossy()))
-        });
+    let existing = match r.place() {
+        StartPlace::Tree(w) => Some(crate::scan::real(w)),
+        StartPlace::Checkout => Some(crate::scan::real(&checkout.to_string_lossy())),
+        StartPlace::New => None,
+    };
     // A test's spawn never reads the operator's own agent configs.
     let home = if cfg!(test) {
         crate::tmpdir::base()
@@ -1778,7 +1775,8 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
             false
         }
     };
-    if let Some(ws) = workspace {
+    // #3075: the workspace of an agent somebody started by hand is theirs, and may hold other panes.
+    if let Some(ws) = workspace.filter(|_| !old.adopted) {
         match herdr_call(sock, "workspace.close", json!({ "workspace_id": ws })).await {
             // A closed — or already gone — workspace took its panes with it, so even a pane
             // that refused its own close is gone. herdr's and tmux's do that: Orca's
@@ -2341,12 +2339,30 @@ fn may_run_on(why: &str) -> String {
     )
 }
 
-/// What a handoff's report says when a forced one was held back at the close (#2506).
+/// Why the pane of `old`, which somebody opened by hand, is not to be closed for what may stand in
+/// its prompt line (#3075). An agent in a turn or with a shell in the background is no reason: it
+/// handed itself over. One the log has as down may still sit in its pane, by a program not known.
+/// ponytail: a person's own pane only; every other one is #3085.
+async fn unsent(host: &Host, state: &State, old: &Spawn) -> Option<&'static str> {
+    if !old.adopted {
+        return None;
+    }
+    let up = state.agents.get(&old.request.agent);
+    let landed = || old.result().and_then(|r| r.pane.as_deref());
+    let pane = up.and_then(|a| a.pane.as_deref()).or_else(landed)?;
+    if held_by_another(host, &old.request.agent, pane).await {
+        return None;
+    }
+    let kind = up.and_then(|a| a.kind.as_deref());
+    crate::retire::unsent_in(&host.cfg.mux, kind, pane).await
+}
+
+/// What a handoff's report says when the old pane was not closed: a forced handover held back at
+/// the close (#2506), or a person's own pane with a draft in it (#3075).
 fn held_open(old: &str, why: &str) -> String {
     format!(
-        " The old agent's pane was left open: this handover was the host's own, and {why}. \
-         Nothing closes it by itself; once nothing in it is wanted, `agent-fleet retire {old} \
-         --pane-only` does."
+        " The old agent's pane was left open: {why}. Once nothing in it is wanted, \
+         `agent-fleet retire {old} --pane-only` closes it."
     )
 }
 
@@ -2395,9 +2411,11 @@ pub(crate) async fn close_kept(host: &Host, state: &State) {
                 // A newcomer's pane under the same id: nothing in it is the replaced agent's.
                 Some(pane) if held_by_another(host, &old.request.agent, pane).await => true,
                 Some(pane) => {
-                    host.end_noted(&old.request.agent, pane, Duration::ZERO)
-                        .await
-                        .is_ok()
+                    unsent(host, state, old).await.is_none()
+                        && host
+                            .end_noted(&old.request.agent, pane, Duration::ZERO)
+                            .await
+                            .is_ok()
                         && close_replaced(host, old, None).await
                 }
             },
@@ -2607,11 +2625,12 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     // A forced handover is asked once more before anything of the old agent is ended: asked
     // here, while its id and its mail are still under its name.
     let forced = host.is_forced(sp);
-    let held_back = match landed && tasks_known && untransferred.is_empty() {
+    let mut held_back = match landed && tasks_known && untransferred.is_empty() {
         true => host.forced_refused_of(sp).await,
         false => None,
-    };
-    if let Some(why) = held_back {
+    }
+    .map(|why| format!("this handover was the host's own, and {why}. Nothing closes it by itself"));
+    if let Some(why) = &held_back {
         eprintln!(
             "agent-fleet host: handoff of {}: the old pane stays open, forced: {why}",
             r.agent
@@ -2679,6 +2698,16 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     }
                     unmoved = kept;
                     left_open = true;
+                    // Asked before the wait below, so that nothing more of it is ended over a
+                    // draft (a lead's name went over already, which ends what its program moved
+                    // out of the pane), and again right before the close.
+                    if held_back.is_none()
+                        && let Some(v) = &view
+                        && let Some(why) = unsent(host, &v.state, old).await
+                    {
+                        eprintln!("agent-fleet host: {old_agent}'s pane stays open: {why}");
+                        held_back = Some(why.into());
+                    }
                     // What the program moved out of the old pane goes first: closing the pane
                     // does not end it, and it would go on beside the replacement.
                     if held_back.is_none()
@@ -2700,6 +2729,14 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                                 }
                             }
                         }
+                    }
+                    if still.is_none()
+                        && held_back.is_none()
+                        && let Some(v) = &view
+                        && let Some(why) = unsent(host, &v.state, old).await
+                    {
+                        eprintln!("agent-fleet host: {old_agent}'s pane stays open: {why}");
+                        held_back = Some(why.into());
                     }
                     for _ in 0..3 {
                         if still.is_some() || held_back.is_some() {
@@ -2761,8 +2798,9 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             if let Some(why) = &unproved {
                 m.text.push_str(&not_proved(why));
             }
-            if let Some(why) = held_back {
-                m.text.push_str(&held_open(old_agent, why));
+            if let Some(why) = &held_back {
+                // By the name it gets: the one it has now is the successor's in a moment.
+                m.text.push_str(&held_open(&prev, why));
             }
             host.publish(host.presence(Known::MsgSent(m))).await;
         } else if let Some(mut m) = lead.as_deref().and_then(|l| {
@@ -2779,7 +2817,7 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             if let Some(why) = &unproved {
                 m.text.push_str(&not_proved(why));
             }
-            if let Some(why) = held_back {
+            if let Some(why) = &held_back {
                 m.text.push_str(&held_open(old_agent, why));
             } else if let Some(why) = &still {
                 m.text.push_str(&may_run_on(why));
@@ -8455,6 +8493,230 @@ profile = "devin"
         }
     }
 
+    /// #3075: the pane somebody opened by hand is not closed over a draft, nor where none can be
+    /// ruled out, and no later pass closes it either. A spawned agent's closes as before.
+    #[tokio::test]
+    async fn a_taken_in_agents_pane_stays_open_over_an_unsent_draft() {
+        let rule = "─".repeat(20);
+        let screen = |typed: &str| pane_read(&format!("{rule}\n❯ {typed}\n{rule}\n"));
+        let draft = || screen("half a sentence");
+        let unread = Some("could not be read");
+        let unsent = Some("text that was not sent");
+        let gone = || err("pane_not_found");
+        for (case, read, why) in [
+            ("taken in", draft(), unsent),
+            ("taken in", err("internal"), unread),
+            ("taken in", pane_read("Allow this command?"), unread),
+            ("taken in", screen(""), None),
+            ("typed before the close", draft(), unsent),
+            // A lead's successor has the name by now, and the old one is `dv-7-prev`.
+            ("its name went over", draft(), unsent),
+            // The same, and this host does not see it yet: the tell names it by what it will be.
+            ("its name goes over", draft(), unsent),
+            // The log has it down while its pane lives: by a program nobody can name.
+            ("down", draft(), unread),
+            ("down and gone", gone(), None),
+            ("spawned", draft(), None),
+        ] {
+            let adopted = case != "spawned";
+            let dir = tempfile::tempdir().unwrap();
+            let got = match case {
+                "down and gone" => gone(),
+                "its name went over" => json!({"result": {"agent":
+                    {"name": "dv-7-prev", "pane_id": "w9:p1", "workspace_id": "ws9"}}}),
+                _ => json!({"result": {"agent":
+                    {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}}),
+            };
+            let reads = match case {
+                "typed before the close" => vec![screen(""), read],
+                _ => vec![read],
+            };
+            let script = [("agent.get", vec![got]), ("agent.read", reads)];
+            let (host, stub) = run_hubbed(dir.path(), &script).await;
+            let (old, lead) = ("agent:h/s/dv-7", "agent:h/s/me");
+            let up = |agent: &str, pane: &str| {
+                Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    // It ran `handoff` itself, so it is in a turn.
+                    state: AgentState::Working,
+                    pane: Some(pane.into()),
+                })
+            };
+            let written = |body| Envelope::new(host_actor(), "p", body).into_event();
+            let role = Known::AgentRole(AgentRole {
+                agent: lead.into(),
+                level: Some(Level::DomainLead),
+                lead: None,
+                domain: None,
+            });
+            let mut events = vec![
+                written(up(lead, "w9:p9")),
+                written(role),
+                written(up(old, "w9:p1")),
+            ];
+            match adopted {
+                true => events.push(written(Known::AgentAdopted(crate::event::AgentAdopted {
+                    agent: old.into(),
+                    repo: "o/r".into(),
+                    profile: "sonnet".into(),
+                    worktree: Some("/w/dv-7".into()),
+                    branch: None,
+                    lead: Some(lead.into()),
+                }))),
+                false => events.extend(spawned_old(old)),
+            }
+            let mut r = req(None);
+            r.replaces = Some(old.into());
+            r.lead = Some(lead.into());
+            r.name = "dv-7-2".into();
+            r.agent = "agent:h/s/dv-7-2".into();
+            let mut called = old;
+            if case.starts_with("its name") {
+                r.takes_name = Some(true);
+                r.name = "dv-7-next".into();
+                r.agent = "agent:h/s/dv-7-next".into();
+                called = "agent:h/s/dv-7-prev";
+                let health = json!({ "host": "h", "disk_free": 1, "disk_total": 1, "agents": 1,
+                    "renames": true, "succeeds": true });
+                events.push(written(Known::HostHealth(
+                    serde_json::from_value(health).unwrap(),
+                )));
+            }
+            if case.starts_with("down") {
+                events.push(written(Known::AgentDown(AgentDown {
+                    agent: old.into(),
+                    reason: None,
+                    session: None,
+                })));
+            }
+            let asked = written(Known::SpawnRequested(Box::new(r.clone())));
+            let mut answered = replacement_answered(&asked, &r);
+            // Long enough ago that a later pass takes the handoff up.
+            answered.ts = Utc::now() - chrono::Duration::minutes(3);
+            events.extend([asked, answered, written(up(&r.agent, "w9:p2"))]);
+            for e in &events {
+                write_replayed(&host, e).await;
+                host.replica.lock().unwrap().append(e).unwrap();
+            }
+            let state = host.client.state().await.unwrap();
+            assert_eq!(state.adopted(old), adopted);
+            assert_eq!(state.agents.contains_key(old), !case.starts_with("down"));
+            if why.is_none() {
+                down_once_closed(&host, &stub, old);
+            }
+
+            let successor = state.spawn_of(&r.agent).unwrap();
+            let finish = finish_up(&host, successor, true);
+            let follow = async {
+                let mut name_seen = case != "its name went over";
+                while !name_seen {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    for e in &host.client.events_after(None).await.unwrap() {
+                        name_seen |= matches!(&e.body, Body::Known(Known::AgentRenamed(_)));
+                        host.replica.lock().unwrap().append(e).unwrap();
+                    }
+                }
+            };
+            tokio::join!(finish, follow);
+
+            let called_for = |what: &str| stub.calls().contains(&what.to_string());
+            let closed = || called_for("pane.close");
+            let to_close = why.is_none() && case != "down and gone";
+            assert_eq!(closed(), to_close, "{case} {why:?}: {:?}", stub.calls());
+            assert_eq!(called_for("agent.read"), adopted, "{case}");
+            // The workspace is the fleet's only where the fleet made it.
+            assert_eq!(called_for("workspace.close"), !adopted, "{case}");
+            let logged = host.replica.lock().unwrap().all().unwrap();
+            let said: Vec<&str> = (logged.iter())
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::MsgSent(m)) if m.to == lead => Some(m.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let Some(why) = why else {
+                assert!(!said.iter().any(|t| t.contains("left open")), "{said:?}");
+                continue;
+            };
+            let way = format!("agent-fleet retire {called} --pane-only");
+            let told = |t: &&str| t.contains(why) && t.contains(&way);
+            assert!(
+                said.iter().any(told),
+                "{case}: its lead hears {why:?}: {said:?}"
+            );
+            assert!(host.kept_panes.lock().unwrap().is_empty());
+            let state = host.client.state().await.unwrap();
+            close_kept(&host, &state).await;
+            host.handoffs_left(&state).await;
+            host.successions(&state, &mut Default::default()).await;
+            assert!(!closed(), "a later pass closed it: {:?}", stub.calls());
+        }
+    }
+
+    /// #3075: the successor of a lead taken in from the main checkout, whose record names no
+    /// tree, starts in this host's own checkout of the repository.
+    #[tokio::test]
+    async fn a_taken_in_lead_of_the_main_checkout_gets_a_successor_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let real = crate::scan::real(&co.to_string_lossy());
+        let (host, stub) =
+            run_hubbed(dir.path(), &[("workspace.create", vec![ws_created(&real)])]).await;
+        let (old, lead) = ("agent:h/s/dv-7", "agent:h/s/me");
+        let up = |agent: &str| {
+            Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: None,
+            })
+        };
+        let role = |agent: &str, over: Option<&str>| {
+            Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(Level::DomainLead),
+                lead: over.map(str::to_string),
+                domain: None,
+            })
+        };
+        let adopted = Known::AgentAdopted(crate::event::AgentAdopted {
+            agent: old.into(),
+            repo: "o/r".into(),
+            profile: "sonnet".into(),
+            worktree: None,
+            branch: None,
+            lead: None,
+        });
+        let mut state = State::default();
+        for body in [
+            up(lead),
+            role(lead, None),
+            up(old),
+            role(old, Some(lead)),
+            adopted,
+        ] {
+            let e = Envelope::new(host_actor(), "p", body).into_event();
+            write_replayed(&host, &e).await;
+            state.apply(&e);
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        let r = handed(&state, state.spawn_of(old).unwrap());
+        assert_eq!((r.in_place, r.worktree.as_deref()), (true, None));
+
+        ask_and_run(&host, &r, &mut state).await;
+
+        let calls = stub.calls.lock().unwrap().clone();
+        let made = calls.iter().find(|(m, _)| m == "workspace.create");
+        let why = || format!("no workspace: {:?}", result(&host).and_then(|r| r.error));
+        assert_eq!(
+            made.unwrap_or_else(|| panic!("{}", why())).1["cwd"],
+            real.as_str()
+        );
+        assert!(!calls.iter().any(|(m, _)| m == "worktree.create"));
+    }
+
     /// #1223: the replacement keeps the replaced lead's domain, and a down that never folds is
     /// reported as unchecked, not as nothing left behind.
     #[tokio::test]
@@ -13783,6 +14045,48 @@ env = { API_KEY = "sk-made-up-env" }"#,
             .unwrap_err()
             .to_string();
         assert!(e.contains("dirty"), "{e}");
+    }
+    /// A `retire` key of `co` whose script notes that it ran in `<root>/hook-ran`, and refuses.
+    pub(crate) fn refusing_hook(co: &Path, root: &Path) {
+        fleet_toml(co);
+        retire_cfg(
+            co,
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> '{}/hook-ran'\necho no merged PR names this HEAD >&2\nexit 1\n",
+                root.display()
+            ),
+        );
+    }
+    /// #2882: a closed pane's tree of another repository is left to the sweep: the clone's hook
+    /// is asked about the clone's own pull requests alone.
+    #[tokio::test]
+    async fn a_closed_pane_of_a_foreign_tree_runs_no_hook_of_its_clone() {
+        for (slug, asked) in [("other/lib", false), ("o/r", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let (host, _stub) = run(dir.path(), &[]).await;
+            refusing_hook(&co, dir.path());
+            let wt = dir.path().join("wt");
+            let wt = wt.to_str().unwrap();
+            crate::worktree::git(&co, &["worktree", "add", "-q", "--detach", wt]).unwrap();
+            let mut request = req(None);
+            request.why =
+                crate::retire::reviewed::tests::elsewhere(dir.path(), Path::new(wt), slug);
+            let a = request.agent.clone();
+            let by = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let request = Known::SpawnRequested(Box::new(request));
+            let request = crate::event::Envelope::new(by, "p", request);
+            (host.replica.lock().unwrap())
+                .append(&request.into_event())
+                .unwrap();
+            let got = retire_in(&host, "o/r", wt, &a, false).await;
+            assert_eq!(got.is_err(), asked, "{slug}: {got:?}");
+            assert_eq!(dir.path().join("hook-ran").exists(), asked, "{slug}");
+            assert!(Path::new(wt).exists());
+        }
     }
     /// #1897: nobody asked for a retire, so a `retire.sh` found by its place starts none.
     #[tokio::test]

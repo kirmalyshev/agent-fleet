@@ -177,9 +177,17 @@ mod tests {
         let mut typing = host.typing_lock().await.unwrap();
         typing.over(async {}).await;
         assert!(crate::lock::try_lock(&path).unwrap().is_none());
+        // Looks until it is free: on a machine that stood still, this call may run before `over`
+        // has let go, however late it is.
         let looked = async {
-            tokio::time::sleep(TYPED + Duration::from_millis(200)).await;
-            crate::lock::try_lock(&path).unwrap().is_some()
+            let end = tokio::time::Instant::now() + Duration::from_secs(20);
+            while tokio::time::Instant::now() < end {
+                if crate::lock::try_lock(&path).unwrap().is_some() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            false
         };
         assert!(typing.over(looked).await);
     }

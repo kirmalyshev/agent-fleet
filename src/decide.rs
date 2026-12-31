@@ -143,7 +143,7 @@ const ROWS: [Row; 8] = [
         "What a user sees",
         "user_sees",
         &["what users see and what to build"],
-        &["product choice"],
+        &[PRODUCT_CHOICE],
     ),
     handable(
         DEPLOY,
@@ -170,46 +170,146 @@ pub fn rows() -> &'static [Row] {
     &ROWS
 }
 
-/// The rules by which a question is the operator's, as `ask` names them, each with whether a
-/// chat answer somebody else writes down may close a card under it (#2173). A suggestion: any
-/// other name is taken, and no chat closes its card.
-const RULES: [(&str, bool); 10] = [
-    ("my lead cannot decide this", true),
-    ("merge approval", false),
-    ("deploy or shared environment", false),
-    ("money", false),
-    ("deleting or irreversible", false),
-    ("sending or publishing outside", false),
-    ("access or login", false),
-    ("personal or customer data", false),
-    ("product choice", true),
-    ("fleet settings or guards", false),
-];
-
-pub fn suggested() -> Vec<&'static str> {
-    RULES.iter().map(|(name, _)| *name).collect()
+/// A rule by which a question is the operator's.
+struct Rule {
+    name: &'static str,
+    /// What falls under it, as `ask` prints it.
+    means: &'static str,
+    /// Whether a chat answer somebody else writes down may close a card under it (#2173).
+    chat: bool,
 }
 
-/// Whether a chat may close a card of this rule. An allow list: merge approval, deploy, money,
-/// deleting, sending outside, access, personal data, fleet settings, an unknown rule and none all
-/// wait for a press.
+const fn rule(name: &'static str, means: &'static str) -> Rule {
+    Rule {
+        name,
+        means,
+        chat: false,
+    }
+}
+
+const fn chat_rule(name: &'static str, means: &'static str) -> Rule {
+    Rule {
+        name,
+        means,
+        chat: true,
+    }
+}
+
+const NEW_GOAL: &str = "new goal";
+const PRODUCT_CHOICE: &str = "product choice";
+const LEAD_CANNOT: &str = "my lead cannot decide this";
+
+/// The name for a question none of the others fits. No chat closes its card.
+pub const OTHER: &str = "other";
+
+/// Every name `ask` takes (#2725), the stricter first.
+const RULES: [Rule; 14] = [
+    rule("money", "a price, a purchase, a subscription, paid use"),
+    rule("access or login", "a key, a right, an account, a sign-in"),
+    rule(
+        "sending or publishing outside",
+        "a release, a post, a mail, a public text: what goes out in the operator's name",
+    ),
+    rule(
+        "personal or customer data",
+        "data about a person or of a customer",
+    ),
+    rule(
+        "fleet settings or guards",
+        "a weaker protection, a command a guard or a check refused, a setting of the fleet",
+    ),
+    rule(
+        "deleting or irreversible",
+        "loss of work or data that is nowhere else, what cannot be taken back",
+    ),
+    rule(
+        "closing an agent by hand",
+        "the end of an agent the fleet does not retire itself",
+    ),
+    rule(
+        "merge approval",
+        "a merge the repository's rules leave to the operator",
+    ),
+    rule(
+        "deploy or shared environment",
+        "a deploy, a rollout or a shared environment, where those rules name nobody",
+    ),
+    rule(
+        "a step only you can do",
+        "what only the operator's own hands can do: a command as root, a press on their device",
+    ),
+    rule(
+        NEW_GOAL,
+        "the yes to a new goal and its words; a goal that is there already: `goal change` for new words, `goal close` for its end",
+    ),
+    chat_rule(
+        PRODUCT_CHOICE,
+        "what users see, what to build, how it looks, its name; never access, guards, money, publishing or deleting",
+    ),
+    chat_rule(
+        LEAD_CANNOT,
+        "a lead's question the rules leave to nobody, which touches none of the above",
+    ),
+    rule(OTHER, "none of these, or you are not sure"),
+];
+
+/// The name `setup` has the coordinator raise its test's card under.
+const SETUP_TEST: &str = "setup's test";
+
+/// The names of the cards the program writes itself. `ask` offers none of them.
+const PROGRAMS: [&str; 7] = [
+    SETUP_TEST,
+    "only a person can clear it",
+    "only a person decides on work nobody owns",
+    "only a person decides to add a cleanup",
+    "only a person may touch what stands in a terminal",
+    "only a person runs setup",
+    "a chat joins the fleet only on your yes",
+];
+
+/// `rule` as `ask` writes it on a card; `None`: a name it does not take. Only `ask` refuses one:
+/// the hub and the fold take any, as an older program elsewhere writes its own.
+pub fn taken(rule: &str) -> Option<&'static str> {
+    let names = RULES.iter().map(|r| r.name).chain([SETUP_TEST]);
+    let rule = rule.trim();
+    names
+        .into_iter()
+        .find(|name| name.eq_ignore_ascii_case(rule))
+}
+
+/// The names `ask` offers, a line each, and how to choose. One whose row is a lead's by
+/// `answers` raises no card, and its line says so.
+pub fn offered(answers: &Answers) -> String {
+    let lines: String = (RULES.iter())
+        .map(|r| match answers.leads_row(r.name) {
+            Some(_) => format!("  {}: the goal lead's here, no card\n", r.name),
+            None => format!("  {}: {}\n", r.name, r.means),
+        })
+        .collect();
+    format!(
+        "Rules:\n{lines}Two fit: take the stricter, which stands first. Money, access, publishing, data, a weaker protection, loss of work, a new goal, a merge and a deploy go before product choice.\n{DEPLOY_NAMES}"
+    )
+}
+
+/// Whether a chat may close a card of this rule. An allow list: every other rule, an unknown one
+/// and none wait for a press.
 pub fn chat_may_close(rule: &str) -> bool {
     RULES
         .iter()
-        .any(|(name, chat)| *chat && name.eq_ignore_ascii_case(rule))
+        .any(|r| r.chat && r.name.eq_ignore_ascii_case(rule))
 }
 
-/// Whether `rule` is one of the listed names.
-pub fn is_listed(rule: &str) -> bool {
-    RULES
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case(rule.trim()))
+/// Whether `rule` says what its card is about: a listed name but [`OTHER`], or the program's own.
+pub fn says_what(rule: &str) -> bool {
+    let rule = rule.trim();
+    let own = PROGRAMS.iter().any(|name| name.eq_ignore_ascii_case(rule));
+    own || taken(rule).is_some_and(|name| name != OTHER)
 }
 
 /// Whether a card under `rule` asks what users see, what to build, how it looks or its name: the
 /// decisions Stats counts as the person's (#2725).
 pub fn is_product_choice(rule: &str) -> bool {
-    rule.trim().eq_ignore_ascii_case("product choice")
+    rule.trim().eq_ignore_ascii_case(PRODUCT_CHOICE)
 }
 
 /// `[decide]` as the two files of one repository say it. `None`: what that file says cannot be
@@ -356,20 +456,51 @@ impl Answers {
     }
 }
 
+/// What is never handed over with a row, and the rule to ask it with. Each waits for a press,
+/// and `ask` takes it whatever `[decide]` says: production under a deploy handed over has no
+/// name of its own.
+const STILL_THEIRS: [(&str, &str); 4] = [
+    ("money", "money"),
+    ("access", "access or login"),
+    ("customer data", "personal or customer data"),
+    ("production", OTHER),
+];
+
 /// What `ask` says where the rule it was given names a lead's `row`. A row handed over shares
-/// its rule with things that are never handed over, so those are named.
+/// its rule with things that are never handed over, so those are named, each with its rule.
 pub fn refusal(row: &Row) -> String {
-    let still = match row.who {
-        Who::Person => {
-            ". What touches production, customer data, money or access, or is a new goal, is still the operator's: ask it with --rule \"my lead cannot decide this\""
-        }
-        Who::GoalLead => "",
+    let mut still: Vec<String> = match row.who {
+        Who::Person => (STILL_THEIRS.iter())
+            .map(|(what, rule)| format!("{what} --rule \"{rule}\""))
+            .collect(),
+        Who::GoalLead => Vec::new(),
+    };
+    // What to build is a product choice, and that is the lead's here.
+    if row.handed_rules.contains(&PRODUCT_CHOICE) {
+        still.push(format!("a new goal --rule \"{NEW_GOAL}\""));
+    }
+    let still = match still.is_empty() {
+        true => String::new(),
+        false => format!(
+            ". Still the operator's, each asked with its own rule: {}",
+            still.join(", ")
+        ),
     };
     format!(
         "nothing was raised: \"{}\" is the {}'s to decide, not the operator's. Decide it, or ask the coordinator: agent-fleet tell coordinator ASK <ref> \"<question>\"{still}",
         row.decision,
         Who::GoalLead.words().to_lowercase()
     )
+}
+
+/// The rule to ask the person with about a `row` they took back, until that is in force: `ask`
+/// still refuses the row's own name as a lead's. Where no chat closes a card of that name, none
+/// closes this one.
+pub fn until_in_force(row: &Row) -> &'static str {
+    match row.handed_rules.iter().all(|rule| chat_may_close(rule)) {
+        true => LEAD_CANNOT,
+        false => OTHER,
+    }
 }
 
 /// How the question of Save's press on `row` begins; the word it was saved as follows.
@@ -587,7 +718,7 @@ mod tests {
                     answers.leads_row(rule).map(|r| r.decision),
                     Some(row.decision)
                 );
-                assert!(!chat_may_close(rule) && !suggested().contains(rule));
+                assert!(!chat_may_close(rule) && taken(rule).is_none());
             }
         }
         assert!(answers.leads_row(" Cleanup ").is_some());
@@ -598,6 +729,127 @@ mod tests {
             "anything else",
         ] {
             assert!(answers.leads_row(rule).is_none(), "{rule}");
+        }
+    }
+
+    /// #2725: a new name here is a decision about who may close a card, so the names stand
+    /// written out.
+    #[test]
+    fn a_chat_closes_a_card_under_these_names_alone() {
+        let chat: Vec<&str> = (RULES.iter().map(|r| r.name))
+            .chain(PROGRAMS)
+            .filter(|name| chat_may_close(name))
+            .collect();
+        assert_eq!(chat, ["product choice", "my lead cannot decide this"]);
+        for rule in [OTHER, "Other", "", "weakening a guard", "what users see"] {
+            assert!(!chat_may_close(rule), "{rule}");
+        }
+    }
+
+    #[test]
+    fn ask_takes_the_listed_names_alone_in_any_case() {
+        let listed: Vec<&str> = RULES.iter().map(|r| r.name).collect();
+        assert_eq!(
+            listed,
+            [
+                "money",
+                "access or login",
+                "sending or publishing outside",
+                "personal or customer data",
+                "fleet settings or guards",
+                "deleting or irreversible",
+                "closing an agent by hand",
+                "merge approval",
+                "deploy or shared environment",
+                "a step only you can do",
+                "new goal",
+                "product choice",
+                "my lead cannot decide this",
+                "other",
+            ]
+        );
+        let offered = offered(&Answers::default());
+        for name in listed {
+            assert_eq!(taken(&format!(" {} ", name.to_uppercase())), Some(name));
+            assert!(offered.contains(&format!("\n  {name}: ")), "{offered}");
+        }
+        assert_eq!(taken("setup's test"), Some(SETUP_TEST));
+        for name in ["", "weakening a guard", "only a person can clear it"] {
+            assert_eq!(taken(name), None, "{name}");
+        }
+        for name in PROGRAMS {
+            assert!(!offered.contains(name) && says_what(name), "{name}");
+        }
+        assert!(offered.contains("take the stricter"));
+        assert!(says_what("Money") && !says_what(OTHER) && !says_what("what users see"));
+    }
+
+    #[test]
+    fn a_name_whose_row_is_the_leads_is_not_offered_as_a_card() {
+        let said = Said {
+            machine: table("user_sees = \"lead\""),
+            repo: table(""),
+        };
+        let offered = offered(&answers(&said, &|_| false));
+        assert!(
+            offered.contains("product choice: the goal lead's here, no card\n"),
+            "{offered}"
+        );
+        assert!(offered.contains("money: a price"), "{offered}");
+    }
+
+    /// The names the program writes on its own cards, and those its texts tell an agent to give,
+    /// read in the sources.
+    #[test]
+    fn every_name_the_program_writes_is_in_the_table() {
+        fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.is_dir() && name != "tests" && name != "board-app" {
+                    files(&path, out);
+                } else if name != "tests.rs" && (name.ends_with(".rs") || name.ends_with(".md")) {
+                    out.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut all = Vec::new();
+        files(&root.join("src"), &mut all);
+        files(&root.join("agents"), &mut all);
+        all.push(root.join("docs/brief.example.md"));
+        let (mut written, mut told) = (Vec::new(), Vec::new());
+        for path in all {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let text = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            for piece in text.split("rule: Some(\"").skip(1) {
+                written.push(piece.split('"').next().unwrap().to_string());
+            }
+            // A text's own quotes are escaped in the source, and its lines may be broken.
+            let plain = text.replace("\\\n", " ").replace('\\', "");
+            let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            for piece in plain.split("--rule ").skip(1) {
+                let Some(quote) = piece.chars().next().filter(|c| "'\"".contains(*c)) else {
+                    continue;
+                };
+                let name = piece[1..].split(quote).next().unwrap();
+                if !name.starts_with(['<', '{']) {
+                    told.push(name.to_string());
+                }
+            }
+        }
+        for own in PROGRAMS.iter().filter(|name| **name != SETUP_TEST) {
+            assert!(
+                written.iter().any(|name| name == own),
+                "nobody writes {own:?}"
+            );
+        }
+        for name in &written {
+            assert!(says_what(name), "{name:?} is not in the table");
+        }
+        assert!(told.iter().any(|name| name == SETUP_TEST), "{told:?}");
+        for name in told.iter().map(String::as_str).chain([PRESS_RULE]) {
+            assert!(taken(name).is_some(), "`ask` would refuse {name:?}");
         }
     }
 
@@ -703,13 +955,35 @@ mod tests {
         assert!(answers.leads_row("cleanup").is_none());
         for row in rows().iter().filter(|r| r.key.is_some()) {
             let said = refusal(row);
-            let handed = row.who == Who::Person;
-            assert_eq!(
-                said.contains("my lead cannot decide this"),
-                handed,
-                "{said}"
-            );
+            let named: Vec<&str> = (said.split("--rule \"").skip(1))
+                .map(|rest| rest.split('"').next().unwrap())
+                .collect();
+            // Money, access, data and production: under no name a chat may close.
+            let press = [
+                "money",
+                "access or login",
+                "personal or customer data",
+                "other",
+            ];
+            let expected = match row.key {
+                Some("user_sees") => [&press[..], &["new goal"]].concat(),
+                Some("deploy") => press.to_vec(),
+                _ => vec![],
+            };
+            assert_eq!(named, expected, "{said}");
+            for rule in press {
+                assert!(!chat_may_close(rule), "{rule}");
+            }
+            // `ask` takes each, also with every row handed over that can be.
+            for rule in named {
+                assert!(taken(rule).is_some() && answers.leads_row(rule).is_none());
+            }
         }
+        // A row taken back is asked under a name as strict as its own.
+        let until = |key| until_in_force(rows().iter().find(|r| r.key == Some(key)).unwrap());
+        assert_eq!(until("user_sees"), "my lead cannot decide this");
+        assert_eq!(until("deploy"), "other");
+        assert!(!chat_may_close(until("deploy")) && answers.leads_row("other").is_none());
         // A merge is asked by the merge mode, and a lead can always pass a question up.
         for rule in ["merge approval", "my lead cannot decide this", "money"] {
             assert!(answers.leads_row(rule).is_none(), "{rule}");

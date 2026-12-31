@@ -2119,6 +2119,10 @@ pub fn force_refusal(
     let Some(a) = state.agents.get(id) else {
         return Err("it is not up");
     };
+    // #1382: its pane is a person's, and only whoever took it in answers for closing it.
+    if state.adopted(id) {
+        return Err("it was started by hand, so its host does not hand it over itself");
+    }
     let Some(size) = size else {
         return Err("its context size cannot be read");
     };
@@ -4810,6 +4814,28 @@ mod tests {
         assert!(cleared.contains("has not read the ask"), "{cleared}");
         let unread = force_refusal(&s, lead, None, now).unwrap_err();
         assert!(unread.contains("size cannot be read"), "{unread}");
+        // #3075: the same lead, started by hand and taken in since: its host never does it.
+        let mut hand = s.clone();
+        let adopted = Known::AgentAdopted(crate::event::AgentAdopted {
+            agent: lead.into(),
+            repo: "o/r".into(),
+            profile: "p".into(),
+            worktree: None,
+            branch: None,
+            lead: Some("agent:h/s/top".into()),
+        });
+        let top = json!({ "level": "domain-lead", "by": "x", "since": ago(90) });
+        let top = serde_json::from_value(top).unwrap();
+        hand.roles.insert("agent:h/s/top".into(), top);
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: lead.into(),
+        };
+        let mut e = Envelope::new(me, "p", adopted).into_event();
+        e.ts = ago(200);
+        hand.apply(&e);
+        assert!(hand.adopted(lead));
+        assert!(why(&hand).contains("started by hand"), "{}", why(&hand));
         let with = |mail: Mail| {
             let mut s = s.clone();
             s.mail.insert("2".into(), mail);

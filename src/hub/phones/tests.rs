@@ -422,6 +422,7 @@ const PATHS: &[(&str, Option<&str>)] = &[
         Some("404 on the board's port, for a page from before the files; no route here"),
     ),
     ("/board/font/{file}", None),
+    ("/board/differs", None),
     ("/board/answer", None),
     ("/board/undo", None),
     ("/board/task", None),

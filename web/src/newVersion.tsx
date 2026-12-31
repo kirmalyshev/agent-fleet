@@ -9,6 +9,7 @@ import {Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {RefreshCw} from 'lucide-react';
 import {useAnswers, useKept} from './inboxStore.ts';
+import {keptTyping} from './paneMemory.ts';
 import {uploads} from './upload.ts';
 
 const READY = 'A new version is ready.';
@@ -69,7 +70,8 @@ export function useNewVersion(served: string | null): NewVersion {
   const [isUnreachable, setUnreachable] = useState(false);
   const uploading = useSyncExternalStore(uploads.subscribe, uploads.count) > 0;
   const isAnswering = Object.values(useAnswers()).some(a => a.phase === 'saving' || a.phase === 'withdrawing');
-  const isSending = Object.values(useKept().cards).some(card => card.send?.at === 'sending');
+  const isTypingKept = useSyncExternalStore(keptTyping.subscribe, keptTyping.count) > 0;
+  const isSending = Object.values(useKept().cards).some(card => card.send?.at === 'sending') || isTypingKept;
   const own = mine();
   // This page is the served one: an earlier press is done with, also for that name later.
   useEffect(() => {

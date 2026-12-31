@@ -2028,6 +2028,13 @@
         "HeavyJob": {
           "additionalProperties": false,
           "properties": {
+            "agent": {
+              "description": "The agent it is of, by the marks of its process: nobody else is charged for it (#3066).\nAbsent: not told, and it is whoever's tree `cwd` is in. Read only until every host and the\nhub read it; no writer sets it yet.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cwd": {
               "type": [
                 "string",
@@ -3265,7 +3272,7 @@
               ]
             },
             "confirmed": {
-              "description": "Written by the host alone, with `started`: its scan found the leader alive at that start\nand, where its environment reads, carrying the job mark of `agent` (#483). Readers only\nuntil every host runs this; no writer sets it yet.",
+              "description": "Written by the host alone, with `started`: its scan found the leader alive at that start\nand, where its environment reads, carrying the job mark of `agent` (#483). Until\nthen the record gives its agent neither the group nor the session.",
               "type": "boolean"
             },
             "host": {
@@ -3278,7 +3285,7 @@
               "type": "integer"
             },
             "sid": {
-              "description": "The session the job started in (Linux `/proc/<pid>/stat`): its processes stay its\nagent's once the leader exits or they leave the group, even when their environment is\nunreadable (#470).",
+              "description": "The session the job started in (Linux `/proc/<pid>/stat`, macOS `getsid`): its processes stay its\nagent's once the leader exits or they leave the group, even when their environment is\nunreadable (#470).",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -3869,6 +3876,13 @@
           "additionalProperties": false,
           "description": "A process holds (`resource.taken`) or queues for (`resource.waiting`) a resource on its host:\na lock the host reads.",
           "properties": {
+            "agent": {
+              "description": "The agent it is of, by the marks of its process: nobody else is charged for it (#3066).\nAbsent: not told, and it is whoever's tree `cwd` is in. Read only until every host and the\nhub read it; no writer sets it yet.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cwd": {
               "type": [
                 "string",
@@ -10507,6 +10521,13 @@
         "HeavyJob": {
           "additionalProperties": false,
           "properties": {
+            "agent": {
+              "description": "The agent it is of, by the marks of its process: nobody else is charged for it (#3066).\nAbsent: not told, and it is whoever's tree `cwd` is in. Read only until every host and the\nhub read it; no writer sets it yet.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cwd": {
               "type": [
                 "string",
@@ -10602,6 +10623,13 @@
         },
         "Hold": {
           "properties": {
+            "agent": {
+              "description": "Whose it is, when its host said so (#3066); `State::charges` reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cwd": {
               "type": [
                 "string",

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
+use crate::retire::containers::Looks;
 use crate::scan::Procs;
 use crate::state::{State, worktree_key};
 use crate::sweep::Keep;
@@ -132,6 +133,19 @@ pub(crate) fn in_merged_pr(
     tip: &str,
     prs: &[Pr],
 ) -> Result<bool, String> {
+    in_merged_pr_by(tree, branch, tip, prs, &|tree, pr| {
+        fetch_pr_head(tree, pr, GIT_LIMIT);
+    })
+}
+
+/// [`in_merged_pr`] with what fetches a pull request's head.
+pub(crate) fn in_merged_pr_by(
+    tree: &Path,
+    branch: &str,
+    tip: &str,
+    prs: &[Pr],
+    fetch: &dyn Fn(&Path, u64),
+) -> Result<bool, String> {
     let has = |sha: &str| git(tree, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_some();
     let mut unread = Ok(false);
     for p in prs
@@ -146,7 +160,7 @@ pub(crate) fn in_merged_pr(
             continue;
         }
         if !has(&p.tip) {
-            fetch_pr_head(tree, p.number);
+            fetch(tree, p.number);
             if !has(&p.tip) {
                 unread = Err(format!("PR #{}'s head could not be fetched", p.number));
                 continue;
@@ -168,8 +182,8 @@ pub(crate) fn in_merged_pr(
 }
 
 /// Fetches PR `number`'s head commit from `origin`, moving no ref. The caller looks for the
-/// commit, so a failure needs no answer here.
-fn fetch_pr_head(tree: &Path, number: u64) {
+/// commit; false: `origin` gave none.
+pub(crate) fn fetch_pr_head(tree: &Path, number: u64, limit: std::time::Duration) -> bool {
     let head = format!("refs/pull/{number}/head");
     let mut c = crate::git::untrusted(
         tree,
@@ -184,7 +198,7 @@ fn fetch_pr_head(tree: &Path, number: u64) {
         ],
     );
     c.env("GIT_TERMINAL_PROMPT", "0");
-    let _ = crate::kill::limited_sync(c, GIT_LIMIT);
+    crate::kill::limited_sync(c, limit).is_ok_and(|o| o.status.success())
 }
 
 /// What a removal is judged on: this fleet's state, and the other instances' on this machine.
@@ -533,7 +547,7 @@ pub fn repos(
 
 /// How long one `git` read may run: a hung `git` (a dead network mount) must not hold a
 /// sweep job; a timeout reads as `None`, which every caller treats as unproven (#925).
-const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A first `git fetch` of a big repository may outlast `GIT_LIMIT`; its timeout only adds a note.
 const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -554,7 +568,7 @@ fn ancestor(dir: &Path, tip: &str, of: &str) -> bool {
 }
 
 /// How long `gh pr list` may run: a hung `gh` must not hold a sweep job (#919).
-const GH_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const GH_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Your PRs in `slug`: one `gh pr list`, killed (with its process group) past `GH_LIST_LIMIT`.
 /// `AGENT_FLEET_GH` names the binary.
@@ -1279,6 +1293,7 @@ async fn remove_idle(
     repo: &Path,
     path: &str,
     machine: Option<&Path>,
+    looks: &Looks,
 ) -> Result<String, (String, bool)> {
     let (own, _) = ownership(fleet)
         .await
@@ -1286,7 +1301,7 @@ async fn remove_idle(
     let (probe, pr_head) = (crate::sweep::real_probe, crate::sweep::real_pr_head);
     let now = chrono::Utc::now();
     let host = fleet.host();
-    match reap_idle(repo, path, &own, &host, now, probe, pr_head, machine).await {
+    match reap_idle(repo, path, &own, &host, now, probe, pr_head, machine, looks).await {
         Ok((unseen, note)) => {
             let mut line = format!("removed {path}");
             if !unseen.is_empty() {
@@ -1319,8 +1334,12 @@ pub(crate) async fn reap_idle(
     probe: crate::sweep::Prober,
     pr_head: crate::sweep::PrHead,
     machine: Option<&Path>,
+    looks: &Looks,
 ) -> Result<(Vec<u32>, Option<String>), Idle> {
-    reap_by(repo, path, own, host, now, probe, pr_head, machine, None).await
+    reap_by(
+        repo, path, own, host, now, probe, pr_head, machine, looks, None,
+    )
+    .await
 }
 
 /// Asked with the tree's tip, and the repository's own script that is about to remove it, once
@@ -1338,6 +1357,7 @@ pub(crate) async fn reap_by(
     probe: crate::sweep::Prober,
     pr_head: crate::sweep::PrHead,
     machine: Option<&Path>,
+    looks: &Looks,
     yes: Option<Yes<'_>>,
 ) -> Result<(Vec<u32>, Option<String>), Idle> {
     let script = crate::retire::caller_script(repo, machine)
@@ -1355,8 +1375,24 @@ pub(crate) async fn reap_by(
     if let Some(yes) = yes {
         yes(&tip, script.as_deref()).map_err(Idle::Keep)?;
     }
-    if let Some(script) = script {
-        let note = crate::retire::run_caller_script(repo, path, &script, &held)
+    // The person's yes named the script that runs; else another repository's tree has none.
+    let mut left = None;
+    let mut by = script.as_deref();
+    if !old_too {
+        let marked = crate::scan::marked_agent(path);
+        let (of, tree) = (
+            crate::fleet_config::slug_of(repo).unwrap_or_default(),
+            Path::new(path),
+        );
+        let who = marked.as_deref();
+        let (judge, look) = crate::retire::judged_by(by, looks, &own.state, who, &of, tree).await;
+        by = judge;
+        if let Some(look) = look {
+            left = Some(look.look(tree).await.map_err(Idle::Keep)?);
+        }
+    }
+    if let Some(script) = by {
+        let note = crate::retire::run_caller_script(repo, path, script, &held)
             .await
             .map_err(|n| match n.ran_past {
                 true => Idle::RanPast(n.why),
@@ -1372,7 +1408,7 @@ pub(crate) async fn reap_by(
     crate::sweep::remove_tree(Path::new(path), &tip)
         .await
         .map_err(|e| Idle::Keep(e.remove_failed()))?;
-    Ok((unseen, None))
+    Ok((unseen, left))
 }
 
 /// `dev ls` (`clean` false) or `dev clean`, over `repos`; the report.
@@ -1383,6 +1419,7 @@ pub async fn run(
     clean: bool,
 ) -> String {
     let here = std::env::current_dir().unwrap_or_default();
+    let looks = Looks::default();
     let host = fleet.host();
     let gh = crate::forge::program();
     let procs = crate::scan::table();
@@ -1437,8 +1474,9 @@ pub async fn run(
             }
             continue;
         }
-        let before = crate::sweep::Phrase::BeforeFleet.text();
-        let old = |r: &&Row| matches!(&r.verdict, Verdict::Blocked { why } if why.contains(before));
+        use crate::sweep::Phrase::{BeforeFleet, BeforeProject};
+        let of = |r: &Row, p: crate::sweep::Phrase| matches!(&r.verdict, Verdict::Blocked { why } if why.contains(p.text()));
+        let old = |r: &&Row| of(r, BeforeFleet) || of(r, BeforeProject);
         let retire: Vec<&Row> = sc.rows.iter().filter(|r| r.verdict.retires()).collect();
         for r in &sc.rows {
             match &r.verdict {
@@ -1467,8 +1505,12 @@ pub async fn run(
                 _ => {}
             }
         }
-        let old: Vec<&Row> = sc.rows.iter().filter(old).collect();
-        if !old.is_empty() {
+        for phrase in [BeforeFleet, BeforeProject] {
+            let old: Vec<&Row> = sc.rows.iter().filter(|r| of(r, phrase)).collect();
+            if old.is_empty() {
+                continue;
+            }
+            let before = phrase.text();
             out += &match old.len() {
                 1 => format!("  1 worktree stays, it is {before}:\n"),
                 n => format!("  {n} worktrees stay, each {before}:\n"),
@@ -1608,7 +1650,7 @@ pub async fn run(
             if hung {
                 break;
             }
-            match remove_idle(fleet, dir, &r.path, machine.as_deref()).await {
+            match remove_idle(fleet, dir, &r.path, machine.as_deref(), &looks).await {
                 Ok(line) => {
                     out += &format!("  {line}\n");
                     if r.stale.is_some() {
@@ -2733,6 +2775,21 @@ mod tests {
         Box::pin(async { Ok(false) })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn reap_idle(
+        repo: &Path,
+        path: &str,
+        own: &Ownership,
+        host: &str,
+        now: chrono::DateTime<Utc>,
+        probe: crate::sweep::Prober,
+        pr_head: crate::sweep::PrHead,
+        machine: Option<&Path>,
+    ) -> Result<(Vec<u32>, Option<String>), Idle> {
+        let looks = Looks::default();
+        super::reap_idle(repo, path, own, host, now, probe, pr_head, machine, &looks).await
+    }
+
     /// `checkout` with every commit on a remote ref.
     fn pushed() -> (tempfile::TempDir, PathBuf, String, String) {
         let (dir, repo, tree, tip) = checkout();
@@ -2824,6 +2881,51 @@ mod tests {
         }
         let got = reap_idle(&repo, &tree, &own, "h", now, nobody, no_pr, None).await;
         assert!(got.is_ok() && !at.exists(), "{got:?}");
+    }
+
+    /// #2882: the hook of the clone an idle tree stands in is not asked about a head another
+    /// repository holds; about any other it is, and a container that works in the tree keeps it.
+    #[tokio::test]
+    async fn an_idle_tree_of_another_repository_goes_past_the_hook_of_its_clone() {
+        use crate::retire::{containers::tests as docker, reviewed::tests::elsewhere};
+        for (case, asked, goes) in [
+            ("reviewed elsewhere", false, true),
+            ("the clone's own pull request", true, false),
+            ("a running container", false, false),
+        ] {
+            let (dir, repo, tree, _) = pushed();
+            let slug = match case {
+                "the clone's own pull request" => "o/r",
+                _ => "other/lib",
+            };
+            let why = elsewhere(dir.path(), Path::new(&tree), slug);
+            let request = serde_json::json!({
+                "name": "rv", "agent": "agent:h/s/gone", "host": "h", "session": "s",
+                "repo": "o/r", "branch": "rv", "profile": "y", "brief": "b", "why": why,
+            });
+            let request = serde_json::from_value(request).unwrap();
+            let asked_at = Utc::now() - chrono::Duration::days(9);
+            let sp = crate::state::Spawn::requested(request, "host:h".into(), "p".into(), asked_at);
+            let mut s = State::default();
+            s.spawns.insert("e1".into(), sp);
+            let log = stand_in(&repo, "echo no merged PR names this HEAD >&2; exit 1");
+            if case == "a running container" {
+                docker::fake(
+                    dir.path(),
+                    &[docker::container("db-1", "running", &tree, "")],
+                );
+            }
+            let (own, now) = (alone(s), Utc::now() + chrono::Duration::days(4));
+            let got = reap_idle(&repo, &tree, &own, "h", now, nobody, no_pr, None).await;
+            assert_eq!(log.exists(), asked, "{case}: {got:?}");
+            assert_eq!(!Path::new(&tree).exists(), goes, "{case}: {got:?}");
+            match got {
+                Ok((_, note)) => assert!(note.unwrap().contains("may remain"), "{case}"),
+                Err(Idle::Keep(why)) if asked => assert!(why.contains("no merged PR"), "{why}"),
+                Err(Idle::Keep(why)) => assert!(why.contains("docker stop db-1"), "{why}"),
+                Err(other) => panic!("{case}: {other:?}"),
+            }
+        }
     }
 
     /// A second linked tree beside `done`, pushed as it is.
@@ -3457,6 +3559,38 @@ mod tests {
         assert!(!Path::new(&tree).exists());
     }
 
+    /// A worktree a person made in a project before they connected it is theirs, though the fleet
+    /// was here first; one the fleet or its agent made there goes as before.
+    #[tokio::test]
+    async fn a_project_connected_later_loses_no_tree_from_before() {
+        use crate::connected_since::tests as projects;
+        let (_dir, repo, tree, _) = pushed();
+        let _line = since::fleet_was_first();
+        const STAYS: &str = "from before its project was connected";
+        let ready = async || {
+            matches!(
+                ruled(&repo, &tree, &no_owner(), 4).await,
+                Idle::Ready { .. }
+            )
+        };
+        assert!(ready().await, "no list yet: by the computer's time");
+        {
+            let _list = projects::connected(&repo, -1);
+            assert!(ready().await, "it was made after the connection");
+        }
+        let _list = projects::connected(&repo, 1);
+        keeps(ruled(&repo, &tree, &no_owner(), 4).await, STAYS);
+        assert!(crate::born::record(&crate::born::Birth {
+            path: tree.clone(),
+            agent: "agent:h/s/dv-1".into(),
+            session: None,
+            task: None,
+            at: Utc::now(),
+            command: None,
+        }));
+        assert!(crate::sweep::before_fleet(&tree).is_none());
+    }
+
     /// Put back from a backup a tree is born anew; its first reflog entry still tells.
     #[test]
     fn a_tree_put_back_from_a_backup_keeps_its_age() {
@@ -3526,5 +3660,27 @@ mod tests {
             "{said}"
         );
         assert!(Path::new(&tree).exists());
+    }
+
+    /// Whoever runs it in a project nobody connected wants the cleaning; in one just connected it
+    /// waits until a host has noted since when.
+    #[tokio::test]
+    async fn dev_clean_goes_as_before_where_nobody_connected_the_project() {
+        use crate::connected_since::tests::not_noted;
+        let (_dir, repo, tree, _) = pushed();
+        let _line = since::fleet_was_first();
+        let repos = [("o/r".to_string(), repo.clone())];
+        const STAYS: &str = "it is from before its project was connected";
+        for (connected, stays) in [(&[][..], false), (&[&*repo][..], true)] {
+            let _list = not_noted(Some(connected));
+            let fleet = Stub(std::sync::Mutex::new(Some(State::default())), true);
+            let said = run(&fleet, &repos, Some(&no_owner()), true).await;
+            assert_eq!(said.contains(STAYS), stays, "{said}");
+            let idle = matches!(
+                ruled(&repo, &tree, &no_owner(), 4).await,
+                Idle::Ready { .. }
+            );
+            assert_eq!(idle, !stays, "the rule `dev clean` asks");
+        }
     }
 }

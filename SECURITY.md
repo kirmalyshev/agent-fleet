@@ -32,7 +32,8 @@ only. On a press it also resizes a pane. Those panes run commands as you, so the
 The hub takes the shared token only, and checks that the upgrade's `Origin` is its own page, so
 another web page cannot open a pane. The token travels in a header, never in a URL. The client
 names an agent, never a pane or a command, and input is refused once that agent is no longer in
-its pane. Nothing typed or shown is written to the log.
+its pane. Nothing typed or shown is written to the log; when a call that
+types fails, the log says to which agent and how it failed.
 
 The `Origin` check stops browsers, not programs: any process that holds the shared token can use
 this endpoint. `hook bash` refuses an agent's `herdr` writes into another agent's pane, but it

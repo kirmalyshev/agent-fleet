@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
-use super::hook::{base, resolved, scan_cmds_full};
+use super::hook::{Within, base, resolved, scan_cmds_full};
 use crate::scratch_host::disposable_of_its_own;
 
 /// What the scanner puts among the assignments of a command run under `env -i`; `-u<NAME>`
@@ -82,8 +82,8 @@ type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// The refusal of `line`, or `None`: nothing in it ends a server that may hold agents.
 pub(super) fn refusal(line: &str, env: Env<'_>) -> Option<String> {
     let said = Cell::new(None);
-    let hit = scan_cmds_full(line, 0, false, &|assigns, w, remote| {
-        if remote {
+    let hit = scan_cmds_full(line, 0, Within::default(), &|assigns, w, under| {
+        if under.remote {
             return None;
         }
         let call = Call { assigns, env };

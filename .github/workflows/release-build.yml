@@ -133,12 +133,8 @@ jobs:
     - name: The board page
       timeout-minutes: 8
       run: scripts/build-page.sh
-    # The Mac's own lint, for a release only (#2003): the `clippy` job covers every merge.
-    - name: Clippy
-      timeout-minutes: 30
-      run: cargo clippy --locked --all-targets -- -D warnings
     - name: Build
-      timeout-minutes: 35
+      timeout-minutes: 45
       run: |
         cargo install --locked --path . --root out --target "$TARGET"
         file out/bin/agent-fleet | tee /dev/stderr | grep -qE 'Mach-O 64-bit .*arm64'

@@ -1160,16 +1160,20 @@ where
                     }
                 }
             }
-            let (rule, why) = (given(rule), given(why));
-            if addressee.is_none() && (rule.is_none() || why.is_none()) {
-                bail!("{}", without_rule(std::env::args().skip(1)));
-            }
-            if let Some(rule) = rule.as_deref().filter(|_| addressee.is_none()) {
+            let (mut rule, why) = (given(rule), given(why));
+            if addressee.is_none() {
                 let on = crate::writers::WRITERS_ON;
                 let answers = answers_for(ctx, state.as_ref().ok(), on).await;
-                if let Some(row) = answers.leads_row(rule) {
+                if let Some(row) = rule.as_deref().and_then(|r| answers.leads_row(r)) {
                     bail!("{}", crate::decide::refusal(row));
                 }
+                let name = rule.as_deref().and_then(crate::decide::taken);
+                if name.is_none() || why.is_none() {
+                    let unknown = rule.as_deref().filter(|_| name.is_none());
+                    let args = std::env::args().skip(1);
+                    bail!("{}", without_rule(args, unknown, &answers));
+                }
+                rule = name.map(String::from);
             }
             let length = question.chars().count();
             if length > hub::MAX_ASK_QUESTION {
@@ -1505,7 +1509,9 @@ fn answer_on_board(instance: &str) -> String {
 
 /// The arguments of an `ask` with both flags: what was given of `--rule` and `--why` stays, an
 /// empty one goes, and a missing one comes with its placeholder, so the parser takes the line.
-fn with_both(args: impl Iterator<Item = String>) -> Vec<String> {
+/// With `unknown` the rule given is no listed one: "other" stands in its place, so that the line
+/// raises the card as it is.
+fn with_both(args: impl Iterator<Item = String>, unknown: bool) -> Vec<String> {
     let mut args = args.peekable();
     let mut out = Vec::new();
     let (mut rule, mut why) = (false, false);
@@ -1529,7 +1535,10 @@ fn with_both(args: impl Iterator<Item = String>) -> Vec<String> {
         if value.as_deref().is_some_and(|v| !v.trim().is_empty()) {
             *given = true;
             out.push(flag.to_string());
-            out.extend(value);
+            match flag == "--rule" && unknown {
+                true => out.push(crate::decide::OTHER.into()),
+                false => out.extend(value),
+            }
         }
     }
     for (given, flag, placeholder) in [(rule, "--rule", "<rule>"), (why, "--why", "<one sentence>")]
@@ -1541,16 +1550,21 @@ fn with_both(args: impl Iterator<Item = String>) -> Vec<String> {
     out
 }
 
-/// What `ask` says when `--rule` or `--why` is missing (#1741): it raised nothing, and this is
-/// the command to run again. About the form only: no reason given is judged.
-fn without_rule(args: impl Iterator<Item = String>) -> String {
+/// What `ask` says when `--rule` or `--why` is missing (#1741), or the rule is not on the list
+/// (`unknown`, #2725): it raised nothing, and this is the command to run again. About the form
+/// only: no reason given is judged.
+fn without_rule(
+    args: impl Iterator<Item = String>,
+    unknown: Option<&str>,
+    answers: &crate::decide::Answers,
+) -> String {
     let plain = |a: &str| {
         !a.is_empty()
             && a.chars()
                 .all(|c| c.is_ascii_alphanumeric() || "-_./:=#@,".contains(c))
     };
     let mut again = String::from("agent-fleet");
-    for a in with_both(args) {
+    for a in with_both(args, unknown.is_some()) {
         again.push(' ');
         if plain(&a) {
             again.push_str(&a);
@@ -1558,10 +1572,17 @@ fn without_rule(args: impl Iterator<Item = String>) -> String {
             again.push_str(&crate::cmdline::sh_quote(&a));
         }
     }
+    let what = match unknown {
+        Some(rule) => format!(
+            "\"{}\" is not on the list of rules. The question is still the operator's: do not decide it yourself because of this. Run it again with the rule below that fits, or as it stands with \"{}\"",
+            ui::visible(rule),
+            crate::decide::OTHER
+        ),
+        None => "a question to the operator names the rule that makes it theirs and why. Run it again with both".into(),
+    };
     format!(
-        "nothing was raised: a question to the operator names the rule that makes it theirs and why. Run it again with both:\n\n  {again}\n\nRules: {}; or name your own. {}",
-        crate::decide::suggested().join(", "),
-        crate::decide::DEPLOY_NAMES
+        "nothing was raised: {what}:\n\n  {again}\n\n{}",
+        crate::decide::offered(answers)
     )
 }
 
@@ -2118,7 +2139,7 @@ mod tests {
             &["--rule", "--why", "w"],
         ] {
             let args = base.iter().chain(given).map(|a| a.to_string());
-            let again = with_both(args);
+            let again = with_both(args, false);
             let line = std::iter::once("agent-fleet".to_string()).chain(again.clone());
             let cli = Cli::try_parse_from(line).unwrap_or_else(|e| panic!("{again:?}: {e}"));
             let Cmd::Ask {
@@ -2131,6 +2152,128 @@ mod tests {
             assert!(why.is_some_and(|w| !w.trim().is_empty()), "{again:?}");
             assert_eq!(options, ["a"]);
         }
+    }
+
+    /// #2725: a rule that is not on the list raises nothing and costs one more command; an agent's
+    /// question to its lead, and what an older program writes, are taken with any name.
+    #[tokio::test]
+    async fn a_rule_not_on_the_list_costs_one_more_command() {
+        use crate::event::{AgentRole, AgentUp, Level};
+
+        const ROOT: &str = "agent:h/s/root";
+        const LEAD: &str = "agent:h/s/lead";
+        const WORKER: &str = "agent:h/s/worker";
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let h = hub::Hub::new(Store::open(&data.join("hub.db")).unwrap()).unwrap();
+        let app = hub::router(h, "tok".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let client = Client::new(&base, "tok".into(), data.join("spool.jsonl"));
+        let by = |kind, id: &str, body: Known| {
+            let id = id.to_string();
+            Envelope::new(Actor { kind, id }, "r", body)
+        };
+        for (agent, level, lead) in [
+            (ROOT, Level::RootCoordinator, None),
+            (LEAD, Level::DomainLead, Some(ROOT)),
+            (WORKER, Level::Implementer, Some(LEAD)),
+        ] {
+            let up = Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            });
+            let role = Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(Into::into),
+                domain: None,
+            });
+            for body in [up, role] {
+                let e = by(ActorKind::Host, "host:h", body);
+                client.write_unspooled(&e).await.unwrap();
+            }
+        }
+        let args = |me: &str, question: &str, rule: &str| {
+            let mut args = vec!["--hub", &base, "--token-file", token.to_str().unwrap()];
+            args.extend(["--as", me, "--project", "r", "ask", "task:r/1", question]);
+            args.extend(["--rule", rule, "--why", "w", "--option", "a"]);
+            args.into_iter().map(String::from).collect::<Vec<_>>()
+        };
+        let run = |args: Vec<String>| {
+            let line = std::iter::once("agent-fleet".to_string()).chain(args);
+            let ctx = Ctx {
+                cli: Cli::try_parse_from(line).unwrap(),
+                paths: Paths { dir: data.clone() },
+            };
+            async move { ask_with(&ctx, Utc::now(), |_, _, _| async { Ok(None) }).await }
+        };
+        let raised = || async {
+            let events = client.all_events().await.unwrap();
+            let asks = events.into_iter().filter_map(|e| match e.body {
+                Body::Known(Known::AskRaised(a)) => Some((a.addressee, a.rule)),
+                _ => None,
+            });
+            asks.collect::<Vec<_>>()
+        };
+
+        // Refused twice, the question is still the operator's, and nothing was raised.
+        for unknown in ["weakening a guard", "what users see"] {
+            let said = run(args(LEAD, "Go on?", unknown)).await.unwrap_err();
+            let said = said.to_string();
+            assert!(said.contains(&format!("\"{unknown}\" is not on")), "{said}");
+            for part in [
+                "nothing was raised",
+                "do not decide it yourself",
+                "\n  money: ",
+                "\n  other: ",
+                "take the stricter",
+            ] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+        }
+        assert!(raised().await.is_empty());
+        // The printed command, run as it stands.
+        let first = args(LEAD, "Go on?", "weakening a guard");
+        let answers = crate::decide::Answers::default();
+        let printed = without_rule(first.clone().into_iter(), Some("x"), &answers);
+        assert!(printed.contains(" --rule other --why w "), "{printed}");
+        run(with_both(first.into_iter(), true)).await.unwrap();
+        // A listed one goes on the card as the list writes it.
+        run(args(LEAD, "This look?", " Product Choice "))
+            .await
+            .unwrap();
+        // An implementer's question is for its lead: no list.
+        run(args(WORKER, "Which file?", "scope of work"))
+            .await
+            .unwrap();
+        let rule = |r: &str| Some(r.to_string());
+        assert_eq!(
+            raised().await,
+            [
+                (None, rule("other")),
+                (None, rule("product choice")),
+                (Some(LEAD.into()), rule("scope of work")),
+            ]
+        );
+
+        // An older program elsewhere writes its own name: the card comes up, and waits for a press.
+        let old = serde_json::json!({ "question": "Old?", "rule": "weakening a guard" });
+        let old = Known::AskRaised(serde_json::from_value(old).unwrap());
+        let old = by(ActorKind::Agent, LEAD, old).task("task:r/2");
+        client.write_unspooled(&old).await.unwrap();
+        let state = State::fold(&client.all_events().await.unwrap());
+        let card = state.inbox().into_iter().find(|i| i.id == old.id).unwrap();
+        assert_eq!(card.ask.rule, rule("weakening a guard"));
+        assert!(state.needs_press(ROOT, &old.id));
+        server.abort();
     }
 
     /// #2509: the sequence of 26 Dec replayed. The repeats are refused with the earlier answers,

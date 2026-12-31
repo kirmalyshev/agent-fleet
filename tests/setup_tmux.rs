@@ -75,8 +75,14 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
         assert!(said.contains(line), "no {line:?} in:\n{said}");
     }
     assert!(rules.is_file());
-    let talk = "says how to reach it.\nTalk to the coordinator there, in the tab Panes.\n";
+    let talk = "signed in.\nTalk to the coordinator there, in the tab Panes.\n";
     assert!(said.contains(talk), "{said}");
+    let board = format!("http://127.0.0.1:{}/#", home.port);
+    let opened = home.opened();
+    assert!(
+        opened.len() == 1 && opened[0].starts_with(&board),
+        "{opened:?}"
+    );
     let unproven = "  ! o/r requires no checks on GitHub and has no gate of its own";
     assert!(said.contains(unproven), "{said}");
     let written = std::fs::read_to_string(&file).unwrap();
@@ -89,6 +95,7 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     let (ok, said) = home.agent_fleet(&["setup", "--program", "claude", "--test"]);
     assert!(ok && said.contains("not tested:"), "{said}");
     assert!(said.contains(talk), "not on a second run:\n{said}");
+    assert_eq!(home.opened(), opened, "the board opens once");
     assert!(said.contains(unproven), "{said}");
     for line in &once {
         assert!(!said.contains(line), "said again: {line:?} in:\n{said}");

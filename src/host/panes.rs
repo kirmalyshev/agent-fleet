@@ -6,8 +6,8 @@
 //! files, fold and multiplexer: what the hub or the page says of it counts for nothing.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
@@ -21,8 +21,12 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::Host;
 use crate::event::AgentState;
-use crate::mux::view::{Output, View, sessions};
-use crate::pane_input::{self, Gate, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms};
+use crate::mux::view::{AGAIN, Checks, Fault, Output, View, answered, sessions};
+use crate::pane_failures::Failures;
+use crate::pane_input::{
+    self, Fate, Gate, Held, Input, Sent, Timely, Took, Typist, beat, refused_keys, wall_ms,
+};
+use crate::pane_keeper::{self, Joined, Names, Owner, Real, Says, Start, Word, said_to};
 use crate::remote_pane::{
     self, CONNECTED, LINK, MAX_MESSAGE, MAX_VIEWS, Muxes, Open, OrcaPanes, gone,
 };
@@ -45,6 +49,9 @@ struct Offer {
     host: Arc<Host>,
     instance: String,
     config_dir: PathBuf,
+    /// The pages that gave their name, by the token of the hub and by who opened them there: the
+    /// hub may restart, and this machine still knows what it typed (#2879).
+    names: Arc<Mutex<Names<(String, String)>>>,
 }
 
 /// The token to connect with, while the owner lets the panes be read.
@@ -81,7 +88,9 @@ async fn offer(host: Arc<Host>, instance: String) {
         host,
         instance,
         config_dir,
+        names: Arc::default(),
     };
+    (offer.names.lock().unwrap_or_else(|e| e.into_inner()).ends).are_mine();
     let data_dir = offer.host.cfg.data_dir.clone();
     let mut wait = Duration::from_secs(2);
     let mut said = String::new();
@@ -275,11 +284,14 @@ async fn send(socket: &mut Socket, text: String) -> Option<()> {
 
 /// The typing of one view. Dropped with it, and what still waits to be typed with it: nothing
 /// is written after its view ended.
+/// A page that gave its name has a writer that outlives its view: what the page sends again must
+/// not be typed twice.
 struct Typing {
     inputs: mpsc::Sender<Sent>,
     answers: mpsc::Receiver<String>,
     _task: tokio::task::JoinSet<()>,
-    agent: String,
+    page: Option<Joined>,
+    pane: Pane,
     /// Whether the log has said that somebody types.
     said: bool,
 }
@@ -289,6 +301,7 @@ impl Typing {
         let (inputs, queued) = mpsc::channel(1024);
         let (out, answers) = mpsc::channel(16);
         let pane = Pane {
+            failures: Failures::new("host", &open.agent),
             offer: offer.clone(),
             agent: open.agent.clone(),
             life: open.life.clone(),
@@ -297,36 +310,100 @@ impl Typing {
             name: name.to_string(),
         };
         let mut task = tokio::task::JoinSet::new();
-        task.spawn(pane_input::type_in(pane, queued, out));
+        task.spawn(pane_input::type_in(pane.again(), queued, out));
         Self {
             inputs,
             answers,
             _task: task,
-            agent: open.agent.clone(),
+            page: None,
+            pane,
             said: false,
         }
     }
 
     /// `Err`: the view ends, rather than leave an input out.
-    fn input(&mut self, text: &str) -> Result<(), String> {
+    async fn input(&mut self, text: &str) -> Result<Option<String>, String> {
         let Ok(sent) = serde_json::from_str::<Sent>(text) else {
-            return Ok(());
+            return self.page_word(text).await;
         };
         // For the machine's owner: who types is never unseen, and what is typed never logged.
         if !std::mem::replace(&mut self.said, true) {
             eprintln!(
                 "agent-fleet host: {} is typed into from the board",
-                self.agent
+                self.pane.agent
             );
         }
-        self.inputs
-            .try_send(sent)
-            .map_err(|_| "it was typed faster than the pane takes it".into())
+        let went = match &self.page {
+            Some(page) if sent.input.is_typed() => page.input(sent).await,
+            _ => self.inputs.try_send(sent).map_err(|_| ()),
+        };
+        match went {
+            Ok(()) => Ok(None),
+            Err(()) => Err("it was typed faster than the pane takes it".into()),
+        }
+    }
+
+    /// `Ok`: what to answer, if anything.
+    async fn page_word(&mut self, text: &str) -> Result<Option<String>, String> {
+        match serde_json::from_str::<Says>(text) {
+            Ok(Says::Name {
+                name,
+                sent,
+                ended,
+                beat,
+                after,
+                by: Some(by),
+            }) if self.page.is_none() => {
+                let pane = &self.pane;
+                let owner = Owner {
+                    name,
+                    opener: (pane.token.clone(), by),
+                    agent: pane.agent.clone(),
+                    life: pane.life.clone(),
+                    target: pane.target.clone(),
+                };
+                let hand = Real::new(pane.again(), &pane.target);
+                let mut names = pane.offer.names.lock().unwrap_or_else(|e| e.into_inner());
+                if names.ends.is_ending() {
+                    return Err("its host starts again".into());
+                }
+                self.page = names.join(owner, Start::now(sent, ended, beat, after), hand);
+                Ok(Some(pane_keeper::named(self.page.as_ref())))
+            }
+            Ok(Says::Heard { n }) => {
+                if let Some(page) = &self.page {
+                    let line = page.line;
+                    let went = page.say(Word::Heard { line, n }).await;
+                    went.map_err(|()| "the page's writer ended".to_string())?;
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The view is over; `Some` when the host is too, held until the socket is closed. Where nothing may be typed any more, no name leads back.
+    async fn end(mut self, socket: &mut Socket) -> Option<Arc<()>> {
+        let mut page = self.page.take()?;
+        // The last word of a host that ends.
+        while let Ok(said) = page.said.try_recv() {
+            if send(socket, said).await.is_none() {
+                break;
+            }
+        }
+        if let Some(why) = self.pane.ended() {
+            let _ = page.say(Word::Stop { why }).await;
+        }
+        let line = page.line;
+        let is_last = page.words.is_closed();
+        let _ = page.say(Word::Closed { line }).await;
+        is_last.then_some(page.open)
     }
 }
 
 /// The pane a view types into, and what each write asks first.
 struct Pane {
+    failures: Failures,
     offer: Offer,
     agent: String,
     life: String,
@@ -335,38 +412,64 @@ struct Pane {
     name: String,
 }
 
-impl Gate for Pane {
-    async fn may(&self) -> Result<(), String> {
+impl Pane {
+    /// The same, for another task.
+    fn again(&self) -> Pane {
+        Pane {
+            failures: Failures::new("host", &self.agent),
+            offer: self.offer.clone(),
+            agent: self.agent.clone(),
+            life: self.life.clone(),
+            token: self.token.clone(),
+            target: self.target.clone(),
+            name: self.name.clone(),
+        }
+    }
+
+    /// Why nothing is typed there ever again under this name, if so.
+    fn ended(&self) -> Option<String> {
         let dir = &self.offer.config_dir;
         if !remote_pane::typing(dir) || allowed(dir).as_deref() != Some(&self.token) {
-            return Err("its owner turned typing off".into());
+            return Some("its owner turned typing off".into());
         }
-        let view = self.offer.host.view();
-        let view = view.map_err(|_| "this machine cannot read its fleet".to_string())?;
+        // One that cannot be read now may be the next moment.
+        let view = self.offer.host.view().ok()?;
         let same = view.state.board_seats().contains(&self.agent.as_str())
             && (view.state.agents.get(&self.agent)).is_some_and(|a| a.life == self.life);
-        if !same {
-            return Err("the agent is down or was replaced".into());
+        (!same).then(|| "the agent is down or was replaced".into())
+    }
+}
+
+impl Gate for Pane {
+    async fn may(&self) -> Result<(), Fault> {
+        if let Some(why) = self.ended() {
+            return Err(why.into());
         }
+        let read = self.offer.host.view();
+        read.map_err(|_| "this machine cannot read its fleet".to_string())?;
         // Last, right before the write: text must never reach a shell or a new occupant.
         self.target.occupied(Some(&self.name)).await
     }
 
-    fn blocked(&self) -> bool {
-        self.offer.host.view().is_ok_and(|v| {
-            (v.state.agents.get(&self.agent)).is_some_and(|a| a.state == AgentState::Blocked)
-        })
+    fn asks_since(&self) -> Option<u64> {
+        let view = self.offer.host.view().ok()?;
+        let agent = view.state.agents.get(&self.agent)?;
+        (agent.state == AgentState::Blocked).then(|| agent.since.timestamp_millis().max(0) as u64)
     }
 
     /// A file's path is the hub's machine's: none is here.
     fn file(&self, _: &str) -> Option<String> {
         None
     }
+
+    fn failures(&self) -> &Failures {
+        &self.failures
+    }
 }
 
 impl Typist for Pane {
     /// Words, keys and the composer's message: whatever else arrives is refused here too.
-    async fn take(&self, input: Input, beat: Option<u64>) -> Took {
+    async fn take(&self, input: Input, beat: Option<u64>, held: &Held) -> Took {
         match input {
             Input::Text { .. } | Input::Paste { .. } | Input::Key { .. } => {}
             Input::Send { ref files, .. } if files.is_empty() => {}
@@ -375,7 +478,10 @@ impl Typist for Pane {
             | Input::File { .. }
             | Input::History { .. }
             | Input::Fit { .. }
-            | Input::Release => return Took::Answer(refused("that is not done there")),
+            | Input::Release => {
+                let said = refused_keys("that is not done there", Fate::NotSent);
+                return Took::Answer(said.to_string());
+            }
         }
         let timely = Timely {
             gate: self,
@@ -383,14 +489,14 @@ impl Typist for Pane {
             may_lack: false,
             clock: wall_ms,
         };
-        pane_input::write(&timely, &self.target, input).await
+        pane_input::write(&timely, &self.target, input, held).await
     }
 }
 
 /// What this side answers to the browser's words on a view that does not type.
 fn refusal(text: &str) -> Option<String> {
     let v: Value = serde_json::from_str(text).ok()?;
-    let mut said = json!({ "type": "refused", "reason": "typing is not turned on there" });
+    let mut said = refused_keys("typing is not turned on there", Fate::NotSent);
     if !v["n"].is_null() {
         said["n"] = v["n"].clone();
     }
@@ -416,20 +522,53 @@ async fn view(offer: Offer, open: Open, token: String) {
         open.agent
     );
     let types = remote_pane::typing(&offer.config_dir);
-    let typing = types.then(|| Typing::new(&offer, &open, &token, &target, &name));
+    let mut typing = types.then(|| Typing::new(&offer, &open, &token, &target, &name));
     // Before any frame: the hub takes it as the view's first word or not at all.
     if types {
         let said = json!({ "type": "typing", "on": true }).to_string();
-        if send(&mut socket, said).await.is_none() || send(&mut socket, beat()).await.is_none() {
-            return;
+        // An older hub passes the second one over.
+        let remembers = json!({ "type": "remembers" }).to_string();
+        for said in [said, remembers, beat()] {
+            if send(&mut socket, said).await.is_none() {
+                return;
+            }
         }
     }
-    let end = show(&offer, &open, &token, &target, &name, &mut socket, typing).await;
+    let end = show(
+        &offer,
+        &open,
+        &token,
+        &target,
+        &name,
+        &mut socket,
+        &mut typing,
+    )
+    .await;
+    let last = match typing {
+        Some(typing) => typing.end(&mut socket).await,
+        None => None,
+    };
     if let Some((why, is_final)) = end {
         let _ = send(&mut socket, gone(&why, is_final)).await;
     }
     let _ = socket.close(None).await;
+    if last.is_some() {
+        // To the hub's own close: what is left unread could take the last word with it.
+        let read = async { while let Some(Ok(_)) = socket.next().await {} };
+        let _ = tokio::time::timeout(pane_keeper::LAST, read).await;
+    }
     eprintln!("agent-fleet host: the view of {} ended", open.agent);
+}
+
+/// What the typing says next; never, for a view that does not type. Cancel safe.
+async fn told(typing: &mut Option<Typing>) -> Option<String> {
+    let Some(typing) = typing else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        said = typing.answers.recv() => said,
+        said = said_to(&mut typing.page) => said,
+    }
 }
 
 /// Sends the screen until the pane, the permission or the line ends; `Some` is what to say.
@@ -440,13 +579,26 @@ async fn show(
     target: &View,
     name: &str,
     socket: &mut Socket,
-    mut typing: Option<Typing>,
+    typing: &mut Option<Typing>,
 ) -> Option<(String, bool)> {
     let types = typing.is_some();
-    let mut size = match target.size(remote_pane::tty_size).await {
-        Ok(s) => s,
-        Err(why) => return Some((why, true)),
+    let mut checks = Checks::default();
+    let mut size = loop {
+        let asked = Instant::now();
+        match checks.heard(asked, target.size(remote_pane::tty_size).await) {
+            Ok(Some(size)) => break size,
+            Ok(None) => tokio::time::sleep(AGAIN).await,
+            Err(why) => return Some((why, true)),
+        }
     };
+    let look = async |wait: Duration| {
+        tokio::time::sleep(wait).await;
+        target.occupied(Some(name)).await?;
+        target.size(remote_pane::tty_size).await
+    };
+    // The check under way. Frames wait for it; the line and the typing's answers do not.
+    let mut asking = None;
+    let mut unproved = false;
     let mut check = tokio::time::interval(CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = tokio::time::Instant::now();
@@ -486,43 +638,60 @@ async fn show(
                     if replaced {
                         return Some(("the agent is down or was replaced".into(), true));
                     }
-                    if let Err(why) = target.occupied(Some(name)).await {
-                        return Some((why, true));
+                    let (asked, _) =
+                        asking.get_or_insert_with(|| (Instant::now(), Box::pin(look(Duration::ZERO))));
+                    if let Some(word) = checks.word(Some(*asked)) {
+                        send(socket, word).await?;
                     }
-                    match target.size(remote_pane::tty_size).await {
-                        Ok(now) if now != size => {
-                            size = now;
-                            if let Some(word) = target.back_word(&mut said_back) {
-                                send(socket, word).await?;
-                            }
-                            break;
-                        }
-                        Ok(_) => {}
+                }
+                (asked, got) = answered(&mut asking) => {
+                    asking = None;
+                    let now = match checks.heard(asked, got) {
+                        Ok(now) => now,
                         Err(why) => return Some((why, true)),
+                    };
+                    if now.is_none() {
+                        unproved = true;
+                        asking = Some((Instant::now(), Box::pin(look(AGAIN))));
+                    }
+                    if let Some(word) = checks.word(None) {
+                        send(socket, word).await?;
                     }
                     if let Some(word) = target.back_word(&mut said_back) {
                         send(socket, word).await?;
                     }
+                    if let Some(now) = now.filter(|now| unproved || *now != size) {
+                        // After a gap in the proof the screen begins anew: what it showed
+                        // meanwhile, of whoever it was, is dropped with the old stream.
+                        unproved = false;
+                        size = now;
+                        break;
+                    }
                 }
-                Some(said) = async { typing.as_mut()?.answers.recv().await } => {
-                    send(socket, said).await?;
-                }
-                said = stream.next() => match said {
+                said = told(typing) => match said {
+                    Some(said) => send(socket, said).await?,
+                    // A newer view of the page took over, or more waits than is kept for one.
+                    None => return None,
+                },
+                // Only what a check has just proved leaves this machine: none under way, none failed.
+                said = stream.next(), if asking.is_none() => match said {
                     Output::Frame(frame) => send(socket, frame).await?,
                     Output::Gone(why) => return Some((why, true)),
                 },
                 said = socket.next() => {
                     heard = tokio::time::Instant::now();
                     match said {
-                        Some(Ok(Message::Text(text))) => match &mut typing {
+                        Some(Ok(Message::Text(text))) => match typing.as_mut() {
                             None => {
                                 if let Some(refused) = refusal(&text) {
                                     send(socket, refused).await?;
                                 }
                             }
                             Some(typing) => {
-                                if let Err(why) = typing.input(&text) {
-                                    return Some((why, false));
+                                match typing.input(&text).await {
+                                    Ok(Some(answer)) => send(socket, answer).await?,
+                                    Ok(None) => {}
+                                    Err(why) => return Some((why, false)),
                                 }
                             }
                         },

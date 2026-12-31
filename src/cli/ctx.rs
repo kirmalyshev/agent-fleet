@@ -39,6 +39,10 @@ impl tui::Fleet for Ctx {
         Ok(serde_json::from_value(self.client()?.flow().await?)?)
     }
 
+    async fn rules(&self, project: &str) -> Result<serde_json::Value> {
+        self.client()?.rules(project).await
+    }
+
     async fn task(&self, task: &str, body: Known, attempt: Option<String>) -> Result<String> {
         self.ownership_write(task, body, attempt).await
     }
@@ -122,7 +126,7 @@ impl tui::Fleet for Ctx {
     }
 
     fn checkouts(&self) -> Result<Vec<std::path::PathBuf>> {
-        connected(&self.cli.instance)
+        crate::connected::list(&self.cli.instance)
     }
 
     fn never_had_fleet(&self) -> bool {
@@ -759,32 +763,6 @@ pub(crate) fn attributions(own: &std::path::Path) -> Result<crate::sweep::Attrib
     Ok(all)
 }
 
-/// The checkout of every repository connected on this machine: the `[repos]` of `own`'s
-/// fleet.toml and of every other instance's, and the `--repo` flags of their hosts.
-pub(crate) fn connected(own: &str) -> Result<Vec<std::path::PathBuf>> {
-    let dirs = Paths::instance_dirs().context("the instances cannot be listed")?;
-    let instances = dirs.into_iter().map(|(name, data)| {
-        let config = crate::fleet_config::machine_dir(&name);
-        (std::path::PathBuf::from(data), config)
-    });
-    let mut all = served_by(instances)?;
-    if let Some(dir) = crate::fleet_config::machine_dir(own) {
-        all.extend(fleet_config::registered(&dir)?.into_values());
-    }
-    Ok(all)
-}
-
-/// What the instances with these data and config folders serve.
-fn served_by(
-    instances: impl Iterator<Item = (std::path::PathBuf, Option<std::path::PathBuf>)>,
-) -> Result<Vec<std::path::PathBuf>> {
-    let mut all = Vec::new();
-    for (data, config) in instances {
-        all.extend(crate::fleet_config::served(&data, config.as_deref())?.into_values());
-    }
-    Ok(all)
-}
-
 /// A folder under `instances/` that is no fleet to ask after: no file of one, or only a drained
 /// spool (#2623). Any other is read, and one that cannot be keeps every tree.
 fn not_an_instance(dir: &std::path::Path) -> bool {
@@ -837,26 +815,6 @@ mod tests {
             files.push(read);
             assert!(!not_an_instance(dir(&files).path()), "{read:?}");
         }
-    }
-
-    /// #3060: `--repo` connects as `[repos]` does, for the hosts of the other instances too.
-    #[tokio::test]
-    async fn a_repository_served_by_a_flag_alone_is_connected_for_every_instance() {
-        let dir = tempfile::tempdir().unwrap();
-        let [flags, toml] = ["flags", "toml"].map(|n| dir.path().join(n));
-        let flag = [("o/flag".to_string(), "/co/flag".into())].into();
-        let _held = fleet_config::note_flags(&flags, &flag).await.unwrap();
-        std::fs::create_dir(&toml).unwrap();
-        let file = toml.join("fleet.toml");
-        std::fs::write(&file, "[repos]\n\"o/toml\" = \"/co/toml\"\n").unwrap();
-        let all = || {
-            let own = (toml.clone(), Some(toml.clone()));
-            served_by([(flags.clone(), None), own].into_iter())
-        };
-        let want: Vec<std::path::PathBuf> = vec!["/co/flag".into(), "/co/toml".into()];
-        assert_eq!(all().unwrap(), want);
-        std::fs::write(&file, "[repos").unwrap();
-        assert!(all().is_err(), "one that cannot be read is no empty one");
     }
 
     #[tokio::test]
