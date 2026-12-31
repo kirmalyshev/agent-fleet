@@ -145,6 +145,14 @@ impl List {
         }
     }
 
+    /// Only what was answered at `at` or later: what a ring may name.
+    pub fn answered_since(&self, at: DateTime<Utc>) -> List {
+        let mut fresh = self.clone();
+        let answered = |r: &Repo| r.refused.is_none() && r.read.is_some_and(|read| read >= at);
+        fresh.repos.retain(|_, r| answered(r));
+        fresh
+    }
+
     /// `doctor`'s words on what could not be read.
     pub fn unread(&self) -> impl Iterator<Item = (&str, String)> {
         self.repos.iter().filter_map(|(name, r)| {

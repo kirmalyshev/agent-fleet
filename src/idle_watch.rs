@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
@@ -23,11 +23,31 @@ use crate::quota_pace::Pace;
 use crate::state::State;
 
 const PASS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// After a second look that let nothing be said (no room once the agents' memory is known, a
+/// piece that closed, a forge that does not answer) none follows for this long: each asks every
+/// repository and reads a day of the log.
+const HOLD: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 pub struct Seen {
     at: Option<Instant>,
     runs: Arc<AtomicBool>,
+    held: Arc<Held>,
+}
+
+/// When a second look last let nothing be said.
+#[derive(Default)]
+struct Held(Mutex<Option<Instant>>);
+
+impl Held {
+    fn holds(&self) -> bool {
+        let at = *self.0.lock().unwrap();
+        at.is_some_and(|at| at.elapsed() < HOLD)
+    }
+
+    fn set(&self, nothing_said: bool) {
+        *self.0.lock().unwrap() = nothing_said.then(Instant::now);
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -45,14 +65,14 @@ pub(crate) fn serve(host: &Arc<Host>, seen: &mut Seen, gates: &Found) {
         return;
     }
     seen.at = Some(Instant::now());
-    let (host, runs) = (host.clone(), seen.runs.clone());
+    let (host, runs, held) = (host.clone(), seen.runs.clone(), seen.held.clone());
     let gates = Gates {
         ended: gates.ended.clone(),
         green: gates.green.clone(),
     };
     tokio::spawn(async move {
         let _over = Over(runs);
-        if let Err(err) = pass(&host, &gates, &crate::forge::program()).await {
+        if let Err(err) = pass(&host, &gates, &crate::forge::program(), &held).await {
             eprintln!("agent-fleet host: agents at rest: {err:#}");
         }
     });
@@ -68,7 +88,7 @@ impl Drop for Over {
 }
 
 /// One pass, with `gh` to ask the forge.
-async fn pass(host: &Arc<Host>, gates: &Gates, gh: &str) -> anyhow::Result<()> {
+async fn pass(host: &Arc<Host>, gates: &Gates, gh: &str, held: &Held) -> anyhow::Result<()> {
     let view = host.view()?;
     if !tells(&view.state, &host.cfg.host) {
         return Ok(());
@@ -112,13 +132,21 @@ async fn pass(host: &Arc<Host>, gates: &Gates, gh: &str) -> anyhow::Result<()> {
         kept.ledger = ledger;
         return Ok(save(&file, &kept)?);
     }
+    if held.holds() {
+        // Nothing counts as said. A look with no room says nothing and keeps who started what.
+        kept.ledger = look(&view.state, &list, &kept, Some(0), now).1;
+        return Ok(save(&file, &kept)?);
+    }
     // Something is due: everything it names is read once more, so that it is true when it goes.
+    // An issue the forge does not answer for now is not named.
+    let asked = Utc::now();
     list.refresh(gh, &repos, true).await;
     save(&issues, &list)?;
     let peaks = peaks(host, &view.state, now).await;
     let (view, now) = (host.view()?, Utc::now());
     let room = room(&peaks, &view.state, now);
-    let (say, ledger) = look(&view.state, &list, &kept, room, now);
+    let (say, ledger) = look(&view.state, &list.answered_since(asked), &kept, room, now);
+    held.set(say.is_empty());
     kept.ledger = ledger;
     // Saved first: a pass that cannot remember what it said says nothing.
     save(&file, &kept)?;
@@ -178,13 +206,15 @@ mod tests {
     /// Not `a`: that one runs in the stand-in's own pane.
     const W: &str = "agent:h/s/w";
 
-    /// A `gh` that lists issue 7 of `o/r`; once `file` is there, the issue is closed.
+    /// A `gh` that lists issue 7 of `o/r` and notes each call in `calls`; once `closed` is there
+    /// the issue is closed, once `shut` is there it answers 403.
     fn gh(dir: &Path) -> String {
         let gh = dir.join("gh");
         crate::write_script(
             &gh,
             &format!(
-                "#!/bin/sh\nstate=open; [ -e {}/closed ] && state=closed\n\
+                "#!/bin/sh\ncd {}\necho >> calls\nstate=open; [ -e closed ] && state=closed\n\
+                 [ -e shut ] && {{ printf 'HTTP/2.0 403 Forbidden\\n\\n{{}}'; exit 1; }}\n\
                  printf 'HTTP/2.0 200 OK\\n\\n[{{\"number\":7,\"state\":\"%s\",\"title\":\"the piece\",\"assignees\":[],\"created_at\":\"%s\",\"updated_at\":\"%s\"}}]' $state {now} {now}\n",
                 dir.display(),
                 now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ")
@@ -229,6 +259,8 @@ mod tests {
         let sha = "a".repeat(40);
         let ready = json!({"to": LEAD, "kind": "READY", "ref": "o/r#1", "text": sha});
         put(W, "msg.sent", None, ready);
+        let yes = json!({"repo": "o/r", "pr": 1, "sha": sha, "verdict": "ready"});
+        put(LEAD, "review.verdict", None, yes);
         let tree = json!({"host": "h", "path": "/w/w", "repo": "/src/r", "branch": "w",
             "head": sha, "unpushed": 0, "dirty": 0, "dirty_submodules": 0,
             "files": ["src/x.rs"], "last_commit": at, "in_main": false, "herdr": true});
@@ -236,8 +268,10 @@ mod tests {
         for e in &log {
             let known: crate::event::Envelope<crate::event::Known> =
                 serde_json::from_value(serde_json::to_value(e).unwrap()).unwrap();
-            // The hub refuses a tell to an agent it does not know.
-            host.client.write(&known).await.unwrap();
+            // The hub refuses a tell to an agent it does not know; the rest only the pass reads.
+            if known.body.type_name().starts_with("agent.") {
+                host.client.write(&known).await.unwrap();
+            }
             host.replica.lock().unwrap().append(e).unwrap();
         }
         host
@@ -254,13 +288,26 @@ mod tests {
         advice.map(|m| (m.to, m.text)).collect()
     }
 
+    fn calls(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("calls")).map_or(0, |c| c.lines().count())
+    }
+
+    /// The list as a pass of a moment ago left it: issue 7 is open.
+    async fn listed(dir: &Path, gh: &str) {
+        let mut list = List::default();
+        let repos = BTreeSet::from(["o/r".to_string()]);
+        list.refresh(gh, &repos, false).await;
+        save(&crate::issue_list::file(dir), &list).unwrap();
+    }
+
     #[tokio::test]
     async fn a_pass_reads_the_issues_and_tells_the_lead_once() {
         let dir = tempfile::tempdir().unwrap();
         let host = fleet(dir.path()).await;
         let gh = gh(dir.path());
         for _ in 0..2 {
-            pass(&host, &Gates::default(), &gh).await.unwrap();
+            let held = Held::default();
+            pass(&host, &Gates::default(), &gh, &held).await.unwrap();
         }
         let told = told(&host).await;
         assert_eq!(told.len(), 1, "{told:?}");
@@ -271,23 +318,32 @@ mod tests {
         );
     }
 
-    /// What closed between the look and the tell is not named, and nothing counts as said.
+    /// What closed since the look, or what the forge does not answer for now, is not named, and
+    /// nothing counts as said. No second look follows for a while: neither the forge nor the log
+    /// is asked.
     #[tokio::test]
-    async fn what_a_ring_names_is_read_again_right_before_it_goes() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = fleet(dir.path()).await;
-        let gh = gh(dir.path());
-        let mut list = List::default();
-        let repos = BTreeSet::from(["o/r".to_string()]);
-        list.refresh(&gh, &repos, false).await;
-        save(&crate::issue_list::file(dir.path()), &list).unwrap();
-        std::fs::write(dir.path().join("closed"), "").unwrap();
-        pass(&host, &Gates::default(), &gh).await.unwrap();
-        assert_eq!(told(&host).await, []);
-        std::fs::remove_file(dir.path().join("closed")).unwrap();
-        list.refresh(&gh, &repos, true).await;
-        save(&crate::issue_list::file(dir.path()), &list).unwrap();
-        pass(&host, &Gates::default(), &gh).await.unwrap();
-        assert_eq!(told(&host).await.len(), 1, "open again");
+    async fn a_ring_names_only_what_was_read_right_before_it_goes() {
+        for sign in ["closed", "shut"] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = fleet(dir.path()).await;
+            let gh = gh(dir.path());
+            listed(dir.path(), &gh).await;
+            std::fs::write(dir.path().join(sign), "").unwrap();
+            let held = Held::default();
+            pass(&host, &Gates::default(), &gh, &held).await.unwrap();
+            assert_eq!(told(&host).await, [], "{sign}");
+            assert!(held.holds(), "{sign}");
+
+            std::fs::remove_file(dir.path().join(sign)).unwrap();
+            listed(dir.path(), &gh).await;
+            let before = calls(dir.path());
+            pass(&host, &Gates::default(), &gh, &held).await.unwrap();
+            assert_eq!(calls(dir.path()), before, "{sign}: held off");
+            assert_eq!(told(&host).await, [], "{sign}");
+
+            held.set(false);
+            pass(&host, &Gates::default(), &gh, &held).await.unwrap();
+            assert_eq!(told(&host).await.len(), 1, "{sign}: it was never said");
+        }
     }
 }

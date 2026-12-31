@@ -204,6 +204,35 @@ fn a_lead_nobody_works_under_is_told_of_the_free_agent_and_the_issue_once() {
     assert!(again[0].1.text.contains("o/r#44") && !again[0].1.text.contains("o/r#48"));
 }
 
+/// The line over all leads names who has stood for an hour. A lead whose agent stands for less is
+/// not in it, so its own second step still goes to the coordinator.
+#[test]
+fn a_lead_the_line_does_not_name_keeps_its_second_step() {
+    let mut s = fleet();
+    for name in ["a-1", "a-2", "a-3"] {
+        worker(&mut s, name, LEAD, Some(400));
+    }
+    worker(&mut s, "b-1", OTHER, Some(415));
+    let list = issues(&[
+        (48, 337),
+        (44, 309),
+        (43, 300),
+        (42, 299),
+        (41, 298),
+        (40, 297),
+    ]);
+    let rings = over(&s, &list, &mut Ledger::default(), 400, 465);
+    let at_460: Vec<(&str, &str)> = (rings.iter())
+        .filter(|(m, _)| *m == 460)
+        .map(|(_, r)| (r.to.as_str(), r.reference.as_str()))
+        .collect();
+    assert_eq!(
+        at_460,
+        [(ROOT, "idle:other"), (ROOT, "idle:all")],
+        "{rings:?}"
+    );
+}
+
 /// 31 Dec, 08:33: three stand for an hour under two leads, and each lead has one at work. No
 /// lead is told; the coordinator gets one line with all three.
 #[test]
@@ -363,6 +392,11 @@ fn why_an_agent_rests_is_the_first_that_fits() {
     set(&mut s, VerdictState::None);
     let r = rest(&s, &w, at(20)).unwrap();
     assert_eq!((r.why, r.since), (Why::InReview, Some(at(0))));
+    // Many end their task with the READY; `CHANGES` may still come.
+    let mut ended = s.clone();
+    let done = json!({"state": "completed"});
+    put(&mut ended, 7, &w, "task.state", Some("task:r/1"), done);
+    assert_eq!(rest(&ended, &w, at(20)).unwrap().why, Why::InReview);
     let changes = VerdictState::Changes {
         sha: "a".repeat(40),
         by: LEAD.into(),

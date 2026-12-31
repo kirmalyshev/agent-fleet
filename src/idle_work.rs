@@ -126,11 +126,13 @@ pub fn rest(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rest> {
     if crate::idle::told_unanswered(s, id, a) && now - a.since < TOLD {
         return say(Why::Told, s.told.get(id).copied());
     }
+    if unjudged.is_some() {
+        return say(Why::InReview, unjudged);
+    }
     let holds_task = (s.tasks.values()).any(|t| t.owner() == Some(id) && !t.state().is_terminal());
     match (holds_task, ready) {
         (true, false) => return say(Why::OwesTask, idle),
         (false, false) => return say(Why::Ended, idle),
-        (true, true) if unjudged.is_some() => return say(Why::InReview, unjudged),
         _ => {}
     }
     let full =
@@ -361,6 +363,10 @@ pub struct Seen<'a> {
     pub mine: &'a dyn Fn(&str) -> bool,
 }
 
+fn reference(lead: &str) -> String {
+    format!("idle:{}", short(lead))
+}
+
 /// The rings that are due, and the ledger once they are said.
 pub fn due(s: &State, seen: &Seen, mut ledger: Ledger, now: DateTime<Utc>) -> (Vec<Ring>, Ledger) {
     let teams = teams(s, now);
@@ -460,7 +466,7 @@ pub fn due(s: &State, seen: &Seen, mut ledger: Ledger, now: DateTime<Utc>) -> (V
         }
         rings.push(Ring {
             to,
-            reference: format!("idle:{}", short(lead)),
+            reference: reference(lead),
             text,
         });
     }
@@ -493,8 +499,11 @@ pub fn due(s: &State, seen: &Seen, mut ledger: Ledger, now: DateTime<Utc>) -> (V
     work.truncate(NAMED);
     let works: usize = teams.values().map(|t| t.works).sum();
     ledger.all = Some(now);
-    // One voice: what this line says of a lead is not said again beside it.
-    rings.retain(|r| r.to != root || r.text.starts_with("nobody works under you"));
+    // One voice: what this line says of a lead is not said again beside it. A lead whose agents
+    // have stood for less is not in it, and keeps its own.
+    let said: BTreeSet<String> = long.iter().map(|a| reference(&a.lead)).collect();
+    rings
+        .retain(|r| r.to != root || r.reference == reference(root) || !said.contains(&r.reference));
     let leads: BTreeSet<&str> = long.iter().map(|a| short(&a.lead)).collect();
     let leads: Vec<&str> = leads.into_iter().collect();
     rings.push(Ring {
