@@ -9,6 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::event::ForgeTitle;
 use crate::forge::Changes;
 
 /// How often a repository is asked. An unchanged answer costs no call of the hour's.
@@ -20,7 +21,8 @@ const PAGES: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Issue {
-    pub title: String,
+    /// A stranger's words: cleaned and cut when read, and in no ring.
+    pub title: ForgeTitle,
     pub created: DateTime<Utc>,
     pub touched: DateTime<Utc>,
     #[serde(default)]
@@ -73,7 +75,7 @@ impl Repo {
                 (text("created_at").parse(), text("updated_at").parse())
             {
                 let assigned = v["assignees"].as_array().is_some_and(|a| !a.is_empty());
-                let title = text("title").to_string();
+                let title = text("title").to_string().into();
                 let issue = Issue {
                     title,
                     created,

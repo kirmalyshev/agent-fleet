@@ -97,7 +97,8 @@ struct Next {
     #[serde(skip)]
     task: String,
     name: String,
-    title: String,
+    /// Of an issue a stranger's words: the page draws them as plain text.
+    title: crate::event::ForgeTitle,
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
 }

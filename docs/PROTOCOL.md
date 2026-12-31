@@ -3742,6 +3742,9 @@ to the coordinator, over all leads. No event or `State` field is added.
   unchanged one is a `304` and costs none of the hour's calls. With fewer than 500 calls left it asks
   nobody until the next hour. A repository that does not answer keeps its last list and is said as
   not read (`issues-unread`), and the others are read.
+- Of an issue the file keeps its number, its title, its two dates and whether somebody is assigned; of
+  a pull request the issues it names. The title is a `ForgeTitle`, cleaned and cut when read. It
+  ranks the work and goes into no tell and no finding (`tests/forge_title.rs`).
 - Before a tell goes out the issues and the state are read again and the rule is asked anew, so what
   it names is true then.
 
