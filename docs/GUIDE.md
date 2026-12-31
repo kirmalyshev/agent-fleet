@@ -1239,10 +1239,11 @@ A Linux host of `main` takes only a commit whose Linux checks passed. When none 
 stays where it is; to build the head anyway, copy the running program aside first (this keeps no
 `.prev`), then run `cargo install --locked --path .` in the clone and restart the service.
 
-A host that follows `main` updates by itself at most once an hour, then to the newest commit it may
-take, and waits for its merges (at most 3 hours) and for tells not rung yet (at most 15 minutes)
-([details](PROTOCOL.md#self-update)). So a merge is on it up to an hour later, or later still while
-merges run. To have it at once: `agent-fleet self-update`.
+A host that follows `main` updates by itself at most once an hour, or once in 5 minutes where its
+last start was silent for under 5 seconds, then to the newest commit it may take. It waits for its
+merges (at most 3 hours) and for tells not rung yet (at most 15 minutes)
+([details](PROTOCOL.md#self-update)). So a merge can be on it up to an hour later, or later still
+while merges run. To have it at once: `agent-fleet self-update`.
 
 A machine can follow releases instead of `main`, with this in its own `fleet.toml`:
 
@@ -2448,9 +2449,10 @@ Before it a tick that was on until taken off marked every answer, "avoidable" al
 touched it. When the answer came
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
-does not close another agent's card that has a command, comes from a host, or is about a merge, a
-deploy, money, deleting, sending outside, access or a login, personal or customer data, the fleet's
-settings or guards, or names no rule the fleet knows: such a card waits for your press on the board.
+does not close another agent's card that has a command, comes from a host, or is about a new
+goal, a merge, a deploy, money, deleting, sending outside, access or a login, personal or
+customer data, the fleet's settings or guards, or names no rule the fleet knows: such a card waits
+for your press on the board.
 What was decided before is found with `agent-fleet decisions <words>`, and `ask` shows it to an
 agent before it raises a question: a repeated question, or a second card within an hour on an
 issue already answered, is refused unless the agent says what changed (`--new-fact`, shown on the card). When
@@ -2488,6 +2490,19 @@ Enter pressed in the terminal while a file uploads waits for the file's path, wi
 after it behind it. Escape, Ctrl+C or removing the file takes that Enter back (such an Escape or
 Ctrl+C does that alone: the program does not get it), and an upload that
 fails sends none.
+
+A new goal begins with questions to you. The coordinator gives it a lead of its own, and before any
+work that lead interviews you in rounds, in its own window: in its program's choice form where it
+has one, where you can also write an answer of your own, else as a numbered list you type to. Write
+that answer in the form's own field, not in the board's message field. Each question has a
+recommendation first. The goal's page and your Inbox say how many questions wait, in which window
+and on which machine. Say "I answer on <machine>" with the goal, or keep it as a line in your
+rules, and the lead starts there. When nothing is open you get one card with what the goal means,
+when it is reached, the form of the solution, what is not wanted and the open risks: **Yes, that
+is it** or **Not yet**. The yes counts only as a press on that card. For a small goal, say "start
+without questions". Goals already open go on as before. The program does not enforce any of this
+yet: the agents' texts ask them to. The method is that of `grilling` in [mattpocock/skills](https://github.com/mattpocock/skills) (MIT), in our own
+words.
 
 **Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
 asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
@@ -2981,7 +2996,8 @@ any profile, and then needs `--reason` too.
    the root, or of a reviewer spawned or named for the PR, also lifts the others written before
    it, except a hold (#1377): a `CHANGES` by a lead of the task or by the root, which only its
    writer or the root lifts. The author and the reviewer are told of a hold, and `merge` names
-   each open `CHANGES`.
+   each open `CHANGES` and what lifts it: where its writer is gone, a new reviewer (`agent-fleet
+   spawn <owner/repo> --reviews <owner/repo>#<pr>`) or a new head.
    `merge` waits, before the gate, for everybody asked to review that commit who is up or
    starting and has not answered, for 30 minutes at most once that agent is up, and says for whom
    and until when (#2830). `--skip-review <reason>`, or retiring that reviewer, goes on at once. A
@@ -3270,7 +3286,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says stash (a patch first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>`. Its lead needs none for an agent that the cleanup would take as it is |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `worktree` | Say whose a worktree is, when the fleet has no record of it (`claim`) |
-| `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |
+| `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. For an agent that is up and has no spawn record: `take-in`. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |
+| `take-in` | Give an agent somebody started by hand the record a spawn would have left, so that it can hand itself over like any other: `agent-fleet take-in <name> --profile <profile>`, with `--lead` when its role names none. Its lead, a lead above it, the coordinator or a person runs it, never the agent itself, on the agent's machine, and so agrees that a later handover closes its pane. It prints how the agent was started and how the profile starts its successor; where that one may ask a person less, by its arguments or its environment, only a person takes it in. The fleet still never closes it by itself, and leaves its pane open at the handover over a draft that was not sent; a retire of its successor is refused while that pane holds one |
 | `claim-tree` | Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its answer, and removes nothing on the claim. Only an agent may claim, for itself |
 | `rename` | Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the new name, the old one still reaches it, and its task, roles, keeps and PR stay with it. Its worktree and branch keep their names. The agent itself, its lead chain, its own domain's lead or the root coordinator may; a name already up or still named by a record, one herdr refuses, or an agent on a host too old to follow renames is refused. A name only earlier sessions of the same job left is taken over with its records. So is one only this same session's own tells name, from a time its herdr pane alone was called so |
 | `verdict` | Give a PR's verdict: `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes `review.verdict` — the verdict evidence `merge` reads — and, only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail. The fold counts it from the PR's host-spawned reviewer, a lead or root when a `READY` tell names the PR's author, the reviewer `agent-fleet reviewer` named, or the legacy `reviewer` profile a lead or root spawned for that PR and sha; the author's own is refused, naming its writer (the implementer's or, when no worker announced the PR, that of the lead that did), while a CHANGES is a veto anyone may write. In a herdr pane the writer is the pane's agent; a `--as` that disagrees is refused |

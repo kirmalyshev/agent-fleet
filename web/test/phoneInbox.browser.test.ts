@@ -71,6 +71,18 @@ const noOverflow = async (page: Page) => assert.equal(await page.evaluate(() => 
 
 // Side by side: each test has its own hub and browser context.
 suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
+  test('#3114: the question screen keeps a change being typed when the hub lists the card no longer', () =>
+    open(async (page, hub) => {
+      hub.change(items => void (items[0].answer = {answer: 'Monthly first — keep it as it is today', acked: null}));
+      await polled(page);
+      await page.goto(`${hub.url}#inbox/first`);
+      await button(page, 'Change').click();
+      await screen(page).getByRole('textbox').fill('yearly, but say the monthly price too');
+      hub.change(items => items.filter(item => item.id !== 'first'));
+      await polled(page);
+      assert.equal(await screen(page).getByRole('textbox').inputValue(), 'yearly, but say the monthly price too');
+    }));
+
   test('the list: Start new and no field, what needs you, three at work and the rest behind a link, then the stuck', () =>
     open(async page => {
       for (const name of ['Needs you 3', 'Working 5', 'Stuck 1']) await page.getByRole('heading', {name}).waitFor();

@@ -50,6 +50,7 @@ mod git;
 mod handoff;
 mod heavy;
 mod held;
+mod held_checkout;
 mod hidden;
 mod hog;
 mod host;
@@ -1044,7 +1045,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     let mut repos =
                         worktree::repos(registered, &s, &host, here.clone(), repo.as_deref())?;
                     if clean {
-                        let list = Ok(cli::ctx::connected(&ctx.cli.instance)?);
+                        let list = Ok(connected::list(&ctx.cli.instance)?);
                         let ground = connected::Ground::new(list, Default::default());
                         // A person may clean the one they are in; an agent only stands in it.
                         let here = here.filter(|_| cli::teardown::person().is_ok());
@@ -1809,6 +1810,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     Utc::now(),
                 );
                 f.extend(doctor::stale_fleet_toml_findings(&c));
+                let held = held_checkout::long_held(&ctx.paths.dir, &c, Utc::now()).await;
+                f.extend(doctor::held_checkout_findings(held));
                 f.extend(merge::rules::held_rule_findings(&c, &d));
                 let installed = std::env::var_os("BUN_INSTALL")
                     .map(std::path::PathBuf::from)
@@ -2046,6 +2049,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,
+        Cmd::TakeIn { .. } => cli::take_in::run(&ctx).await?,
         Cmd::HandOver { .. } => return cli::handover::run(&ctx).await,
         Cmd::Run {
             heavy,
@@ -2468,6 +2472,23 @@ fn ps(pid: u32, columns: &str) -> String {
         .output()
         .expect("ps runs");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Waits until a child just started is seen under `name`: on a Mac `spawn` can return before the
+/// new program's arguments are in place.
+#[cfg(test)]
+#[track_caller]
+fn wait_named(pid: u32, name: &str) {
+    let began = std::time::Instant::now();
+    loop {
+        let seen = crate::platform::glance(pid).map(|g| g.name);
+        if seen.as_deref() == Some(name) {
+            return;
+        }
+        let waited = began.elapsed();
+        assert!(waited.as_secs() < 60, "{pid} is {seen:?}, not {name}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Waits until a killed process is [`gone`]. A loaded machine can take seconds to give it the

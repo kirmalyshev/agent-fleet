@@ -764,7 +764,7 @@ impl Host {
                         let own = crate::scan::real(&dir.to_string_lossy());
                         let others = crate::cli::ctx::other_instances(Some(own)).await;
                         // The host's own instance is among the listed ones.
-                        let connected = crate::cli::ctx::connected("default");
+                        let connected = crate::connected::list("default");
                         (others, crate::cli::ctx::attributions(&dir), connected)
                     })
                 }
@@ -1707,7 +1707,7 @@ impl Host {
     /// Which worktrees are the fleet's to act on by itself, read now (#3060).
     pub(crate) fn ground(&self, state: &State) -> crate::connected::Ground {
         #[cfg(not(test))]
-        let list = crate::cli::ctx::connected("default");
+        let list = crate::connected::list("default");
         #[cfg(test)]
         let Some(list) = crate::connected::tests::pretended() else {
             return crate::connected::Ground::every();

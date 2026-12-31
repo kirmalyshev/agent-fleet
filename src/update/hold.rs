@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 const FILE: &str = "self-update-last.json";
 /// Between two updates such a host makes by itself.
 const APART: Duration = Duration::hours(1);
+/// The same where the running process's own start was silent for under `SHORT_START` seconds
+/// (#3081).
+const APART_SHORT: Duration = Duration::minutes(5);
+const SHORT_START: f64 = 5.0;
 /// How long merges hold an update that could else go. After it the order of #1468 applies: new
 /// gates wait for the update, the running one ends first.
 pub(super) const MERGES_MAX: Duration = Duration::hours(3);
@@ -23,16 +27,22 @@ const AHEAD: Duration = Duration::minutes(5);
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Hold {
-    Hour { until: DateTime<Utc> },
+    Apart { until: DateTime<Utc>, short: bool },
     Merge(String),
     Tells(usize),
 }
 
 impl Hold {
-    /// The end of the hour after the update at `last`, while it is ahead.
-    pub(super) fn hour(last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<Self> {
-        let until = last? + APART;
-        (now < until).then_some(Self::Hour { until })
+    /// The end of the time between two updates, counted from the one at `last`, while it is ahead.
+    /// `fold` is how long this process's own start was silent, `None` while it is not known.
+    pub(super) fn apart(
+        last: Option<DateTime<Utc>>,
+        fold: Option<f64>,
+        now: DateTime<Utc>,
+    ) -> Option<Self> {
+        let short = fold.is_some_and(|s| s < SHORT_START);
+        let until = last? + if short { APART_SHORT } else { APART };
+        (now < until).then_some(Self::Apart { until, short })
     }
 
     /// What holds an update that could go since `due`. Both limits count from there, so the two
@@ -54,8 +64,13 @@ impl Hold {
     pub(super) fn says(&self, due: DateTime<Utc>) -> String {
         let at = |t: DateTime<Utc>| t.format("%H:%M:%SZ").to_string();
         match self {
-            Self::Hour { until } => format!(
-                "this host updates by itself once an hour, next after {} (`agent-fleet self-update` takes it now)",
+            Self::Apart { until, short } => format!(
+                "this host updates by itself {}, next after {} (`agent-fleet self-update` takes it now)",
+                if *short {
+                    "once in 5 min, as its last start was silent under 5 s"
+                } else {
+                    "once an hour"
+                },
                 at(*until)
             ),
             Self::Merge(why) => format!("{why}; at most until {}", at(due + MERGES_MAX)),
@@ -112,15 +127,41 @@ mod tests {
     #[test]
     fn the_hour_runs_from_the_last_update_and_no_time_holds_nothing() {
         let min = Duration::minutes;
-        let held = |ago| Hold::hour(Some(now() - min(ago)), now());
+        let held = |ago| Hold::apart(Some(now() - min(ago)), None, now());
         assert_eq!(
             held(59),
-            Some(Hold::Hour {
-                until: now() + min(1)
+            Some(Hold::Apart {
+                until: now() + min(1),
+                short: false
             })
         );
         assert_eq!(held(60), None);
-        assert_eq!(Hold::hour(None, now()), None);
+        assert_eq!(Hold::apart(None, None, now()), None);
+    }
+
+    #[test]
+    fn only_a_start_silent_under_five_seconds_brings_the_next_update_after_five_minutes() {
+        let min = Duration::minutes;
+        let held = |ago, fold| Hold::apart(Some(now() - min(ago)), fold, now());
+        assert_eq!(
+            held(4, Some(4.9)),
+            Some(Hold::Apart {
+                until: now() + min(1),
+                short: true
+            })
+        );
+        assert_eq!(held(5, Some(4.9)), None);
+        for slow in [Some(5.0), None] {
+            assert_eq!(
+                held(5, slow),
+                Some(Hold::Apart {
+                    until: now() + min(55),
+                    short: false
+                }),
+                "{slow:?}"
+            );
+        }
+        assert_eq!(Hold::apart(None, Some(0.1), now()), None);
     }
 
     #[test]

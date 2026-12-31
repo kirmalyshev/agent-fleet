@@ -106,6 +106,7 @@ installers goes there.
 | `src/cli/merges.rs` | `reviewer`, `review-posted`, `verdict` and `merge`: `reviewer` names a PR's reviewer, the next two write the evidence `merge` reads. Why a review or verdict does not count at a sha, naming the fleet.toml cause when the file proves it (the profile has no `review`, or a reviewer is owed but not yet spawned). |
 | `src/cli/spawns.rs` | `spawn`, `unqueue` and `handoff`: the `spawn.requested` event, what `unqueue` reports, whether the spawn CLI may still assign a task for a host older than #376, and a handoff's tree and the other shells in the agent's pane. |
 | `src/cli/said.rs` | `said ls` and `said forget`: what was said in panes (#2509). |
+| `src/cli/take_in.rs` | `take-in` (#3075): writes `agent.adopted` for an agent somebody started by hand, on its lead's or a person's word; says how it was started and how its successor will be. |
 | `src/cli/tasks.rs` | `task`, `dep`, `block`, `unblock` and `ask`; `task add`'s claim (`claim_of`) and its `--after` dependencies; `task rm --orphaned`, the one-shot sweep of open tasks with no live owner; the one-shot `migrate` (#785); `repo rm`, which disconnects a repository and cancels its open tasks unless another live host still serves it. |
 | `src/cli/teardown.rs` | `agent-fleet sweep`, `keep`, `retire` and `restart`. |
 | `src/cli/tells.rs` | `tell`, `broadcast`, `read` and `sent`: who a tell may go to (`tell_to`), the text of a report-kind tell and its refusal while you have unread tells (`report_text`), and the `msg.read` acks of `read` (`read_acks`, also used by `coordinator rotate` and `hook unread`). |
@@ -161,6 +162,7 @@ installers goes there.
 | `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
 | `src/checkpoint.rs` | The folded state of the hub, or of a host (`checkpoint/host.rs`, #3019), saved beside its log, so a start folds only the events after it (#1374). |
+| `src/held_checkout.rs` | What keeps a connected checkout behind its default branch (#3062): the processes in it, an idle shell left out, and the record of the hold for the notice and `doctor`. |
 | `src/host_start.rs` | How long a host's last start took and in which part, for `doctor` (#3019). |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
 | `src/service_unit.rs` | The systemd user units of `setup --service`: their names and folder, and whether tmux's unit is on its way or down while its server does not answer. |
@@ -385,7 +387,7 @@ installers goes there.
 | `src/prs.rs` | `dev agents` and `dev prs`: open PRs, their health, and the agents on them. |
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |
 | `src/update.rs` | `self-update`: the host pulls its clone, rebuilds and restarts. |
-| `src/update/hold.rs` | What holds back the update a host on `main` would ask itself for (#3019): the hour after the last one, merges, tells, and where that time is kept. |
+| `src/update/hold.rs` | What holds back the update a host on `main` would ask itself for (#3019): the time after the last one, merges, tells, and where that time is kept. |
 | `src/release.rs` | What the next release is: its commit, number and notes (`release --plan`). |
 | `src/version.rs` | The version a binary carries and how versions compare; `build.rs` compiles it too. |
 | `src/ui.rs` | Text views. |
