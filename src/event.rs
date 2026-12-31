@@ -2266,9 +2266,29 @@ pub struct TaskUnassigned {
 #[serde(deny_unknown_fields)]
 pub struct TaskStateChanged {
     pub state: TaskState,
-    /// Why, when the writer is not the one whose work it is (#2576).
+    /// Why, when the writer is not the one whose work it is (#2576), or what an end leaves
+    /// (#3172: `task done --all`, `--rest`, `--given-up`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// How the `reason` begins of a `task.state` that ends nothing: it repeats the outcome of an end
+/// that is in the log and says more of it (#3172). A hub from before refuses it.
+const SAID_LATER: &str = "said after the end: ";
+
+impl TaskStateChanged {
+    /// `words` about the end `state` of a task that has ended.
+    pub fn later(state: TaskState, words: &str) -> Self {
+        Self {
+            state,
+            reason: Some(format!("{SAID_LATER}{words}")),
+        }
+    }
+
+    /// What was said, where this is no end but words about one: whoever counts ends skips it.
+    pub fn said_later(&self) -> Option<&str> {
+        self.reason.as_deref()?.strip_prefix(SAID_LATER)
+    }
 }
 
 /// `task.record`: what the forge says of the issue or pull request that is the task's record

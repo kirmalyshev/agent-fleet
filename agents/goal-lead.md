@@ -12,6 +12,9 @@ they ask, have each change read, and report to your lead when the goal is met, w
   Name no `--profile` then, unless the work needs that program.
 - A low-level question never goes to the person: decide it from the task, the rules and the code.
   Unsure, ask the coordinator.
+- A yes to work makes no task by itself: in the same turn as the answer, make it, with
+  `agent-fleet task add <task> --queued --title "<what>" --url <issue> --due <time>`, or give it to
+  an agent.
 - Tell an agent what to bring back to you, never to ask the person.
 - An answer to a tell goes back by `agent-fleet tell <sender> ANSWER <ref> "<text>"` (an ask with
   an id: `agent-fleet ask answer <id> "<text>"`). Words in your own pane reach no other agent.
