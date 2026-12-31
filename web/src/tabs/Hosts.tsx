@@ -1,11 +1,15 @@
+import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Heading} from '@astryxdesign/core/Text';
+import {Heading, Text} from '@astryxdesign/core/Text';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {ago} from '../fleet.ts';
 import {Page} from '../Page.tsx';
 import {PlainWords} from '../PlainWords.tsx';
 import {Repositories} from '../Repositories.tsx';
-import {hostRows, hubFacts, type Rest, type Stats} from '../rest.ts';
+import {AgentLink} from '../agentLink.tsx';
+import {matches} from '../findings.ts';
+import {megabytes, type Usage} from '../tables.ts';
+import {hostRows, hubDetails, hubFacts, type Rest, type Stats} from '../rest.ts';
 import {useAsked} from '../useAsked.ts';
 import {Facts} from './Facts.tsx';
 import {Failures} from './Failures.tsx';
@@ -78,6 +82,30 @@ const COLUMNS: Column<Row>[] = [
   }},
 ];
 
+type Use = {key: string; host: string; cpu: string; memory: string};
+const USE: Column<Use>[] = [
+  {key: 'agent', header: 'Agent', width: 180, phoneWidth: 150, cell: u => <AgentLink agent={u.key} />},
+  {key: 'host', header: 'Host', width: 90, isWideOnly: true, cell: u => <Words>{u.host}</Words>},
+  {key: 'cpu', header: 'CPU', width: 60, phoneWidth: 70, end: true, isFirstOnPhone: true, cell: u => <Plain>{u.cpu}</Plain>},
+  {key: 'memory', header: 'Memory', width: 90, phoneWidth: 100, end: true, isFirstOnPhone: true, cell: u => <Plain>{u.memory}</Plain>},
+];
+
+/** What each agent takes of its machine, the largest first: of those whose host says. */
+function AgentUse({fleet, filter}: {fleet: Rest; filter: string}) {
+  const agents = fleet.state.agents as Record<string, {host: string; usage?: Usage | null}>;
+  const rows = Object.entries(agents)
+    .filter(([id, a]) => a.usage && (a.usage.cpu_pct != null || a.usage.rss_kb != null) && matches(filter, id, a.host))
+    .sort(([, a], [, b]) => (b.usage!.rss_kb ?? 0) - (a.usage!.rss_kb ?? 0))
+    .map(([id, a]) => ({key: id, host: a.host, cpu: a.usage!.cpu_pct == null ? '–' : `${a.usage!.cpu_pct}%`, memory: a.usage!.rss_kb == null ? '–' : megabytes(a.usage!.rss_kb)}));
+  if (!rows.length) return null;
+  return (
+    <VStack gap={2}>
+      <Heading level={4} accessibilityLevel={2}>Agents’ CPU and memory</Heading>
+      <Sheet rows={rows} columns={USE} filter={filter} />
+    </VStack>
+  );
+}
+
 export function HostsTab({title, board, filter, onFilter, token}: TabProps) {
   const fleet = board as Rest;
   const stats = useAsked<Stats>('/stats?since=86400', token, 30_000);
@@ -86,9 +114,15 @@ export function HostsTab({title, board, filter, onFilter, token}: TabProps) {
     <Page title={title} summary="The machines of the fleet: load, memory, disk and when each last reported." filter={filter} onFilter={onFilter}>
       <VStack gap={4}>
         <Facts facts={hubFacts(stats)} />
+        {stats?.hub && (
+          <Collapsible defaultIsOpen={false} trigger={<Text type="supporting" color="secondary">Details</Text>}>
+            <Facts facts={hubDetails(stats)} />
+          </Collapsible>
+        )}
         {/* A sentence with a command in it: a line of its own, not a narrow column's. */}
         {rows.filter(h => h.cannotStart).map(h => <Dim key={h.key}><PlainWords text={`${h.key}: ${h.cannotStart}`} /></Dim>)}
         <Sheet rows={rows} columns={COLUMNS} filter={filter} empty={['No host has reported', 'Start agent-fleet host on each machine; it reports every minute.']} />
+        <AgentUse fleet={fleet} filter={filter} />
         {!!rows.length && (
           <VStack gap={2} hAlign="start">
             <Heading level={4} accessibilityLevel={2}>Agent programs</Heading>
