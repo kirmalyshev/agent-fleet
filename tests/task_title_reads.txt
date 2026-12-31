@@ -35,7 +35,7 @@ state/goals 3
 state/goals/course 1
 state/org 3
 state/pr 1
-state/tasks 7
+state/tasks 8
 tick 1
 tokens/report 3
 tui/goals 1

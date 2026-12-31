@@ -326,6 +326,7 @@ fn an_advice_and_an_offer_quote_no_title_of_an_issues_task() {
         text.contains("task:p/t0") && !text.contains(ORDER),
         "{text}"
     );
+    assert!(text.contains(crate::state::WHERE_TO_LOOK), "{text}");
 
     let mut s = two_leads();
     task(&mut s, 1, "task:r/1", ORDER);

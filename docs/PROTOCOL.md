@@ -5313,7 +5313,7 @@ issue's title is a stranger's words.
 
 A task of an issue, or with a link, may have such a title (#2573). A message of the fleet (a tell,
 a ring, a card, a finding) names it by its id; the board, `task ls`, `task show`, `priority` and
-`flow` keep the title, cleaned and cut, and so does the brief of the agent working on the issue.
+`flow` keep the title, cleaned and cut, as pages do, and so does the brief of the agent working on the issue.
 
 `spawn --expect 30m` (also `s`, `h` or `d`) fixes how long the task is expected to stay open. The
 request stores it as `expect: {seconds, source}`; without the flag the CLI reads the profile's p90

@@ -548,6 +548,14 @@ pub fn advice(
                 if tasks.len() > TASKS_LISTED {
                     lines.push(format!("  and {} more", tasks.len() - TASKS_LISTED));
                 }
+                // A task named by its id alone says nothing of what it is about.
+                if tasks
+                    .iter()
+                    .take(TASKS_LISTED)
+                    .any(|(_, t, said)| t != said)
+                {
+                    lines.push(crate::state::WHERE_TO_LOOK.into());
+                }
             }
             Advice {
                 lead: l.id.clone(),

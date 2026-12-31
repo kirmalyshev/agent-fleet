@@ -165,7 +165,6 @@ pub(crate) struct Ranked {
     pub said: Option<String>,
     /// `None`: only its date speaks for it.
     pub why: Option<String>,
-    /// The part of `why` that has nothing of the title: its goal.
     goal_no: Option<usize>,
 }
 

@@ -652,6 +652,9 @@ const WAIT_GRACE: chrono::Duration = chrono::Duration::minutes(2);
 /// and gives it away seconds later, and in between it is nobody's news.
 const UNOWNED_GRACE: chrono::Duration = chrono::Duration::minutes(2);
 
+/// Under a text that names a task by its id alone.
+pub const WHERE_TO_LOOK: &str = "What one is about: agent-fleet task show <task>";
+
 /// The start of the `WAKE` that tells an idle coordinator which tasks it can act on (#1779).
 pub const IDLE_WITH: &str = "idle with ";
 
@@ -795,10 +798,16 @@ impl State {
             if let Some((_, b)) = self.holding(tid).next() {
                 text += &format!(" (blocked: {})", b.what);
             }
-            text += &format!(" ({tid})");
+            // Named by its id, it has that already.
+            if t.said(tid) != *tid {
+                text += &format!(" ({tid})");
+            }
         }
         if all.len() > NAMED {
             text += &format!("\n- and {} more: agent-fleet task ls", all.len() - NAMED);
+        }
+        if (all.iter().take(NAMED)).any(|(_, tid, t, _)| t.own_title(tid).is_none()) {
+            text += &format!("\n{WHERE_TO_LOOK}");
         }
         text + "\nWhat nobody holds, give away: agent-fleet task add <task> --to <agent>. Later: agent-fleet task \
                 due <task> <time>. Not to be done: agent-fleet task done <task> --given-up \"<why>\""
@@ -928,6 +937,21 @@ impl State {
     /// What holds a blocked task up: its open blocker's words, the task it waits for, or that it
     /// failed.
     pub(crate) fn why_blocked(&self, id: &str, task: &Task) -> Option<String> {
+        self.blocked_on(id, task, |_, t| crate::event::clean_title(&t.title))
+    }
+
+    /// `why_blocked` for a message of the fleet, not a page: a task before it is named as such a
+    /// message names one.
+    pub(crate) fn why_blocked_said(&self, id: &str, task: &Task) -> Option<String> {
+        self.blocked_on(id, task, |on, t| t.said(on).to_string())
+    }
+
+    fn blocked_on(
+        &self,
+        id: &str,
+        task: &Task,
+        name: impl Fn(&str, &Task) -> String,
+    ) -> Option<String> {
         if task.state() == TaskState::Failed {
             return Some("failed".into());
         }
@@ -936,7 +960,7 @@ impl State {
         }
         task.blocked_by.iter().find_map(|on| {
             let t = self.tasks.get(on)?;
-            (!t.state().is_terminal()).then(|| format!("waits for: {}", t.said(on)))
+            (!t.state().is_terminal()).then(|| format!("waits for: {}", name(on, t)))
         })
     }
 
