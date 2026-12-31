@@ -3383,6 +3383,13 @@ seen.
 stood for an hour, the coordinator gets one line with all of them, at most every 4 hours. It covers
 what the first ring leaves alone: a lead with one agent at work and others at rest.
 
+**An agent that could go.** When an implementer has rested for 12 hours, its pull request is open and
+its READY has its yes, its lead is told once for that pull request: the agent may go, or what is
+still missing for that, or why the cleanup was refused. An agent held on purpose is named with what
+holds it; then there is nothing to do. This line comes also with no room and with the quota spent,
+since an agent that goes frees memory. It lets nobody go: the lead does, with `agent-fleet retire`.
+Nothing is said while somebody still has to act on the pull request: no verdict yet, or `CHANGES`.
+
 `IDLE`, `HELD` and `WAKE` stay as they are.
 
 **Who could take more.** An implementer that nothing keeps: no limit of its account, no open

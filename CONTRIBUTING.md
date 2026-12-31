@@ -413,6 +413,7 @@ installers goes there.
 | `src/lead_watch.rs` | The host's pass that tells the coordinator and an overloaded lead each new advice on it, once until it has been inside its limits for 6 h, from the root coordinator's host; `lead_advice.json` in the data dir says what was said. |
 | `src/goal_stands.rs` | Where a goal stands (`goal_stands`): the first that fits of what waits for the operator, who works, what it waits for outside, why its agents rest, what is blocked and what nobody does. Pure. |
 | `src/idle_work.rs` | #2576: why an agent at rest rests (`rest`), which work has no agent (`Work`), and which rings to a lead and the coordinator are due (`due`). Pure; it starts nobody. |
+| `src/idle_work/let_go.rs` | #3185: the line to a lead about an agent that has rested for 12 hours beside its open pull request: it may go, or what is missing (`let_go`). Pure. |
 | `src/idle_work/page.rs` | What the Agents page is told of it on `/board` (`rest`): why each agent at rest rests, how many are in each case, what has nobody. |
 | `src/idle_watch.rs` | The host's pass over it once a minute, beside the loop of the other passes: reads the issues, asks the rule, reads again and tells; `idle_work.json` in the data dir says what was said. |
 | `src/issue_list.rs` | The open issues and pull requests of the repositories a lead works in, as the forge last said them (`issues.json`), and what could not be read. |
