@@ -89,14 +89,19 @@ export function differing(merged: object, whole: object): string[] {
   return names;
 }
 
+/** An `ETag` without its marks, as the hub compares it. */
+const bare = (etag: string) => etag.replace(/^W\//, '').replaceAll('"', '');
+
 /**
- * The board after `answer`, and the entries that are `wrong` in the one merged here. With any, the
+ * The board after `answer`, for a page that holds `held` under `etag`, and the entries that are `wrong` in the one merged here. With any, the
  * board is the hub's own `whole`, or null when that has to be asked for.
  */
-export function next<T extends object>(held: T | null, answer: Delta): {board: T | null; wrong: string[]} {
+export function next<T extends object>(held: T | null, etag: string | null, answer: Delta): {board: T | null; wrong: string[]} {
   const whole = answer.whole ? ({now: answer.now, ...answer.whole} as unknown as T) : null;
   try {
     if (!held) throw new Misfit('board');
+    // Changes of another board than this one.
+    if (bare(answer.since) !== bare(etag ?? '')) throw new Misfit('since');
     const merged = merge(held, answer);
     const wrong = whole ? differing(merged, whole) : [];
     return {board: wrong.length ? whole : merged, wrong};

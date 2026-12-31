@@ -59,12 +59,20 @@ test('the entries that differ are named and what is in them is not', () => {
 test('a wrong merge gives the hub’s whole board, and changes that do not fit ask for it', () => {
   const held = parse('{"state":{"a":1}}');
   const delta = [{at: ['state'], set: {a: 2}}];
-  assert.deepEqual(next(held, {now: '2', since: 'x', delta, whole: {state: {a: 2}}}), {board: {state: {a: 2}}, wrong: []});
-  assert.deepEqual(next(held, {now: '2', since: 'x', delta, whole: {state: {a: 3}}}), {board: {now: '2', state: {a: 3}}, wrong: ['state/a']});
+  assert.deepEqual(next(held, 'x', {now: '2', since: 'x', delta, whole: {state: {a: 2}}}), {board: {state: {a: 2}}, wrong: []});
+  assert.deepEqual(next(held, 'x', {now: '2', since: 'x', delta, whole: {state: {a: 3}}}), {board: {now: '2', state: {a: 3}}, wrong: ['state/a']});
   const misfit = {now: '2', since: 'x', delta: [{at: ['state', 'tasks'], set: {a: 2}}]};
-  assert.deepEqual(next(held, misfit), {board: null, wrong: ['state/tasks']});
-  assert.deepEqual(next(held, {...misfit, whole: {state: {}}}), {board: {now: '2', state: {}}, wrong: ['state/tasks']});
-  assert.deepEqual(next(null, misfit), {board: null, wrong: ['board']});
-  assert.deepEqual(next(held, {since: 'x', delta: [{at: ['state'], order: ['b']}]}).wrong, ['state/:order']);
+  assert.deepEqual(next(held, 'x', misfit), {board: null, wrong: ['state/tasks']});
+  assert.deepEqual(next(held, 'x', {...misfit, whole: {state: {}}}), {board: {now: '2', state: {}}, wrong: ['state/tasks']});
+  assert.deepEqual(next(null, null, misfit), {board: null, wrong: ['board']});
+  assert.deepEqual(next(held, 'x', {since: 'x', delta: [{at: ['state'], order: ['b']}]}).wrong, ['state/:order']);
   assert.equal(isDelta(held), false);
+});
+
+test('changes since another board than the held one are not merged', () => {
+  const held = {state: {a: 1}};
+  const answer = {since: 'W/"1"', delta: [{at: ['state'], set: {a: 2}}]};
+  assert.deepEqual(next(held, '"1"', answer), {board: {state: {a: 2}}, wrong: []});
+  assert.deepEqual(next(held, 'W/"2"', answer), {board: null, wrong: ['since']});
+  assert.deepEqual(next(held, null, answer), {board: null, wrong: ['since']});
 });

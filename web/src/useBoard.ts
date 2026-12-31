@@ -94,7 +94,7 @@ export function useBoard(token: string, path: string, onRefused: () => void): Li
         if (mine.signal.aborted) return;
         let fresh = answer;
         if (answer && isDelta(answer)) {
-          const {board, wrong} = next(held, answer);
+          const {board, wrong} = next(held, etag, answer);
           if (wrong.length) distrust(token, wrong);
           if (!board) {
             // The board shown is an older one of the hub's own. This request brings the whole.

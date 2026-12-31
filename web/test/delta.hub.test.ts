@@ -56,10 +56,11 @@ test('many steps of a changing board, merged by the page, are the hub’s board 
       steps++;
       const reply = await get(`since=${encodeURIComponent(etag)}${etag && '&whole=1'}`);
       const answer = (await reply.json()) as object;
+      const before = etag;
       etag = reply.headers.get('etag')!;
       if (!isDelta(answer)) return void (held = answer);
       deltas++;
-      const {board, wrong} = next<object>(held, answer);
+      const {board, wrong} = next<object>(held, before, answer);
       assert.deepEqual(wrong, [], `step ${steps}`);
       // The order of the keys too.
       assert.equal(withoutNow(board!), withoutNow((answer as Delta).whole!), `step ${steps}`);
