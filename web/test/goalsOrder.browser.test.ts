@@ -77,6 +77,23 @@ test('an arrow names the row it goes past, and the focus stays with the row that
     assert.equal(await focused(tab), 'Move Count the receipts down');
   }));
 
+test('while a press is on its way the arrows say so, and the focus stays where the person went', () =>
+  at('goals/order', COMPUTER, async (tab, sent) => {
+    const down = tab.getByRole('button', {name: 'Move Count the receipts down'});
+    await down.focus();
+    await tab.keyboard.press('Enter');
+    await until(tab, () => sent.length === 1);
+    assert.equal(await down.getAttribute('aria-disabled'), 'true');
+    const filter = tab.getByPlaceholder('Filter');
+    await filter.focus();
+    board = swapped();
+    await tab.clock.runFor(4000);
+    await tab.waitForFunction(() => document.querySelector('[role="listitem"] a')?.textContent === 'Save late payments');
+    await tab.clock.runFor(100);
+    assert.equal(await filter.evaluate(el => el === document.activeElement), true);
+    assert.equal(await down.getAttribute('aria-disabled'), null);
+  }));
+
 test('a press the hub refuses says why and moves nothing', () =>
   at('goals/order', COMPUTER, async (tab, sent, answer) => {
     answer(409, {error: 'the order changed; look again'});

@@ -41,20 +41,20 @@ const Pinned = () => (
   </span>
 );
 
-function Arrows({id, name, up, down, onMove}: {id: string; name: string; up?: Move; down?: Move; onMove: (move: Move) => void}) {
+function Arrows({id, name, up, down, isWaiting, onMove}: {id: string; name: string; up?: Move; down?: Move; /** A press is on its way: another one is not taken. */ isWaiting: boolean; onMove: (move: Move) => void}) {
   const {isMobile} = useAppShellMobile();
   const arrow = (move: Move | undefined, isUp: boolean) =>
     move ? (
       <span data-move={`${isUp ? 'up' : 'down'} ${id}`}>
         {/* Not disabled while a press is on its way: a disabled button loses the focus. */}
-        <Button size={isMobile ? 'lg' : 'sm'} variant="ghost" isIconOnly style={isMobile ? {minHeight: 44, minWidth: 44} : undefined} label={`Move ${name} ${isUp ? 'up' : 'down'}`} icon={<Icon icon={isUp ? ArrowUp : ArrowDown} />} onClick={() => onMove(move)} />
+        <Button size={isMobile ? 'lg' : 'sm'} variant="ghost" isIconOnly style={isMobile ? {minHeight: 44, minWidth: 44} : undefined} aria-disabled={isWaiting || undefined} label={`Move ${name} ${isUp ? 'up' : 'down'}`} icon={<Icon icon={isUp ? ArrowUp : ArrowDown} />} onClick={() => onMove(move)} />
       </span>
     ) : (
       <span style={{width: isMobile ? 44 : 28}} />
     );
   return (
     // A computer's arrow is taller than its row's line: it takes no room of its own.
-    <span className={isMobile ? undefined : 'order-arrows'} style={{display: 'inline-flex', flexShrink: 0, gap: 4, marginBlock: isMobile ? 0 : -4}}>
+    <span className={isMobile ? undefined : 'order-arrows'} style={{display: 'inline-flex', flexShrink: 0, gap: 4, marginBlock: isMobile ? 0 : -4, ...(isWaiting && {opacity: 0.4})}}>
       {arrow(up, true)}
       {arrow(down, false)}
     </span>
@@ -73,7 +73,7 @@ function Opener({isOpen, onToggle, children}: {isOpen: boolean; onToggle: () => 
   );
 }
 
-function OneGoal({goal, number, before, after, isChanging, isMore, onMore, onMove}: {goal: OrderedGoal; number: number; /** The goals drawn beside it. */ before?: string; after?: string; isChanging: boolean; isMore: boolean; onMore: () => void; onMove: (move: Move) => void}) {
+function OneGoal({goal, number, before, after, isChanging, isWaiting, isMore, onMore, onMove}: {goal: OrderedGoal; number: number; /** The goals drawn beside it. */ before?: string; after?: string; isChanging: boolean; isWaiting: boolean; isMore: boolean; onMore: () => void; onMove: (move: Move) => void}) {
   const {isMobile} = useAppShellMobile();
   const [isBegun, setBegun] = useState(false);
   const blocked = goal.begun.filter(t => t.kind === 'blocked').length;
@@ -92,7 +92,7 @@ function OneGoal({goal, number, before, after, isChanging, isMore, onMore, onMov
           {goal.person && <Pinned />}
           {goal.lead?.gone && <Tagged label="Gone" />}
         </div>
-        {isChanging && <Arrows id={goal.id} name={goal.text} up={goal.up ? goalMove(true, before) : undefined} down={goal.down ? goalMove(false, after) : undefined} onMove={onMove} />}
+        {isChanging && <Arrows isWaiting={isWaiting} id={goal.id} name={goal.text} up={goal.up ? goalMove(true, before) : undefined} down={goal.down ? goalMove(false, after) : undefined} onMove={onMove} />}
       </div>
       {said && (
         <HStack>
@@ -122,7 +122,7 @@ function OneGoal({goal, number, before, after, isChanging, isMore, onMore, onMov
                 {isMobile && next}
               </div>
               {!isMobile && <div style={{width: 200, flexShrink: 0}}>{next}</div>}
-              {isChanging ? <Arrows id={t.id} name={t.title} up={move(true, goal.free[i - 1])} down={move(false, goal.free[i + 1])} onMove={onMove} /> : !isMobile && <span style={{width: 60, flexShrink: 0}} />}
+              {isChanging ? <Arrows isWaiting={isWaiting} id={t.id} name={t.title} up={move(true, goal.free[i - 1])} down={move(false, goal.free[i + 1])} onMove={onMove} /> : !isMobile && <span style={{width: 60, flexShrink: 0}} />}
             </div>
           );
         })}
@@ -144,29 +144,37 @@ export function GoalsOrder({order, filter, token}: {order: Order; filter: string
   // The order as drawn: a press is on its way until the hub's answer changes it.
   const drawn = order.goals.map(g => [g.id, ...g.free.map(t => t.id)].join(' ')).join('|');
   const sent = useRef<{on: string; move: Move} | null>(null);
+  /** `drawn` as it was at the press on its way: the arrows show that they take none. */
+  const [waitsOn, setWaitsOn] = useState<string | null>(null);
   const box = useRef<HTMLDivElement>(null);
 
   const onMove = async (move: Move) => {
     if (sent.current?.on === drawn) return;
     const mine = (sent.current = {on: drawn, move});
     setRefused('');
+    setWaitsOn(drawn);
     const body: PressBody = {do: 'place', ...(move.isTask ? {task: move.id} : {goal: move.id}), ...(move.up && {up: true}), past: move.past};
     const reply = await postPress(token, {...body, press: pressId()} as Parameters<typeof postPress>[1]);
     if (reply.ok || sent.current !== mine) return;
     sent.current = null;
+    setWaitsOn(null);
     setRefused(reply.error);
   };
 
   // The focus stays on the arrow of the row that moved; on its other one where this one is gone.
+  // Not where the person has gone elsewhere since the press.
   useLayoutEffect(() => {
     const was = sent.current;
     if (!was || was.on === drawn) return;
     sent.current = null;
+    setWaitsOn(null);
     const {id, up, isTask} = was.move;
     const hidden = isTask && order.goals.find(g => g.free.findIndex(t => t.id === id) >= SHOWN);
     if (hidden && !more.has(hidden.id)) setMore(new Set(more).add(hidden.id));
     requestAnimationFrame(() => {
       const find = (way: string) => box.current?.querySelector<HTMLElement>(`[data-move="${CSS.escape(`${way} ${id}`)}"] button`);
+      const active = document.activeElement;
+      if (active && active !== document.body && !box.current?.contains(active)) return;
       (find(up ? 'up' : 'down') ?? find(up ? 'down' : 'up'))?.focus();
     });
   }, [drawn]);
@@ -197,6 +205,7 @@ export function GoalsOrder({order, filter, token}: {order: Order; filter: string
             before={order.goals[at - 1]?.id}
             after={order.goals[at + 1]?.id}
             isChanging={isChanging}
+            isWaiting={waitsOn === drawn}
             isMore={more.has(goal.id)}
             onMore={() => {
               const next = new Set(more);
