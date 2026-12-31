@@ -783,3 +783,20 @@ fn the_hub_follows_a_new_goal_and_a_round() {
     );
     assert!(l.goal().waits.is_empty());
 }
+
+/// A pause of another goal of a lead with other work holds no queued spawn of it: it may run
+/// out.
+#[test]
+fn a_pause_of_another_goal_does_not_stop_a_queued_spawns_clock() {
+    let mut l = understood_goal();
+    let since = l.at;
+    let own: Vec<String> = vec!["o/r".into()];
+    l.by(ROOT, created("goal:b", false));
+    let task = "task:p/b";
+    l.task(task, ROOT);
+    l.assign(task, LEAD);
+    l.set_goal(ROOT, task, Some("goal:b"));
+    l.by(PERSON, paused());
+    assert_eq!(l.s.refuses_start_by(LEAD), None);
+    assert_eq!(l.s.queue_clock(LEAD, &own, since), Some(since));
+}

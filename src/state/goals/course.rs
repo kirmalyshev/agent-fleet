@@ -607,8 +607,10 @@ impl State {
     }
 
     /// Since when the 2 hours of a queued spawn count: from when it was queued, or a later end
-    /// of a pause. `None`: its goal is paused, so none count: it waits and starts afterwards.
-    /// Its goal is the one its arguments name, else any that who queued it leads.
+    /// of a pause. `None`: a pause holds it, so none count: it waits and starts afterwards.
+    /// A pause holds it where its goal is paused (the one `args` name, else the one `by` would
+    /// hand on: of its open tasks, else the one it leads), and where `by` may start nothing and
+    /// leads a paused goal. A pause of a lead's other goal holds nothing.
     pub(crate) fn queue_clock(
         &self,
         by: &str,
@@ -623,13 +625,36 @@ impl State {
                     .map(|w| w[1].as_str())
             })
             .map(|g| format!("goal:{}", g.trim_start_matches("goal:")));
-        let its = self.goals.iter().filter(|(id, g)| match &named {
-            Some(named) => *id == named,
-            None => g.answers.lead() == Some(by),
-        });
+        let led = |id: &str| {
+            let g = self.goals.get(id);
+            g.is_some_and(|g| g.answers.lead() == Some(by))
+        };
+        let its: Vec<&str> = match &named {
+            Some(named) => vec![named],
+            None => {
+                let mut own: Vec<&str> = (self.open_tasks_of(by)).filter_map(|(_, g)| g).collect();
+                own.sort_unstable();
+                own.dedup();
+                if own.is_empty() {
+                    own = (self.goals.keys().map(String::as_str))
+                        .filter(|g| led(g))
+                        .collect();
+                }
+                match own.len() {
+                    1 if !args.iter().any(|a| a == "--no-goal") => own,
+                    _ => Vec::new(),
+                }
+            }
+        };
+        let shut = named.is_none() && self.refuses_start_by(by).is_some();
         let mut clock = since;
-        for (_, g) in its {
-            if matches!(g.course, Course::Paused { .. }) && !g.phase.ended() {
+        for (id, g) in &self.goals {
+            let holds = its.contains(&id.as_str()) || (named.is_none() && led(id));
+            if !holds || g.phase.ended() {
+                continue;
+            }
+            let paused = matches!(g.course, Course::Paused { .. });
+            if paused && (its.contains(&id.as_str()) || shut) {
                 return None;
             }
             clock = clock.max(g.resumed.unwrap_or(since));
@@ -702,7 +727,10 @@ impl State {
             id: "hub".into(),
         };
         let mut out = Vec::new();
-        let new = matches!(k, Known::GoalCreated(_) | Known::GoalAccepted(_));
+        // Only a goal that `e` itself opens: the person's accept of new words for a goal that
+        // works, or a second `goal.created` of its id, starts no interview.
+        let new = matches!(k, Known::GoalCreated(_) | Known::GoalAccepted(_))
+            && (self.goals.get(goal)).is_none_or(|g| g.phase == GoalPhase::Proposed);
         let asked_not = g
             .start
             .as_ref()

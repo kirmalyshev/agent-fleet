@@ -557,6 +557,65 @@ fn a_goal_the_hub_writes_itself_begins_with_its_interview() {
     assert_eq!(written["at"]["stage"], "placed");
 }
 
+/// A goal that works already, from before the switch: it has a lead and no stages.
+fn working_goal() -> Hub {
+    let mut h = hub();
+    says(&mut h, ROOT, created(false));
+    let given = GoalGiven {
+        goal: "goal:a".into(),
+        lead: LEAD.into(),
+    };
+    says(&mut h, ROOT, Known::GoalGiven(given));
+    h.stages_on = true;
+    h
+}
+
+/// No interview came of what was just done, and new work still goes on the goal.
+fn works_as_before(h: &Hub) {
+    let written = serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    assert_eq!(written["state"], "none", "{written}");
+    let held = h
+        .state
+        .refuses_holding("goal:a", "task:p/1", Some(ROOT), false);
+    assert_eq!(held, None);
+}
+
+#[test]
+fn the_persons_accept_of_a_working_goals_words_starts_no_interview() {
+    let mut h = working_goal();
+    let accept = json!({"do": "accept", "goal": "goal:a", "version": 1});
+    press(&mut h, "p1", now(), accept).unwrap();
+    works_as_before(&h);
+}
+
+#[test]
+fn a_reword_with_accept_of_a_working_goal_starts_no_interview() {
+    let mut h = working_goal();
+    let reword = json!({"do": "reword", "goal": "goal:a", "on": 1, "text": "other words",
+        "why": "w", "accept": true});
+    press(&mut h, "p1", now(), reword).unwrap();
+    assert_eq!(h.state.goals["goal:a"].words.version, 2);
+    works_as_before(&h);
+}
+
+#[test]
+fn a_second_goal_created_of_a_working_goals_id_starts_no_interview() {
+    let mut h = working_goal();
+    says(&mut h, ROOT, created(false));
+    works_as_before(&h);
+}
+
+#[test]
+fn a_proposed_goal_the_person_accepts_begins_with_its_interview() {
+    let mut h = hub();
+    h.stages_on = true;
+    says(&mut h, ROOT, created(true));
+    let accept = json!({"do": "accept", "goal": "goal:a", "version": 1});
+    press(&mut h, "p1", now(), accept).unwrap();
+    let written = serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    assert_eq!(written["at"]["stage"], "placed", "{written}");
+}
+
 /// "Start without questions" at a Start new text is kept by the text. With the switch off the
 /// press is refused.
 #[test]
